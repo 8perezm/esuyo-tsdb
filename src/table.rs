@@ -30,6 +30,13 @@ use crate::types::{
 #[derive(Debug)]
 struct PartitionWriter {
     columns: Vec<BufWriter<File>>,
+    /// Blob writer for variable numeric columns (`None` for fixed
+    /// columns); paired with `columns[i]` = offsets file (design §5.4).
+    var_blobs: Vec<Option<BufWriter<File>>>,
+    /// Blob path per column (`None` for fixed columns), for sync.
+    var_blob_paths: Vec<Option<PathBuf>>,
+    /// Current blob byte length per column (= last committed offset).
+    var_blob_lens: Vec<u64>,
     /// On-disk path per column (schema order), for the sync-recording
     /// test hook.
     paths: Vec<PathBuf>,
@@ -48,28 +55,82 @@ struct PartitionWriter {
 
 impl PartitionWriter {
     fn write_batch(&mut self, columns: &[ColumnData]) -> Result<()> {
-        for (writer, data) in self.columns.iter_mut().zip(columns.iter()) {
-            write_column(writer, data)?;
+        // Track per-column growth and apply it only after every write
+        // succeeds (F-07): on error the known lengths stay at their
+        // pre-batch values so the caller can roll every file back.
+        let mut offsets_growth: Vec<u64> = vec![0; columns.len()];
+        let mut new_blob_lens: Vec<Option<u64>> = vec![None; columns.len()];
+        for idx in 0..columns.len() {
+            let data = &columns[idx];
+            if let ColumnData::NumericVar(values) = data {
+                let blob = self
+                    .var_blobs
+                    .get_mut(idx)
+                    .and_then(|b| b.as_mut())
+                    .ok_or_else(|| {
+                        Error::CorruptColumnFile("missing numeric-var blob writer".into())
+                    })?;
+                let mut cur = self.var_blob_lens[idx];
+                let mut off_buf = Vec::with_capacity(values.len().saturating_mul(8));
+                for value in values {
+                    if let Some(d) = value {
+                        let record = d.to_var_blob();
+                        #[cfg(any(test, feature = "fault-inject"))]
+                        column_write_fault_check()?;
+                        blob.write_all(&record)?;
+                        cur += record.len() as u64;
+                    }
+                    off_buf.extend_from_slice(&cur.to_le_bytes());
+                }
+                #[cfg(any(test, feature = "fault-inject"))]
+                column_write_fault_check()?;
+                self.columns[idx].write_all(&off_buf)?;
+                offsets_growth[idx] = values.len() as u64 * 8;
+                new_blob_lens[idx] = Some(cur);
+            } else {
+                write_column(&mut self.columns[idx], data)?;
+                offsets_growth[idx] = (data.len() as u64).saturating_mul(data.width() as u64);
+            }
         }
-        // Only a fully successful batch advances the known on-disk
-        // lengths; on error they stay at the pre-batch values the
-        // caller rolls back to (F-07).
-        for (len, data) in self.byte_lens.iter_mut().zip(columns.iter()) {
-            *len = len.saturating_add((data.len() as u64).saturating_mul(data.width() as u64));
+        for idx in 0..columns.len() {
+            self.byte_lens[idx] = self.byte_lens[idx].saturating_add(offsets_growth[idx]);
+            if let Some(cur) = new_blob_lens[idx] {
+                self.var_blob_lens[idx] = cur;
+            }
         }
         Ok(())
     }
 
     /// Flush userspace buffers to the OS (enough for mmap readers to see rows).
+    /// Blob bytes go first: an offsets entry that becomes visible before
+    /// its record would make a reader map a blob shorter than the span
+    /// the offsets claim (design §5.4).
     fn flush_buffers(&mut self) -> Result<()> {
+        for blob in self.var_blobs.iter_mut().flatten() {
+            blob.flush()?;
+        }
         for writer in &mut self.columns {
             writer.flush()?;
         }
         Ok(())
     }
 
-    /// Flush buffers and fsync every column file.
+    /// Flush buffers and fsync every column file. Variable numeric
+    /// blobs are synced BEFORE their offsets: an offset that becomes
+    /// durable must never point at blob bytes a crash could lose
+    /// (design §5.4).
     fn sync_all(&mut self) -> Result<()> {
+        for (blob, path) in self
+            .var_blobs
+            .iter_mut()
+            .zip(self.var_blob_paths.iter())
+            .filter_map(|(b, p)| b.as_mut().zip(p.as_ref()))
+        {
+            blob.flush()?;
+            blob.get_mut().sync_all()?;
+            crate::note_insert_fsync();
+            record_synced_file(path);
+        }
         for (writer, path) in self.columns.iter_mut().zip(self.paths.iter()) {
             writer.flush()?;
             writer.get_mut().sync_all()?;
@@ -77,6 +138,12 @@ impl PartitionWriter {
             record_synced_file(path);
         }
         Ok(())
+    }
+
+    /// Number of open file descriptors held by this writer (offsets
+    /// files plus variable-numeric blob files).
+    fn file_count(&self) -> usize {
+        self.columns.len() + self.var_blobs.iter().filter(|b| b.is_some()).count()
     }
 }
 
@@ -330,6 +397,11 @@ fn write_column(writer: &mut BufWriter<File>, data: &ColumnData) -> Result<()> {
                 "unmaterialized symbol-strings column reached the writer".to_string(),
             ));
         }
+        ColumnData::NumericVar(_) => {
+            return Err(Error::CorruptColumnFile(
+                "numeric-var column reached the fixed-width writer".to_string(),
+            ));
+        }
     }
     writer.write_all(&buffer)?;
     Ok(())
@@ -413,11 +485,11 @@ impl WritersState {
 
     fn insert(&mut self, date: Date, writer: PartitionWriter) {
         if let Some(old) = self.map.remove(&date) {
-            self.open_files = self.open_files.saturating_sub(old.columns.len());
-            OPEN_WRITER_FILES.fetch_sub(old.columns.len(), Ordering::SeqCst);
+            self.open_files = self.open_files.saturating_sub(old.file_count());
+            OPEN_WRITER_FILES.fetch_sub(old.file_count(), Ordering::SeqCst);
         }
-        self.open_files += writer.columns.len();
-        OPEN_WRITER_FILES.fetch_add(writer.columns.len(), Ordering::SeqCst);
+        self.open_files += writer.file_count();
+        OPEN_WRITER_FILES.fetch_add(writer.file_count(), Ordering::SeqCst);
         // A cached writer is covered by `Table::flush`'s sync of
         // cached writers, so the date leaves the dirty-evicted set.
         self.dirty_evicted.remove(&date);
@@ -427,8 +499,8 @@ impl WritersState {
 
     fn remove(&mut self, date: Date) -> Option<PartitionWriter> {
         let writer = self.map.remove(&date)?;
-        self.open_files = self.open_files.saturating_sub(writer.columns.len());
-        OPEN_WRITER_FILES.fetch_sub(writer.columns.len(), Ordering::SeqCst);
+        self.open_files = self.open_files.saturating_sub(writer.file_count());
+        OPEN_WRITER_FILES.fetch_sub(writer.file_count(), Ordering::SeqCst);
         self.last_used.remove(&date);
         Some(writer)
     }
@@ -922,17 +994,49 @@ impl Table {
         }
         let (ts_col, ts_sorted, last_ts) = self.init_sorted_state(path, &storage);
         let mut columns = Vec::with_capacity(self.schema.len());
+        let mut var_blobs: Vec<Option<BufWriter<File>>> = Vec::with_capacity(self.schema.len());
+        let mut var_blob_paths: Vec<Option<PathBuf>> = Vec::with_capacity(self.schema.len());
+        let mut var_blob_lens: Vec<u64> = Vec::with_capacity(self.schema.len());
         let mut paths = Vec::with_capacity(self.schema.len());
         let mut byte_lens = Vec::with_capacity(self.schema.len());
         let mut created_any_column = false;
         for definition in &self.schema {
-            let path = storage.join(&definition.name);
-            if !path.exists() {
+            let col_path = storage.join(&definition.name);
+            if !col_path.exists() {
                 created_any_column = true;
             }
-            let file = OpenOptions::new().create(true).append(true).open(&path)?;
-            byte_lens.push(file.metadata().map(|m| m.len()).unwrap_or(0));
-            paths.push(path);
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&col_path)?;
+            let mut offsets_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if definition.is_variable_numeric() {
+                let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                    &col_path.to_string_lossy(),
+                ));
+                if !blob_path.exists() {
+                    created_any_column = true;
+                }
+                let blob_file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&blob_path)?;
+                var_blob_lens.push(blob_file.metadata().map(|m| m.len()).unwrap_or(0));
+                var_blobs.push(Some(BufWriter::with_capacity(64 * 1024, blob_file)));
+                var_blob_paths.push(Some(blob_path));
+                // A fresh offsets file starts with one entry (offset[0]
+                // = 0): zero rows, empty blob.
+                if offsets_len == 0 {
+                    file.write_all(&0u64.to_le_bytes())?;
+                    offsets_len = 8;
+                }
+            } else {
+                var_blobs.push(None);
+                var_blob_paths.push(None);
+                var_blob_lens.push(0);
+            }
+            byte_lens.push(offsets_len);
+            paths.push(col_path);
             columns.push(BufWriter::with_capacity(64 * 1024, file));
         }
         if created_any_column {
@@ -940,6 +1044,9 @@ impl Table {
         }
         Ok(PartitionWriter {
             columns,
+            var_blobs,
+            var_blob_paths,
+            var_blob_lens,
             paths,
             ts_col,
             ts_sorted,
@@ -975,6 +1082,19 @@ impl Table {
         }
         for definition in &self.schema {
             let file_path = storage.join(&definition.name);
+            if definition.is_variable_numeric() {
+                // Blob first, then offsets (design §5.4): a dirty
+                // eviction must not leave committed offsets pointing
+                // at blob bytes that were never made durable.
+                let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                    &file_path.to_string_lossy(),
+                ));
+                if blob_path.exists() {
+                    let blob = OpenOptions::new().append(true).open(&blob_path)?;
+                    blob.sync_all()?;
+                    record_synced_file(&blob_path);
+                }
+            }
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1089,6 +1209,35 @@ impl Table {
             let Ok(meta) = fs::metadata(&file_path) else {
                 continue;
             };
+            if definition.is_variable_numeric() {
+                // Offset pairs: keep `keep_rows + 1` offset entries and
+                // truncate the blob to `offsets[keep_rows]` (design §5.4).
+                let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                    &file_path.to_string_lossy(),
+                ));
+                let blob_len =
+                    crate::partition::var_blob_len_at(&file_path, &blob_path, keep_rows)?;
+                let desired_offsets = (keep_rows + 1).saturating_mul(8);
+                if meta.len() > desired_offsets {
+                    let file = OpenOptions::new().write(true).open(&file_path)?;
+                    file.set_len(desired_offsets)?;
+                    file.sync_all()?;
+                    record_synced_file(&file_path);
+                } else if was_dirty {
+                    let file = OpenOptions::new().append(true).open(&file_path)?;
+                    file.sync_all()?;
+                    record_synced_file(&file_path);
+                }
+                if let Ok(bmeta) = fs::metadata(&blob_path) {
+                    if bmeta.len() > blob_len {
+                        let file = OpenOptions::new().write(true).open(&blob_path)?;
+                        file.set_len(blob_len)?;
+                        file.sync_all()?;
+                        record_synced_file(&blob_path);
+                    }
+                }
+                continue;
+            }
             let desired = keep_rows.saturating_mul(definition.require_fixed_width()? as u64);
             if meta.len() > desired {
                 let file = OpenOptions::new().write(true).open(&file_path)?;
@@ -1224,9 +1373,20 @@ impl Table {
                         writer.last_ts = prev_last_ts;
                         let paths = writer.paths.clone();
                         let lens = writer.byte_lens.clone();
+                        let blob_paths = writer.var_blob_paths.clone();
+                        let blob_lens = writer.var_blob_lens.clone();
                         drop(writer);
                         let rollback: Result<()> = (|| {
                             for (p, len) in paths.iter().zip(lens.iter()) {
+                                let f = OpenOptions::new().write(true).open(p)?;
+                                f.set_len(*len)?;
+                                f.sync_all()?;
+                            }
+                            for (p, len) in blob_paths
+                                .iter()
+                                .zip(blob_lens.iter())
+                                .filter_map(|(p, l)| p.as_ref().map(|p| (p, l)))
+                            {
                                 let f = OpenOptions::new().write(true).open(p)?;
                                 f.set_len(*len)?;
                                 f.sync_all()?;

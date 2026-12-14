@@ -1942,9 +1942,13 @@ fn infer_text_value(text: &str) -> Value {
     if let Ok(v) = text.parse::<i64>() {
         return Value::Long(v);
     }
+    // N5 / decision D4 (design §8.2): untyped text parameters follow the
+    // same rule as SQL literals — decimal-point/exponent text infers
+    // `numeric`, not float8. Typed params (OID 700/701/1700) are decoded
+    // by `decode_text`/`decode_binary` above and are unaffected.
     if text.contains('.') || text.contains('e') || text.contains('E') {
-        if let Ok(v) = text.parse::<f64>() {
-            return Value::Float(v);
+        if let Ok(d) = crate::Decimal::parse(text) {
+            return Value::Numeric(d);
         }
     }
     match text.to_ascii_lowercase().as_str() {
@@ -5223,6 +5227,13 @@ struct FrameScanner {
     max_data: usize,
     /// Until the Startup/Cancel packet, packets have no type byte.
     startup: bool,
+    /// Before authentication completes, *no* frontend message type is
+    /// allowed to carry a large body. pgwire's codec decodes and buffers
+    /// `Bind`/`CopyData` frames regardless of connection state, so an
+    /// unauthenticated client could otherwise force a 64 MiB allocation
+    /// per connection before proving who it is (small-packet limit from
+    /// the startup header until auth is done).
+    pre_auth: bool,
     header: [u8; 8],
     header_len: usize,
     body_left: usize,
@@ -5236,11 +5247,18 @@ impl FrameScanner {
             max_statement,
             max_data: max_statement.max(MIN_DATA_FRAME_LIMIT),
             startup: true,
+            pre_auth: true,
             header: [0u8; 8],
             header_len: 0,
             body_left: 0,
             overflow: false,
         }
+    }
+
+    /// The client is authenticated: from here on `Bind`/`CopyData` may
+    /// carry bulk data up to `max_data`.
+    fn authenticated(&mut self) {
+        self.pre_auth = false;
     }
 
     /// Follow the framing through newly received bytes, setting
@@ -5272,10 +5290,19 @@ impl FrameScanner {
                 let len = i32::from_be_bytes([h[0], h[1], h[2], h[3]]);
                 (len, SMALL_PACKET_LIMIT, 8)
             } else {
-                let limit = match h[0] {
-                    b'Q' | b'P' => self.max_statement,
-                    b'B' | b'd' => self.max_data,
-                    _ => SMALL_PACKET_LIMIT,
+                // Bulk data is only legal after authentication. While
+                // the handshake is in progress every message type gets
+                // the small-packet bound; keeping this in the header
+                // scanner (rather than the handler) means no large body
+                // is ever buffered for an unauthenticated peer.
+                let limit = if self.pre_auth {
+                    SMALL_PACKET_LIMIT
+                } else {
+                    match h[0] {
+                        b'Q' | b'P' => self.max_statement,
+                        b'B' | b'd' => self.max_data,
+                        _ => SMALL_PACKET_LIMIT,
+                    }
                 };
                 (i32::from_be_bytes([h[1], h[2], h[3], h[4]]), limit, 4)
             };
@@ -5417,6 +5444,14 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
             pgwire::api::PgWireConnectionState::AwaitingStartup
                 | pgwire::api::PgWireConnectionState::AuthenticationInProgress
         );
+        // Until the handshake finishes, the transport frame scanner keeps
+        // every message type at the small-packet bound. Once the state
+        // leaves AwaitingStartup/AuthenticationInProgress, lift that bound
+        // for Bind/CopyData bulk data (the handshake itself never needs a
+        // large frame).
+        if !awaiting_startup {
+            socket.get_mut().scanner.authenticated();
+        }
         let idle = inner.config.idle_timeout_secs;
         let next = socket.next();
         let msg = if awaiting_startup {
@@ -5583,14 +5618,25 @@ mod tests {
         assert!(!scanner.overflow);
         assert_eq!((scanner.body_left, scanner.header_len), (0, 0));
 
-        // CopyData and Bind larger than max_message_bytes stay legal.
+        // After authentication, CopyData and Bind larger than
+        // max_message_bytes stay legal.
+        for tag in *b"dB" {
+            let mut s = FrameScanner::new(1024);
+            s.startup = false;
+            s.authenticated();
+            s.scan(&[tag, 0, 0x10, 0, 0]);
+            assert!(!s.overflow, "{}", tag as char);
+        }
+        // Before authentication the same bulk frames are refused: pgwire
+        // would otherwise buffer 1 MiB (up to 64 MiB with defaults) for a
+        // client that has not proved who it is.
         for tag in *b"dB" {
             let mut s = FrameScanner::new(1024);
             s.startup = false;
             s.scan(&[tag, 0, 0x10, 0, 0]);
-            assert!(!s.overflow, "{}", tag as char);
+            assert!(s.overflow, "pre-auth {} must be capped", tag as char);
         }
-        // Statement text and other messages do not.
+        // Statement text and other messages do not (post-auth).
         for header in [
             [b'Q', 0, 0, 0x07, 0xd0],
             [b'P', 0, 0, 0x07, 0xd0],
@@ -5598,6 +5644,7 @@ mod tests {
         ] {
             let mut s = FrameScanner::new(1024);
             s.startup = false;
+            s.authenticated();
             s.scan(&header);
             assert!(s.overflow, "{header:?}");
         }
@@ -5670,6 +5717,67 @@ mod tests {
         assert!(
             rejection.windows(6).any(|w| w == b"C54000"),
             "expected 54000 error before close, got {rejection:?}"
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_bulk_frame_before_auth_is_rejected() {
+        // A raw client that has only sent Startup (no password / SASL
+        // answer yet) used to be able to announce a 64 MiB `d`/`B` frame:
+        // the transport scanner allowed bulk data before authentication
+        // and pgwire buffered the body before any handler could refuse
+        // it. The bound must come from the length header while the
+        // handshake is in progress.
+        let engine = Arc::new(Engine::in_memory());
+        let cfg = PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            auth: AuthMode::Scram,
+            user: "esuyo".to_string(),
+            password: Some("s3cret-value".to_string()),
+            ..PgConfig::default()
+        };
+        let server = start(engine, cfg).await.expect("start pg server");
+        let mut stream = TcpStream::connect(server.local_addr())
+            .await
+            .expect("connect");
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        body.extend_from_slice(b"user\0esuyo\0database\0esuyo\0\0");
+        let mut startup = Vec::new();
+        startup.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        startup.extend_from_slice(&body);
+        stream.write_all(&startup).await.expect("write startup");
+
+        let mut buf = [0u8; 1024];
+        // Read the SASL request; deliberately do not answer it.
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+
+        // 16 MiB CopyData header, no body. With the fix the server must
+        // reject it from the header; before the fix it waited for the
+        // whole body (up to the 30 s auth deadline).
+        stream
+            .write_all(&[b'd', 0x01, 0x00, 0x00, 0x00])
+            .await
+            .expect("write oversized pre-auth header");
+        let mut rejection = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => rejection.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "oversized pre-auth bulk frame was not rejected from its header"
+        );
+        assert!(
+            rejection.windows(6).any(|w| w == b"C54000"),
+            "expected a 54000 error before close, got {rejection:?}"
         );
         server.shutdown().await;
     }
@@ -5881,6 +5989,52 @@ mod tests {
         ));
         assert_eq!(decode_text(Some(23), "7").ok(), Some(Value::Long(7)));
         assert!(decode_text(Some(23), "nope").is_err());
+        // N5 (D4): untyped decimal/exponent text infers numeric, while
+        // explicitly typed float8/float4/numeric text params are unchanged.
+        assert_eq!(
+            infer_text_value("1.5"),
+            Value::Numeric(crate::Decimal::parse("1.5").expect("decimal"))
+        );
+        assert!(matches!(infer_text_value("1e2"), Value::Numeric(_)));
+        assert_eq!(
+            decode_text(Some(701), "1.5").ok(),
+            Some(Value::Float(1.5)),
+            "typed float8 text param stays float8"
+        );
+        assert_eq!(
+            decode_text(Some(700), "1.5").ok(),
+            Some(Value::Float(1.5)),
+            "typed float4 text param stays float"
+        );
+        assert_eq!(
+            decode_text(Some(1700), "1.5").ok(),
+            Some(Value::Numeric(
+                crate::Decimal::parse("1.5").expect("decimal")
+            )),
+            "typed numeric text param stays numeric"
+        );
+    }
+
+    #[test]
+    fn n5_decimal_literal_row_description_oid() {
+        // N5 (D4): a bare decimal literal is typed numeric and reports
+        // OID 1700 on the wire (unconstrained typmod -1), matching PG.
+        let engine = Engine::in_memory();
+        let rs = match engine.execute("SELECT 1.5").expect("select literal") {
+            crate::QueryResult::Rows(rs) => rs,
+            other => panic!("{other:?}"),
+        };
+        let fields = fields_from_result_set(&rs, None);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].datatype().oid(), 1700, "decimal literal oid");
+        assert_eq!(*fields[0].datatype(), Type::NUMERIC);
+        assert_eq!(fields[0].type_modifier(), -1, "unconstrained typmod");
+        // An integer literal still reports bigint (INT8).
+        let rs = match engine.execute("SELECT 42").expect("select literal") {
+            crate::QueryResult::Rows(rs) => rs,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(fields_from_result_set(&rs, None)[0].datatype().oid(), 20);
     }
 
     /// Client whose Sink fails every send with a marked io error

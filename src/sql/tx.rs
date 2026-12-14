@@ -553,8 +553,8 @@ impl crate::Engine {
         col: &ColumnData,
         sync: bool,
     ) -> Result<()> {
-        let want = prior_rows.saturating_mul(width as u64);
-        {
+        if !matches!(col, ColumnData::NumericVar(_)) {
+            let want = prior_rows.saturating_mul(width as u64);
             let f = OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -619,6 +619,66 @@ impl crate::Engine {
                     bytes.extend_from_slice(&x.to_le_bytes());
                 }
             }
+            ColumnData::NumericVar(values) => {
+                // Variable tier stages a file *pair* (design §5.4):
+                // `path` holds u64 offsets, `path~var` the blob. Read
+                // the committed blob length from the offsets file's
+                // entry at `prior_rows` before redo-truncating both.
+                let blob_path =
+                    PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+                let prior_blob_len = match std::fs::read(path) {
+                    Ok(offsets) => {
+                        let at = (prior_rows as usize).saturating_mul(8);
+                        let Some(slice) = offsets.get(at..at + 8) else {
+                            return Err(Error::LogGap(format!(
+                                "numeric-var staging offsets {} short for {prior_rows} prior rows",
+                                path.display()
+                            )));
+                        };
+                        u64::from_le_bytes(slice.try_into().expect("8-byte offset"))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && prior_rows == 0 => 0,
+                    Err(e) => return Err(Error::Io(e)),
+                };
+                // Redo-truncate both files to the committed prefix.
+                // `set_len` grows a fresh offsets file with the single
+                // leading 0 entry (row 0's start) as needed.
+                let of = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(path)?;
+                of.set_len((prior_rows + 1).saturating_mul(8))?;
+                let bf = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&blob_path)?;
+                if bf.metadata()?.len() > prior_blob_len {
+                    bf.set_len(prior_blob_len)?;
+                }
+                drop(of);
+                drop(bf);
+                // Append blob records first, then offsets (crash-safety
+                // write order, §5.4). A NULL appends only the current
+                // blob length, producing a zero-length span.
+                let mut blob = OpenOptions::new().append(true).open(&blob_path)?;
+                let mut off = OpenOptions::new().append(true).open(path)?;
+                let mut cur = prior_blob_len;
+                for value in values {
+                    if let Some(d) = value {
+                        let record = d.to_var_blob();
+                        blob.write_all(&record)?;
+                        cur += record.len() as u64;
+                    }
+                    off.write_all(&cur.to_le_bytes())?;
+                }
+                if sync {
+                    blob.sync_all()?;
+                    off.sync_all()?;
+                }
+                return Ok(());
+            }
             ColumnData::SymbolStr(_) => {
                 return Err(Error::CorruptLog(
                     "uninterned symbol strings reached a staging write".into(),
@@ -661,6 +721,7 @@ impl crate::Engine {
                 ColumnData::Timestamp(v) => v.truncate(to),
                 ColumnData::Numeric8(v) => v.truncate(to),
                 ColumnData::Numeric16(v) => v.truncate(to),
+                ColumnData::NumericVar(v) => v.truncate(to),
             }
         }
     }
@@ -751,7 +812,7 @@ impl crate::Engine {
                 for (def, col) in handle.schema().iter().zip(typed.iter()) {
                     Self::append_typed_file(
                         &staging.join(&def.name),
-                        def.require_fixed_width()?,
+                        def.fixed_width().unwrap_or(0),
                         prior_rows,
                         col,
                         false,
@@ -771,7 +832,7 @@ impl crate::Engine {
                     // file. No per-chunk fsync needed.
                     Self::append_typed_file(
                         &part_root.join(partition::seg_file_name(txid, &def.name)),
-                        def.require_fixed_width()?,
+                        def.fixed_width().unwrap_or(0),
                         prior_rows,
                         col,
                         false,
@@ -1001,9 +1062,22 @@ impl crate::Engine {
             };
             let storage = partition::resolve_storage_dir(&part_root);
             for def in handle.schema() {
-                let want = end.saturating_mul(def.require_fixed_width()? as u64);
-                if !std::fs::metadata(storage.join(&def.name)).is_ok_and(|m| m.len() >= want) {
+                let file = storage.join(&def.name);
+                let want = if def.is_variable_numeric() {
+                    // Offsets carry rows+1 entries (design §5.4).
+                    end.saturating_add(1).saturating_mul(8)
+                } else {
+                    end.saturating_mul(def.require_fixed_width()? as u64)
+                };
+                if !std::fs::metadata(&file).is_ok_and(|m| m.len() >= want) {
                     return Ok(false);
+                }
+                if def.is_variable_numeric() {
+                    let blob =
+                        PathBuf::from(crate::types::var_blob_file_name(&file.to_string_lossy()));
+                    if !blob.exists() {
+                        return Ok(false);
+                    }
                 }
             }
             if part.row_count == 0 || (handle.row_count_for_date(part.date)? as u64) < end {
@@ -1299,11 +1373,26 @@ impl crate::Engine {
                             })?;
                         for def in handle.schema() {
                             let seg = part_root.join(partition::seg_file_name(txid, &def.name));
-                            let want = part
-                                .row_count
-                                .saturating_mul(def.require_fixed_width()? as u64);
+                            let want = if def.is_variable_numeric() {
+                                part.row_count.saturating_add(1).saturating_mul(8)
+                            } else {
+                                part.row_count
+                                    .saturating_mul(def.require_fixed_width()? as u64)
+                            };
                             match std::fs::metadata(&seg) {
-                                Ok(m) if m.len() == want => {}
+                                Ok(m) if m.len() == want => {
+                                    if def.is_variable_numeric() {
+                                        let blob = PathBuf::from(crate::types::var_blob_file_name(
+                                            &seg.to_string_lossy(),
+                                        ));
+                                        if !blob.exists() {
+                                            return Err(Error::CorruptColumnFile(format!(
+                                                "TxCommit tx {txid} segment {} missing var blob",
+                                                seg.display()
+                                            )));
+                                        }
+                                    }
+                                }
                                 Ok(m) => {
                                     return Err(Error::CorruptColumnFile(format!(
                                     "TxCommit tx {txid} segment {} has {} bytes, expected {want}",
@@ -1324,10 +1413,12 @@ impl crate::Engine {
                                     let live_len = std::fs::metadata(storage.join(&def.name))
                                         .map(|m| m.len())
                                         .unwrap_or(0);
-                                    let merged_end = part
-                                        .start_row
-                                        .saturating_add(part.row_count)
-                                        .saturating_mul(def.require_fixed_width()? as u64);
+                                    let end_row = part.start_row.saturating_add(part.row_count);
+                                    let merged_end = if def.is_variable_numeric() {
+                                        end_row.saturating_add(1).saturating_mul(8)
+                                    } else {
+                                        end_row.saturating_mul(def.require_fixed_width()? as u64)
+                                    };
                                     if live_len != want && live_len != merged_end {
                                         return Err(Error::CorruptColumnFile(format!(
                                             "TxCommit tx {txid} segment {} missing: {e}",
@@ -2332,6 +2423,78 @@ mod tests {
             "abort after standalone seal must keep exactly the pre-TX rows \
              (bug: sealed-prefix truncation keeps TX tail 201..=203 \
              and drops pre-TX AAA rows)"
+        );
+    }
+
+    fn tx_test_var_engine(dir: &Path) -> Arc<crate::Engine> {
+        let engine = Arc::new(crate::Engine::open(dir).expect("engine"));
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, n NUMERIC)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 ('2026-12-11 10:00:00', 'AAPL', 1), \
+                 ('2026-12-11 10:00:01', 'MSFT', 2)",
+            )
+            .expect("seed");
+        engine
+    }
+
+    /// A TX abort must cut back BOTH files of a variable numeric
+    /// column: no offsets or blob residue from the invisible tail may
+    /// survive (design §5.4, task N6 proving test).
+    #[test]
+    fn tx_abort_truncates_numeric_var_pair() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = tx_test_var_engine(&root);
+        let date = Date::new(2026, 12, 11).expect("date");
+        let part_root = root.join(date.to_string()).join("trades");
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        let offsets_path = storage.join("n");
+        let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+            &offsets_path.to_string_lossy(),
+        ));
+        let committed_offsets = std::fs::read(&offsets_path).expect("committed offsets");
+        let committed_blob = std::fs::read(&blob_path).expect("committed blob");
+
+        engine.tx_begin_local(7120, "trades", 1).expect("begin");
+        let chunk = TxPartitionChunk {
+            date,
+            placement: TxPlacement::InPlace,
+            start_row: 2,
+            columns: vec![
+                ColumnData::Timestamp((0..2).map(|i| 1_765_440_000_000_000_000 + i).collect()),
+                ColumnData::SymbolStr(vec![Some("NVDA".to_string()); 2]),
+                ColumnData::NumericVar(vec![Some(crate::Decimal::from_i64(99)); 2]),
+            ],
+        };
+        engine
+            .tx_land_local_chunk(7120, 0, &[chunk])
+            .expect("land var tail");
+        let handle = engine.lookup_table("trades").expect("handle");
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            4,
+            "invisible var tail is physically present before abort"
+        );
+
+        engine.tx_abort_local(7120).expect("abort");
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            2,
+            "abort restores the committed row count"
+        );
+        assert_eq!(
+            std::fs::read(&offsets_path).expect("offsets after abort"),
+            committed_offsets,
+            "no offsets residue"
+        );
+        assert_eq!(
+            std::fs::read(&blob_path).expect("blob after abort"),
+            committed_blob,
+            "no blob residue"
         );
     }
 }

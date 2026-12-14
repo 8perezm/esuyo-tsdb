@@ -208,6 +208,11 @@ pub fn create_snapshot(
         .root()
         .ok_or_else(|| Error::Repl("snapshots require an on-disk engine".into()))?
         .to_path_buf();
+    // Drain pipelined INSERTs first: the snapshot copies at
+    // `applied_seq`, and an appended-but-unapplied record must not
+    // sit ahead of that point (its rows would be neither in the
+    // files at their visible counts nor skipped by replay).
+    let _barrier = state.pipeline_barrier_begin()?;
     let _wlock = engine.repl_write_lock().lock();
     let _gate = state.snapshot_gate_write();
     // Blocked-seq manifest (design §5.4 / A3): while a COPY
@@ -270,10 +275,32 @@ pub fn create_snapshot(
                     .collect::<Vec<_>>()
                     .join("/");
                 for def in handle.schema() {
-                    trunc_limits.insert(
-                        format!("{storage_rel_s}/{}", def.name),
-                        visible * def.require_fixed_width()? as u64,
-                    );
+                    let offsets_rel = format!("{storage_rel_s}/{}", def.name);
+                    if def.is_variable_numeric() {
+                        // A variable tier file pair: offsets hold
+                        // `rows + 1` entries (not `rows × width`), and
+                        // the committed blob prefix ends at
+                        // `offsets[visible]`. Truncating either file
+                        // with the fixed-width rule loses values.
+                        trunc_limits.insert(
+                            offsets_rel.clone(),
+                            visible.saturating_add(1).saturating_mul(8),
+                        );
+                        let blob_rel = crate::types::var_blob_file_name(&offsets_rel);
+                        let blob_limit = if visible == 0 && !root.join(&offsets_rel).exists() {
+                            0
+                        } else {
+                            crate::partition::var_blob_len_at(
+                                &root.join(&offsets_rel),
+                                &root.join(&blob_rel),
+                                visible,
+                            )?
+                        };
+                        trunc_limits.insert(blob_rel, blob_limit);
+                    } else {
+                        trunc_limits
+                            .insert(offsets_rel, visible * def.require_fixed_width()? as u64);
+                    }
                 }
             }
         }
@@ -712,6 +739,7 @@ pub fn install_snapshot(
     // swap (F-03 secondary): receiver files are fsynced
     // individually, but their sub-directories were not.
     sync_incoming_dirs(incoming_dir)?;
+    let _barrier = state.pipeline_barrier_begin()?;
     let _wlock = engine.repl_write_lock().lock();
     // Failure handling: everything after the engine is closed must
     // leave it usable. Every failure path below rolls back to the

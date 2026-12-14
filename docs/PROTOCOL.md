@@ -34,6 +34,7 @@ ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
 | `--statement-timeout-ms <n>` | `0` (off) | best effort (see deviations) |
 | `--max-message-bytes <n>` | `16777216` (16 MiB) | handler-level query/parse size cap (`54000` on excess) |
 | `--copy-chunk-rows <n>` | `100000` | rows per COPY chunk (see COPY commit semantics below) |
+| `--result-memory-limit-bytes <n>` | `0` (off) | rejects a materialised result over the limit with `53200` *after* building it (does not bound memory); `SET esuyo_result_memory_limit` overrides per session |
 | `--log-queries` | off | one stderr line per statement (for capturing real-client SQL, e.g. what `psql -E` sends for a meta-command) |
 | `--metrics-listen <addr\|off>` | `off` | HTTP `/health`/`/ready`/`/metrics` listen address (see `docs/OPERATIONS.md`) |
 | `--metrics-allow-non-loopback` | off | explicit opt-in for a non-loopback `--metrics-listen` address |
@@ -55,8 +56,10 @@ answered `N` (no TLS — see deviations).
   `EmptyQueryResponse` for empty queries; errors carry SQLSTATEs
   (syntax `42601`, undefined table `42P01`, undefined column `42703`,
   division by zero `22012`, overflow `22003`, type mismatch `42804`,
-  unsupported `0A000`, internal `XX000`, …) and the connection stays
-  usable afterwards.
+  unsupported `0A000`, read-only replica `25006`, outcome unknown /
+  schema changed `40001`, cancel `57014`, disk full (`ENOSPC`/`EDQUOT`)
+  `53100`, result-memory limit `53200`, internal `XX000`, …) and the
+  connection stays usable afterwards.
 - Extended protocol: Parse/Bind/Describe (statement and portal)/
   Execute/Close/Sync/Flush, named and unnamed statements, portal
   suspension honoured (`max_rows`), and errors discard pending input
@@ -64,9 +67,11 @@ answered `N` (no TLS — see deviations).
   RowDescription from a plan-only engine prepare and never executes.
 - Parameters `$1..$n` are substituted as typed AST literal nodes
   (never string concatenation). Text and binary formats are accepted
-  for int2/int4/int8, float4/float8, bool, text/varchar and
-  timestamp/timestamptz; OID 0 (unspecified) parameters are inferred
-  from their text (integer → float → bool → timestamp → text).
+  for int2/int4/int8, float4/float8, numeric (OID 1700), bool,
+  text/varchar and timestamp/timestamptz; OID 0 (unspecified)
+  parameters are inferred from their text (integer → numeric for
+  decimal-point/exponent text → bool → timestamp → text). Explicitly
+  typed float4/float8/numeric parameters keep their own decoders.
 - Session statements answered in the server layer: `SET` (any parameter;
   known ones are remembered per connection), `RESET`, `SHOW <param>`
   (unknown parameter → `42704`), `SHOW ALL`, `DISCARD ALL`,
@@ -102,10 +107,16 @@ answered `N` (no TLS — see deviations).
   the engine checks a per-statement token at chunk granularity, so
   the blocking thread stops promptly, the client gets `57014`, and
   the connection stays usable (see deviations).
+- Bounded-memory streaming: simple single-table `SELECT`s over disk
+  tables and `COPY ... TO STDOUT` push encoded rows through a bounded
+  channel to pgwire; a slow reader applies backpressure without any
+  catalog/publish lock held by the producer, and cancel/timeout still
+  end a stalled stream. Queries that must materialise (sorts,
+  aggregates, derived tables) and in-memory tables use the ordinary
+  buffered engine path. Both protocols get byte-identical wire results.
 - Robustness: startup slow-loris timeout (30s), connection limit with
-  `53300`, idle timeout, message-size cap, streamed result encoding,
-  and a fuzz test (200 abrupt garbage/truncated connections) proving
-  the server keeps serving.
+  `53300`, idle timeout, message-size cap, and a fuzz test (200 abrupt
+  garbage/truncated connections) proving the server keeps serving.
 
 ### Type mapping
 
@@ -357,7 +368,9 @@ the fixture set.
 - A zero-row `COPY … TO STDOUT` with header/binary framing can
   report a tag count off by one (pgwire counts the CopyData
   framing messages).
-- **No LISTEN/NOTIFY, DECLARE/cursors**: `0A000`.
+- **No LISTEN/NOTIFY, DECLARE/cursors**: `0A000`. `DELETE ... RETURNING`
+  and sequence calls (`nextval`/`setval`) in a `FROM`-producing query
+  are also `0A000`; `INSERT ... RETURNING` is supported.
 - **Transactions are fake (autocommit underneath)**: writes apply
   immediately; `ROLLBACK` does not undo them (a WARNING notice is sent
   when rolling back after a write in the transaction, and the

@@ -1528,6 +1528,11 @@ pub fn apply_function_scalar(
                 .map(Value::Long)
                 .ok_or_else(|| overflow_err("abs of the minimum long overflowed")),
             ScalarRef::Float(f) => Ok(float_value(f.abs())),
+            // N5: decimal literals arrive as `ScalarRef::Decimal`; PG's
+            // `abs(numeric)` returns numeric, so keep the exact value.
+            s if scalar_is_decimal_family(s) => {
+                Ok(Value::Numeric(scalar_decimal_required(s)?.abs()))
+            }
             other => Err(Error::TypeError(format!(
                 "abs requires a numeric argument, got {}",
                 scalar_kind(other)
@@ -1558,6 +1563,11 @@ pub fn apply_function_scalar(
                 // `float_to_i64_round`; the long path below keeps
                 // ties-away-from-zero like PG `round(numeric, ...)`.
                 Ok(float_value((xf * factor).round_ties_even() / factor))
+            } else if matches!(ty, SqlType::Numeric(_)) || scalar_is_decimal_family(x) {
+                // PG `round(numeric[, s])` rounds half away from zero.
+                let d = scalar_decimal_required(x)?;
+                let scale = digits.clamp(-1000, 1000) as i32;
+                Ok(Value::Numeric(d.round(scale)))
             } else {
                 let xi = scalar_as_i64(x)
                     .ok_or_else(|| Error::TypeError("round requires a long argument".into()))?;
@@ -1587,6 +1597,26 @@ pub fn apply_function_scalar(
                 } else {
                     xf.ceil()
                 }))
+            } else if matches!(ty, SqlType::Numeric(_)) || scalar_is_decimal_family(x) {
+                // PG `floor(numeric)`/`ceil(numeric)` return numeric.
+                // Truncating toward zero then adjust by one for the
+                // non-integral negative case (toward -inf / +inf).
+                let d = scalar_decimal_required(x)?;
+                let t = d.trunc(0);
+                let inexact = d != t;
+                let one = Decimal::from_i64(1);
+                let r = if name == "floor" {
+                    if d.is_negative() && inexact {
+                        t.sub(&one)?
+                    } else {
+                        t
+                    }
+                } else if !d.is_negative() && inexact {
+                    t.add(&one)?
+                } else {
+                    t
+                };
+                Ok(Value::Numeric(r))
             } else {
                 match scalar_as_i64(x) {
                     Some(v) => Ok(Value::Long(v)),
@@ -2193,6 +2223,22 @@ pub fn apply_function_scalar(
                 } else {
                     0.0
                 })),
+                // PG `sign(numeric)` returns numeric (§8.2 consequence:
+                // decimal literals now reach this function as numeric).
+                s if scalar_is_decimal_family(s) => {
+                    let d = scalar_decimal_required(s)?;
+                    if d.is_nan() {
+                        return Ok(Value::Numeric(Decimal::nan()));
+                    }
+                    let sign = if d.is_zero() {
+                        0
+                    } else if d.is_negative() {
+                        -1
+                    } else {
+                        1
+                    };
+                    Ok(Value::Numeric(Decimal::from_i64(sign)))
+                }
                 other => Err(Error::TypeError(format!(
                     "sign requires a numeric argument, got {}",
                     scalar_kind(other)
@@ -2220,6 +2266,10 @@ pub fn apply_function_scalar(
                 let d = digits.clamp(-30, 30) as i32;
                 let factor = 10f64.powi(d);
                 Ok(float_value((xf * factor).trunc() / factor))
+            } else if matches!(ty, SqlType::Numeric(_)) || scalar_is_decimal_family(x) {
+                let d = scalar_decimal_required(x)?;
+                let scale = digits.clamp(-1000, 1000) as i32;
+                Ok(Value::Numeric(d.trunc(scale)))
             } else {
                 let xi = scalar_as_i64(x)
                     .ok_or_else(|| Error::TypeError("trunc requires a long argument".into()))?;
@@ -2418,6 +2468,21 @@ pub fn like_match(value: &str, pattern: &str, case_insensitive: bool) -> bool {
 // Vectors over a chunk, and chunk views
 // ---------------------------------------------------------------------------
 
+/// Decode every row of a variable numeric offset-pair slice into an
+/// owned decimal. Equal consecutive offsets mark NULL (design §5.4).
+fn decode_numeric_var(offsets: &[u64], blob: &[u8]) -> Vec<Option<Decimal>> {
+    offsets
+        .windows(2)
+        .map(|w| {
+            if w[0] == w[1] {
+                None
+            } else {
+                Decimal::from_var_blob(blob.get(w[0] as usize..w[1] as usize).unwrap_or(&[])).ok()
+            }
+        })
+        .collect()
+}
+
 /// A typed column vector over one chunk. Borrowed variants reference the
 /// partition's storage slices directly (zero-copy); owned variants are
 /// intermediate results. `Const` broadcasts one value over the chunk.
@@ -2468,6 +2533,15 @@ pub enum Vector<'a> {
     NumericVec(Vec<Option<Decimal>>),
     /// Exact decimal values borrowed from a materialised relation.
     NumericOptSlice(&'a [Option<Decimal>]),
+    /// Variable-tier numeric values from the offset-pair blob. Each
+    /// record is decoded on first access and cached in `decoded` so
+    /// `get_scalar` can borrow it as `ScalarRef::Decimal` (design
+    /// §5.4, the documented slow path).
+    NumericVar {
+        offsets: &'a [u64],
+        blob: &'a [u8],
+        decoded: std::sync::OnceLock<Vec<Option<Decimal>>>,
+    },
 }
 
 impl<'a> Vector<'a> {
@@ -2568,6 +2642,17 @@ impl<'a> Vector<'a> {
                 Some(Some(d)) => ScalarRef::Decimal(d),
                 _ => ScalarRef::Null,
             },
+            Vector::NumericVar {
+                offsets,
+                blob,
+                decoded,
+            } => {
+                let values = decoded.get_or_init(|| decode_numeric_var(offsets, blob));
+                match values.get(i) {
+                    Some(Some(d)) => ScalarRef::Decimal(d),
+                    _ => ScalarRef::Null,
+                }
+            }
         }
     }
 
@@ -2660,6 +2745,11 @@ impl<'a> ChunkView<'a> {
                 coeff,
                 scale: *scale,
             },
+            ChunkCol::Storage(ColumnSlice::NumericVar { offsets, blob }) => Vector::NumericVar {
+                offsets,
+                blob,
+                decoded: std::sync::OnceLock::new(),
+            },
             ChunkCol::BoolOpt(v) => Vector::BoolOptSlice(v),
             ChunkCol::Text(v) => Vector::TextSlice(v),
             ChunkCol::Numeric(v) => Vector::NumericOptSlice(v),
@@ -2693,6 +2783,16 @@ pub fn sub_slice<'a>(slice: ColumnSlice<'a>, range: Range<usize>) -> ColumnSlice
             coeff: clamp(coeff, &range),
             scale,
         },
+        ColumnSlice::NumericVar { offsets, blob } => {
+            // Offsets are absolute into `blob`, so keep the whole blob
+            // and sub-slice only the offset boundary list (rows + 1).
+            let start = range.start.min(offsets.len().saturating_sub(1));
+            let end = range.end.min(offsets.len().saturating_sub(1)).max(start);
+            ColumnSlice::NumericVar {
+                offsets: &offsets[start..=end],
+                blob,
+            }
+        }
     }
 }
 
@@ -3006,6 +3106,15 @@ pub(crate) fn vector_decimal_at(v: &Vector<'_>, i: usize) -> Option<Decimal> {
             .and_then(|c| (*c != NUMERIC16_NULL).then(|| Decimal::from_coeff16(*c, *scale))),
         Vector::NumericVec(v) => v.get(i).cloned().flatten(),
         Vector::NumericOptSlice(v) => v.get(i).cloned().flatten(),
+        Vector::NumericVar {
+            offsets,
+            blob,
+            decoded,
+        } => decoded
+            .get_or_init(|| decode_numeric_var(offsets, blob))
+            .get(i)
+            .cloned()
+            .flatten(),
         Vector::LongSlice(s) => s
             .get(i)
             .and_then(|x| (*x != LONG_NULL).then(|| Decimal::from_i64(*x))),
@@ -3043,6 +3152,7 @@ pub(crate) fn vector_decimal_capable(v: &Vector<'_>) -> bool {
         | Vector::Numeric16Slice { .. }
         | Vector::NumericVec(_)
         | Vector::NumericOptSlice(_)
+        | Vector::NumericVar { .. }
         | Vector::LongSlice(_)
         | Vector::ShortSlice(_)
         | Vector::IntSlice(_)
@@ -4064,6 +4174,10 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
         }
         Vector::NumericVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::NumericOptSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::NumericVar { offsets, blob, .. } => decode_numeric_var(offsets, blob)
+            .iter()
+            .map(|o| hit(o.is_none()))
+            .collect(),
     }
 }
 
