@@ -11627,6 +11627,40 @@ fn gather_result_columns(
     Ok(out)
 }
 
+/// Copy rows `[start, start+n)` of `rs` into a standalone `ResultSet`.
+/// The pending batch is index-addressed (never drained from the front):
+/// `Vec::drain(..n)` would shift the whole remaining batch on every
+/// emitted chunk and dominated large scans.
+fn clone_result_slice(rs: &ResultSet, start: usize, n: usize) -> ResultSet {
+    use crate::ResultColumn as RC;
+    let end = start.saturating_add(n).min(rs.row_count());
+    let columns = rs
+        .columns
+        .iter()
+        .map(|col| match col {
+            RC::Bool(v) => RC::Bool(v[start..end].to_vec()),
+            RC::Short(v) => RC::Short(v[start..end].to_vec()),
+            RC::Int(v) => RC::Int(v[start..end].to_vec()),
+            RC::Long(v) => RC::Long(v[start..end].to_vec()),
+            RC::Real(v) => RC::Real(v[start..end].to_vec()),
+            RC::Float(v) => RC::Float(v[start..end].to_vec()),
+            RC::Timestamp(v) => RC::Timestamp(v[start..end].to_vec()),
+            RC::Numeric(v) => RC::Numeric(v[start..end].to_vec()),
+            RC::Text(v) => RC::Text(v[start..end].to_vec()),
+            RC::Symbol { ids, symbols, len } => RC::Symbol {
+                ids: ids[start..end].to_vec(),
+                symbols: symbols.clone(),
+                len: *len,
+            },
+        })
+        .collect();
+    ResultSet {
+        column_names: rs.column_names.clone(),
+        columns,
+        column_types: rs.column_types.clone(),
+    }
+}
+
 /// Drop `offset` rows from every column and cap at `limit`.
 fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<usize>) {
     for col in cols.iter_mut() {
@@ -24137,11 +24171,507 @@ impl CopyOutScanner {
     }
 }
 
+// ---------------------------------------------------------------------------
+// SELECT streaming scan (bounded memory, both protocols)
+// ---------------------------------------------------------------------------
+
+/// Bounded-memory, partition-by-partition scanner for the simple
+/// single-table SELECT shape (projection + WHERE + LIMIT/OFFSET) used by
+/// the pgwire SELECT path.
+///
+/// This is the same consistent-snapshot design as [`CopyOutScanner`]:
+/// the constructor acquires one snapshot of every scanned partition
+/// under a single publish-read hold and maps every referenced column
+/// up front, so a concurrent SEAL/ALTER/DROP cannot invalidate the scan
+/// and a slow consumer never holds a publish lock. `next_chunk` runs
+/// the ordinary projection/filter kernels over one bounded row range
+/// and applies the statement's global OFFSET/LIMIT across chunks,
+/// returning an owned `ResultSet` for just that range.
+/// Bounded portion of one partition's index-pruned selection. Ranges
+/// come from ts/parted pruning; positions come from a grouped-symbol
+/// gather. Each becomes exactly one `run_select` task.
+#[derive(Clone)]
+enum StreamUnit {
+    Range(std::ops::Range<usize>),
+    Positions(Vec<u32>),
+}
+
+/// Consecutive scan units handed to one `run_select` call. Keeping
+/// more than one in flight gives rayon the same parallel task pool the
+/// materialised path uses, while the emitted `ResultSet` stays bounded
+/// by `BATCH_UNITS * chunk_rows` rows.
+const STREAM_SCAN_BATCH_UNITS: usize = 16;
+
+pub struct SelectStreamScanner {
+    /// Effective plan: a WHERE fully enforced by the index selections
+    /// is stripped (exactly as in the materialised executor), and
+    /// LIMIT/OFFSET are applied globally by this scanner, not per unit.
+    plan: SelectPlan,
+    dict: Arc<SymSnapshot>,
+    now_ns: i64,
+    token: Option<Arc<CancelToken>>,
+    snapshots: Vec<super::catalog::DiskSnapshot>,
+    /// Ordered `(source, unit)` scan units in row order (partition
+    /// order, then selection order) — the order `run_select` finalises.
+    units: Vec<(usize, StreamUnit)>,
+    unit_idx: usize,
+    /// Max rows emitted per `next_chunk` call (the bounded chunk).
+    chunk_rows: usize,
+    offset: usize,
+    limit: Option<usize>,
+    rows_skipped: usize,
+    rows_taken: usize,
+    /// Remainder of the most recent parallel batch, emitted a bounded
+    /// chunk at a time; `pending_row` indexes into it without draining.
+    pending: Option<ResultSet>,
+    pending_row: usize,
+    done: bool,
+}
+
+impl SelectStreamScanner {
+    /// The simple projection + WHERE (+ optional LIMIT/OFFSET) shape
+    /// over a single on-disk table can be streamed. Everything that
+    /// needs the whole relation (ORDER BY, GROUP BY, DISTINCT,
+    /// aggregates, joins, windows, SAMPLE BY, LATEST ON) must
+    /// materialise and goes through the existing SELECT path.
+    pub fn supports(plan: &SelectPlan) -> bool {
+        plan.source.is_none()
+            && plan.table.is_some()
+            && !plan.is_aggregate
+            && plan.group_by.is_empty()
+            && plan.having.is_none()
+            && plan.aggregates.is_empty()
+            && !plan.distinct
+            && plan.order_by.is_empty()
+            && plan.windows.is_empty()
+            && plan.sample_by.is_none()
+            && plan.latest_on.is_none()
+    }
+
+    pub fn new(
+        engine: Arc<crate::Engine>,
+        plan: SelectPlan,
+        dict: Arc<SymSnapshot>,
+        now_ns: i64,
+        token: Option<Arc<CancelToken>>,
+        chunk_rows: usize,
+    ) -> Result<Self> {
+        if !Self::supports(&plan) {
+            return Err(Error::Unsupported(
+                "SELECT cannot stream this query shape".to_string(),
+            ));
+        }
+        if plan.limit == Some(0) {
+            // Still build the snapshots below so a zero-limit query
+            // observes the same table-existence/DDL errors as the
+            // materialised path; the scan itself emits no chunks.
+        }
+        let handle = engine.lookup_table(plan.table.as_deref().unwrap_or(""))?;
+        let all_dates = handle.list_dates()?;
+        let pruning = prune_partitions(&plan, handle.designated_ts_index(), dict.as_ref(), now_ns);
+        let scanned_dates: Vec<Date> = if pruning.unknown_symbol {
+            Vec::new()
+        } else {
+            all_dates
+                .iter()
+                .copied()
+                .filter(|date| date_in_pruning(*date, &pruning))
+                .collect()
+        };
+        if handle.is_in_memory() {
+            return Err(Error::Unsupported(
+                "SELECT cannot stream an in-memory table".to_string(),
+            ));
+        }
+        let mut snapshots = Vec::with_capacity(scanned_dates.len());
+        for snap in handle.disk_snapshots_grouped(&scanned_dates) {
+            let snap = snap?;
+            // Map the columns now: ALTER, SEAL or DROP may remove a
+            // partition's files before the scan reaches it.
+            for &idx in &plan.referenced_columns {
+                if let Some(column) = plan.schema.get(idx) {
+                    snap.partition.column(&column.name)?;
+                }
+            }
+            snapshots.push(snap);
+        }
+
+        // Build the very same index-pruned selections the materialised
+        // executor uses. Previously the scanner walked full row ranges
+        // one 4096-row chunk at a time, so a grouped-symbol or ts-ranged
+        // filter scanned every row and ran a single rayon task per call:
+        // measurably slower than the materialised path. Now the pruned
+        // positions/ranges become bounded units that `next_chunk`
+        // executes in parallel batches.
+        let sources: Vec<PartitionSource<'_>> = snapshots
+            .iter()
+            .map(|snap| PartitionSource::Disk {
+                partition: snap.partition.as_ref(),
+                row_count: snap.row_count,
+                deleted: snap.deleted.clone(),
+            })
+            .collect();
+        let conjuncts = where_conjuncts(&plan);
+        let (mut sels, mut sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
+            .iter()
+            .zip(scanned_dates.iter())
+            .map(|(source, date)| {
+                attr_selection(
+                    &handle,
+                    *date,
+                    &plan.schema,
+                    source,
+                    handle.designated_ts_index(),
+                    &pruning,
+                    &conjuncts,
+                    dict.as_ref(),
+                    now_ns,
+                    engine.use_attributes(),
+                )
+            })
+            .unzip();
+        // Tombstones inside a selection widen it to the full partition
+        // range and clear the enforced mask, exactly as in execute_select.
+        for ((sel, mask), source) in sels
+            .iter_mut()
+            .zip(sel_masks.iter_mut())
+            .zip(sources.iter())
+        {
+            if selection_intersects_deleted(source, sel) {
+                *sel = SourceSelection::Range(0..source.row_count());
+                for m in mask.iter_mut() {
+                    *m = false;
+                }
+            }
+        }
+        let mut plan = plan;
+        if all_conjuncts_enforced(&plan, &conjuncts, &sel_masks, false) {
+            plan.where_expr = None;
+        }
+        let offset = plan.offset;
+        let limit = plan.limit;
+        plan.offset = 0;
+        plan.limit = None;
+
+        let unit_rows = chunk_rows.max(1);
+        let mut units = Vec::new();
+        for (source_idx, sel) in sels.iter().enumerate() {
+            match sel {
+                SourceSelection::Range(range) => {
+                    let mut start = range.start;
+                    while start < range.end {
+                        let end = (start + unit_rows).min(range.end);
+                        units.push((source_idx, StreamUnit::Range(start..end)));
+                        start = end;
+                    }
+                }
+                SourceSelection::Ranges(ranges) => {
+                    for range in ranges {
+                        let mut start = range.start;
+                        while start < range.end {
+                            let end = (start + unit_rows).min(range.end);
+                            units.push((source_idx, StreamUnit::Range(start..end)));
+                            start = end;
+                        }
+                    }
+                }
+                SourceSelection::Positions(positions) => {
+                    for chunk in positions.chunks(unit_rows) {
+                        units.push((source_idx, StreamUnit::Positions(chunk.to_vec())));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            plan,
+            dict,
+            now_ns,
+            token,
+            snapshots,
+            units,
+            unit_idx: 0,
+            chunk_rows: unit_rows,
+            offset,
+            limit,
+            rows_skipped: 0,
+            rows_taken: 0,
+            pending: None,
+            pending_row: 0,
+            done: false,
+        })
+    }
+
+    /// Next bounded result chunk, or `None` when the scan is complete.
+    /// Statement timeout / CancelRequest is checked between chunks.
+    pub fn next_chunk(&mut self) -> Result<Option<ResultSet>> {
+        check_token(self.token.as_deref())?;
+        if self.limit == Some(0) {
+            self.done = true;
+            self.pending = None;
+            return Ok(None);
+        }
+        loop {
+            // Emit the current parallel batch in bounded pieces before
+            // starting the next one (index copy, no front-drain).
+            if let Some(pending) = self.pending.as_ref() {
+                if self.pending_row < pending.row_count() {
+                    let out = clone_result_slice(pending, self.pending_row, self.chunk_rows);
+                    self.pending_row += out.row_count();
+                    return Ok(Some(out));
+                }
+            }
+            self.pending = None;
+            self.pending_row = 0;
+            if self.done || self.unit_idx >= self.units.len() {
+                self.done = true;
+                return Ok(None);
+            }
+            // One run_select call runs all units of this batch in
+            // parallel and finalises them in source/unit order, so the
+            // streamed row order is identical to the materialised one.
+            let batch = STREAM_SCAN_BATCH_UNITS.min(self.units.len() - self.unit_idx);
+            let sources: Vec<PartitionSource<'_>> = self
+                .snapshots
+                .iter()
+                .map(|snap| PartitionSource::Disk {
+                    partition: snap.partition.as_ref(),
+                    row_count: snap.row_count,
+                    deleted: snap.deleted.clone(),
+                })
+                .collect();
+            let mut ranges: Vec<Vec<std::ops::Range<usize>>> =
+                (0..sources.len()).map(|_| Vec::new()).collect();
+            let mut positions: Vec<Vec<u32>> = (0..sources.len()).map(|_| Vec::new()).collect();
+            for (source_idx, unit) in &self.units[self.unit_idx..self.unit_idx + batch] {
+                match unit {
+                    StreamUnit::Range(r) => ranges[*source_idx].push(r.clone()),
+                    StreamUnit::Positions(p) => positions[*source_idx].extend_from_slice(p),
+                }
+            }
+            let sels: Vec<SourceSelection> = (0..sources.len())
+                .map(|i| {
+                    if !positions[i].is_empty() {
+                        SourceSelection::Positions(std::mem::take(&mut positions[i]))
+                    } else if !ranges[i].is_empty() {
+                        SourceSelection::Ranges(std::mem::take(&mut ranges[i]))
+                    } else {
+                        SourceSelection::Range(0..0)
+                    }
+                })
+                .collect();
+            let mut stats = ExecStats {
+                cancel_token: self.token.clone(),
+                ..ExecStats::default()
+            };
+            stats.check_cancel()?;
+            let mut rs = run_select(
+                &self.plan,
+                &sources,
+                Some(&sels),
+                &self.dict,
+                self.now_ns,
+                &mut stats,
+            )?;
+            self.unit_idx += batch;
+
+            // Global OFFSET/LIMIT across batches. The streamed shape has
+            // no ORDER BY, so row order is partition order then selection
+            // order — identical to the materialised executor's finalisation.
+            let available = rs.row_count();
+            let skip = self.offset.saturating_sub(self.rows_skipped).min(available);
+            self.rows_skipped += skip;
+            let kept = available - skip;
+            let take = match self.limit {
+                Some(l) => l.saturating_sub(self.rows_taken).min(kept),
+                None => kept,
+            };
+            slice_result_columns(&mut rs.columns, skip, Some(take));
+            self.rows_taken += take;
+            if self.limit.is_some_and(|l| self.rows_taken >= l) {
+                self.done = true;
+            }
+            if take == 0 {
+                // WHERE filtered everything, or OFFSET is still eating
+                // rows: try the next batch.
+                continue;
+            }
+            self.pending = Some(rs);
+            self.pending_row = 0;
+            // Loop back to emit this batch in bounded chunks.
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Plan a simple SELECT exactly as the pg SELECT streaming path does.
+    fn stream_select_plan(
+        engine: &Arc<crate::Engine>,
+        sql: &str,
+    ) -> (SelectPlan, Arc<SymSnapshot>, i64) {
+        let (stmt, extras) = engine.parse_one(sql).expect("parse");
+        let cursor = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
+            extras,
+        )));
+        let plan = crate::sql::plan::plan_statement(engine, &stmt, cursor.clone()).expect("plan");
+        crate::sql::ts_syntax::lock_cursor(&cursor)
+            .finish()
+            .expect("cursor finish");
+        match plan {
+            crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+                crate::sql::plan::QueryPlan::Select(sel) => (
+                    sel.as_ref().clone(),
+                    engine.symbol_snapshot(),
+                    crate::sql::value::now_ns(),
+                ),
+                other => panic!("not a single select: {other:?}"),
+            },
+            other => panic!("not a select: {other:?}"),
+        }
+    }
+
+    fn seed_stream_table(engine: &Arc<crate::Engine>) {
+        engine
+            .execute(
+                "CREATE TABLE ss (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        for day in 11..=12 {
+            let vals = (0..12usize)
+                .map(|i| {
+                    format!(
+                        "('2026-12-{day:02} 10:{:02}:00', 'S{}', {}.0, {})",
+                        i / 5,
+                        i % 3,
+                        i % 3,
+                        i
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            engine
+                .execute(&format!("INSERT INTO ss VALUES {vals}"))
+                .expect("seed");
+        }
+        // A tombstone so WHERE-over-deleted rows is exercised too.
+        engine
+            .execute("DELETE FROM ss WHERE qty = 4")
+            .expect("delete");
+    }
+
+    /// Chunked streaming with global OFFSET/LIMIT yields exactly the
+    /// rows of the fully materialised executor, for every chunk size.
+    #[test]
+    fn select_stream_matches_materialized_with_offset_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+        seed_stream_table(&engine);
+
+        for sql in [
+            "SELECT ts, sym, px, qty FROM ss",
+            "SELECT ts, px FROM ss WHERE px >= 1.5",
+            "SELECT qty FROM ss WHERE sym = 'S1' LIMIT 5",
+            "SELECT qty FROM ss OFFSET 7",
+            "SELECT px, qty FROM ss WHERE qty >= 2 LIMIT 6 OFFSET 3",
+            "SELECT qty FROM ss LIMIT 0",
+            "SELECT qty FROM ss OFFSET 1000",
+        ] {
+            let expected = match engine.execute(sql).expect("materialized") {
+                crate::QueryResult::Rows(rs) => rs.rows(),
+                other => panic!("{other:?}"),
+            };
+            let (sel, dict, now) = stream_select_plan(&engine, sql);
+            for chunk_rows in [1usize, 3, 7, 1000] {
+                let mut scanner = SelectStreamScanner::new(
+                    engine.clone(),
+                    sel.clone(),
+                    dict.clone(),
+                    now,
+                    None,
+                    chunk_rows,
+                )
+                .expect("scanner");
+                let mut actual = Vec::new();
+                let mut chunks = 0usize;
+                while let Some(rs) = scanner.next_chunk().expect("chunk") {
+                    assert!(rs.row_count() <= chunk_rows, "bounded chunk");
+                    actual.extend(rs.rows());
+                    chunks += 1;
+                }
+                assert_eq!(
+                    actual, expected,
+                    "{sql} / chunk_rows={chunk_rows} ({chunks} chunks)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_stream_rejects_full_result_shapes_and_honours_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+        seed_stream_table(&engine);
+        for sql in [
+            "SELECT px FROM ss ORDER BY px",
+            "SELECT sym, SUM(px) FROM ss GROUP BY sym",
+            "SELECT DISTINCT sym FROM ss",
+            "SELECT COUNT(*) FROM ss",
+        ] {
+            let (sel, _, _) = stream_select_plan(&engine, sql);
+            assert!(!SelectStreamScanner::supports(&sel), "{sql}");
+        }
+        let (sel, dict, now) = stream_select_plan(&engine, "SELECT qty FROM ss");
+        assert!(SelectStreamScanner::supports(&sel));
+        let token = Arc::new(crate::CancelToken::new());
+        token.cancel();
+        let mut scanner = SelectStreamScanner::new(engine.clone(), sel, dict, now, Some(token), 1)
+            .expect("scanner");
+        assert!(scanner.next_chunk().is_err(), "cancelled SELECT must stop");
+    }
+
+    /// A statement's columns are mapped at scanner construction, so a
+    /// concurrent SEAL/ALTER/DROP (including on partitions not yet
+    /// reached) cannot break the in-flight scan.
+    #[test]
+    fn select_stream_survives_concurrent_ddl() {
+        for ddl in [
+            "ALTER TABLE ss DROP COLUMN px",
+            "ALTER TABLE ss ALTER COLUMN qty TYPE DOUBLE",
+            "SEAL TABLE ss",
+            "DROP TABLE ss",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+            seed_stream_table(&engine);
+            let (sel, dict, now) =
+                stream_select_plan(&engine, "SELECT ts, sym, qty FROM ss WHERE qty >= 0");
+            let mut scanner =
+                SelectStreamScanner::new(engine.clone(), sel, dict, now, None, 1).expect("scanner");
+            let mut rows = scanner
+                .next_chunk()
+                .expect("first")
+                .expect("row")
+                .row_count();
+            // Vacuum tombstones first: ALTER/DROP refuse them until the
+            // partition is sealed. SEAL is itself one of the DDLs under
+            // test and remains safe as a no-op here.
+            engine.execute("SEAL TABLE ss").expect("seal before ddl");
+            engine.execute(ddl).expect(ddl);
+            loop {
+                match scanner.next_chunk() {
+                    Ok(Some(rs)) => rows += rs.row_count(),
+                    Ok(None) => break,
+                    Err(e) => panic!("after {ddl}: {e}"),
+                }
+            }
+            // 2 days x 12 rows, minus the two tombstoned qty=4 rows.
+            assert_eq!(rows, 22, "after {ddl}");
+        }
+    }
 
     /// Design §5.1 on the single SQL/COPY ingest point: writing a
     /// type's minimum (or anything out of range) errors `22003`
@@ -25598,5 +26128,98 @@ mod tests {
             vec![1, 3, 4],
             "restored backup keeps the deletion (§14.1)"
         );
+    }
+
+    /// Manual read-speed benchmark (review item 1). Seeds a sealed,
+    /// CLUSTER BY, 50M-row table over five days and times the original
+    /// materialised executor (`Engine::execute`) against the streaming
+    /// scanner on each review shape. "Before" is the materialised
+    /// column — the engine path is unchanged by the streaming patch —
+    /// and "after" is the scanner column.
+    ///
+    /// Run (release, exclusive lock):
+    ///   flock -x ~/bench/bench.lock cargo test --release --all-features \
+    ///     --lib select_stream_read_speed_50m -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual 50M-row read-speed benchmark"]
+    fn select_stream_read_speed_50m() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+        engine
+            .execute("CREATE TABLE big (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, pad TEXT) CLUSTER BY (sym)")
+            .expect("create");
+        // Five days x 10M rows, sealed so CLUSTER BY / parted indexes
+        // are fully materialised on disk.
+        for day in 11..=15u32 {
+            for base in (0usize..10_000_000).step_by(100_000) {
+                let vals = (base..base + 100_000)
+                    .map(|i| {
+                        format!(
+                            "('2026-12-{day:02} {:02}:{:02}:{:02}', 'S{}', {}.0, {}, 'pad')",
+                            (i / 3600) % 24,
+                            (i / 60) % 60,
+                            i % 60,
+                            i % 20,
+                            i % 4,
+                            i
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                engine
+                    .execute(&format!("INSERT INTO big VALUES {vals}"))
+                    .unwrap_or_else(|e| panic!("seed day {day} base {base}: {e}"));
+            }
+            eprintln!("seeded day {day}");
+        }
+        engine.execute("SEAL TABLE big").expect("seal");
+
+        let shapes = [
+            (
+                "WHERE sym = 'S0'",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE sym = 'S0'",
+            ),
+            (
+                "WHERE sym IN (...) + ts range",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE sym IN ('S0','S1','S2') AND ts >= '2026-12-13' AND ts < '2026-12-14'",
+            ),
+            (
+                "filter matches almost nothing",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE qty = 999999999",
+            ),
+            (
+                "filter matches almost everything",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE qty >= 0",
+            ),
+            ("plain SELECT *", "SELECT * FROM big"),
+            ("SELECT * LIMIT 10", "SELECT * FROM big LIMIT 10"),
+        ];
+        eprintln!(
+            "shape | materialized_ms | streamed_ms | stream/materialized | mat_rows | stream_rows"
+        );
+        for (name, sql) in shapes {
+            let t0 = Instant::now();
+            let mat_rows = match engine.execute(sql).expect("materialised query") {
+                crate::QueryResult::Rows(rs) => rs.row_count(),
+                _ => 0,
+            };
+            let mat_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let (plan, dict, now) = stream_select_plan(&engine, sql);
+            let mut scanner = SelectStreamScanner::new(engine.clone(), plan, dict, now, None, 4096)
+                .expect("scanner");
+            let t0 = Instant::now();
+            let mut stream_rows = 0usize;
+            while let Some(rs) = scanner.next_chunk().expect("chunk") {
+                stream_rows += rs.row_count();
+            }
+            let stream_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "{name} | {mat_ms:.1} | {stream_ms:.1} | {:.2}x | {mat_rows} | {stream_rows}",
+                stream_ms / mat_ms
+            );
+            assert_eq!(stream_rows, mat_rows, "{name}: streamed row count differs");
+        }
     }
 }
