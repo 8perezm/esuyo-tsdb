@@ -28299,6 +28299,8 @@ fn execute_window_join(
     now_ns: i64,
     stats: &mut ExecStats,
 ) -> Result<ResultSet> {
+    let prof = exec_profile_enabled();
+    let t_prof = prof.then(std::time::Instant::now);
     let dict_ref: &SymSnapshot = dict.as_ref();
     let source = plan
         .source
@@ -28455,6 +28457,12 @@ fn execute_window_join(
 
     let left_rel = execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?;
     stats.materialised_join_rows += left_rel.len as u64;
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_entry left_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
 
     // Direct typed path (the materialised path below remains the
     // fallback for every shape it does not cover): single symbol key,
@@ -28465,16 +28473,23 @@ fn execute_window_join(
         if let Some(result) = try_window_join_direct(
             engine, plan, right, &keys, &left_rel, lwidth, &right_out, dict_ref, stats,
         ) {
-            let agg_results = result?;
-            return finish_window_join(
+            let agg_store = result?;
+            let finished = finish_window_join(
                 plan,
                 &left_rel,
                 lwidth,
-                &agg_results,
+                &|i| agg_store.row(i),
                 dict_ref,
                 now_ns,
                 stats,
             );
+            if let Some(t) = t_prof {
+                eprintln!(
+                    "[exec-profile] wj_entry total_ms={:.1}",
+                    t.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            return finished;
         }
     }
 
@@ -28692,7 +28707,7 @@ fn execute_window_join(
         plan,
         &left_rel,
         lwidth,
-        &agg_results,
+        &|i| agg_results.get(i).and_then(|a| a.as_deref()),
         dict_ref,
         now_ns,
         stats,
@@ -28715,16 +28730,18 @@ enum WjProj {
 /// per-row string allocation or arena lock). Returns `None` for any
 /// other shape; the caller falls back to the generic Entry path.
 #[allow(clippy::too_many_arguments)]
-fn try_build_window_join_columns(
+fn try_build_window_join_columns<'s>(
     plan: &SelectPlan,
     left_rel: &Relation,
     bare_cols: &[Expr],
-    agg_results: &[Option<Vec<Value>>],
+    agg_at: &(dyn Fn(usize) -> Option<&'s [Value]> + Sync),
     empty_vals: &[Value],
     dict_ref: &SymSnapshot,
     now_ns: i64,
     stats: &ExecStats,
 ) -> Option<Result<ResultSet>> {
+    let prof = exec_profile_enabled();
+    let t_prof = prof.then(std::time::Instant::now);
     if plan.distinct || !plan.order_by.is_empty() {
         return None;
     }
@@ -28760,13 +28777,13 @@ fn try_build_window_join_columns(
 
     // Kept row indexes (HAVING filter), in left-relation order.
     let cancel = stats.cancel_token();
-    let kept_opts: Vec<Option<u32>> = match agg_results
-        .par_iter()
-        .enumerate()
-        .map(|(i, agg)| -> Result<Option<u32>> {
+    let kept_opts: Vec<Option<u32>> = match (0..left_rel.len)
+        .into_par_iter()
+        .map(|i| -> Result<Option<u32>> {
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
+            let agg = agg_at(i);
             if let Some(having) = &plan.having {
                 let key_values: Vec<Value> = bare_cols
                     .iter()
@@ -28779,7 +28796,7 @@ fn try_build_window_join_columns(
                         _ => Value::Null,
                     })
                     .collect();
-                let agg_values: &[Value] = agg.as_deref().unwrap_or(empty_vals);
+                let agg_values: &[Value] = agg.unwrap_or(empty_vals);
                 let verdict =
                     eval_group_expr(having, bare_cols, &key_values, agg_values, dict_ref, now_ns)?;
                 if !matches!(verdict, Value::Bool(true)) {
@@ -28807,6 +28824,12 @@ fn try_build_window_join_columns(
         }
     }
 
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_finish kept_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
     let empty_col = |ci: usize| -> ResultColumn {
         if sym_fast[ci] {
             ResultColumn::Symbol {
@@ -28839,7 +28862,7 @@ fn try_build_window_join_columns(
                     .collect();
                 for &li in chunk {
                     let i = li as usize;
-                    let agg_row = agg_results.get(i).and_then(|a| a.as_ref());
+                    let agg_row = agg_at(i);
                     for (ci, proj) in projs.iter().enumerate() {
                         match proj {
                             WjProj::Agg(id) => {
@@ -28889,16 +28912,46 @@ fn try_build_window_join_columns(
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_finish chunks_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
     let mut columns: Vec<ResultColumn> = (0..types.len()).map(&empty_col).collect();
     for column in &mut columns {
         column.reserve(kept.len());
     }
+    // Merge chunk columns into the finals in parallel across
+    // output columns (each column's pieces stay in chunk order).
+    let mut pieces: Vec<Vec<ResultColumn>> = (0..types.len())
+        .map(|_| Vec::with_capacity(chunk_cols.len()))
+        .collect();
     for chunk in chunk_cols {
-        for (dst, src) in columns.iter_mut().zip(chunk) {
-            if let Err(e) = merge_result_column(dst, src) {
-                return Some(Err(e));
-            }
+        for (ci, src) in chunk.into_iter().enumerate() {
+            pieces[ci].push(src);
         }
+    }
+    let merge_results: Vec<Result<()>> = columns
+        .par_iter_mut()
+        .zip(pieces.into_par_iter())
+        .map(|(dst, col_pieces)| {
+            for src in col_pieces {
+                merge_result_column(dst, src)?;
+            }
+            Ok(())
+        })
+        .collect();
+    for res in merge_results {
+        if let Err(e) = res {
+            return Some(Err(e));
+        }
+    }
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_finish total_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
     }
     Some(Ok(ResultSet {
         column_names: plan.output_names(),
@@ -28911,11 +28964,11 @@ fn try_build_window_join_columns(
 /// (bare left columns are the synthetic group keys; `None` aggregate
 /// slots are the empty set), then HAVING / DISTINCT / ORDER BY /
 /// LIMIT as usual, and build the columnar result in parallel chunks.
-fn finish_window_join(
+fn finish_window_join<'s>(
     plan: &SelectPlan,
     left_rel: &Relation,
     lwidth: usize,
-    agg_results: &[Option<Vec<Value>>],
+    agg_at: &(dyn Fn(usize) -> Option<&'s [Value]> + Sync),
     dict_ref: &SymSnapshot,
     now_ns: i64,
     stats: &mut ExecStats,
@@ -28930,7 +28983,7 @@ fn finish_window_join(
         plan,
         left_rel,
         &bare_cols,
-        agg_results,
+        agg_at,
         &empty_vals,
         dict_ref,
         now_ns,
@@ -28939,14 +28992,13 @@ fn finish_window_join(
         return result;
     }
     let cancel = stats.cancel_token();
-    let mut entries: Vec<Entry> = agg_results
-        .par_iter()
-        .enumerate()
-        .map(|(i, agg)| -> Result<Option<Entry>> {
+    let mut entries: Vec<Entry> = (0..left_rel.len)
+        .into_par_iter()
+        .map(|i| -> Result<Option<Entry>> {
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
-            let agg_values: &[Value] = agg.as_deref().unwrap_or(&empty_vals);
+            let agg_values: &[Value] = agg_at(i).unwrap_or(&empty_vals);
             let key_values: Vec<Value> = bare_cols
                 .iter()
                 .map(|c| match c {
@@ -29108,6 +29160,13 @@ fn merge_result_column(dst: &mut ResultColumn, src: ResultColumn) -> Result<()> 
 enum WjOwner {
     Disk(Arc<crate::Partition>),
     Mem,
+    /// Owned column buffers built by the grouped-partition
+    /// transpose (see `wj_transpose_part`).
+    OwnedI64(Arc<Vec<i64>>),
+    OwnedI32(Arc<Vec<i32>>),
+    OwnedI16(Arc<Vec<i16>>),
+    OwnedF64(Arc<Vec<f64>>),
+    OwnedF32(Arc<Vec<f32>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29117,6 +29176,9 @@ enum WjKind {
     Short,
     Float,
     Real,
+    /// Symbol dictionary ids (`u32` storage); only ever a key
+    /// column, never an aggregate argument.
+    Sym,
 }
 
 /// A typed column slice borrowed as (address, len) plus its owner —
@@ -29170,6 +29232,14 @@ impl WjSlice {
             _owner: owner,
         }
     }
+    fn u32s(s: &[u32], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Sym,
+            _owner: owner,
+        }
+    }
 
     fn is_float(&self) -> bool {
         matches!(self.kind, WjKind::Float | WjKind::Real)
@@ -29197,6 +29267,10 @@ impl WjSlice {
     fn as_f32s(&self) -> &[f32] {
         // SAFETY: as `as_i64s`.
         unsafe { std::slice::from_raw_parts(self.addr as *const f32, self.len) }
+    }
+    fn as_u32s(&self) -> &[u32] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const u32, self.len) }
     }
 
     /// Integer value at `pos` (`None` on the storage NULL sentinel).
@@ -29232,17 +29306,53 @@ impl WjSlice {
             _ => None,
         }
     }
+
+    /// Hardware-prefetch the cache line holding element `pos`
+    /// (a hint only; `pos` must be in bounds). Gather segments
+    /// stride unpredictably for the hardware prefetcher, so the
+    /// sweep issues these ahead of consumption.
+    fn prefetch(&self, pos: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let elem = match self.kind {
+                WjKind::Long | WjKind::Float => 8,
+                WjKind::Int | WjKind::Real | WjKind::Sym => 4,
+                WjKind::Short => 2,
+            };
+            // SAFETY: `pos` is a live position from a segment cursor
+            // over this slice (held by `owner` for the query's
+            // duration); a prefetch hint never faults regardless.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    (self.addr + pos * elem) as *const i8,
+                    std::arch::x86_64::_MM_HINT_T0,
+                )
+            };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = pos;
+        }
+    }
 }
 
 enum WjIndex {
     Grouped(Arc<crate::attributes::GroupIndex>),
     Parted(Arc<crate::attributes::PartedIndex>),
+    /// One owned per-key buffer built by the grouped-partition
+    /// transpose: `ts`/`args` hold only this key's rows (in the
+    /// source partition's storage order), so the key's segment is
+    /// the whole part (`start 0`).
+    Owned(u32),
 }
 
 struct WjPart {
     ts: WjSlice,
     /// Deduped aggregate-argument columns, aligned with the slot list.
     args: Vec<WjSlice>,
+    /// Symbol column slice, present only when this part can be
+    /// transposed (grouped index over the full partition storage).
+    sym: Option<WjSlice>,
     index: WjIndex,
 }
 
@@ -29322,6 +29432,223 @@ impl<'a> WjCursor<'a> {
         }
         Some(r)
     }
+}
+
+/// One owned column buffer for the grouped-partition transpose:
+/// rows are pushed in storage order, so each key's buffer ends up
+/// in exactly the order the grouped index's `positions` named.
+enum WjOwnedData {
+    I64(Vec<i64>),
+    I32(Vec<i32>),
+    I16(Vec<i16>),
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+}
+
+struct WjOwnedCol {
+    data: WjOwnedData,
+}
+
+impl WjOwnedCol {
+    fn new_for(slice: &WjSlice, capacity: usize) -> Self {
+        let data = match slice.kind {
+            WjKind::Long => WjOwnedData::I64(Vec::with_capacity(capacity)),
+            // `Sym` shares the `i32` buffer shape; the transpose only
+            // ever builds argument/timestamp columns, never symbols.
+            WjKind::Int | WjKind::Sym => WjOwnedData::I32(Vec::with_capacity(capacity)),
+            WjKind::Short => WjOwnedData::I16(Vec::with_capacity(capacity)),
+            WjKind::Float => WjOwnedData::F64(Vec::with_capacity(capacity)),
+            WjKind::Real => WjOwnedData::F32(Vec::with_capacity(capacity)),
+        };
+        Self { data }
+    }
+
+    fn push_from(&mut self, slice: &WjSlice, pos: usize) {
+        match (&mut self.data, slice.kind) {
+            (WjOwnedData::I64(v), WjKind::Long) => v.push(slice.as_i64s()[pos]),
+            (WjOwnedData::I32(v), WjKind::Int) => v.push(slice.as_i32s()[pos]),
+            (WjOwnedData::I32(v), WjKind::Sym) => v.push(slice.as_u32s()[pos] as i32),
+            (WjOwnedData::I16(v), WjKind::Short) => v.push(slice.as_i16s()[pos]),
+            (WjOwnedData::F64(v), WjKind::Float) => v.push(slice.as_f64s()[pos]),
+            (WjOwnedData::F32(v), WjKind::Real) => v.push(slice.as_f32s()[pos]),
+            _ => unreachable!("owned column built for a different source kind"),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.data {
+            WjOwnedData::I64(v) => v.len(),
+            WjOwnedData::I32(v) => v.len(),
+            WjOwnedData::I16(v) => v.len(),
+            WjOwnedData::F64(v) => v.len(),
+            WjOwnedData::F32(v) => v.len(),
+        }
+    }
+
+    fn into_slice(self) -> WjSlice {
+        match self.data {
+            WjOwnedData::I64(v) => {
+                let arc = Arc::new(v);
+                WjSlice::i64s(&arc, WjOwner::OwnedI64(Arc::clone(&arc)))
+            }
+            WjOwnedData::I32(v) => {
+                let arc = Arc::new(v);
+                WjSlice::i32s(&arc, WjOwner::OwnedI32(Arc::clone(&arc)))
+            }
+            WjOwnedData::I16(v) => {
+                let arc = Arc::new(v);
+                WjSlice::i16s(&arc, WjOwner::OwnedI16(Arc::clone(&arc)))
+            }
+            WjOwnedData::F64(v) => {
+                let arc = Arc::new(v);
+                WjSlice::f64s(&arc, WjOwner::OwnedF64(Arc::clone(&arc)))
+            }
+            WjOwnedData::F32(v) => {
+                let arc = Arc::new(v);
+                WjSlice::f32s(&arc, WjOwner::OwnedF32(Arc::clone(&arc)))
+            }
+        }
+    }
+}
+
+/// Staging buffer for one key within one storage chunk of a
+/// transposed partition.
+struct WjOwnedPart {
+    key: u32,
+    ts: WjOwnedCol,
+    args: Vec<WjOwnedCol>,
+}
+
+impl WjOwnedPart {
+    fn new(key: u32, ts: &WjSlice, args: &[WjSlice], capacity: usize) -> Self {
+        Self {
+            key,
+            ts: WjOwnedCol::new_for(ts, capacity),
+            args: args
+                .iter()
+                .map(|s| WjOwnedCol::new_for(s, capacity))
+                .collect(),
+        }
+    }
+
+    fn push_row(&mut self, ts: &WjSlice, args: &[WjSlice], pos: usize) {
+        self.ts.push_from(ts, pos);
+        for (col, slice) in self.args.iter_mut().zip(args) {
+            col.push_from(slice, pos);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ts.len()
+    }
+
+    fn into_wj_part(self) -> WjPart {
+        let Self { key, ts, args } = self;
+        WjPart {
+            ts: ts.into_slice(),
+            args: args.into_iter().map(WjOwnedCol::into_slice).collect(),
+            sym: None,
+            index: WjIndex::Owned(key),
+        }
+    }
+}
+
+/// Transpose one grouped partition into per-key contiguous owned
+/// parts, one per (storage-chunk, key) with rows present. Chunks
+/// are scattered in parallel; within a chunk rows are visited in
+/// storage order, which for the time-sorted partitions the direct
+/// path admits is also time order — the same sequence the grouped
+/// gather segment would have produced. Rows whose key is NULL,
+/// at/above `dict_len`, or absent from `distinct` (no valid left
+/// row carries it) can never match a swept left row and are
+/// dropped. Chunk parts stay in chunk order, so concatenating
+/// transposed parts in partition order preserves the per-key
+/// sequence across partitions.
+fn wj_transpose_part(
+    part: &WjPart,
+    key_pos_of_sid: &[i32],
+    dict_len: usize,
+    distinct: &[u32],
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<WjPart>> {
+    let syms = part
+        .sym
+        .as_ref()
+        .expect("transposable part carries its symbol slice")
+        .as_u32s();
+    let rows = part.ts.len.min(syms.len());
+    let nchunks = rows.div_ceil(CHUNK_ROWS);
+    let per_chunk: Vec<Vec<WjPart>> = (0..nchunks)
+        .into_par_iter()
+        .map(|ci| -> Result<Vec<WjPart>> {
+            check_token(cancel)?;
+            let start = ci * CHUNK_ROWS;
+            let end = (start + CHUNK_ROWS).min(rows);
+            // Count first so every staging buffer is allocated at
+            // its final size (no growth copies); the symbol slice
+            // is cache-resident for the second pass.
+            let key_pos_at = |pos: usize| -> Option<usize> {
+                let sid = syms[pos];
+                if sid == SYMBOL_NULL || (sid as usize) >= dict_len {
+                    return None;
+                }
+                let kp = key_pos_of_sid[sid as usize];
+                (kp >= 0).then_some(kp as usize)
+            };
+            let mut counts: Vec<u32> = vec![0; distinct.len()];
+            for pos in start..end {
+                if let Some(kp) = key_pos_at(pos) {
+                    counts[kp] += 1;
+                }
+            }
+            let mut staging: Vec<WjOwnedPart> = distinct
+                .iter()
+                .zip(&counts)
+                .map(|(&sid, &cap)| WjOwnedPart::new(sid, &part.ts, &part.args, cap as usize))
+                .collect();
+            for pos in start..end {
+                if let Some(kp) = key_pos_at(pos) {
+                    staging[kp].push_row(&part.ts, &part.args, pos);
+                }
+            }
+            Ok(staging
+                .into_iter()
+                .filter(|p| p.len() > 0)
+                .map(WjOwnedPart::into_wj_part)
+                .collect())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(per_chunk.into_iter().flatten().collect())
+}
+
+/// Transpose every large grouped part (see `wj_transpose_part`);
+/// parted and small parts pass through untouched. Part order is
+/// preserved, so per-key segment order is unchanged.
+fn wj_transpose_parts(
+    parts: Vec<WjPart>,
+    key_pos_of_sid: &[i32],
+    dict_len: usize,
+    distinct: &[u32],
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<WjPart>> {
+    let mut out: Vec<WjPart> = Vec::with_capacity(parts.len());
+    for part in parts {
+        let transposable = matches!(part.index, WjIndex::Grouped(_))
+            && part.ts.len >= 1024
+            && part.sym.as_ref().is_some_and(|s| s.len == part.ts.len);
+        if transposable {
+            out.extend(wj_transpose_part(
+                &part,
+                key_pos_of_sid,
+                dict_len,
+                distinct,
+                cancel,
+            )?);
+        } else {
+            out.push(part);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -29654,6 +29981,33 @@ impl WjKernel {
     }
 }
 
+/// Per-key sweep output: left-row indexes plus their aggregate
+/// values in one flat row-major arena (`stride` values per row;
+/// stride = number of aggregate defs). One allocation per key
+/// instead of one `Vec<Value>` per left row — at 2M left rows the
+/// per-row allocations (and their serial drop after finishing)
+/// cost ~100 ms.
+struct WjKeyOut {
+    lidxs: Vec<u32>,
+    vals: Vec<Value>,
+}
+
+/// All keys' sweep outputs plus a left-row index into them, so the
+/// finish builder can fetch any left row's aggregate slice.
+struct WjAggStore {
+    arenas: Vec<WjKeyOut>,
+    index: Vec<Option<(u32, u32)>>,
+    stride: usize,
+}
+
+impl WjAggStore {
+    fn row(&self, i: usize) -> Option<&[Value]> {
+        let (arena, r) = (*self.index.get(i)?)?;
+        let start = r as usize * self.stride;
+        Some(&self.arenas[arena as usize].vals[start..start + self.stride])
+    }
+}
+
 /// Sweep one key's left rows (sorted by time) over its right sequence
 /// with three sequential cursors (add-by-`hi`, inside-by-`lo`,
 /// remove-to-segment-start). Mirrors `sweep_window_group` semantics.
@@ -29668,14 +30022,40 @@ fn sweep_wj_key(
     lefts: &[(i64, u32)],
     dict: &SymSnapshot,
     cancel: Option<&CancelToken>,
-) -> Result<Vec<(u32, Vec<Value>)>> {
+) -> Result<WjKeyOut> {
     let mut kernels: Vec<WjKernel> = specs.iter().map(wj_fresh).collect();
     let mut vals: Vec<Option<WjVal>> = vec![None; nslots];
     let mut add_cur = WjCursor::new(segs);
     let mut in_cur = WjCursor::new(segs);
     let mut rem_cur = WjCursor::new(segs);
+    // Lockstep prefetch cursors trailing the add/remove cursors by
+    // a fixed distance: each step prefetches the row the consuming
+    // cursor will reach `WJ_PREFETCH_DIST` rows later (gather
+    // segments stride through memory, so this hides most of the
+    // latency the hardware prefetcher cannot).
+    const WJ_PREFETCH_DIST: usize = 32;
+    // Software prefetch only pays off over gather segments (the
+    // transposed/clustered contiguous layout streams fine on the
+    // hardware prefetcher, and the extra instructions are pure
+    // overhead there).
+    let use_pf = segs.iter().any(|s| matches!(s, WjSeg::Gather { .. }));
+    let mut add_pf = WjCursor::new(segs);
+    if use_pf {
+        for _ in 0..WJ_PREFETCH_DIST {
+            add_pf.next_loc();
+        }
+    }
+    let mut rem_pf = WjCursor::new(segs);
+    if use_pf {
+        for _ in 0..WJ_PREFETCH_DIST {
+            rem_pf.next_loc();
+        }
+    }
     let (mut add_n, mut in_n, mut rem_n) = (0usize, 0usize, 0usize);
-    let mut out: Vec<(u32, Vec<Value>)> = Vec::with_capacity(lefts.len());
+    let mut out = WjKeyOut {
+        lidxs: Vec::with_capacity(lefts.len()),
+        vals: Vec::with_capacity(lefts.len().saturating_mul(defs.len())),
+    };
     for (li, &(t, lidx)) in lefts.iter().enumerate() {
         if li & 8191 == 0 {
             check_token(cancel)?;
@@ -29694,6 +30074,16 @@ fn sweep_wj_key(
             }
             if add_n & 8191 == 0 {
                 check_token(cancel)?;
+            }
+            if use_pf {
+                if let Some((pf_part, pf_pos)) = add_pf.peek_loc() {
+                    let part_ref = &parts[pf_part];
+                    part_ref.ts.prefetch(pf_pos);
+                    for slice in &part_ref.args {
+                        slice.prefetch(pf_pos);
+                    }
+                }
+                add_pf.next_loc();
             }
             let (part, pos) = add_cur.next_loc().expect("peeked element");
             for (slot, slice) in parts[part].args.iter().enumerate() {
@@ -29721,6 +30111,16 @@ fn sweep_wj_key(
             in_n
         };
         while rem_n < target_l {
+            if use_pf {
+                if let Some((pf_part, pf_pos)) = rem_pf.peek_loc() {
+                    let part_ref = &parts[pf_part];
+                    part_ref.ts.prefetch(pf_pos);
+                    for slice in &part_ref.args {
+                        slice.prefetch(pf_pos);
+                    }
+                }
+                rem_pf.next_loc();
+            }
             let (part, pos) = rem_cur.next_loc().expect("inside element");
             for (slot, slice) in parts[part].args.iter().enumerate() {
                 vals[slot] = if slice.is_float() {
@@ -29734,11 +30134,10 @@ fn sweep_wj_key(
             }
             rem_n += 1;
         }
-        let mut row: Vec<Value> = Vec::with_capacity(defs.len());
+        out.lidxs.push(lidx);
         for (k, def) in kernels.iter().zip(defs.iter()) {
-            row.push(k.finalize(def, dict)?);
+            out.vals.push(k.finalize(def, dict)?);
         }
-        out.push((lidx, row));
     }
     Ok(out)
 }
@@ -29783,7 +30182,9 @@ fn try_window_join_direct(
     right_out: &[CombinedColumn],
     dict: &SymSnapshot,
     stats: &mut ExecStats,
-) -> Option<Result<Vec<Option<Vec<Value>>>>> {
+) -> Option<Result<WjAggStore>> {
+    let prof = exec_profile_enabled();
+    let t_prof = prof.then(std::time::Instant::now);
     let SourcePlan::Table {
         name: right_name, ..
     } = right
@@ -29981,11 +30382,55 @@ fn try_window_join_direct(
         (v != i64::MIN).then_some(v)
     };
 
+    // Left time range over keyed, valid left rows: right partitions
+    // whose whole date range lies outside every window
+    // `[left_ts+lo, left_ts+hi]` contribute no rows and are skipped
+    // (their indexes/slices are never loaded). Before-range
+    // partitions are only skippable without the prevailing row —
+    // with `WJ` the prevailing candidate may sit in the oldest
+    // partition. (Partition dates own their rows' timestamps, the
+    // same invariant the storage pruning relies on.)
+    let (mut left_min, mut left_max, mut any_left) = (i64::MAX, i64::MIN, false);
+    for (i, &sid) in key_col.iter().enumerate() {
+        if sid == SYMBOL_NULL {
+            continue;
+        }
+        if let Some(t) = left_time_at(i) {
+            any_left = true;
+            left_min = left_min.min(t);
+            left_max = left_max.max(t);
+        }
+    }
+    let range_lo = if !any_left || w.prevailing {
+        None
+    } else {
+        w.lo_offset_ns.map(|o| left_min.saturating_add(o))
+    };
+    let range_hi = if !any_left {
+        None
+    } else {
+        w.hi_offset_ns.map(|o| left_max.saturating_add(o))
+    };
+
     // Right partitions as borrowed slices + indexes.
     let dates = match handle.list_dates() {
         Ok(d) => d,
         Err(_) => return None,
     };
+    let dates: Vec<Date> = dates
+        .into_iter()
+        .filter(|date| {
+            let start = day_start_ns(*date);
+            if range_hi.is_some_and(|hi| start > hi) {
+                return false;
+            }
+            if range_lo.is_some_and(|lo| start.saturating_add(crate::sql::value::NS_PER_DAY) <= lo)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
     let mem_guard;
     let mut parts: Vec<WjPart> = Vec::new();
     // Total right rows across partitions: the per-key sweep sequence
@@ -30057,9 +30502,21 @@ fn try_window_join_direct(
                 }
                 arg_slices.push(s);
             }
+            // The symbol slice is only needed to transpose grouped
+            // parts; parted parts sweep contiguously already.
+            let sym = match &index {
+                WjIndex::Grouped(_) => match columns.get(rk) {
+                    Some(super::catalog::MemColumn::Symbol(symbols)) => {
+                        Some(WjSlice::u32s(symbols, WjOwner::Mem))
+                    }
+                    _ => return None,
+                },
+                _ => None,
+            };
             parts.push(WjPart {
                 ts: WjSlice::i64s(ts_vec, WjOwner::Mem),
                 args: arg_slices,
+                sym,
                 index,
             });
         }
@@ -30136,14 +30593,32 @@ fn try_window_join_direct(
                 }
                 arg_slices.push(s);
             }
+            // As in the in-memory branch: the symbol slice serves
+            // only the grouped-partition transpose.
+            let sym = match &index {
+                WjIndex::Grouped(_) => match part.column(&key_name) {
+                    Ok(ColumnSlice::Symbol(s)) => {
+                        Some(WjSlice::u32s(s, WjOwner::Disk(Arc::clone(part))))
+                    }
+                    _ => return None,
+                },
+                _ => None,
+            };
             parts.push(WjPart {
                 ts: WjSlice::i64s(&ts_full[..rows], WjOwner::Disk(Arc::clone(part))),
                 args: arg_slices,
+                sym,
                 index,
             });
         }
     }
     let _ = &mem_guard;
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_direct setup_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
 
     // Group valid left rows by symbol id (counting scatter; rows
     // arrive in left-relation order within each key).
@@ -30197,14 +30672,51 @@ fn try_window_join_direct(
         .map(|(s, _)| s as u32)
         .collect();
 
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_direct scatter_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    // Transpose large grouped partitions into per-key contiguous
+    // buffers so the sweep reads sequentially (the gather over the
+    // grouped index strides through the whole partition per key).
+    // Gated on a handful of distinct left keys: below that the
+    // gather's working set is small, and the per-chunk staging is
+    // sized by the distinct count, so very wide key spaces keep the
+    // borrowed-slice path.
+    if (4..=8192).contains(&distinct.len()) {
+        let mut key_pos_of_sid: Vec<i32> = vec![-1; dict_len];
+        for (i, &sid) in distinct.iter().enumerate() {
+            key_pos_of_sid[sid as usize] = i as i32;
+        }
+        match wj_transpose_parts(
+            parts,
+            &key_pos_of_sid,
+            dict_len,
+            &distinct,
+            stats.cancel_token.as_deref(),
+        ) {
+            Ok(transposed) => {
+                parts = transposed;
+            }
+            Err(e) => return Some(Err(e)),
+        }
+        if let Some(t) = t_prof {
+            eprintln!(
+                "[exec-profile] wj_direct transpose_ms={:.1}",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
     // Sweep each key in parallel; results are per left row, so the
     // thread count cannot change them.
     let cancel_token = stats.cancel_token.clone();
     let defs: &[AggregateDef] = &plan.aggregates;
     let nslots = slots.len();
-    let per_key: Vec<Vec<(u32, Vec<Value>)>> = match distinct
+    let per_key: Vec<WjKeyOut> = match distinct
         .par_iter()
-        .map(|&sid| -> Result<Vec<(u32, Vec<Value>)>> {
+        .map(|&sid| -> Result<WjKeyOut> {
             let seg_slice = &flat[offsets[sid as usize]..offsets[sid as usize + 1]];
             let mut segs: Vec<WjSeg> = Vec::with_capacity(parts.len());
             for (pi, part) in parts.iter().enumerate() {
@@ -30227,6 +30739,15 @@ fn try_window_join_direct(
                                 part: pi,
                                 start: r.start,
                                 len: r.end - r.start,
+                            });
+                        }
+                    }
+                    WjIndex::Owned(key) => {
+                        if *key == sid && part.ts.len > 0 {
+                            segs.push(WjSeg::Contig {
+                                part: pi,
+                                start: 0,
+                                len: part.ts.len,
                             });
                         }
                     }
@@ -30265,13 +30786,23 @@ fn try_window_join_direct(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let mut agg_results: Vec<Option<Vec<Value>>> = vec![None; n];
-    for res in per_key {
-        for (li, vals) in res {
-            agg_results[li as usize] = Some(vals);
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_direct sweep_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    let mut index: Vec<Option<(u32, u32)>> = vec![None; n];
+    for (arena, res) in per_key.iter().enumerate() {
+        for (r, &li) in res.lidxs.iter().enumerate() {
+            index[li as usize] = Some((arena as u32, r as u32));
         }
     }
-    Some(Ok(agg_results))
+    Some(Ok(WjAggStore {
+        arenas: per_key,
+        index,
+        stride: defs.len(),
+    }))
 }
 
 /// Direct ASOF path over a base-table right side: per left row, binary
