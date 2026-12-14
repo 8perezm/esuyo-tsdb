@@ -3573,7 +3573,7 @@ fn raft_pairs(engine: &Engine) -> Option<Vec<(String, i64)>> {
 /// into every partition keep working on the leader, and after a
 /// cold restart (log replay rolls the ALTER forward) every
 /// acknowledged row is present and aligned.
-/// Serializes the two raft ALTER tests below (the ALTER fault
+/// Serializes the raft tests that run ALTER (the ALTER fault
 /// hook is process-global; see `tests/schema_alter.rs`).
 #[cfg(feature = "fault-inject")]
 static RAFT_ALTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4643,9 +4643,12 @@ async fn raft_delete_concurrent_insert_after_snapshot_survives() {
 /// must abort the DELETE (retryable 40001) and delete nothing on any
 /// node — the committed ALTER is applied identically everywhere.
 #[cfg(feature = "fault-inject")]
+#[allow(clippy::await_holding_lock)] // test-wide ALTER serialization, intentional
 #[tokio::test(flavor = "multi_thread")]
 async fn raft_delete_alter_racing_scan_aborts_without_rows_deleted() {
     let _lock = raft_delete_lock().await;
+    // Its ALTER must not consume a fault another ALTER test armed.
+    let _alter = raft_alter_test_lock();
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
     let leader = cluster.create_trades_on_leader().await;
     cluster.insert_batch_on_leader(0, 10).await;
