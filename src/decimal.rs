@@ -26,7 +26,7 @@ pub const MAX_DIGITS_BEFORE_POINT: i64 = 131_072;
 #[allow(dead_code)]
 pub const MAX_DIGITS_AFTER_POINT: i64 = 16_383;
 /// Total coefficient digits we will materialise in one operation.
-const MAX_COEFF_DIGITS: usize = 200_000;
+pub const MAX_COEFF_DIGITS: usize = 200_000;
 
 /// `10^scale` for `0..=22`, each exactly representable as `f64`
 /// (5^22 < 2^53 and 2^22 is an exact power of two). Used by the

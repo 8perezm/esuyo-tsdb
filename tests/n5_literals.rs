@@ -407,3 +407,150 @@ async fn copy_into_float_columns() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Fast multi-row INSERT: the N5 literal typing regression fix.
+// ---------------------------------------------------------------------------
+
+/// The value a DOUBLE column must store for a decimal literal: exactly the
+/// bits of N5's numeric-to-float8 conversion, including the sign of -0.0
+/// that the literal path preserves.
+fn n5_float(literal: &str) -> f64 {
+    let d = Decimal::parse(literal).expect("decimal literal");
+    if literal.starts_with('-') && d.is_zero() {
+        -0.0
+    } else {
+        d.to_f64()
+    }
+}
+
+/// A multi-row literal INSERT (the fast `parse_fast_insert`/`push_fast_row`
+/// path) into DOUBLE/REAL must round every decimal literal to exactly the
+/// same bits as the numeric-to-float conversion. This covers hard rounding
+/// boundaries, signed exponents, huge digit counts and signed zero.
+#[test]
+fn fast_insert_float_literals_are_bit_identical_to_numeric_to_float() {
+    let mut cases: Vec<String> = vec![
+        "0.1".into(),
+        "0.2".into(),
+        "0.3".into(),
+        "1.5".into(),
+        "2.5".into(),
+        "9007199254740993".into(), // 2^53 + 1 (ties-to-even down)
+        "9007199254740992".into(), // 2^53 exactly
+        "0.1000000000000000055511151231257827021181583404541015625".into(),
+        "1.7976931348623157e308".into(),  // near f64::MAX
+        "2.2250738585072014e-308".into(), // smallest normal
+        "5e-324".into(),                  // smallest subnormal
+        "1e-400".into(),                  // underflows to +0.0
+        "1e400".into(),                   // overflows to +inf
+        "123456789012345678901234567890.123456789".into(),
+        "-123456789012345678901234567890.123456789".into(),
+        "3.141592653589793238462643383279502884197169399375105820974944592307816406286".into(),
+        "-0.0".into(),
+        "-0.000".into(),
+        "-1.5e-3".into(),
+        "1e2".into(),
+        ".5".into(),
+        "+2.75".into(),
+        "1_000.5".into(), // PG16 digit separator
+    ];
+    // A long, deterministic sweep with varying digit counts and exponents.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut rand = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..400 {
+        let n = 1 + (rand() % 60) as usize;
+        let mut digits = String::with_capacity(n);
+        digits.push(char::from(b'1' + (rand() % 9) as u8));
+        for _ in 1..n {
+            digits.push(char::from(b'0' + (rand() % 10) as u8));
+        }
+        let point = 1 + (rand() % n as u64) as usize;
+        let exp = (rand() % 700) as i64 - 350;
+        let sign = if rand() % 2 == 0 { "" } else { "-" };
+        let mantissa = if point == n {
+            digits.clone()
+        } else {
+            format!("{}.{}", &digits[..point], &digits[point..])
+        };
+        cases.push(format!("{sign}{mantissa}e{exp:+}"));
+    }
+
+    let e = float_engine();
+    let values: Vec<String> = cases
+        .iter()
+        .map(|s| format!("('2026-01-01', {s}, {s})"))
+        .collect();
+    ok(&e, &format!("INSERT INTO t VALUES {}", values.join(",")));
+    let rows = value_rows(&e, "SELECT px, r FROM t");
+    assert_eq!(rows.len(), cases.len(), "every row must be inserted");
+    for (literal, row) in cases.iter().zip(rows) {
+        let expected = n5_float(literal);
+        match (&row[0], &row[1]) {
+            (Value::Float(px), Value::Float(r)) => {
+                assert_eq!(
+                    px.to_bits(),
+                    expected.to_bits(),
+                    "DOUBLE literal {literal}: got {px:?}, expected {expected:?}"
+                );
+                assert_eq!(
+                    r.to_bits(),
+                    ((expected as f32) as f64).to_bits(),
+                    "REAL literal {literal}: got {r:?}"
+                );
+            }
+            other => panic!("literal {literal}: unexpected row {other:?}"),
+        }
+    }
+}
+
+/// Numeric columns keep the exact literal value (lexical scale included),
+/// and integer targets keep PG's half-away-from-zero rounding — the fast
+/// path must not route either through f64.
+#[test]
+fn fast_insert_decimal_literals_keep_numeric_exactness() {
+    let e = Engine::in_memory();
+    ok(
+        &e,
+        "CREATE TABLE n (ts TIMESTAMP, v NUMERIC(38,20), q LONG)",
+    );
+    ok(
+        &e,
+        "INSERT INTO n VALUES \
+         ('2026-01-01', 0.1, 2.5), \
+         ('2026-01-01', 1.23456789012345678901, 1.5), \
+         ('2026-01-01', -0.0, -2.5)",
+    );
+    assert_eq!(
+        text_rows(&e, "SELECT v, q FROM n ORDER BY ts"),
+        vec![
+            vec![some("0.10000000000000000000"), some("3")],
+            vec![some("1.23456789012345678901"), some("2")],
+            vec![some("0.00000000000000000000"), some("-3")],
+        ]
+    );
+}
+
+/// Overflow that the numeric-to-float conversion rejects must stay an
+/// error through the fast multi-row INSERT path (no silent infinity).
+#[test]
+fn fast_insert_overflowing_decimal_literal_is_an_error() {
+    let e = float_engine();
+    let huge_exp = format!("INSERT INTO t VALUES ('2026-01-01', 1e{})", "9".repeat(32));
+    let err = e.execute(&huge_exp).expect_err("overflow must fail");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("overflow") || msg.contains("numeric"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        value_rows(&e, "SELECT COUNT(*) FROM t"),
+        vec![vec![Value::Long(0)]],
+        "a failed INSERT must not store rows"
+    );
+}

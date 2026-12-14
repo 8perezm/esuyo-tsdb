@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::decimal::{Decimal, FixedCoeff};
+use crate::decimal::{Decimal, FixedCoeff, MAX_COEFF_DIGITS, MAX_DIGITS_BEFORE_POINT};
 use crate::error::{Error, Result};
 use crate::types::{
     checked_int, checked_long, checked_short, ColumnData, ColumnDef, ColumnDefault, ColumnSlice,
@@ -5170,11 +5170,18 @@ pub(crate) enum FastValue {
     Default,
     Bool(bool),
     Long(i64),
-    /// N5: `Decimal` canonicalises zero to unsigned, so a literal such as
-    /// `-0.0` needs its sign carried explicitly to store IEEE -0.0 bits.
+    /// IEEE-754 target value. `Decimal` canonicalises zero to unsigned,
+    /// so `-0.0` is kept here (parsed straight from the literal) to store
+    /// the correct sign bits.
     Float(f64),
     /// N5 (D4): a decimal/exponent literal is `numeric`, not float8.
     Numeric(Decimal),
+    /// A decimal/exponent literal whose target type is not yet known.
+    /// `try_fast_insert` resolves it once `fast_builder` has the schema:
+    /// straight to `Float` for DOUBLE/REAL (skipping `Decimal::parse`),
+    /// to `Numeric` everywhere else so numeric columns stay exact and
+    /// integer targets keep PG's half-away rounding.
+    Number(String),
     Text(FastText),
     Param(usize),
     Cast(Box<FastValue>, FastCast),
@@ -5437,6 +5444,89 @@ impl<'a> FastCursor<'a> {
         }
     }
 
+    /// Cheap, allocation-free mirror of `Decimal::parse`'s lexical and
+    /// overflow guards. `raw` has already had PG16 `_` separators removed
+    /// by [`Self::number`] and contains no whitespace or specials. A
+    /// literal rejected here would also be rejected by the N5 numeric
+    /// path, so the float fast path must reject it too (and fall back to
+    /// `Decimal::parse` for the very same error).
+    fn numeric_literal_is_valid(raw: &str) -> bool {
+        let b = raw.as_bytes();
+        let mut i = usize::from(matches!(b.first(), Some(b'+') | Some(b'-')));
+        let mut digits = 0usize;
+        let mut mag = 0usize;
+        let mut leading = true;
+        let mut dot = false;
+        let mut frac = 0i64;
+        while i < b.len() {
+            match b[i] {
+                c @ b'0'..=b'9' => {
+                    digits += 1;
+                    if c != b'0' {
+                        leading = false;
+                    }
+                    if !leading {
+                        mag += 1;
+                    }
+                    if dot {
+                        frac += 1;
+                    }
+                    i += 1;
+                }
+                b'.' if !dot => {
+                    dot = true;
+                    i += 1;
+                }
+                b'e' | b'E' => break,
+                _ => return false,
+            }
+        }
+        if digits == 0 || digits > MAX_COEFF_DIGITS {
+            return false;
+        }
+        let mut exp = 0i64;
+        if i < b.len() {
+            i += 1; // e / E
+            let eneg = i < b.len() && b[i] == b'-';
+            if i < b.len() && matches!(b[i], b'+' | b'-') {
+                i += 1;
+            }
+            let start = i;
+            let mut v = 0i64;
+            while i < b.len() && b[i].is_ascii_digit() {
+                match v
+                    .checked_mul(10)
+                    .and_then(|x| x.checked_add(i64::from(b[i] - b'0')))
+                {
+                    Some(x) => v = x,
+                    None => return false,
+                }
+                i += 1;
+            }
+            if i == start || i != b.len() {
+                return false;
+            }
+            exp = if eneg { -v } else { v };
+        }
+        let scale = frac - exp;
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&scale) || scale.max(0) > i16::MAX as i64 {
+            return false;
+        }
+        mag as i64 - scale <= MAX_DIGITS_BEFORE_POINT
+    }
+
+    /// Parse a literal straight to f64 when the target column is
+    /// DOUBLE/REAL. `Decimal::to_f64` is bit-identical to `str::parse`
+    /// for every literal that passes [`Self::numeric_literal_is_valid`]
+    /// (asserted by `decimal::tests::to_f64_is_bit_identical_to_str_parse`),
+    /// so this skips the `Decimal` allocation without changing a bit.
+    fn float_number(raw: &str) -> Option<f64> {
+        if !Self::numeric_literal_is_valid(raw) {
+            return None;
+        }
+        raw.parse::<f64>().ok()
+    }
+
     fn number(&mut self) -> Option<FastValue> {
         let start = self.pos;
         if matches!(self.peek(), Some(b'+') | Some(b'-')) {
@@ -5473,23 +5563,23 @@ impl<'a> FastCursor<'a> {
             .chars()
             .filter(|c| *c != '_')
             .collect();
-        // N5 / D4: mirror `plan::number_literal` so a bare decimal or
-        // exponent literal reaching the fast INSERT template is numeric
-        // (with PG's half-away rounding on integer targets) rather than
-        // float8 (ties-to-even). In-range integers stay `Long`.
+        // N5 / D4: in-range integers stay `Long`; a bare decimal or
+        // exponent literal is numeric. Its final type is decided once the
+        // target column is known (`resolve_fast_numbers`): a DOUBLE/REAL
+        // column parses straight to f64, which skips building a `Decimal`
+        // per literal in multi-row INSERTs while producing exactly the
+        // same bits as the numeric-to-float conversion. Rejecting here
+        // (rather than in the resolver) keeps malformed literals on the
+        // AST path, which owns their error messages.
         if !is_float {
             if let Ok(n) = raw.parse::<i64>() {
                 return Some(FastValue::Long(n));
             }
         }
-        let d = Decimal::parse(&raw).ok()?;
-        if raw.starts_with('-') && d.is_zero() {
-            // Decimal normalises -0 to +0; preserve the literal's sign so
-            // the stored DOUBLE matches str::parse::<f64> bit-for-bit.
-            Some(FastValue::Float(-0.0))
-        } else {
-            Some(FastValue::Numeric(d))
+        if !Self::numeric_literal_is_valid(&raw) {
+            return None;
         }
+        Some(FastValue::Number(raw))
     }
 
     /// Skip a balanced `(...)` (no strings expected inside type params).
@@ -6000,6 +6090,10 @@ fn eval_fast_value<'a>(
         FastValue::Long(n) => RawScalar::Long(*n),
         FastValue::Float(f) => RawScalar::Float(*f),
         FastValue::Numeric(d) => RawScalar::Numeric(d.clone()),
+        // Safety net: execution paths resolve these before pushing rows.
+        // Defaulting to exact numeric keeps integer/numeric semantics if
+        // a future caller forgets to resolve.
+        FastValue::Number(raw) => RawScalar::Numeric(Decimal::parse(raw)?),
         // Borrow the statement's literal bytes (or the rare unescaped
         // copy) instead of cloning a String per text field per row.
         FastValue::Text(FastText::Borrowed(a, b)) => RawScalar::Text(&sql[*a..*b]),
@@ -6022,14 +6116,70 @@ fn eval_fast_value<'a>(
     })
 }
 
+/// Resolve one deferred numeric literal now that its target type is
+/// known. Cast operands are always resolved to `Decimal` so an explicit
+/// `::numeric` / `::float` keeps exact N5 semantics.
+fn resolve_fast_value(value: &mut FastValue, ty: Option<ColumnType>) -> Result<()> {
+    match value {
+        FastValue::Number(raw) => {
+            // N5 canonicalises -0 to +0 in `Decimal`; the literal path
+            // carries the sign explicitly so a DOUBLE stores IEEE -0.0
+            // and a NUMERIC column renders exactly as before. A negative
+            // literal whose digits are all zero is -0 regardless of the
+            // exponent; `number()` already validated the whole literal.
+            let mantissa = raw.split(['e', 'E']).next().unwrap_or(raw);
+            let negative_zero = raw.starts_with('-')
+                && mantissa
+                    .bytes()
+                    .skip(1)
+                    .filter(u8::is_ascii_digit)
+                    .all(|c| c == b'0');
+            let resolved = if negative_zero {
+                FastValue::Float(-0.0)
+            } else {
+                match ty {
+                    Some(ColumnType::Float) | Some(ColumnType::Real) => {
+                        match FastCursor::float_number(raw) {
+                            Some(f) => FastValue::Float(f),
+                            // Exotic literal the numeric path would
+                            // reject: let `Decimal::parse` give the same
+                            // error.
+                            None => FastValue::Numeric(Decimal::parse(raw)?),
+                        }
+                    }
+                    _ => FastValue::Numeric(Decimal::parse(raw)?),
+                }
+            };
+            *value = resolved;
+        }
+        FastValue::Cast(inner, _) => resolve_fast_value(inner, None)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Replace every deferred numeric literal in a parsed fast INSERT with a
+/// typed value: direct `Float` for DOUBLE/REAL (the N5 regression fix —
+/// no `Decimal` is built for those cells), exact `Numeric` elsewhere.
+/// Called once per statement, not per row.
+fn resolve_fast_numbers(parsed: &mut FastInsert, target_types: &[ColumnType]) -> Result<()> {
+    for row in &mut parsed.rows {
+        for (j, cell) in row.iter_mut().enumerate() {
+            resolve_fast_value(cell, target_types.get(j).copied())?;
+        }
+    }
+    Ok(())
+}
+
 fn fast_builder(
     engine: &crate::Engine,
     parsed: &FastInsert,
-) -> Result<(Arc<TableHandle>, PartitionedColumns)> {
+) -> Result<(Arc<TableHandle>, PartitionedColumns, Vec<ColumnType>)> {
     let handle = engine.lookup_table(&parsed.table)?;
     let schema = handle.schema().to_vec();
     reject_serial_in_raft(engine, &schema)?;
     let target_indexes = resolve_target_indexes(&schema, parsed.target_columns.as_deref())?;
+    let target_types: Vec<ColumnType> = target_indexes.iter().map(|&i| schema[i].ty).collect();
     let designated = handle.designated_ts_index();
     Ok((
         handle,
@@ -6039,6 +6189,7 @@ fn fast_builder(
             designated,
             Some(engine.sequences()),
         ),
+        target_types,
     ))
 }
 
@@ -6086,7 +6237,7 @@ pub(crate) fn try_fast_insert(
     hints: &[Option<u32>],
     cancel: Option<&CancelToken>,
 ) -> Option<Result<u64>> {
-    let parsed = parse_fast_insert(sql)?;
+    let mut parsed = parse_fast_insert(sql)?;
     if params.len() != parsed.param_count {
         return None;
     }
@@ -6095,7 +6246,8 @@ pub(crate) fn try_fast_insert(
     }
     Some((|| {
         check_token(cancel)?;
-        let (handle, mut builder) = fast_builder(engine, &parsed)?;
+        let (handle, mut builder, target_types) = fast_builder(engine, &parsed)?;
+        resolve_fast_numbers(&mut parsed, &target_types)?;
         let mut scalars: Vec<RawScalar<'_>> =
             Vec::with_capacity(parsed.rows.first().map_or(0, Vec::len));
         for (ri, row) in parsed.rows.iter().enumerate() {
@@ -6131,7 +6283,7 @@ pub(crate) fn try_execute_insert_many(
     hints: &[Option<u32>],
     cancel: Option<&CancelToken>,
 ) -> Option<std::result::Result<InsertManyOutcome, InsertManyFailure>> {
-    let parsed = parse_fast_insert(sql)?;
+    let mut parsed = parse_fast_insert(sql)?;
     if param_sets.iter().any(|s| s.len() != parsed.param_count) {
         return None;
     }
@@ -6144,7 +6296,7 @@ pub(crate) fn try_execute_insert_many(
     }
     let rows_per_execute = parsed.rows.len() as u64;
     Some((|| {
-        let (handle, mut accumulator) = match fast_builder(engine, &parsed) {
+        let (handle, mut accumulator, target_types) = match fast_builder(engine, &parsed) {
             Ok(v) => v,
             Err(e) => {
                 return Err(InsertManyFailure {
@@ -6154,6 +6306,13 @@ pub(crate) fn try_execute_insert_many(
                 })
             }
         };
+        if let Err(e) = resolve_fast_numbers(&mut parsed, &target_types) {
+            return Err(InsertManyFailure {
+                error: e,
+                committed_executes: 0,
+                per_execute_rows: Vec::new(),
+            });
+        }
         let mut per_execute_rows: Vec<u64> = Vec::with_capacity(param_sets.len());
         let mut scalars: Vec<RawScalar<'_>> =
             Vec::with_capacity(parsed.rows.first().map_or(0, Vec::len));
@@ -24961,6 +25120,51 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// The N5 regression fix: decimal literals aimed at DOUBLE/REAL are
+    /// resolved straight to `Float` (no `Decimal` built); every other
+    /// target keeps the exact `Numeric` template. `-0.0` keeps its sign.
+    #[test]
+    fn fast_insert_decimal_resolves_to_float_only_for_float_targets() {
+        let mut parsed =
+            parse_fast_insert("INSERT INTO f VALUES ('2026-01-01', 1.5, -0.0, 0.1, 2.5)")
+                .expect("fast insert");
+        let types = vec![
+            ColumnType::Timestamp,
+            ColumnType::Float,
+            ColumnType::Real,
+            ColumnType::Numeric,
+            ColumnType::Long,
+        ];
+        resolve_fast_numbers(&mut parsed, &types).expect("resolve");
+        let row = &parsed.rows[0];
+        assert!(
+            matches!(row[1], FastValue::Float(f) if f == 1.5),
+            "{:?}",
+            row[1]
+        );
+        assert!(
+            matches!(row[2], FastValue::Float(f) if f.to_bits() == (-0.0f64).to_bits()),
+            "{:?}",
+            row[2]
+        );
+        assert!(matches!(row[3], FastValue::Numeric(_)), "{:?}", row[3]);
+        assert!(matches!(row[4], FastValue::Numeric(_)), "{:?}", row[4]);
+    }
+
+    /// Malformed and overflowing literals are left to the AST path, which
+    /// owns their error messages (including numeric field overflow).
+    #[test]
+    fn fast_insert_leaves_malformed_and_overflowing_decimals_to_ast() {
+        assert!(parse_fast_insert("INSERT INTO t VALUES ('2026-01-01', 1.2.3)").is_none());
+        let huge_exp = format!("INSERT INTO t VALUES ('2026-01-01', 1e{})", "9".repeat(32));
+        assert!(parse_fast_insert(&huge_exp).is_none());
+        let huge_coeff = format!(
+            "INSERT INTO t VALUES ('2026-01-01', {})",
+            "1".repeat(MAX_COEFF_DIGITS + 1)
+        );
+        assert!(parse_fast_insert(&huge_coeff).is_none());
+    }
 
     /// Plan a simple SELECT exactly as the pg SELECT streaming path does.
     fn stream_select_plan(
