@@ -41,7 +41,7 @@ the same probe oscillates at 243-284 kB around the cap. Regression test
 `tests/repl_wal.rs::wal_retention_bounds_growth_with_dead_follower`; verified it
 fails without the fix (9466 B / 7 segments vs 8 kB cap).
 
-### 3. RSS high-water: glibc arenas, proven (fixed by arena cap)
+### 3. RSS high-water: glibc arenas, proven (cap measured, rejected)
 
 The earlier "allocator high-water" hypothesis was proven, not merely assumed.
 Evidence from four independent experiments (35-min instrumented soaks, all
@@ -67,16 +67,44 @@ harness rc=0, zero unexpected errors):
   transient result sets (which scale with the dataset), not time or op count.
   No FD/thread/mmap growth in any run.
 
-Fix: cap glibc arenas at 2 in `esuyo-server` startup
-(`configure_malloc_arenas` in `src/lib.rs`), honoring an explicit
-`MALLOC_ARENA_MAX` override and documented in `docs/OPERATIONS.md` §5.
-`--features mem-probe` (off by default) adds the counting allocator and the
-`/memprobe` endpoint; never enable it in production.
+**The `mallopt` path itself was measured** (the earlier A/B only used the
+environment variable). Two 30-min soaks with **no `MALLOC_ARENA_MAX` in the
+environment**, through the same load harness, comparing the current server
+(startup `mallopt(M_ARENA_MAX, 2)`) against the unfixed commit `4b83f5d`:
 
-Throughput A/B under `flock -x` (fixed 20k-row dataset, 8 workers, 180 s,
-inserts + query set): uncapped `MALLOC_ARENA_MAX=0` 115.0 ops/s, p50 4.5 ms,
-p99 884 ms; capped default 120.0 ops/s, p50 4.2 ms, p99 862 ms. The cap costs
-no throughput (slightly faster, within noise).
+| at min 30 | fixed (mallopt) | unfixed `4b83f5d` |
+|---|---|---|
+| RSS | 287 MB | 1.17 GB |
+| anonymous RSS | 261 MB | 1.09 GB |
+| data dir | 58.9 MB | 60.3 MB |
+| harness | rc=0 | rc=0 |
+
+So the in-binary `mallopt` call really worked (4.1x lower anon RSS at equal
+dataset). Startup inspection of `/proc/PID/smaps` for both binaries found
+**0 anonymous arena mappings before any client connected** (anon 1.1 MB),
+confirming no worker thread created an arena before `main()` made the call;
+the call is the first statement of `fn main`, before the tokio runtime is
+built.
+
+**Decision: no cap is shipped.** The cap was measured against the benchmark's
+query shapes on a 20M-row `trades` / 2M-row `quotes` dataset through the PG
+wire (SAMPLE BY, GROUP BY symbol, ASOF JOIN, LATEST ON, window, filtered
+scan; 1 and 8 clients; 32-client INSERT; caps 2/4/8/16/uncapped; three
+alternating repetitions under `flock -x`; medians). Worst throughput ratio
+vs uncapped per cap:
+
+| cap | worst shape | ratio vs uncapped |
+|---|---|---|
+| 2 | window / 8 clients | 0.18 |
+| 4 | window / 8 clients | 0.39 |
+| 8 | window / 8 clients | 0.64 |
+| 16 | SAMPLE BY / 1 client | 0.87 |
+
+No cap kept every shape within 3% of uncapped, so the cap was **removed** from
+`src/bin/esuyo-server.rs` and `src/lib.rs`. `MALLOC_ARENA_MAX` remains
+available for operators who prefer lower RSS over parallel-scan throughput.
+The earlier claim of "no throughput cost" (small fixed dataset, no parallel
+scans) is **withdrawn**.
 
 ### Harness issue (fixed)
 
@@ -125,8 +153,8 @@ same 8-worker mix and similar elapsed time:
 
 | run | data dir | p50 | p99 | RSS |
 |---|---|---|---|---|
-| grow, default arenas | 63 MB | 52 ms | 2.44 s | 930 MB |
-| grow, `MALLOC_ARENA_MAX=2` | 63 MB | 44 ms | 2.55 s | 301 MB |
+| grow, uncapped (shipped) | 63 MB | 52 ms | 2.44 s | 930 MB |
+| grow, capped (rejected) | 63 MB | 44 ms | 2.55 s | 301 MB |
 | constant data (recycled) | 2.8 MB | 0.36 ms | 69 ms | 108 MB (flat) |
 
 Latency growth is overwhelmingly a **data-size effect**: scan/aggregate/encode
@@ -138,6 +166,8 @@ shared test host (full suite and a second soak running concurrently).
 
 ## Gates (Linux host, under `flock -s ~/bench/bench.lock`)
 
-- `cargo fmt --check`: PASS
-- `cargo clippy --all-features --all-targets -- -D warnings`: PASS
-- `cargo test --all-features --no-fail-fast`: 1064 passed, 0 failed, 18 ignored (rc=0)
+- `cargo fmt --check`: PASS (rc=0)
+- `cargo clippy --all-features --all-targets -- -D warnings`: PASS (rc=0)
+- `cargo test --all-features --no-fail-fast`: 1146 passed, 0 failed, 18 ignored (rc=0)
+- `cargo build --release --bin esuyo-server`: PASS (rc=0; only a toolchain
+  `linker_messages` warning about a deprecated linker optimisation setting)

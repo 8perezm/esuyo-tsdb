@@ -873,12 +873,10 @@ fn parse_admin(argv: &[String]) -> Result<AdminArgs, String> {
 }
 
 fn main() -> ExitCode {
-    // Bound glibc arenas before the runtime starts any thread: once more
-    // than a few arenas exist glibc fixes its limit and ignores mallopt.
-    // An explicit MALLOC_ARENA_MAX always wins (glibc reads it itself).
-    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-        esuyo_tsdb::configure_malloc_arenas(2);
-    }
+    // glibc arena limits (MALLOC_ARENA_MAX / mallopt) are deliberately not
+    // set here: measured caps cost too much throughput under parallel scans
+    // and 32-client INSERTs (see docs/OPERATIONS.md §5). Operators who need
+    // to trade throughput for lower RSS can still set MALLOC_ARENA_MAX.
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
