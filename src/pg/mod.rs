@@ -1302,6 +1302,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::OutcomeUnknown(_) => "40001",
         EngineError::SchemaChanged(_) => "40001",
         EngineError::LogGap(_) => "55000",
+        EngineError::ResultTooLarge(_) => "53200",
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
@@ -1953,6 +1954,33 @@ fn text_query_response(
     let mut resp = QueryResponse::new(schema, stream);
     resp.set_command_tag("SELECT");
     Response::Query(resp)
+}
+
+/// Base command tag for a statement that produced a row result via
+/// RETURNING. Both INSERT and DELETE keep their DML tag instead of
+/// SELECT's; `None` means the statement is not a RETURNING DML (e.g. a
+/// plain SELECT) and the caller leaves the default `SELECT` tag alone.
+///
+/// pgwire appends the row count itself (`Tag::new(tag).with_rows(n)`
+/// renders `"{tag} n"`), so the returned prefix must NOT contain a count:
+/// `INSERT 0` renders `INSERT 0 n`, `DELETE` renders `DELETE n` (even at
+/// n = 0). Factored out so simple/extended protocol behaviour is
+/// unit-testable without a live server.
+fn returning_command_tag(sql: &str) -> Option<&'static str> {
+    let head = sql.trim_start();
+    if head
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("insert"))
+    {
+        Some("INSERT 0")
+    } else if head
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("delete"))
+    {
+        Some("DELETE")
+    } else {
+        None
+    }
 }
 
 fn command_tag(tag: &str, rows_affected: u64) -> Tag {
@@ -3730,22 +3758,22 @@ where
                     )));
                 }
             }
-            // INSERT ... RETURNING (pgjdbc generated keys) produces
-            // rows but keeps the INSERT command tag.
-            let is_insert = sql
-                .trim_start()
-                .get(..6)
-                .is_some_and(|p| p.eq_ignore_ascii_case("insert"));
-            if !is_insert {
+            // `INSERT ... RETURNING` (pgjdbc generated keys) and
+            // `DELETE ... RETURNING` both produce rows, but keep their
+            // DML command tags (`INSERT 0 n` / `DELETE n`) instead of
+            // SELECT's. Both the simple and extended protocol reach this
+            // arm through `handle_sql_inner`.
+            let Some(tag) = returning_command_tag(sql) else {
                 return query_response(rs, result_format);
-            }
-            if tx_status == TransactionStatus::Transaction {
+            };
+            if tag.starts_with("INSERT") && tx_status == TransactionStatus::Transaction {
                 lock_session(&session).wrote_in_tx = true;
             }
-            let rows = rs.row_count();
             let mut resp = query_response(rs, result_format);
             if let Response::Query(q) = &mut resp {
-                q.set_command_tag(&format!("INSERT 0 {rows}"));
+                // pgwire appends the DataRow count when it renders the
+                // CommandComplete, so `tag` is the bare prefix only.
+                q.set_command_tag(tag);
             }
             resp
         }
@@ -6210,6 +6238,53 @@ mod tests {
     }
 
     #[test]
+    fn delete_returning_result_types_and_names() {
+        // RowDescription is derived from the result columns, so DELETE
+        // RETURNING must report the projected expressions' types (not
+        // the base table's, and not SELECT's) over both protocols.
+        let engine = Engine::in_memory();
+        engine
+            .execute("CREATE TABLE dr (ts TIMESTAMP, sym SYMBOL, amt NUMERIC(10,2), n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO dr VALUES ('2026-12-11 10:00:00', 'A', 1.25, 5), \
+                 ('2026-12-11 11:00:00', 'B', 2.50, 6)",
+            )
+            .expect("insert");
+        let rs = match engine
+            .execute("DELETE FROM dr WHERE n = 5 RETURNING ts, amt, n * 2 AS dbl")
+            .expect("delete returning")
+        {
+            QueryResult::Rows(rs) => rs,
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(rs.column_names, vec!["ts", "amt", "dbl"]);
+        assert_eq!(rs.rows().len(), 1);
+        let fields = fields_from_result_set(&rs, None);
+        assert_eq!(fields.len(), 3);
+        assert_eq!(*fields[0].datatype(), Type::TIMESTAMP);
+        assert_eq!(fields[1].datatype().oid(), 1700, "numeric oid");
+        assert_eq!(
+            fields[1].type_modifier(),
+            crate::types::encode_numeric_typmod(10, 2),
+            "numeric typmod survives the RETURNING projection"
+        );
+        assert_eq!(*fields[2].datatype(), Type::INT8, "n * 2 is bigint");
+
+        // `RETURNING *` reports every table column in schema order.
+        let star = match engine
+            .execute("DELETE FROM dr WHERE n = 6 RETURNING *")
+            .expect("delete returning star")
+        {
+            QueryResult::Rows(rs) => rs,
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(star.column_names, vec!["ts", "sym", "amt", "n"]);
+        assert_eq!(star.rows().len(), 1);
+    }
+
+    #[test]
     fn delete_command_tag_always_prints_count() {
         // PostgreSQL prints `DELETE 0` (design §2.4/§15): DELETE
         // joins INSERT in command_tag's always-count branch.
@@ -6226,6 +6301,47 @@ mod tests {
         assert_eq!(tag_of("INSERT", 3), "INSERT 0 3");
         assert_eq!(tag_of("DROP TABLE", 0), "DROP TABLE");
         assert_eq!(tag_of("DROP TABLE", 2), "DROP TABLE 2");
+    }
+
+    #[test]
+    fn delete_returning_keeps_delete_command_tag() {
+        // Both simple and extended protocols go through handle_sql_inner,
+        // so this one helper decides the tag for both (pgjdbc and psql).
+        // Render the tag exactly as pgwire does: it appends the DataRow
+        // count itself via `Tag::new(tag).with_rows(rows)`. The helper
+        // must therefore return a bare prefix, never a pre-counted tag
+        // (which would render a bogus `DELETE 1 1` / `INSERT 0 1 1`).
+        let tag_of = |sql: &str, rows: usize| -> Option<String> {
+            returning_command_tag(sql).map(|tag| {
+                let complete: pgwire::messages::response::CommandComplete =
+                    Tag::new(tag).with_rows(rows).into();
+                complete.tag
+            })
+        };
+        assert_eq!(
+            tag_of("DELETE FROM t WHERE n > 2 RETURNING n", 2),
+            Some("DELETE 2".to_string())
+        );
+        assert_eq!(
+            tag_of("delete from t returning *", 0),
+            Some("DELETE 0".to_string())
+        );
+        assert_eq!(
+            tag_of("INSERT INTO t VALUES (1) RETURNING n", 1),
+            Some("INSERT 0 1".to_string())
+        );
+        assert_eq!(
+            tag_of("INSERT INTO t VALUES (1) RETURNING n", 0),
+            Some("INSERT 0 0".to_string())
+        );
+        // A plain SELECT keeps the default SELECT tag.
+        assert_eq!(tag_of("SELECT n FROM t", 5), None);
+        // Leading whitespace/comments before the keyword are handled by
+        // the same trim_start the INSERT path used before RETURNING.
+        assert_eq!(
+            tag_of("   DELETE FROM t RETURNING n", 3),
+            Some("DELETE 3".to_string())
+        );
     }
 
     #[test]

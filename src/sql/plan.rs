@@ -64,14 +64,12 @@ pub enum LogicalPlan {
     },
     /// `INSERT`.
     Insert(Box<InsertPlan>),
-    /// `DELETE FROM <table> [AS <alias>] [WHERE <condition>]`
+    /// `DELETE FROM <table> [AS <alias>] [WHERE <condition>] [RETURNING ...]`
     /// (design §2.1/§5.1): one target table, predicate planned with
     /// the same rules as a SELECT `WHERE` over that table.
     /// `referenced_cols` indexes the target schema (column pruning
-    /// for the task-5 scan). Execution returns
-    /// [`Error::Unsupported`] until task 5 — planning must never
-    /// expose a half-correct DELETE (§24).
-    #[allow(dead_code)] // where_expr/referenced_cols read by the task-5 executor
+    /// for the scan). `returning` is the optional `RETURNING` projection
+    /// planned against the target alias/schema; empty means no clause.
     Delete {
         /// Target table name (normalized).
         table: String,
@@ -79,6 +77,10 @@ pub enum LogicalPlan {
         where_expr: Option<Expr>,
         /// Schema column indexes the predicate references.
         referenced_cols: BTreeSet<usize>,
+        /// `RETURNING` projection over the deleted rows (empty = none).
+        /// Planned exactly like `INSERT ... RETURNING`, so column lists,
+        /// `*`, expressions and aliases all work with correct result types.
+        returning: Vec<ProjectionItem>,
     },
     /// `SELECT` (a single select, or a UNION of selects).
     Select(Box<QueryPlan>),
@@ -3148,74 +3150,7 @@ fn plan_insert(
                     ty: SqlType::from_column_def(def),
                 })
                 .collect();
-            let mut aggregates: Vec<AggregateDef> = Vec::new();
-            let mut windows: Vec<WindowDef> = Vec::new();
-            let empty_aliases: HashMap<String, Expr> = HashMap::new();
-            let mut projection: Vec<ProjectionItem> = Vec::new();
-            for item in items {
-                match item {
-                    sast::SelectItem::UnnamedExpr(ast) => {
-                        let mut planner = ExprPlanner {
-                            depth: 0,
-                            columns: &columns,
-                            engine,
-                            ctx: base_ctx,
-                            aliases: &empty_aliases,
-                            alias_mode: false,
-                            aggregates: &mut aggregates,
-                            windows: &mut windows,
-                            allow_window: false,
-                        };
-                        let planned = planner.plan(ast, false)?;
-                        let name = default_output_name(ast, &planned);
-                        projection.push(ProjectionItem {
-                            expr: planned,
-                            name,
-                        });
-                    }
-                    sast::SelectItem::ExprWithAlias { expr, alias } => {
-                        let mut planner = ExprPlanner {
-                            depth: 0,
-                            columns: &columns,
-                            engine,
-                            ctx: base_ctx,
-                            aliases: &empty_aliases,
-                            alias_mode: false,
-                            aggregates: &mut aggregates,
-                            windows: &mut windows,
-                            allow_window: false,
-                        };
-                        let planned = planner.plan(expr, false)?;
-                        projection.push(ProjectionItem {
-                            expr: planned,
-                            name: norm_ident(alias),
-                        });
-                    }
-                    sast::SelectItem::Wildcard(opts) => {
-                        check_wildcard_options(opts)?;
-                        expand_wildcard(&columns, None, &mut projection)?;
-                    }
-                    sast::SelectItem::QualifiedWildcard(kind, opts) => {
-                        check_wildcard_options(opts)?;
-                        match kind {
-                            sast::SelectItemQualifiedWildcardKind::ObjectName(qualifier) => {
-                                let wanted = object_name_last(qualifier)?;
-                                expand_wildcard(&columns, Some(&wanted), &mut projection)?;
-                            }
-                            sast::SelectItemQualifiedWildcardKind::Expr(_) => {
-                                return unsupported("expression wildcards in RETURNING")
-                            }
-                        }
-                    }
-                    sast::SelectItem::ExprWithAliases { .. } => {
-                        return unsupported("multi-alias RETURNING items")
-                    }
-                }
-            }
-            if projection.is_empty() {
-                return type_error("RETURNING list is empty");
-            }
-            projection
+            plan_returning_items(engine, items, &columns, base_ctx)?
         }
     };
     Ok(LogicalPlan::Insert(Box::new(InsertPlan {
@@ -3224,6 +3159,88 @@ fn plan_insert(
         source,
         returning,
     })))
+}
+
+/// Plan the `RETURNING` list of an `INSERT` or a `DELETE` against the
+/// target table's `columns` (which already carry the table alias as
+/// qualifier). Shared so both statements accept the same surface:
+/// column lists, `*`/`t.*`, arbitrary expressions and aliases, with
+/// planner-derived output names and result types. An empty list is
+/// rejected (a `RETURNING` clause must project at least one item).
+fn plan_returning_items(
+    engine: &crate::Engine,
+    items: &[sast::SelectItem],
+    columns: &[CombinedColumn],
+    ctx: &PlanCtx,
+) -> Result<Vec<ProjectionItem>> {
+    let mut aggregates: Vec<AggregateDef> = Vec::new();
+    let mut windows: Vec<WindowDef> = Vec::new();
+    let empty_aliases: HashMap<String, Expr> = HashMap::new();
+    let mut projection: Vec<ProjectionItem> = Vec::new();
+    for item in items {
+        match item {
+            sast::SelectItem::UnnamedExpr(ast) => {
+                let mut planner = ExprPlanner {
+                    depth: 0,
+                    columns,
+                    engine,
+                    ctx,
+                    aliases: &empty_aliases,
+                    alias_mode: false,
+                    aggregates: &mut aggregates,
+                    windows: &mut windows,
+                    allow_window: false,
+                };
+                let planned = planner.plan(ast, false)?;
+                let name = default_output_name(ast, &planned);
+                projection.push(ProjectionItem {
+                    expr: planned,
+                    name,
+                });
+            }
+            sast::SelectItem::ExprWithAlias { expr, alias } => {
+                let mut planner = ExprPlanner {
+                    depth: 0,
+                    columns,
+                    engine,
+                    ctx,
+                    aliases: &empty_aliases,
+                    alias_mode: false,
+                    aggregates: &mut aggregates,
+                    windows: &mut windows,
+                    allow_window: false,
+                };
+                let planned = planner.plan(expr, false)?;
+                projection.push(ProjectionItem {
+                    expr: planned,
+                    name: norm_ident(alias),
+                });
+            }
+            sast::SelectItem::Wildcard(opts) => {
+                check_wildcard_options(opts)?;
+                expand_wildcard(columns, None, &mut projection)?;
+            }
+            sast::SelectItem::QualifiedWildcard(kind, opts) => {
+                check_wildcard_options(opts)?;
+                match kind {
+                    sast::SelectItemQualifiedWildcardKind::ObjectName(qualifier) => {
+                        let wanted = object_name_last(qualifier)?;
+                        expand_wildcard(columns, Some(&wanted), &mut projection)?;
+                    }
+                    sast::SelectItemQualifiedWildcardKind::Expr(_) => {
+                        return unsupported("expression wildcards in RETURNING")
+                    }
+                }
+            }
+            sast::SelectItem::ExprWithAliases { .. } => {
+                return unsupported("multi-alias RETURNING items")
+            }
+        }
+    }
+    if projection.is_empty() {
+        return type_error("RETURNING list is empty");
+    }
+    Ok(projection)
 }
 
 /// Whether a planned expression contains a subquery node
@@ -3299,12 +3316,14 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
     false
 }
 
-/// Plan `DELETE FROM <table> [AS <alias>] [WHERE ...]` (design
-/// §2.1, task 2). Exactly one plain-table target; the predicate is
+/// Plan `DELETE FROM <table> [AS <alias>] [WHERE ...] [RETURNING ...]`
+/// (design §2.1, task 2). Exactly one plain-table target; the predicate is
 /// planned with the same `ExprPlanner` configuration as a SELECT
 /// `WHERE` (`allow_agg = false`, `allow_window = false`), plus an
-/// explicit subquery rejection. Every other DELETE surface
-/// (`RETURNING`, `USING`, MySQL `ORDER BY`/`LIMIT`, multi-table
+/// explicit subquery rejection. `RETURNING` is planned against the same
+/// (possibly aliased) target columns as the predicate, sharing the
+/// `INSERT ... RETURNING` planner. Every other DELETE surface
+/// (`USING`, MySQL `ORDER BY`/`LIMIT`, multi-table
 /// lists, joins, `OUTPUT`, hints, `ON CLUSTER`, `ONLY`/inheritance)
 /// is [`Error::Unsupported`] — rejected loudly, never approximated.
 fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Result<LogicalPlan> {
@@ -3313,9 +3332,6 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
     }
     if del.using.is_some() {
         return unsupported("DELETE ... USING");
-    }
-    if del.returning.is_some() {
-        return unsupported("DELETE ... RETURNING");
     }
     if del.output.is_some() {
         return unsupported("DELETE ... OUTPUT");
@@ -3441,10 +3457,26 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
     if let Some(e) = &where_expr {
         e.collect_columns(&mut referenced_cols);
     }
+    // RETURNING is planned against the same columns as the predicate,
+    // so a table alias (`DELETE FROM t AS x ... RETURNING x.c`) resolves
+    // exactly as it does in the WHERE clause. Expressions, `*`, `t.*`
+    // and aliases all work; result types come from the planned expressions.
+    let returning = match &del.returning {
+        None => Vec::new(),
+        Some(items) => plan_returning_items(engine, items, &columns, ctx)?,
+    };
+    // RETURNING projects each deleted row independently; an aggregate (or
+    // a window function) has no per-row meaning and would never see the
+    // referenced columns the capture pass materialises. Reject it at plan
+    // time, like PostgreSQL, instead of returning a wrong value.
+    if returning.iter().any(|p| p.expr.contains_aggregate()) {
+        return unsupported("aggregates in DELETE RETURNING");
+    }
     Ok(LogicalPlan::Delete {
         table,
         where_expr,
         referenced_cols,
+        returning,
     })
 }
 
@@ -8431,6 +8463,7 @@ mod tests {
                 table,
                 where_expr,
                 referenced_cols,
+                ..
             } => (table, where_expr, referenced_cols),
             other => panic!("expected Delete plan for {sql:?}, got {other:?}"),
         }
@@ -8479,13 +8512,48 @@ mod tests {
     }
 
     #[test]
+    fn delete_plans_returning_forms() {
+        let e = std_engine();
+        let returning = |sql: &str| -> Vec<ProjectionItem> {
+            match plan_sql(&e, sql).expect("plan delete returning") {
+                LogicalPlan::Delete { returning, .. } => returning,
+                other => panic!("expected Delete plan for {sql:?}, got {other:?}"),
+            }
+        };
+        // Column list, `*`, table-qualified `*`, expressions and aliases
+        // share the INSERT RETURNING planner (correct projected types).
+        let list = returning("DELETE FROM t WHERE n > 1 RETURNING n, sym, n + 1 AS nx");
+        assert_eq!(
+            list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["n", "sym", "nx"]
+        );
+        assert_eq!(list[2].expr.ty(), SqlType::Long);
+        let star = returning("DELETE FROM t RETURNING *");
+        assert_eq!(star.len(), 3);
+        assert_eq!(
+            star.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["ts", "sym", "n"]
+        );
+        // Alias-qualified RETURNING resolves against the target alias.
+        let aliased = returning("DELETE FROM t AS x WHERE x.n > 0 RETURNING x.n AS kept, x.sym");
+        assert_eq!(
+            aliased.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["kept", "sym"]
+        );
+        // Unknown column in RETURNING is a planner error, before any delete.
+        assert!(matches!(
+            plan_err(&e, "DELETE FROM t RETURNING nope"),
+            Error::UnknownColumn(_)
+        ));
+    }
+
+    #[test]
     fn delete_rejects_unsupported_clauses() {
         let e = std_engine();
         // Clauses the generic parser surfaces on the Delete node:
         // each must be Unsupported at plan time (§2.1/D10), never a
         // silent approximation.
         for sql in [
-            "DELETE FROM t WHERE n > 1 RETURNING n",
             "DELETE FROM t USING t AS u WHERE u.n > 1",
             "DELETE FROM t, t WHERE n > 1",
             "DELETE FROM ONLY t WHERE n > 1",

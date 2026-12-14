@@ -4802,6 +4802,58 @@ async fn raft_delete_all_nodes_equal() {
     cluster.stop_all().await;
 }
 
+/// `DELETE ... RETURNING` through the Raft pipeline: the leader returns
+/// exactly the rows its `DeleteCommit` removes (expressions and aliases
+/// included), and every follower converges to the same live set.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_returning_matches_committed_rows() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let _ = cluster.create_trades_on_leader().await;
+    for batch in 0..4 {
+        cluster.insert_batch_on_leader(batch * 10, 10).await;
+    }
+    let seeded = cluster.nodes[cluster.leader_idx().unwrap()].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, seeded, Duration::from_secs(20)).await;
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let rs = loop {
+        if let Some(idx) = cluster.leader_idx() {
+            match cluster.nodes[idx]
+                .eng()
+                .execute("DELETE FROM trades WHERE n >= 20 RETURNING n, n * 2 AS dbl")
+            {
+                Ok(QueryResult::Rows(rs)) => break rs,
+                Err(Error::NotLeader(_)) => {}
+                other => panic!("DELETE RETURNING on leader: {other:?}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no leader for DELETE RETURNING"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(rs.column_names, vec!["n", "dbl"]);
+    assert_eq!(rs.rows().len(), 20, "RETURNING rows = rows committed");
+    // Every returned row is one that was removed: 20..39, doubled.
+    let mut got: Vec<i64> = rs
+        .rows()
+        .iter()
+        .map(|r| match r[0] {
+            Value::Long(n) => n,
+            ref other => panic!("expected long, got {other:?}"),
+        })
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, (20..40).collect::<Vec<_>>());
+
+    assert_delete_converged(&cluster, 20).await;
+    cluster.stop_all().await;
+}
+
 /// The tombstone is a durable file in the partition root: cold
 /// restarting every node in turn must not resurrect deleted rows.
 #[tokio::test(flavor = "multi_thread")]
