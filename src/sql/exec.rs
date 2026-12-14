@@ -20,7 +20,7 @@
 //! accumulator path, which shares the same merge/finalize pipeline.
 
 use std::collections::hash_map::Entry as MapEntry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
@@ -44,7 +44,7 @@ use super::expr::{
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
     LogicalPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SourcePlan,
-    UnionPlan, WindowDef, WindowFunc,
+    UnionPlan, WindowDef, WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -13934,6 +13934,17 @@ pub fn execute_query(
             if rewritten.latest_on.is_some() {
                 return execute_latest_on(engine, &rewritten, dict, now_ns, stats);
             }
+            if rewritten.source.as_ref().is_some_and(|s| {
+                matches!(
+                    s.as_ref(),
+                    SourcePlan::Join {
+                        join_type: JoinType::Window,
+                        ..
+                    }
+                )
+            }) {
+                return execute_window_join(engine, &rewritten, dict, now_ns, stats);
+            }
             if !rewritten.windows.is_empty() {
                 return execute_with_windows(engine, &rewritten, dict, now_ns, stats);
             }
@@ -19901,6 +19912,7 @@ fn rewrite_source(
             output,
             tolerance_ns,
             strict,
+            window,
         } => SourcePlan::Join {
             left: Box::new(rewrite_source(engine, left, dict, now_ns, stats)?),
             right: Box::new(rewrite_source(engine, right, dict, now_ns, stats)?),
@@ -19913,6 +19925,17 @@ fn rewrite_source(
             output: output.clone(),
             tolerance_ns: *tolerance_ns,
             strict: *strict,
+            window: match window {
+                Some(w) => Some(WindowJoinPlan {
+                    lo_offset_ns: w.lo_offset_ns,
+                    hi_offset_ns: w.hi_offset_ns,
+                    prevailing: w.prevailing,
+                    left_time: rewrite_expr(engine, &w.left_time, dict, now_ns, stats)?,
+                    right_time: rewrite_expr(engine, &w.right_time, dict, now_ns, stats)?,
+                    left_width: w.left_width,
+                }),
+                None => None,
+            },
         },
         other => other.clone(),
     })
@@ -21018,7 +21041,16 @@ fn execute_source(
             output,
             tolerance_ns,
             strict,
+            window: _,
         } => {
+            if *join_type == JoinType::Window {
+                // Reached only when a WINDOW JOIN is not its SELECT's
+                // root (the planner rejects that); the dedicated
+                // executor in `execute_query` handles the root shape.
+                return Err(Error::Unsupported(
+                    "WINDOW JOIN must be the outermost join in its SELECT".to_string(),
+                ));
+            }
             if *join_type == JoinType::Asof {
                 return execute_asof_join(
                     engine,
@@ -22690,6 +22722,7 @@ fn source_contains_asof(source: &SourcePlan) -> bool {
             ..
         } => {
             *join_type == JoinType::Asof
+                || *join_type == JoinType::Window
                 || source_contains_asof(left)
                 || source_contains_asof(right)
         }
@@ -23323,6 +23356,1061 @@ fn execute_asof_join(
         cols,
     };
     filter_relation(&out, &post_preds, dict_ref, now_ns, stats.cancel_token())
+}
+
+/// Typed right-side aggregate argument column for the WINDOW JOIN
+/// executor (one value per right-relation row, evaluated once).
+enum WArg {
+    Long(Vec<Option<i64>>),
+    Float(Vec<Option<f64>>),
+    Ts(Vec<Option<i64>>),
+    Bool(Vec<Option<bool>>),
+    Text(Vec<Option<String>>),
+    Num(Vec<Option<Decimal>>),
+    /// `count(*)` (no argument).
+    None,
+}
+
+impl WArg {
+    fn is_null(&self, i: usize) -> bool {
+        match self {
+            WArg::Long(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Float(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Ts(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Bool(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Text(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::Num(v) => v.get(i).map(|o| o.is_none()).unwrap_or(true),
+            WArg::None => true,
+        }
+    }
+
+    fn value(&self, i: usize, dict: &SymSnapshot) -> Value {
+        let _ = dict;
+        match self {
+            WArg::Long(v) => v
+                .get(i)
+                .copied()
+                .flatten()
+                .map(Value::Long)
+                .unwrap_or(Value::Null),
+            WArg::Float(v) => v
+                .get(i)
+                .copied()
+                .flatten()
+                .map(float_value)
+                .unwrap_or(Value::Null),
+            WArg::Ts(v) => v
+                .get(i)
+                .copied()
+                .flatten()
+                .map(Value::Timestamp)
+                .unwrap_or(Value::Null),
+            WArg::Bool(v) => v
+                .get(i)
+                .copied()
+                .flatten()
+                .map(Value::Bool)
+                .unwrap_or(Value::Null),
+            WArg::Text(v) => v
+                .get(i)
+                .cloned()
+                .flatten()
+                .map(Value::Text)
+                .unwrap_or(Value::Null),
+            WArg::Num(v) => v
+                .get(i)
+                .cloned()
+                .flatten()
+                .map(Value::Numeric)
+                .unwrap_or(Value::Null),
+            WArg::None => Value::Null,
+        }
+    }
+
+    /// Ordering of two non-NULL arguments (for the min/max deques).
+    fn cmp_at(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match self {
+            WArg::Long(v) | WArg::Ts(v) => v
+                .get(a)
+                .copied()
+                .flatten()
+                .cmp(&v.get(b).copied().flatten()),
+            WArg::Float(v) => match (v.get(a).copied().flatten(), v.get(b).copied().flatten()) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                _ => Ordering::Equal,
+            },
+            WArg::Bool(v) => v
+                .get(a)
+                .copied()
+                .flatten()
+                .cmp(&v.get(b).copied().flatten()),
+            WArg::Text(v) => v
+                .get(a)
+                .and_then(|o| o.as_ref())
+                .cmp(&v.get(b).and_then(|o| o.as_ref())),
+            WArg::Num(v) => v
+                .get(a)
+                .cloned()
+                .flatten()
+                .cmp(&v.get(b).cloned().flatten()),
+            WArg::None => Ordering::Equal,
+        }
+    }
+}
+
+/// Evaluate `expr` over `rel` into a typed [`WArg`] column (chunked,
+/// mirroring [`eval_over_relation`] but without per-row `Value`s for
+/// the common numeric/timestamp/bool shapes).
+fn eval_warg(
+    rel: &Relation,
+    expr: &Expr,
+    ty: SqlType,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+) -> Result<WArg> {
+    let mut out = match ty {
+        SqlType::Float | SqlType::Real => WArg::Float(Vec::with_capacity(rel.len)),
+        SqlType::Timestamp => WArg::Ts(Vec::with_capacity(rel.len)),
+        SqlType::Bool => WArg::Bool(Vec::with_capacity(rel.len)),
+        SqlType::Symbol | SqlType::Text | SqlType::Null => WArg::Text(Vec::with_capacity(rel.len)),
+        SqlType::Numeric(_) => WArg::Num(Vec::with_capacity(rel.len)),
+        _ => WArg::Long(Vec::with_capacity(rel.len)),
+    };
+    let mut start = 0;
+    while start < rel.len {
+        check_token(cancel)?;
+        let end = (start + CHUNK_ROWS).min(rel.len);
+        let chunk = relation_chunk(rel, start..end, dict, now_ns);
+        let vec = eval_expr(expr, &chunk)?;
+        for i in 0..chunk.len {
+            let s = vec.get_scalar(i, dict);
+            match &mut out {
+                WArg::Long(v) => v.push(match s {
+                    ScalarRef::Long(x) | ScalarRef::Timestamp(x) => Some(x),
+                    ScalarRef::Float(f) if f.is_finite() => Some(f.trunc() as i64),
+                    _ => match s.to_value(dict) {
+                        Value::Long(x) | Value::Timestamp(x) => Some(x),
+                        _ => None,
+                    },
+                }),
+                WArg::Ts(v) => v.push(match s {
+                    ScalarRef::Timestamp(x) | ScalarRef::Long(x) => Some(x),
+                    _ => match s.to_value(dict) {
+                        Value::Timestamp(x) | Value::Long(x) => Some(x),
+                        _ => None,
+                    },
+                }),
+                WArg::Float(v) => v.push(match s {
+                    ScalarRef::Float(f) => Some(f),
+                    ScalarRef::Long(x) => Some(x as f64),
+                    ScalarRef::Timestamp(x) => Some(x as f64),
+                    ScalarRef::Numeric8(c, scale) => Some(Decimal::from_coeff8(c, scale).to_f64()),
+                    ScalarRef::Numeric16(c, scale) => {
+                        Some(Decimal::from_coeff16(c, scale).to_f64())
+                    }
+                    ScalarRef::Decimal(d) => Some(d.to_f64()),
+                    _ => None,
+                }),
+                WArg::Bool(v) => v.push(match s {
+                    ScalarRef::Bool(b) => Some(b),
+                    _ => match s.to_value(dict) {
+                        Value::Bool(b) => Some(b),
+                        _ => None,
+                    },
+                }),
+                WArg::Text(v) => v.push(match s {
+                    ScalarRef::Text(t) => Some(t.to_string()),
+                    ScalarRef::Symbol(idx) => dict.get(idx).map(|t| t.to_string()),
+                    _ => match s.to_value(dict) {
+                        Value::Text(t) => Some(t),
+                        _ => None,
+                    },
+                }),
+                WArg::Num(v) => v.push(match s {
+                    ScalarRef::Long(x) => Some(Decimal::from_i64(x)),
+                    ScalarRef::Float(f) => Some(Decimal::from_f64(f)),
+                    ScalarRef::Numeric8(c, scale) => Some(Decimal::from_coeff8(c, scale)),
+                    ScalarRef::Numeric16(c, scale) => Some(Decimal::from_coeff16(c, scale)),
+                    ScalarRef::Decimal(d) => Some(d.clone()),
+                    _ => None,
+                }),
+                WArg::None => {}
+            }
+        }
+        start = end;
+    }
+    Ok(out)
+}
+
+fn warg_i128(arg: &WArg, row: usize) -> Result<Option<i128>> {
+    Ok(match arg {
+        WArg::Long(v) | WArg::Ts(v) => v.get(row).copied().flatten().map(i128::from),
+        WArg::Float(v) => match v.get(row).copied().flatten() {
+            Some(f) => Some(float_value_to_i128(f)?),
+            None => None,
+        },
+        WArg::Num(v) => match v.get(row).cloned().flatten() {
+            Some(d) => Some(float_value_to_i128(d.to_f64())?),
+            None => None,
+        },
+        _ => None,
+    })
+}
+
+fn warg_f64(arg: &WArg, row: usize) -> Option<f64> {
+    match arg {
+        WArg::Long(v) | WArg::Ts(v) => v.get(row).copied().flatten().map(|x| x as f64),
+        WArg::Float(v) => v.get(row).copied().flatten(),
+        WArg::Num(v) => v.get(row).cloned().flatten().map(|d| d.to_f64()),
+        _ => None,
+    }
+}
+
+fn warg_decimal(arg: &WArg, row: usize) -> Option<Decimal> {
+    match arg {
+        WArg::Long(v) | WArg::Ts(v) => v.get(row).copied().flatten().map(Decimal::from_i64),
+        WArg::Float(v) => v.get(row).copied().flatten().map(Decimal::from_f64),
+        WArg::Num(v) => v.get(row).cloned().flatten(),
+        _ => None,
+    }
+}
+
+/// Sliding-window state for one aggregate in a WINDOW JOIN sweep.
+enum WState {
+    Count(u64),
+    SumLong(i128, u64),
+    SumFloat(f64, u64),
+    SumDec(Decimal, u64),
+    AvgLong(i128, u64),
+    AvgFloat(f64, u64),
+    AvgDec(Decimal, u64),
+    /// Monotone deque of right-relation row indexes in segment order;
+    /// the front is the current extremum.
+    MinMax(VecDeque<usize>, bool),
+    /// Queue of the segment's non-NULL right-relation row indexes, in
+    /// segment order; front/back answer FIRST/LAST.
+    FirstLast(VecDeque<usize>),
+    /// No sliding maintenance: rescanned per left row at finalize.
+    Fallback,
+}
+
+fn wstate_new(def: &AggregateDef) -> WState {
+    if def.distinct {
+        return WState::Fallback;
+    }
+    match def.func {
+        AggFunc::Count => WState::Count(0),
+        AggFunc::Sum => {
+            if matches!(def.ty, SqlType::Float | SqlType::Real) {
+                WState::SumFloat(0.0, 0)
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                WState::SumDec(Decimal::zero(0), 0)
+            } else {
+                WState::SumLong(0, 0)
+            }
+        }
+        AggFunc::Avg => {
+            if matches!(
+                def.arg.as_ref().map(|a| a.ty()),
+                Some(SqlType::Float) | Some(SqlType::Real)
+            ) {
+                WState::AvgFloat(0.0, 0)
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                WState::AvgDec(Decimal::zero(0), 0)
+            } else {
+                WState::AvgLong(0, 0)
+            }
+        }
+        AggFunc::Min => WState::MinMax(VecDeque::new(), false),
+        AggFunc::Max => WState::MinMax(VecDeque::new(), true),
+        AggFunc::First | AggFunc::Last => WState::FirstLast(VecDeque::new()),
+        _ => WState::Fallback,
+    }
+}
+
+fn wstate_add(
+    st: &mut WState,
+    def: &AggregateDef,
+    arg: &WArg,
+    row: usize,
+    _pos: usize,
+) -> Result<()> {
+    use std::cmp::Ordering;
+    match st {
+        WState::Count(n) => {
+            if def.star || !arg.is_null(row) {
+                *n += 1;
+            }
+        }
+        WState::SumLong(sum, n) => {
+            if let Some(x) = warg_i128(arg, row)? {
+                *sum = sum
+                    .checked_add(x)
+                    .ok_or_else(|| Error::Overflow("sum overflowed".into()))?;
+                *n += 1;
+            }
+        }
+        WState::SumFloat(sum, n) => {
+            if let Some(x) = warg_f64(arg, row) {
+                *sum += x;
+                *n += 1;
+            }
+        }
+        WState::SumDec(sum, n) => {
+            if let Some(d) = warg_decimal(arg, row) {
+                *sum = sum.add(&d)?;
+                *n += 1;
+            }
+        }
+        WState::AvgLong(sum, n) => {
+            if let Some(x) = warg_i128(arg, row)? {
+                *sum = sum
+                    .checked_add(x)
+                    .ok_or_else(|| Error::Overflow("avg sum overflowed".into()))?;
+                *n += 1;
+            }
+        }
+        WState::AvgFloat(sum, n) => {
+            if let Some(x) = warg_f64(arg, row) {
+                *sum += x;
+                *n += 1;
+            }
+        }
+        WState::AvgDec(sum, n) => {
+            if let Some(d) = warg_decimal(arg, row) {
+                *sum = sum.add(&d)?;
+                *n += 1;
+            }
+        }
+        WState::MinMax(deque, is_max) => {
+            if !arg.is_null(row) {
+                while let Some(&back) = deque.back() {
+                    let ord = arg.cmp_at(back, row);
+                    let pop = if *is_max {
+                        ord == Ordering::Less
+                    } else {
+                        ord == Ordering::Greater
+                    };
+                    if !pop {
+                        break;
+                    }
+                    deque.pop_back();
+                }
+                deque.push_back(row);
+            }
+        }
+        WState::FirstLast(queue) => {
+            if !arg.is_null(row) {
+                queue.push_back(row);
+            }
+        }
+        WState::Fallback => {}
+    }
+    Ok(())
+}
+
+fn wstate_remove(
+    st: &mut WState,
+    def: &AggregateDef,
+    arg: &WArg,
+    row: usize,
+    _pos: usize,
+) -> Result<()> {
+    match st {
+        WState::Count(n) => {
+            if def.star || !arg.is_null(row) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::SumLong(sum, n) => {
+            if let Some(x) = warg_i128(arg, row)? {
+                *sum = sum
+                    .checked_sub(x)
+                    .ok_or_else(|| Error::Overflow("sum overflowed".into()))?;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::SumFloat(sum, n) => {
+            if let Some(x) = warg_f64(arg, row) {
+                *sum -= x;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::SumDec(sum, n) => {
+            if let Some(d) = warg_decimal(arg, row) {
+                *sum = sum.sub(&d)?;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::AvgLong(sum, n) => {
+            if let Some(x) = warg_i128(arg, row)? {
+                *sum = sum
+                    .checked_sub(x)
+                    .ok_or_else(|| Error::Overflow("avg sum overflowed".into()))?;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::AvgFloat(sum, n) => {
+            if let Some(x) = warg_f64(arg, row) {
+                *sum -= x;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::AvgDec(sum, n) => {
+            if let Some(d) = warg_decimal(arg, row) {
+                *sum = sum.sub(&d)?;
+                *n = n.saturating_sub(1);
+            }
+        }
+        WState::MinMax(deque, _) => {
+            if deque.front() == Some(&row) {
+                deque.pop_front();
+            }
+        }
+        WState::FirstLast(queue) => {
+            if queue.front() == Some(&row) {
+                queue.pop_front();
+            }
+        }
+        WState::Fallback => {}
+    }
+    Ok(())
+}
+
+/// Finalize one sliding state over the current segment (`seg` holds
+/// right-relation row indexes in segment order; fallback aggregates
+/// rescan it).
+fn wstate_finalize(
+    st: &WState,
+    def: &AggregateDef,
+    arg: &WArg,
+    seg: &[usize],
+    dict: &SymSnapshot,
+) -> Result<Value> {
+    let state = match st {
+        WState::Count(n) => AggState {
+            kind: AggKind::Count(*n),
+            seen: None,
+        },
+        WState::SumLong(sum, n) => AggState {
+            kind: AggKind::SumLong(*sum, *n),
+            seen: None,
+        },
+        WState::SumFloat(sum, n) => AggState {
+            kind: AggKind::SumFloat(*sum, *n),
+            seen: None,
+        },
+        WState::SumDec(sum, n) => AggState {
+            kind: AggKind::SumDecimal(sum.clone(), *n),
+            seen: None,
+        },
+        WState::AvgLong(sum, n) => AggState {
+            kind: AggKind::AvgLong(*sum, *n),
+            seen: None,
+        },
+        WState::AvgFloat(sum, n) => AggState {
+            kind: AggKind::AvgFloat(*sum, *n),
+            seen: None,
+        },
+        WState::AvgDec(sum, n) => AggState {
+            kind: AggKind::AvgDecimal(sum.clone(), *n),
+            seen: None,
+        },
+        WState::MinMax(deque, is_max) => {
+            let best = deque.front().map(|&r| arg.value(r, dict));
+            AggState {
+                kind: AggKind::MinMax(best, *is_max),
+                seen: None,
+            }
+        }
+        WState::FirstLast(queue) => {
+            let picked = match def.func {
+                AggFunc::Last => queue.back().map(|&r| arg.value(r, dict)),
+                _ => queue.front().map(|&r| arg.value(r, dict)),
+            };
+            AggState {
+                kind: match def.func {
+                    AggFunc::Last => AggKind::Last(picked),
+                    _ => AggKind::First(picked),
+                },
+                seen: None,
+            }
+        }
+        WState::Fallback => {
+            let mut state = fresh_agg_state(def);
+            for &r in seg {
+                let v = arg.value(r, dict);
+                update_agg(&mut state, def, Some(&v), dict)?;
+            }
+            return finalize_agg(&state, def, dict);
+        }
+    };
+    finalize_agg(&state, def, dict)
+}
+
+/// One key group of the WINDOW JOIN sweep: right rows sorted by
+/// `(time, storage order)` plus the group's left rows sorted by
+/// `(time, left index)`.
+struct WGroup {
+    rows: Vec<usize>,
+    times: Vec<i64>,
+    lefts: Vec<(usize, i64)>,
+}
+
+/// Sweep one key group: left rows advance in time order, so the
+/// window segment `[seg_l, seg_r)` (including the prevailing row for
+/// `WJ`) only moves forward and each right row enters/leaves once.
+fn sweep_window_group(
+    g: &WGroup,
+    w: &WindowJoinPlan,
+    defs: &[AggregateDef],
+    wargs: &[WArg],
+    dict: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<(usize, Vec<Value>)>> {
+    let mut states: Vec<WState> = defs.iter().map(wstate_new).collect();
+    let mut cur_l = 0usize;
+    let mut cur_r = 0usize;
+    let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(g.lefts.len());
+    for (li, &(lidx, t)) in g.lefts.iter().enumerate() {
+        if li & 8191 == 0 {
+            check_token(cancel)?;
+        }
+        let lo_bound = match w.lo_offset_ns {
+            Some(o) => t.saturating_add(o),
+            None => i64::MIN,
+        };
+        let hi_bound = match w.hi_offset_ns {
+            Some(o) => t.saturating_add(o),
+            None => i64::MAX,
+        };
+        let first_inside = g.times.partition_point(|&x| x < lo_bound);
+        let target_r = g.times.partition_point(|&x| x <= hi_bound);
+        let target_l = if w.prevailing && w.lo_offset_ns.is_some() && first_inside > 0 {
+            first_inside - 1
+        } else {
+            first_inside
+        };
+        while cur_r < target_r {
+            for (st, (def, arg)) in states.iter_mut().zip(defs.iter().zip(wargs.iter())) {
+                wstate_add(st, def, arg, g.rows[cur_r], cur_r)?;
+            }
+            cur_r += 1;
+        }
+        while cur_l < target_l {
+            for (st, (def, arg)) in states.iter_mut().zip(defs.iter().zip(wargs.iter())) {
+                wstate_remove(st, def, arg, g.rows[cur_l], cur_l)?;
+            }
+            cur_l += 1;
+        }
+        let seg = &g.rows[cur_l..cur_r];
+        let mut vals: Vec<Value> = Vec::with_capacity(defs.len());
+        for (st, (def, arg)) in states.iter().zip(defs.iter().zip(wargs.iter())) {
+            vals.push(wstate_finalize(st, def, arg, seg, dict)?);
+        }
+        out.push((lidx, vals));
+    }
+    Ok(out)
+}
+
+/// Bare left-side column expressions outside aggregates in the
+/// projection / HAVING / ORDER BY (the synthetic group keys for
+/// [`eval_group_expr`]). Bare right-side columns are an error here
+/// (the planner rejects them first).
+fn collect_bare_left_columns(plan: &SelectPlan, lwidth: usize) -> Result<Vec<Expr>> {
+    let mut out: Vec<Expr> = Vec::new();
+    let mut stack: Vec<&Expr> = Vec::new();
+    for item in &plan.projection {
+        stack.push(&item.expr);
+    }
+    if let Some(h) = &plan.having {
+        stack.push(h);
+    }
+    for item in &plan.order_by {
+        stack.push(&item.expr);
+    }
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Column { idx, name, .. } => {
+                if *idx >= lwidth {
+                    return Err(Error::Unsupported(format!(
+                        "WINDOW JOIN: right-side column {name:?} may only appear inside an aggregate"
+                    )));
+                }
+                if !out.iter().any(|c| c == e) {
+                    out.push(e.clone());
+                }
+            }
+            Expr::Literal(_) | Expr::Default | Expr::Aggregate { .. } | Expr::Window { .. } => {}
+            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::IsNull { expr, .. } => stack.push(expr),
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                for x in list {
+                    stack.push(x);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (cond, res) in whens {
+                    stack.push(cond);
+                    stack.push(res);
+                }
+                if let Some(x) = else_result {
+                    stack.push(x);
+                }
+            }
+            Expr::Cast { expr, .. } => stack.push(expr),
+            Expr::Function { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            Expr::Extract { expr, .. } => stack.push(expr),
+            Expr::IsDistinctFrom { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
+            Expr::InSubquery { expr, .. } => stack.push(expr),
+        }
+    }
+    Ok(out)
+}
+
+/// Execute a `WINDOW JOIN` select (design `WINDOW-JOIN.md`): one
+/// output row per left row, aggregates over the right rows in the
+/// time window around it (plus the prevailing row for `WJ`).
+fn execute_window_join(
+    engine: &crate::Engine,
+    plan: &SelectPlan,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<ResultSet> {
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    let source = plan
+        .source
+        .as_ref()
+        .ok_or_else(|| Error::Unsupported("WINDOW JOIN plan missing source".into()))?;
+    let SourcePlan::Join {
+        left,
+        right,
+        join_type,
+        on,
+        using,
+        window: Some(w),
+        ..
+    } = source.as_ref()
+    else {
+        return Err(Error::Unsupported(
+            "WINDOW JOIN plan missing window spec".into(),
+        ));
+    };
+    if *join_type != JoinType::Window || !using.is_empty() {
+        return Err(Error::Unsupported(
+            "WINDOW JOIN plan shape unexpected".into(),
+        ));
+    }
+    let left_out = source_output_columns(engine, left)?;
+    let right_out = source_output_columns(engine, right)?;
+    let lwidth = w.left_width;
+    let rwidth = right_out.len();
+    if left_out.len() != lwidth {
+        return Err(Error::Unsupported(
+            "WINDOW JOIN left width mismatch (internal)".into(),
+        ));
+    }
+
+    // Equality keys from ON (...) (validated by the planner; repeated
+    // here so a hand-built plan cannot slip a residual through).
+    let side_of = |e: &Expr| -> (bool, bool) {
+        let cols = expr_column_set(e);
+        let any_left = cols.iter().any(|&c| c < lwidth);
+        let any_right = cols.iter().any(|&c| c >= lwidth);
+        (!any_right, !any_left)
+    };
+    let mut keys: Vec<(Expr, Expr)> = Vec::new();
+    if let Some(on_expr) = on {
+        let mut conjuncts: Vec<&Expr> = Vec::new();
+        collect_conjuncts(on_expr, &mut conjuncts);
+        for conj in conjuncts {
+            if matches!(conj, Expr::Literal(Value::Bool(true))) {
+                continue;
+            }
+            match conj {
+                Expr::Binary {
+                    op: BinaryOp::Eq,
+                    left: a,
+                    right: b,
+                    ..
+                } => {
+                    let (l_only_a, r_only_a) = side_of(a);
+                    let (l_only_b, r_only_b) = side_of(b);
+                    let has_a = !expr_column_set(a).is_empty();
+                    let has_b = !expr_column_set(b).is_empty();
+                    if has_a && has_b && l_only_a && r_only_b {
+                        keys.push(((**a).clone(), (**b).clone()));
+                    } else if has_a && has_b && r_only_a && l_only_b {
+                        keys.push(((**b).clone(), (**a).clone()));
+                    } else {
+                        return Err(Error::Unsupported(
+                            "WINDOW JOIN ON (...) supports only equality keys between the \
+                             left and right sides"
+                                .to_string(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "WINDOW JOIN ON (...) supports only equality keys between the \
+                         left and right sides"
+                            .to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
+    // WHERE conjuncts: left-only/constant push to the left side,
+    // right-only push to the right side (before grouping/window
+    // membership/prevailing), mixed is an error.
+    let right_map: Vec<Option<usize>> = (0..lwidth + rwidth)
+        .map(|i| if i >= lwidth { Some(i - lwidth) } else { None })
+        .collect();
+    let mut left_preds: Vec<Expr> = Vec::new();
+    let mut right_preds: Vec<Expr> = Vec::new();
+    for conj in where_conjuncts(plan) {
+        let cols = expr_column_set(&conj);
+        let any_left = cols.iter().any(|&c| c < lwidth);
+        let any_right = cols.iter().any(|&c| c >= lwidth);
+        if any_left && any_right {
+            return Err(Error::Unsupported(
+                "WINDOW JOIN WHERE conjuncts must reference only one side".to_string(),
+            ));
+        }
+        if any_right {
+            right_preds.push(remap_expr_columns(&conj, &right_map));
+        } else {
+            left_preds.push(conj);
+        }
+    }
+
+    // Needed columns per side.
+    let mut left_needed: std::collections::HashSet<usize> = plan
+        .referenced_columns
+        .iter()
+        .copied()
+        .filter(|&p| p < lwidth)
+        .collect();
+    let mut right_needed: std::collections::HashSet<usize> = plan
+        .referenced_columns
+        .iter()
+        .copied()
+        .filter(|&p| p >= lwidth)
+        .map(|p| p - lwidth)
+        .collect();
+    for (le, re) in &keys {
+        left_needed.extend(expr_column_set(le).into_iter().filter(|&c| c < lwidth));
+        right_needed.extend(
+            expr_column_set(re)
+                .into_iter()
+                .filter(|&c| c >= lwidth)
+                .map(|c| c - lwidth),
+        );
+    }
+    left_needed.extend(
+        expr_column_set(&w.left_time)
+            .into_iter()
+            .filter(|&c| c < lwidth),
+    );
+    right_needed.extend(
+        expr_column_set(&w.right_time)
+            .into_iter()
+            .filter(|&c| c >= lwidth)
+            .map(|c| c - lwidth),
+    );
+    for def in &plan.aggregates {
+        if let Some(arg) = &def.arg {
+            for c in expr_column_set(arg) {
+                if c < lwidth {
+                    left_needed.insert(c);
+                } else {
+                    right_needed.insert(c - lwidth);
+                }
+            }
+        }
+    }
+
+    let left_rel = execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?;
+    let right_rel = execute_source(
+        engine,
+        right,
+        &right_needed,
+        &right_preds,
+        dict,
+        now_ns,
+        stats,
+    )?;
+    stats.materialised_join_rows += left_rel.len as u64;
+
+    // Per-row keys and times on both sides.
+    let mut left_key_vals: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
+    for (le, _) in &keys {
+        left_key_vals.push(eval_over_relation(
+            &left_rel,
+            le,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?);
+    }
+    let mut right_key_vals: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
+    for (_, re) in &keys {
+        let local = remap_expr_columns(re, &right_map);
+        right_key_vals.push(eval_over_relation(
+            &right_rel,
+            &local,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?);
+    }
+    let left_times: Vec<Option<i64>> = eval_over_relation(
+        &left_rel,
+        &w.left_time,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
+    )?
+    .iter()
+    .map(value_to_ts)
+    .collect();
+    let right_time_local = remap_expr_columns(&w.right_time, &right_map);
+    let right_times: Vec<Option<i64>> = eval_over_relation(
+        &right_rel,
+        &right_time_local,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
+    )?
+    .iter()
+    .map(value_to_ts)
+    .collect();
+
+    let transpose_keys = |key_vals: &[Vec<Value>], n: usize| -> Vec<Option<Vec<KeyVal>>> {
+        if key_vals.is_empty() {
+            return vec![Some(Vec::new()); n];
+        }
+        let mut out: Vec<Option<Vec<KeyVal>>> = Vec::with_capacity(n);
+        let mut iters: Vec<std::slice::Iter<'_, Value>> =
+            key_vals.iter().map(|c| c.iter()).collect();
+        for _ in 0..n {
+            let mut key: Vec<KeyVal> = Vec::with_capacity(key_vals.len());
+            let mut has_null = false;
+            for it in iters.iter_mut() {
+                let kv = asof_key_val(it.next().expect("key column length mismatch"));
+                if kv == KeyVal::Null {
+                    has_null = true;
+                }
+                key.push(kv);
+            }
+            out.push(if has_null { None } else { Some(key) });
+        }
+        out
+    };
+    let left_keys = transpose_keys(&left_key_vals, left_rel.len);
+    let right_keys = transpose_keys(&right_key_vals, right_rel.len);
+
+    // Typed aggregate arguments over the right relation.
+    let mut wargs: Vec<WArg> = Vec::with_capacity(plan.aggregates.len());
+    for def in &plan.aggregates {
+        match &def.arg {
+            None => wargs.push(WArg::None),
+            Some(arg) => {
+                let local = remap_expr_columns(arg, &right_map);
+                wargs.push(eval_warg(
+                    &right_rel,
+                    &local,
+                    arg.ty(),
+                    dict_ref,
+                    now_ns,
+                    stats.cancel_token(),
+                )?);
+            }
+        }
+    }
+
+    // Group right rows by key (NULL time/key rows are in no set and
+    // never prevailing), then attach left rows with valid key+time.
+    let mut groups: HashMap<Vec<KeyVal>, WGroup> = HashMap::new();
+    for j in 0..right_rel.len {
+        if j & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
+        if right_times[j].is_none() {
+            continue;
+        }
+        let Some(key) = &right_keys[j] else {
+            continue;
+        };
+        groups
+            .entry(key.clone())
+            .or_insert_with(|| WGroup {
+                rows: Vec::new(),
+                times: Vec::new(),
+                lefts: Vec::new(),
+            })
+            .rows
+            .push(j);
+    }
+    for g in groups.values_mut() {
+        g.rows.sort_by(|&a, &b| {
+            let ta = right_times[a].unwrap_or(i64::MIN);
+            let tb = right_times[b].unwrap_or(i64::MIN);
+            ta.cmp(&tb).then_with(|| a.cmp(&b))
+        });
+        g.times = g
+            .rows
+            .iter()
+            .map(|&j| right_times[j].unwrap_or(i64::MIN))
+            .collect();
+    }
+    for i in 0..left_rel.len {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
+        if let (Some(t), Some(key)) = (left_times[i], &left_keys[i]) {
+            groups
+                .entry(key.clone())
+                .or_insert_with(|| WGroup {
+                    rows: Vec::new(),
+                    times: Vec::new(),
+                    lefts: Vec::new(),
+                })
+                .lefts
+                .push((i, t));
+        }
+    }
+    for g in groups.values_mut() {
+        g.lefts
+            .sort_by(|&a, &b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    // Empty-set aggregate values (NULL keys/times, missing groups).
+    let empty_vals: Vec<Value> = plan
+        .aggregates
+        .iter()
+        .zip(wargs.iter())
+        .map(|(def, arg)| wstate_finalize(&wstate_new(def), def, arg, &[], dict_ref))
+        .collect::<Result<Vec<Value>>>()?;
+    let mut agg_results: Vec<Vec<Value>> = vec![empty_vals; left_rel.len];
+
+    // Sweep groups in parallel; results are per-left-row, so the
+    // thread count cannot change them.
+    let cancel_token = stats.cancel_token.clone();
+    let defs: &[AggregateDef] = &plan.aggregates;
+    let per_group: Vec<Vec<(usize, Vec<Value>)>> = groups
+        .into_values()
+        .collect::<Vec<WGroup>>()
+        .into_par_iter()
+        .map(|g| sweep_window_group(&g, w, defs, &wargs, dict_ref, cancel_token.as_deref()))
+        .collect::<Result<Vec<_>>>()?;
+    for res in per_group {
+        for (i, vals) in res {
+            agg_results[i] = vals;
+        }
+    }
+
+    // Project per left row (bare left columns are the synthetic group
+    // keys), then HAVING / DISTINCT / ORDER BY / LIMIT as usual.
+    let bare_cols = collect_bare_left_columns(plan, lwidth)?;
+    let mut entries: Vec<Entry> = Vec::with_capacity(left_rel.len);
+    for (i, agg_values) in agg_results.iter().enumerate() {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
+        let key_values: Vec<Value> = bare_cols
+            .iter()
+            .map(|c| match c {
+                Expr::Column { idx, .. } => left_rel
+                    .cols
+                    .get(*idx)
+                    .map(|col| relcol_get_value(col, i, dict_ref))
+                    .unwrap_or(Value::Null),
+                _ => Value::Null,
+            })
+            .collect();
+        if let Some(having) = &plan.having {
+            let verdict = eval_group_expr(
+                having,
+                &bare_cols,
+                &key_values,
+                agg_values,
+                dict_ref,
+                now_ns,
+            )?;
+            if !matches!(verdict, Value::Bool(true)) {
+                continue;
+            }
+        }
+        let mut values = Vec::with_capacity(plan.projection.len());
+        for item in &plan.projection {
+            values.push(eval_group_expr(
+                &item.expr,
+                &bare_cols,
+                &key_values,
+                agg_values,
+                dict_ref,
+                now_ns,
+            )?);
+        }
+        let mut keys_out = Vec::with_capacity(plan.order_by.len());
+        for item in &plan.order_by {
+            keys_out.push(eval_group_expr(
+                &item.expr,
+                &bare_cols,
+                &key_values,
+                agg_values,
+                dict_ref,
+                now_ns,
+            )?);
+        }
+        entries.push(Entry {
+            values,
+            keys: keys_out,
+        });
+    }
+    if plan.distinct {
+        entries = apply_distinct(entries);
+    }
+    sort_entries(&mut entries, &plan.order_by, dict_ref, stats.cancel_token())?;
+    let entries = apply_offset_limit(entries, plan.offset, plan.limit);
+    entries_to_result_set(plan, entries)
 }
 
 /// Direct ASOF path over a base-table right side: per left row, binary
@@ -24000,7 +25088,7 @@ fn try_execute_join_streaming(
     else {
         return None;
     };
-    if *join_type == JoinType::Asof {
+    if *join_type == JoinType::Asof || *join_type == JoinType::Window {
         return None;
     }
     if *join_type == JoinType::Cross {
@@ -24057,7 +25145,7 @@ fn try_execute_join_streaming(
             (None, Some(rn)) => (false, rn, left.as_ref()),
             (None, None) => return None,
         },
-        JoinType::Cross | JoinType::Asof => return None,
+        JoinType::Cross | JoinType::Asof | JoinType::Window => return None,
     };
 
     let handle = engine.lookup_table(&probe_name).ok()?;
@@ -24715,6 +25803,7 @@ fn try_execute_asof_streaming_agg(
         output,
         tolerance_ns,
         strict,
+        window: _,
     } = source.as_ref()
     else {
         return None;

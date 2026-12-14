@@ -46,6 +46,7 @@ libc = "0.2"
 # (WAL fsync fault hook) without production binaries carrying it.
 esuyo-tsdb = { path = ".", features = ["fault-inject"] }
 tempfile = "3"
+rayon = "1.12.0"
 # Test-only: pgwire's ClientInfo (server-api-ring) names this type in
 # client_certificates(); the fake client in src/pg/mod.rs tests must
 # name it too. Already in Cargo.lock transitively via pgwire.

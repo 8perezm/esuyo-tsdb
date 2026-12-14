@@ -1,0 +1,99 @@
+# WINDOW JOIN (wj/wj1): aggregates over a time window around each left row.
+
+statement ok
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)
+
+statement ok
+INSERT INTO trades VALUES ('2026-12-11 09:30:00', 'AAPL', 100.0, 10), ('2026-12-11 09:31:00', 'AAPL', 101.0, 20), ('2026-12-11 09:32:00', 'AAPL', 102.0, 30), ('2026-12-11 10:05:00', 'AAPL', 110.0, 40), ('2026-12-11 09:30:00', 'MSFT', 200.0, 5), ('2026-12-11 09:45:00', 'MSFT', 210.0, 6), ('2026-12-11 10:05:00', 'MSFT', 220.0, 7), ('2026-12-12 09:30:00', 'AAPL', 120.0, 50)
+
+statement ok
+CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)
+
+statement ok
+INSERT INTO quotes VALUES ('2026-12-11 09:29:00', 'AAPL', 99.0, 2), ('2026-12-11 09:31:00', 'AAPL', 101.5, 2), ('2026-12-11 09:31:00', 'AAPL', 102.5, 2), ('2026-12-11 10:00:00', 'AAPL', 109.0, 2), ('2026-12-11 09:30:00', 'MSFT', 199.0, 2), ('2026-12-11 09:50:00', 'MSFT', 215.0, 2)
+
+query TRTT
+SELECT t.sym, t.ts, COUNT(*), AVG(q.px) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING ORDER BY t.ts, t.sym
+----
+AAPL	2026-12-11 09:30:00.000000	3	101
+MSFT	2026-12-11 09:30:00.000000	1	199
+AAPL	2026-12-11 09:31:00.000000	3	101
+AAPL	2026-12-11 09:32:00.000000	3	101
+MSFT	2026-12-11 09:45:00.000000	1	199
+AAPL	2026-12-11 10:05:00.000000	1	109
+MSFT	2026-12-11 10:05:00.000000	1	215
+AAPL	2026-12-12 09:30:00.000000	1	109
+
+query TRTT
+SELECT t.sym, t.ts, COUNT(*), AVG(q.px) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ1 ORDER BY t.ts, t.sym
+----
+AAPL	2026-12-11 09:30:00.000000	3	101
+MSFT	2026-12-11 09:30:00.000000	1	199
+AAPL	2026-12-11 09:31:00.000000	2	102
+AAPL	2026-12-11 09:32:00.000000	2	102
+MSFT	2026-12-11 09:45:00.000000	0	NULL
+AAPL	2026-12-11 10:05:00.000000	0	NULL
+MSFT	2026-12-11 10:05:00.000000	0	NULL
+AAPL	2026-12-12 09:30:00.000000	0	NULL
+
+query TRTTR
+SELECT t.sym, t.ts, COUNT(*) AS n, SUM(q.px * q.qty) / SUM(q.qty) AS vwap, SUM(q.px) AS s FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ WHERE t.ts = '2026-12-11 09:31:00'
+----
+AAPL	2026-12-11 09:31:00.000000	3	101	303
+
+query TTTTT
+SELECT t.sym, MIN(q.px), MAX(q.px), FIRST(q.px), LAST(q.px) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ WHERE t.sym = 'MSFT' AND t.ts = '2026-12-11 09:45:00'
+----
+MSFT	199	199	199	199
+
+query TT
+SELECT t.sym, COUNT(*) FROM trades t WINDOW JOIN quotes q RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ1 WHERE t.sym = 'AAPL' AND t.ts = '2026-12-11 09:30:00'
+----
+AAPL	4
+
+query TT
+SELECT t.sym, COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ WHERE t.ts = '2026-12-11 09:32:00' AND q.px > 100
+----
+AAPL	2
+
+query TT
+SELECT t.sym, COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ HAVING COUNT(*) >= 3 ORDER BY t.ts, t.sym
+----
+AAPL	3
+AAPL	3
+AAPL	3
+
+statement ok
+CREATE TABLE mn_trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)
+
+statement ok
+INSERT INTO mn_trades VALUES ('2026-12-11 23:59:30', 'AAPL', 50.0)
+
+statement ok
+CREATE TABLE mn_quotes (ts TIMESTAMP, sym SYMBOL, px DOUBLE)
+
+statement ok
+INSERT INTO mn_quotes VALUES ('2026-12-11 23:59:00', 'AAPL', 48.0), ('2026-12-12 00:00:10', 'AAPL', 52.0)
+
+query TTT
+SELECT t.sym, COUNT(*), AVG(q.px) FROM mn_trades t WINDOW JOIN mn_quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ1
+----
+AAPL	2	50
+
+statement error
+SELECT q.px FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING
+
+statement error
+SELECT SUM(t.px) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING
+
+statement error
+SELECT COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym AND t.ts > q.ts) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING
+
+statement error
+SELECT COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WHERE t.sym = q.sym
+
+statement error
+SELECT t.sym, COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING GROUP BY t.sym
+
+statement error
+SELECT * FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m FOLLOWING AND 1m PRECEDING

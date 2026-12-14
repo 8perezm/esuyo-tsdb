@@ -736,6 +736,83 @@ With `TOLERANCE 1m` added to the ASOF query, the MSFT `09:45` trade,
 both `10:05` trades and the next-day trade match nothing (their latest
 quotes are more than a minute old) and their `px` comes back NULL.
 
+### WINDOW JOIN — aggregates over a time window around each trade
+
+`WINDOW JOIN` (kdb+ `wj`/`wj1`) keeps every left row, like `ASOF JOIN`,
+but instead of attaching one right row it aggregates the right rows in a
+time window around the left row. For a trade at time `ts` the window is
+`[ts + lo, ts + hi]` (both ends inclusive); the contributing set is the
+right rows with equal join keys and time inside the window — plus, in
+the default `WJ` mode, the single *prevailing* row: the last right row
+with the same keys strictly before the window start (a row exactly at
+the window start is inside the window, never double-counted). `WJ1`
+drops the prevailing row. Bounds are `<interval> PRECEDING`,
+`<interval> FOLLOWING`, `CURRENT ROW`, or `UNBOUNDED PRECEDING/FOLLOWING`
+with the usual interval units.
+
+```sql
+SELECT t.sym, t.ts, COUNT(*) AS n, AVG(q.px) AS avg_px
+FROM trades t
+WINDOW JOIN quotes q ON (t.sym = q.sym)
+  RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING
+ORDER BY t.ts, t.sym;
+```
+
+```text
+ sym  |        ts        | n | avg_px
+------+------------------+---+--------
+ AAPL | 2026-12-11 09:30:00.000000 | 3 | 100.7
+ MSFT | 2026-12-11 09:30:00.000000 | 1 | 199
+ AAPL | 2026-12-11 09:31:00.000000 | 3 | 100.7
+ AAPL | 2026-12-11 09:32:00.000000 | 3 | 100.7
+ MSFT | 2026-12-11 09:45:00.000000 | 1 | 199
+ AAPL | 2026-12-11 10:05:00.000000 | 1 | 109
+ MSFT | 2026-12-11 10:05:00.000000 | 1 | 215
+ AAPL | 2026-12-12 09:30:00.000000 | 1 | 109
+(8 rows)
+```
+
+The MSFT `09:45` trade has no quote inside its window, so `WJ` reports
+just the prevailing `09:30` quote; with `WJ1` instead, that row would be
+`n = 0`, `avg_px = NULL` (empty windows keep the left row: counts are 0,
+every other aggregate NULL).
+
+Rules worth knowing:
+
+* `ON (...)` holds equality keys only (`t.sym = q.sym AND ...`); omitting
+  it (or `ON (TRUE)`) makes one global group. Non-equality conditions
+  there are rejected — they cannot be evaluated before a right row
+  exists.
+* Aggregate arguments may reference **right-side columns only** (plus
+  literals), e.g. `SUM(q.px * q.qty) / SUM(q.qty)` for a window VWAP.
+  Bare right columns outside an aggregate are an error (there are many
+  right rows per left row); left columns may appear anywhere outside
+  aggregates. `HAVING` filters per left row over the window aggregates.
+* `WHERE` conjuncts are split by side: left-only conjuncts filter trades,
+  right-only conjuncts filter quotes *before* grouping — including
+  before prevailing-row selection. A conjunct mixing both sides is an
+  error; use an aggregate argument such as
+  `SUM(CASE WHEN q.qty > 0 THEN q.px END)` instead.
+* Times default to each side's designated timestamp column; override
+  with `TIME (<left expr>, <right expr>)`, each side referencing only
+  its own columns.
+* One `WINDOW JOIN` per `SELECT`, as the outermost join; it cannot be
+  combined with `GROUP BY`, window functions, `SAMPLE BY`, or
+  `LATEST ON` in the same `SELECT` — wrap it in a derived table for
+  those. Windows and prevailing rows cross midnight freely (the right
+  side is scanned across partitions), NULL keys/times never match, and
+  ties inside the window are all included (`first`/`last` order by
+  `(time, storage order)`; the prevailing tie goes to the later-stored
+  row alone).
+* Execution is a per-key sliding window over the sorted right rows, so
+  `count`/`sum`/`avg`/`min`/`max`/`first`/`last` cost linear time in the
+  input sizes rather than left-rows × window-size. `median`,
+  `stddev_*`/`var_*`, `array_agg`, `string_agg`, and `DISTINCT`
+  aggregates are evaluated by rescanning each window (correct, but
+  proportional to left × window). Integer and decimal sums are exact
+  under the sliding add/subtract; float sums can differ from a naive
+  re-summing in the last bits.
+
 ### Window functions
 
 Standard `OVER (PARTITION BY ... ORDER BY ...)` with `row_number()`,
