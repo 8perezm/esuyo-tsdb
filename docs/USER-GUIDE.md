@@ -1029,10 +1029,11 @@ SEAL TABLE bars FOR DATE '2026-12-11';
 - Sealing is **not** closing. Late rows appended to a sealed partition
   land in a small timestamp-ordered tail segment and merge into the
   body at the next seal; results are never affected, only speed.
-- There is **no `CLOSE TABLE` SQL statement**. Closing is the Rust
-  library API only (`Table::close_partition`): it seals the partition
+- There is **no `CLOSE TABLE` SQL statement**. Closing directly is the
+  Rust library API only (`Table::close_partition`): it seals the partition
   first (on clustered tables) and then marks it `.closed`, after which
-  appends to that date fail — including after a restart.
+  appends to that date fail — including after a restart. (`COMPRESS TABLE`,
+  below, closes older partitions itself as part of the statement.)
 
 ```rust
 use esuyo_tsdb::{Database, Date};
@@ -1047,26 +1048,40 @@ bars.close_partition(Date::new(2026, 12, 11)?)?;
 `COMPRESS TABLE <t> [FOR DATE 'YYYY-MM-DD']` rewrites a partition's columns
 into an immutable compressed generation (`docs/design/COMPRESSION.md`).
 Queries read it transparently and results are byte-identical to the raw
-generation, across restarts. The statement returns a `COMPRESS TABLE` tag;
-re-running it on an already-compressed partition leaves the data unchanged.
+generation, across restarts. The statement returns a `COMPRESS TABLE` tag
+whose count is the number of partitions it **newly** compressed (0 when
+everything targeted was already compressed or skipped); re-running it is
+idempotent.
 
-The catch for a SQL-only user: compression requires a **closed** partition,
-and `SEAL TABLE` does not close one. Only the Rust API
-`Table::close_partition` writes the `.closed` marker, and there is no
-`CLOSE TABLE` SQL statement. Running `SEAL TABLE` and then `COMPRESS TABLE`
-from psql/psycopg therefore fails with:
+Compression requires a **closed** partition (`SEAL TABLE` alone does not
+close one), and `COMPRESS TABLE` supplies the close itself:
 
-```text
-0A000: unsupported SQL: COMPRESS TABLE requires a closed partition
-(<data-dir>/<date>/<table> has no .closed marker); close the partition first
-```
+- `... FOR DATE '<older date>'` — a date older than the newest
+  date-with-rows is **auto-closed as part of the statement** (sealed
+  first on clustered tables, which also vacuum-filters tombstones), then
+  compressed. On a replicated leader the close is logged as a
+  `ClosePartition` record ahead of the `CompressPartition` record, so
+  every node closes and compresses at the same log position.
+- `... FOR DATE '<newest date>'` while that day is still open is
+  **refused** (`0A000`, “…newest partition … still open…”): the newest
+  day may still receive rows and is never auto-closed by this statement.
+- Unqualified `COMPRESS TABLE <t>` skips the open newest day and
+  compresses every other eligible (older, or already-closed) day.
+- A live tombstone refuses unless the impending clustered close will
+  seal-vacuum it; an open `COPY` streaming into a candidate partition
+  also refuses — finish or abort the `COPY`, then retry. Nothing is
+  closed or compressed when the preflight refuses.
 
-`SEAL TABLE` alone is not a substitute. Compressing a partition that is
-still open is refused deliberately: an open (or merely sealed) partition
-can still accept late rows, and a compressed generation cannot be
-appended to. Until a SQL `CLOSE` (or an automatic seal-then-compress sweep)
-exists, compressing a table requires the library API with the server
-stopped, as in `examples/combo_seed.rs`.
+**Late rows are refused.** Once a date is closed/compressed it is
+immutable: an `INSERT` (or `COPY`) for that date fails with SQLSTATE
+`55000` (“partition … is closed: late rows for a closed/compressed date
+are refused …”) and there is no reopen. If you need late rows for such a
+day afterwards, send them to a newer (open) date or a separate table, or
+restore a backup taken before the partition was closed, re-apply the late
+rows there, then re-close/re-compress. Do not hand-delete the `.closed`
+marker. INSERTs to the still-open newest day keep flowing while older
+days are compressed (in replicated modes they queue behind the statement
+for its duration, as with `SEAL TABLE`).
 
 On disk, a sealed clustered partition keeps `.schema`/`.attrs`/`.closed`
 at the partition root, a `CURRENT` generation pointer, and the column

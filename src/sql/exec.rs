@@ -1513,9 +1513,133 @@ fn execute_seal(
     })
 }
 
-/// Standalone (no WAL) `COMPRESS TABLE`: compress directly,
+/// The plan of one SQL `COMPRESS TABLE` statement, fully validated
+/// before anything is closed or compressed (atomic preflight):
+/// `to_compress` partitions to encode, `to_close` the subset that is
+/// still open and must be closed (locally, or through the log in
+/// replicated modes) as part of the same statement first.
+struct CompressPlan {
+    to_compress: Vec<Date>,
+    to_close: Vec<Date>,
+}
+
+/// Compute the [`CompressPlan`] for a `COMPRESS TABLE` statement.
+///
+/// Semantics (COMPRESSION design §6.5): a `FOR DATE` older than the
+/// newest date-with-rows auto-closes its partition as part of the
+/// command; the newest date-with-rows is the still-open current day,
+/// so naming it explicitly while it is open (and not already
+/// compressed) is refused — it may still receive rows. The
+/// unqualified form skips an open newest day and covers every other
+/// eligible day. A newest day that is already closed (library
+/// `close_partition`, older WAL replay, ...) stays eligible, as do
+/// already-compressed days (idempotent no-ops, reported as 0 newly
+/// compressed). A live tombstone refuses unless the impending close
+/// itself seals-and-vacuums it (valid clustered seal column on an
+/// open partition); an open COPY transaction touching any candidate
+/// refuses up front, before anything is closed or logged.
+fn compress_plan(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    date: Option<Date>,
+) -> Result<CompressPlan> {
+    let with_rows = handle.list_dates_with_rows()?;
+    let newest = with_rows.iter().max().copied();
+    let candidates: Vec<Date> = match date {
+        Some(d) => {
+            if Some(d) == newest && !handle.is_closed(d) && !handle.partition_is_compressed(d) {
+                return Err(Error::Unsupported(format!(
+                    "COMPRESS TABLE FOR DATE '{d}' refused: {d} is the newest partition \
+                     with rows of table {:?} and is still open; the newest open partition \
+                     is never auto-closed by COMPRESS TABLE because it may still receive \
+                     rows — compress an older date instead (unqualified COMPRESS TABLE \
+                     compresses every older eligible partition), or close this partition \
+                     first (library Table::close_partition / Engine::close_partition)",
+                    handle.name()
+                )));
+            }
+            vec![d]
+        }
+        None => with_rows
+            .into_iter()
+            .filter(|d| {
+                Some(*d) != newest || handle.is_closed(*d) || handle.partition_is_compressed(*d)
+            })
+            .collect(),
+    };
+
+    let mut plan = CompressPlan {
+        to_compress: Vec::new(),
+        to_close: Vec::new(),
+    };
+    for d in &candidates {
+        if handle.partition_is_compressed(*d) {
+            continue; // idempotent no-op: contributes 0 newly compressed
+        }
+        let closed = handle.is_closed(*d);
+        let has_tombstone = handle.partition_has_live_tombstone(*d)?;
+        let seal_col = handle.seal_column_for_date(*d);
+        // A clustered close seals first, vacuum-filtering tombstones
+        // (§9.1), so a live tombstone on an OPEN clustered partition
+        // is cleared by the impending close itself. Every other live
+        // tombstone refuses before anything is closed/logged.
+        let vacuum_via_close = !closed && seal_col.is_some();
+        if has_tombstone && !vacuum_via_close {
+            return Err(Error::Unsupported(
+                "COMPRESS TABLE over a partition with a live tombstone requires \
+                 vacuum/seal first (close a clustered partition to seal-vacuum it, \
+                 then retry COMPRESS TABLE)"
+                    .into(),
+            ));
+        }
+        match handle.validate_compressible_maybe_open(*d) {
+            Ok(_) => {}
+            Err(e) if vacuum_via_close && has_tombstone && e.to_string().contains("tombstone") => {}
+            Err(e) => return Err(e),
+        }
+        if !closed {
+            // Validate the seal column while still in preflight: on
+            // apply, an invalid cluster column silently skips the
+            // close, and the following CompressPartition would fence.
+            if let Some(col) = &seal_col {
+                handle.validate_seal_column(col)?;
+            }
+            plan.to_close.push(*d);
+        }
+        plan.to_compress.push(*d);
+    }
+
+    // An open COPY tail on a candidate would defer the logged close
+    // (and the compress right behind it would fence), so refuse up
+    // front instead: finish/abort the COPY, then retry.
+    if !plan.to_compress.is_empty() {
+        for tx in engine.snapshot_open_txs() {
+            if tx.table != handle.name() {
+                continue;
+            }
+            if let Some(part) = tx
+                .partitions
+                .iter()
+                .find(|p| plan.to_compress.iter().any(|d| d.to_string() == p.date))
+            {
+                return Err(Error::Unsupported(format!(
+                    "COMPRESS TABLE refused: open COPY transaction {} is still streaming \
+                     rows for partition {} of table {:?}; finish or abort the COPY and \
+                     retry COMPRESS TABLE",
+                    tx.txid,
+                    part.date,
+                    handle.name()
+                )));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Standalone (no WAL) `COMPRESS TABLE`: settle pending background
+/// seals, auto-close older open partitions, then compress directly,
 /// synchronously. Encoding runs lock-free (INSERTs keep flowing);
-/// only the publish phase takes the commit lock.
+/// only the close and the publish phase take the commit lock.
 fn execute_compress(
     engine: &crate::Engine,
     table: &str,
@@ -1527,20 +1651,51 @@ fn execute_compress(
             "COMPRESS TABLE requires a disk-backed table".into(),
         ));
     }
-    let dates = seal_dates(engine, table, date)?;
-    // Validate every date before compressing any (atomic preflight,
-    // mirroring execute_seal).
-    for d in &dates {
-        handle.validate_compressible(*d)?;
+    // Settle pending bg seals first so the preflight sees published
+    // layouts/tombstones rather than mid-build fences.
+    let settle_dates = seal_dates(engine, table, date)?;
+    wait_bg_seals(engine, handle.name(), &settle_dates)?;
+    // Atomic preflight: validate every date before closing any.
+    let plan = compress_plan(engine, &handle, date)?;
+
+    // Clustered close seals synchronously under the commit lock;
+    // schedule that build in the background first (brief commit lock
+    // to schedule only, no lock held during the build/wait, so
+    // INSERTs keep flowing) and let the close take the seal's fast
+    // path. A row landing during the build invalidates/mends the
+    // fence as a tail; the close below still re-seals the final
+    // body synchronously if needed, so correctness never depends on
+    // the fence surviving.
+    let seal_first: Vec<Date> = plan
+        .to_close
+        .iter()
+        .copied()
+        .filter(|d| handle.cluster_by().is_some() && handle.seal_column_for_date(*d).is_some())
+        .collect();
+    if !seal_first.is_empty() {
+        {
+            let _commit = handle.commit_guard();
+            for d in &seal_first {
+                crate::bg_seal::schedule_handle(Arc::clone(&handle), *d, true)?;
+            }
+        }
+        wait_bg_seals(engine, handle.name(), &seal_first)?;
     }
-    let affected = partitions_with_rows(engine, table, &dates)?;
+    for d in &plan.to_close {
+        handle.close_partition_date(*d)?;
+    }
+
     let opts = crate::compression::CompressOptions {
         suite: crate::compress::DEFAULT_SUITE,
         require_closed: true,
         publish_lock: Some(handle.commit_lock_arc()),
     };
-    for d in &dates {
-        handle.compress_partition_date(*d, &opts)?;
+    let mut affected: u64 = 0;
+    for d in &plan.to_compress {
+        let outcome = handle.compress_partition_date(*d, &opts)?;
+        if !outcome.already_compressed {
+            affected += 1;
+        }
     }
     Ok(QueryResult::Command {
         tag: "COMPRESS TABLE".to_string(),
@@ -1591,10 +1746,16 @@ fn compress_entries(
     Ok(entries)
 }
 
-/// Replicated `COMPRESS TABLE` (COMPRESSION §8): one
-/// `CompressPartition` log entry per closed, not-yet-compressed
-/// date, applied deterministically on every node with a
-/// descriptor/codec_crc fence.
+/// Replicated `COMPRESS TABLE` (COMPRESSION §8): under the pipeline
+/// barrier (+ write gate/lock), first log one `ClosePartition` per
+/// still-open older date and wait until the close has landed, then
+/// log one `CompressPartition` per date, applied deterministically
+/// on every node with a descriptor/codec_crc fence. The close is a
+/// logged event like any other, so followers seal+close then
+/// compress at the same log positions, and a crash between the two
+/// phases is retryable (the retry finds the day already closed and
+/// goes straight to the compress phase). `rows_affected` counts the
+/// partitions this statement newly compressed.
 fn repl_compress(
     engine: &crate::Engine,
     table: &str,
@@ -1611,13 +1772,44 @@ fn repl_compress(
         ));
     }
     let tname = handle.name().to_string();
-    let dates = seal_dates(engine, table, date)?;
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         rt.wait_applied_through_log(&state)?;
-        let entries = compress_entries(engine, table, &tname, &dates)?;
+        // Settle bg seals scheduled by earlier applies so the
+        // preflight and the recorded source descriptors name the
+        // published layout, exactly as followers will see it.
+        let settle_dates = seal_dates(engine, table, date)?;
+        wait_bg_seals(engine, &tname, &settle_dates)?;
+        let fresh = engine.lookup_table(table)?;
+        let plan = compress_plan(engine, &fresh, date)?;
+        if !plan.to_close.is_empty() {
+            check_token(cancel)?;
+            let closes: Vec<crate::repl::RecordKind> = plan
+                .to_close
+                .iter()
+                .map(|d| crate::repl::RecordKind::ClosePartition {
+                    table: tname.clone(),
+                    date: *d,
+                })
+                .collect();
+            rt.propose_blocking(closes)?;
+            // The close must actually have landed before we record
+            // descriptors: a deferred/skipped close would otherwise
+            // let the CompressPartition fence on `require_closed`.
+            let fresh = engine.lookup_table(table)?;
+            for d in &plan.to_close {
+                if !fresh.is_closed(*d) {
+                    return Err(Error::Unsupported(format!(
+                        "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
+                         take effect (the close was deferred or skipped); retry \
+                         COMPRESS TABLE"
+                    )));
+                }
+            }
+        }
+        let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
         if entries.is_empty() {
             return Ok(QueryResult::Command {
                 tag: "COMPRESS TABLE".to_string(),
@@ -1625,7 +1817,7 @@ fn repl_compress(
             });
         }
         check_token(cancel)?;
-        let affected = partitions_with_rows(engine, table, &dates)?;
+        let affected = entries.len() as u64;
         rt.propose_blocking(entries)?;
         return Ok(QueryResult::Command {
             tag: "COMPRESS TABLE".to_string(),
@@ -1634,14 +1826,41 @@ fn repl_compress(
     }
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    let entries = compress_entries(engine, table, &tname, &dates)?;
+    let settle_dates = seal_dates(engine, table, date)?;
+    wait_bg_seals(engine, &tname, &settle_dates)?;
+    let fresh = engine.lookup_table(table)?;
+    let plan = compress_plan(engine, &fresh, date)?;
+    if !plan.to_close.is_empty() {
+        check_token(cancel)?;
+        let closes: Vec<crate::repl::RecordKind> = plan
+            .to_close
+            .iter()
+            .map(|d| crate::repl::RecordKind::ClosePartition {
+                table: tname.clone(),
+                date: *d,
+            })
+            .collect();
+        let rec = engine.log_and_apply_batch_locked(closes)?;
+        engine.wait_ack_mode(rec.seq)?;
+        let fresh = engine.lookup_table(table)?;
+        for d in &plan.to_close {
+            if !fresh.is_closed(*d) {
+                return Err(Error::Unsupported(format!(
+                    "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
+                     take effect (the close was deferred or skipped); retry \
+                     COMPRESS TABLE"
+                )));
+            }
+        }
+    }
+    let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
     if entries.is_empty() {
         return Ok(QueryResult::Command {
             tag: "COMPRESS TABLE".to_string(),
             rows_affected: 0,
         });
     }
-    let affected = partitions_with_rows(engine, table, &dates)?;
+    let affected = entries.len() as u64;
     let rec = engine.log_and_apply_batch_locked(entries)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(QueryResult::Command {

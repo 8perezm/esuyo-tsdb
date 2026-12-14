@@ -15,6 +15,11 @@
 //! generation), must not already be compressed, and must carry no
 //! live tombstone pointer. Sealed-but-open partitions are refused:
 //! tail appends would write raw files beside encoded ones (I7).
+//! The SQL `COMPRESS TABLE` preflight (`sql::exec::compress_plan`)
+//! closes older-than-newest open partitions itself as part of the
+//! statement — a logged/durable close, like `Engine::close_partition`
+//! — while the newest open partition is refused/skipped; this module
+//! still only ever encodes a closed generation.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -271,7 +276,9 @@ pub(crate) fn check_compressible(
     if require_closed && !root.join(".closed").exists() {
         return Err(Error::Unsupported(format!(
             "COMPRESS TABLE requires a closed partition ({} has no .closed marker); \
-             close the partition first",
+             SQL COMPRESS TABLE closes older partitions automatically, but the newest \
+             open partition is refused — compress an older date, or close this \
+             partition first (library `Table::close_partition` / Engine::close_partition)",
             root.display()
         )));
     }
@@ -288,6 +295,15 @@ pub(crate) fn check_compressible(
         ));
     }
     Ok(Some(crate::partition::current_layout_desc(root)?))
+}
+
+/// Whether `root` carries a live tombstone pointer bound to its live
+/// generation. The SQL `COMPRESS TABLE` preflight uses this to tell a
+/// tombstone it may clear by closing (a clustered close seals and
+/// vacuum-filters) from one it must refuse before closing anything.
+pub(crate) fn partition_has_live_tombstone(root: &Path, schema: &[ColumnDef]) -> Result<bool> {
+    let rows = live_partition_rows(root, schema) as u64;
+    Ok(crate::partition::load_deleted_state(root, rows)?.is_some())
 }
 
 fn remove_legacy_generation_files(storage: &Path, schema: &[ColumnDef], root: &Path) {
@@ -347,8 +363,7 @@ fn revalidate_before_publish(
     Ok(())
 }
 
-static COMPRESSIONS_PUBLISHED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static COMPRESSIONS_PUBLISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many compressed generations this process has published. Writers
 /// use it to know when an earlier "not compressed" answer is stale.

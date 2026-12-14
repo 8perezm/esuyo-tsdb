@@ -925,9 +925,21 @@ impl crate::Engine {
                 // A restart can replay a chunk onto a partition that
                 // was sealed afterwards. Its rows are there already;
                 // a live chunk for a sealed partition is refused here
-                // or at commit.
+                // or at commit. That refusal is InPlace-only: segment
+                // and new-partition chunks land staging bytes beside
+                // (never into) the live generation, so they redo
+                // safely onto a since-closed partition — the abort
+                // deletes the staging, and the commit discards the
+                // whole tx with a PartitionClosed outcome. Refusing
+                // here instead wedged restart replay of an aborted
+                // COPY whose date was closed+compressed after the
+                // abort (the replay reaches the chunks before the
+                // abort record, against final on-disk state).
                 let mut landed = false;
-                if !handle.is_in_memory() && handle.is_closed(part.date) {
+                if !handle.is_in_memory()
+                    && part.placement == TxPlacement::InPlace
+                    && handle.is_closed(part.date)
+                {
                     let end = part.start_row + prior + rows as u64;
                     landed = handle.row_count_for_date(part.date)? as u64 >= end;
                     if !landed {

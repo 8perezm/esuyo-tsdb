@@ -1709,6 +1709,34 @@ impl Table {
         crate::compression::check_compressible(&root, &self.schema, true)
     }
 
+    /// Like [`Self::compress_source_desc`] but an *open* partition is
+    /// not an error: the SQL `COMPRESS TABLE` preflight uses this for
+    /// older-than-newest dates it will close itself as part of the
+    /// command (the close is logged/replicated separately, exactly
+    /// like `Engine::close_partition`). The tombstone refusal still
+    /// applies here; callers that will seal-vacuum via the close
+    /// consult [`Self::has_live_tombstone`] instead.
+    pub(crate) fn compress_source_desc_maybe_open(
+        &self,
+        date: Date,
+    ) -> Result<Option<crate::partition::LayoutDesc>> {
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        crate::compression::check_compressible(&root, &self.schema, false)
+    }
+
+    /// Whether `date` carries a live tombstone pointer (see
+    /// [`crate::compression::partition_has_live_tombstone`]).
+    pub(crate) fn has_live_tombstone(&self, date: Date) -> Result<bool> {
+        crate::compression::partition_has_live_tombstone(&self.partition_path(date), &self.schema)
+    }
+
     /// Current layout descriptor of `date`'s partition.
     pub(crate) fn layout_desc_for(&self, date: Date) -> Result<crate::partition::LayoutDesc> {
         crate::partition::current_layout_desc(&self.partition_path(date))

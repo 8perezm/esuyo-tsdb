@@ -2059,6 +2059,38 @@ impl TableHandle {
         }
     }
 
+    /// Like [`Self::validate_compressible`] but tolerates an open
+    /// partition (`None` still means already compressed). SQL
+    /// `COMPRESS TABLE` uses it for older-than-newest dates it closes
+    /// itself as part of the command.
+    pub(crate) fn validate_compressible_maybe_open(
+        &self,
+        date: Date,
+    ) -> Result<Option<crate::partition::LayoutDesc>> {
+        match &self.kind {
+            TableKind::Mem(_) => Err(Error::Unsupported(
+                "COMPRESS TABLE requires a disk-backed table".into(),
+            )),
+            TableKind::Disk(disk) => disk.lock().compress_source_desc_maybe_open(date),
+        }
+    }
+
+    /// Whether `date`'s live generation is already column-compressed.
+    pub(crate) fn partition_is_compressed(&self, date: Date) -> bool {
+        match &self.kind {
+            TableKind::Mem(_) => false,
+            TableKind::Disk(disk) => disk.lock().partition_generation_is_compressed(date),
+        }
+    }
+
+    /// Whether `date` carries a live tombstone pointer.
+    pub(crate) fn partition_has_live_tombstone(&self, date: Date) -> Result<bool> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(false),
+            TableKind::Disk(disk) => disk.lock().has_live_tombstone(date),
+        }
+    }
+
     /// Flush `date` and return its `(root, schema)` for a lock-free
     /// compression build/prediction (see `Table::prepare_compress`).
     pub(crate) fn prepare_compress_date(

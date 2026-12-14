@@ -824,6 +824,82 @@ fn tx_abort_truncates_tail_and_releases() {
     assert_eq!(ts_len, 16, "in-place tail physically truncated on abort");
 }
 
+/// Restart-replay regression (COMPRESS auto-close): a segment COPY
+/// chunk re-landedahead of its abort record — against final on-disk
+/// state where the partition was closed (and possibly compressed)
+/// after the abort — must apply (staging only), the abort must
+/// discard it, and an eventual commit onto the closed partition must
+/// discard the whole tx with a PartitionClosed outcome, never wedge
+/// replay with a PartitionClosed error.
+#[test]
+fn tx_segment_chunk_replay_onto_closed_partition_applies_and_discards() {
+    let _g = tx_lock();
+    let (_dir, engine, _state, _root) = tx_engine("tx-seg-closed-replay");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]);
+    assert_eq!(count(&engine, "trades"), 2);
+
+    // Final on-disk state at restart: the partition is closed.
+    engine
+        .apply_log_record(&LogRecord::new(
+            3,
+            1,
+            RecordKind::ClosePartition {
+                table: "trades".to_string(),
+                date: d11(),
+            },
+        ))
+        .expect("close");
+
+    // Replayed segment chunk lands staging only — no error.
+    engine.apply_log_record(&tx_begin(4, 103)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            5,
+            103,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::Segment,
+                0,
+                &[
+                    (ts(2), "NVDA", 3.0),
+                    (ts(3), "NVDA", 4.0),
+                    (ts(4), "NVDA", 5.0),
+                ],
+            )],
+        ))
+        .expect("segment chunk onto closed partition must apply");
+    assert_eq!(count(&engine, "trades"), 2, "staging stays invisible");
+
+    engine.apply_log_record(&tx_abort(6, 103)).expect("abort");
+    assert_eq!(count(&engine, "trades"), 2);
+    assert_eq!(engine.take_tx_outcome(103), Some(TxOutcome::Aborted));
+
+    // A commit onto the closed partition applies as a discard.
+    engine.apply_log_record(&tx_begin(7, 104)).expect("begin2");
+    engine
+        .apply_log_record(&tx_chunk(
+            8,
+            104,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::Segment,
+                0,
+                &[(ts(5), "NVDA", 6.0)],
+            )],
+        ))
+        .expect("segment chunk2");
+    engine
+        .apply_log_record(&tx_commit(9, 104, &[(d11(), TxPlacement::Segment, 2, 1)]))
+        .expect("commit onto closed applies as discard");
+    assert_eq!(count(&engine, "trades"), 2, "discarded rows never land");
+    assert_eq!(
+        engine.take_tx_outcome(104),
+        Some(TxOutcome::PartitionClosed(d11()))
+    );
+}
+
 #[test]
 fn tx_chunk_gap_is_loggap_and_duplicate_skips() {
     let _g = tx_lock();
