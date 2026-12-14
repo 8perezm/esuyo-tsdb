@@ -20,6 +20,11 @@
 //! * At most [`STREAM_MAX_PRODUCERS`] stream producers exist at once,
 //!   so many abandoned readers cannot exhaust tokio's blocking pool
 //!   and starve unrelated work such as INSERT/DDL execution.
+//!
+//! The returned stream owns a [`StreamStatementRecorder`], so the
+//! statement is counted (success or error, including cancel/timeout)
+//! when it finishes — the streamed route is accounted exactly like
+//! the materialised `Engine::execute` route.
 
 use std::pin::Pin;
 use std::sync::OnceLock;
@@ -31,7 +36,7 @@ use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
 use tokio::sync::mpsc;
 
-use super::{map_engine_error, QueryCancel};
+use super::{map_engine_error, QueryCancel, StreamStatementRecorder};
 use crate::sql::cancel::CancelToken;
 use crate::sql::exec::SelectStreamScanner;
 
@@ -61,6 +66,8 @@ pub(crate) struct SelectRowStream {
     /// error (it exited immediately to free its blocking-thread slot).
     token: std::sync::Arc<CancelToken>,
     cancelled_reported: bool,
+    /// Records exactly one SELECT statement when the stream drops.
+    metrics: StreamStatementRecorder,
 }
 
 impl futures::Stream for SelectRowStream {
@@ -72,6 +79,7 @@ impl futures::Stream for SelectRowStream {
         // with 57014 rather than ending early with a success tag.
         if !self.cancelled_reported && self.token.is_cancelled() {
             self.cancelled_reported = true;
+            self.metrics.fail();
             self.rx = None;
             self.batch = Vec::new().into_iter();
             let err = map_engine_error(&crate::Error::Cancelled("statement timeout or cancel"));
@@ -96,6 +104,7 @@ impl futures::Stream for SelectRowStream {
                     // Surface the error once, then end the stream.
                     self.rx = None;
                     self.cancelled_reported = true;
+                    self.metrics.fail();
                     return Poll::Ready(Some(Err(e)));
                 }
                 // The channel closed without the end marker: the
@@ -104,6 +113,7 @@ impl futures::Stream for SelectRowStream {
                 Poll::Ready(None) => {
                     self.rx = None;
                     self.cancelled_reported = true;
+                    self.metrics.fail();
                     let err = map_engine_error(&crate::Error::TypeError(
                         "internal: result stream ended early".to_string(),
                     ));
@@ -170,6 +180,7 @@ pub(crate) fn start_select_stream(
     fields: Vec<FieldInfo>,
     arming: QueryCancel,
     permit: tokio::sync::OwnedSemaphorePermit,
+    metrics: StreamStatementRecorder,
 ) -> SelectRowStream {
     let token = arming.token.clone();
     let stream_token = token.clone();
@@ -201,6 +212,7 @@ pub(crate) fn start_select_stream(
         arming: Some(arming),
         token: stream_token,
         cancelled_reported: false,
+        metrics,
     }
 }
 

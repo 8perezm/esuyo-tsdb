@@ -3437,13 +3437,13 @@ fn cmp_i128_slice_const(s: &[i128], c: i128, op: BinaryOp) -> Vec<i8> {
 /// A constant's coefficient at `scale` for the same-scale kernels:
 /// `Null` is an SQL NULL constant, `Exact` fits exactly, `Fallback`
 /// defers to the generic scalar path.
-enum ConstCoeff {
+pub(crate) enum ConstCoeff {
     Null,
     Exact(i128),
     Fallback,
 }
 
-fn const_coeff_at_scale(v: &Value, scale: i32) -> ConstCoeff {
+pub(crate) fn const_coeff_at_scale(v: &Value, scale: i32) -> ConstCoeff {
     match v {
         Value::Null => ConstCoeff::Null,
         Value::Numeric(d) => match d.coeff_i128_at_scale(scale) {
