@@ -8262,6 +8262,12 @@ fn execute_create_index(
         super::indexes::validate_existing_unique(engine, def)?;
     }
     if repl_wal_ready(engine)? {
+        // The apply of CreateIndex is non-append and therefore waits
+        // for background seals to settle; the seal worker's publish
+        // needs this commit guard, so holding it across the log apply
+        // (or Raft proposal) would deadlock (seal publish <-> settle
+        // wait). The delete guard stays held, fencing writers.
+        drop(_commit_guard);
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
@@ -9606,24 +9612,28 @@ pub(crate) fn append_partitioned(
     }
     // PRIMARY KEY enforcement (keyed tables only; unkeyed tables pay
     // one empty-vec check and take no new locks — inserts stay at
-    // full speed). The table's delete+commit locks are held across
-    // the check and the whole append below (lock order always
-    // delete -> commit, matching UPDATE/DELETE) so no concurrent
-    // writer can slip a duplicate key between the check and the
-    // append. The check consults the in-memory live-key index
-    // (O(batch), independent of table size); only an overflowed
-    // index (bound exceeded at rebuild) falls back to scanning the
-    // live keys through the SELECT executor. NULL keys are 23502,
-    // duplicates 23505, bound overflow 53400 — all before anything
-    // is logged. On success the batch keys join the index (the
-    // replicated apply path maintains it too; insertion is
-    // idempotent per key).
+    // full speed). The table's delete lock is held across the check
+    // and the whole append below (lock order always delete ->
+    // commit, matching UPDATE/DELETE) so no concurrent SQL writer
+    // can slip a duplicate key between the check and the append.
+    // The commit guard is NOT held here: the replicated/standalone
+    // paths below may log and apply a SealPartition record or wait
+    // for a background seal to settle, and the seal worker's
+    // publish needs that same commit guard (seal publish <-> settle
+    // wait deadlock). Standalone whole-statement serialization
+    // takes the guard at the append itself; DELETE/UPDATE/keyed
+    // writers are already serialized by the delete lock. The check
+    // consults the in-memory live-key index (O(batch), independent
+    // of table size); only an overflowed index (bound exceeded at
+    // rebuild) falls back to scanning the live keys through the
+    // SELECT executor. NULL keys are 23502, duplicates 23505, bound
+    // overflow 53400 — all before anything is logged. On success
+    // the batch keys join the index (the replicated apply path
+    // maintains it too; insertion is idempotent per key).
     let mut _pk_delete_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
-    let mut _pk_commit_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
     let mut pk_new_keys: Vec<Vec<u8>> = Vec::new();
     if handle.is_keyed() {
         _pk_delete_guard = Some(handle.delete_guard(cancel)?);
-        _pk_commit_guard = Some(handle.commit_guard());
         check_token(cancel)?;
         let pk_names = handle.primary_key().to_vec();
         let pk_indexes = handle.primary_key_indexes();
@@ -9659,10 +9669,10 @@ pub(crate) fn append_partitioned(
     }
     // UNIQUE secondary-index enforcement (keyed and unkeyed tables
     // alike; tables without one pay one registry read). The
-    // table's delete+commit locks join the PK guards above (taken
-    // when absent — lock order delete -> commit) and stay held
-    // across the check and the append below, so no concurrent
-    // writer can slip a duplicate key between check and append.
+    // table's delete lock joins the PK guard above (taken when
+    // absent) and stays held across the check and the append below,
+    // so no concurrent SQL writer can slip a duplicate key between
+    // check and append.
     // Scan-based (v1): live keys are scanned through the SELECT
     // executor once per unique index; each proposed
     // non-NULL-component key is compared against them and against
@@ -9677,9 +9687,6 @@ pub(crate) fn append_partitioned(
     if !unique_index_defs.is_empty() {
         if _pk_delete_guard.is_none() {
             _pk_delete_guard = Some(handle.delete_guard(cancel)?);
-        }
-        if _pk_commit_guard.is_none() {
-            _pk_commit_guard = Some(handle.commit_guard());
         }
         check_token(cancel)?;
         let schema = handle.schema();
@@ -12420,6 +12427,15 @@ fn execute_insert_on_conflict(
         .collect();
     let mut inserted_returning_rows: Vec<Vec<Value>> = Vec::new();
     let mut inserted_count: u64 = 0;
+    // Release the commit guard before the append / capture flush:
+    // append_partitioned may log and apply auto-seal records (whose
+    // apply waits for background seals to settle) and the capture
+    // flush applies UpdateCommit/Append records (same settle wait);
+    // the seal worker's publish needs this guard, so holding it
+    // across those waits deadlocks. delete_guard stays held,
+    // fencing same-table writers; a seal landing in the gap surfaces
+    // as a retryable SchemaChanged from the statement's layout check.
+    _commit_guard = None;
     if !inserted_idxs.is_empty() {
         let append_step = (|| -> Result<()> {
             let full_indexes: Vec<usize> = (0..n).collect();
@@ -30777,6 +30793,45 @@ fn parted_direct_agg(
     fn sub<'a, T>(v: &'a [T], range: &std::ops::Range<usize>) -> &'a [T] {
         v.get(range.start..range.end).unwrap_or(&[])
     }
+    // Variable-tier numeric has no zero-copy RunView: decode the run
+    // and drive the shared exact-Decimal accumulator so COUNT/SUM
+    // (the shapes the direct kernel admits) match the generic path.
+    if let Some(ColumnSlice::NumericVar { offsets, blob }) = slice {
+        let len = offsets.len().saturating_sub(1);
+        let vals: Vec<Option<Decimal>> = (range.start.min(len)..range.end.min(len))
+            .map(|i| var_decimal_at(offsets, blob, i))
+            .collect();
+        return match def.func {
+            AggFunc::First | AggFunc::Last => {
+                let pick = if def.func == AggFunc::First {
+                    vals.iter().find(|v| v.is_some())
+                } else {
+                    vals.iter().rev().find(|v| v.is_some())
+                };
+                Ok(pick
+                    .and_then(|v| v.clone())
+                    .map_or(Value::Null, Value::Numeric))
+            }
+            _ => {
+                let mut acc = match (def.func, def.ty) {
+                    (AggFunc::Sum, _) => Acc::SumNum(NumSumState::new(0)),
+                    (AggFunc::Avg, _) => Acc::AvgNum(NumSumState::new(0)),
+                    (AggFunc::Min | AggFunc::Max, _) => Acc::MinMaxNum {
+                        scale: 0,
+                        locked: false,
+                        best: None,
+                        is_max: def.func == AggFunc::Max,
+                    },
+                    _ => fresh_acc(def),
+                };
+                let arg = ArgCol::NumDec(&vals);
+                for i in 0..vals.len() {
+                    fused_acc_update(&mut acc, def, Some(&arg), i)?;
+                }
+                finalize_acc(&acc, def)
+            }
+        };
+    }
     let view = match slice {
         None => RunView::None,
         Some(ColumnSlice::Float(v)) => RunView::F(sub(v, range)),
@@ -37816,6 +37871,9 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
                 .get(pos)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        (RelCol::Numeric(out), ColumnSlice::NumericVar { offsets, blob }) => {
+            out.push(var_decimal_at(offsets, blob, pos))
+        }
         (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => out.push(
             v.get(pos)
                 .copied()
@@ -42946,6 +43004,9 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
                 Some(ColumnSlice::Numeric16 { coeff, scale }) => coeff
                     .get(pos)
                     .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
+                Some(ColumnSlice::NumericVar { offsets, blob }) => {
+                    var_decimal_at(offsets, blob, pos)
+                }
                 _ => None,
             };
             out.push(v);
