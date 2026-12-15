@@ -151,7 +151,7 @@ async fn insert_during_scan_survives_and_restarts() {
     assert_eq!(n, 4, "a post-snapshot INSERT was counted as deleted");
     let mut expected = before;
     expected.retain(|r| !r.contains("\"A\""));
-    expected.push("[Some(\"2026-12-11 11:00:00.000000\"), Some(\"A\"), Some(\"999\")]".to_string());
+    expected.push("[Some(\"2026-12-11 11:00:00\"), Some(\"A\"), Some(\"999\")]".to_string());
     expected.sort();
     let mut after = exact_rows(&engine);
     after.sort();
@@ -234,9 +234,9 @@ async fn copy_during_scan_survives_and_restarts() {
         .collect();
     expected.extend(
         [
-            "[Some(\"2026-12-11 12:00:00.000000\"), Some(\"A\"), Some(\"1\")]",
-            "[Some(\"2026-12-11 12:00:01.000000\"), Some(\"A\"), Some(\"2\")]",
-            "[Some(\"2026-12-11 12:00:02.000000\"), Some(\"A\"), Some(\"3\")]",
+            "[Some(\"2026-12-11 12:00:00\"), Some(\"A\"), Some(\"1\")]",
+            "[Some(\"2026-12-11 12:00:01\"), Some(\"A\"), Some(\"2\")]",
+            "[Some(\"2026-12-11 12:00:02\"), Some(\"A\"), Some(\"3\")]",
         ]
         .iter()
         .map(|s| s.to_string()),

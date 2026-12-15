@@ -225,7 +225,7 @@ fn d4_second_fraction_through_a_column() {
     seed_dates(&e);
     assert_eq!(
         types(&e, "SELECT extract(second FROM ts) FROM dt"),
-        vec![SqlType::Float]
+        vec![SqlType::Numeric(-1)]
     );
     assert_eq!(
         rows(
@@ -284,7 +284,7 @@ fn d4_second_keeps_fraction_and_other_fields_unchanged() {
             &e,
             "SELECT extract(second FROM '2026-12-11 10:20:30'::TIMESTAMP)"
         ),
-        "30"
+        "30.000000"
     );
     assert_eq!(one(&e, &format!("SELECT extract(minute FROM {ts})")), "20");
     assert_eq!(

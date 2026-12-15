@@ -61,7 +61,7 @@ syntax itself is called out as missing.
 | Joins of each kind | **partial** | `INNER`/`JOIN`, `LEFT [OUTER]`, `CROSS`, comma joins, `ON`/`USING`, chained joins, `ASOF`/`LT`, derived tables; planned in `src/sql/plan.rs` (`JoinType`), tested in `tests/sql/joins.test`. Missing: `RIGHT`/`FULL`, `NATURAL`, `pj`/`uj`/`ej` q-join variants, correlated subqueries. Explicitly unsupported in `README.md` §SQL. |
 | Subqueries | **partial** | Scalar, `IN`/`NOT IN (SELECT …)`, `EXISTS`/`NOT EXISTS`, derived tables present (`tests/sql/subqueries.test`); correlated subqueries unsupported. |
 | CTEs | **partial** | Non-recursive `WITH` present (`tests/sql/subqueries.test`); recursive CTEs unsupported (`README.md` §SQL). |
-| Views (user-defined) | **missing** | `plan_statement` (`src/sql/plan.rs:1756-1784`) has no `CreateView` arm; no `CREATE VIEW`. The "views" in `src/sql/pg_compat.rs` are virtual catalog stubs (`pg_class`, `information_schema`), not user views. |
+| Views (user-defined) | **present** (re-verified 2026-12-15) | `CREATE [OR REPLACE] VIEW` / `DROP VIEW` are planned and executed (`src/sql/plan.rs::plan_create_view`, `src/sql/exec.rs::execute_create_view`); definitions persist and are queryable. The earlier "missing" verdict (no `CreateView` arm) is stale. `CREATE PROCEDURE` remains absent. |
 
 ## 2. Data types
 
@@ -95,7 +95,7 @@ syntax itself is called out as missing.
 
 | kdb+ capability | Status | Evidence / gap |
 |---|---|---|
-| q scripts, stored functions, lambdas | **missing** | `plan_statement` (`src/sql/plan.rs:1756-1784`) handles Query/CreateTable/AlterTable/Insert/Delete/Drop/Seal only — no `CREATE FUNCTION`, `CREATE PROCEDURE`, `DO`, `CALL`, or `CREATE VIEW`. `CALL`/`DO` are merely classified as writes by the gateway (`src/gateway/classify.rs:277`). PostgreSQL `PREPARE`/`DEALLOCATE` exist as session prepared statements (`src/pg/mod.rs:1088-1099`), which are not stored functions. |
+| q scripts, stored functions, lambdas | **partial** (re-verified 2026-12-15) | SQL stored functions are implemented: `CREATE FUNCTION … LANGUAGE sql` with scalar/`SETOF`/`TABLE` returns, defaults, `STRICT`, and bounded nesting (`src/sql/udf.rs`, tests `tests/sql_udf.rs`). `CREATE PROCEDURE`, `DO`, `CALL` and q-script lambdas remain unavailable. PostgreSQL `PREPARE`/`DEALLOCATE` exist as session prepared statements (`src/pg/mod.rs:1088-1099`), which are not stored functions. |
 
 ## 6. Parallelism
 
@@ -181,7 +181,7 @@ longer active scheduling constraints.
 |---|---|---|
 | Storage tiering (hot/warm/cold) | missing | Needs placement policy and ops tooling; daily partitions already give cheap range scans. |
 | Nested arrays / lists / dicts | missing | New `ColumnType` + `Value` + wire encoding; large blast radius (`types.rs`, `sql/value.rs`, `exec.rs`, `pg/`). |
-| Stored functions and user views | missing | Medium–large planner/catalog work (`plan.rs`, `catalog.rs`, `pg/`); scripts can live in client code for v1. |
+| Stored functions and user views | partly delivered | `CREATE FUNCTION … LANGUAGE sql` and `CREATE VIEW` are implemented (see §rows above); `CREATE PROCEDURE`/q-script lambdas remain open. Re-verified 2026-12-15. |
 | `fby`, `piv`, `uj`/`pj`/`ej` sugar | partial/missing | Mostly planner sugar over `GROUP BY` + joins/conditional aggregation; low marginal value until core joins land. |
 | Correlated subqueries, recursive CTEs, `RIGHT`/`FULL` joins | missing | Substantial planner/executor work; not in the owner's named workload list. |
 | Cross-node query fan-out | missing | Depends on cluster speed investment, explicitly best effort for now. |

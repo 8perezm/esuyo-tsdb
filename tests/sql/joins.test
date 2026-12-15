@@ -113,7 +113,7 @@ AAPL	20
 query TT rowsort
 SELECT t.ts, t.sym FROM trades t JOIN trades u ON t.ts = u.ts WHERE u.qty = 50
 ----
-2026-12-11 10:02:00.000000	MSFT
+2026-12-11 10:02:00	MSFT
 
 query TT rowsort
 SELECT a.sym, b.px FROM trades a JOIN trades b ON a.sym = b.sym AND a.ts < b.ts

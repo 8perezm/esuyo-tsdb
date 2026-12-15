@@ -599,6 +599,19 @@ pub(crate) fn substitute_excluded(expr: &Expr, offset: usize, replacement: &[Val
             plan: plan.clone(),
             negated: *negated,
         },
+        Expr::AnyAllSubquery {
+            expr,
+            op,
+            all,
+            plan,
+            elem_ty,
+        } => Expr::AnyAllSubquery {
+            expr: Box::new(substitute_excluded(expr, offset, replacement)),
+            op: *op,
+            all: *all,
+            plan: plan.clone(),
+            elem_ty: *elem_ty,
+        },
     }
 }
 
