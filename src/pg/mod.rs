@@ -6,8 +6,7 @@
 //! `tokio::task::spawn_blocking` against a shared `Arc<Engine>`.
 //!
 //! Deviations from a real PostgreSQL backend (also in `docs/PROTOCOL.md`):
-//! no TLS, no real transactions (autocommit; `ROLLBACK` does not
-//! undo already-applied writes), timestamps truncated to microseconds on
+//! no TLS, timestamps truncated to microseconds on
 //! the wire (binary format is i64 microseconds since 2000-01-01 UTC),
 //! `CancelRequest` and `statement_timeout` cancel statements
 //! cooperatively: a per-statement [`crate::CancelToken`] is checked by
@@ -24,6 +23,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,10 +73,11 @@ use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use crate::{CancelToken, Engine, Error as EngineError, QueryResult, ResultSet, SqlType, Value};
 
 mod copy;
+mod copy_file;
 mod copy_out;
 mod select_out;
 mod subscription;
-use copy::{CopyDirection, CopyInState, CopySpec};
+use copy::{CopyDirection, CopyFormat, CopyInState, CopySpec};
 
 /// Startup-phase per-message timeout (slow-loris protection).
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -154,6 +155,14 @@ pub struct PgConfig {
     /// COPY FROM lands invisibly in chunks of this many rows and
     /// publishes atomically at CopyDone; any failure discards all.
     pub copy_chunk_rows: usize,
+    /// Operator-controlled directory for `COPY FROM/TO '<path>'`. `None`
+    /// (the default) leaves both statements refused. When set, the
+    /// directory is resolved and validated against the data dir at
+    /// startup (must neither contain nor be inside it).
+    pub copy_dir: Option<PathBuf>,
+    /// Hard ceiling, in bytes, for one server-side COPY file. Enforced
+    /// on the opened descriptor before reading and while writing.
+    pub copy_file_max_bytes: u64,
     /// Per-query result-memory guard, in bytes. SELECT shapes that can
     /// be streamed stay bounded regardless of this value. For shapes
     /// that must materialise this only *rejects* an oversized result
@@ -197,6 +206,8 @@ impl Debug for PgConfig {
             .field("log_queries", &self.log_queries)
             .field("replication", &self.replication)
             .field("copy_chunk_rows", &self.copy_chunk_rows)
+            .field("copy_dir", &self.copy_dir)
+            .field("copy_file_max_bytes", &self.copy_file_max_bytes)
             .field("result_memory_limit_bytes", &self.result_memory_limit_bytes)
             .field("query_memory_limit_bytes", &self.query_memory_limit_bytes)
             .field("total_memory_limit_bytes", &self.total_memory_limit_bytes)
@@ -226,6 +237,8 @@ impl Default for PgConfig {
             log_queries: false,
             replication: None,
             copy_chunk_rows: 100_000,
+            copy_dir: None,
+            copy_file_max_bytes: 1024 * 1024 * 1024,
             result_memory_limit_bytes: 0,
             query_memory_limit_bytes: crate::sql::mem_budget::env_limit(
                 crate::sql::mem_budget::QUERY_LIMIT_ENV,
@@ -311,6 +324,9 @@ struct ServerInner {
     config: PgConfig,
     manager: Arc<ConnectionManager>,
     startup: StartupKind,
+    /// Resolved operator directory for server-side COPY files. `None`
+    /// when `--copy-dir` was not supplied.
+    copy_dir: Option<copy_file::CopyDir>,
 }
 
 enum StartupKind {
@@ -377,11 +393,21 @@ impl ServerInner {
                 generator: RandomPidSecretKeyGenerator::default(),
             })),
         };
+        // Resolve --copy-dir once, here at startup, and refuse a
+        // directory that is the data dir, inside it, or contains it.
+        let copy_dir = match config.copy_dir.as_deref() {
+            None => None,
+            Some(dir) => Some(
+                copy_file::CopyDir::resolve(dir, engine.root(), config.copy_file_max_bytes)
+                    .map_err(|e| invalid_input(&e))?,
+            ),
+        };
         Ok(Arc::new(ServerInner {
             engine,
             config,
             manager,
             startup,
+            copy_dir,
         }))
     }
 
@@ -788,8 +814,48 @@ impl StartupHandler for EnumStartupHandler {
             StartupKind::Md5(h) => h.on_startup(client, message).await,
             StartupKind::Cleartext(h) => h.on_startup(client, message).await,
             StartupKind::Trust(h) => h.on_startup(client, message).await,
-        }
+        }?;
+        register_pg_session(client);
+        Ok(())
     }
+}
+
+/// Extension slot that keeps a backend's `pg_stat_activity` RAII guard
+/// alive for exactly as long as the pgwire connection. The field is
+/// intentionally never read: dropping it is the whole point.
+#[allow(dead_code)]
+struct PgSessionRegistration(crate::sql::sessions::SessionGuard);
+
+/// Publish one pgwire connection in the shared session registry so SQL
+/// (`pg_stat_activity`, `pg_cancel_backend`) can see it. The guard is
+/// stored in client extensions: disconnect drops it and removes the row.
+fn register_pg_session<C>(client: &C)
+where
+    C: ClientInfo,
+{
+    let extensions = client.session_extensions();
+    if extensions.get::<PgSessionRegistration>().is_some() {
+        return;
+    }
+    let (pid, _) = client.pid_and_secret_key();
+    let addr = client.socket_addr();
+    let metadata = client.metadata();
+    let user = metadata
+        .get(pgwire::api::METADATA_USER)
+        .cloned()
+        .unwrap_or_else(|| "esuyo".to_string());
+    let app = metadata
+        .get("application_name")
+        .cloned()
+        .unwrap_or_default();
+    let guard = crate::sql::sessions::registry().register(
+        pid,
+        user,
+        app,
+        addr.ip().to_string(),
+        Some(i32::from(addr.port())),
+    );
+    extensions.insert::<PgSessionRegistration>(PgSessionRegistration(guard));
 }
 
 // ---------------------------------------------------------------------------
@@ -803,8 +869,13 @@ static NEXT_SEQUENCE_SESSION: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 struct SessionState {
     /// Unique per-connection sequence session (0 is reserved for embedded
-    /// callers that have no pgwire session).
+    /// callers that have no pgwire session). Also keys the engine's
+    /// explicit-transaction staging buffer for this connection.
     seq_session_id: u64,
+    /// Engine back-reference for the `Drop` rollback below: a
+    /// connection that disappears mid-block must discard its staged
+    /// rows (they were never landed, so this is a pure buffer drop).
+    engine: Option<Arc<Engine>>,
     params: HashMap<String, String>,
     wrote_in_tx: bool,
     copy_in: Option<CopyInState>,
@@ -900,16 +971,26 @@ fn lock_session(state: &std::sync::Mutex<SessionState>) -> std::sync::MutexGuard
     }
 }
 
-fn session_state<C>(client: &C, fallback_user: &str) -> Arc<std::sync::Mutex<SessionState>>
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        // Connection teardown inside an explicit transaction block
+        // discards everything staged (TRANSACTIONS.md): the rows
+        // were never landed, so nothing else is owed.
+        if let Some(engine) = &self.engine {
+            let _ = engine.explicit_tx_rollback(self.seq_session_id);
+        }
+    }
+}
+
+fn session_state<C>(client: &C, engine: &Arc<Engine>) -> Arc<std::sync::Mutex<SessionState>>
 where
     C: ClientInfo,
 {
-    let _ = fallback_user;
     client.session_extensions().get_or_insert_with(|| {
-        std::sync::Mutex::new(SessionState {
-            seq_session_id: NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed),
-            ..SessionState::default()
-        })
+        let mut state = SessionState::default();
+        state.seq_session_id = NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed);
+        state.engine = Some(Arc::clone(engine));
+        std::sync::Mutex::new(state)
     })
 }
 
@@ -922,10 +1003,9 @@ enum SessionCmd {
     Begin,
     Commit,
     Rollback,
-    /// `SAVEPOINT <name>` (accepted no-op: transactions are fake,
-    /// see the module docs; only the transaction-block requirement
-    /// is enforced).
-    Savepoint,
+    /// `SAVEPOINT <name>`: snapshots the session's staged buffer in
+    /// the engine (docs/design/TRANSACTIONS.md).
+    Savepoint(String),
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
     DiscardAll,
@@ -995,6 +1075,32 @@ fn next_token(s: &str) -> (String, &str) {
         }
     }
     (trimmed[..end].to_string(), &trimmed[end..])
+}
+
+/// A savepoint name token: a plain identifier, or a double-quoted
+/// identifier (case preserved; the engine normalises folding).
+fn savepoint_name_token(s: &str) -> String {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.clone().next() == Some('"') {
+                    chars.next();
+                    out.push('"');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        format!("\"{out}\"")
+    } else {
+        let (name, _) = next_token(t);
+        name.trim_end_matches(';').to_string()
+    }
 }
 
 fn unquote_value(raw: &str) -> String {
@@ -1109,15 +1215,12 @@ fn classify(sql: &str) -> SessionCmd {
                 if w3 == "SAVEPOINT" {
                     r = after3.trim_start();
                 }
-                let (name, _) = next_token(r);
-                SessionCmd::RollbackToSavepoint(
-                    name.trim_matches('"').trim_end_matches(';').to_string(),
-                )
+                SessionCmd::RollbackToSavepoint(savepoint_name_token(r))
             } else {
                 SessionCmd::Rollback
             }
         }
-        "SAVEPOINT" => SessionCmd::Savepoint,
+        "SAVEPOINT" => SessionCmd::Savepoint(savepoint_name_token(rest)),
         "RELEASE" => {
             // `RELEASE [SAVEPOINT] <name>`
             let mut r = rest.trim_start();
@@ -1125,8 +1228,7 @@ fn classify(sql: &str) -> SessionCmd {
             if w2 == "SAVEPOINT" {
                 r = after.trim_start();
             }
-            let (name, _) = next_token(r);
-            SessionCmd::ReleaseSavepoint(name.trim_matches('"').trim_end_matches(';').to_string())
+            SessionCmd::ReleaseSavepoint(savepoint_name_token(r))
         }
         "DISCARD" => {
             let (w2, _) = first_word(rest.trim_start());
@@ -1325,11 +1427,20 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             "42P20"
         }
+        EngineError::TypeError(msg) if msg.starts_with("invalid input syntax for type json") => {
+            // PostgreSQL reports malformed json/jsonb input as 22P02
+            // (invalid_text_representation), not a generic type error.
+            "22P02"
+        }
         EngineError::TypeError(msg) => {
             if msg.contains("overflow") {
                 "22003"
             } else if msg.contains("division by zero") {
                 "22012"
+            } else if msg.contains("step size must not be zero") {
+                // PostgreSQL: invalid_parameter_value for a
+                // generate_series step of zero (F7).
+                "22023"
             } else if msg.contains("ntile argument") || msg.contains("nth_value argument") {
                 // PostgreSQL: invalid_parameter_value for a
                 // non-positive ntile/nth_value argument.
@@ -1347,10 +1458,14 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::SchemaChanged(_) => "40001",
         EngineError::LogGap(_) => "55000",
         EngineError::ResultTooLarge(_) => "53200",
+        EngineError::InvalidSavepoint(_) => "3B001",
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
         EngineError::NotNull(_) => "23502",
+        EngineError::UniqueViolation(_) => "23505",
+        EngineError::ConflictTargetMismatch(_) => "42P10",
+        EngineError::PkIndexLimit(_) => "53400",
         EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
@@ -1393,6 +1508,9 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Date => Type::DATE,
         SqlType::Numeric(_) => Type::NUMERIC,
         SqlType::Uuid => Type::UUID,
+        SqlType::Json => Type::JSON,
+        SqlType::Jsonb => Type::JSONB,
+        SqlType::Array(oid) => Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY),
         SqlType::Null => Type::UNKNOWN,
     }
 }
@@ -1411,6 +1529,7 @@ fn pg_type_size(ty: SqlType) -> i16 {
         SqlType::Timestamp => 8,
         SqlType::Date => 4,
         SqlType::Uuid => 16,
+        SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => -1,
     }
 }
 
@@ -1427,6 +1546,20 @@ fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
     }
 }
 
+/// `jsonb` and PostgreSQL arrays have real binary wire encodings that this
+/// engine does not produce: the cells hold the *text-format* representation.
+/// Reporting such a field as binary would send text bytes under a binary
+/// format code, which clients (e.g. psycopg's jsonb/array loaders) cannot
+/// decode. Report and encode them as text instead so the client's text
+/// loader is used. `json`'s binary representation is its raw text bytes,
+/// so it is safe to leave as binary.
+fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> FieldFormat {
+    match ty {
+        SqlType::Jsonb | SqlType::Array(_) => FieldFormat::Text,
+        _ => field_format(format, idx),
+    }
+}
+
 fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldInfo> {
     rs.columns
         .iter()
@@ -1434,19 +1567,29 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
         .map(|(i, col)| {
             // `typlen` is the PG fixed width reported in
             // RowDescription (negative = variable-width).
-            let (ty, typlen) = match col {
-                crate::ResultColumn::Bool(_) => (Type::BOOL, 1),
-                crate::ResultColumn::Short(_) => (Type::INT2, 2),
-                crate::ResultColumn::Int(_) => (Type::INT4, 4),
-                crate::ResultColumn::Long(_) => (Type::INT8, 8),
-                crate::ResultColumn::Real(_) => (Type::FLOAT4, 4),
-                crate::ResultColumn::Float(_) => (Type::FLOAT8, 8),
-                crate::ResultColumn::Numeric(_) => (Type::NUMERIC, -1),
-                crate::ResultColumn::Text(_) => (Type::VARCHAR, -1),
-                crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
-                crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
-                crate::ResultColumn::Date(_) => (Type::DATE, 4),
-                crate::ResultColumn::Uuid(_) => (Type::UUID, 16),
+            let declared = rs.column_types.get(i).copied().unwrap_or(SqlType::Null);
+            let (ty, typlen) = match declared {
+                // JSON and array results are stored in Text columns, but the
+                // declared logical type carries the wire OID (114/3802/array)
+                // so psycopg and other drivers decode them natively. Without
+                // this override they would silently report VARCHAR.
+                SqlType::Json => (Type::JSON, -1),
+                SqlType::Jsonb => (Type::JSONB, -1),
+                SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
+                _ => match col {
+                    crate::ResultColumn::Bool(_) => (Type::BOOL, 1),
+                    crate::ResultColumn::Short(_) => (Type::INT2, 2),
+                    crate::ResultColumn::Int(_) => (Type::INT4, 4),
+                    crate::ResultColumn::Long(_) => (Type::INT8, 8),
+                    crate::ResultColumn::Real(_) => (Type::FLOAT4, 4),
+                    crate::ResultColumn::Float(_) => (Type::FLOAT8, 8),
+                    crate::ResultColumn::Numeric(_) => (Type::NUMERIC, -1),
+                    crate::ResultColumn::Text(_) => (Type::VARCHAR, -1),
+                    crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
+                    crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
+                    crate::ResultColumn::Date(_) => (Type::DATE, 4),
+                    crate::ResultColumn::Uuid(_) => (Type::UUID, 16),
+                },
             };
             let name = rs
                 .column_names
@@ -1457,9 +1600,15 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 Some(&SqlType::Numeric(tm)) => tm,
                 _ => -1,
             };
-            FieldInfo::new(name, None, None, ty, field_format(format, i))
-                .with_type_size(typlen)
-                .with_type_modifier(typmod)
+            FieldInfo::new(
+                name,
+                None,
+                None,
+                ty,
+                field_format_for_type(declared, format, i),
+            )
+            .with_type_size(typlen)
+            .with_type_modifier(typmod)
         })
         .collect()
 }
@@ -2128,8 +2277,83 @@ fn infer_text_value(text: &str) -> Value {
     Value::Text(text.to_string())
 }
 
+/// Decode a PostgreSQL binary array value to its array-text form
+/// (`{1,2,3}`), so a whole-array binary parameter (e.g. `unnest($1)`
+/// with an int8-array OID) folds like the text-format parameter.
+/// Header: ndims, flags, element OID, then per-dimension
+/// (length, lower bound); elements are length-prefixed (-1 = NULL).
+#[allow(clippy::result_large_err)]
+fn decode_binary_array(bytes: &[u8]) -> Result<Value, ErrorInfo> {
+    fn be_i32(bytes: &[u8], pos: &mut usize) -> Result<i32, ErrorInfo> {
+        let end = pos.checked_add(4).filter(|&e| e <= bytes.len());
+        let Some(end) = end else {
+            return Err(param_error("truncated binary array parameter".to_string()));
+        };
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(&bytes[*pos..end]);
+        *pos = end;
+        Ok(i32::from_be_bytes(arr))
+    }
+    let mut pos = 0usize;
+    let ndims = be_i32(bytes, &mut pos)?;
+    let _flags = be_i32(bytes, &mut pos)?;
+    let elem_oid = be_i32(bytes, &mut pos)? as u32;
+    if !(0..=6).contains(&ndims) {
+        return Err(param_error("invalid binary array dimensions".to_string()));
+    }
+    let mut dims: Vec<usize> = Vec::with_capacity(ndims.max(0) as usize);
+    for _ in 0..ndims {
+        let len = be_i32(bytes, &mut pos)?;
+        let _lower = be_i32(bytes, &mut pos)?;
+        if len < 0 {
+            return Err(param_error("invalid binary array dimension".to_string()));
+        }
+        dims.push(len as usize);
+    }
+    let total: usize = dims.iter().product();
+    let mut elems: Vec<String> = Vec::with_capacity(total.min(1 << 20));
+    for _ in 0..total {
+        let len = be_i32(bytes, &mut pos)?;
+        if len < 0 {
+            elems.push("NULL".to_string());
+            continue;
+        }
+        let end = pos.checked_add(len as usize).filter(|&e| e <= bytes.len());
+        let Some(end) = end else {
+            return Err(param_error("truncated binary array element".to_string()));
+        };
+        let v = decode_binary(elem_oid, &bytes[pos..end])?;
+        pos = end;
+        let s = v.to_text().unwrap_or_default();
+        let needs_quote = s.is_empty()
+            || s.eq_ignore_ascii_case("NULL")
+            || s.chars()
+                .any(|c| matches!(c, ',' | '{' | '}' | '"' | '\\') || c.is_whitespace());
+        if needs_quote {
+            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+            elems.push(format!("\"{escaped}\""));
+        } else {
+            elems.push(s);
+        }
+    }
+    if dims.len() <= 1 {
+        return Ok(Value::Text(format!("{{{}}}", elems.join(","))));
+    }
+    // Multi-dimensional: nest rows per the outermost dimension.
+    let inner: usize = dims[1..].iter().product();
+    let mut rows: Vec<String> = Vec::with_capacity(dims[0]);
+    for r in 0..dims[0] {
+        let chunk = &elems[r * inner..(r + 1) * inner];
+        rows.push(format!("{{{}}}", chunk.join(",")));
+    }
+    Ok(Value::Text(format!("{{{}}}", rows.join(","))))
+}
+
 #[allow(clippy::result_large_err)]
 fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
+    if crate::sql::pg_compat::is_array_oid(oid) {
+        return decode_binary_array(bytes);
+    }
     match oid {
         16 => {
             if bytes.len() != 1 {
@@ -2461,7 +2685,7 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::Begin
             | SessionCmd::Commit
             | SessionCmd::Rollback
-            | SessionCmd::Savepoint
+            | SessionCmd::Savepoint(_)
             | SessionCmd::ReleaseSavepoint(_)
             | SessionCmd::RollbackToSavepoint(_)
             | SessionCmd::DiscardAll
@@ -2492,7 +2716,7 @@ impl QueryParser for PgQueryParser {
                             None,
                             None,
                             pg_type_of(col.ty),
-                            field_format(column_format, i),
+                            field_format_for_type(col.ty, column_format, i),
                         )
                         .with_type_size(pg_type_size(col.ty))
                         .with_type_modifier(match col.ty {
@@ -2716,14 +2940,23 @@ fn fields_from_select_plan(
                 SqlType::Timestamp => (Type::TIMESTAMP, 8),
                 SqlType::Date => (Type::DATE, 4),
                 SqlType::Uuid => (Type::UUID, 16),
+                SqlType::Json => (Type::JSON, -1),
+                SqlType::Jsonb => (Type::JSONB, -1),
+                SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
             };
             let typmod = match ty {
                 SqlType::Numeric(tm) => tm,
                 _ => -1,
             };
-            FieldInfo::new(name, None, None, pg_ty, field_format(format, i))
-                .with_type_size(typlen)
-                .with_type_modifier(typmod)
+            FieldInfo::new(
+                name,
+                None,
+                None,
+                pg_ty,
+                field_format_for_type(ty, format, i),
+            )
+            .with_type_size(typlen)
+            .with_type_modifier(typmod)
         })
         .collect()
 }
@@ -3248,6 +3481,11 @@ where
         Some(d) => CancelToken::with_timeout(d),
         None => CancelToken::new(),
     });
+    // SQL-level `pg_cancel_backend(pid)` reaches the same token a wire
+    // CancelRequest cancels. No-op when this is an embedded client with
+    // no registered backend.
+    let (pid, _) = client.pid_and_secret_key();
+    crate::sql::sessions::registry().set_token(pid, Arc::clone(&token));
     // Arm on the real handle kept by `install_cancel_routing`, NOT
     // on the `Arc<ConnectionHandle>` extension pgwire reads: calling
     // `start_query()` on the latter would drop pgwire's in-flight
@@ -3412,11 +3650,20 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let started = std::time::Instant::now();
+    let backend_pid = client.pid_and_secret_key().0;
+    let sessions = crate::sql::sessions::registry();
+    if sessions.is_terminated(backend_pid) {
+        return Response::Error(Box::new(err_info(
+            "57014",
+            "terminating connection due to administrator command".into(),
+        )));
+    }
+    sessions.set_query(backend_pid, sql);
     let session_kind = match classify(sql) {
         SessionCmd::Set(_) => Some(crate::ops::StatementKind::Set),
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
-        SessionCmd::Begin | SessionCmd::Savepoint => Some(crate::ops::StatementKind::Begin),
+        SessionCmd::Begin | SessionCmd::Savepoint(_) => Some(crate::ops::StatementKind::Begin),
         SessionCmd::Commit | SessionCmd::ReleaseSavepoint(_) => {
             Some(crate::ops::StatementKind::Commit)
         }
@@ -3432,6 +3679,18 @@ where
         SessionCmd::CopyIn(_) | SessionCmd::CopyOut(_) | SessionCmd::Other => None,
     };
     let resp = handle_sql_inner(inner, client, sql, params, result_format, started).await;
+    // Drain WARNINGs queued engine-side during the statement
+    // (non-transactional statements inside a block) and send them
+    // before the caller feeds the response, so clients see the
+    // notice ahead of the command-complete for the statement that
+    // caused it.
+    {
+        let session = session_state(client, &inner.engine);
+        let sid = lock_session(&session).seq_session_id;
+        for notice in inner.engine.explicit_tx_drain_notices(sid) {
+            send_notice(client, "01000", &notice).await;
+        }
+    }
     if let Some(kind) = session_kind {
         let is_error = matches!(resp, Response::Error(_));
         inner
@@ -3439,6 +3698,7 @@ where
             .metrics_registry()
             .record_statement(kind, is_error, started.elapsed(), 0);
     }
+    sessions.set_idle(backend_pid);
     resp
 }
 
@@ -3536,7 +3796,7 @@ where
     }
     let cmd = classify(sql);
     let tx_status = client.transaction_status();
-    let session = session_state(client, &inner.config.user);
+    let session = session_state(client, &inner.engine);
 
     if tx_status == TransactionStatus::Error
         && !matches!(
@@ -3636,72 +3896,175 @@ where
                     "there is already a transaction in progress",
                 )
                 .await;
+            } else {
+                // Open the engine-side staging buffer for this
+                // session (TRANSACTIONS.md). Writes now stage
+                // invisibly until COMMIT.
+                let sid = lock_session(&session).seq_session_id;
+                inner.engine.explicit_tx_begin(sid);
             }
             return Response::TransactionStart(Tag::new("BEGIN"));
         }
         SessionCmd::Commit => {
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Idle {
+                send_notice(client, "25001", "there is no transaction in progress").await;
+                lock_session(&session).wrote_in_tx = false;
+                return Response::TransactionEnd(Tag::new("COMMIT"));
+            }
+            if tx_status == TransactionStatus::Error {
+                // COMMIT of a failed block: discard EVERYTHING
+                // staged (PostgreSQL semantics — never a silent
+                // partial publish), warn about any non-transactional
+                // statements that remain applied, and answer with
+                // the ROLLBACK command tag.
+                let effects = inner.engine.explicit_tx_rollback(sid);
+                lock_session(&session).wrote_in_tx = false;
+                if !effects.is_empty() {
+                    send_notice(
+                        client,
+                        "01000",
+                        &format!(
+                            "COMMIT of a failed transaction rolled back all staged \
+                             changes. The following changes remain applied and were \
+                             NOT rolled back: {}",
+                            effects.join("; ")
+                        ),
+                    )
+                    .await;
+                }
+                return Response::TransactionEnd(Tag::new("ROLLBACK"));
+            }
+            // Publish the whole staged buffer atomically through
+            // the atomic-COPY substrate (one durable commit
+            // marker). Runs on the blocking pool like any engine
+            // write; cancellable until the marker lands.
+            let timeout_ms = resolve_statement_timeout(inner, &session);
+            let arming = arm_query_cancel(client, timeout_ms).await;
+            let tok = arming.token.clone();
+            let engine = inner.engine.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                engine.explicit_tx_commit(sid, Some(tok.as_ref()))
+            })
+            .await;
+            arming.abort();
             lock_session(&session).wrote_in_tx = false;
-            return Response::TransactionEnd(Tag::new("COMMIT"));
+            return match outcome {
+                Ok(Ok(_rows)) => Response::TransactionEnd(Tag::new("COMMIT")),
+                Ok(Err(e)) => {
+                    // The block has ended with nothing published
+                    // (or, post-marker, recovery owns roll-forward);
+                    // put the wire state in the aborted state so the
+                    // client ends the block with ROLLBACK, as in
+                    // PostgreSQL.
+                    if client.transaction_status() == TransactionStatus::Transaction {
+                        client.set_transaction_status(TransactionStatus::Error);
+                    }
+                    Response::Error(Box::new(map_engine_error(&e)))
+                }
+                Err(_) => Response::Error(Box::new(err_info(
+                    "XX000",
+                    "internal error during COMMIT".to_string(),
+                ))),
+            };
         }
         SessionCmd::Rollback => {
-            let wrote = {
-                let mut guard = lock_session(&session);
-                let w = guard.wrote_in_tx;
-                guard.wrote_in_tx = false;
-                w
-            };
-            if wrote {
+            // Discard every staged row. Nothing staged was ever
+            // landed, so this cannot fail and needs no log record;
+            // statements that ran immediately inside the block stay
+            // applied and are listed in a WARNING.
+            let sid = lock_session(&session).seq_session_id;
+            let effects = inner.engine.explicit_tx_rollback(sid);
+            lock_session(&session).wrote_in_tx = false;
+            if tx_status == TransactionStatus::Idle {
+                send_notice(client, "25001", "there is no transaction in progress").await;
+            } else if !effects.is_empty() {
                 send_notice(
                     client,
-                    "25P02",
-                    "ROLLBACK has no effect in esuyo-tsdb: writes were already applied (transactions are not enforced)",
+                    "01000",
+                    &format!(
+                        "ROLLBACK discarded all staged changes. The following \
+                         changes remain applied and were NOT rolled back: {}",
+                        effects.join("; ")
+                    ),
                 )
                 .await;
             }
             return Response::TransactionEnd(Tag::new("ROLLBACK"));
         }
-        // Savepoints are accepted no-ops (transactions are fake:
-        // writes cannot be undone to a savepoint any more than to
-        // the transaction start), but the transaction-block
-        // requirement and ROLLBACK TO's aborted-state recovery
-        // behave as in PostgreSQL, so pgjdbc's savepoint cycle
-        // (setSavepoint / rollback(sp) / releaseSavepoint) works.
-        SessionCmd::Savepoint => {
+        // Savepoints snapshot the staged buffer's row lengths in the
+        // engine (TRANSACTIONS.md); ROLLBACK TO truncates back to
+        // the snapshot, RELEASE forgets it. Unknown names are
+        // SQLSTATE 3B001, as in PostgreSQL.
+        SessionCmd::Savepoint(name) => {
             if tx_status == TransactionStatus::Idle {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            return Response::Execution(Tag::new("SAVEPOINT"));
+            let sid = lock_session(&session).seq_session_id;
+            return match inner.engine.explicit_tx_savepoint(sid, &name) {
+                Ok(()) => Response::Execution(Tag::new("SAVEPOINT")),
+                Err(e) => Response::Error(Box::new(map_engine_error(&e))),
+            };
         }
-        SessionCmd::ReleaseSavepoint(_) => {
+        SessionCmd::ReleaseSavepoint(name) => {
             if tx_status == TransactionStatus::Idle {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "RELEASE SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            return Response::Execution(Tag::new("RELEASE"));
+            let sid = lock_session(&session).seq_session_id;
+            return match inner.engine.explicit_tx_release_savepoint(sid, &name) {
+                Ok(()) => Response::Execution(Tag::new("RELEASE")),
+                Err(e) => Response::Error(Box::new(map_engine_error(&e))),
+            };
         }
-        SessionCmd::RollbackToSavepoint(_) => {
+        SessionCmd::RollbackToSavepoint(name) => {
             if tx_status == TransactionStatus::Idle {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "ROLLBACK TO SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            if tx_status == TransactionStatus::Error {
-                // As in PostgreSQL, rolling back to a savepoint
-                // clears the aborted state (back to in-transaction).
-                // (The wrapper-level pre-clear normally handles the
-                // wire status; this keeps mid-loop pieces correct.)
-                client.set_transaction_status(TransactionStatus::Transaction);
-                return Response::TransactionStart(Tag::new("ROLLBACK"));
-            }
-            return Response::Execution(Tag::new("ROLLBACK"));
+            let was_error = tx_status == TransactionStatus::Error;
+            let sid = lock_session(&session).seq_session_id;
+            return match inner.engine.explicit_tx_rollback_to_savepoint(sid, &name) {
+                Ok(()) => {
+                    if was_error {
+                        // As in PostgreSQL, rolling back to a
+                        // savepoint clears the aborted state (back
+                        // to in-transaction). (The wrapper-level
+                        // pre-clear normally handles the wire
+                        // status; this keeps mid-loop pieces correct.)
+                        client.set_transaction_status(TransactionStatus::Transaction);
+                        Response::TransactionStart(Tag::new("ROLLBACK"))
+                    } else {
+                        Response::Execution(Tag::new("ROLLBACK"))
+                    }
+                }
+                Err(e) => Response::Error(Box::new(map_engine_error(&e))),
+            };
         }
         SessionCmd::DiscardAll => {
+            // DISCARD ALL cannot run inside a transaction block:
+            // silently dropping the staged buffer under a live
+            // 'Transaction' wire status would turn later writes
+            // back into autocommit appends. Refuse, as PostgreSQL
+            // does, instead.
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Transaction
+                || inner.engine.explicit_tx_is_active(sid)
+            {
+                return Response::Error(Box::new(err_info(
+                    "25001",
+                    "DISCARD ALL cannot run inside a transaction block; \
+                     COMMIT or ROLLBACK first"
+                        .to_string(),
+                )));
+            }
             {
                 let mut guard = lock_session(&session);
                 guard.params.clear();
@@ -3738,6 +4101,9 @@ where
             return Response::Error(Box::new(err_info(code, msg)));
         }
         SessionCmd::CopyIn(spec) => {
+            if spec.file_path.is_some() {
+                return copy_from_file_response(inner, &session, client, spec, started).await;
+            }
             let timeout_ms = resolve_statement_timeout(inner, &session);
             let arming = arm_query_cancel(client, timeout_ms).await;
             let resp = start_copy_in(inner, &session, spec, arming.token.clone());
@@ -3751,6 +4117,9 @@ where
             return resp;
         }
         SessionCmd::CopyOut(spec) => {
+            if spec.file_path.is_some() {
+                return copy_to_file_response(inner, client, &session, spec, started).await;
+            }
             return copy_out_response(inner, client, spec, started).await;
         }
         SessionCmd::Other => {}
@@ -3762,18 +4131,26 @@ where
     // materialise, parse/plan errors, and in-memory tables fall through
     // to the unchanged engine path below, so results and errors stay
     // byte-identical and small-query latency keeps its existing route.
-    if let Some(resp) = try_stream_select_response(
-        inner,
-        client,
-        &session,
-        sql,
-        params.as_ref(),
-        result_format,
-        started,
-    )
-    .await
-    {
-        return resp;
+    // While this session holds staged rows, never stream: the
+    // streaming scanner reads committed state only and would
+    // silently omit the pending rows. Falling through to the engine
+    // path makes SELECT read its own writes through the scan
+    // overlay and INSERT stage, both correctly (TRANSACTIONS.md).
+    let tx_sid = lock_session(&session).seq_session_id;
+    if !inner.engine.explicit_tx_buffer_nonempty(tx_sid) {
+        if let Some(resp) = try_stream_select_response(
+            inner,
+            client,
+            &session,
+            sql,
+            params.as_ref(),
+            result_format,
+            started,
+        )
+        .await
+        {
+            return resp;
+        }
     }
 
     // Engine execution under a per-statement cancellation token: a
@@ -3935,6 +4312,31 @@ fn start_copy_in(
     );
     let ncols = target_defs.len();
     let format_code = spec.format.wire_code();
+    // Inside an explicit transaction block the COPY stages into the
+    // session buffer and publishes at COMMIT, all-or-nothing with
+    // any other tables staged in the same block (TRANSACTIONS.md).
+    let mut spec = spec;
+    let sid = lock_session(session).seq_session_id;
+    let stage_session = if inner.engine.explicit_tx_is_active(sid) {
+        // Canonical catalog name, so the staged merge matches the
+        // name INSERT staging recorded regardless of COPY spelling.
+        spec.table = handle.name().to_string();
+        Some(sid)
+    } else {
+        None
+    };
+    // Resolve the staging byte bound HERE, on the session thread:
+    // the COPY data path runs with no statement memory guard
+    // installed, so the engine-side thread-local session override
+    // (`SET esuyo_query_memory_limit`) would be invisible to it and
+    // the server default would silently apply (review D2). The
+    // resolved value already folds session SET over the server
+    // flag, exactly as statement execution resolves it.
+    let stage_limit = if stage_session.is_some() {
+        Some(resolve_query_memory_limit(inner, session))
+    } else {
+        None
+    };
     let state = match CopyInState::new(
         inner.engine.clone(),
         spec,
@@ -3943,6 +4345,8 @@ fn start_copy_in(
         builder,
         inner.config.copy_chunk_rows,
         cancel_token,
+        stage_session,
+        stage_limit,
     ) {
         Ok(s) => s,
         Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
@@ -3957,6 +4361,468 @@ fn start_copy_in(
         ncols,
         futures::stream::empty::<PgWireResult<pgwire::messages::copy::CopyData>>(),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Server-side COPY FROM / TO a file (COPY-FILE)
+// ---------------------------------------------------------------------------
+
+/// Turn a `copy_file::FileError` into a wire error response.
+fn file_error_response(e: copy_file::FileError) -> Response {
+    Response::Error(Box::new(err_info(e.code, e.message)))
+}
+
+/// `COPY FROM '<path>'`: read the operator-approved file on the server
+/// and feed it through the *same* incremental parser / COPY transaction
+/// used by `COPY FROM STDIN`. There is no CopyData exchange: the whole
+/// statement completes with one CommandComplete (`COPY n`), in both the
+/// simple and extended protocols. Cancellation, atomicity and partial
+/// chunk landing are inherited unchanged from `CopyInState`.
+async fn copy_from_file_response<C>(
+    inner: &Arc<ServerInner>,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    client: &mut C,
+    spec: CopySpec,
+    started: std::time::Instant,
+) -> Response
+where
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::PortalStore: PortalStore,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    use std::io::Read;
+
+    let path = spec.file_path.clone().unwrap_or_default();
+    let dir = match &inner.copy_dir {
+        Some(d) => d,
+        None => return file_error_response(copy_file::CopyDir::disabled_error()),
+    };
+    let timeout_ms = resolve_statement_timeout(inner, session);
+    let arming = arm_query_cancel(client, timeout_ms).await;
+    let token = arming.token.clone();
+
+    // Build the COPY transaction state BEFORE opening the file. This is
+    // where `check_writes_allowed()` rejects followers and read-only
+    // engines, so a follower never touches a local file.
+    let handle = match inner.engine.lookup_table(&spec.table) {
+        Ok(h) => h,
+        Err(e) => {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    };
+    let schema = handle.schema().to_vec();
+    if let Err(e) = crate::sql::exec::reject_serial_in_raft(&inner.engine, &schema) {
+        arming.abort();
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    let target_indexes =
+        match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                arming.abort();
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
+        };
+    let target_defs: Vec<crate::types::ColumnDef> =
+        target_indexes.iter().map(|&i| schema[i].clone()).collect();
+    let designated = handle.designated_ts_index();
+    let builder = crate::sql::exec::PartitionedColumns::new_with_sequences(
+        schema,
+        &target_indexes,
+        designated,
+        Some(inner.engine.sequences()),
+    );
+    // A file load lands rows immediately; inside an explicit
+    // transaction block that would silently break the block's
+    // all-or-nothing contract, so it is refused there.
+    if inner
+        .engine
+        .explicit_tx_is_active(lock_session(session).seq_session_id)
+    {
+        arming.abort();
+        return Response::Error(Box::new(map_engine_error(&crate::Error::Unsupported(
+            "server-side COPY FROM a file cannot run inside a transaction block; COMMIT or ROLLBACK first"
+                .to_string(),
+        ))));
+    }
+    let state = match CopyInState::new(
+        inner.engine.clone(),
+        spec,
+        handle,
+        target_defs,
+        builder,
+        inner.config.copy_chunk_rows,
+        token.clone(),
+        None,
+        None,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    };
+    let read_file = match dir.open_read(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            arming.abort();
+            return file_error_response(e);
+        }
+    };
+
+    let engine = inner.engine.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut state = state;
+        let mut reader = std::io::BufReader::with_capacity(copy_file::READ_BUF, read_file.file);
+        let mut buf = vec![0u8; copy_file::READ_BUF];
+        let mut total = 0u64;
+        let mut io_error: Option<copy_file::FileError> = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if total > read_file.size {
+                        io_error = Some(copy_file::FileError {
+                            code: "54000",
+                            message: "COPY FROM file grew past its declared size while loading"
+                                .to_string(),
+                        });
+                        break;
+                    }
+                    state.feed(&engine, &buf[..n]);
+                    if state.error.is_some() {
+                        break; // a parse/data error surfaces at the end
+                    }
+                }
+                Err(e) => {
+                    io_error = Some(copy_file::FileError {
+                        code: "58000",
+                        message: format!("cannot read COPY FROM file: {e}"),
+                    });
+                    break;
+                }
+            }
+        }
+        let committed = if state.error.is_none() && io_error.is_none() {
+            state.finish(&engine)
+        } else {
+            state.abort_tx();
+            0
+        };
+        (state, io_error, committed)
+    })
+    .await;
+    let (mut state, io_error, committed) = match joined {
+        Ok(v) => v,
+        Err(_) => {
+            arming.abort();
+            return Response::Error(Box::new(err_info(
+                "XX000",
+                "internal error during COPY FROM file".to_string(),
+            )));
+        }
+    };
+    arming.abort();
+    let error = state
+        .error
+        .take()
+        .or_else(|| io_error.map(|e| err_info(e.code, e.message)));
+    inner.engine.metrics_registry().record_statement(
+        crate::ops::StatementKind::Copy,
+        error.is_some(),
+        started.elapsed(),
+        committed,
+    );
+    if committed > 0 {
+        if client.transaction_status() == TransactionStatus::Transaction {
+            lock_session(session).wrote_in_tx = true;
+        }
+        if let Some(s) = inner.replication_state() {
+            let _ = client
+                .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                    "esuyo_last_write_seq".to_string(),
+                    s.last_write_seq().to_string(),
+                )))
+                .await;
+        }
+    }
+    match error {
+        Some(e) => Response::Error(Box::new(e)),
+        None => Response::Execution(Tag::new("COPY").with_rows(committed as usize)),
+    }
+}
+
+/// `COPY TO '<path>'`: write the server-side file from a consistent
+/// snapshot using the same encoders as `COPY TO STDOUT`. Rows are
+/// streamed into a bounded writer (no per-row syscalls, bounded memory),
+/// then published atomically by rename. No CopyOutResponse is sent.
+async fn copy_to_file_response<C>(
+    inner: &Arc<ServerInner>,
+    client: &mut C,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    spec: CopySpec,
+    started: std::time::Instant,
+) -> Response
+where
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::PortalStore: PortalStore,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    use std::io::Write;
+
+    let path = spec.file_path.clone().unwrap_or_default();
+    let dir = match &inner.copy_dir {
+        Some(d) => d,
+        None => return file_error_response(copy_file::CopyDir::disabled_error()),
+    };
+    let timeout_ms = resolve_statement_timeout(inner, session);
+    let arming = arm_query_cancel(client, timeout_ms).await;
+    let token = arming.token.clone();
+    let engine = inner.engine.clone();
+    let mut pending = match dir.prepare_write(&path, spec.overwrite) {
+        Ok(p) => p,
+        Err(e) => {
+            arming.abort();
+            return file_error_response(e);
+        }
+    };
+    let digits = resolve_timestamp_precision(session);
+    let format = spec.format;
+    let max_bytes = inner.config.copy_file_max_bytes;
+
+    // Build the SELECT exactly as the STDOUT path does.
+    let (sql, table_defs) = if let Some(query) = spec.query.as_deref() {
+        (query.to_string(), None)
+    } else {
+        let handle = match engine.lookup_table(&spec.table) {
+            Ok(h) => h,
+            Err(e) => {
+                arming.abort();
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
+        };
+        let schema = handle.schema().to_vec();
+        let target_indexes =
+            match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    arming.abort();
+                    return Response::Error(Box::new(map_engine_error(&e)));
+                }
+            };
+        let defs: Vec<crate::types::ColumnDef> =
+            target_indexes.iter().map(|&i| schema[i].clone()).collect();
+        let cols_sql = defs
+            .iter()
+            .map(|d| quote_ident(&d.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!("SELECT {cols_sql} FROM {}", quote_ident(&spec.table)),
+            Some(defs),
+        )
+    };
+    let (stmt, extras) = match engine.parse_one(&sql) {
+        Ok(v) => v,
+        Err(e) => {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    };
+    let ts_cursor = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
+        extras,
+    )));
+    let plan = match crate::sql::plan::plan_statement(&engine, &stmt, ts_cursor.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    };
+    if let Err(e) = crate::sql::ts_syntax::lock_cursor(&ts_cursor).finish() {
+        arming.abort();
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    let dict = engine.symbol_snapshot();
+    let now_ns = crate::sql::value::now_ns();
+
+    let streamable_sel = match &plan {
+        crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+            crate::sql::plan::QueryPlan::Select(sel)
+                if crate::sql::exec::CopyOutScanner::supports(sel)
+                    && sel.table.as_deref().is_some_and(|t| {
+                        engine.lookup_table(t).is_ok_and(|h| !h.is_in_memory())
+                    }) =>
+            {
+                Some(sel.as_ref().clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let mut rows: usize = 0;
+    let mut bytes: u64 = 0;
+    let mut write_error: Option<ErrorInfo> = None;
+    let mut persisted = false;
+
+    // Append one encoded chunk, enforcing the byte ceiling.
+    fn append(
+        pending: &mut copy_file::PendingWrite,
+        bytes: &mut u64,
+        max: u64,
+        chunk: &[u8],
+    ) -> Option<ErrorInfo> {
+        if *bytes + chunk.len() as u64 > max {
+            return Some(err_info(
+                "54000",
+                format!("COPY TO output exceeds the --copy-file-max-bytes limit ({max} bytes)"),
+            ));
+        }
+        match pending.write_all(chunk) {
+            Ok(()) => {
+                *bytes += chunk.len() as u64;
+                None
+            }
+            Err(e) => Some(err_info("58000", format!("COPY TO file write failed: {e}"))),
+        }
+    }
+
+    if let Some(sel) = streamable_sel {
+        let defs = table_defs.unwrap_or_else(|| copy_out_column_defs(&sel));
+        let prefix = copy::copy_out_initial_prefix(&spec, &defs);
+        let scanner = match crate::sql::exec::CopyOutScanner::new(
+            engine,
+            sel,
+            dict,
+            now_ns,
+            Some(token),
+            inner.config.copy_chunk_rows,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                arming.abort();
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
+        };
+        // The stream's recorder would count 0 rows; we record this
+        // statement ourselves below with the real row count.
+        let sink_metrics = StreamStatementRecorder::new(
+            inner.engine.metrics_registry(),
+            crate::ops::StatementKind::Copy,
+            started,
+        );
+        sink_metrics.dismiss();
+        let mut stream = copy_out::start_copy_out_stream(
+            scanner,
+            spec,
+            defs,
+            arming.token.clone(),
+            arming,
+            sink_metrics,
+            digits,
+        );
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(data) => {
+                    let chunk = data.data.as_ref();
+                    if let Some(e) = append(&mut pending, &mut bytes, max_bytes, chunk) {
+                        write_error = Some(e);
+                        break;
+                    }
+                    rows += 1;
+                }
+                Err(e) => {
+                    let info = match e {
+                        PgWireError::UserError(info) => *info,
+                        other => err_info("XX000", format!("{other}")),
+                    };
+                    write_error = Some(info);
+                    break;
+                }
+            }
+        }
+        // A zero-row COPY still emits the header as its only chunk.
+        if rows == 1 && bytes == prefix.len() as u64 && !prefix.is_empty() {
+            rows = 0;
+        }
+    } else {
+        // In-memory / non-streamable shapes: materialise the query,
+        // then encode in bounded chunks to the file.
+        let tok2 = token.clone();
+        let result = run_engine_blocking(engine, token.clone(), move |e| {
+            e.execute_with_cancel(&sql, tok2)
+        })
+        .await;
+        match result {
+            Ok(QueryResult::Rows(rs)) => {
+                let defs = table_defs.unwrap_or_else(|| match &plan {
+                    crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+                        crate::sql::plan::QueryPlan::Select(sel) => copy_out_column_defs(sel),
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                });
+                match copy::encode_copy_out_rs_precision(&spec, &defs, &rs, Some(&token), digits) {
+                    Ok(chunks) => {
+                        let prefix = copy::copy_out_initial_prefix(&spec, &defs);
+                        for chunk in &chunks {
+                            if let Some(e) = append(&mut pending, &mut bytes, max_bytes, chunk) {
+                                write_error = Some(e);
+                                break;
+                            }
+                            rows += 1;
+                        }
+                        if rows == 1 && bytes == prefix.len() as u64 && !prefix.is_empty() {
+                            rows = 0;
+                        }
+                    }
+                    Err(e) => write_error = Some(map_engine_error(&e)),
+                }
+            }
+            Ok(QueryResult::Command { .. }) => {
+                write_error = Some(err_info(
+                    "XX000",
+                    "COPY TO file produced no rows".to_string(),
+                ));
+            }
+            Err(e) => write_error = Some(e),
+        }
+        arming.abort();
+    }
+
+    // PostgreSQL's binary COPY file ends with the -1 (0xFFFF) trailer;
+    // pgwire adds it for STDOUT, but here we write the file ourselves.
+    if write_error.is_none() && format == CopyFormat::Binary {
+        if let Some(e) = append(&mut pending, &mut bytes, max_bytes, &[0xFF, 0xFF]) {
+            write_error = Some(e);
+        }
+    }
+    if write_error.is_none() {
+        match pending.commit() {
+            Ok(_) => persisted = true,
+            Err(e) => write_error = Some(err_info(e.code, e.message)),
+        }
+    }
+    let failed = write_error.is_some();
+    if !persisted {
+        // PendingWrite's Drop unlinks the temp file.
+        drop(pending);
+    }
+    inner.engine.metrics_registry().record_statement(
+        crate::ops::StatementKind::Copy,
+        failed,
+        started.elapsed(),
+        rows as u64,
+    );
+    match write_error {
+        Some(e) => Response::Error(Box::new(e)),
+        None => Response::Execution(Tag::new("COPY").with_rows(rows)),
+    }
 }
 
 /// Column definitions for a projected SELECT used by `COPY (SELECT ...)`.
@@ -3981,6 +4847,7 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Date => (ColumnType::Timestamp, crate::types::DATE_TYPMOD),
                 SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
                 SqlType::Uuid => (ColumnType::Uuid, -1),
+                SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => (ColumnType::Symbol, -1),
             };
             ColumnDef {
                 name,
@@ -4158,7 +5025,22 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let engine = inner.engine.clone();
-    let session = session_state(client, &inner.config.user);
+    let session = session_state(client, &inner.engine);
+    // COPY TO (including SUBSCRIBE) reads committed state only:
+    // while this session holds staged rows it must fail loudly
+    // rather than omit them (TRANSACTIONS.md). Other sessions'
+    // subscriptions are unaffected — they only ever see commits.
+    {
+        let sid = lock_session(&session).seq_session_id;
+        if inner.engine.explicit_tx_buffer_nonempty(sid) {
+            return Response::Error(Box::new(err_info(
+                "0A000",
+                crate::sql::explicit_tx::read_own_writes_message(
+                    inner.engine.explicit_tx_table(sid).as_deref(),
+                ),
+            )));
+        }
+    }
     let timeout_ms = resolve_statement_timeout(inner, &session);
     let arming = arm_query_cancel(client, timeout_ms).await;
 
@@ -4394,7 +5276,7 @@ impl CopyHandler for EsuyoCopyHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         let state = lock_session(&session).copy_in.take();
         let Some(mut state) = state else {
             return Err(PgWireError::UserError(Box::new(err_info(
@@ -4436,7 +5318,7 @@ impl CopyHandler for EsuyoCopyHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         let state = lock_session(&session).copy_in.take();
         let Some(mut state) = state else {
             return Err(PgWireError::UserError(Box::new(err_info(
@@ -4493,7 +5375,17 @@ impl CopyHandler for EsuyoCopyHandler {
             }
         }
         match error {
-            Some(info) => Err(PgWireError::UserError(Box::new(info))),
+            Some(info) => {
+                // A failed COPY inside a transaction block puts the
+                // block in the aborted state (25P02 until ROLLBACK
+                // or ROLLBACK TO a savepoint), as in PostgreSQL.
+                // Its staged rows were discarded; rows staged by
+                // earlier statements remain for ROLLBACK TO.
+                if client.transaction_status() == TransactionStatus::Transaction {
+                    client.set_transaction_status(TransactionStatus::Error);
+                }
+                Err(PgWireError::UserError(Box::new(info)))
+            }
             None => {
                 let tag = Tag::new("COPY").with_rows(committed as usize);
                 client
@@ -4514,7 +5406,7 @@ impl CopyHandler for EsuyoCopyHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         let copy_duration = lock_session(&session)
             .copy_started_at
             .take()
@@ -4582,7 +5474,7 @@ impl SimpleQueryHandler for Backend {
         // executes (if a client interleaved them) flush first.
         flush_deferred(&self.inner, client).await?;
         {
-            let session = session_state(client, &self.inner.config.user);
+            let session = session_state(client, &self.inner.engine);
             let mut g = lock_session(&session);
             g.skip_until_sync = false;
             g.deferred_binds_credit = 0;
@@ -4747,7 +5639,7 @@ where
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
-    let session = session_state(client, &inner.config.user);
+    let session = session_state(client, &inner.engine);
     let (deferred, binds, next_seq) = {
         let mut g = lock_session(&session);
         (
@@ -4795,8 +5687,14 @@ where
 
     // Pre-validate coalescing eligibility; anything unexpected falls
     // back to plain per-set execution (identical wire behaviour).
-    let coalesce = crate::sql::exec::parse_fast_insert(&d.sql)
-        .is_some_and(|p| d.sets.iter().all(|s| s.len() == p.param_count));
+    // Inside an explicit transaction block the coalesced path is
+    // forbidden: it writes directly and would bypass session
+    // staging (rows visible before COMMIT, immune to ROLLBACK).
+    // The sequential fallback runs each set through the normal
+    // engine path, which stages it (TRANSACTIONS.md).
+    let coalesce = !inner.engine.explicit_tx_is_active(seq_session_id)
+        && crate::sql::exec::parse_fast_insert(&d.sql)
+            .is_some_and(|p| d.sets.iter().all(|s| s.len() == p.param_count));
 
     #[allow(clippy::large_enum_variant)]
     enum Outcome {
@@ -5145,7 +6043,7 @@ impl ExtendedQueryHandler for Backend {
             "Parse name={:?} sql={:?} oids={:?}",
             message.name, message.query, message.type_oids
         ));
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         // Pipeline aborted by an earlier error: remaining messages
         // until Sync are consumed silently (PostgreSQL pipeline
         // semantics), Parse included — its statement is not stored
@@ -5231,7 +6129,7 @@ impl ExtendedQueryHandler for Backend {
             .portal_name
             .as_deref()
             .unwrap_or(pgwire::api::DEFAULT_NAME);
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         let skip = lock_session(&session).skip_until_sync;
         let tx_error = client.transaction_status() == TransactionStatus::Error;
 
@@ -5323,7 +6221,7 @@ impl ExtendedQueryHandler for Backend {
             "Execute name={:?} max_rows={}",
             message.name, message.max_rows
         ));
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         if lock_session(&session).skip_until_sync {
             return Ok(());
         }
@@ -5475,7 +6373,7 @@ impl ExtendedQueryHandler for Backend {
         // remaining messages until Sync are consumed silently
         // (PostgreSQL pipeline semantics), Describe included.
         {
-            let session = session_state(client, &self.inner.config.user);
+            let session = session_state(client, &self.inner.engine);
             if lock_session(&session).skip_until_sync {
                 return Ok(());
             }
@@ -5488,7 +6386,7 @@ impl ExtendedQueryHandler for Backend {
         // `flush_deferred` interleaves it in wire order. Every
         // other Describe flushes first, exactly as before.
         if message.target_type == b'P' && is_unnamed_portal(message.name.as_deref()) {
-            let session = session_state(client, &self.inner.config.user);
+            let session = session_state(client, &self.inner.engine);
             let defer = {
                 let g = lock_session(&session);
                 !g.skip_until_sync
@@ -5548,7 +6446,7 @@ impl ExtendedQueryHandler for Backend {
         cancel_cycle_end(client);
         flush_result?;
         {
-            let session = session_state(client, &self.inner.config.user);
+            let session = session_state(client, &self.inner.engine);
             let mut g = lock_session(&session);
             g.skip_until_sync = false;
             g.deferred_binds_credit = 0;
@@ -6318,7 +7216,10 @@ mod tests {
             classify("ROLLBACK TO s"),
             SessionCmd::RollbackToSavepoint("s".to_string())
         );
-        assert_eq!(classify("SAVEPOINT s1"), SessionCmd::Savepoint);
+        assert_eq!(
+            classify("SAVEPOINT s1"),
+            SessionCmd::Savepoint("s1".to_string())
+        );
         assert_eq!(
             classify("RELEASE SAVEPOINT s1"),
             SessionCmd::ReleaseSavepoint("s1".to_string())
@@ -6543,6 +7444,34 @@ mod tests {
                 "symbol dictionary exceeds u32 indexes".to_string()
             )),
             "XX000"
+        );
+        // F7: a zero generate_series step is 22023, not 42804.
+        assert_eq!(
+            code_of(&EngineError::TypeError(
+                "step size must not be zero".to_string()
+            )),
+            "22023"
+        );
+    }
+
+    #[test]
+    fn binary_array_param_decodes_to_array_text() {
+        // int8[] {1, NULL, 3} in PostgreSQL binary array format.
+        let mut bytes: Vec<u8> = Vec::new();
+        for v in [1i32, 1, 20, 3, 1] {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        for elem in [1i64, -1, 3] {
+            if elem < 0 {
+                bytes.extend_from_slice(&(-1i32).to_be_bytes());
+            } else {
+                bytes.extend_from_slice(&8i32.to_be_bytes());
+                bytes.extend_from_slice(&elem.to_be_bytes());
+            }
+        }
+        assert_eq!(
+            decode_binary(1020, &bytes).ok(),
+            Some(Value::Text("{1,NULL,3}".to_string()))
         );
     }
 
@@ -6815,13 +7744,13 @@ mod tests {
             ..PgConfig::default()
         };
         let backend = Backend {
-            inner: ServerInner::new(engine, cfg).expect("server inner"),
+            inner: ServerInner::new(Arc::clone(&engine), cfg).expect("server inner"),
         };
         let mut client = FailingClient::new();
         // One good row pending in the deferred batch; its flush
         // will execute it against the engine, then fail to deliver
         // the BindComplete (FailingClient sink).
-        let session = session_state(&client, "esuyo");
+        let session = session_state(&client, &engine);
         {
             let mut g = lock_session(&session);
             g.deferred = Some(DeferredExecutes {
@@ -7404,6 +8333,68 @@ mod tests {
         match decode_binary(1082, &8_766i32.to_be_bytes()) {
             Ok(Value::Date(v)) => assert_eq!(v, ns),
             other => panic!("unexpected decode: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_and_array_result_oids_on_the_wire() {
+        // RowDescription carries PostgreSQL's exact OIDs so drivers decode
+        // json/jsonb as objects and arrays as lists rather than plain text.
+        assert_eq!(pg_type_of(SqlType::Json).oid(), 114); // json
+        assert_eq!(pg_type_of(SqlType::Jsonb).oid(), 3802); // jsonb
+        assert_eq!(pg_type_of(SqlType::Array(1016)).oid(), 1016); // _int8
+        assert_eq!(pg_type_of(SqlType::Array(1009)).oid(), 1009); // _text
+        assert_eq!(pg_type_of(SqlType::Array(1007)).oid(), 1007); // _int4
+                                                                  // All variable-width: typlen -1 in RowDescription.
+        for ty in [
+            SqlType::Json,
+            SqlType::Jsonb,
+            SqlType::Array(1016),
+            SqlType::Array(1009),
+        ] {
+            assert_eq!(pg_type_size(ty), -1);
+        }
+        // Unknown array element OIDs fall back to the text array type, never
+        // an invented OID.
+        assert_eq!(pg_type_of(SqlType::Array(u32::MAX)), Type::TEXT_ARRAY);
+    }
+
+    #[test]
+    fn jsonb_and_array_fields_are_text_even_when_binary_is_requested() {
+        // jsonb and PostgreSQL arrays have real binary encodings that this
+        // engine does not produce: the cells hold text-format bytes. If a
+        // client asks for binary format, the field must be reported (and
+        // encoded) as text so its text loader decodes it, rather than
+        // mislabelling text bytes as binary (which fails to decode).
+        let rs = ResultSet {
+            column_names: vec![
+                "j".to_string(),
+                "b".to_string(),
+                "a".to_string(),
+                "n".to_string(),
+            ],
+            columns: vec![
+                crate::ResultColumn::Text(vec![Some("1".to_string())]),
+                crate::ResultColumn::Text(vec![Some("2".to_string())]),
+                crate::ResultColumn::Text(vec![Some("{1,2}".to_string())]),
+                crate::ResultColumn::Long(vec![Some(7)]),
+            ],
+            column_types: vec![
+                SqlType::Json,
+                SqlType::Jsonb,
+                SqlType::Array(1016),
+                SqlType::Long,
+            ],
+        };
+        let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
+        assert_eq!(fields[0].format(), FieldFormat::Binary); // json binary == raw text
+        assert_eq!(fields[1].format(), FieldFormat::Text); // jsonb
+        assert_eq!(fields[2].format(), FieldFormat::Text); // array
+        assert_eq!(fields[3].format(), FieldFormat::Binary); // control
+                                                             // And text mode is unchanged for every field.
+        let fields = fields_from_result_set(&rs, None);
+        for field in &fields {
+            assert_eq!(field.format(), FieldFormat::Text);
         }
     }
 
