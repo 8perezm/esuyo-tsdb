@@ -3322,16 +3322,25 @@ impl crate::Engine {
         // record, and append apply itself never seals.
         let seq = self.pipeline_finish_insert_inner(record)?;
         // Idle drain: with nothing in flight, drop the positional
-        // counters (under the submit lock, holding no other lock —
-        // the documented order is submit → repl_write, and the
-        // finisher's ticket already completed inside the inner call).
-        // The next submission then reseeds from current physical
-        // counts, including any shrink a logged seal's vacuum
-        // caused while this pipeline was busy; a barrier in
-        // between would have cleared them anyway, this just does not
-        // wait for one. Busy pipelines skip the clear untouched.
+        // counters. This must NEVER take the submit lock: a
+        // multi-ticket shipper (chunked DELETE) finishes its tickets
+        // one by one on this thread, and a barrier that grabbed the
+        // submit lock after the first ticket's apply waits for
+        // `in_flight == 0` — tickets only this thread can finish.
+        // Blocking here on the submit lock would deadlock that
+        // drain (and, for single-ticket INSERTs, merely stall every
+        // finisher behind a snapshot barrier). `pipeline_clear_if_idle`
+        // re-checks `in_flight == 0` under the inner lock — the same
+        // lock every reserve increments under — so the check is
+        // authoritative without the submit lock: a reserve either
+        // landed first (in_flight > 0, no clear) or lands after the
+        // clear and reseeds. The next submission then reseeds from
+        // current physical counts, including any shrink a logged
+        // seal's vacuum caused while this pipeline was busy; a
+        // barrier in between would have cleared them anyway, this
+        // just does not wait for one. Busy pipelines skip the clear
+        // untouched.
         if let Some(state) = self.replication() {
-            let _submit = state.pipeline_submit_lock();
             state.pipeline_clear_if_idle();
         }
         Ok(seq)
@@ -3841,4 +3850,160 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
             .map(|&u| CellKey::Uuid((!u.is_null()).then_some(u))),
     };
     key.ok_or_else(|| missing_cell(0, row))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::repl::state::{ReplConfig, ReplMode, ReplState};
+    use crate::{Engine, EngineOptions};
+
+    /// Regression test for the finisher/barrier deadlock that hung
+    /// `backup_snapshot` under snapshot load (traced cycle: a
+    /// chunked-DELETE shipper finished its first ticket, its
+    /// finisher wrapper blocked re-acquiring the submit lock to
+    /// clear idle counters, and the snapshot barrier — holding the
+    /// submit lock while draining `in_flight` to zero — waited on
+    /// the shipper's remaining tickets, finishable only by the
+    /// blocked shipper thread). The interleaving is forced
+    /// deterministically: the shipper submits three tickets, then
+    /// finishes them (via the production `pipeline_finish_insert`)
+    /// while this thread holds the submit lock exactly as a
+    /// draining barrier does. With the fix the finishes complete
+    /// under the held lock; without it the first finish blocks and
+    /// the test fails on timeout (loudly, without hanging).
+    #[test]
+    fn pipeline_finisher_never_blocks_on_submit_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(
+            dir.path().to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "finisher-deadlock-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                dir.path(),
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let wal = state.wal().expect("leader WAL open");
+
+        let (submitted_tx, submitted_rx) = mpsc::channel::<Vec<u64>>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = mpsc::channel::<u64>();
+        let shipper = {
+            let engine = Arc::clone(&engine);
+            let state = Arc::clone(&state);
+            let wal = Arc::clone(&wal);
+            std::thread::Builder::new()
+                .name("finisher-test-shipper".to_string())
+                .spawn(move || {
+                    // Submit three tickets the way the chunked-DELETE
+                    // shipper does: submit lock held across the submit
+                    // loop, released before finishing.
+                    let mut records = Vec::new();
+                    {
+                        let _submit = state.pipeline_submit_lock();
+                        for _ in 0..3 {
+                            state.pipeline_reserve_slot();
+                            let record = wal
+                                .append_no_wait(RecordKind::Noop, state.term())
+                                .expect("append ticket");
+                            state.pipeline_note_submitted(record.seq);
+                            records.push(record);
+                        }
+                    }
+                    let seqs: Vec<u64> = records.iter().map(|r| r.seq).collect();
+                    submitted_tx.send(seqs).expect("report submitted");
+                    // Wait until the test thread holds the submit lock
+                    // (exactly what a draining barrier holds), so the
+                    // interleaving is deterministic.
+                    go_rx.recv().expect("go signal");
+                    for record in records {
+                        let seq = engine
+                            .pipeline_finish_insert(record)
+                            .expect("finish ticket");
+                        finished_tx.send(seq).expect("report finished");
+                    }
+                })
+                .expect("spawn shipper")
+        };
+
+        let seqs = submitted_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("shipper submitted its tickets");
+        assert_eq!(seqs.len(), 3);
+
+        // Hold the submit lock the way `pipeline_barrier_begin` does
+        // while draining in-flight tickets to zero.
+        let submit = state.pipeline_submit_lock();
+        go_tx.send(()).expect("release shipper to finish");
+
+        let mut finished = Vec::new();
+        let mut blocked = false;
+        while finished.len() < seqs.len() {
+            match finished_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(seq) => finished.push(seq),
+                Err(_) => {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        let finished_before_release = finished.len();
+        drop(submit);
+        if blocked {
+            // Release the stranded shipper so the test process can
+            // exit cleanly, then fail loudly instead of hanging.
+            while finished.len() < seqs.len() {
+                match finished_rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(seq) => finished.push(seq),
+                    Err(_) => break,
+                }
+            }
+            let _ = shipper.join();
+            panic!(
+                "deadlock regression: finisher blocked on the submit lock \
+                 while a barrier held it draining in_flight \
+                 (finished {finished_before_release} of {} tickets before release)",
+                seqs.len()
+            );
+        }
+        shipper.join().expect("shipper thread");
+        assert_eq!(finished, seqs, "every ticket finished in order");
+
+        // The production barrier now drains immediately.
+        let (barrier_tx, barrier_rx) = mpsc::channel::<()>();
+        let barrier = {
+            let state = Arc::clone(&state);
+            std::thread::Builder::new()
+                .name("finisher-test-barrier".to_string())
+                .spawn(move || {
+                    let _barrier = state.pipeline_barrier_begin().expect("barrier");
+                    barrier_tx.send(()).expect("report barrier");
+                })
+                .expect("spawn barrier")
+        };
+        barrier_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("barrier drained promptly after finishes");
+        barrier.join().expect("barrier thread");
+        assert!(
+            state.applied_seq() >= *seqs.last().expect("last seq"),
+            "all tickets applied"
+        );
+    }
 }

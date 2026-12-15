@@ -1484,8 +1484,9 @@ impl ReplState {
     /// count and is invoked only the FIRST time a key is seen
     /// (never for a key an in-flight statement already reserved).
     /// Entries persist across statements (cleared by
-    /// the barrier and by [`Self::pipeline_clear_if_idle`] — always
-    /// under the submit lock with nothing in flight): reseeding
+    /// the barrier and by [`Self::pipeline_clear_if_idle`] whenever
+    /// nothing is in flight — the inner-lock `in_flight == 0` check
+    /// is authoritative, no submit lock needed): reseeding
     /// mid-flight would race
     /// a concurrent apply completing between the seed read (under
     /// the submit lock) and this call — the seed could lag the true
@@ -1577,13 +1578,19 @@ impl ReplState {
     }
 
     /// Clear the positional counters iff the pipeline is fully
-    /// drained. The caller must hold the submit lock (a finisher
-    /// re-acquires it after completing, holding no other lock), so
-    /// no reserve is in flight and the next submission reseeds from
-    /// the then-current physical counts — including any shrink a
-    /// logged seal's vacuum caused. Idle clearing is what keeps a
-    /// persisted entry from
-    /// going stale across a vacuum-seal with no barrier in between.
+    /// drained. Safe to call WITHOUT the submit lock: every reserve
+    /// increments `pipeline_in_flight` under the inner lock, so the
+    /// `in_flight == 0` check here (same lock) is authoritative — a
+    /// concurrent reserve either landed first (no clear) or lands
+    /// after and reseeds. Finishers must not take the submit lock
+    /// for this: a barrier holds it while draining `in_flight`, and
+    /// a multi-ticket shipper's remaining tickets can only be
+    /// finished by the very thread that would block — deadlock.
+    /// The next submission then reseeds from the then-current
+    /// physical counts — including any shrink a logged seal's
+    /// vacuum caused. Idle clearing is what keeps a persisted entry
+    /// from going stale across a vacuum-seal with no barrier in
+    /// between.
     pub(crate) fn pipeline_clear_if_idle(&self) {
         let mut g = self.lock_inner();
         if g.pipeline_in_flight == 0 {
