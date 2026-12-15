@@ -850,6 +850,8 @@ pub fn execute_plan<'a>(
                 | LogicalPlan::DropView { .. }
                 | LogicalPlan::CreateFunction { .. }
                 | LogicalPlan::DropFunction { .. }
+                | LogicalPlan::CreateIndex { .. }
+                | LogicalPlan::DropIndex { .. }
                 | LogicalPlan::UpdateFrom { .. }
                 | LogicalPlan::DeleteUsing { .. }
                 | LogicalPlan::Drop { .. }
@@ -874,7 +876,34 @@ pub fn execute_plan<'a>(
             return Err(state.read_only_error());
         }
     }
-    match plan {
+    // Row-lock writer side (`SELECT ... FOR UPDATE/SHARE/...`,
+    // see `super::locks`): UPDATE/DELETE take a table-granularity
+    // Update lock on their target, held to the end of the
+    // explicit block when inside one, else to the end of the
+    // statement. It blocks (bounded by the statement token)
+    // against a conflicting FOR-lock holder instead of writing
+    // through — never a silent no-op.
+    let writer_table: Option<&str> = match plan {
+        LogicalPlan::Update { table, .. }
+        | LogicalPlan::Delete { table, .. }
+        | LogicalPlan::UpdateFrom { table, .. }
+        | LogicalPlan::DeleteUsing { table, .. } => Some(table.as_str()),
+        _ => None,
+    };
+    let writer_sid = super::sequences::current_session_id();
+    let writer_in_tx = writer_sid != 0 && engine.explicit_tx_is_active(writer_sid);
+    let mut writer_new = false;
+    if let Some(table) = writer_table {
+        if let super::locks::AcquireOutcome::Granted { preexisting } = engine.acquire_current_lock(
+            table,
+            super::locks::LockMode::Update,
+            super::locks::LockWait::Wait,
+            stats.cancel_token(),
+        )? {
+            writer_new = !preexisting;
+        }
+    }
+    let result = match plan {
         LogicalPlan::Create {
             name,
             schema,
@@ -956,6 +985,12 @@ pub fn execute_plan<'a>(
             if_exists,
             cascade,
         } => execute_drop_function(engine, targets, *if_exists, *cascade, stats.cancel_token()),
+        LogicalPlan::CreateIndex { def, if_not_exists } => {
+            execute_create_index(engine, def, *if_not_exists, stats.cancel_token())
+        }
+        LogicalPlan::DropIndex { names, if_exists } => {
+            execute_drop_index(engine, names, *if_exists, stats.cancel_token())
+        }
         LogicalPlan::UpdateFrom {
             table,
             source_table,
@@ -1100,9 +1135,25 @@ pub fn execute_plan<'a>(
             json,
         } => {
             let mut lines = super::query_shapes::explain_lines(inner);
+            // The single-table SELECT whose access path EXPLAIN describes.
+            let table = match inner.as_ref() {
+                LogicalPlan::Select(qp) => match qp.as_ref() {
+                    crate::sql::plan::QueryPlan::Select(sel) => sel.table.clone(),
+                    _ => None,
+                },
+                _ => None,
+            };
             let mut actual_rows = 0usize;
             let mut elapsed_ms = 0.0f64;
-            if *analyze {
+            let mut partitions_scanned = 0usize;
+            let mut rows_scanned = 0u64;
+
+            // Decide the access path. Plain EXPLAIN probes the same cheap
+            // index cache the executor uses through the shared decision
+            // function; EXPLAIN ANALYZE reports the truth measured at run
+            // time (did any idx_scan counter actually move?).
+            let decision = if *analyze {
+                let before = idx_scan_snapshot(engine, table.as_deref());
                 let started = std::time::Instant::now();
                 let mut inner_stats = ExecStats {
                     cancel_token: stats.cancel_token.clone(),
@@ -1112,26 +1163,68 @@ pub fn execute_plan<'a>(
                     LogicalPlan::Select(qp) => {
                         let rs = execute_query(engine, qp, dict, now_ns, &mut inner_stats)?;
                         actual_rows = rs.rows().len();
-                        lines.push(format!("Rows returned: {actual_rows}"));
                     }
                     _ => {
                         let rs = execute_plan(engine, inner, dict, now_ns, &mut inner_stats)?;
                         if let QueryResult::Rows(rs) = rs {
                             actual_rows = rs.rows().len();
-                            lines.push(format!("Rows returned: {actual_rows}"));
                         }
                     }
                 }
-                lines.push(format!(
-                    "Partitions scanned: {}",
-                    inner_stats.partitions_scanned
-                ));
-                lines.push(format!("Rows scanned: {}", inner_stats.rows_scanned));
+                partitions_scanned = inner_stats.partitions_scanned;
+                rows_scanned = inner_stats.rows_scanned;
                 elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+                let after = idx_scan_snapshot(engine, table.as_deref());
+                let mut used: Option<String> = None;
+                for ((name, b), (_, a)) in before.iter().zip(after.iter()) {
+                    if a > b {
+                        used = Some(name.clone());
+                        break;
+                    }
+                }
+                used.map_or(
+                    super::indexes::ExplainIndex::None,
+                    super::indexes::ExplainIndex::Scan,
+                )
+            } else if let (Some(t), LogicalPlan::Select(qp)) = (table.as_deref(), inner.as_ref()) {
+                match qp.as_ref() {
+                    crate::sql::plan::QueryPlan::Select(sel) => {
+                        let conjuncts = where_conjuncts(sel);
+                        super::indexes::explain_index_decision(
+                            engine,
+                            t,
+                            &sel.schema,
+                            &conjuncts,
+                            dict,
+                            now_ns,
+                        )
+                    }
+                    _ => super::indexes::ExplainIndex::None,
+                }
+            } else {
+                super::indexes::ExplainIndex::None
+            };
+
+            if !*json {
+                if let Some(line) = explain_index_line(&decision, table.as_deref().unwrap_or("")) {
+                    lines.push(line);
+                }
+            }
+            if *analyze {
+                lines.push(format!("Rows returned: {actual_rows}"));
+                lines.push(format!("Partitions scanned: {partitions_scanned}"));
+                lines.push(format!("Rows scanned: {rows_scanned}"));
                 lines.push(format!("Execution time: {elapsed_ms:.3} ms"));
             }
             let text = if *json {
-                super::explain_json::build(engine, inner, *analyze, actual_rows, elapsed_ms)
+                super::explain_json::build(
+                    engine,
+                    inner,
+                    *analyze,
+                    actual_rows,
+                    elapsed_ms,
+                    &decision,
+                )
             } else {
                 lines.join("\n")
             };
@@ -1152,7 +1245,15 @@ pub fn execute_plan<'a>(
         LogicalPlan::Select(_) => Err(Error::Unsupported(
             "SELECT is dispatched by the engine entry point".into(),
         )),
+    };
+    if writer_new && !writer_in_tx {
+        if let Some(table) = writer_table {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), table);
+        }
     }
+    result
 }
 
 /// Whether this engine logs writes to a WAL (repl configured + WAL open).
@@ -3540,6 +3641,7 @@ fn mutation_conjuncts(where_expr: Option<&Expr>) -> Vec<Expr> {
 /// this is the full `[0, rows)` range.
 #[allow(clippy::too_many_arguments)]
 fn mutation_selection(
+    engine: &crate::Engine,
     handle: &TableHandle,
     date: Date,
     schema: &[ColumnDef],
@@ -3555,7 +3657,17 @@ fn mutation_selection(
         return SourceSelection::Range(0..source.row_count());
     }
     attr_selection(
-        handle, date, schema, source, designated, pruning, conjuncts, dict, now_ns, true,
+        handle,
+        date,
+        schema,
+        source,
+        designated,
+        pruning,
+        conjuncts,
+        dict,
+        now_ns,
+        Some(engine),
+        true,
     )
     .0
 }
@@ -3819,8 +3931,8 @@ fn execute_delete(
         let seq_sensitive = where_expr.is_some_and(expr_uses_sequence);
         let use_index = !seq_sensitive && !mutation_legacy_scan() && engine.use_attributes();
         let sel = mutation_selection(
-            &handle, *date, schema, &source, designated, &pruning, &conjuncts, dict, now_ns,
-            use_index,
+            engine, &handle, *date, schema, &source, designated, &pruning, &conjuncts, dict,
+            now_ns, use_index,
         );
         let (skipped_ts, skipped_index) = selection_skipped(snapshot_end, &sel);
         stats.rows_skipped_by_ts_search += skipped_ts;
@@ -5799,7 +5911,8 @@ fn scan_update_partition(
         || where_expr.is_some_and(expr_uses_sequence);
     let use_index = !legacy && engine.use_attributes();
     let sel = mutation_selection(
-        handle, date, schema, &source, designated, pruning, conjuncts, dict, now_ns, use_index,
+        engine, handle, date, schema, &source, designated, pruning, conjuncts, dict, now_ns,
+        use_index,
     );
     let (skipped_ts, skipped_index) = selection_skipped(snapshot_end, &sel);
     let tasks = mutation_tasks(&sel, snapshot_end);
@@ -5919,6 +6032,77 @@ fn scan_update_partition(
 /// pre-update row (the snapshot's pinned overlay included); matched
 /// rows exclude tombstoned positions. Any type/overflow error during
 /// the scan or successor build aborts before the marker: nothing changes.
+#[allow(clippy::too_many_arguments)]
+/// UNIQUE enforcement for one UPDATE statement (shared by the
+/// disk and mem paths): `pairs` holds, per matched row, the old
+/// and new values of `def`'s columns aligned to `def.columns`.
+/// Live keys are scanned once into a multiset; matched rows' old
+/// keys are subtracted first (so key swaps within one statement
+/// are legal), then each new key must be absent — a present key
+/// is 23505 and the statement stages nothing. NULL-component
+/// old/new keys are exempt (NULLS DISTINCT).
+fn enforce_unique_update(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    def: &super::indexes::IndexDef,
+    pairs: &[(Vec<Value>, Vec<Value>)],
+) -> Result<()> {
+    // Index-accelerated path when built (see indexes.rs); the
+    // scan-based multiset check below is the not-ready fallback.
+    if let Some(result) = super::indexes::update_unique_via_index(engine, handle, def, pairs) {
+        return result;
+    }
+    let rows = super::keyed::scan_rows(engine, handle.name(), &def.columns)?;
+    let proj: Vec<usize> = (0..def.columns.len()).collect();
+    let mut counts: std::collections::HashMap<Vec<u8>, usize> =
+        std::collections::HashMap::with_capacity(rows.len());
+    for row in &rows {
+        if super::indexes::has_null_component(row, &proj) {
+            continue;
+        }
+        *counts
+            .entry(super::keyed::encode_key(row, &proj))
+            .or_insert(0) += 1;
+    }
+    let key_of = |vals: &[Value]| -> Option<Vec<u8>> {
+        if vals.iter().any(|v| v.is_null()) {
+            None
+        } else {
+            Some(super::keyed::encode_key(vals, &proj))
+        }
+    };
+    for (old, _) in pairs {
+        if let Some(k) = key_of(old) {
+            if let Some(c) = counts.get_mut(&k) {
+                *c -= 1;
+                if *c == 0 {
+                    counts.remove(&k);
+                }
+            }
+        }
+    }
+    for (_, new) in pairs {
+        if let Some(k) = key_of(new) {
+            if counts.get(&k).copied().unwrap_or(0) > 0 {
+                return Err(super::indexes::unique_violation_index(def));
+            }
+            *counts.entry(k).or_insert(0) += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Unique-index definitions registered on `table` (cloned out of
+/// the registry so scans never hold its lock).
+fn unique_index_defs(engine: &crate::Engine, table: &str) -> Vec<super::indexes::IndexDef> {
+    engine
+        .indexes_for_table(table)
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_update(
     engine: &crate::Engine,
@@ -6088,6 +6272,52 @@ fn execute_update(
         return update_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // UNIQUE secondary-index enforcement, before anything is
+    // staged: old keys from the pinned snapshots, new keys with
+    // assignments applied (unassigned indexed columns keep their
+    // old value). The delete lock held since statement start
+    // fences concurrent writers for the check+commit window.
+    for def in unique_index_defs(engine, handle.name()) {
+        let Some(col_idxs) = def.column_indexes(schema) else {
+            continue;
+        };
+        let mut pairs: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        for (date, positions, new_values) in &matched_by_date {
+            let Some((_, snap)) = parts.iter().find(|(d, _)| d == date) else {
+                continue;
+            };
+            let snapshot_end = staged
+                .iter()
+                .find(|s| s.date == *date)
+                .map_or(snap.row_count, |s| s.snapshot_end);
+            let source = PartitionSource::Disk {
+                partition: &snap.partition,
+                row_count: snapshot_end,
+                deleted: None,
+            };
+            let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(col_idxs.len());
+            for &idx in &col_idxs {
+                slices.push(source.column_slice(schema, idx)?);
+            }
+            for &pos in positions {
+                let mut old: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                let mut new: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                for (slot, &idx) in col_idxs.iter().enumerate() {
+                    let old_v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
+                    let new_v = new_values
+                        .get(&idx)
+                        .and_then(|m| m.get(&pos))
+                        .cloned()
+                        .unwrap_or_else(|| old_v.clone());
+                    old.push(old_v);
+                    new.push(new_v);
+                }
+                pairs.push((old, new));
+            }
+        }
+        enforce_unique_update(engine, &handle, &def, &pairs)?;
+    }
 
     // RETURNING capture: old row values from the pinned snapshot,
     // assigned columns scattered with their new values (PostgreSQL:
@@ -6505,6 +6735,46 @@ fn execute_update_mem(
         return update_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // UNIQUE secondary-index enforcement (mem mirror of the disk
+    // path in `execute_update`): old values from the cloned
+    // snapshot, new values with assignments applied.
+    for def in unique_index_defs(engine, handle.name()) {
+        let Some(col_idxs) = def.column_indexes(schema) else {
+            continue;
+        };
+        let mut pairs: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        for (date, positions, new_values) in &matched_by_date {
+            let Some(cols) = snapshot.get(date) else {
+                continue;
+            };
+            let snapshot_end = cols.first().map_or(0, MemColumn::len);
+            let source = PartitionSource::Mem {
+                columns: cols,
+                row_count: snapshot_end,
+            };
+            let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(col_idxs.len());
+            for &idx in &col_idxs {
+                slices.push(source.column_slice(schema, idx)?);
+            }
+            for &pos in positions {
+                let mut old: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                let mut new: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                for (slot, &idx) in col_idxs.iter().enumerate() {
+                    let old_v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
+                    let new_v = new_values
+                        .get(&idx)
+                        .and_then(|m| m.get(&pos))
+                        .cloned()
+                        .unwrap_or_else(|| old_v.clone());
+                    old.push(old_v);
+                    new.push(new_v);
+                }
+                pairs.push((old, new));
+            }
+        }
+        enforce_unique_update(engine, handle, &def, &pairs)?;
+    }
 
     let mut update_returning_rows: Option<ResultSet> = None;
     if !returning.is_empty() {
@@ -7193,6 +7463,10 @@ fn execute_rename(
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     recheck(engine)?;
     if handle.is_in_memory() {
+        // Retarget index definitions BEFORE the rename apply: it
+        // swaps handles via `remove_table(old)`, whose index cleanup
+        // must find the definitions already pointing at `new`.
+        engine.rename_indexes_for_table(&canonical_old, new);
         crate::schema_alter::apply_rename_table_record(
             engine,
             txid,
@@ -7207,6 +7481,9 @@ fn execute_rename(
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("disk RENAME without a database root".into()))?;
     let journal = crate::schema_alter::write_alter_journal(&root, &kind)?;
+    // Retarget index definitions before the rename apply (see the
+    // in-memory branch above for why the order matters).
+    engine.rename_indexes_for_table(&canonical_old, new);
     match &kind {
         crate::repl::RecordKind::RenameTable {
             txid,
@@ -7952,6 +8229,179 @@ fn execute_drop_function(
     })
 }
 
+/// EXPLAIN (text format): the access-path line for the index decision
+/// shared with the executor ([`super::indexes::explain_index_decision`]
+/// for a plain EXPLAIN, measured `idx_scan` movement for ANALYZE).
+/// Never claims an index the executor declined to seek.
+fn explain_index_line(decision: &super::indexes::ExplainIndex, table: &str) -> Option<String> {
+    match decision {
+        super::indexes::ExplainIndex::Scan(name) => {
+            Some(format!("Index Scan using {name} on {table} (ready)"))
+        }
+        super::indexes::ExplainIndex::Building(name) => {
+            Some(format!("Seq Scan on {table} (index {name} building)"))
+        }
+        super::indexes::ExplainIndex::None => None,
+    }
+}
+
+/// Snapshot `(index name, idx_scan)` for a table in registration order.
+/// Compared before/after an EXPLAIN ANALYZE statement, the first delta
+/// pins the index whose seek actually happened (there is no per-node
+/// instrumentation, so the counter is the truthful runtime signal).
+fn idx_scan_snapshot(engine: &crate::Engine, table: Option<&str>) -> Vec<(String, u64)> {
+    match table {
+        Some(t) => engine
+            .indexes_for_table(t)
+            .into_iter()
+            .map(|i| (i.def.name.clone(), i.stats().0))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// CREATE INDEX execution: mirrors [`execute_create_view`]
+/// (standalone stores the definition locally; replicated nodes
+/// propose one kind-31 `CreateIndex` record and apply stores it on
+/// every node). UNIQUE definitions are validated against live
+/// data *before* anything is logged or stored, under the table's
+/// delete+commit locks (the same pair INSERT/UPDATE take), so a
+/// violating dataset can never enter the log. Derived structures
+/// build after the definition is durable: single-column SYMBOL
+/// indexes eagerly build `.gidx` per partition (background-style
+/// for standalone; the table stays readable — no table lock is
+/// taken during the build scan itself, and `.gidx` builds are
+/// idempotent), other indexes build their entry caches lazily on
+/// first use (see `super::indexes`).
+fn execute_create_index(
+    engine: &crate::Engine,
+    def: &super::indexes::IndexDef,
+    if_not_exists: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let tag = || QueryResult::Command {
+        tag: "CREATE INDEX".to_string(),
+        rows_affected: 0,
+    };
+    if engine.index_exists(&def.name)
+        || engine.table_exists(&def.name)
+        || engine.view_exists(&def.name)
+    {
+        if if_not_exists {
+            return Ok(tag());
+        }
+        return Err(Error::TableExists(def.name.clone()));
+    }
+    // Round-trip gate (mirrors CREATE FUNCTION): never log or
+    // persist a definition apply cannot re-parse.
+    let rendered = def.definition_sql();
+    let parsed = super::indexes::IndexDef::parse_definition(&rendered)?;
+    if parsed != *def {
+        return Err(Error::TypeError(format!(
+            "index definition {rendered:?} does not round-trip"
+        )));
+    }
+    let handle = engine.lookup_table(&def.table)?;
+    let _delete_guard = handle.delete_guard(cancel)?;
+    let _commit_guard = handle.commit_guard();
+    check_token(cancel)?;
+    if def.unique {
+        super::indexes::validate_existing_unique(engine, def)?;
+    }
+    if repl_wal_ready(engine)? {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let record = crate::repl::RecordKind::CreateIndex {
+            name: def.name.clone(),
+            definition: rendered,
+        };
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_token(cancel)?;
+            rt.propose_blocking(vec![record])?;
+            return Ok(tag());
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        engine.wait_ack_mode(rec.seq)?;
+    } else {
+        // `store_index` schedules the background build (sidecar /
+        // `.gidx` per partition); the table stays readable and
+        // writable while it runs.
+        engine.store_index(def)?;
+    }
+    Ok(tag())
+}
+
+/// DROP INDEX execution (see [`execute_create_index`] for the
+/// replication shape). Missing indexes error unless `IF EXISTS`;
+/// all existence checks run before anything is dropped.
+fn execute_drop_index(
+    engine: &crate::Engine,
+    names: &[String],
+    if_exists: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let existing: Vec<String> = names
+        .iter()
+        .filter(|n| engine.index_exists(n))
+        .cloned()
+        .collect();
+    if existing.len() != names.len() && !if_exists {
+        let missing = names
+            .iter()
+            .find(|n| !engine.index_exists(n))
+            .expect("lengths differ");
+        return Err(Error::TableNotFound(format!(
+            "index {missing:?} does not exist"
+        )));
+    }
+    if repl_wal_ready(engine)? && !existing.is_empty() {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let records: Vec<crate::repl::RecordKind> = existing
+            .iter()
+            .map(|n| crate::repl::RecordKind::DropIndex { name: n.clone() })
+            .collect();
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_token(cancel)?;
+            rt.propose_blocking(records)?;
+            return Ok(QueryResult::Command {
+                tag: "DROP INDEX".to_string(),
+                rows_affected: 0,
+            });
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
+        engine.wait_ack_mode(rec.seq)?;
+    } else {
+        for name in &existing {
+            engine.remove_index(name);
+        }
+    }
+    Ok(QueryResult::Command {
+        tag: "DROP INDEX".to_string(),
+        rows_affected: 0,
+    })
+}
+
 /// Evaluate a literal-only boolean expression (all columns already
 /// substituted) over a one-row empty chunk.
 fn eval_bool_literal_expr(expr: &Expr, dict: &Arc<SymSnapshot>, now_ns: i64) -> Result<bool> {
@@ -8257,7 +8707,9 @@ impl<'a> RawScalar<'a> {
             // INTERVAL has no storage column; render PG text so uses
             // against typed columns fail with a type error, not a
             // silent zero.
-            Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
+            Value::Interval(iv) => {
+                RawScalar::OwnedText(crate::sql::tz::format_interval_postgres(*iv))
+            }
             Value::Numeric(d) => RawScalar::Numeric(d.clone()),
             Value::Uuid(u) => RawScalar::Uuid(*u),
         }
@@ -9252,6 +9704,73 @@ pub(crate) fn append_partitioned(
         }
         pk_new_keys = proposed_keys;
     }
+    // UNIQUE secondary-index enforcement (keyed and unkeyed tables
+    // alike; tables without one pay one registry read). The
+    // table's delete+commit locks join the PK guards above (taken
+    // when absent — lock order delete -> commit) and stay held
+    // across the check and the append below, so no concurrent
+    // writer can slip a duplicate key between check and append.
+    // Scan-based (v1): live keys are scanned through the SELECT
+    // executor once per unique index; each proposed
+    // non-NULL-component key is compared against them and against
+    // the rest of its batch. Duplicates are 23505 before anything
+    // is logged, so the statement is atomic.
+    let unique_index_defs: Vec<super::indexes::IndexDef> = engine
+        .indexes_for_table(handle.name())
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect();
+    if !unique_index_defs.is_empty() {
+        if _pk_delete_guard.is_none() {
+            _pk_delete_guard = Some(handle.delete_guard(cancel)?);
+        }
+        if _pk_commit_guard.is_none() {
+            _pk_commit_guard = Some(handle.commit_guard());
+        }
+        check_token(cancel)?;
+        let schema = handle.schema();
+        let symbols = engine.symbol_snapshot();
+        let mut proposed_rows: Vec<Vec<Value>> = Vec::new();
+        for (_, columns) in &partitions {
+            proposed_rows.extend(super::keyed::column_data_rows(schema, columns, &symbols)?);
+        }
+        for def in &unique_index_defs {
+            let Some(idxs) = def.column_indexes(schema) else {
+                continue; // inert definition (dropped column) — see USER-GUIDE
+            };
+            let batch_keys = super::indexes::canonical_keys(&proposed_rows, &idxs);
+            if batch_keys.is_empty() {
+                continue;
+            }
+            let mut seen: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::with_capacity(batch_keys.len());
+            for key in &batch_keys {
+                if !seen.insert(key.clone()) {
+                    return Err(super::indexes::unique_violation_index(def));
+                }
+            }
+            // Index-accelerated membership (O(batch log n)) when the
+            // index is built; scan fallback while it builds. Runs
+            // under the delete+commit guards taken above, so check
+            // + append are atomic w.r.t. other writers here.
+            let ordered_keys: Vec<Vec<u8>> = proposed_rows
+                .iter()
+                .filter_map(|r| super::indexes::ordered_key_of(r, &idxs))
+                .collect();
+            match super::indexes::index_contains_any(engine, handle, def, &ordered_keys) {
+                Some(true) => return Err(super::indexes::unique_violation_index(def)),
+                Some(false) => {}
+                None => {
+                    let existing =
+                        super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
+                    if seen.intersection(&existing).next().is_some() {
+                        return Err(super::indexes::unique_violation_index(def));
+                    }
+                }
+            }
+        }
+    }
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
@@ -9780,6 +10299,18 @@ pub(crate) struct CopyTxState {
     journal: Option<CopyJournal>,
     tracks: BTreeMap<Date, CopyTxTrack>,
     landed_rows: u64,
+    /// UNIQUE index definitions captured at `new` (COPY into a
+    /// unique-indexed table is enforced here, since TxChunk apply
+    /// bypasses `append_partitioned`): `unique_seen[i]` accumulates
+    /// the canonical keys landed so far for `unique_defs[i]`, so
+    /// duplicates within the transaction fail at `land` and
+    /// duplicates against committed data fail at commit.
+    unique_defs: Vec<super::indexes::IndexDef>,
+    unique_seen: Vec<std::collections::HashSet<Vec<u8>>>,
+    /// Order-encoded landed keys (parallel to `unique_seen`) for
+    /// the index-accelerated commit check; empty per def until the
+    /// first `land` accumulates.
+    unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>>,
     /// Standalone-mode live-row retention for the commit tick (no WAL
     /// to re-read rows from). Unused in WAL modes.
     #[cfg(feature = "server")]
@@ -9903,6 +10434,16 @@ impl CopyTxState {
                 handle.name()
             )));
         }
+        let unique_defs: Vec<super::indexes::IndexDef> = engine
+            .indexes_for_table(handle.name())
+            .iter()
+            .filter(|i| i.def.unique)
+            .map(|i| i.def.clone())
+            .collect();
+        let unique_seen: Vec<std::collections::HashSet<Vec<u8>>> =
+            vec![std::collections::HashSet::new(); unique_defs.len()];
+        let unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>> =
+            vec![std::collections::HashSet::new(); unique_defs.len()];
         let state = CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
@@ -9914,6 +10455,9 @@ impl CopyTxState {
             journal: None,
             tracks: BTreeMap::new(),
             landed_rows: 0,
+            unique_defs,
+            unique_seen,
+            unique_seen_ordered,
             #[cfg(feature = "server")]
             live_retention: LiveCopyRetention::default(),
         };
@@ -10065,6 +10609,33 @@ impl CopyTxState {
             .sum();
         if total == 0 {
             return Ok(0);
+        }
+        // UNIQUE accumulation (before the transaction begins, so a
+        // failure leaves no BEGIN behind): duplicates within the
+        // landed rows fail here; duplicates against committed
+        // data fail at commit (`check_unique_vs_existing`).
+        if !self.unique_defs.is_empty() {
+            let schema = handle.schema();
+            let symbols = engine.symbol_snapshot();
+            for (_, columns) in &partitions {
+                let rows = super::keyed::column_data_rows(schema, columns, &symbols)?;
+                for (di, def) in self.unique_defs.iter().enumerate() {
+                    let Some(idxs) = def.column_indexes(schema) else {
+                        continue;
+                    };
+                    for row in &rows {
+                        if super::indexes::has_null_component(row, &idxs) {
+                            continue;
+                        }
+                        if !self.unique_seen[di].insert(super::keyed::encode_key(row, &idxs)) {
+                            return Err(super::indexes::unique_violation_index(def));
+                        }
+                        if let Some(k) = super::indexes::ordered_key_of(row, &idxs) {
+                            self.unique_seen_ordered[di].insert(k);
+                        }
+                    }
+                }
+            }
         }
         // Early validation exactly as `append_partitioned` does
         // today (authoritative re-checks run at commit apply).
@@ -10558,6 +11129,10 @@ impl CopyTxState {
             engine.tx_frontend_unregister(self.txid);
             return Ok(());
         }
+        // UNIQUE pre-marker check (single-transaction commit;
+        // group commits check in `precheck_tx_group`): landed keys
+        // against committed data, before any decision record.
+        self.check_unique_vs_existing(engine, handle)?;
         let result = match self.mode {
             CopyTxMode::Standalone => self.commit_standalone(engine, handle, cancel),
             CopyTxMode::Manual => self.commit_manual(engine, handle, cancel),
@@ -10571,12 +11146,50 @@ impl CopyTxState {
         result
     }
 
+    /// UNIQUE check of this transaction's landed keys against the
+    /// committed live keys of every unique-indexed column set.
+    /// Runs before the commit decision point (single `commit` and
+    /// group `precheck_tx_group` paths), so a violation discards
+    /// the whole transaction unpublished.
+    fn check_unique_vs_existing(&self, engine: &crate::Engine, handle: &TableHandle) -> Result<()> {
+        if self.unique_defs.is_empty() {
+            return Ok(());
+        }
+        let schema = handle.schema();
+        for (di, def) in self.unique_defs.iter().enumerate() {
+            let seen = &self.unique_seen[di];
+            if seen.is_empty() || def.column_indexes(schema).is_none() {
+                continue;
+            }
+            // Index-accelerated membership when built (commit runs
+            // under the table's commit guard at both call sites, so
+            // check + publish are atomic w.r.t. other writers);
+            // scan fallback while building.
+            let ordered: Vec<Vec<u8>> = self.unique_seen_ordered[di].iter().cloned().collect();
+            match super::indexes::index_contains_any(engine, handle, def, &ordered) {
+                Some(true) => return Err(super::indexes::unique_violation_index(def)),
+                Some(false) => continue,
+                None => {}
+            }
+            let existing = super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
+            if seen.intersection(&existing).next().is_some() {
+                return Err(super::indexes::unique_violation_index(def));
+            }
+        }
+        Ok(())
+    }
+
     /// Precheck a group commit before its single decision point:
     /// every table must still be at the transaction's schema
     /// version with no closed target partition, so the decision
     /// (Batch record / journal group) can never publish one table
     /// and discard another. Runs under the mode's write gates.
-    fn precheck_tx_group(tx: &CopyTxState, handle: &TableHandle) -> Result<()> {
+    fn precheck_tx_group(
+        tx: &CopyTxState,
+        handle: &TableHandle,
+        engine: &crate::Engine,
+    ) -> Result<()> {
+        tx.check_unique_vs_existing(engine, handle)?;
         if handle.schema_version() != tx.schema_version {
             return Err(Error::SchemaChanged(format!(
                 "table {:?} changed schema since the transaction staged \
@@ -11171,7 +11784,7 @@ fn commit_txs_group_standalone(
         _guards.push(handles[idx].commit_guard());
     }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine)?;
     }
     // Allocate segment starts (persisted before journal COMMITs).
     let mut all_parts: Vec<Vec<TxPartitionCommit>> = Vec::with_capacity(txs.len());
@@ -11354,7 +11967,7 @@ fn commit_txs_group_manual(
         return Err(state.read_only_error());
     }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine)?;
     }
     let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
     for (tx, handle) in txs.iter() {
@@ -11411,7 +12024,7 @@ fn commit_txs_group_raft(
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         for (tx, handle) in txs.iter() {
-            CopyTxState::precheck_tx_group(tx, handle)?;
+            CopyTxState::precheck_tx_group(tx, handle, engine)?;
         }
         let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
         for (tx, handle) in txs.iter() {
@@ -13024,7 +13637,7 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
         Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
-        Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
+        Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_postgres(*iv)),
         Value::Numeric(d) => RawScalar::Numeric(d.clone()),
         Value::Uuid(u) => RawScalar::Uuid(*u),
     })
@@ -14369,6 +14982,7 @@ fn attr_selection(
     conjuncts: &[Expr],
     dict: &SymSnapshot,
     now_ns: i64,
+    engine: Option<&crate::Engine>,
     use_attributes: bool,
 ) -> (SourceSelection, Vec<bool>) {
     let rows = source.row_count();
@@ -14488,6 +15102,32 @@ fn attr_selection(
                 );
             }
         }
+        // Secondary index + ts range: when a registered index can
+        // bound the non-ts conjuncts, prefer its candidates and
+        // intersect with the ts window (cheaper than scanning the
+        // whole ts window when the indexed predicate is selective;
+        // correctness never depends on it — the mask stays
+        // all-false and WHERE is re-evaluated over candidates).
+        if !tail_nonempty && (pruning.lo.is_some() || pruning.hi.is_some()) {
+            if let Some(engine) = engine {
+                if let Some(positions) = super::indexes::secondary_positions(
+                    engine, handle, date, schema, source, conjuncts, dict, now_ns,
+                ) {
+                    let positions: Vec<u32> = match ts_slice {
+                        Some(ts) => positions
+                            .into_iter()
+                            .filter(|&p| {
+                                let t = ts[p as usize];
+                                pruning.lo.is_none_or(|v| t >= v)
+                                    && pruning.hi.is_none_or(|v| t <= v)
+                            })
+                            .collect(),
+                        None => positions,
+                    };
+                    return (SourceSelection::Positions(positions), no_mask());
+                }
+            }
+        }
         // Timestamp-window-only probe over a fully sealed body.
         if !tail_nonempty && (pruning.lo.is_some() || pruning.hi.is_some()) {
             if let Some(ts) = ts_slice {
@@ -14552,6 +15192,23 @@ fn attr_selection(
                     ),
                 );
             }
+        }
+    }
+    // Secondary-index positions (registered CREATE INDEX
+    // definitions other than single-column SYMBOL, which the
+    // grouped branch above serves via `.gidx`): a superset hint
+    // only — the enforced mask stays all-false, so the executor
+    // re-evaluates every conjunct over the candidates.
+    if let Some(engine) = engine {
+        if let Some(mut positions) = super::indexes::secondary_positions(
+            engine, handle, date, schema, source, conjuncts, dict, now_ns,
+        ) {
+            if let Some(range) = &ts_range {
+                let start = positions.partition_point(|&p| (p as usize) < range.start);
+                let end = positions.partition_point(|&p| (p as usize) < range.end);
+                positions = positions.get(start..end).unwrap_or(&[]).to_vec();
+            }
+            return (SourceSelection::Positions(positions), no_mask());
         }
     }
     match ts_range {
@@ -14758,7 +15415,7 @@ impl KeyVal {
             // Dates group/distinct by their midnight ns: two timestamps on
             // the same day cast to DATE collapse to one group.
             Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => KeyVal::Timestamp(*ns),
-            Value::Interval(iv) => KeyVal::Text(crate::sql::tz::format_interval_pg(*iv)),
+            Value::Interval(iv) => KeyVal::Text(crate::sql::tz::format_interval_postgres(*iv)),
             Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
             Value::Uuid(u) => KeyVal::Uuid(*u),
         }
@@ -14811,6 +15468,12 @@ enum AggKind {
         /// `true` = stddev (sqrt), `false` = variance.
         sqrt: bool,
     },
+    /// Collected deduplicated non-NULL values for `DISTINCT`
+    /// `Sum`/`Avg`/stddev/variance (generic path only). Per-chunk
+    /// partial sums cannot be merged across chunks — the same value
+    /// appearing in two chunks would be summed twice — so the fold
+    /// into the plain accumulator is deferred to finalize.
+    DistinctValues(Vec<Value>),
     /// Collected non-NULL values for `median` (generic path only).
     Median(Vec<Value>),
     /// Collected values (NULLs included) for `array_agg` (generic path).
@@ -14879,8 +15542,10 @@ struct AggState {
     seen: Option<HashSet<KeyVal>>,
 }
 
-fn fresh_agg_state(def: &AggregateDef) -> AggState {
-    let kind = match def.func {
+/// Accumulator kind for a non-distinct aggregate; also the fold
+/// target for [`AggKind::DistinctValues`] at finalize.
+fn plain_accum_kind(def: &AggregateDef) -> AggKind {
+    match def.func {
         AggFunc::Count => AggKind::Count(0),
         AggFunc::Sum => {
             // sum(real) accumulates in f64 and rounds to f32 at
@@ -14934,6 +15599,30 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
         | AggFunc::CovarPop
         | AggFunc::Corr => AggKind::Financial(FinAggState::new(def)),
         AggFunc::Ext(ext) => AggKind::Ext(ExtAggState::new(ext, def)),
+    }
+}
+
+fn fresh_agg_state(def: &AggregateDef) -> AggState {
+    // DISTINCT sum/avg/stddev/variance collect their deduplicated
+    // values instead of accumulating: per-chunk partial sums cannot
+    // be merged across chunks (a value present in two chunks would
+    // be summed twice), so `merge_agg` union-dedups the collections
+    // and `finalize_agg` folds them through the plain accumulator.
+    // (`COUNT(DISTINCT)` merges via the seen-set size and min/max
+    // are idempotent across chunks, so they keep their plain kinds.)
+    let kind = if def.distinct
+        && matches!(
+            def.func,
+            AggFunc::Sum
+                | AggFunc::Avg
+                | AggFunc::StddevSamp
+                | AggFunc::StddevPop
+                | AggFunc::VarSamp
+                | AggFunc::VarPop
+        ) {
+        AggKind::DistinctValues(Vec::new())
+    } else {
+        plain_accum_kind(def)
     };
     AggState {
         kind,
@@ -15111,6 +15800,11 @@ fn update_agg(
                 (AggKind::Median(values), AggFunc::Median) => {
                     values.push(value.clone());
                 }
+                (AggKind::DistinctValues(values), _) => {
+                    // Already deduplicated by the seen-set check
+                    // above; the fold happens at finalize.
+                    values.push(value.clone());
+                }
                 _ => {
                     return Err(Error::TypeError(
                         "aggregate state kind mismatch (internal)".into(),
@@ -15151,6 +15845,21 @@ fn float_value_to_i128(f: f64) -> Result<i128> {
 }
 
 fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()> {
+    // Collecting distinct aggregates (`DistinctValues`, and the
+    // `array_agg`/`string_agg` lists under DISTINCT) must drop src
+    // values already present in dst, so snapshot dst's seen set
+    // before the union below.
+    let dst_seen_before: Option<HashSet<KeyVal>> = if dst.seen.is_some()
+        && matches!(
+            (&dst.kind, &src.kind),
+            (AggKind::DistinctValues(_), AggKind::DistinctValues(_))
+                | (AggKind::List(_), AggKind::List(_))
+                | (AggKind::StrList(_, _), AggKind::StrList(_, _))
+        ) {
+        dst.seen.clone()
+    } else {
+        None
+    };
     if let (Some(dst_seen), Some(src_seen)) = (&mut dst.seen, &src.seen) {
         dst_seen.extend(src_seen.iter().cloned());
     }
@@ -15234,10 +15943,28 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
         (AggKind::Median(dst), AggKind::Median(mut src)) => {
             dst.append(&mut src);
         }
+        (AggKind::DistinctValues(dst_vals), AggKind::DistinctValues(src_vals)) => {
+            match &dst_seen_before {
+                Some(before) => {
+                    for v in src_vals {
+                        if !before.contains(&KeyVal::of(&v)) {
+                            dst_vals.push(v);
+                        }
+                    }
+                }
+                None => dst_vals.extend(src_vals),
+            }
+        }
         (AggKind::List(dst), AggKind::List(mut src)) => {
+            if let Some(before) = &dst_seen_before {
+                src.retain(|(v, _)| !before.contains(&KeyVal::of(v)));
+            }
             dst.append(&mut src);
         }
         (AggKind::StrList(dst, _), AggKind::StrList(mut src, _)) => {
+            if let Some(before) = &dst_seen_before {
+                src.retain(|(v, _)| !before.contains(&KeyVal::of(v)));
+            }
             dst.append(&mut src);
         }
         (AggKind::Financial(dst), AggKind::Financial(src)) => {
@@ -15377,6 +16104,20 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
                 let var = (*m2 / denom as f64).max(0.0);
                 float_value(if *sqrt { var.sqrt() } else { var })
             }
+        }
+        AggKind::DistinctValues(values) => {
+            // Fold the deduplicated values through the plain
+            // accumulator (`seen: None`: already deduplicated) so the
+            // result — typed sum domain, avg division scale, Welford
+            // state — matches the non-distinct aggregate exactly.
+            let mut tmp = AggState {
+                kind: plain_accum_kind(def),
+                seen: None,
+            };
+            for v in values {
+                update_agg(&mut tmp, def, &[Some(v)], &[], dict)?;
+            }
+            finalize_agg(&tmp, def, dict)?
         }
         AggKind::Median(values) => median_value(values, dict)?,
         AggKind::Financial(st) => st.finalize(dict)?,
@@ -23055,6 +23796,7 @@ pub fn execute_select<'a>(
                             &conjuncts,
                             dict_ref,
                             now_ns,
+                            Some(engine),
                             engine.use_attributes(),
                         )
                     })
@@ -23199,6 +23941,7 @@ pub fn execute_select<'a>(
                             &conjuncts,
                             dict_ref,
                             now_ns,
+                            Some(engine),
                             engine.use_attributes(),
                         )
                     })
@@ -23751,8 +24494,24 @@ fn os_finalize_i64(kind: OsKind, func: AggFunc, p: f64, vals: &mut [i64]) -> Val
             }
         }
         _ => {
-            // PercentileCont converts through f64 like the generic
-            // `as_f64` path (Long and Timestamp alike).
+            // PercentileCont: temporal inputs interpolate in ns and
+            // stay timestamps (review tz3/T7); numeric converts
+            // through f64 like the generic `as_f64` path.
+            if kind == OsKind::Ts {
+                if n == 1 {
+                    return Value::Timestamp(vals[0]);
+                }
+                let pos = p * (n - 1) as f64;
+                let lo = pos.floor() as usize;
+                let frac = pos - lo as f64;
+                if lo + 1 >= n || frac == 0.0 {
+                    return Value::Timestamp(kth_i64(vals, lo));
+                }
+                let (a, b) = kth_pair_i64(vals, lo);
+                let delta = (b as i128) - (a as i128);
+                let interp = (a as i128) + (frac * delta as f64).round() as i128;
+                return Value::Timestamp(interp.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+            }
             if n == 1 {
                 return float_value(vals[0] as f64);
             }
@@ -25861,6 +26620,19 @@ fn rewrite_expr_nodes(expr: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
             plan: plan.clone(),
             negated: *negated,
         },
+        Expr::AnyAllSubquery {
+            expr,
+            op,
+            all,
+            plan,
+            elem_ty,
+        } => Expr::AnyAllSubquery {
+            expr: Box::new(rec(expr)),
+            op: *op,
+            all: *all,
+            plan: plan.clone(),
+            elem_ty: *elem_ty,
+        },
         Expr::StrictNull { args, body, ty } => Expr::StrictNull {
             args: args.iter().map(rec).collect(),
             body: Box::new(rec(body)),
@@ -25930,7 +26702,7 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
         SqlType::Interval => RelCol::Text(
             vals.iter()
                 .map(|v| match v {
-                    Value::Interval(iv) => Some(crate::sql::tz::format_interval_pg(*iv)),
+                    Value::Interval(iv) => Some(crate::sql::tz::format_interval_postgres(*iv)),
                     Value::Null => None,
                     other => other.to_text(),
                 })
@@ -33519,7 +34291,17 @@ fn try_latest_on_fast(
 /// kind does not already match the planned type.
 fn literal_for_type(value: Value, ty: SqlType) -> Expr {
     if value.is_null() {
-        return Expr::Literal(Value::Null);
+        // Preserve the planned type: a bare NULL literal types as
+        // `unknown` (varchar on the wire), but `(SELECT int_col ...)`
+        // must report int4 even when the value is NULL.
+        return if ty == SqlType::Null {
+            Expr::Literal(Value::Null)
+        } else {
+            Expr::Cast {
+                expr: Box::new(Expr::Literal(Value::Null)),
+                target: ty,
+            }
+        };
     }
     let fits = matches!(
         (ty, &value),
@@ -33631,6 +34413,54 @@ fn rewrite_expr(
                 expr: Box::new(rewritten),
                 list,
                 negated: *negated,
+            }
+        }
+        Expr::AnyAllSubquery {
+            expr: inner,
+            op,
+            all,
+            plan,
+            elem_ty,
+        } => {
+            // Materialise the subquery once and fold comparisons:
+            // ANY -> OR chain, ALL -> AND chain. The executor's
+            // AND/OR three-valued logic gives PostgreSQL ANY/ALL
+            // NULL semantics; empty sets fold to the identity
+            // (ANY -> FALSE, ALL -> TRUE).
+            let rewritten = rewrite_expr(engine, inner, dict, now_ns, stats)?;
+            let rs = execute_query(engine, plan, dict, now_ns, stats)?;
+            let values: Vec<Value> = rs
+                .rows()
+                .into_iter()
+                .map(|r| r.into_iter().next().unwrap_or(Value::Null))
+                .collect();
+            if values.is_empty() {
+                Expr::Literal(Value::Bool(*all))
+            } else {
+                let joiner = if *all { BinaryOp::And } else { BinaryOp::Or };
+                let mut iter = values.into_iter();
+                let first = iter.next().expect("non-empty");
+                let mut acc = Expr::Binary {
+                    op: *op,
+                    left: Box::new(rewritten.clone()),
+                    right: Box::new(literal_for_type(first, *elem_ty)),
+                    ty: SqlType::Bool,
+                };
+                for v in iter {
+                    let cmp = Expr::Binary {
+                        op: *op,
+                        left: Box::new(rewritten.clone()),
+                        right: Box::new(literal_for_type(v, *elem_ty)),
+                        ty: SqlType::Bool,
+                    };
+                    acc = Expr::Binary {
+                        op: joiner,
+                        left: Box::new(acc),
+                        right: Box::new(cmp),
+                        ty: SqlType::Bool,
+                    };
+                }
+                acc
             }
         }
         Expr::Exists { plan, negated } => {
@@ -34210,7 +35040,7 @@ fn rename_output_columns(cols: &mut [CombinedColumn], aliases: &[String]) -> Res
 }
 
 /// Decode one row of a variable numeric offset-pair slice (design §5.4).
-fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Decimal> {
+pub(crate) fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Decimal> {
     let lo = *offsets.get(i)?;
     let hi = *offsets.get(i + 1)?;
     if lo == hi {
@@ -34473,6 +35303,7 @@ fn materialize_table(
                 preds,
                 dict_ref,
                 now_ns,
+                Some(engine),
                 engine.use_attributes(),
             )
         })
@@ -38421,6 +39252,7 @@ fn collect_bare_left_columns(plan: &SelectPlan, lwidth: usize) -> Result<Vec<Exp
             }
             Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
             Expr::InSubquery { expr, .. } => stack.push(expr),
+            Expr::AnyAllSubquery { expr, .. } => stack.push(expr),
             Expr::StrictNull { args, body, .. } => {
                 for a in args {
                     stack.push(a);
@@ -43581,6 +44413,11 @@ impl SelectStreamScanner {
     pub fn supports(plan: &SelectPlan) -> bool {
         plan.source.is_none()
             && plan.table.is_some()
+            // Locking clauses (FOR UPDATE/SHARE/...) must go through
+            // the materialising path, which acquires row locks
+            // before reading (see `Engine::acquire_select_locks`);
+            // streaming would silently skip the lock.
+            && plan.locks.is_empty()
             && !plan.is_aggregate
             && plan.group_by.is_empty()
             && plan.having.is_none()
@@ -43670,6 +44507,7 @@ impl SelectStreamScanner {
                     &conjuncts,
                     dict.as_ref(),
                     now_ns,
+                    Some(engine.as_ref()),
                     engine.use_attributes(),
                 )
             })
@@ -44742,13 +45580,13 @@ mod tests {
             ),
             vec![
                 vec![
-                    tomb_some("2026-12-11 00:00:00.000000"),
+                    tomb_some("2026-12-11 00:00:00"),
                     tomb_some("AAA"),
                     tomb_some("2"),
                     tomb_some("30"),
                 ],
                 vec![
-                    tomb_some("2026-12-11 00:00:00.000000"),
+                    tomb_some("2026-12-11 00:00:00"),
                     tomb_some("BBB"),
                     tomb_some("2"),
                     tomb_some("90"),
@@ -45340,7 +46178,7 @@ mod tests {
         );
 
         // SAMPLE BY 1h bucket sums.
-        let bucket_of = |ts: &str| format!("{}:00:00.000000", &ts[..13]);
+        let bucket_of = |ts: &str| format!("{}:00:00", &ts[..13]);
         let mut sampled: std::collections::BTreeMap<(String, String), (usize, i64)> =
             std::collections::BTreeMap::new();
         for r in &live {

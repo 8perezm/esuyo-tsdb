@@ -150,6 +150,22 @@ fn interval_unit_ns(unit: &str) -> Option<i128> {
     }
 }
 
+/// Session-zone day/week bucket for timestamptz inputs (review
+/// tz3/T9): `date_trunc` boundaries in the session zone.
+fn bucket_day_week(ns: i64, stride: i128, is_tstz: bool) -> Option<i64> {
+    if !is_tstz {
+        return None;
+    }
+    let unit = if stride == NS_PER_DAY as i128 {
+        "day"
+    } else if stride == 7 * NS_PER_DAY as i128 {
+        "week"
+    } else {
+        return None;
+    };
+    crate::sql::tz::date_trunc_in_zone(unit, ns, crate::sql::tz::current_zone()).ok()
+}
+
 /// Parse a text interval such as `'5 minutes'`, `'1 day'`, `'250ms'` is
 /// *not* accepted (no silent guesses).  Unknown units are refused.
 fn parse_interval(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<i128> {
@@ -282,39 +298,187 @@ fn make_timestamp_value(
 }
 
 /// A tiny `to_char` / `to_date` / `to_timestamp` format interpreter.
-/// Only documented tokens are accepted; anything else is refused.
+/// Pattern matching is case-insensitive (review tz3/T3); the output
+/// case of textual patterns follows the pattern's case. Only
+/// documented tokens are accepted; anything else uppercase is refused.
 fn format_token_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
-    const TOKENS: [&str; 12] = [
-        "YYYY",
+    const TOKENS: &[&str] = &[
+        "MILLISECONDS",
+        "MONTH",
         "HH24",
         "HH12",
-        "MILLISECONDS",
-        "US",
-        "MS",
+        "YYYY",
+        "IYYY",
+        "SSSS",
+        "DAY",
+        "MON",
+        "TZH",
+        "TZM",
+        "YY",
         "MM",
+        "DDD",
         "DD",
         "HH",
         "MI",
         "SS",
-        "YY",
+        "MS",
+        "US",
+        "AM",
+        "PM",
+        "TZ",
+        "OF",
+        "DY",
+        "RM",
+        "IW",
+        "WW",
+        "D",
+        "Q",
+        "W",
     ];
     for tok in TOKENS {
         let t = tok.as_bytes();
-        if bytes.len() >= i + t.len() && &bytes[i..i + t.len()] == t {
+        if bytes.len() >= i + t.len() && bytes[i..i + t.len()].eq_ignore_ascii_case(t) {
             return Some((tok, t.len()));
         }
     }
     None
 }
 
-fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
-    let (year, month, day, hour, minute, second, sub) = split_ns(ns);
+const MONTH_FULL: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const MONTH_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAY_FULL: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+const WEEKDAY_ABBR: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum PatCase {
+    Upper,
+    Lower,
+    Title,
+}
+
+fn pat_case(matched: &str) -> PatCase {
+    if matched.bytes().all(|b| !b.is_ascii_lowercase()) {
+        PatCase::Upper
+    } else if matched.bytes().all(|b| !b.is_ascii_uppercase()) {
+        PatCase::Lower
+    } else {
+        PatCase::Title
+    }
+}
+
+fn apply_case(s: &str, case: PatCase) -> String {
+    match case {
+        PatCase::Upper => s.to_ascii_uppercase(),
+        PatCase::Lower => s.to_ascii_lowercase(),
+        PatCase::Title => {
+            let lower = s.to_ascii_lowercase();
+            let mut out = String::with_capacity(lower.len());
+            let mut first = true;
+            for c in lower.chars() {
+                if first && c.is_ascii_alphabetic() {
+                    out.extend(c.to_uppercase());
+                    first = false;
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+    }
+}
+
+fn pad_num(v: i64, width: usize, fm: bool) -> String {
+    if fm {
+        v.to_string()
+    } else {
+        format!("{v:0width$}")
+    }
+}
+
+fn ordinal_suffix(v: i64) -> &'static str {
+    let a = v.abs() % 100;
+    if (11..=13).contains(&a) {
+        return "TH";
+    }
+    match v.abs() % 10 {
+        1 => "ST",
+        2 => "ND",
+        3 => "RD",
+        _ => "TH",
+    }
+}
+
+fn roman(v: i64) -> &'static str {
+    match v {
+        1 => "I",
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        5 => "V",
+        6 => "VI",
+        7 => "VII",
+        8 => "VIII",
+        9 => "IX",
+        10 => "X",
+        11 => "XI",
+        12 => "XII",
+        _ => "",
+    }
+}
+
+/// ISO-8601 week-date of a civil day count: (iso_year, week).
+fn iso_week(days: i64) -> (i64, i64) {
+    let dow_mon1 = (days + 3).rem_euclid(7) + 1; // Mon=1..Sun=7; epoch Thu
+    let thursday = days + (4 - dow_mon1);
+    let (iso_year, _, _) = civil_from_days(thursday);
+    let jan4 = days_from_civil(iso_year, 1, 4);
+    let jan4_dow = (jan4 + 3).rem_euclid(7) + 1;
+    let week1_monday = jan4 - (jan4_dow - 1);
+    (iso_year, (days - week1_monday).div_euclid(7) + 1)
+}
+
+/// Render a timestamp with `to_char` semantics. `zone_off`/`zone_abbrev`
+/// are `Some` only for timestamptz inputs (rendered in the session
+/// zone, review tz3/T3); `wall_ns` is the wall-clock reading to format.
+fn to_char_wall(
+    wall_ns: i64,
+    fmt: &str,
+    zone_off: Option<i32>,
+    zone_abbrev: Option<&str>,
+) -> Result<Value> {
+    let (year, month, day, hour, minute, second, sub) = split_ns(wall_ns);
+    let days = days_from_civil(year, i64::from(month), i64::from(day));
+    let doy = days - days_from_civil(year, 1, 1) + 1;
+    let dow0 = (days + 4).rem_euclid(7); // 0=Sunday; epoch was Thursday
+    let (iso_year, iso_wk) = iso_week(days);
     let bytes = fmt.as_bytes();
     let mut i = 0usize;
     let mut out = String::with_capacity(fmt.len() + 8);
     while i < bytes.len() {
         if bytes[i] == b'"' {
-            // Quoted literal: copy until the closing quote.
             i += 1;
             let start = i;
             while i < bytes.len() && bytes[i] != b'"' {
@@ -329,25 +493,119 @@ fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
             i += 1;
             continue;
         }
-        if let Some((tok, len)) = format_token_at(bytes, i) {
+        // FM modifier (fill mode: suppress zero padding).
+        let mut fm = false;
+        let mut tok_at = i;
+        if bytes.len() >= i + 2
+            && bytes[i..i + 2].eq_ignore_ascii_case(b"FM")
+            && format_token_at(bytes, i + 2).is_some()
+        {
+            fm = true;
+            tok_at = i + 2;
+        }
+        if let Some((tok, len)) = format_token_at(bytes, tok_at) {
+            let matched = &fmt[tok_at..tok_at + len];
+            let case = pat_case(matched);
+            let num = |v: i64, width: usize| pad_num(v, width, fm);
+            let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
             match tok {
-                "YYYY" => out.push_str(&format!("{year:04}")),
-                "YY" => out.push_str(&format!("{:02}", year.rem_euclid(100))),
-                "MM" => out.push_str(&format!("{month:02}")),
-                "DD" => out.push_str(&format!("{day:02}")),
-                "HH24" => out.push_str(&format!("{hour:02}")),
-                "HH12" | "HH" => {
-                    let h = if hour % 12 == 0 { 12 } else { hour % 12 };
-                    out.push_str(&format!("{h:02}"));
+                "YYYY" => out.push_str(&num(year, 4)),
+                "IYYY" => out.push_str(&num(iso_year, 4)),
+                "YY" => out.push_str(&num(year.rem_euclid(100), 2)),
+                "MM" => out.push_str(&num(i64::from(month), 2)),
+                "MONTH" => {
+                    let name = MONTH_FULL[(month - 1) as usize % 12];
+                    if fm {
+                        out.push_str(&apply_case(name, case));
+                    } else {
+                        let s = apply_case(name, case);
+                        out.push_str(&format!("{s:<9}"));
+                    }
                 }
-                "MI" => out.push_str(&format!("{minute:02}")),
-                "SS" => out.push_str(&format!("{second:02}")),
-                "MS" => out.push_str(&format!("{:03}", sub / 1_000_000)),
-                "US" => out.push_str(&format!("{:06}", sub / 1_000)),
-                "MILLISECONDS" => out.push_str(&format!("{:03}", sub / 1_000_000)),
+                "MON" => out.push_str(&apply_case(MONTH_ABBR[(month - 1) as usize % 12], case)),
+                "DD" => out.push_str(&num(i64::from(day), 2)),
+                "DDD" => out.push_str(&num(doy, 3)),
+                "D" => out.push_str(&num(dow0 + 1, 1)),
+                "DY" => out.push_str(&apply_case(WEEKDAY_ABBR[dow0 as usize % 7], case)),
+                "DAY" => {
+                    let name = WEEKDAY_FULL[dow0 as usize % 7];
+                    if fm {
+                        out.push_str(&apply_case(name, case));
+                    } else {
+                        let s = apply_case(name, case);
+                        out.push_str(&format!("{s:<9}"));
+                    }
+                }
+                "HH24" => out.push_str(&num(hour, 2)),
+                "HH12" | "HH" => out.push_str(&num(h12, 2)),
+                "MI" => out.push_str(&num(minute, 2)),
+                "SS" => out.push_str(&num(second, 2)),
+                "SSSS" => out.push_str(&num(hour * 3600 + minute * 60 + second, 5)),
+                "MS" | "MILLISECONDS" => out.push_str(&num(sub / 1_000_000, 3)),
+                "US" => out.push_str(&num(sub / 1_000, 6)),
+                "AM" | "PM" => {
+                    let ab = if hour < 12 { "AM" } else { "PM" };
+                    out.push_str(&apply_case(ab, case));
+                }
+                "Q" => out.push_str(&num((i64::from(month) - 1) / 3 + 1, 1)),
+                "W" => out.push_str(&num((i64::from(day) - 1) / 7 + 1, 1)),
+                "WW" => out.push_str(&num((doy - 1) / 7 + 1, 2)),
+                "IW" => out.push_str(&num(iso_wk, 2)),
+                "RM" => out.push_str(&apply_case(roman(i64::from(month)), case)),
+                "TZ" => {
+                    if let Some(ab) = zone_abbrev {
+                        out.push_str(&apply_case(ab, case));
+                    }
+                }
+                "OF" => {
+                    if let Some(off) = zone_off {
+                        // ISO-8601 offset: ±HH:MM[:SS] (review tz3/T3).
+                        let sign = if off < 0 { '-' } else { '+' };
+                        let a = off.unsigned_abs();
+                        let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
+                        if s == 0 {
+                            out.push_str(&format!("{sign}{h:02}:{m:02}"));
+                        } else {
+                            out.push_str(&format!("{sign}{h:02}:{m:02}:{s:02}"));
+                        }
+                    }
+                }
+                "TZH" => {
+                    if let Some(off) = zone_off {
+                        let sign = if off < 0 { '-' } else { '+' };
+                        out.push_str(&format!("{sign}{:02}", off.unsigned_abs() / 3600));
+                    }
+                }
+                "TZM" => {
+                    if let Some(off) = zone_off {
+                        out.push_str(&format!("{:02}", (off.unsigned_abs() % 3600) / 60));
+                    }
+                }
                 _ => unreachable!(),
             }
-            i += len;
+            i = tok_at + len;
+            // TH ordinal suffix.
+            if i + 2 <= bytes.len() && bytes[i..i + 2].eq_ignore_ascii_case(b"TH") {
+                let tok_num = match tok {
+                    "DD" => i64::from(day),
+                    "DDD" => doy,
+                    "MM" => i64::from(month),
+                    "Q" => (i64::from(month) - 1) / 3 + 1,
+                    "W" => (i64::from(day) - 1) / 7 + 1,
+                    "WW" => (doy - 1) / 7 + 1,
+                    "IW" => iso_wk,
+                    "D" => dow0 + 1,
+                    _ => i64::from(day),
+                };
+                let suf = ordinal_suffix(tok_num);
+                let s = if bytes[i..i + 2].iter().all(|b| b.is_ascii_lowercase()) {
+                    suf.to_ascii_lowercase()
+                } else {
+                    suf.to_string()
+                };
+                out.push_str(&s);
+                i += 2;
+            }
             continue;
         }
         if bytes[i].is_ascii_uppercase() {
@@ -361,6 +619,675 @@ fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
         i += ch.len_utf8();
     }
     Ok(Value::Text(out))
+}
+
+/// PostgreSQL numeric `to_char` (formatting.c): digit patterns
+/// `9`/`0`, `.`, `,`, `V`, `S`, `MI`, `PR`, `L`, `$`, `TH`, `RN`,
+/// `Eeee` and the `FM` blank-suppression modifier, verified against
+/// a PostgreSQL 18 oracle (C locale: `L` renders as a blank).
+/// Overflow renders `#` across the whole pattern width.
+fn to_char_num(value: &Decimal, fmt: &str) -> Result<Value> {
+    if value.is_special() {
+        return Err(Error::Unsupported(
+            "to_char: numeric special values are not supported".into(),
+        ));
+    }
+    type NT = TcTok;
+    // Tokenise the format (patterns are case-insensitive in PG).
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut toks: Vec<NT> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        let up = c.to_ascii_uppercase();
+        let peek =
+            |j: usize| -> char { chars.get(j).copied().unwrap_or('\0').to_ascii_uppercase() };
+        match c {
+            '"' => {
+                i += 1;
+                let mut lit = String::new();
+                while i < chars.len() && chars[i] != '"' {
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return Err(Error::Unsupported(
+                        "to_char: unterminated quoted literal".into(),
+                    ));
+                }
+                i += 1;
+                toks.push(NT::Lit(lit));
+            }
+            'F' | 'f' if peek(i + 1) == 'M' => {
+                toks.push(NT::FM);
+                i += 2;
+            }
+            '9' | '0' => {
+                toks.push(NT::Digit(c));
+                i += 1;
+            }
+            '.' => {
+                toks.push(NT::Dot);
+                i += 1;
+            }
+            ',' | 'G' | 'g' => {
+                toks.push(NT::Comma);
+                i += 1;
+            }
+            'V' | 'v' => {
+                toks.push(NT::V);
+                i += 1;
+            }
+            'S' | 's' => {
+                toks.push(NT::SignS);
+                i += 1;
+            }
+            'M' | 'm' if peek(i + 1) == 'I' => {
+                toks.push(NT::MI);
+                i += 2;
+            }
+            'P' | 'p' if peek(i + 1) == 'R' => {
+                toks.push(NT::PR);
+                i += 2;
+            }
+            'L' | 'l' => {
+                toks.push(NT::Cur(' '));
+                i += 1;
+            }
+            '$' => {
+                toks.push(NT::Cur('$'));
+                i += 1;
+            }
+            'T' | 't' if peek(i + 1) == 'H' => {
+                toks.push(NT::TH(c.is_ascii_uppercase()));
+                i += 2;
+            }
+            'R' | 'r' if peek(i + 1) == 'N' => {
+                toks.push(NT::RN(c.is_ascii_uppercase()));
+                i += 2;
+            }
+            'E' | 'e' if peek(i + 1) == 'E' && peek(i + 2) == 'E' && peek(i + 3) == 'E' => {
+                toks.push(NT::Eeee);
+                i += 4;
+            }
+            'B' | 'b' => {
+                return Err(Error::Unsupported(
+                    "to_char format code 'B' is not supported".into(),
+                ));
+            }
+            _ => {
+                let _ = up;
+                toks.push(NT::Lit(c.to_string()));
+                i += 1;
+            }
+        }
+    }
+
+    let neg = !value.is_zero() && value.to_display_string().starts_with('-');
+    let abs = value.abs();
+    let mut fm = false;
+    let mut out = String::new();
+    let mut pre_sign: Option<TcSign> = None;
+    let mut post_sign: Option<TcSign> = None;
+    let mut pre_cur = String::new();
+    let mut pr = false;
+    let mut ti = 0usize;
+    // Helper closures cannot borrow `out`; rendering is inline below.
+    while ti < toks.len() {
+        match &toks[ti] {
+            NT::Lit(s) => {
+                out.push_str(s);
+                ti += 1;
+            }
+            NT::FM => {
+                fm = !fm;
+                ti += 1;
+            }
+            NT::RN(upper) => {
+                let n = abs.round(0).to_display_string();
+                let v: i64 = n.parse().unwrap_or(0);
+                let roman = if (1..=3999).contains(&v) {
+                    roman_numeral(v)
+                } else {
+                    String::new()
+                };
+                let roman = if *upper {
+                    roman
+                } else {
+                    roman.to_ascii_lowercase()
+                };
+                if fm {
+                    out.push_str(&roman);
+                } else {
+                    out.push_str(&format!("{roman:>15}"));
+                }
+                ti += 1;
+            }
+            NT::SignS => {
+                // A sign token before the digit run is a prefix sign
+                // (segments are single-run in practice).
+                if pre_sign.is_none() && post_sign.is_none() {
+                    pre_sign = Some(TcSign::S);
+                }
+                ti += 1;
+            }
+            NT::MI => {
+                if pre_sign.is_none() && post_sign.is_none() {
+                    pre_sign = Some(TcSign::MI);
+                }
+                ti += 1;
+            }
+            NT::PR => {
+                pr = true;
+                ti += 1;
+            }
+            NT::Cur(c) => {
+                pre_cur.push(*c);
+                ti += 1;
+            }
+            NT::Digit(_) | NT::Dot | NT::Comma | NT::V | NT::Eeee => {
+                // Collect digit run + trailing modifiers.
+                let mut run: Vec<NT> = Vec::new();
+                let mut th: Option<bool> = None;
+                let mut post_cur = String::new();
+                let mut eeee = false;
+                while ti < toks.len() {
+                    match &toks[ti] {
+                        NT::Digit(_) | NT::Dot | NT::Comma | NT::V => {
+                            run.push(toks[ti].clone());
+                            ti += 1;
+                        }
+                        NT::TH(u) => {
+                            th = Some(*u);
+                            ti += 1;
+                        }
+                        NT::Eeee => {
+                            eeee = true;
+                            ti += 1;
+                        }
+                        NT::PR => {
+                            pr = true;
+                            ti += 1;
+                        }
+                        NT::SignS => {
+                            post_sign = Some(TcSign::S);
+                            ti += 1;
+                        }
+                        NT::MI => {
+                            post_sign = Some(TcSign::MI);
+                            ti += 1;
+                        }
+                        NT::Cur(c) => {
+                            post_cur.push(*c);
+                            ti += 1;
+                        }
+                        NT::FM => {
+                            fm = !fm;
+                            ti += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if eeee && fm {
+                    return Err(Error::TypeError(
+                        "\"EEEE\" is incompatible with other formats".into(),
+                    ));
+                }
+                out.push_str(&render_num_pattern(
+                    &abs, neg, fm, &run, pre_sign, post_sign, pr, th, eeee, &pre_cur, &post_cur,
+                )?);
+                pre_sign = None;
+                post_sign = None;
+                pre_cur = String::new();
+                pr = false;
+            }
+            NT::TH(_) => {
+                ti += 1;
+            }
+        }
+    }
+    Ok(Value::Text(out))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TcSign {
+    S,
+    MI,
+}
+
+#[derive(Clone)]
+enum TcTok {
+    Lit(String),
+    FM,
+    Digit(char),
+    Dot,
+    Comma,
+    V,
+    SignS,
+    MI,
+    PR,
+    Cur(char),
+    TH(bool),
+    RN(bool),
+    Eeee,
+}
+
+/// Render one digit run of a numeric `to_char` pattern. `run` contains
+/// only Digit/Dot/Comma/V tokens (tokenised by [`to_char_num`]).
+#[allow(clippy::too_many_arguments)]
+fn render_num_pattern(
+    abs: &Decimal,
+    neg: bool,
+    fm: bool,
+    run: &[TcTok],
+    pre_sign: Option<TcSign>,
+    post_sign: Option<TcSign>,
+    pr: bool,
+    th: Option<bool>,
+    eeee: bool,
+    pre_cur: &str,
+    post_cur: &str,
+) -> Result<String> {
+    // Split the run into integer slots (digits and commas), fraction
+    // digit placeholders, and the decimal point / V marker.
+    #[derive(Clone, Copy)]
+    enum ISlot {
+        D(char),
+        Comma,
+    }
+    let mut int_slots: Vec<ISlot> = Vec::new();
+    let mut frac_slots: Vec<char> = Vec::new();
+    let mut has_dot = false;
+    let mut is_v = false;
+    let mut in_frac = false;
+    for t in run {
+        match t {
+            TcTok::Digit(c) => {
+                if in_frac {
+                    frac_slots.push(*c);
+                } else {
+                    int_slots.push(ISlot::D(*c));
+                }
+            }
+            TcTok::Comma => {
+                if !in_frac {
+                    int_slots.push(ISlot::Comma);
+                } else {
+                    frac_slots.push(',');
+                }
+            }
+            TcTok::Dot => {
+                has_dot = true;
+                in_frac = true;
+            }
+            TcTok::V => {
+                is_v = true;
+                in_frac = true;
+            }
+            _ => {}
+        }
+    }
+    let int_digit_count = int_slots
+        .iter()
+        .filter(|s| matches!(s, ISlot::D(_)))
+        .count();
+    let frac_n = frac_slots.len();
+
+    if eeee {
+        return Ok(render_scientific(
+            abs, neg, fm, 1, frac_n, pre_sign, pre_cur, post_cur,
+        ));
+    }
+
+    let rounded = if is_v {
+        let scale = Decimal::parse(&format!("1{}", "0".repeat(frac_n)))
+            .map_err(|e| Error::TypeError(format!("to_char: {e}")))?;
+        abs.mul(&scale)
+            .map_err(|e| Error::TypeError(format!("to_char: {e}")))?
+            .round(0)
+    } else {
+        abs.round(frac_n as i32)
+    };
+    let text = rounded.to_display_string();
+    let (int_str, frac_raw) = match text.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (text.clone(), String::new()),
+    };
+    let mut frac_str = frac_raw;
+    while frac_str.len() < frac_n {
+        frac_str.push('0');
+    }
+    frac_str.truncate(frac_n);
+    let has_zero_slot = int_slots.iter().any(|s| matches!(s, ISlot::D('0')));
+    // A zero integer part is suppressed before a decimal point
+    // (unless a `0` placeholder forces it, or FM keeps the single
+    // zero of an exactly-zero value: FM999.99 of 0 -> '0.').
+    let effective_int: &str =
+        if int_str == "0" && has_dot && !is_v && !has_zero_slot && !(fm && rounded.is_zero()) {
+            ""
+        } else {
+            &int_str
+        };
+
+    // Overflow keeps the pattern structure (sign space, decimal
+    // point, group commas) with every digit slot replaced by '#';
+    // suffixes such as TH are dropped.
+    let digit_limit = if is_v {
+        int_digit_count + frac_n
+    } else {
+        int_digit_count
+    };
+    let overflow = effective_int.len() > digit_limit;
+
+    // Integer part, right-aligned into the slots.
+    let eff: Vec<char> = effective_int.chars().collect();
+    let mut ichars: Vec<char> = Vec::with_capacity(int_slots.len());
+    let mut digit_ord = 0usize; // digit slots seen so far, left to right
+    for slot in &int_slots {
+        match slot {
+            ISlot::D(c) => {
+                // For a V pattern every digit slot (before and after
+                // the V) holds the scaled integer's digits.
+                let total_slots = if is_v {
+                    int_digit_count + frac_n
+                } else {
+                    int_digit_count
+                };
+                let from_right = total_slots - digit_ord; // 1-based
+                digit_ord += 1;
+                let ch = if overflow {
+                    '#'
+                } else if from_right <= eff.len() {
+                    eff[eff.len() - from_right]
+                } else if *c == '0' {
+                    '0'
+                } else {
+                    ' '
+                };
+                ichars.push(ch);
+            }
+            ISlot::Comma => ichars.push('\0'),
+        }
+    }
+    for (idx, slot) in int_slots.iter().enumerate() {
+        if matches!(slot, ISlot::Comma) {
+            ichars[idx] = if overflow || ichars[..idx].iter().any(|c| *c != ' ') {
+                ','
+            } else {
+                ' '
+            };
+        }
+    }
+
+    // Fraction part. FM trims trailing zeros but keeps the decimal
+    // point (FM999.99 of 5 -> '5.'). Overflow fills with '#'. An
+    // explicit `0` placeholder forces its digit (and everything
+    // before it), as in the integer part: FM99999999999990.0000 of 0
+    // -> '0.0000', not '0.': emit through the later of the last
+    // nonzero value digit and the last explicit `0` slot.
+    let mut fchars: Vec<char> = if overflow {
+        vec!['#'; frac_n]
+    } else {
+        frac_str.chars().collect()
+    };
+    if fm && has_dot && !overflow {
+        let last_sig = fchars.iter().rposition(|&c| c != '0').map_or(0, |i| i + 1);
+        let last_zero_slot = frac_slots
+            .iter()
+            .rposition(|&s| s == '0')
+            .map_or(0, |i| i + 1);
+        fchars.truncate(last_sig.max(last_zero_slot));
+    }
+    let mut core: Vec<char> = ichars;
+    if is_v {
+        if overflow {
+            core.extend(vec!['#'; frac_n]);
+        } else {
+            // Trailing scaled digits live in the after-V slots.
+            for (j, slot) in frac_slots.iter().enumerate() {
+                if *slot == ',' {
+                    core.push(' ');
+                    continue;
+                }
+                let from_right = frac_n - j;
+                let ch = if from_right <= eff.len() {
+                    eff[eff.len() - from_right]
+                } else if *slot == '0' {
+                    '0'
+                } else {
+                    ' '
+                };
+                core.push(ch);
+            }
+        }
+    } else if has_dot {
+        core.push('.');
+        core.extend(fchars);
+    } else {
+        core.extend(fchars);
+    }
+
+    // Sign assembly.
+    let mut seg: Vec<char> = core;
+    if pr {
+        let mut v = vec![if neg { '<' } else { ' ' }];
+        v.extend(seg);
+        v.push(if neg { '>' } else { ' ' });
+        seg = v;
+    } else {
+        match pre_sign {
+            Some(TcSign::S) => {
+                seg = anchor_sign_prefix(seg, if neg { '-' } else { '+' });
+            }
+            Some(TcSign::MI) => {
+                let mut v = vec![if neg { '-' } else { ' ' }];
+                v.extend(seg);
+                seg = v;
+            }
+            None => {
+                if post_sign.is_none() {
+                    seg = anchor_sign_prefix(seg, if neg { '-' } else { ' ' });
+                }
+            }
+        }
+        match post_sign {
+            Some(TcSign::S) => {
+                seg = anchor_sign_suffix(seg, if neg { '-' } else { '+' });
+            }
+            Some(TcSign::MI) => {
+                seg.push(if neg { '-' } else { ' ' });
+            }
+            None => {}
+        }
+    }
+    if let Some(upper) = th.filter(|_| !overflow) {
+        seg.extend(num_ordinal_suffix(&int_str, upper).chars());
+    }
+    if fm {
+        seg.retain(|c| *c != ' ');
+    }
+    let mut out = String::from(pre_cur);
+    out.extend(seg);
+    out.push_str(post_cur);
+    Ok(out)
+}
+
+fn anchor_sign_prefix(chars: Vec<char>, sign: char) -> Vec<char> {
+    let mut v = vec![' '];
+    v.extend(chars);
+    match v.iter().position(|c| *c != ' ') {
+        Some(f) if f > 0 => v[f - 1] = sign,
+        Some(_) => {}
+        None => {
+            let l = v.len();
+            v[l - 1] = sign;
+        }
+    }
+    v
+}
+
+fn anchor_sign_suffix(chars: Vec<char>, sign: char) -> Vec<char> {
+    let mut v = chars;
+    v.push(' ');
+    if let Some(l) = v.iter().rposition(|c| *c != ' ') {
+        if l + 1 < v.len() {
+            v[l + 1] = sign;
+        }
+    }
+    v
+}
+
+fn num_ordinal_suffix(int_str: &str, upper: bool) -> String {
+    let digits = int_str.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let last1 = digits.chars().last().unwrap_or('0');
+    let last2: u32 = digits
+        .chars()
+        .rev()
+        .take(2)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .filter(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    let suf = if (11..=13).contains(&last2) {
+        "th"
+    } else {
+        match last1 {
+            '1' => "st",
+            '2' => "nd",
+            '3' => "rd",
+            _ => "th",
+        }
+    };
+    if upper {
+        suf.to_ascii_uppercase()
+    } else {
+        suf.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scientific(
+    abs: &Decimal,
+    neg: bool,
+    _fm: bool,
+    int_n: usize,
+    frac_n: usize,
+    pre_sign: Option<TcSign>,
+    pre_cur: &str,
+    post_cur: &str,
+) -> String {
+    let text = abs.to_display_string();
+    let (mut exp, mantissa) = if abs.is_zero() {
+        (0i32, Decimal::zero(frac_n as i16))
+    } else {
+        let (ip, fp) = match text.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (text.as_str(), ""),
+        };
+        let (e, digits) = if ip != "0" && !ip.is_empty() {
+            (ip.len() as i32 - 1, format!("{ip}{fp}"))
+        } else {
+            match fp.find(|c: char| c != '0') {
+                Some(idx) => (-(idx as i32) - 1, fp[idx..].to_string()),
+                None => (0, "0".to_string()),
+            }
+        };
+        let mant = if digits.len() == 1 {
+            Decimal::parse(&format!("{digits}.0")).unwrap_or_else(|_| Decimal::zero(0))
+        } else {
+            Decimal::parse(&format!("{}.{}", &digits[..1], &digits[1..]))
+                .unwrap_or_else(|_| Decimal::zero(0))
+        };
+        (e, mant)
+    };
+    let mut m = mantissa.round(frac_n as i32);
+    if m.to_display_string().starts_with("10") {
+        exp += 1;
+        m = Decimal::parse(&format!("1{}", ".".to_string() + &"0".repeat(frac_n)))
+            .unwrap_or_else(|_| Decimal::zero(0))
+            .round(frac_n as i32);
+    }
+    let mtext = m.to_display_string();
+    let (mip, mfp) = match mtext.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (mtext.clone(), String::new()),
+    };
+    let mut mfp = mfp;
+    while mfp.len() < frac_n {
+        mfp.push('0');
+    }
+    mfp.truncate(frac_n);
+    let mut mantissa_str = format!("{mip:>width$}", width = int_n);
+    if frac_n > 0 {
+        mantissa_str.push('.');
+        mantissa_str.push_str(&mfp);
+    }
+    let seg: Vec<char> = match pre_sign {
+        Some(TcSign::S) => {
+            anchor_sign_prefix(mantissa_str.chars().collect(), if neg { '-' } else { '+' })
+        }
+        Some(TcSign::MI) => {
+            let mut v = vec![if neg { '-' } else { ' ' }];
+            v.extend(mantissa_str.chars());
+            v
+        }
+        None => anchor_sign_prefix(mantissa_str.chars().collect(), if neg { '-' } else { ' ' }),
+    };
+    let mut out = String::from(pre_cur);
+    out.extend(seg);
+    out.push('e');
+    out.push(if exp >= 0 { '+' } else { '-' });
+    out.push_str(&format!("{:02}", exp.abs()));
+    out.push_str(post_cur);
+    out
+}
+
+fn roman_numeral(mut v: i64) -> String {
+    const TABLE: [(i64, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut out = String::new();
+    for (n, s) in TABLE {
+        while v >= n {
+            out.push_str(s);
+            v -= n;
+        }
+    }
+    out
+}
+
+fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
+    to_char_wall(ns, fmt, None, None)
+}
+
+/// `to_char` entry point: timestamptz inputs render in the session
+/// zone with its offset/abbrev (review tz3/T3).
+fn to_char_typed(ns: i64, fmt: &str, is_tstz: bool) -> Result<Value> {
+    if is_tstz {
+        let zone = crate::sql::tz::current_zone();
+        let wall = zone.utc_to_wall(ns);
+        let off = zone.offset_at(ns);
+        let ab = zone.abbrev_at(ns);
+        to_char_wall(wall, fmt, Some(off), Some(&ab))
+    } else {
+        to_char_ts(ns, fmt)
+    }
 }
 
 fn parse_digits(input: &str, pos: &mut usize, count: usize) -> Result<i64> {
@@ -428,7 +1355,11 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
                 "MS" => second += parse_digits(text, &mut ipos, 3)? as f64 / 1_000.0,
                 "US" => second += parse_digits(text, &mut ipos, 6)? as f64 / 1_000_000.0,
                 "MILLISECONDS" => second += parse_digits(text, &mut ipos, 3)? as f64 / 1_000.0,
-                _ => unreachable!(),
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "to_date/to_timestamp format code {other:?} is not supported"
+                    )))
+                }
             }
             fpos += len;
             continue;
@@ -656,6 +1587,7 @@ fn datediff(unit: &str, start: i64, end: i64) -> Result<Value> {
 pub(crate) fn apply_extra(
     name: &str,
     args: &[ScalarRef<'_>],
+    arg_tys: &[SqlType],
     ty: SqlType,
     dict: &SymSnapshot,
     now_ns: i64,
@@ -826,8 +1758,14 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else if ty == SqlType::Timestamp {
                 let stride = parse_interval(arg(args, 0), dict)?;
-                let ts = ts_arg(arg(args, 1))? as i128;
-                checked_timestamp(ts.div_euclid(stride) * stride, name)?
+                let ts_ns = ts_arg(arg(args, 1))?;
+                let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
+                if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
+                    checked_timestamp(b as i128, name)?
+                } else {
+                    let ts = ts_ns as i128;
+                    checked_timestamp(ts.div_euclid(stride) * stride, name)?
+                }
             } else if ty == SqlType::Long {
                 let width = int_arg(arg(args, 0), name)?;
                 let x = int_arg(arg(args, 1), name)?;
@@ -1030,8 +1968,16 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else {
                 let stride = parse_interval(arg(args, 0), dict)?;
-                let ts = ts_arg(arg(args, 1))? as i128;
-                checked_timestamp(ts.div_euclid(stride) * stride, name)?
+                let ts_ns = ts_arg(arg(args, 1))?;
+                let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
+                // Day/week buckets on timestamptz anchor to the
+                // session zone, like date_trunc (review tz3/T9).
+                if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
+                    checked_timestamp(b as i128, name)?
+                } else {
+                    let ts = ts_ns as i128;
+                    checked_timestamp(ts.div_euclid(stride) * stride, name)?
+                }
             }
         }
         "date_bin" => {
@@ -1048,9 +1994,28 @@ pub(crate) fn apply_extra(
             if arg(args, 0).is_null() || arg(args, 1).is_null() {
                 Value::Null
             } else {
-                let ns = ts_arg(arg(args, 0))?;
                 let fmt = text_arg(arg(args, 1), dict)?;
-                to_char_ts(ns, &fmt)?
+                // Numeric overload: integers, floats and numerics go
+                // through the PostgreSQL numeric formatter; timestamp
+                // family arguments keep the datetime formatter.
+                let numeric = match arg(args, 0) {
+                    ScalarRef::Long(_)
+                    | ScalarRef::Float(_)
+                    | ScalarRef::Numeric8(..)
+                    | ScalarRef::Numeric16(..)
+                    | ScalarRef::Decimal(_) => {
+                        Some(super::expr::scalar_decimal_required(arg(args, 0))?)
+                    }
+                    _ => None,
+                };
+                match numeric {
+                    Some(d) => to_char_num(&d, &fmt)?,
+                    None => {
+                        let ns = ts_arg(arg(args, 0))?;
+                        let is_tstz = matches!(arg_tys.first(), Some(SqlType::TimestampTz));
+                        to_char_typed(ns, &fmt, is_tstz)?
+                    }
+                }
             }
         }
         "to_date" => {
@@ -1244,7 +2209,12 @@ mod tests {
             to_char_ts(ns, "YYYY-MM-DD HH24:MI:SS").unwrap(),
             Value::Text("2026-12-11 10:20:30".into())
         );
-        assert!(to_char_ts(0, "Q").is_err());
+        assert_eq!(
+            to_char_ts(0, "Q").unwrap(),
+            Value::Text("1".into()),
+            "Q is a supported quarter code (review tz3/T3)"
+        );
+        assert!(to_char_ts(0, "ZX").is_err());
         assert!(parse_timestamp_fmt("2026-12-11", "YYYY-MM-Q", true).is_err());
     }
 }

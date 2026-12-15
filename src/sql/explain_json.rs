@@ -13,6 +13,7 @@
 //! module works with `--no-default-features` too (no new dependency).
 
 use super::expr::Expr;
+use super::indexes::ExplainIndex;
 use super::plan::{JoinType, LogicalPlan, QueryPlan, SelectPlan, SourcePlan};
 use super::value::SqlType;
 
@@ -21,6 +22,7 @@ use super::value::SqlType;
 struct Node {
     node_type: String,
     relation: Option<String>,
+    index_name: Option<String>,
     alias: Option<String>,
     join_type: Option<String>,
     plan_rows: Option<usize>,
@@ -114,7 +116,8 @@ fn source_node(engine: &crate::Engine, source: &SourcePlan) -> Node {
                 },
                 ..Node::default()
             };
-            n.children.push(query_node(engine, query));
+            n.children
+                .push(query_node(engine, query, &ExplainIndex::None));
             n
         }
         SourcePlan::CteRef { query, name, .. } => {
@@ -124,7 +127,8 @@ fn source_node(engine: &crate::Engine, source: &SourcePlan) -> Node {
                 alias: Some(name.clone()),
                 ..Node::default()
             };
-            n.children.push(query_node(engine, query));
+            n.children
+                .push(query_node(engine, query, &ExplainIndex::None));
             n
         }
         SourcePlan::Join {
@@ -159,7 +163,7 @@ fn source_node(engine: &crate::Engine, source: &SourcePlan) -> Node {
     }
 }
 
-fn select_node(engine: &crate::Engine, sel: &SelectPlan) -> Node {
+fn select_node(engine: &crate::Engine, sel: &SelectPlan, index: &ExplainIndex) -> Node {
     // PG puts the access node lowest in the tree and decorators above it.
     let mut root = if sel.sample_by.is_some() {
         Node {
@@ -204,6 +208,24 @@ fn select_node(engine: &crate::Engine, sel: &SelectPlan) -> Node {
     };
     if let Some(w) = &sel.where_expr {
         child.filter = Some(expr_label(w, 3));
+    }
+    // Index node (legacy single-table plans): driven by the same
+    // decision the executor makes (plain EXPLAIN) or by measured
+    // idx_scan movement (ANALYZE), so the JSON plan can never claim
+    // an index that was not actually used.
+    if sel.source.is_none() {
+        match index {
+            ExplainIndex::Scan(name) => {
+                child.node_type = "Index Scan".to_string();
+                child.index_name = Some(name.clone());
+            }
+            ExplainIndex::Building(name) => {
+                // Keep the honest "Seq Scan" node type; carry the
+                // index name to mirror the text plan's building line.
+                child.index_name = Some(name.clone());
+            }
+            ExplainIndex::None => {}
+        }
     }
     root.children.push(child);
 
@@ -269,16 +291,18 @@ fn select_node(engine: &crate::Engine, sel: &SelectPlan) -> Node {
     root
 }
 
-fn query_node(engine: &crate::Engine, qp: &QueryPlan) -> Node {
+fn query_node(engine: &crate::Engine, qp: &QueryPlan, index: &ExplainIndex) -> Node {
     match qp {
-        QueryPlan::Select(sel) => select_node(engine, sel),
+        QueryPlan::Select(sel) => select_node(engine, sel, index),
         QueryPlan::Union(u) => {
             let mut n = Node {
                 node_type: "Append".to_string(),
                 ..Node::default()
             };
-            n.children.push(query_node(engine, &u.left));
-            n.children.push(query_node(engine, &u.right));
+            n.children
+                .push(query_node(engine, &u.left, &ExplainIndex::None));
+            n.children
+                .push(query_node(engine, &u.right, &ExplainIndex::None));
             n
         }
         QueryPlan::SetOp(s) => {
@@ -286,17 +310,19 @@ fn query_node(engine: &crate::Engine, qp: &QueryPlan) -> Node {
                 node_type: format!("{} (set op)", s.op.as_str()),
                 ..Node::default()
             };
-            n.children.push(query_node(engine, &s.left));
-            n.children.push(query_node(engine, &s.right));
+            n.children
+                .push(query_node(engine, &s.left, &ExplainIndex::None));
+            n.children
+                .push(query_node(engine, &s.right, &ExplainIndex::None));
             n
         }
     }
 }
 
-fn top_node(engine: &crate::Engine, plan: &LogicalPlan) -> Node {
+fn top_node(engine: &crate::Engine, plan: &LogicalPlan, index: &ExplainIndex) -> Node {
     match plan {
-        LogicalPlan::Select(qp) => query_node(engine, qp),
-        LogicalPlan::Explain { inner, .. } => top_node(engine, inner),
+        LogicalPlan::Select(qp) => query_node(engine, qp, index),
+        LogicalPlan::Explain { inner, .. } => top_node(engine, inner, index),
         LogicalPlan::Insert(insert) => Node {
             node_type: "Insert".to_string(),
             relation: Some(insert.table.clone()),
@@ -322,6 +348,15 @@ fn top_node(engine: &crate::Engine, plan: &LogicalPlan) -> Node {
         },
         LogicalPlan::Drop { .. } => Node {
             node_type: "Drop Table".to_string(),
+            ..Node::default()
+        },
+        LogicalPlan::CreateIndex { def, .. } => Node {
+            node_type: "Create Index".to_string(),
+            relation: Some(def.table.clone()),
+            ..Node::default()
+        },
+        LogicalPlan::DropIndex { .. } => Node {
+            node_type: "Drop Index".to_string(),
             ..Node::default()
         },
         _ => Node {
@@ -365,6 +400,11 @@ fn node_json(node: &Node, indent: usize) -> String {
         &child_pad,
         "Relation Name",
         node.relation.as_deref(),
+    ));
+    fields.push_str(&option_str(
+        &child_pad,
+        "Index Name",
+        node.index_name.as_deref(),
     ));
     fields.push_str(&option_str(&child_pad, "Alias", node.alias.as_deref()));
     fields.push_str(&option_str(
@@ -425,14 +465,15 @@ pub fn build(
     analyze: bool,
     rows: usize,
     elapsed_ms: f64,
+    index: &ExplainIndex,
 ) -> String {
-    let mut root = top_node(engine, plan);
+    let mut root = top_node(engine, plan, index);
     if analyze {
         // The engine measures statements, not nodes: attach the measured
         // totals to the root and to base-table scan nodes (where the work
         // happens) rather than fabricate per-node numbers.
         fn stamp(node: &mut Node, rows: usize, elapsed_ms: f64, is_root: bool) {
-            if node.node_type == "Seq Scan" || is_root {
+            if node.node_type == "Seq Scan" || node.node_type == "Index Scan" || is_root {
                 node.actual_rows = Some(rows);
                 node.actual_time_ms = Some(elapsed_ms);
             }

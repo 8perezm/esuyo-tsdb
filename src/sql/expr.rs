@@ -427,6 +427,21 @@ pub enum Expr {
         /// Result type.
         ty: SqlType,
     },
+    /// `left <op> ANY/ALL (SELECT ...)` (uncorrelated; rewritten by
+    /// the executor to an OR/AND chain of comparisons against the
+    /// materialised rows, preserving NULL three-valued logic).
+    AnyAllSubquery {
+        /// Left-hand expression.
+        expr: Box<Expr>,
+        /// Comparison operator.
+        op: BinaryOp,
+        /// `true` for ALL, `false` for ANY.
+        all: bool,
+        /// Inner query plan (single output column).
+        plan: Box<super::plan::QueryPlan>,
+        /// Element type (the subquery's single output column type).
+        elem_ty: SqlType,
+    },
     /// `[NOT] EXISTS (SELECT ...)` (uncorrelated; rewritten to a
     /// boolean literal by the executor).
     Exists {
@@ -459,7 +474,20 @@ impl Expr {
             Expr::Literal(v) => match v {
                 Value::Null => SqlType::Null,
                 Value::Bool(_) => SqlType::Bool,
-                Value::Long(_) => SqlType::Long,
+                // PostgreSQL types an unadorned integer literal that
+                // fits `int4` as `integer` (larger ones are `bigint`,
+                // then `numeric`); the value stays `i64`-carried, so
+                // `int_col + 1` types (and range-checks) as `int4`
+                // arithmetic exactly like PG, while `bigint_col + 1`
+                // stays `bigint`. `i32::MIN` is this engine's INT
+                // NULL sentinel, so it keeps the `bigint` type.
+                Value::Long(x) => {
+                    if *x > i64::from(i32::MIN) && *x <= i64::from(i32::MAX) {
+                        SqlType::Int
+                    } else {
+                        SqlType::Long
+                    }
+                }
                 Value::Float(_) => SqlType::Float,
                 Value::Text(_) => SqlType::Text,
                 Value::Timestamp(_) => SqlType::Timestamp,
@@ -483,18 +511,16 @@ impl Expr {
             Expr::Case { ty, .. } => *ty,
             Expr::Cast { target, .. } => *target,
             Expr::Function { ty, .. } => *ty,
-            Expr::Extract { field, .. } => {
-                if extract_float_field(field, 0).is_some() {
-                    SqlType::Float
-                } else {
-                    SqlType::Long
-                }
+            Expr::Extract { .. } => {
+                // PostgreSQL 14+: EXTRACT returns `numeric`
+                // (date_part() wraps this in a cast to double).
+                SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
             }
             Expr::Aggregate { ty, .. } => *ty,
             Expr::Window { ty, .. } => *ty,
             Expr::IsDistinctFrom { .. } | Expr::Exists { .. } => SqlType::Bool,
             Expr::ScalarSubquery { ty, .. } => *ty,
-            Expr::InSubquery { .. } => SqlType::Bool,
+            Expr::InSubquery { .. } | Expr::AnyAllSubquery { .. } => SqlType::Bool,
             Expr::StrictNull { ty, .. } => *ty,
         }
     }
@@ -567,6 +593,7 @@ impl Expr {
                 // not this query's; only the outer operand contributes.
                 Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
                 Expr::InSubquery { expr, .. } => stack.push(expr),
+                Expr::AnyAllSubquery { expr, .. } => stack.push(expr),
                 Expr::StrictNull { args, body, .. } => {
                     for a in args {
                         stack.push(a);
@@ -640,6 +667,7 @@ impl Expr {
                 // Aggregates inside a subquery belong to the inner query.
                 Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
                 Expr::InSubquery { expr, .. } => stack.push(expr),
+                Expr::AnyAllSubquery { expr, .. } => stack.push(expr),
                 Expr::StrictNull { args, body, .. } => {
                     for a in args {
                         stack.push(a);
@@ -716,6 +744,7 @@ impl Expr {
                 // inner query (subquery interiors excluded).
                 Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
                 Expr::InSubquery { expr, .. } => stack.push(expr),
+                Expr::AnyAllSubquery { expr, .. } => stack.push(expr),
                 Expr::StrictNull { args, body, .. } => {
                     for a in args {
                         stack.push(a);
@@ -1200,6 +1229,32 @@ pub fn compare_values(a: &Value, b: &Value, dict: &SymSnapshot) -> Ordering {
     }
 }
 
+/// Parse integer input text for a cast to `type_name` (`integer`,
+/// `bigint`, ...), classifying failures exactly like PostgreSQL: a
+/// syntactically valid integer that does not fit `i64` is `22003`
+/// ("value ... is out of range for type ...", via [`Error::Overflow`]);
+/// anything else is `22P02` (`invalid input syntax for type ...`).
+/// Range checks against narrower widths happen in the caller via
+/// `checked_int`/`checked_short` (also `22003`).
+pub(crate) fn parse_int_input(t: &str, type_name: &str) -> Result<i64> {
+    let trimmed = t.trim();
+    if let Ok(v) = trimmed.parse::<i64>() {
+        return Ok(v);
+    }
+    let digits = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Overflow(format!(
+            "value {t:?} is out of range for type {type_name}"
+        )));
+    }
+    Err(Error::TypeError(format!(
+        "invalid input syntax for type {type_name}: {t:?}"
+    )))
+}
+
 /// Cast a scalar to `target` (the runtime half of `CAST`, also used for
 /// CASE/coalesce unification and INSERT coercion paths in the executor).
 pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Result<Value> {
@@ -1233,12 +1288,14 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
         SqlType::Bool => match s {
             ScalarRef::Bool(b) => Ok(Value::Bool(b)),
             ScalarRef::Long(v) => Ok(Value::Bool(v != 0)),
-            ScalarRef::Text(t) => {
-                let t = t.trim().to_ascii_lowercase();
+            ScalarRef::Text(orig) => {
+                let t = orig.trim().to_ascii_lowercase();
                 match t.as_str() {
                     "t" | "true" | "1" | "yes" | "y" | "on" => Ok(Value::Bool(true)),
                     "f" | "false" | "0" | "no" | "n" | "off" => Ok(Value::Bool(false)),
-                    _ => Err(Error::TypeError(format!("invalid boolean literal: {t:?}"))),
+                    _ => Err(Error::TypeError(format!(
+                        "invalid input syntax for type boolean: {orig:?}"
+                    ))),
                 }
             }
             _ => Err(Error::TypeError(format!(
@@ -1252,11 +1309,11 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 f,
             )?)?))),
             ScalarRef::Text(t) => {
-                let t = t.trim();
-                let n: i64 = t.parse().map_err(|_| {
-                    Error::TypeError(format!("invalid input syntax for type smallint: {t:?}"))
-                })?;
-                Ok(Value::Long(i64::from(checked_short(n)?)))
+                let n = parse_int_input(t, "smallint")?;
+                // PG names the offending input value (22003).
+                Ok(Value::Long(i64::from(checked_short(n).map_err(|_| {
+                    Error::Overflow(format!("value {t:?} is out of range for type smallint"))
+                })?)))
             }
             s if scalar_is_decimal_family(s) => Ok(Value::Long(i64::from(checked_short(
                 decimal_to_i64_round(&scalar_decimal_required(s)?)?,
@@ -1270,11 +1327,10 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
             ScalarRef::Long(v) => Ok(Value::Long(i64::from(checked_int(v)?))),
             ScalarRef::Float(f) => Ok(Value::Long(i64::from(checked_int(float_to_i64_round(f)?)?))),
             ScalarRef::Text(t) => {
-                let t = t.trim();
-                let n: i64 = t.parse().map_err(|_| {
-                    Error::TypeError(format!("invalid input syntax for type integer: {t:?}"))
-                })?;
-                Ok(Value::Long(i64::from(checked_int(n)?)))
+                let n = parse_int_input(t, "integer")?;
+                Ok(Value::Long(i64::from(checked_int(n).map_err(|_| {
+                    Error::Overflow(format!("value {t:?} is out of range for type integer"))
+                })?)))
             }
             s if scalar_is_decimal_family(s) => Ok(Value::Long(i64::from(checked_int(
                 decimal_to_i64_round(&scalar_decimal_required(s)?)?,
@@ -1287,12 +1343,7 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
         SqlType::Long => match s {
             ScalarRef::Long(v) => Ok(Value::Long(v)),
             ScalarRef::Float(f) => Ok(Value::Long(float_to_i64_round(f)?)),
-            ScalarRef::Text(t) => {
-                let t = t.trim();
-                t.parse::<i64>()
-                    .map(Value::Long)
-                    .map_err(|_| Error::TypeError(format!("invalid long literal: {t:?}")))
-            }
+            ScalarRef::Text(t) => Ok(Value::Long(parse_int_input(t, "bigint")?)),
             s if scalar_is_decimal_family(s) => Ok(Value::Long(decimal_to_i64_round(
                 &scalar_decimal_required(s)?,
             )?)),
@@ -1320,7 +1371,9 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                             Value::Float(f64::from(f))
                         }
                     })
-                    .map_err(|_| Error::TypeError(format!("invalid real literal: {t:?}")))
+                    .map_err(|_| {
+                        Error::TypeError(format!("invalid input syntax for type real: {t:?}"))
+                    })
             }
             s if scalar_is_decimal_family(s) => {
                 let f = scalar_decimal_required(s)?.to_f64() as f32;
@@ -1340,9 +1393,11 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
             ScalarRef::Float(f) => Ok(Value::Float(f)),
             ScalarRef::Text(t) => {
                 let t = t.trim();
-                t.parse::<f64>()
-                    .map(Value::Float)
-                    .map_err(|_| Error::TypeError(format!("invalid double literal: {t:?}")))
+                t.parse::<f64>().map(Value::Float).map_err(|_| {
+                    Error::TypeError(format!(
+                        "invalid input syntax for type double precision: {t:?}"
+                    ))
+                })
             }
             s if scalar_is_decimal_family(s) => {
                 Ok(Value::Float(scalar_decimal_required(s)?.to_f64()))
@@ -1788,6 +1843,41 @@ fn float_value(f: f64) -> Value {
     }
 }
 
+/// PostgreSQL EXTRACT returns `numeric` whose display scale depends
+/// on the field: epoch/second carry microsecond scale (6), millisecond
+/// scale 3, microsecond is integral, and julian carries scale 28
+/// (verified on a PostgreSQL 18 oracle, e.g. epoch ->
+/// '1704067200.500000', millisecond -> '5500.000').
+fn extract_decimal_from_f64(field: &str, f: f64) -> Decimal {
+    let t = field.trim();
+    let formatted = if t.eq_ignore_ascii_case("epoch")
+        || t.eq_ignore_ascii_case("second")
+        || t.eq_ignore_ascii_case("seconds")
+    {
+        Some(format!("{f:.6}"))
+    } else if t.eq_ignore_ascii_case("millisecond") || t.eq_ignore_ascii_case("milliseconds") {
+        Some(format!("{f:.3}"))
+    } else if t.eq_ignore_ascii_case("microsecond") || t.eq_ignore_ascii_case("microseconds") {
+        Some(format!("{f:.0}"))
+    } else if t.eq_ignore_ascii_case("julian") {
+        Some(format!("{f:.28}"))
+    } else {
+        None
+    };
+    match formatted {
+        Some(s) => Decimal::parse(&s).unwrap_or_else(|_| Decimal::from_f64(f)),
+        None => Decimal::from_f64(f),
+    }
+}
+
+fn extract_value_from_f64(field: &str, f: f64) -> Value {
+    if f.is_nan() {
+        Value::Null
+    } else {
+        Value::Numeric(extract_decimal_from_f64(field, f))
+    }
+}
+
 fn overflow_err(context: &str) -> Error {
     Error::Overflow(context.to_string())
 }
@@ -1902,6 +1992,24 @@ pub fn apply_binary_scalar(
                 SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date | SqlType::Time
             )
         };
+        // interval / interval -> double ratio (PostgreSQL 16 has
+        // this operator; review tz3/T13).
+        if op == BinaryOp::Divide {
+            if let (Some(a), Some(b)) = (iv(l), iv(r)) {
+                let total_us = |v: PgInterval| -> f64 {
+                    let days = (v.months as i128)
+                        .checked_mul(30)
+                        .and_then(|m| m.checked_add(v.days as i128))
+                        .unwrap_or(0);
+                    (days as f64) * 86_400_000_000.0 + (v.ns as f64) / 1_000.0
+                };
+                let (ta, tb) = (total_us(a), total_us(b));
+                if tb == 0.0 {
+                    return Err(Error::DivisionByZero);
+                }
+                return Ok(Value::Float(ta / tb));
+            }
+        }
         // interval op interval / interval * number / number * interval.
         if result_ty == SqlType::Interval {
             if let (Some(a), Some(b)) = (iv(l), iv(r)) {
@@ -2024,7 +2132,9 @@ pub fn apply_binary_scalar(
                     tz::add_interval_to_instant(base, iv, zone).map(Value::TimestampTz)
                 }
                 SqlType::Date => {
-                    tz::add_interval_to_wall(base, iv).map(|ns| Value::Date(start_of_day_ns(ns)))
+                    // PostgreSQL date +/- interval yields a timestamp
+                    // (time part kept), not a DATE (review tz3/T5).
+                    tz::add_interval_to_wall(base, iv).map(Value::Timestamp)
                 }
                 SqlType::Time => Ok(Value::Time(tz::add_interval_to_time(base, iv))),
                 _ => Err(Error::TypeError("internal: calendar operand".into())),
@@ -2467,7 +2577,8 @@ fn session_setting_value(key: &str) -> String {
     match key.to_ascii_lowercase().trim() {
         "server_version" => "16.0 (esuyo-tsdb 0.1)".into(),
         "server_encoding" | "client_encoding" => "UTF8".into(),
-        "datestyle" => "ISO, MDY".into(),
+        "datestyle" => tz::current_datestyle(),
+        "intervalstyle" => tz::current_interval_style().canonical().to_string(),
         "timezone" => tz::current_zone_name(),
         "integer_datetimes" => "on".into(),
         "standard_conforming_strings" => "on".into(),
@@ -3008,12 +3119,14 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
+            // EXTRACT returns `numeric` in PostgreSQL 14+ (the
+            // planned type is Numeric; values must match it).
             if let ScalarRef::Interval(iv) = ts {
                 if let Some(f) = tz::extract_interval_float(&field_text, iv) {
-                    return Ok(float_value(f));
+                    return Ok(extract_value_from_f64(&field_text, f));
                 }
                 return tz::extract_interval_int(&field_text, iv)
-                    .map(Value::Long)
+                    .map(|v| Value::Numeric(Decimal::from_i64(v)))
                     .ok_or_else(|| {
                         Error::Unsupported(format!(
                             "extract part {field_text:?} is not supported for interval"
@@ -3022,7 +3135,7 @@ pub fn apply_function_scalar(
             }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             if let Some(f) = extract_float_field(&field_text, ns) {
-                Ok(float_value(f))
+                Ok(extract_value_from_f64(&field_text, f))
             } else if matches!(
                 field_text.trim().to_ascii_lowercase().as_str(),
                 "timezone"
@@ -3034,13 +3147,16 @@ pub fn apply_function_scalar(
                 // `extract(timezone_hour FROM tstz)` reaching the
                 // scalar path (date_part-style calls and const
                 // folding): answer in the session zone.
-                Ok(Value::Long(tz::extract_from_instant(
+                Ok(Value::Numeric(Decimal::from_i64(tz::extract_from_instant(
                     &field_text,
                     ns,
                     tz::current_zone(),
-                )?))
+                )?)))
             } else {
-                Ok(Value::Long(extract_int_field(&field_text, ns)?))
+                Ok(Value::Numeric(Decimal::from_i64(extract_int_field(
+                    &field_text,
+                    ns,
+                )?)))
             }
         }
         "date_part" => {
@@ -3094,7 +3210,8 @@ pub fn apply_function_scalar(
                 // functions in scalar_extra; the numeric epoch form below
                 // keeps its original behaviour.
                 return Ok(
-                    apply_extra("to_timestamp", args, ty, dict, now_ns)?.unwrap_or(Value::Null)
+                    apply_extra("to_timestamp", args, arg_tys, ty, dict, now_ns)?
+                        .unwrap_or(Value::Null),
                 );
             }
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -3185,6 +3302,7 @@ pub fn apply_function_scalar(
         | "pg_total_relation_size"
         | "pg_relation_size"
         | "pg_table_size"
+        | "pg_indexes_size"
         | "pg_tablespace_size" => Ok(Value::Long(8192)),
         "pg_size_pretty" => {
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -3481,22 +3599,28 @@ pub fn apply_function_scalar(
                 "more than one row returned by a subquery used as an expression".to_string(),
             ))
         }
-        "pg_any_array_cmp" => {
-            // `<left> <op> ANY|ALL(<array-as-text>)`: args[2] is a
-            // literal "ANY:<op>" / "ALL:<op>" spec. Full PostgreSQL
-            // three-valued quantified comparison: ANY is TRUE on the
-            // first true comparison, FALSE when every comparison is
-            // false (empty array -> FALSE), else NULL; ALL dual.
+        "pg_any_array_eq" | "pg_any_all_array" => {
+            // `left <op> ANY/ALL(array-as-text)`: parse the PG array
+            // literal on the right and compare element-wise (array
+            // columns in the catalog stubs are stored as literal
+            // text). `pg_any_array_eq` is the legacy `=`/ANY form;
+            // `pg_any_all_array` takes the operator text and an
+            // ANY(0)/ALL(1) flag as extra literal arguments.
+            let all = name == "pg_any_all_array"
+                && matches!(
+                    args.get(3).copied().unwrap_or(ScalarRef::Null),
+                    ScalarRef::Long(1)
+                );
+            let op_text: &str = if name == "pg_any_all_array" {
+                match args.get(2).copied().unwrap_or(ScalarRef::Null) {
+                    ScalarRef::Text(t) => t,
+                    _ => "=",
+                }
+            } else {
+                "="
+            };
             let l = args.first().copied().unwrap_or(ScalarRef::Null);
             let r = args.get(1).copied().unwrap_or(ScalarRef::Null);
-            let spec = args
-                .get(2)
-                .and_then(|a| scalar_to_text_string(*a, dict))
-                .unwrap_or_default();
-            let (quant_any, op) = match spec.split_once(':') {
-                Some((q, o)) => (q == "ANY", o.to_string()),
-                None => (true, "=".to_string()),
-            };
             if r.is_null() {
                 return Ok(Value::Null);
             }
@@ -3506,10 +3630,14 @@ pub fn apply_function_scalar(
                 .strip_prefix('{')
                 .and_then(|s| s.strip_suffix('}'))
                 .unwrap_or(t);
+            // Empty array identities: ANY -> FALSE, ALL -> TRUE,
+            // even when the left side is NULL.
             if inner.trim().is_empty() {
-                return Ok(Value::Bool(!quant_any));
+                return Ok(Value::Bool(all));
             }
             let mut saw_null = false;
+            let mut saw_true = false;
+            let mut saw_false = false;
             for raw in inner.split(',') {
                 let tok = raw.trim();
                 let (elem, quoted) = if let Some(q) = tok.strip_prefix('"') {
@@ -3526,81 +3654,44 @@ pub fn apply_function_scalar(
                     saw_null = true;
                     continue;
                 }
-                match compare_scalars(l, ScalarRef::Text(&elem), dict)? {
+                let ord = compare_scalars(l, ScalarRef::Text(&elem), dict)?;
+                match ord {
                     None => saw_null = true,
-                    Some(ord) => {
-                        let hit = match op.as_str() {
-                            "=" => ord == Ordering::Equal,
-                            "<>" => ord != Ordering::Equal,
-                            ">" => ord == Ordering::Greater,
-                            ">=" => ord != Ordering::Less,
-                            "<" => ord == Ordering::Less,
-                            "<=" => ord != Ordering::Greater,
-                            _ => return Ok(Value::Null),
+                    Some(o) => {
+                        let hit = match op_text {
+                            "<>" | "!=" => o != Ordering::Equal,
+                            "<" => o == Ordering::Less,
+                            "<=" => o != Ordering::Greater,
+                            ">" => o == Ordering::Greater,
+                            ">=" => o != Ordering::Less,
+                            _ => o == Ordering::Equal,
                         };
-                        if hit == quant_any {
-                            return Ok(Value::Bool(quant_any));
+                        if hit {
+                            saw_true = true;
+                        } else {
+                            saw_false = true;
                         }
                     }
                 }
-            }
-            Ok(if saw_null {
-                Value::Null
-            } else {
-                Value::Bool(!quant_any)
-            })
-        }
-        "pg_any_array_eq" => {
-            // `left = ANY(array-as-text)`: parse the PG array literal
-            // on the right and compare element-wise (array columns in
-            // the catalog stubs are stored as literal text).
-            let l = args.first().copied().unwrap_or(ScalarRef::Null);
-            let r = args.get(1).copied().unwrap_or(ScalarRef::Null);
-            if r.is_null() {
-                return Ok(Value::Null);
-            }
-            let arr = scalar_to_text_string(r, dict).unwrap_or_default();
-            let t = arr.trim();
-            let inner = t
-                .strip_prefix('{')
-                .and_then(|s| s.strip_suffix('}'))
-                .unwrap_or(t);
-            // Empty array: `x = ANY('{}')` is FALSE even when x is NULL
-            // (PostgreSQL empty-set identity).
-            if inner.trim().is_empty() {
-                return Ok(Value::Bool(false));
-            }
-            if l.is_null() {
-                return Ok(Value::Null);
-            }
-            let mut saw_null = false;
-            if !inner.trim().is_empty() {
-                for raw in inner.split(',') {
-                    let tok = raw.trim();
-                    let (elem, quoted) = if let Some(q) = tok.strip_prefix('"') {
-                        (
-                            q.trim_end_matches('"')
-                                .replace("\\\"", "\"")
-                                .replace("\\\\", "\\"),
-                            true,
-                        )
-                    } else {
-                        (tok.to_string(), false)
-                    };
-                    if !quoted && elem.eq_ignore_ascii_case("NULL") {
-                        saw_null = true;
-                        continue;
-                    }
-                    if compare_scalars(l, ScalarRef::Text(&elem), dict)? == Some(Ordering::Equal) {
-                        return Ok(Value::Bool(true));
-                    }
+                // Early exits mirror the 3VL fold.
+                if all && saw_false {
+                    return Ok(Value::Bool(false));
+                }
+                if !all && saw_true {
+                    return Ok(Value::Bool(true));
                 }
             }
-            Ok(if saw_null {
-                Value::Null
+            if all {
+                Ok(if saw_null {
+                    Value::Null
+                } else {
+                    Value::Bool(true)
+                })
+            } else if saw_null {
+                Ok(Value::Null)
             } else {
-                Value::Bool(false)
-            })
+                Ok(Value::Bool(false))
+            }
         }
         "unnest" => {
             // Single-value stub: a set-returning call in SELECT-list
@@ -3669,6 +3760,63 @@ pub fn apply_function_scalar(
         "version" => Ok(Value::Text("PostgreSQL 16.0 on esuyo-tsdb 0.1".into())),
         "current_database" => Ok(Value::Text("esuyo".into())),
         "current_schema" => Ok(Value::Text("public".into())),
+        "pg_notify" => {
+            // NOTIFY (channel, payload): delivered at COMMIT when
+            // inside an explicit block, immediately otherwise;
+            // duplicates collapse within the block. A NULL payload
+            // is the empty string (PostgreSQL); a NULL channel is
+            // an error. Returns empty text (PostgreSQL `void`).
+            let ch_arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            let pl_arg = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if ch_arg.is_null() {
+                return Err(Error::TypeError(
+                    "channel name must not be null".to_string(),
+                ));
+            }
+            let channel = scalar_to_text_string(ch_arg, dict)
+                .ok_or_else(|| Error::TypeError("pg_notify channel must be text".to_string()))?;
+            let payload = if pl_arg.is_null() {
+                String::new()
+            } else {
+                scalar_to_text_string(pl_arg, dict)
+                    .ok_or_else(|| Error::TypeError("pg_notify payload must be text".to_string()))?
+            };
+            super::notify::validate_payload(&payload)?;
+            if super::notify::normalize_channel(&channel).is_empty() {
+                return Err(Error::TypeError(
+                    "channel name must not be empty".to_string(),
+                ));
+            }
+            if let Some(hub) = super::notify::current_hub() {
+                let sid = super::sequences::current_session_id();
+                if hub.tx_is_active(sid) {
+                    hub.tx_stage(sid, &channel, &payload);
+                } else {
+                    let pid = super::sessions::current_pid();
+                    hub.publish(pid, &channel, &payload);
+                }
+            }
+            Ok(Value::Text(String::new()))
+        }
+        "pg_notification_queue_usage" => {
+            // Fraction of the notification queue in use (0..=1).
+            let usage = super::notify::current_hub().map_or(0.0, |h| h.queue_usage());
+            Ok(float_value(usage))
+        }
+        "pg_listening_channels" => {
+            // Set-returning in PostgreSQL; in scalar position
+            // yield the first channel (or NULL when listening to
+            // none), mirroring the `unnest` stub. The FROM form
+            // is rewritten to a derived table in pg_compat.
+            let sid = super::sequences::current_session_id();
+            match super::notify::current_hub() {
+                Some(hub) => match hub.listening_channels(sid).into_iter().next() {
+                    Some(c) => Ok(Value::Text(c)),
+                    None => Ok(Value::Null),
+                },
+                None => Ok(Value::Null),
+            }
+        }
         "pg_backend_pid" => {
             // Over the wire this is the same synthetic pid the startup
             // handler registered in `pg_stat_activity`, so the standard
@@ -4080,7 +4228,7 @@ pub fn apply_function_scalar(
                 Some(v) => Value::Text(v.to_json_text()),
             })
         }
-        other => match apply_extra(other, args, ty, dict, now_ns)? {
+        other => match apply_extra(other, args, arg_tys, ty, dict, now_ns)? {
             Some(value) => Ok(value),
             None => Err(Error::Unsupported(format!("function {other}"))),
         },
@@ -6848,22 +6996,23 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             if child_ty == SqlType::Interval {
                 let is_float = tz::extract_interval_float(field, PgInterval::ZERO).is_some();
                 if is_float {
-                    let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
+                    let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
                     for i in 0..chunk.len {
                         match arg.get_scalar(i, chunk.dict) {
-                            ScalarRef::Interval(iv) => {
-                                out.push(tz::extract_interval_float(field, iv))
-                            }
+                            ScalarRef::Interval(iv) => out.push(
+                                tz::extract_interval_float(field, iv)
+                                    .map(|f| extract_decimal_from_f64(field, f)),
+                            ),
                             _ => out.push(None),
                         }
                     }
-                    return Ok(Vector::FloatVec(out));
+                    return Ok(Vector::NumericVec(out));
                 }
-                let mut out: Vec<Option<i64>> = Vec::with_capacity(chunk.len);
+                let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
                 for i in 0..chunk.len {
                     match arg.get_scalar(i, chunk.dict) {
                         ScalarRef::Interval(iv) => match tz::extract_interval_int(field, iv) {
-                            Some(v) => out.push(Some(v)),
+                            Some(v) => out.push(Some(Decimal::from_i64(v))),
                             None => {
                                 return Err(Error::Unsupported(format!(
                                     "extract part {field:?} is not supported for interval"
@@ -6873,14 +7022,14 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                         _ => out.push(None),
                     }
                 }
-                return Ok(Vector::LongVec(out));
+                return Ok(Vector::NumericVec(out));
             }
             if child_ty == SqlType::TimestampTz {
                 let zone = tz::current_zone();
                 if extract_float_field(field, 0).is_some()
                     && !field.trim().eq_ignore_ascii_case("timezone")
                 {
-                    let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
+                    let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
                     for i in 0..chunk.len {
                         let s = arg.get_scalar(i, chunk.dict);
                         if s.is_null() {
@@ -6890,35 +7039,43 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                             // epoch/second/ms/us of the instant (second
                             // fields agree with the wall clock except
                             // for sub-minute historical offsets).
-                            out.push(extract_float_field(field, ns));
+                            out.push(
+                                extract_float_field(field, ns)
+                                    .map(|f| extract_decimal_from_f64(field, f)),
+                            );
                         }
                     }
-                    return Ok(Vector::FloatVec(out));
+                    return Ok(Vector::NumericVec(out));
                 }
-                let mut out: Vec<Option<i64>> = Vec::with_capacity(chunk.len);
+                let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
                 for i in 0..chunk.len {
                     let s = arg.get_scalar(i, chunk.dict);
                     if s.is_null() {
                         out.push(None);
                     } else {
                         let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                        out.push(Some(tz::extract_from_instant(field, ns, zone)?));
+                        out.push(Some(Decimal::from_i64(tz::extract_from_instant(
+                            field, ns, zone,
+                        )?)));
                     }
                 }
-                return Ok(Vector::LongVec(out));
+                return Ok(Vector::NumericVec(out));
             }
             if extract_float_field(field, 0).is_some() {
-                let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
+                let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
                 for i in 0..chunk.len {
                     let s = arg.get_scalar(i, chunk.dict);
                     if s.is_null() {
                         out.push(None);
                     } else {
                         let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                        out.push(extract_float_field(field, ns));
+                        out.push(
+                            extract_float_field(field, ns)
+                                .map(|f| extract_decimal_from_f64(field, f)),
+                        );
                     }
                 }
-                return Ok(Vector::FloatVec(out));
+                return Ok(Vector::NumericVec(out));
             }
             // Resolve the field once per chunk, not once per row. The
             // old per-row `extract_part_ns` lowercased (and allocated)
@@ -6955,7 +7112,9 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                         out.resize(chunk.len, None);
                     }
                 }
-                return Ok(Vector::LongVec(out));
+                return Ok(Vector::NumericVec(
+                    out.into_iter().map(|o| o.map(Decimal::from_i64)).collect(),
+                ));
             }
 
             // Generic path (non-column arguments, text timestamps,
@@ -6976,7 +7135,9 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                     }
                 }
             }
-            Ok(Vector::LongVec(out))
+            Ok(Vector::NumericVec(
+                out.into_iter().map(|o| o.map(Decimal::from_i64)).collect(),
+            ))
         }
         Expr::IsDistinctFrom {
             left,
@@ -7057,9 +7218,12 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
         // Uncorrelated subqueries are rewritten to literals / IN lists by
         // the executor (`execute_query`) before any chunk evaluation;
         // reaching here means an internal call site skipped rewriting.
-        Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => Err(
-            Error::Unsupported("subquery was not rewritten before evaluation (internal)".into()),
-        ),
+        Expr::ScalarSubquery { .. }
+        | Expr::InSubquery { .. }
+        | Expr::AnyAllSubquery { .. }
+        | Expr::Exists { .. } => Err(Error::Unsupported(
+            "subquery was not rewritten before evaluation (internal)".into(),
+        )),
     }
 }
 
@@ -7572,10 +7736,10 @@ pub fn eval_group_expr(
             }
             if let Value::Interval(iv) = v {
                 if let Some(f) = tz::extract_interval_float(field, iv) {
-                    return Ok(float_value(f));
+                    return Ok(extract_value_from_f64(field, f));
                 }
                 return tz::extract_interval_int(field, iv)
-                    .map(Value::Long)
+                    .map(|x| Value::Numeric(Decimal::from_i64(x)))
                     .ok_or_else(|| {
                         Error::Unsupported(format!(
                             "extract part {field:?} is not supported for interval"
@@ -7586,7 +7750,7 @@ pub fn eval_group_expr(
                 && field.trim().eq_ignore_ascii_case("hour")
                 && matches!(v, Value::Time(ns) if ns == crate::sql::value::NS_PER_DAY)
             {
-                return Ok(Value::Long(24));
+                return Ok(Value::Numeric(Decimal::from_i64(24)));
             }
             if expr.ty() == SqlType::TimestampTz {
                 let ns = scalar_to_timestamp(value_scalar(&v))?.unwrap_or(0);
@@ -7594,22 +7758,19 @@ pub fn eval_group_expr(
                     && !field.trim().eq_ignore_ascii_case("timezone")
                 {
                     return Ok(match extract_float_field(field, ns) {
-                        Some(f) => float_value(f),
+                        Some(f) => extract_value_from_f64(field, f),
                         None => Value::Null,
                     });
                 }
-                return tz::extract_from_instant(field, ns, tz::current_zone()).map(Value::Long);
+                return tz::extract_from_instant(field, ns, tz::current_zone())
+                    .map(|x| Value::Numeric(Decimal::from_i64(x)));
             }
             let scalars = [ScalarRef::Text(field), value_scalar(&v)];
             apply_function_scalar(
                 "extract",
                 &scalars,
                 &[SqlType::Text, SqlType::Timestamp],
-                if extract_float_field(field, 0).is_some() {
-                    SqlType::Float
-                } else {
-                    SqlType::Long
-                },
+                SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED),
                 dict,
                 now_ns,
             )
@@ -7637,9 +7798,12 @@ pub fn eval_group_expr(
             let v = eval_group_expr(body, group_exprs, key_values, agg_values, dict, now_ns)?;
             cast_scalar(value_scalar(&v), *ty, dict)
         }
-        Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => Err(
-            Error::Unsupported("subquery was not rewritten before evaluation (internal)".into()),
-        ),
+        Expr::ScalarSubquery { .. }
+        | Expr::InSubquery { .. }
+        | Expr::AnyAllSubquery { .. }
+        | Expr::Exists { .. } => Err(Error::Unsupported(
+            "subquery was not rewritten before evaluation (internal)".into(),
+        )),
     }
 }
 

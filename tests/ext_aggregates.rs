@@ -548,10 +548,7 @@ fn check_plain_and_grouped(engine: &Engine, label: &str) {
     let last_bucket = buckets.keys().max().copied().unwrap_or(0);
     let mut expected = Vec::new();
     for bucket in (first_bucket..=last_bucket).step_by(3600) {
-        let ts = Some(format!(
-            "{}.000000",
-            ts_text(bucket / 86400, (bucket % 86400) / 3600)
-        ));
+        let ts = Some(ts_text(bucket / 86400, (bucket % 86400) / 3600));
         match buckets.get(&bucket) {
             // count_if is a COUNT under the hood: an empty bucket still
             // reports 0 even though FILL(NULL) nulls the other columns.

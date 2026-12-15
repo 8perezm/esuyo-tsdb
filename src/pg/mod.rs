@@ -57,7 +57,8 @@ use pgwire::error::{
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
 use pgwire::messages::response::{
-    GssEncResponse, NoticeResponse, ReadyForQuery, SslResponse, TransactionStatus,
+    GssEncResponse, NoticeResponse, NotificationResponse, ReadyForQuery, SslResponse,
+    TransactionStatus,
 };
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::startup::ParameterStatus;
@@ -654,12 +655,31 @@ impl ServerParameterProvider for EsuyoParamProvider {
         C: ClientInfo,
     {
         install_cancel_routing(client);
+        // Effective startup timezone/styles (review tz3/T8), so the
+        // reported ParameterStatus matches the seeded session.
+        let mut seeded: HashMap<String, String> = HashMap::new();
+        seed_params_from_startup(client.metadata(), &mut seeded);
+        let eff_zone = seeded
+            .get("timezone")
+            .cloned()
+            .unwrap_or_else(|| "UTC".to_string());
+        let eff_iv = seeded
+            .get("intervalstyle")
+            .cloned()
+            .unwrap_or_else(|| "postgres".to_string());
+        let eff_ds = seeded
+            .get("datestyle")
+            .cloned()
+            .unwrap_or_else(|| "ISO, MDY".to_string());
         let mut provider = DefaultServerParameterProvider::default();
         provider.server_version = SERVER_VERSION.to_string();
-        provider.date_style = "ISO, MDY".to_string();
-        provider.time_zone = "UTC".to_string();
+        provider.date_style = eff_ds.clone();
+        provider.time_zone = eff_zone.clone();
         provider.scram_iterations = SCRAM_ITERATIONS;
         let mut params = provider.server_parameters(client)?;
+        params.insert("timezone".to_string(), eff_zone);
+        params.insert("intervalstyle".to_string(), eff_iv);
+        params.insert("datestyle".to_string(), eff_ds);
         params.insert("port".to_string(), self.listen_port.to_string());
         if let Some(state) = &self.replication {
             params.insert("esuyo_role".to_string(), state.role().as_str().to_string());
@@ -885,9 +905,15 @@ struct SessionState {
     /// SAVEPOINT order; ROLLBACK TO restores the named one.
     savepoint_params: Vec<(String, HashMap<String, String>)>,
     /// Parameter names set with `SET LOCAL` in the current
-    /// transaction block: reverted to their BEGIN values at COMMIT
-    /// and ROLLBACK alike (review N21).
+    /// transaction block: reverted at COMMIT and ROLLBACK alike
+    /// (review N21).
     tx_local_params: Vec<String>,
+    /// Value each SET LOCAL name reverts to at COMMIT: the value in
+    /// effect just before the first SET LOCAL, retargeted by any
+    /// later plain SET in the same block (review tz3/T11). Kept
+    /// separate from the BEGIN snapshot so ROLLBACK still restores
+    /// the untouched BEGIN values wholesale.
+    tx_local_saved: Vec<(String, Option<String>)>,
     wrote_in_tx: bool,
     copy_in: Option<CopyInState>,
     /// Deferred executemany INSERT parameter sets (Phase 7b
@@ -989,26 +1015,15 @@ fn lock_session(state: &std::sync::Mutex<SessionState>) -> std::sync::MutexGuard
 fn end_tx_params(session: &std::sync::Mutex<SessionState>, restore: bool) {
     let mut guard = lock_session(session);
     // SET LOCAL values revert at COMMIT too (not only ROLLBACK):
-    // restore every locally-set name from the BEGIN snapshot.
-    if !guard.tx_local_params.is_empty() {
-        let names: Vec<String> = std::mem::take(&mut guard.tx_local_params);
-        if let Some(snap) = &guard.tx_params_snapshot {
-            let saved: Vec<(String, Option<String>)> = names
-                .into_iter()
-                .map(|n| {
-                    let v = snap.get(&n).cloned();
-                    (n, v)
-                })
-                .collect();
-            for (name, value) in saved {
-                match value {
-                    Some(v) => {
-                        guard.params.insert(name, v);
-                    }
-                    None => {
-                        guard.params.remove(&name);
-                    }
-                }
+    // restore every locally-set name to its tx_local_saved value.
+    guard.tx_local_params.clear();
+    for (name, value) in std::mem::take(&mut guard.tx_local_saved) {
+        match value {
+            Some(v) => {
+                guard.params.insert(name, v);
+            }
+            None => {
+                guard.params.remove(&name);
             }
         }
     }
@@ -1029,6 +1044,12 @@ impl Drop for SessionState {
         // were never landed, so nothing else is owed.
         if let Some(engine) = &self.engine {
             let _ = engine.explicit_tx_rollback(self.seq_session_id);
+            // Connection close cleanup: subscriptions, pending
+            // notifications and any held row locks die with the
+            // session (the rollback above already released locks
+            // and discarded staged notifications).
+            engine.notify_remove_session(self.seq_session_id);
+            engine.release_session_locks(self.seq_session_id);
         }
     }
 }
@@ -1041,6 +1062,10 @@ where
         let mut state = SessionState::default();
         state.seq_session_id = NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed);
         state.engine = Some(Arc::clone(engine));
+        // Startup timezone/styles (review tz3/T8): seed from the
+        // startup packet metadata saved at connect time.
+        let metadata = client.metadata().clone();
+        seed_params_from_startup(&metadata, &mut state.params);
         std::sync::Mutex::new(state)
     })
 }
@@ -1063,6 +1088,17 @@ enum SessionCmd {
     RollbackToSavepoint(String),
     DiscardAll,
     Deallocate(Option<String>),
+    /// `LISTEN <channel>`
+    Listen(String),
+    /// `UNLISTEN [<channel>]` (`None` = `UNLISTEN *`)
+    Unlisten(Option<String>),
+    /// `NOTIFY <channel> [, '<payload>']`
+    Notify {
+        channel: String,
+        payload: String,
+    },
+    /// Malformed LISTEN/UNLISTEN/NOTIFY (syntax error, SQLSTATE 42601).
+    ListenBad(String),
     CopyIn(CopySpec),
     CopyOut(CopySpec),
     CopyBad(&'static str, String),
@@ -1153,6 +1189,138 @@ fn savepoint_name_token(s: &str) -> String {
     } else {
         let (name, _) = next_token(t);
         name.trim_end_matches(';').to_string()
+    }
+}
+
+/// Parse a `LISTEN`/`NOTIFY` channel identifier at the head of
+/// `rest`: a double-quoted identifier (case preserved, `""`
+/// unescaped) or an unquoted one (folded to lowercase, as
+/// PostgreSQL folds identifiers). Returns the channel and the
+/// unconsumed remainder.
+fn parse_channel_token(rest: &str) -> Option<(String, &str)> {
+    let t = rest.trim_start();
+    if let Some(quoted) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '"' {
+                if quoted[i + 1..].starts_with('"') {
+                    out.push('"');
+                    // skip the escaped quote on the next iteration
+                    let _ = chars.next();
+                } else {
+                    return Some((out, &quoted[(i + 1).min(quoted.len())..]));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    } else {
+        let mut end = 0usize;
+        for (i, ch) in t.char_indices() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+                end = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end == 0 {
+            return None;
+        }
+        Some((t[..end].to_ascii_lowercase(), &t[end..]))
+    }
+}
+
+fn parse_channel_ident(rest: &str) -> Option<String> {
+    let (ch, after) = parse_channel_token(rest)?;
+    let tail = after.trim().trim_end_matches(';').trim();
+    if tail.is_empty() && !ch.is_empty() {
+        Some(ch)
+    } else {
+        None
+    }
+}
+
+/// Parse a string literal at the head of `rest`: `'...'`
+/// (`''` escape), `E'...'` (backslash escapes) or a
+/// dollar-quoted `$tag$...$tag$` literal.
+fn parse_string_literal(rest: &str) -> Option<(String, &str)> {
+    let t = rest.trim_start();
+    if let Some(dollar) = t.strip_prefix('$') {
+        let close = dollar.find('$')?;
+        let tag = &dollar[..close];
+        if tag.len() > 63 || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let marker = format!("${tag}$");
+        let body_start = t.len() - dollar.len() + close + 1;
+        let body = &t[body_start..];
+        let end = body.find(&marker)?;
+        return Some((body[..end].to_string(), &body[end + marker.len()..]));
+    }
+    let (bytes, escape) = if let Some(e) = t.strip_prefix("E'").or_else(|| t.strip_prefix("e'")) {
+        (e.as_bytes(), true)
+    } else {
+        let q = t.strip_prefix('\'')?;
+        (q.as_bytes(), false)
+    };
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape && b == b'\\' && i + 1 < bytes.len() {
+            let n = bytes[i + 1] as char;
+            match n {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                other => out.push(other),
+            }
+            i += 2;
+        } else if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                out.push('\'');
+                i += 2;
+            } else {
+                let s = std::str::from_utf8(bytes).ok()?;
+                return Some((out, &s[(i + 1).min(s.len())..]));
+            }
+        } else {
+            // Copy one UTF-8 scalar (input is &str, so decode by char).
+            let s = &t[t.len() - bytes.len()..];
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    None
+}
+
+/// Parse `NOTIFY <channel> [, '<payload>']`.
+fn parse_notify(rest: &str) -> Option<(String, String)> {
+    let (channel, after) = parse_channel_token(rest)?;
+    if channel.is_empty() {
+        return None;
+    }
+    let t = after.trim_start();
+    if let Some(payload_part) = t.strip_prefix(',') {
+        let (payload, tail) = parse_string_literal(payload_part)?;
+        let tail = tail.trim().trim_end_matches(';').trim();
+        if tail.is_empty() {
+            Some((channel, payload))
+        } else {
+            None
+        }
+    } else {
+        let tail = t.trim_end_matches(';').trim();
+        if tail.is_empty() {
+            Some((channel, String::new()))
+        } else {
+            None
+        }
     }
 }
 
@@ -1359,7 +1527,25 @@ fn classify(sql: &str) -> SessionCmd {
                 SessionCmd::Deallocate(Some(name.trim_matches('"').to_string()))
             }
         }
-        "LISTEN" | "UNLISTEN" | "NOTIFY" => SessionCmd::Unsupported(word),
+        "LISTEN" => match parse_channel_ident(rest) {
+            Some(ch) => SessionCmd::Listen(ch),
+            None => SessionCmd::ListenBad("syntax error in LISTEN".to_string()),
+        },
+        "UNLISTEN" => {
+            let t = rest.trim().trim_end_matches(';').trim();
+            if t.is_empty() || t == "*" {
+                SessionCmd::Unlisten(None)
+            } else {
+                match parse_channel_ident(rest) {
+                    Some(ch) => SessionCmd::Unlisten(Some(ch)),
+                    None => SessionCmd::ListenBad("syntax error in UNLISTEN".to_string()),
+                }
+            }
+        }
+        "NOTIFY" => match parse_notify(rest) {
+            Some((channel, payload)) => SessionCmd::Notify { channel, payload },
+            None => SessionCmd::ListenBad("syntax error in NOTIFY".to_string()),
+        },
         "COPY" => match copy::parse_copy_spec(s) {
             Ok(spec) => match spec.direction {
                 CopyDirection::In => SessionCmd::CopyIn(spec),
@@ -1544,6 +1730,37 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
             // (invalid_text_representation), not a generic type error.
             "22P02"
         }
+        // PostgreSQL classifies malformed input literals by target
+        // type: datetime-family types (date/timestamp/time/interval)
+        // are 22007 (invalid_datetime_format); every other type is
+        // 22P02 (invalid_text_representation). Verified against a
+        // PostgreSQL 18 oracle. Out-of-range strings for integer
+        // types never reach here (they are `Overflow` -> 22003).
+        EngineError::TypeError(msg) if msg.starts_with("invalid input syntax for type ") => {
+            let ty = msg
+                .strip_prefix("invalid input syntax for type ")
+                .unwrap_or_default();
+            if ty.starts_with("date")
+                || ty.starts_with("timestamp")
+                || ty.starts_with("time")
+                || ty.starts_with("interval")
+            {
+                "22007"
+            } else {
+                "22P02"
+            }
+        }
+        // PostgreSQL: a well-formed datetime literal whose field
+        // values are impossible (month 13, hour 25, ...) is 22008
+        // (datetime_field_overflow), as is a value outside the
+        // representable timestamp range.
+        EngineError::TypeError(msg)
+            if msg.starts_with("date/time field value out of range")
+                || msg.starts_with("timestamp out of range")
+                || msg.starts_with("date out of range") =>
+        {
+            "22008"
+        }
         EngineError::TypeError(msg) => {
             if msg.contains("overflow") {
                 "22003"
@@ -1574,6 +1791,9 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::LogGap(_) => "55000",
         EngineError::ResultTooLarge(_) => "53200",
         EngineError::InvalidSavepoint(_) => "3B001",
+        EngineError::PayloadTooLong => "54000",
+        EngineError::LockNotAvailable(_) => "55P03",
+        EngineError::DeadlockDetected(_) => "40P01",
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
@@ -1623,8 +1843,10 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Real => Type::FLOAT4,
         SqlType::Float => Type::FLOAT8,
         SqlType::Symbol => Type::VARCHAR,
-        // Same OID as result rows report for string columns.
-        SqlType::Text => Type::VARCHAR,
+        // Plain text results (string literals, `lower`/`upper`/
+        // `concat`/`to_char`/...) are PostgreSQL `text` (OID 25),
+        // unlike dictionary-encoded symbol columns (varchar).
+        SqlType::Text => Type::TEXT,
         SqlType::Timestamp => Type::TIMESTAMP,
         SqlType::Date => Type::DATE,
         SqlType::Time => TYPE_TIME,
@@ -1734,6 +1956,8 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 SqlType::Json => (Type::JSON, -1),
                 SqlType::Jsonb => (Type::JSONB, -1),
                 SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
+                // Plain text results are PG `text` (25), not varchar.
+                SqlType::Text => (Type::TEXT, -1),
                 _ => match col {
                     crate::ResultColumn::Bool(_) => (Type::BOOL, 1),
                     crate::ResultColumn::Short(_) => (Type::INT2, 2),
@@ -1880,17 +2104,19 @@ fn civil_from_days_pg(days: i64) -> (i64, u32, u32) {
     v
 }
 
-/// Append a timestamp in the text protocol form: 6 fractional digits
-/// by default (what PostgreSQL drivers accept), or 9 when the session
-/// opted into `SET esuyo_timestamp_precision = 9`. Same euclid split
-/// and civil conversion as `format_timestamp_ns_precision`, digits
-/// written directly. Binary results never call this function.
+/// Append a timestamp in the text protocol form, PostgreSQL-style:
+/// up to 6 fractional digits by default with trailing zeros trimmed
+/// (fraction omitted when zero), or up to 9 digits (trailing zeros
+/// still trimmed) when the session opted into
+/// `SET esuyo_timestamp_precision = 9`. Same euclid split and civil
+/// conversion as `format_timestamp_ns_precision`, digits written
+/// directly. Binary results never call this function.
 fn put_timestamp_text(buf: &mut BytesMut, ns: i64, digits: usize) {
     let days = ns.div_euclid(crate::sql::value::NS_PER_DAY);
     let rem = ns.rem_euclid(crate::sql::value::NS_PER_DAY);
     let (year, month, day) = civil_from_days_pg(days);
     let secs = rem / 1_000_000_000;
-    let sub_us = (rem % 1_000_000_000) / 1_000;
+    let sub_ns = rem % 1_000_000_000;
     put_year(buf, year);
     buf.put_u8(b'-');
     put_padded_u64(buf, u64::from(month), 2);
@@ -1902,10 +2128,22 @@ fn put_timestamp_text(buf: &mut BytesMut, ns: i64, digits: usize) {
     put_padded_u64(buf, ((secs % 3600) / 60) as u64, 2);
     buf.put_u8(b':');
     put_padded_u64(buf, (secs % 60) as u64, 2);
-    buf.put_u8(b'.');
-    put_padded_u64(buf, sub_us as u64, 6);
-    if digits > 6 {
-        put_padded_u64(buf, ns.rem_euclid(1_000) as u64, 3);
+    if digits > 0 {
+        let take = digits.min(9);
+        let mut frac = [b'0'; 9];
+        let mut v = sub_ns as u64;
+        for i in (0..9).rev() {
+            frac[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        let mut end = take;
+        while end > 0 && frac[end - 1] == b'0' {
+            end -= 1;
+        }
+        if end > 0 {
+            buf.put_u8(b'.');
+            buf.put_slice(&frac[..end]);
+        }
     }
 }
 
@@ -1921,6 +2159,9 @@ fn put_f64_text(buf: &mut BytesMut, v: f64) {
         buf.put_slice(if v > 0.0 { b"Infinity" } else { b"-Infinity" });
     } else if v.is_nan() {
         buf.put_slice(b"NaN");
+    } else if v == 0.0 {
+        // PG renders negative zero as `0`, matching `format_float`.
+        buf.put_u8(b'0');
     } else {
         use std::fmt::Write as _;
         let _ = write!(BytesMutWriter(buf), "{v}");
@@ -2993,6 +3234,10 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::ReleaseSavepoint(_)
             | SessionCmd::RollbackToSavepoint(_)
             | SessionCmd::DiscardAll
+            | SessionCmd::Listen(_)
+            | SessionCmd::Unlisten(_)
+            | SessionCmd::Notify { .. }
+            | SessionCmd::ListenBad(_)
             | SessionCmd::CopyIn(_)
             | SessionCmd::CopyOut(_)
             | SessionCmd::Deallocate(_) => Ok(Vec::new()),
@@ -3173,6 +3418,213 @@ fn resolve_session_zone_name(session: &Arc<std::sync::Mutex<SessionState>>) -> S
         .unwrap_or_else(|| "UTC".to_string())
 }
 
+/// Session `intervalstyle` value (default postgres).
+fn resolve_session_interval_style(
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> crate::sql::tz::IntervalStyle {
+    let raw = lock_session(session).params.get("intervalstyle").cloned();
+    raw.as_deref()
+        .and_then(crate::sql::tz::IntervalStyle::parse)
+        .unwrap_or(crate::sql::tz::IntervalStyle::Postgres)
+}
+
+/// Session `intervalstyle` entered around blocking engine calls
+/// alongside the zone (review tz3/T4).
+fn enter_session_interval_style(
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> crate::sql::tz::IntervalStyleGuard {
+    crate::sql::tz::enter_interval_style(resolve_session_interval_style(session))
+}
+
+/// Parse a libpq-style startup `options` string (`-c name=value`
+/// repeated; review tz3/T8).
+fn parse_options_param(s: &str) -> Vec<(String, String)> {
+    // Tokenise on whitespace outside single quotes.
+    let mut toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in s.chars() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    toks.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if (t == "-c" || t == "--") && i + 1 < toks.len() {
+            let pair = &toks[i + 1];
+            if let Some(eq) = pair.find('=') {
+                out.push((
+                    pair[..eq].trim().to_ascii_lowercase(),
+                    pair[eq + 1..].trim().trim_matches('"').to_string(),
+                ));
+            }
+            i += 2;
+        } else if let Some(rest) = t.strip_prefix("-c") {
+            if let Some(eq) = rest.find('=') {
+                out.push((
+                    rest[..eq].trim().to_ascii_lowercase(),
+                    rest[eq + 1..].trim().trim_matches('"').to_string(),
+                ));
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Apply one startup parameter (validated/canonicalised where the
+/// engine has opinions) into a params map (review tz3/T8).
+fn apply_startup_param(params: &mut HashMap<String, String>, name: &str, value: &str) {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "timezone" => {
+            if let Ok(z) = crate::sql::tz::parse_zone(value) {
+                params.insert(
+                    "timezone".to_string(),
+                    crate::sql::tz::canonical_zone_name(z),
+                );
+            }
+        }
+        "intervalstyle" => {
+            if let Some(c) = crate::sql::tz::canonical_intervalstyle(value) {
+                params.insert("intervalstyle".to_string(), c);
+            }
+        }
+        "datestyle" => {
+            if let Some(c) = crate::sql::tz::canonical_datestyle(value) {
+                params.insert("datestyle".to_string(), c);
+            }
+        }
+        "" => {}
+        other => {
+            params.insert(other.to_string(), value.to_string());
+        }
+    }
+}
+
+/// Seed session params from startup-packet parameters: direct
+/// `timezone`/`TimeZone`/`intervalstyle`/`datestyle` entries and
+/// `-c name=value` pairs inside `options` (review tz3/T8).
+fn seed_params_from_startup(
+    metadata: &std::collections::HashMap<String, String>,
+    params: &mut HashMap<String, String>,
+) {
+    for (k, v) in metadata {
+        let lower = k.to_ascii_lowercase();
+        if lower == "options" {
+            for (n, val) in parse_options_param(v) {
+                apply_startup_param(params, &n, &val);
+            }
+        } else if matches!(lower.as_str(), "timezone" | "intervalstyle" | "datestyle") {
+            apply_startup_param(params, &lower, v);
+        }
+    }
+}
+
+/// Report timezone/style SETs to the client via ParameterStatus
+/// (PostgreSQL reports these GUCs; review tz3/T8).
+async fn feed_reported_params<C>(client: &mut C, pairs: &[(String, String)])
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    for (name, value) in pairs {
+        let is_default = value.eq_ignore_ascii_case("DEFAULT");
+        let report: Option<(&str, String)> = match name.as_str() {
+            "timezone" => Some((
+                "timezone",
+                if is_default {
+                    "UTC".to_string()
+                } else {
+                    value.clone()
+                },
+            )),
+            "intervalstyle" => Some((
+                "intervalstyle",
+                if is_default {
+                    "postgres".to_string()
+                } else {
+                    value.clone()
+                },
+            )),
+            "datestyle" => Some((
+                "datestyle",
+                if is_default {
+                    "ISO, MDY".to_string()
+                } else {
+                    value.clone()
+                },
+            )),
+            _ => None,
+        };
+        if let Some((rname, rvalue)) = report {
+            let _ = client
+                .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                    rname.to_string(),
+                    rvalue.clone(),
+                )))
+                .await;
+            if rname == "timezone" {
+                let _ = client
+                    .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                        "TimeZone".to_string(),
+                        rvalue,
+                    )))
+                    .await;
+            }
+        }
+    }
+}
+
+/// Validate `intervalstyle`/`datestyle` SET values (22023 on bogus
+/// values, review tz3/T4); canonicalises in place.
+#[allow(clippy::result_large_err)]
+fn validate_style_params(pairs: &mut [(String, String)]) -> std::result::Result<(), ErrorInfo> {
+    for (name, value) in pairs.iter_mut() {
+        if value.eq_ignore_ascii_case("DEFAULT") {
+            continue;
+        }
+        if name == "intervalstyle" {
+            match crate::sql::tz::canonical_intervalstyle(value) {
+                Some(c) => *value = c,
+                None => {
+                    return Err(err_info(
+                        "22023",
+                        format!("invalid value for parameter \"intervalstyle\": \"{value}\""),
+                    ))
+                }
+            }
+        } else if name == "datestyle" {
+            match crate::sql::tz::canonical_datestyle(value) {
+                Some(c) => *value = c,
+                None => {
+                    return Err(err_info(
+                        "22023",
+                        format!("invalid value for parameter \"datestyle\": \"{value}\""),
+                    ))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decode parameters with the session zone entered, so text-format
 /// `TIMESTAMPTZ` parameters without an explicit offset parse in the
 /// session zone (PostgreSQL semantics).
@@ -3182,6 +3634,7 @@ fn decode_params_in_session_zone(
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> Result<(Vec<Value>, Vec<Option<u32>>), ErrorInfo> {
     let _guard = crate::sql::tz::enter_zone(&resolve_session_zone_name(session));
+    let _style_guard = enter_session_interval_style(session);
     decode_params(portal)
 }
 
@@ -3294,7 +3747,8 @@ fn fields_from_select_plan(
                 SqlType::Real => (Type::FLOAT4, 4),
                 SqlType::Float => (Type::FLOAT8, 8),
                 SqlType::Numeric(_) => (Type::NUMERIC, -1),
-                SqlType::Symbol | SqlType::Text | SqlType::Null => (Type::VARCHAR, -1),
+                SqlType::Symbol | SqlType::Null => (Type::VARCHAR, -1),
+                SqlType::Text => (Type::TEXT, -1),
                 SqlType::Timestamp => (Type::TIMESTAMP, 8),
                 SqlType::Date => (Type::DATE, 4),
                 SqlType::Time => (TYPE_TIME, 8),
@@ -4043,9 +4497,12 @@ where
         SessionCmd::Rollback | SessionCmd::RollbackToSavepoint(_) => {
             Some(crate::ops::StatementKind::Rollback)
         }
-        SessionCmd::DiscardAll | SessionCmd::Deallocate(_) => {
-            Some(crate::ops::StatementKind::Other)
-        }
+        SessionCmd::DiscardAll
+        | SessionCmd::Deallocate(_)
+        | SessionCmd::Listen(_)
+        | SessionCmd::Unlisten(_)
+        | SessionCmd::Notify { .. }
+        | SessionCmd::ListenBad(_) => Some(crate::ops::StatementKind::Other),
         SessionCmd::CopyBad(..) | SessionCmd::Unsupported(_) => {
             Some(crate::ops::StatementKind::Other)
         }
@@ -4233,14 +4690,34 @@ where
                     }
                 }
             }
-            let mut guard = lock_session(&session);
-            for (name, value) in pairs {
-                if value.eq_ignore_ascii_case("DEFAULT") {
-                    guard.params.remove(&name);
-                } else {
-                    guard.params.insert(name, value);
+            if let Err(e) = validate_style_params(&mut pairs) {
+                return Response::Error(Box::new(e));
+            }
+            let report_pairs = pairs.clone();
+            {
+                let mut guard = lock_session(&session);
+                for (name, value) in pairs {
+                    let is_default = value.eq_ignore_ascii_case("DEFAULT");
+                    if is_default {
+                        guard.params.remove(&name);
+                    } else {
+                        guard.params.insert(name.clone(), value.clone());
+                    }
+                    // A plain SET inside the transaction becomes the
+                    // session value at COMMIT even if SET LOCAL also ran
+                    // (review tz3/T11): retarget the saved restore value.
+                    for entry in guard.tx_local_saved.iter_mut() {
+                        if entry.0 == name {
+                            entry.1 = if is_default {
+                                None
+                            } else {
+                                Some(value.clone())
+                            };
+                        }
+                    }
                 }
             }
+            feed_reported_params(client, &report_pairs).await;
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::SetLocal(mut pairs) => {
@@ -4276,17 +4753,32 @@ where
                     }
                 }
             }
-            let mut guard = lock_session(&session);
-            for (name, value) in pairs {
-                if value.eq_ignore_ascii_case("DEFAULT") {
-                    guard.params.remove(&name);
-                } else {
-                    guard.params.insert(name.clone(), value);
-                }
-                if !guard.tx_local_params.contains(&name) {
-                    guard.tx_local_params.push(name);
+            if let Err(e) = validate_style_params(&mut pairs) {
+                return Response::Error(Box::new(e));
+            }
+            let report_pairs = pairs.clone();
+            {
+                let mut guard = lock_session(&session);
+                for (name, value) in pairs {
+                    // First SET LOCAL on this name: the restore target
+                    // is the value in effect right now (which includes
+                    // any earlier plain SET in this transaction), not
+                    // necessarily the BEGIN value (review tz3/T11).
+                    if !guard.tx_local_params.contains(&name) {
+                        let cur = guard.params.get(&name).cloned();
+                        guard.tx_local_saved.push((name.clone(), cur));
+                    }
+                    if value.eq_ignore_ascii_case("DEFAULT") {
+                        guard.params.remove(&name);
+                    } else {
+                        guard.params.insert(name.clone(), value);
+                    }
+                    if !guard.tx_local_params.contains(&name) {
+                        guard.tx_local_params.push(name);
+                    }
                 }
             }
+            feed_reported_params(client, &report_pairs).await;
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::Reset(name) => {
@@ -4349,7 +4841,15 @@ where
             );
         }
         SessionCmd::Begin => {
-            if tx_status == TransactionStatus::Transaction {
+            // Engine-side check too: in a multi-statement simple
+            // Query the wire status lags one batch behind (see the
+            // COMMIT arm), so a second BEGIN in the same batch must
+            // still warn instead of re-opening the block.
+            if tx_status == TransactionStatus::Transaction
+                || inner
+                    .engine
+                    .explicit_tx_is_active(lock_session(&session).seq_session_id)
+            {
                 send_notice(
                     client,
                     "25001",
@@ -4365,6 +4865,7 @@ where
                 guard.tx_params_snapshot = Some(guard.params.clone());
                 guard.savepoint_params.clear();
                 guard.tx_local_params.clear();
+                guard.tx_local_saved.clear();
                 drop(guard);
                 inner.engine.explicit_tx_begin(sid);
             }
@@ -4372,7 +4873,12 @@ where
         }
         SessionCmd::Commit => {
             let sid = lock_session(&session).seq_session_id;
-            if tx_status == TransactionStatus::Idle {
+            // In a multi-statement simple Query the wire status is
+            // still Idle when COMMIT is reached (pgwire applies the
+            // BEGIN's status change only when the collected
+            // responses are sent), so an engine-side open block for
+            // this session also counts as in-transaction here.
+            if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid) {
                 send_notice(client, "25001", "there is no transaction in progress").await;
                 lock_session(&session).wrote_in_tx = false;
                 end_tx_params(&session, false);
@@ -4446,11 +4952,12 @@ where
             // statements that ran immediately inside the block stay
             // applied and are listed in a WARNING.
             let sid = lock_session(&session).seq_session_id;
+            let was_active = inner.engine.explicit_tx_is_active(sid);
             let effects = inner.engine.explicit_tx_rollback(sid);
             lock_session(&session).wrote_in_tx = false;
             // Transactional SET: revert params to the BEGIN snapshot.
             end_tx_params(&session, true);
-            if tx_status == TransactionStatus::Idle {
+            if tx_status == TransactionStatus::Idle && !was_active {
                 send_notice(client, "25001", "there is no transaction in progress").await;
             } else if !effects.is_empty() {
                 send_notice(
@@ -4471,13 +4978,13 @@ where
         // the snapshot, RELEASE forgets it. Unknown names are
         // SQLSTATE 3B001, as in PostgreSQL.
         SessionCmd::Savepoint(name) => {
-            if tx_status == TransactionStatus::Idle {
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid) {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            let sid = lock_session(&session).seq_session_id;
             return match inner.engine.explicit_tx_savepoint(sid, &name) {
                 Ok(()) => {
                     let mut guard = lock_session(&session);
@@ -4492,13 +4999,13 @@ where
             };
         }
         SessionCmd::ReleaseSavepoint(name) => {
-            if tx_status == TransactionStatus::Idle {
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid) {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "RELEASE SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            let sid = lock_session(&session).seq_session_id;
             return match inner.engine.explicit_tx_release_savepoint(sid, &name) {
                 Ok(()) => {
                     let mut guard = lock_session(&session);
@@ -4515,14 +5022,14 @@ where
             };
         }
         SessionCmd::RollbackToSavepoint(name) => {
-            if tx_status == TransactionStatus::Idle {
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid) {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "ROLLBACK TO SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
             let was_error = tx_status == TransactionStatus::Error;
-            let sid = lock_session(&session).seq_session_id;
             return match inner.engine.explicit_tx_rollback_to_savepoint(sid, &name) {
                 Ok(()) => {
                     // Transactional SETs after the savepoint revert too.
@@ -4574,8 +5081,12 @@ where
                 guard.tx_params_snapshot = None;
                 guard.savepoint_params.clear();
                 guard.tx_local_params.clear();
+                guard.tx_local_saved.clear();
                 guard.wrote_in_tx = false;
             }
+            // DISCARD ALL also drops LISTEN subscriptions (and
+            // pending notifications), as in PostgreSQL.
+            inner.engine.notify_unlisten(sid, None);
             if let Some(mem) = client
                 .portal_store()
                 .as_any()
@@ -4584,6 +5095,37 @@ where
                 mem.clear_portals();
             }
             return Response::Execution(Tag::new("DISCARD ALL"));
+        }
+        SessionCmd::Listen(channel) => {
+            let sid = lock_session(&session).seq_session_id;
+            inner.engine.notify_listen(sid, &channel);
+            return Response::Execution(Tag::new("LISTEN"));
+        }
+        SessionCmd::Unlisten(channel) => {
+            let sid = lock_session(&session).seq_session_id;
+            inner.engine.notify_unlisten(sid, channel.as_deref());
+            return Response::Execution(Tag::new("UNLISTEN"));
+        }
+        SessionCmd::Notify { channel, payload } => {
+            if payload.len() > crate::sql::notify::MAX_PAYLOAD_BYTES {
+                return Response::Error(Box::new(err_info(
+                    "54000",
+                    "payload string too long".to_string(),
+                )));
+            }
+            let sid = lock_session(&session).seq_session_id;
+            return match inner.engine.publish_notification_for(
+                sid,
+                client.pid_and_secret_key().0,
+                &channel,
+                &payload,
+            ) {
+                Ok(()) => Response::Execution(Tag::new("NOTIFY")),
+                Err(e) => Response::Error(Box::new(map_engine_error(&e))),
+            };
+        }
+        SessionCmd::ListenBad(msg) => {
+            return Response::Error(Box::new(err_info("42601", msg)));
         }
         SessionCmd::Deallocate(name) => {
             if let Some(mem) = client
@@ -4637,6 +5179,7 @@ where
     // (`AT TIME ZONE` without an argument, `date_trunc` on tstz,
     // casts) evaluate against it.
     let session_zone_name = resolve_session_zone_name(&session);
+    let session_iv_style = resolve_session_interval_style(&session);
     let session_zone = match crate::sql::tz::parse_zone(&session_zone_name) {
         Ok(z) => z,
         Err(e) => {
@@ -4659,6 +5202,7 @@ where
     // overlay and INSERT stage, both correctly (TRANSACTIONS.md).
     let tx_sid = lock_session(&session).seq_session_id;
     if session_zone == crate::sql::tz::Zone::utc()
+        && session_iv_style == crate::sql::tz::IntervalStyle::Postgres
         && !inner.engine.explicit_tx_buffer_nonempty(tx_sid)
     {
         if let Some(resp) = try_stream_select_response(
@@ -4709,8 +5253,10 @@ where
                 let hints = hints.clone();
                 let tok = token.clone();
                 let zone_name = session_zone_name.clone();
+                let iv_style = session_iv_style;
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                    let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
@@ -4725,8 +5271,10 @@ where
             None => {
                 let tok = token.clone();
                 let zone_name = session_zone_name.clone();
+                let iv_style = session_iv_style;
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                    let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
                 })
@@ -4765,6 +5313,7 @@ where
             // SELECT's. Both the simple and extended protocol reach this
             // arm through `handle_sql_inner`.
             let digits = resolve_timestamp_precision(&session);
+            let _style_guard = enter_session_interval_style(&session);
             let Some(tag) = returning_command_tag(sql) else {
                 return query_response(rs, result_format, digits, session_zone);
             };
@@ -5317,8 +5866,10 @@ where
         let tok2 = token.clone();
         let zone_name = resolve_session_zone_name(session);
         let zn2 = zone_name.clone();
+        let iv_style = resolve_session_interval_style(session);
         let result = run_engine_blocking(engine, token.clone(), move |e| {
             let _zone_guard = crate::sql::tz::enter_zone(&zn2);
+            let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
             e.execute_with_cancel(&sql, tok2)
         })
         .await;
@@ -5333,6 +5884,7 @@ where
                 });
                 let encoded = {
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                    let _style_guard = enter_session_interval_style(session);
                     copy::encode_copy_out_rs_precision(&spec, &defs, &rs, Some(&token), digits)
                 };
                 match encoded {
@@ -5789,6 +6341,7 @@ where
             // another worker thread, stranding the thread-local).
             let encoded = {
                 let _zone_guard = crate::sql::tz::enter_zone(&resolve_session_zone_name(&session));
+                let _style_guard = enter_session_interval_style(&session);
                 copy::encode_copy_out_rs_precision(
                     &spec,
                     &defs,
@@ -7367,6 +7920,37 @@ impl AsyncWrite for LimitedFrameStream {
     }
 }
 
+/// Send every pending `LISTEN` notification for this connection's
+/// session as `NotificationResponse` (`'A'`) messages. Called only
+/// at points where no other backend output is outstanding: after
+/// a simple Query or extended Sync completes, and while the
+/// client is idle between frontend messages. Returns false when
+/// the socket write fails (the connection is then closed).
+async fn pump_pending_notifications(
+    socket: &mut Framed<LimitedFrameStream, PgWireMessageServerCodec<PgStatement>>,
+    inner: &ServerInner,
+) -> bool {
+    let session = {
+        let client = &socket.codec().client_info;
+        client
+            .session_extensions()
+            .get::<std::sync::Mutex<SessionState>>()
+    };
+    let Some(session) = session else {
+        return true; // no session state yet: nothing can be pending
+    };
+    let sid = lock_session(&session).seq_session_id;
+    for n in inner.engine.notify_drain(sid) {
+        let msg = PgWireBackendMessage::NotificationResponse(NotificationResponse::new(
+            n.pid, n.channel, n.payload,
+        ));
+        if socket.send(msg).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
     let _ = tcp.set_nodelay(true);
     let peer_addr = match tcp.peer_addr() {
@@ -7436,6 +8020,10 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         inner: inner.clone(),
     });
     let cancel_handler = Arc::new(DefaultCancelHandler::new(inner.manager.clone()));
+    // True when the last frontend message ended at a sync point
+    // (simple Query or extended Sync): only then may pending
+    // LISTEN notifications be inserted between messages.
+    let mut notify_pump_ok = false;
     loop {
         let awaiting_startup = matches!(
             socket.codec().client_info.state,
@@ -7451,19 +8039,34 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
             socket.get_mut().scanner.authenticated();
         }
         let idle = inner.config.idle_timeout_secs;
-        let next = socket.next();
         let msg = if awaiting_startup {
-            match tokio::time::timeout(STARTUP_TIMEOUT, next).await {
-                Ok(m) => m,
-                Err(_) => break,
-            }
-        } else if idle > 0 {
-            match tokio::time::timeout(Duration::from_secs(idle), next).await {
+            match tokio::time::timeout(STARTUP_TIMEOUT, socket.next()).await {
                 Ok(m) => m,
                 Err(_) => break,
             }
         } else {
-            next.await
+            // Post-authentication wait with a 10ms tick: while
+            // the client waits for its next command (nothing
+            // outstanding), drain pending LISTEN notifications
+            // onto the wire — the asynchronous delivery point.
+            // Delivery is suppressed mid-extended-cycle (only
+            // after a simple Query or a Sync, see `notify_pump_ok`).
+            let idle_deadline =
+                (idle > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(idle));
+            loop {
+                match tokio::time::timeout(Duration::from_millis(10), socket.next()).await {
+                    Ok(m) => break m,
+                    Err(_) => {
+                        if idle_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                            break None;
+                        }
+                        if notify_pump_ok && !pump_pending_notifications(&mut socket, &inner).await
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
         };
         let msg = match msg {
             Some(Ok(m)) => m,
@@ -7510,6 +8113,10 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
             pgwire::api::PgWireConnectionState::CopyInProgress(b) => b,
             _ => msg.is_extended_query(),
         };
+        let at_sync_point = matches!(
+            msg,
+            PgWireFrontendMessage::Query(_) | PgWireFrontendMessage::Sync(_)
+        );
         let result = process_message(
             msg,
             &mut socket,
@@ -7528,6 +8135,10 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
             if fatal {
                 break;
             }
+        }
+        notify_pump_ok = at_sync_point;
+        if at_sync_point && !pump_pending_notifications(&mut socket, &inner).await {
+            break;
         }
         if is_cancel {
             break;
@@ -7825,7 +8436,20 @@ mod tests {
                 "read committed".to_string()
             )])
         );
-        assert!(matches!(classify("LISTEN x"), SessionCmd::Unsupported(_)));
+        assert_eq!(classify("LISTEN x"), SessionCmd::Listen("x".to_string()));
+        assert_eq!(
+            classify("LISTEN \"MyChan\""),
+            SessionCmd::Listen("MyChan".to_string())
+        );
+        assert_eq!(classify("UNLISTEN *"), SessionCmd::Unlisten(None));
+        assert_eq!(
+            classify("NOTIFY chan, 'pay''load'"),
+            SessionCmd::Notify {
+                channel: "chan".to_string(),
+                payload: "pay'load".to_string()
+            }
+        );
+        assert!(matches!(classify("NOTIFY"), SessionCmd::ListenBad(_)));
         assert!(matches!(
             classify("COPY t TO STDOUT WITH (SUBSCRIBE)"),
             SessionCmd::CopyOut(_)
@@ -7992,6 +8616,40 @@ mod tests {
             "42804",
             "other type errors keep the datatype_mismatch code"
         );
+        // Literal-cast classification (PostgreSQL oracle-verified):
+        // malformed input is 22P02 except for the datetime family
+        // (22007); impossible datetime fields are 22008.
+        for (msg, want) in [
+            ("invalid input syntax for type integer: \"abc\"", "22P02"),
+            ("invalid input syntax for type bigint: \"abc\"", "22P02"),
+            ("invalid input syntax for type numeric: \"abc\"", "22P02"),
+            ("invalid input syntax for type boolean: \"abc\"", "22P02"),
+            (
+                "invalid input syntax for type double precision: \"abc\"",
+                "22P02",
+            ),
+            ("invalid input syntax for type date: \"abc\"", "22007"),
+            ("invalid input syntax for type timestamp: \"abc\"", "22007"),
+            ("invalid input syntax for type time: \"abc\"", "22007"),
+            (
+                "date/time field value out of range: \"2024-13-01\"",
+                "22008",
+            ),
+            ("timestamp out of range", "22008"),
+        ] {
+            assert_eq!(
+                code_of(&EngineError::TypeError(msg.to_string())),
+                want,
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            code_of(&EngineError::Overflow(
+                "value \"3000000000\" is out of range for type integer".to_string()
+            )),
+            "22003"
+        );
+        assert_eq!(code_of(&EngineError::DivisionByZero), "22012");
         assert_eq!(
             code_of(&EngineError::Io(std::io::Error::from(
                 std::io::ErrorKind::StorageFull
@@ -8270,12 +8928,13 @@ mod tests {
         assert_eq!(fields[0].datatype().oid(), 1700, "decimal literal oid");
         assert_eq!(*fields[0].datatype(), Type::NUMERIC);
         assert_eq!(fields[0].type_modifier(), -1, "unconstrained typmod");
-        // An integer literal still reports bigint (INT8).
+        // An integer literal reports int4 (PG types in-range integer
+        // literals as `integer`).
         let rs = match engine.execute("SELECT 42").expect("select literal") {
             crate::QueryResult::Rows(rs) => rs,
             other => panic!("{other:?}"),
         };
-        assert_eq!(fields_from_result_set(&rs, None)[0].datatype().oid(), 20);
+        assert_eq!(fields_from_result_set(&rs, None)[0].datatype().oid(), 23);
     }
 
     /// Client whose Sink fails every send with a marked io error
@@ -8911,7 +9570,7 @@ mod tests {
                     Some("héllo wörld".to_string()),
                     Some("x".repeat(10_000)),
                     Some("0".to_string()),
-                    Some("2026-01-01 00:00:00.000000".to_string()),
+                    Some("2026-01-01 00:00:00".to_string()),
                 ]),
             ),
             (
