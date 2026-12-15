@@ -870,26 +870,47 @@ replaced atomically. `SUBSCRIBE` remains STDOUT-only.
 Security properties (all enforced at open time, not by a separate check):
 
 * paths are resolved one component at a time with `openat(O_NOFOLLOW)`;
-  symlinks (even ones pointing back inside) and `..` that escapes the
-  copy dir are refused;
+  symlinks are never followed (a final-component symlink is refused, and
+  `WITH (OVERWRITE)` replaces the link itself rather than its target),
+  and `..` that escapes the copy dir is refused;
 * only regular files are accepted — FIFOs, device files (`/dev/*`),
   `/proc/*`, directories and sockets are refused;
+* `COPY FROM` also refuses a file with more than one hard link: confinement
+  is by pathname, so a hardlink in the copy dir could otherwise expose a
+  file whose content lives outside it. Keep the copy dir on a filesystem
+  the operator controls, and do not share it with untrusted writers;
 * NUL bytes, control characters, non-UTF-8 names and paths over 4096
   bytes (or components over 255) are refused;
 * a file larger than `--copy-file-max-bytes` (default 1 GiB) is refused
   from `fstat` on the opened descriptor, and growth during the load also
   fails the statement;
 * `COPY TO` writes mode-0600 data to a temporary file in the same
-  directory, fsyncs it, then publishes it with an atomic
-  `renameat2(RENAME_NOREPLACE)` (or `renameat` with `OVERWRITE`);
+  directory named `.esuyo-copy-<pid>-<counter>-<nanos>-<attempt:03x>`
+  (decimal numbers, then three lowercase hex digits), fsyncs it, then
+  publishes it with an atomic `renameat2(RENAME_NOREPLACE)` (or
+  `renameat` with `OVERWRITE`). A process killed mid-copy can leave that
+  temp file behind; at startup the server removes only entries matching
+  that exact name pattern and only if they are regular files — symlinks
+  are never followed and nothing else in the copy dir is touched. Do not
+  share one copy dir between two servers;
 * the same cancellation and all-or-nothing transaction semantics as
   `COPY FROM STDIN` apply; statement privileges are unchanged (the
   server currently has a single authenticated user, treated as
   superuser; writes are additionally gated by leader/standalone role);
+* `COPY FROM` is refused inside an explicit transaction block, and `COPY TO`
+  is refused with `0A000` while the session has staged rows (commit first)
+  — neither form silently reads or omits uncommitted writes;
 * in replicated modes only the leader reads/writes the file — followers
-  apply replicated rows and never open local files. The gateway treats
-  these statements as ordinary leader-bound writes and passes them
-  through; the client sends no CopyData and receives no CopyOutResponse.
+  refuse `COPY TO` with `25006` before touching any file, and apply
+  replicated rows without opening local files. The gateway treats these
+  statements as ordinary leader-bound writes and passes them through; the
+  client sends no CopyData and receives no CopyOutResponse.
+
+Operator note: the server has one authenticated user, so any client that
+can connect can use the copy dir. With `--auth trust` (loopback only) any
+local process can connect without a password; avoid a world-writable copy
+dir, and avoid `--copy-dir /` on `:memory:` engines, which would expose any
+regular file the server OS user can read (bounded by the size limit).
 
 Files are streamed with large buffered reads/writes, so memory stays
 bounded and there are no per-row syscalls. INSERT performance is
