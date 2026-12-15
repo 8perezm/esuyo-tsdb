@@ -129,12 +129,12 @@ pub const KIND_CREATE_INDEX: u8 = 31;
 /// DROP INDEX (kind 32): payload `[name]`. Same older-binary
 /// behaviour as `KIND_CREATE_INDEX`.
 pub const KIND_DROP_INDEX: u8 = 32;
-/// SET TABLE CONSTRAINTS (kind 33): payload `[table][payload]` where
+/// SET TABLE CONSTRAINTS (kind 37): payload `[table][payload]` where
 /// `payload` is the serialized `EnforcementState` (NOT NULL / CHECK /
 /// volatile defaults / generated columns). Appended after CREATE /
 /// ALTER TABLE in the same WAL batch so constraints replicate and
 /// survive restart. Older binaries reject this kind as `CorruptLog`.
-pub const KIND_SET_TABLE_CONSTRAINTS: u8 = 33;
+pub const KIND_SET_TABLE_CONSTRAINTS: u8 = 37;
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -604,7 +604,7 @@ pub enum RecordKind {
     DropIndex {
         name: String,
     },
-    /// SET TABLE CONSTRAINTS (kind 33): replace the table's
+    /// SET TABLE CONSTRAINTS (kind 37): replace the table's
     /// enforcement state with the serialized `payload`
     /// (`EnforcementState::to_text`).
     SetTableConstraints {

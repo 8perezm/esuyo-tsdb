@@ -118,7 +118,7 @@ pub struct CheckDef {
 /// constraints, volatile DEFAULT expressions, and GENERATED ALWAYS
 /// AS (...) STORED expressions. Column-keyed entries use stable
 /// column ids so RENAME COLUMN/REORDER cannot stale them. Persisted
-/// in `<root>/<table>.constraints` and replicated by WAL kind 33.
+/// in `<root>/<table>.constraints` and replicated by WAL kind 37.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnforcementState {
     /// Column ids carrying NOT NULL (PRIMARY KEY and serial columns
@@ -152,7 +152,7 @@ impl EnforcementState {
     }
 
     /// Serialize to the line format shared by the
-    /// `<table>.constraints` sidecar file and WAL kind 33 payloads.
+    /// `<table>.constraints` sidecar file and WAL kind 37 payloads.
     /// String fields are percent-encoded; one entry per line.
     pub fn to_text(&self) -> String {
         let mut out = String::from("ESUYO_CONSTRAINTS_V1\n");

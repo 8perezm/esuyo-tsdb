@@ -293,7 +293,7 @@ pub struct AlterPlan {
     pub repair_only: bool,
     /// Post-ALTER enforcement state (NOT NULL / CHECK / volatile
     /// defaults). Published by the executor alongside the schema
-    /// swap and replicated as WAL kind 33 when it differs.
+    /// swap and replicated as WAL kind 37 when it differs.
     pub enforcement: EnforcementState,
     /// Enforcement additions this ALTER must validate against
     /// existing data before applying (SET NOT NULL columns, ADD

@@ -2227,7 +2227,7 @@ impl TableHandle {
     }
 
     /// Replace the enforcement state (CREATE/ALTER publish, WAL
-    /// apply of kind 33, discovery load from `<table>.constraints`).
+    /// apply of kind 37, discovery load from `<table>.constraints`).
     pub fn set_enforcement_state(&self, state: EnforcementState) {
         self.constraints.set_enforcement(state);
     }

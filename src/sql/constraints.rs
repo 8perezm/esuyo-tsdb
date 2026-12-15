@@ -4,7 +4,7 @@
 //! The enforcement state lives in
 //! [`super::catalog_meta::EnforcementState`] on the table handle,
 //! persists in `<root>/<table>.constraints`, and replicates as WAL
-//! kind 33 (`SetTableConstraints`). Enforcement happens at the
+//! kind 37 (`SetTableConstraints`). Enforcement happens at the
 //! statement seams (materialised insert partitions, the COPY
 //! early-validation block, and UPDATE post-rows): a table with an
 //! empty state pays one empty check and keeps the exact pre-existing
@@ -92,7 +92,7 @@ pub(crate) fn remove_constraints_file(root: &Path, table: &str) {
 
 /// Publish `state` on the live handle and (on disk engines) its
 /// sidecar file. Used by standalone CREATE/ALTER execution and by
-/// WAL apply of kind 33 on every node.
+/// WAL apply of kind 37 on every node.
 pub(crate) fn publish_enforcement(
     engine: &crate::Engine,
     table: &str,
