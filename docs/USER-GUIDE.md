@@ -862,6 +862,102 @@ view leaves the view defined but its queries failing until the
 table exists again. `DROP VIEW [IF EXISTS] name[, …]` removes
 definitions.
 
+**User-defined functions.** `CREATE [OR REPLACE] FUNCTION name(args)
+RETURNS type LANGUAGE sql [STRICT] AS $$ body $$` defines a
+PostgreSQL-style SQL function. Scalar bodies are a single
+expression or `SELECT <expr>` (no `FROM`, no subqueries, no DML;
+leading `--`/`/* … */` comments are fine), and the PostgreSQL 16
+`RETURN <expr>` body form (including `RETURN (SELECT …)`) is
+accepted too. Bodies are **inlined at plan time**:
+arguments may be named (`f(x := 1)`, `f(x => 1)`), positional
+(`$1`), or omitted when a `DEFAULT` exists; calls work in
+`WHERE`, `GROUP BY`, `ORDER BY`, aggregate/window arguments,
+`INSERT`/`UPDATE`/`DELETE`, and the extended protocol
+(`prepare` reports the declared return type). Functions are
+**not** `STRICT` by default (PostgreSQL's called-on-null-input
+default); `STRICT` (or `RETURNS NULL ON NULL INPUT`) returns
+`NULL` without evaluating the body when any argument is `NULL`.
+Arguments and results are cast to the declared types.
+Overloading follows PostgreSQL resolution: only *implicit* casts
+make an overload viable (so `f(42)` does not match a `TEXT`
+overload, and numeric literals prefer `DOUBLE`); a call that
+matches several overloads equally well (e.g. an untyped `NULL`)
+is refused as ambiguous rather than guessed. Expansion is
+depth-capped (16) and size-capped after substitution, so
+recursive or explosively-doubling definitions fail with a clear
+error; likewise, over-deep bodies (e.g. several-hundred-term
+flat `x + x + …` chains) are refused at CREATE under the same
+expression-nesting limits as inline expressions. Defining a function whose name collides with a built-in
+aggregate, scalar, or window function is refused, and
+`pg_catalog.…`-qualified calls always resolve to builtins;
+there is a single user schema (`public`), so any other schema
+qualifier on `CREATE`/`DROP`/call is an error instead of being
+silently stripped. Quoted mixed-case names are distinct
+identifiers (`"Abs"` does not shadow `abs()`), are rendered
+quoted so they round-trip through persistence and replication,
+and names longer than 63 bytes are refused (PostgreSQL's
+identifier limit).
+
+Because inlining clones each argument at every parameter
+reference, a *volatile* argument (`random()`,
+`gen_random_uuid()`, …) bound to a parameter the body references
+more than once (the `STRICT` guard counts as a reference) is
+refused with a clear error instead of being evaluated several
+times — bind it to a single-use parameter or materialise it
+first; the same check applies to volatile `DEFAULT`s at CREATE.
+`CASE` guards short-circuit per PostgreSQL semantics
+(`CASE WHEN x <> 0 THEN 100 / x ELSE 0 END` is safe), including
+in vectorised scans.
+
+Table functions — `RETURNS TABLE(col type, …)` or `RETURNS SETOF
+type` with a `SELECT` body — are called in `FROM`
+(`FROM big_deals(25)`) and expanded like views; a scalar function
+may also be called in `FROM` (one row, one column named after
+the function). Their arguments must be constants (named notation
+and defaults work); parameters are substituted into the body
+query by name or `$n`, including in `LIMIT`/`OFFSET`. A
+parameter whose name collides with a `RETURNS TABLE` output
+column or with a column of a table in the body is refused at
+CREATE (rename the parameter or use `$n`). `generate_series`
+and `unnest` work inside table-function bodies. Set-returning
+functions cannot be called in the select list, table-function
+arguments cannot reference columns of sibling FROM items (no
+implicit LATERAL), and `nextval(...)` inside a body is refused
+(it needs session state the planner does not have; `nextval` as
+a call argument works and is evaluated once).
+
+Definitions persist per overload in
+`<root>/.functions/` (file names are length-bounded and
+injective for arbitrary quoted names), travel with snapshots,
+and replicate as WAL kinds 29/30 (manual and Raft) — **older
+binaries refuse them as `CorruptLog`**, same upgrade rule as
+views. A definition is verified to round-trip (re-parse to an
+identical function) before it is persisted or logged, so a
+CREATE that cannot be replayed on every node is refused at
+CREATE instead of poisoning the log; on apply, an un-replayable
+legacy record is skipped with a warning rather than bricking
+the node. `DROP FUNCTION [IF EXISTS] name[(types)]` removes one
+overload (the bare name works only when the overload is unique).
+Dependency protection is signature-aware and AST-based:
+dropping a function that a view — or another function body —
+actually calls (with matching argument types) is refused
+(`2BP01`), with or without `CASCADE`: drop the dependent first,
+or drop mutually-dependent functions together in one statement
+(`DROP FUNCTION md_a(BIGINT), md_b(BIGINT)`). `CREATE (OR
+REPLACE) FUNCTION` validates the body at CREATE (PostgreSQL
+`check_function_bodies` behaviour), including the return-type
+cast; `OR REPLACE` cannot change an existing overload's return
+type — drop and re-create instead. User functions appear in the
+`pg_proc` virtual catalog (`pronargs` counts all parameters;
+psql `\df` lists them); there are no `information_schema.routines`
+rows and no per-function privileges beyond the server's existing
+access model yet. Subqueries, aggregates and window functions
+inside scalar bodies, and any DML inside any body, are refused.
+A `STRICT` function in `WHERE` runs slower than the same
+expression inline (the null-guard `CASE` leaves the typed-kernel
+path, as an inline `CASE` guard would); non-`STRICT` functions
+run at inline speed.
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over

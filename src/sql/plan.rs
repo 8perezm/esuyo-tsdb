@@ -98,6 +98,27 @@ pub enum LogicalPlan {
         /// `IF EXISTS` was given.
         if_exists: bool,
     },
+    /// `CREATE [OR REPLACE] FUNCTION name(args) RETURNS type
+    /// [LANGUAGE sql] AS $$ body $$` (see `super::udf`).
+    CreateFunction {
+        /// The validated function definition.
+        func: super::udf::UserFunction,
+        /// `OR REPLACE` was given.
+        or_replace: bool,
+    },
+    /// `DROP FUNCTION [IF EXISTS] name[(types)][, ...]`. A target
+    /// with `arg_types: None` named no signature (PostgreSQL
+    /// resolves it only when the overload is unique; enforced at
+    /// execution).
+    DropFunction {
+        /// `(function name, argument types if specified)`.
+        targets: Vec<(String, Option<Vec<SqlType>>)>,
+        /// `IF EXISTS` was given.
+        if_exists: bool,
+        /// `CASCADE` was given (dependents are still refused —
+        /// see `super::udf` dependency handling at DROP).
+        cascade: bool,
+    },
     /// `UPDATE <table> SET ... FROM <source> [WHERE ...]`:
     /// assignments/WHERE are planned over the combined
     /// target++source scope (source columns offset by the target
@@ -964,7 +985,7 @@ pub(crate) fn norm_ident(ident: &sast::Ident) -> String {
 }
 
 /// The last identifier of an object name (`schema.table` -> `table`).
-fn object_name_last(name: &sast::ObjectName) -> Result<String> {
+pub(crate) fn object_name_last(name: &sast::ObjectName) -> Result<String> {
     let mut iter = name.0.iter().rev();
     match iter.next() {
         Some(part) => match part.as_ident() {
@@ -973,6 +994,35 @@ fn object_name_last(name: &sast::ObjectName) -> Result<String> {
         },
         None => unsupported("empty object name"),
     }
+}
+
+/// Schema qualifier parts of an object name (all but the last
+/// identifier), normalized. Empty for an unqualified name.
+pub(crate) fn object_name_qualifier(name: &sast::ObjectName) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for part in name.0.iter().take(name.0.len().saturating_sub(1)) {
+        match part.as_ident() {
+            Some(ident) => out.push(norm_ident(ident)),
+            None => return unsupported(format!("object name {name}")),
+        }
+    }
+    Ok(out)
+}
+
+/// Refuse a function name qualified by a schema other than
+/// `public` (review F4): this engine has a single user schema
+/// (`public`, namespace 2200 in `pg_proc`), and silently stripping
+/// arbitrary qualifiers made `nosuchschema.abs(…)` call the public
+/// (or builtin) function. `pg_catalog` is accepted by callers that
+/// route to builtins; it is never a user-function schema.
+pub(crate) fn check_function_schema(qualifier: &[String]) -> Result<()> {
+    if qualifier.is_empty() || qualifier.iter().map(|s| s.as_str()).eq(["public"]) {
+        return Ok(());
+    }
+    Err(Error::TypeError(format!(
+        "schema {:?} does not exist",
+        qualifier.join(".")
+    )))
 }
 
 /// The single identifier of a one-part object name.
@@ -1280,6 +1330,11 @@ pub(crate) struct PlanCtx {
     /// View-expansion depth (recursive-view guard; see
     /// `plan_table_factor`).
     pub view_depth: usize,
+    /// User-defined-function inlining depth (recursion guard for
+    /// scalar bodies planned over their parameters; incremented
+    /// per nested expansion along one call chain, never across
+    /// sibling calls).
+    pub udf_depth: usize,
 }
 
 impl Default for PlanCtx {
@@ -1289,6 +1344,7 @@ impl Default for PlanCtx {
             outer: Vec::new(),
             ts: std::sync::Arc::new(std::sync::Mutex::new(TsCursor::empty())),
             view_depth: 0,
+            udf_depth: 0,
         }
     }
 }
@@ -1302,6 +1358,7 @@ impl PlanCtx {
             outer,
             ts: std::sync::Arc::clone(&self.ts),
             view_depth: self.view_depth,
+            udf_depth: self.udf_depth,
         }
     }
 
@@ -2077,6 +2134,7 @@ pub fn plan_statement(
         outer: Vec::new(),
         ts,
         view_depth: 0,
+        udf_depth: 0,
     };
     match stmt {
         sast::Statement::Query(query) => Ok(LogicalPlan::Select(Box::new(plan_query(
@@ -2085,6 +2143,8 @@ pub fn plan_statement(
         sast::Statement::CreateTable(ct) => plan_create(engine, ct, &base_ctx),
         sast::Statement::Truncate(tr) => plan_truncate(tr),
         sast::Statement::CreateView(cv) => plan_create_view(engine, cv, &base_ctx),
+        sast::Statement::CreateFunction(cf) => plan_create_function(engine, cf, &base_ctx),
+        sast::Statement::DropFunction(df) => plan_drop_function(df),
         sast::Statement::AlterTable(at) => plan_alter_statement(engine, at, &base_ctx.ts),
         sast::Statement::Insert(ins) => plan_insert(engine, ins, &base_ctx),
         sast::Statement::Delete(del) => plan_delete(engine, del, &base_ctx),
@@ -2492,6 +2552,671 @@ fn plan_create_view(
         name,
         query_sql: cv.query.to_string(),
         or_replace: cv.or_replace,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CREATE / DROP FUNCTION planning (design: SQL user-defined functions)
+//
+// Bodies are validated at CREATE (PostgreSQL `check_function_bodies`
+// behaviour): a scalar body must plan over the parameter types
+// alone; a table body must plan as a query with parameters
+// substituted by typed-NULL constants. Calls are inlined at plan
+// time (see `ExprPlanner::plan_udf_call` and
+// `plan_udf_table_factor`); execution only stores/drops the
+// definition (`super::exec`).
+// ---------------------------------------------------------------------------
+
+/// Plan an expression over an explicit column list with no
+/// aggregates/windows/aliases (function-body and constant-
+/// argument validation share this; mirrors `validate_alter_using`).
+pub(crate) fn plan_expr_over_columns(
+    engine: &crate::Engine,
+    ctx: &PlanCtx,
+    columns: &[CombinedColumn],
+    ast: &AstExpr,
+) -> Result<Expr> {
+    let mut aggregates = Vec::new();
+    let mut windows = Vec::new();
+    let aliases: HashMap<String, Expr> = HashMap::new();
+    let mut planner = ExprPlanner {
+        depth: 0,
+        columns,
+        engine,
+        ctx,
+        aliases: &aliases,
+        alias_mode: false,
+        aggregates: &mut aggregates,
+        windows: &mut windows,
+        allow_window: false,
+        named_windows: &[],
+    };
+    planner.plan(ast, false)
+}
+
+/// Combined columns for function parameters: named parameters by
+/// name, unnamed ones by their synthetic `$n` position name.
+fn udf_param_columns(params: &[super::udf::UdfParam]) -> Vec<CombinedColumn> {
+    params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| CombinedColumn {
+            qualifier: String::new(),
+            underlying: None,
+            name: p
+                .name
+                .clone()
+                .unwrap_or_else(|| super::udf::synthetic_param_name(i)),
+            ty: p.ty,
+        })
+        .collect()
+}
+
+/// Planning context for a function body: no CTEs, no outer scope
+/// (bodies cannot correlate), depth advanced by one expansion.
+fn udf_body_ctx(ctx: &PlanCtx) -> PlanCtx {
+    let mut body_ctx = ctx.clone();
+    body_ctx.ctes.clear();
+    body_ctx.outer.clear();
+    body_ctx.udf_depth += 1;
+    body_ctx.view_depth += 1;
+    body_ctx
+}
+
+/// Rewrite `$n` placeholders in a scalar body AST to the
+/// synthetic/named parameter identifiers so the body can be
+/// planned over the parameter columns.
+fn rewrite_scalar_placeholders(
+    func: &super::udf::UserFunction,
+    mut expr: AstExpr,
+) -> Result<AstExpr> {
+    let args: Vec<AstExpr> = func
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            AstExpr::Identifier(sast::Ident::new(
+                p.name
+                    .clone()
+                    .unwrap_or_else(|| super::udf::synthetic_param_name(i)),
+            ))
+        })
+        .collect();
+    let names: Vec<Option<String>> = func.params.iter().map(|p| p.name.clone()).collect();
+    let mut sub = super::udf::ParamSubstituter::new(names, args, false);
+    sub.expr(&mut expr);
+    sub.finish(&func.name)?;
+    Ok(expr)
+}
+
+/// Validate one function definition against the current catalog
+/// (body plans, return-type casts, default expressions).
+/// Built-in scalar/window function names a user function may not
+/// take (review F4): extracted from the `plan_scalar_function` and
+/// window-planner match arms. Aggregate names are refused
+/// separately via `AggFunc::from_name`. A quoted mixed-case name
+/// such as `"Abs"` is a distinct identifier in PostgreSQL and does
+/// not shadow the builtin, so only the exact (folded) spelling is
+/// refused.
+fn is_builtin_function_name(name: &str) -> bool {
+    if name != name.to_ascii_lowercase() {
+        return false;
+    }
+    matches!(
+        name,
+        "abs"
+            | "acos"
+            | "array_length"
+            | "array_to_string"
+            | "array_upper"
+            | "ascii"
+            | "asin"
+            | "atan"
+            | "atan2"
+            | "bar"
+            | "btrim"
+            | "cbrt"
+            | "ceil"
+            | "ceiling"
+            | "chr"
+            | "clock_timestamp"
+            | "coalesce"
+            | "col_description"
+            | "concat"
+            | "concat_ws"
+            | "cos"
+            | "cume_dist"
+            | "currval"
+            | "current_database"
+            | "current_date"
+            | "current_schema"
+            | "current_setting"
+            | "current_timestamp"
+            | "current_user"
+            | "date"
+            | "date_bin"
+            | "date_part"
+            | "date_trunc"
+            | "datediff"
+            | "day"
+            | "dense_rank"
+            | "deltas"
+            | "differ"
+            | "div"
+            | "ema"
+            | "exp"
+            | "extract"
+            | "fills"
+            | "first_value"
+            | "floor"
+            | "format"
+            | "format_type"
+            | "generate_series"
+            | "gen_random_guid"
+            | "gen_random_text"
+            | "gen_random_uuid"
+            | "getdatabaseencoding"
+            | "greatest"
+            | "grouping"
+            | "grouping_id"
+            | "has_any_column_privilege"
+            | "has_column_privilege"
+            | "has_database_privilege"
+            | "has_schema_privilege"
+            | "has_sequence_privilege"
+            | "has_table_privilege"
+            | "has_type_privilege"
+            | "hour"
+            | "ifnull"
+            | "iif"
+            | "lag"
+            | "last_value"
+            | "lead"
+            | "least"
+            | "left"
+            | "length"
+            | "ln"
+            | "log"
+            | "log10"
+            | "lower"
+            | "lpad"
+            | "ltrim"
+            | "make_date"
+            | "make_timestamp"
+            | "mavg"
+            | "mcount"
+            | "mdev"
+            | "mmax"
+            | "mmed"
+            | "mmin"
+            | "msum"
+            | "minute"
+            | "mod"
+            | "month"
+            | "nextval"
+            | "now"
+            | "nth_value"
+            | "ntile"
+            | "nullif"
+            | "obj_description"
+            | "percent_rank"
+            | "pg_backend_pid"
+            | "pg_cancel_backend"
+            | "pg_char_to_encoding"
+            | "pg_collation_is_visible"
+            | "pg_conversion_is_visible"
+            | "pg_current_xact_id"
+            | "pg_database_size"
+            | "pg_database_size_pretty"
+            | "pg_describe_object"
+            | "pg_encoding_to_char"
+            | "pg_function_is_visible"
+            | "pg_get_constraintdef"
+            | "pg_get_expr"
+            | "pg_get_function_arguments"
+            | "pg_get_function_identity_arguments"
+            | "pg_get_function_result"
+            | "pg_get_functiondef"
+            | "pg_get_indexdef"
+            | "pg_get_keywords"
+            | "pg_get_partition_constraintdef"
+            | "pg_get_partkeydef"
+            | "pg_get_publicationdef"
+            | "pg_get_ruledef"
+            | "pg_get_serial_sequence"
+            | "pg_get_statisticsobjdef"
+            | "pg_get_statisticsobjdef_columns"
+            | "pg_get_triggerdef"
+            | "pg_get_userbyid"
+            | "pg_get_viewdef"
+            | "pg_has_role"
+            | "pg_is_in_recovery"
+            | "pg_opclass_is_visible"
+            | "pg_operator_is_visible"
+            | "pg_opfamily_is_visible"
+            | "pg_options_to_table"
+            | "pg_partition_ancestors"
+            | "pg_partition_tree"
+            | "pg_postmaster_start_time"
+            | "pg_relation_is_publishable"
+            | "pg_relation_size"
+            | "pg_size_pretty"
+            | "pg_sleep"
+            | "pg_statistics_obj_is_visible"
+            | "pg_table_is_visible"
+            | "pg_table_size"
+            | "pg_tablespace_location"
+            | "pg_tablespace_size"
+            | "pg_terminate_backend"
+            | "pg_total_relation_size"
+            | "pg_ts_config_is_visible"
+            | "pg_ts_dict_is_visible"
+            | "pg_ts_parser_is_visible"
+            | "pg_ts_template_is_visible"
+            | "pg_type_is_visible"
+            | "pg_typeof"
+            | "pi"
+            | "power"
+            | "prds"
+            | "quote_ident"
+            | "quote_literal"
+            | "random"
+            | "rank"
+            | "ratios"
+            | "regex_match"
+            | "regex_match_ci"
+            | "regex_not_match"
+            | "regex_not_match_ci"
+            | "regexp_match"
+            | "regexp_replace"
+            | "repeat"
+            | "replace"
+            | "reverse"
+            | "right"
+            | "round"
+            | "row_number"
+            | "rpad"
+            | "rtrim"
+            | "second"
+            | "seconds"
+            | "session_user"
+            | "setval"
+            | "shobj_description"
+            | "sign"
+            | "signum"
+            | "sin"
+            | "split_part"
+            | "sqrt"
+            | "starts_with"
+            | "statement_timestamp"
+            | "strpos"
+            | "substr"
+            | "substring"
+            | "tan"
+            | "time_bucket"
+            | "timeofday"
+            | "to_char"
+            | "to_date"
+            | "to_timestamp"
+            | "trim"
+            | "trunc"
+            | "ts_token_type"
+            | "txid_current"
+            | "unnest"
+            | "upper"
+            | "user"
+            | "uuid"
+            | "version"
+            | "width_bucket"
+            | "xbar"
+            | "year"
+    )
+}
+
+fn validate_user_function(
+    engine: &crate::Engine,
+    func: &super::udf::UserFunction,
+    ctx: &PlanCtx,
+) -> Result<()> {
+    if AggFunc::from_name(&func.name).is_some() {
+        return Err(Error::TypeError(format!(
+            "function name {:?} collides with a built-in aggregate function and cannot be redefined",
+            func.name
+        )));
+    }
+    if is_builtin_function_name(&func.name) {
+        return Err(Error::TypeError(format!(
+            "function name {:?} collides with a built-in function and cannot be redefined",
+            func.name
+        )));
+    }
+    // Default expressions must be constant (no parameters, no
+    // columns) and castable to the parameter type.
+    let body_ctx = udf_body_ctx(ctx);
+    // Planned DEFAULT expressions retained for the F2 volatility
+    // check below (a volatile default bound to a multi-use
+    // parameter would be re-evaluated per reference after
+    // inlining; PostgreSQL evaluates it once per call).
+    let mut planned_defaults: Vec<Option<Expr>> = Vec::with_capacity(func.params.len());
+    for (i, p) in func.params.iter().enumerate() {
+        if let Some(default_sql) = &p.default_sql {
+            let ast = super::udf::parse_expr_text(default_sql).map_err(|e| {
+                Error::TypeError(format!(
+                    "function {} parameter ${} has an invalid DEFAULT: {e}",
+                    func.signature(),
+                    i + 1
+                ))
+            })?;
+            let planned = plan_expr_over_columns(engine, &body_ctx, &[], &ast)?;
+            super::udf::check_planned_expr(&planned, false)?;
+            if !super::udf::castable(planned.ty(), p.ty) {
+                return Err(Error::TypeError(format!(
+                    "function {} parameter ${} DEFAULT yields {} which cannot be cast to {}",
+                    func.signature(),
+                    i + 1,
+                    planned.ty(),
+                    p.ty
+                )));
+            }
+            planned_defaults.push(Some(planned));
+        } else {
+            planned_defaults.push(None);
+        }
+    }
+    match &func.ret {
+        super::udf::UdfReturn::Scalar(ret_ty) => {
+            let ast = super::udf::parse_scalar_body(&func.body_sql)?;
+            let ast = rewrite_scalar_placeholders(func, ast)?;
+            let columns = udf_param_columns(&func.params);
+            let planned = plan_expr_over_columns(engine, &body_ctx, &columns, &ast)?;
+            let nodes = super::udf::check_planned_expr(&planned, true)?;
+            if nodes > super::udf::MAX_UDF_BODY_NODES {
+                return Err(Error::TypeError(format!(
+                    "function {} body exceeds the maximum expression size",
+                    func.signature()
+                )));
+            }
+            if !super::udf::castable(planned.ty(), *ret_ty) {
+                return Err(Error::TypeError(format!(
+                    "function {} body returns {} but the declared return type is {}",
+                    func.signature(),
+                    planned.ty(),
+                    ret_ty
+                )));
+            }
+            // F2: a volatile DEFAULT bound to a parameter the body
+            // references more than once (plus the STRICT guard)
+            // would be re-evaluated per reference after inlining.
+            let refs = super::udf::count_param_refs(&planned, func.params.len());
+            for (i, default) in planned_defaults.iter().enumerate() {
+                if let Some(default) = default {
+                    let evals = refs[i] + usize::from(func.strict);
+                    super::udf::check_volatile_argument(&func.name, i, default, evals)?;
+                }
+            }
+        }
+        super::udf::UdfReturn::SetOf(_) | super::udf::UdfReturn::Table(_) => {
+            let declared = func.output_columns();
+            let query0 = super::udf::parse_query_body(&func.body_sql)?;
+            // F5: a parameter named like a RETURNS TABLE/SETOF
+            // output column collides (PostgreSQL refuses this at
+            // CREATE). Only folded (all-lowercase) parameter names
+            // participate in by-name substitution, so only those
+            // can collide.
+            for p in &func.params {
+                if let Some(pname) = &p.name {
+                    if *pname != pname.to_ascii_lowercase() {
+                        continue;
+                    }
+                    if declared
+                        .iter()
+                        .any(|(out_name, _)| out_name.to_ascii_lowercase() == *pname)
+                    {
+                        return Err(Error::TypeError(format!(
+                            "function {} parameter name {pname:?} collides with an output column name",
+                            func.signature()
+                        )));
+                    }
+                }
+            }
+            // F5: a parameter named like a column of any table in
+            // the body's FROM clause would silently replace that
+            // column everywhere (bare-identifier substitution
+            // happens before planning). Refuse at CREATE with a
+            // rename suggestion instead of answering wrongly at
+            // call time. Qualified references would still bind to
+            // the column, but refusing uniformly keeps one
+            // unambiguous meaning per name.
+            {
+                let mut body_cols: Vec<String> = Vec::new();
+                for tname in super::udf::collect_from_table_names(&query0) {
+                    if let Ok(handle) = engine.lookup_table(&tname) {
+                        body_cols
+                            .extend(handle.schema().iter().map(|c| c.name.to_ascii_lowercase()));
+                    }
+                }
+                for p in &func.params {
+                    if let Some(pname) = &p.name {
+                        if *pname == pname.to_ascii_lowercase()
+                            && body_cols.iter().any(|c| c == pname)
+                        {
+                            return Err(Error::TypeError(format!(
+                                "function {} parameter name {pname:?} collides with a column of the same name in the function body; rename the parameter (or use $n references) so the column binds unambiguously",
+                                func.signature()
+                            )));
+                        }
+                    }
+                }
+            }
+            // Validate the body against the current catalog.
+            // Parameters are substituted with typed dummy literals
+            // first (review F6): an integer dummy satisfies the
+            // planner's LIMIT/OFFSET integer-constant requirement,
+            // so `LIMIT n` / `LIMIT $1` bodies create cleanly. If
+            // the dummy pass fails, the historical typed-NULL pass
+            // runs (some bodies only type-check with NULLs, e.g.
+            // IS NULL tests on the parameter); if both fail, the
+            // NULL-pass error is reported (the pre-F6 messages).
+            let names: Vec<Option<String>> = func.params.iter().map(|p| p.name.clone()).collect();
+            let run_pass = |args_sql: Vec<String>| -> Result<usize> {
+                let args: Vec<AstExpr> = args_sql
+                    .iter()
+                    .map(|s| super::udf::parse_expr_text(s))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut q = query0.clone();
+                let mut sub = super::udf::ParamSubstituter::new(names.clone(), args, true);
+                sub.query(&mut q);
+                sub.finish(&func.name)?;
+                // F2 (table bodies): volatile DEFAULT substituted
+                // at more than one site would evaluate per site.
+                for (i, default) in planned_defaults.iter().enumerate() {
+                    if let Some(default) = default {
+                        super::udf::check_volatile_argument(&func.name, i, default, sub.refs[i])?;
+                    }
+                }
+                rewrite_tvf_query(&mut q);
+                let planned = plan_query(engine, &q, &body_ctx)?;
+                check_table_function_outputs(&planned, &declared, &func.signature(), true)?;
+                Ok(sub.refs.iter().sum())
+            };
+            let dummy_sql: Vec<String> = func
+                .params
+                .iter()
+                .map(|p| super::udf::dummy_literal_sql(p.ty))
+                .collect();
+            match run_pass(dummy_sql) {
+                Ok(_) => {}
+                Err(dummy_err) => {
+                    let null_sql: Vec<String> = func
+                        .params
+                        .iter()
+                        .map(|p| format!("NULL::{}", super::udf::sql_type_name(p.ty)))
+                        .collect();
+                    match run_pass(null_sql) {
+                        Ok(_) => {}
+                        // Both passes failed: report the dummy-pass
+                        // error for LIMIT/OFFSET complaints (the
+                        // NULL pass can only say the same thing less
+                        // precisely), else the historical NULL-pass
+                        // error.
+                        Err(null_err) => {
+                            if dummy_err.to_string().contains("LIMIT/OFFSET") {
+                                return Err(dummy_err);
+                            }
+                            return Err(null_err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check a planned table-function body against the declared
+/// output columns: same count, every output castable. With
+/// `create_time` the check for non-`SELECT` plan shapes requires
+/// exact types (casts cannot be wrapped around a UNION output).
+fn check_table_function_outputs(
+    plan: &QueryPlan,
+    declared: &[(String, SqlType)],
+    signature: &str,
+    create_time: bool,
+) -> Result<()> {
+    let tys = plan.output_types();
+    if tys.len() != declared.len() {
+        return Err(Error::TypeError(format!(
+            "function {signature} body returns {} column(s) but the declared return type has {}",
+            tys.len(),
+            declared.len()
+        )));
+    }
+    let is_select = matches!(plan, QueryPlan::Select(_));
+    for ((_, declared_ty), got) in declared.iter().zip(tys.iter()) {
+        if !super::udf::castable(*got, *declared_ty) {
+            return Err(Error::TypeError(format!(
+                "function {signature} body returns {got} but the declared return type is {declared_ty}"
+            )));
+        }
+        if create_time && !is_select && *got != *declared_ty {
+            return Err(Error::Unsupported(format!(
+                "function {signature}: RETURNS TABLE/SETOF with a UNION/SET-operation body requires exact output types"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rename a planned table-function body's outputs to the declared
+/// column names and wrap per-column casts where the body type
+/// differs from the declared type. Only `SELECT` shapes carry
+/// projections that can be wrapped; UNION/SET shapes were
+/// already required to match exactly at CREATE.
+fn fixup_table_function_outputs(
+    plan: &mut QueryPlan,
+    declared: &[(String, SqlType)],
+    signature: &str,
+) -> Result<()> {
+    if !matches!(plan, QueryPlan::Select(_)) {
+        // Names flow from the left arm; rename there.
+        match plan {
+            QueryPlan::Union(u) => fixup_table_function_outputs(&mut u.left, declared, signature),
+            QueryPlan::SetOp(s) => fixup_table_function_outputs(&mut s.left, declared, signature),
+            QueryPlan::Select(_) => unreachable!(),
+        }?;
+        return Ok(());
+    }
+    let QueryPlan::Select(sel) = plan else {
+        unreachable!()
+    };
+    if sel.projection.len() != declared.len() {
+        return Err(Error::TypeError(format!(
+            "function {signature} body returns {} column(s) but the declared return type has {}",
+            sel.projection.len(),
+            declared.len()
+        )));
+    }
+    for (item, (declared_name, declared_ty)) in sel.projection.iter_mut().zip(declared.iter()) {
+        if item.expr.ty() != *declared_ty {
+            if !super::udf::castable(item.expr.ty(), *declared_ty) {
+                return Err(Error::TypeError(format!(
+                    "function {signature} body returns {} but the declared return type is {declared_ty}",
+                    item.expr.ty()
+                )));
+            }
+            let inner = std::mem::replace(&mut item.expr, Expr::Literal(Value::Null));
+            item.expr = Expr::Cast {
+                expr: Box::new(inner),
+                target: *declared_ty,
+            };
+        }
+        item.name = declared_name.clone();
+    }
+    Ok(())
+}
+
+/// Plan `CREATE [OR REPLACE] FUNCTION ...`.
+fn plan_create_function(
+    engine: &crate::Engine,
+    cf: &sast::CreateFunction,
+    ctx: &PlanCtx,
+) -> Result<LogicalPlan> {
+    let (func, or_replace) = super::udf::UserFunction::from_ast(cf)?;
+    validate_user_function(engine, &func, ctx)?;
+    if let Some(existing) = engine.user_function_by_signature(&func.name, &func.arg_types()) {
+        if !or_replace {
+            return Err(Error::TableExists(format!(
+                "function {} already exists",
+                func.signature()
+            )));
+        }
+        if existing.ret != func.ret {
+            return Err(Error::TypeError(format!(
+                "cannot change return type of existing function {} (PostgreSQL: \
+                 hint: DROP FUNCTION {} first)",
+                existing.signature(),
+                existing.signature()
+            )));
+        }
+    }
+    Ok(LogicalPlan::CreateFunction { func, or_replace })
+}
+
+/// Plan `DROP FUNCTION [IF EXISTS] name[(types)][, ...]`.
+/// Signature resolution and dependency checks happen at execution
+/// (they need the then-current registry, like view drops).
+fn plan_drop_function(df: &sast::DropFunction) -> Result<LogicalPlan> {
+    let mut targets = Vec::with_capacity(df.func_desc.len());
+    for fd in &df.func_desc {
+        // `DROP FUNCTION` targets the single user schema
+        // (review F4): `pg_catalog.…` / other schemas do not
+        // silently drop the public function.
+        let qualifier = object_name_qualifier(&fd.name)?;
+        if qualifier.iter().map(|s| s.as_str()).eq(["pg_catalog"]) {
+            return Err(Error::TypeError(format!(
+                "function {} does not exist in schema pg_catalog",
+                object_name_last(&fd.name)?
+            )));
+        }
+        check_function_schema(&qualifier)?;
+        let name = object_name_last(&fd.name)?;
+        let arg_types = match &fd.args {
+            None => None,
+            Some(args) => {
+                let mut tys = Vec::with_capacity(args.len());
+                for arg in args {
+                    tys.push(sql_type_from_data_type(&arg.data_type)?);
+                }
+                Some(tys)
+            }
+        };
+        targets.push((name, arg_types));
+    }
+    let cascade = matches!(df.drop_behavior, Some(sast::DropBehavior::Cascade));
+    Ok(LogicalPlan::DropFunction {
+        targets,
+        if_exists: df.if_exists,
+        cascade,
     })
 }
 
@@ -3643,7 +4368,7 @@ fn reject_nonconstant_expr(expr: &Expr, allow_columns: bool, context: &str) -> R
     Ok(())
 }
 
-fn is_volatile_function(name: &str) -> bool {
+pub(crate) fn is_volatile_function(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "now"
@@ -6243,6 +6968,348 @@ fn combined_name_matches(col: &CombinedColumn, name: &str) -> bool {
     col.name == name || col.name.eq_ignore_ascii_case(name)
 }
 
+/// Binding-syntax prechecks shared by scalar/table UDF calls
+/// (review F12): positional arguments may not follow named ones
+/// (PostgreSQL errors), and a named argument may not repeat.
+/// Unknown named arguments are reported by the caller against
+/// the candidate set (the name may exist on another overload).
+fn check_binding_syntax(func: &str, raw: &[(Option<String>, AstExpr)]) -> Result<()> {
+    let mut seen_named = false;
+    let mut seen_names: Vec<&str> = Vec::new();
+    for (pname, _) in raw {
+        match pname {
+            Some(n) => {
+                seen_named = true;
+                if seen_names.contains(&n.as_str()) {
+                    return Err(Error::TypeError(format!(
+                        "function {func} has multiple assignments to parameter {n:?}"
+                    )));
+                }
+                seen_names.push(n.as_str());
+            }
+            None => {
+                if seen_named {
+                    return Err(Error::TypeError(format!(
+                        "function {func}: positional argument follows a named argument \
+                         (named notation must come last)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expand a set-returning user-defined function call in `FROM`
+/// (`FROM tf(1, x := 2)`): arguments must be constants, are
+/// substituted into the body query AST, and the body is planned
+/// as a derived table (exactly like a view expansion, with the
+/// shared depth guard). Returns `Ok(None)` when no
+/// table/set-returning overload is registered under the name.
+fn plan_udf_table_factor(
+    engine: &crate::Engine,
+    name_obj: &sast::ObjectName,
+    args: &sast::TableFunctionArgs,
+    alias: &Option<sast::TableAlias>,
+    ctx: &PlanCtx,
+) -> Result<Option<(SourcePlan, Vec<CombinedColumn>)>> {
+    // Schema qualifier (review F4): `pg_catalog.…` never expands
+    // a user function; other schemas do not exist here.
+    let qualifier = object_name_qualifier(name_obj)?;
+    if qualifier.iter().map(|s| s.as_str()).eq(["pg_catalog"]) {
+        return Ok(None);
+    }
+    check_function_schema(&qualifier)?;
+    let table = object_name_last(name_obj)?;
+    let overloads = engine.user_functions_named(&table);
+    let has_scalar = overloads.iter().any(|f| f.is_scalar());
+    let candidates: Vec<super::udf::UserFunction> =
+        overloads.into_iter().filter(|f| !f.is_scalar()).collect();
+    if candidates.is_empty() {
+        if has_scalar {
+            // Scalar function in FROM (review F10): PostgreSQL
+            // returns one row with one column named after the
+            // function. Synthesize that as a derived table.
+            return plan_scalar_udf_factor(engine, &table, args, alias, ctx);
+        }
+        return Ok(None);
+    }
+    if ctx.view_depth >= 16 || ctx.udf_depth >= super::udf::MAX_UDF_DEPTH {
+        return type_error(format!(
+            "table function expansion too deep at {table} (recursive function definition?)"
+        ));
+    }
+    let (alias_name, col_aliases): (Option<String>, Vec<String>) = match alias {
+        Some(a) => (
+            Some(norm_ident(&a.name)),
+            a.columns.iter().map(|c| norm_ident(&c.name)).collect(),
+        ),
+        None => (None, Vec::new()),
+    };
+    let arg_asts: Vec<sast::FunctionArg> = args.args.clone();
+    let mut raw: Vec<(Option<String>, AstExpr)> = Vec::with_capacity(arg_asts.len());
+    for arg in &arg_asts {
+        match arg {
+            sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                raw.push((None, e.clone()));
+            }
+            sast::FunctionArg::Named {
+                name: pname,
+                arg: sast::FunctionArgExpr::Expr(e),
+                ..
+            } => {
+                raw.push((Some(norm_ident(pname)), e.clone()));
+            }
+            _ => return unsupported(format!("arguments of table function {table}")),
+        }
+    }
+    check_binding_syntax(&table, &raw)?;
+    for (pname, _) in &raw {
+        if let Some(n) = pname {
+            let known = candidates.iter().any(|c| {
+                c.params
+                    .iter()
+                    .any(|p| p.name.as_deref() == Some(n.as_str()))
+            });
+            if !known {
+                return Err(Error::TypeError(format!(
+                    "function {table} has no parameter named {n:?}"
+                )));
+            }
+        }
+    }
+    // Bind + score candidates exactly like the scalar path, but
+    // arguments must be constants (planned over an empty scope).
+    let mut best: Option<(
+        super::udf::MatchScore,
+        super::udf::UserFunction,
+        Vec<AstExpr>,
+        Vec<Expr>,
+    )> = None;
+    let mut best_tie = false;
+    for cand in &candidates {
+        let mut slots: Vec<Option<AstExpr>> = vec![None; cand.params.len()];
+        let mut positional = 0usize;
+        let mut viable = true;
+        for (pname, ast) in &raw {
+            let slot = match pname {
+                Some(n) => {
+                    match cand
+                        .params
+                        .iter()
+                        .position(|p| p.name.as_deref() == Some(n.as_str()))
+                    {
+                        Some(s) => s,
+                        None => {
+                            viable = false;
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    let s = positional;
+                    positional += 1;
+                    s
+                }
+            };
+            if slot >= slots.len() || slots[slot].is_some() {
+                viable = false;
+                break;
+            }
+            slots[slot] = Some(ast.clone());
+        }
+        if !viable
+            || slots
+                .iter()
+                .zip(cand.params.iter())
+                .any(|(s, p)| s.is_none() && p.default_sql.is_none())
+        {
+            continue;
+        }
+        let mut bound: Vec<AstExpr> = Vec::with_capacity(slots.len());
+        let mut planned_bound: Vec<Expr> = Vec::with_capacity(slots.len());
+        // F7: same implicit-cast scoring as the scalar path.
+        let mut score = (0usize, 0usize, 0usize);
+        for (slot, p) in slots.into_iter().zip(cand.params.iter()) {
+            let from_default = slot.is_none();
+            let ast = match slot {
+                Some(ast) => ast,
+                None => super::udf::parse_expr_text(p.default_sql.as_deref().expect("checked"))?,
+            };
+            let planned = plan_expr_over_columns(engine, ctx, &[], &ast).map_err(|e| {
+                Error::TypeError(format!(
+                    "table function {table} arguments must be constants: {e}"
+                ))
+            })?;
+            super::udf::check_planned_expr(&planned, false)?;
+            let aty = planned.ty();
+            let arg_score = if from_default {
+                if aty == p.ty {
+                    Some((0usize, 0usize, 0usize))
+                } else if aty == SqlType::Null {
+                    Some((1, 0, 0))
+                } else if super::udf::castable(aty, p.ty) {
+                    Some((2, 0, 0))
+                } else {
+                    None
+                }
+            } else {
+                super::udf::match_score(aty, p.ty, super::udf::is_text_literal(&planned))
+            };
+            match arg_score {
+                Some((a, b, c)) => {
+                    score.0 += a;
+                    score.1 += b;
+                    score.2 += c;
+                }
+                None => {
+                    viable = false;
+                    break;
+                }
+            }
+            bound.push(ast);
+            planned_bound.push(planned);
+        }
+        if !viable {
+            continue;
+        }
+        match &best {
+            None => {
+                best = Some((score, cand.clone(), bound, planned_bound));
+                best_tie = false;
+            }
+            Some((bs, _, _, _)) if score < *bs => {
+                best = Some((score, cand.clone(), bound, planned_bound));
+                best_tie = false;
+            }
+            Some((bs, _, _, _)) if score == *bs => {
+                best_tie = true;
+            }
+            _ => {}
+        }
+    }
+    let (_, cand, bound, planned_bound) = match best {
+        Some(b) if !best_tie => b,
+        Some(_) => {
+            return Err(Error::TypeError(format!(
+                "function {table} is ambiguous (multiple overloads match; cast an argument to disambiguate)"
+            )));
+        }
+        None => {
+            return Err(Error::UndefinedFunction(format!(
+                "function {table} does not exist for the supplied argument types"
+            )));
+        }
+    };
+    let declared = cand.output_columns();
+    let mut query = super::udf::parse_query_body(&cand.body_sql)?;
+    let names: Vec<Option<String>> = cand.params.iter().map(|p| p.name.clone()).collect();
+    let mut sub = super::udf::ParamSubstituter::new(names, bound, true);
+    sub.query(&mut query);
+    sub.finish(&cand.name)?;
+    // F2 (table bodies): a volatile constant argument substituted
+    // at more than one site would evaluate per site.
+    for (i, arg) in planned_bound.iter().enumerate() {
+        super::udf::check_volatile_argument(&cand.name, i, arg, sub.refs[i])?;
+    }
+    rewrite_tvf_query(&mut query);
+    let mut inner_ctx = ctx.clone();
+    inner_ctx.view_depth = ctx.view_depth + 1;
+    inner_ctx.udf_depth = ctx.udf_depth + 1;
+    inner_ctx.ctes.clear();
+    inner_ctx.outer.clear();
+    let mut planned = plan_query(engine, &query, &inner_ctx)?;
+    check_table_function_outputs(&planned, &declared, &cand.signature(), false)?;
+    fixup_table_function_outputs(&mut planned, &declared, &cand.signature())?;
+    let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
+    let mut cols = planned.output_columns();
+    for col in &mut cols {
+        col.qualifier = qualifier.clone();
+        col.underlying = Some(table.clone());
+    }
+    apply_column_aliases(&mut cols, &col_aliases)?;
+    Ok(Some((
+        SourcePlan::Derived {
+            query: Box::new(planned),
+            qualifier,
+            column_aliases: col_aliases,
+        },
+        cols,
+    )))
+}
+
+/// Plan a scalar user-defined function used in FROM
+/// (`FROM scal1(41)`): a one-row, one-column derived table whose
+/// column is named after the function (review F10). Built by
+/// planning the synthesized `SELECT <call> AS <name>` query, so
+/// overload resolution, binding checks (F12) and STRICT handling
+/// are exactly the scalar-context ones. Arguments are planned
+/// in the empty derived scope (constants only, like table
+/// functions).
+fn plan_scalar_udf_factor(
+    engine: &crate::Engine,
+    table: &str,
+    args: &sast::TableFunctionArgs,
+    alias: &Option<sast::TableAlias>,
+    ctx: &PlanCtx,
+) -> Result<Option<(SourcePlan, Vec<CombinedColumn>)>> {
+    if ctx.view_depth >= 16 || ctx.udf_depth >= super::udf::MAX_UDF_DEPTH {
+        return type_error(format!(
+            "table function expansion too deep at {table} (recursive function definition?)"
+        ));
+    }
+    let (alias_name, col_aliases): (Option<String>, Vec<String>) = match alias {
+        Some(a) => (
+            Some(norm_ident(&a.name)),
+            a.columns.iter().map(|c| norm_ident(&c.name)).collect(),
+        ),
+        None => (None, Vec::new()),
+    };
+    let args_sql: Vec<String> = args.args.iter().map(|a| a.to_string()).collect();
+    let quoted = super::udf::quote_ident(table);
+    let text = format!("SELECT {quoted}({}) AS {quoted}", args_sql.join(", "));
+    let mut query = super::udf::parse_query_body(&text)?;
+    let mut stmt = sast::Statement::Query(Box::new(query.clone()));
+    super::pg_compat::rewrite_generate_series(&mut stmt);
+    if let sast::Statement::Query(q) = stmt {
+        query = *q;
+    }
+    let mut inner_ctx = ctx.clone();
+    inner_ctx.view_depth = ctx.view_depth + 1;
+    inner_ctx.udf_depth = ctx.udf_depth + 1;
+    inner_ctx.ctes.clear();
+    inner_ctx.outer.clear();
+    let planned = plan_query(engine, &query, &inner_ctx)?;
+    let qualifier = alias_name.clone().unwrap_or_else(|| table.to_string());
+    let mut cols = planned.output_columns();
+    for col in &mut cols {
+        col.qualifier = qualifier.clone();
+        col.underlying = Some(table.to_string());
+    }
+    apply_column_aliases(&mut cols, &col_aliases)?;
+    Ok(Some((
+        SourcePlan::Derived {
+            query: Box::new(planned),
+            qualifier,
+            column_aliases: col_aliases,
+        },
+        cols,
+    )))
+}
+
+/// Rewrite `generate_series`/`unnest` table factors in a parsed
+/// query via the statement-level TVF rewrite (review F10), so
+/// table-function bodies plan exactly like the same query written
+/// inline (body validation calls `plan_query` directly and would
+/// otherwise miss the rewrite).
+fn rewrite_tvf_query(query: &mut sast::Query) {
+    let mut stmt = sast::Statement::Query(Box::new(query.clone()));
+    super::pg_compat::rewrite_generate_series(&mut stmt);
+    if let sast::Statement::Query(q) = stmt {
+        *query = *q;
+    }
+}
+
 /// Plan one table factor (base table, CTE reference, derived table or
 /// parenthesised join) into a source node plus its output schema.
 /// Plan a generated SELECT (used by PIVOT/UNPIVOT lowering). The SQL is
@@ -6276,6 +7343,15 @@ fn plan_table_factor(
             ..
         } => {
             if args.is_some() {
+                if let Some(r) = plan_udf_table_factor(
+                    engine,
+                    name,
+                    args.as_ref().expect("checked is_some"),
+                    alias,
+                    ctx,
+                )? {
+                    return Ok(r);
+                }
                 return unsupported("table-valued functions in FROM");
             }
             // A TABLESAMPLE modifier on a base table used to be silently
@@ -7152,10 +8228,21 @@ fn plan_from_clause(
         ));
     }
     // Legacy fast path: one plain base table, no joins, not a CTE.
+    // A table-function call (`name(args)`, registered or not) and a
+    // registered set-returning UDF name must take the general path
+    // below: the fast path only accepts `SourcePlan::Table`.
     if from.len() == 1 && from[0].joins.is_empty() {
-        if let sast::TableFactor::Table { name, .. } = &from[0].relation {
+        if let sast::TableFactor::Table { name, args, .. } = &from[0].relation {
             let table = object_name_last(name)?;
-            if ctx.lookup_cte(&table).is_none() && engine.view_query(&table).is_none() {
+            let has_table_udf = engine
+                .user_functions_named(&table)
+                .iter()
+                .any(|f| !f.is_scalar());
+            if args.is_none()
+                && !has_table_udf
+                && ctx.lookup_cte(&table).is_none()
+                && engine.view_query(&table).is_none()
+            {
                 let (source, cols) = plan_table_factor(engine, &from[0].relation, ctx)?;
                 match source {
                     SourcePlan::Table { name: tname, .. } => {
@@ -10947,6 +12034,17 @@ impl<'a> ExprPlanner<'a> {
             return unsupported("parametric function parameters");
         }
         let name = object_name_last(&f.name)?;
+        // Schema qualifier (review F4): `pg_catalog.fn(…)` always
+        // resolves to the builtin, never a user function;
+        // `public.fn(…)` is the user schema; any other qualifier
+        // names a schema that does not exist here instead of
+        // silently stripping it and calling the public/builtin
+        // function.
+        let qualifier = object_name_qualifier(&f.name)?;
+        let pg_catalog_qualified = qualifier.iter().map(|s| s.as_str()).eq(["pg_catalog"]);
+        if !pg_catalog_qualified {
+            check_function_schema(&qualifier)?;
+        }
         let (arg_asts, duplicate_treatment, agg_order) = match &f.args {
             sast::FunctionArguments::None => (Vec::new(), None, Vec::new()),
             sast::FunctionArguments::Subquery(_) => {
@@ -11070,6 +12168,12 @@ impl<'a> ExprPlanner<'a> {
         if distinct {
             return unsupported(format!("DISTINCT in scalar function {name}"));
         }
+        // `pg_catalog.…` calls are always builtins (review F4).
+        if !pg_catalog_qualified {
+            if let Some(expr) = self.plan_udf_call(&name, &arg_asts, allow_agg)? {
+                return Ok(expr);
+            }
+        }
         if name == "current_timestamp" {
             return Ok(Expr::Function {
                 name: "now".to_string(),
@@ -11078,6 +12182,311 @@ impl<'a> ExprPlanner<'a> {
             });
         }
         self.plan_scalar_function(&name, &arg_asts, allow_agg)
+    }
+
+    /// Inline a scalar user-defined function call (see
+    /// `super::udf`): bind arguments (positional, named, or
+    /// defaults) to the best-matching overload, coerce them to
+    /// the declared parameter types, plan the body over the
+    /// parameter columns, and substitute the argument
+    /// expressions for the parameter references. Returns
+    /// `Ok(None)` when no overload is registered under `name`
+    /// (the caller falls through to built-ins); a registered
+    /// name whose overloads cannot resolve is an error, never a
+    /// silent fall-through to a built-in.
+    fn plan_udf_call(
+        &mut self,
+        name: &str,
+        arg_asts: &[sast::FunctionArg],
+        allow_agg: bool,
+    ) -> Result<Option<Expr>> {
+        let overloads = self.engine.user_functions_named(name);
+        if overloads.is_empty() {
+            return Ok(None);
+        }
+        let candidates: Vec<super::udf::UserFunction> =
+            overloads.into_iter().filter(|f| f.is_scalar()).collect();
+        if candidates.is_empty() {
+            return Err(Error::TypeError(format!(
+                "function {name} returns a set/composite type and cannot be called as a scalar \
+                 function (call it in FROM instead)"
+            )));
+        }
+        if self.ctx.udf_depth >= super::udf::MAX_UDF_DEPTH {
+            return Err(Error::TypeError(format!(
+                "user-defined function expansion too deep at {name} \
+                 (recursive function definition?)"
+            )));
+        }
+        let mut raw: Vec<(Option<String>, AstExpr)> = Vec::with_capacity(arg_asts.len());
+        for arg in arg_asts {
+            match arg {
+                sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                    raw.push((None, e.clone()));
+                }
+                sast::FunctionArg::Named {
+                    name: pname,
+                    arg: sast::FunctionArgExpr::Expr(e),
+                    ..
+                } => {
+                    raw.push((Some(norm_ident(pname)), e.clone()));
+                }
+                _ => return unsupported(format!("arguments of function {name}")),
+            }
+        }
+        check_binding_syntax(name, &raw)?;
+        for (pname, _) in &raw {
+            if let Some(n) = pname {
+                let known = candidates.iter().any(|c| {
+                    c.params
+                        .iter()
+                        .any(|p| p.name.as_deref() == Some(n.as_str()))
+                });
+                if !known {
+                    return Err(Error::TypeError(format!(
+                        "function {name} has no parameter named {n:?}"
+                    )));
+                }
+            }
+        }
+        let mut best: Option<(super::udf::MatchScore, super::udf::UserFunction, Vec<Expr>)> = None;
+        let mut best_tie = false;
+        for cand in &candidates {
+            let mut slots: Vec<Option<AstExpr>> = vec![None; cand.params.len()];
+            let mut positional = 0usize;
+            let mut viable = true;
+            for (pname, ast) in &raw {
+                let slot = match pname {
+                    Some(n) => {
+                        match cand
+                            .params
+                            .iter()
+                            .position(|p| p.name.as_deref() == Some(n.as_str()))
+                        {
+                            Some(s) => s,
+                            None => {
+                                viable = false;
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        let s = positional;
+                        positional += 1;
+                        s
+                    }
+                };
+                if slot >= slots.len() || slots[slot].is_some() {
+                    viable = false;
+                    break;
+                }
+                slots[slot] = Some(ast.clone());
+            }
+            if !viable
+                || slots
+                    .iter()
+                    .zip(cand.params.iter())
+                    .any(|(s, p)| s.is_none() && p.default_sql.is_none())
+            {
+                continue;
+            }
+            let mut planned_args: Vec<Expr> = Vec::with_capacity(slots.len());
+            // F7: implicit-cast-only resolution with widening
+            // distance + preferred-type tie-break (see
+            // `udf::match_score`). DEFAULT expressions were
+            // already validated assignment-castable at CREATE, so
+            // they keep the old castable viability at the widening
+            // tier instead of poisoning resolution.
+            let mut score = (0usize, 0usize, 0usize);
+            for (slot, p) in slots.into_iter().zip(cand.params.iter()) {
+                let from_default = slot.is_none();
+                let expr = match slot {
+                    Some(ast) => self.plan(&ast, allow_agg)?,
+                    None => {
+                        let def_ast = super::udf::parse_expr_text(
+                            p.default_sql.as_deref().expect("checked"),
+                        )?;
+                        plan_expr_over_columns(self.engine, self.ctx, &[], &def_ast)?
+                    }
+                };
+                let aty = expr.ty();
+                let arg_score = if from_default {
+                    if aty == p.ty {
+                        Some((0usize, 0usize, 0usize))
+                    } else if aty == SqlType::Null {
+                        Some((1, 0, 0))
+                    } else if super::udf::castable(aty, p.ty) {
+                        Some((2, 0, 0))
+                    } else {
+                        None
+                    }
+                } else {
+                    super::udf::match_score(aty, p.ty, super::udf::is_text_literal(&expr))
+                };
+                match arg_score {
+                    Some((a, b, c)) => {
+                        score.0 += a;
+                        score.1 += b;
+                        score.2 += c;
+                    }
+                    None => {
+                        viable = false;
+                        break;
+                    }
+                }
+                planned_args.push(expr);
+            }
+            if !viable {
+                continue;
+            }
+            match &best {
+                None => {
+                    best = Some((score, cand.clone(), planned_args));
+                    best_tie = false;
+                }
+                Some((bs, _, _)) if score < *bs => {
+                    best = Some((score, cand.clone(), planned_args));
+                    best_tie = false;
+                }
+                Some((bs, _, _)) if score == *bs => {
+                    best_tie = true;
+                }
+                _ => {}
+            }
+        }
+        let (_, cand, mut planned_args) = match best {
+            Some(b) if !best_tie => b,
+            Some(_) => {
+                return Err(Error::TypeError(format!(
+                    "function {name} is ambiguous (multiple overloads match the supplied \
+                     argument types; cast an argument to disambiguate)"
+                )));
+            }
+            None => {
+                return Err(Error::UndefinedFunction(format!(
+                    "function {name} does not exist for the supplied argument types"
+                )));
+            }
+        };
+        // Coerce arguments to the declared parameter types
+        // (text literals are parsed at plan time, as elsewhere).
+        for (expr, p) in planned_args.iter_mut().zip(cand.params.iter()) {
+            if expr.ty() != p.ty {
+                let coerced = coerce_text_literal(expr.clone(), p.ty)?;
+                *expr = if coerced.ty() == p.ty {
+                    coerced
+                } else {
+                    Expr::Cast {
+                        expr: Box::new(coerced),
+                        target: p.ty,
+                    }
+                };
+            }
+        }
+        let ret_ty = match cand.ret {
+            super::udf::UdfReturn::Scalar(t) => t,
+            _ => unreachable!("scalar candidates only"),
+        };
+        let body_ast = super::udf::parse_scalar_body(&cand.body_sql)?;
+        let body_ast = rewrite_scalar_placeholders(&cand, body_ast)?;
+        let columns = udf_param_columns(&cand.params);
+        let body_ctx = udf_body_ctx(self.ctx);
+        let mut aggregates: Vec<AggregateDef> = Vec::new();
+        let mut windows: Vec<WindowDef> = Vec::new();
+        let aliases: HashMap<String, Expr> = HashMap::new();
+        let planned_body = {
+            let mut bp = ExprPlanner {
+                depth: 0,
+                columns: &columns,
+                engine: self.engine,
+                ctx: &body_ctx,
+                aliases: &aliases,
+                alias_mode: false,
+                aggregates: &mut aggregates,
+                windows: &mut windows,
+                allow_window: false,
+                named_windows: &[],
+            };
+            bp.plan(&body_ast, false)?
+        };
+        if !aggregates.is_empty() || !windows.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "function {} body contains an aggregate or window function",
+                cand.signature()
+            )));
+        }
+        // F2: inlining clones each argument at every parameter
+        // reference (the STRICT guard clones it once more), so a
+        // volatile argument (random(), gen_random_uuid(), ...)
+        // bound to a multi-use parameter would be evaluated
+        // multiple times where PostgreSQL evaluates it once.
+        // Refuse with a clear error instead of answering wrongly.
+        // This covers supplied arguments and DEFAULTs alike
+        // (defaults also fail at CREATE, above).
+        let refs = super::udf::count_param_refs(&planned_body, cand.params.len());
+        for (i, arg) in planned_args.iter().enumerate() {
+            let evals = refs[i] + usize::from(cand.strict);
+            super::udf::check_volatile_argument(&cand.name, i, arg, evals)?;
+        }
+        let substituted = super::udf::substitute_param_columns(planned_body, &planned_args)?;
+        // F9: the cap must bound the *expanded* tree, not the body
+        // with leaf parameters — a doubling chain called with a
+        // large argument otherwise expands without limit (each
+        // parameter reference clones the whole argument subtree,
+        // and the STRICT guard clones it once more).
+        {
+            let mut expanded = super::udf::count_planned_nodes(&substituted);
+            if cand.strict {
+                for arg in &planned_args {
+                    expanded += super::udf::count_planned_nodes(arg) + 2;
+                }
+            }
+            if expanded > super::udf::MAX_UDF_EXPANSION_NODES {
+                return Err(Error::TypeError(
+                    "expression exceeds the maximum size after user-defined function expansion"
+                        .to_string(),
+                ));
+            }
+        }
+        let result = if substituted.ty() == ret_ty {
+            substituted
+        } else {
+            Expr::Cast {
+                expr: Box::new(substituted),
+                target: ret_ty,
+            }
+        };
+        if cand.strict && !planned_args.is_empty() {
+            // STRICT: NULL on any argument yields NULL without
+            // evaluating the body (arguments are pure expressions,
+            // so duplicating them in the guard is semantics-equal).
+            let mut cond: Option<Expr> = None;
+            for arg in &planned_args {
+                let not_null = Expr::IsNull {
+                    expr: Box::new(arg.clone()),
+                    negated: true,
+                };
+                cond = Some(match cond {
+                    None => not_null,
+                    Some(prev) => Expr::Binary {
+                        op: BinaryOp::And,
+                        left: Box::new(prev),
+                        right: Box::new(not_null),
+                        ty: SqlType::Bool,
+                    },
+                });
+            }
+            return Ok(Some(Expr::Case {
+                operand: None,
+                whens: vec![(cond.expect("non-empty args"), result)],
+                else_result: Some(Box::new(Expr::Cast {
+                    expr: Box::new(Expr::Literal(Value::Null)),
+                    target: ret_ty,
+                })),
+                ty: ret_ty,
+            }));
+        }
+        Ok(Some(result))
     }
 
     fn register_window(&mut self, def: WindowDef) -> Expr {
