@@ -49,6 +49,11 @@ pub(crate) const MAX_UDF_BODY_NODES: usize = 1024;
 pub(crate) const MAX_UDF_EXPANSION_NODES: usize = 8192;
 /// Maximum function-body bytes (mirrors the view-query cap).
 pub(crate) const MAX_UDF_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum declared parameters per function (review N2): CREATE
+/// refuses above this cleanly, so every creatable function stays
+/// droppable (the replication DROP signature is capped at 1 MiB,
+/// far beyond what 100 parameters render to).
+pub(crate) const MAX_UDF_PARAMS: usize = 100;
 
 /// One declared function parameter.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +77,28 @@ pub enum UdfReturn {
     SetOf(SqlType),
     /// `RETURNS TABLE(<col> <type>, ...)` (composite output).
     Table(Vec<(String, SqlType)>),
+}
+
+impl UdfReturn {
+    /// Whether two return shapes are the same identity (review
+    /// N6): numeric typmods collapse, so `NUMERIC(10,2)` and
+    /// `NUMERIC` do not count as a return-type change for
+    /// `OR REPLACE` (the typmod itself still applies rounding).
+    pub fn same_identity(&self, other: &UdfReturn) -> bool {
+        match (self, other) {
+            (UdfReturn::Scalar(a), UdfReturn::Scalar(b))
+            | (UdfReturn::SetOf(a), UdfReturn::SetOf(b)) => {
+                identity_type_name(*a) == identity_type_name(*b)
+            }
+            (UdfReturn::Table(a), UdfReturn::Table(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|((an, at), (bn, bt))| {
+                        an == bn && identity_type_name(*at) == identity_type_name(*bt)
+                    })
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A stored user-defined function definition.
@@ -116,10 +143,13 @@ impl UserFunction {
 
     /// Type-only signature (`bigint,double`) used as the drop
     /// target identity in replication records and file names.
+    /// Numeric typmods are excluded (review N6): in PostgreSQL a
+    /// typmod is not part of a function's identity, so
+    /// `numeric(10,2)` and `numeric` are the same overload.
     pub fn signature_types(&self) -> String {
         self.arg_types()
             .iter()
-            .map(|t| sql_type_name(*t))
+            .map(|t| identity_type_name(*t))
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -197,6 +227,18 @@ impl UserFunction {
     /// pre-fix behaviour bricked disk-backed nodes at open).
     pub fn from_ast(cf: &sast::CreateFunction) -> Result<(Self, bool)> {
         let (func, or_replace) = Self::from_ast_unchecked(cf)?;
+        // Review N2: CREATE refuses oversized parameter lists
+        // cleanly here (the checked entry point). The load path
+        // ([`parse_definition`]) deliberately bypasses this cap
+        // so a pre-existing oversized definition stays loaded —
+        // and therefore droppable — instead of vanishing.
+        if func.params.len() > MAX_UDF_PARAMS {
+            return Err(type_error(format!(
+                "function {} has {} parameters, exceeding the maximum of {MAX_UDF_PARAMS} parameters",
+                func.name,
+                func.params.len()
+            )));
+        }
         func.check_roundtrip()?;
         Ok((func, or_replace))
     }
@@ -326,7 +368,6 @@ impl UserFunction {
                 });
             }
         }
-
         let ret = match &cf.return_type {
             None => {
                 return Err(type_error(format!(
@@ -497,6 +538,19 @@ fn extract_body_text(expr: &sast::Expr) -> Option<String> {
     }
 }
 
+/// Identity type name for overload matching (review N6): numeric
+/// typmods collapse to bare `numeric`, so typmod twins are the
+/// same function identity everywhere (CREATE duplicate check,
+/// OR REPLACE lookup, DROP lookup, persistence file names). The
+/// declared typmod itself is kept on the stored parameter (and
+/// still applies rounding at call time).
+pub fn identity_type_name(ty: SqlType) -> String {
+    match ty {
+        SqlType::Numeric(_) => "numeric".to_string(),
+        other => sql_type_name(other),
+    }
+}
+
 /// Stable SQL type name for a [`SqlType`] (used in signatures,
 /// rendered definitions and the `pg_proc` hook).
 pub fn sql_type_name(ty: SqlType) -> String {
@@ -613,14 +667,28 @@ pub fn castable(from: SqlType, to: SqlType) -> bool {
         && (to.is_numeric()
             || matches!(
                 to,
-                SqlType::Bool | SqlType::Timestamp | SqlType::Date | SqlType::Uuid
+                SqlType::Bool
+                    | SqlType::Timestamp
+                    | SqlType::Date
+                    | SqlType::Uuid
+                    | SqlType::Time
+                    | SqlType::TimestampTz
+                    | SqlType::Interval
+                    | SqlType::Json
+                    | SqlType::Jsonb
             ))
     {
         return true;
     }
     if matches!(
         (from, to),
-        (SqlType::Timestamp, SqlType::Date) | (SqlType::Date, SqlType::Timestamp)
+        (SqlType::Timestamp, SqlType::Date)
+            | (SqlType::Date, SqlType::Timestamp)
+            | (SqlType::Timestamp, SqlType::TimestampTz)
+            | (SqlType::TimestampTz, SqlType::Timestamp)
+            | (SqlType::Date, SqlType::TimestampTz)
+            | (SqlType::TimestampTz, SqlType::Date)
+            | (SqlType::TimestampTz, SqlType::Time)
     ) {
         return true;
     }
@@ -670,6 +738,10 @@ pub fn implicit_widening(from: SqlType, to: SqlType) -> Option<usize> {
         (SqlType::Numeric(_), SqlType::Float) => Some(1),
         (SqlType::Numeric(_), SqlType::Real) => Some(2),
         (SqlType::Date, SqlType::Timestamp) => Some(1),
+        (SqlType::Timestamp, SqlType::Date) => Some(1),
+        // PostgreSQL implicit casts into timestamptz (review N4).
+        (SqlType::Date, SqlType::TimestampTz) => Some(1),
+        (SqlType::Timestamp, SqlType::TimestampTz) => Some(1),
         _ => None,
     }
 }
@@ -1036,10 +1108,17 @@ impl ParamSubstituter {
     }
 
     fn name_index(&self, ident: &sast::Ident) -> Option<usize> {
-        if !self.by_name || ident.quote_style.is_some() {
+        if !self.by_name {
             return None;
         }
-        let wanted = ident.value.to_ascii_lowercase();
+        // Review N7: quoted identifiers match the stored parameter
+        // name verbatim (norm_ident keeps quoted spelling, folds
+        // unquoted to lowercase); unquoted fold as before.
+        let wanted = if ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_ascii_lowercase()
+        };
         self.names
             .iter()
             .position(|n| n.as_deref().is_some_and(|p| p == wanted))
@@ -1582,6 +1661,12 @@ fn check_planned_inner(expr: &Expr, allow_columns: bool, count: &mut usize) -> R
             check_planned_inner(left, allow_columns, count)?;
             check_planned_inner(right, allow_columns, count)
         }
+        Expr::StrictNull { args, body, .. } => {
+            for a in args {
+                check_planned_inner(a, allow_columns, count)?;
+            }
+            check_planned_inner(body, allow_columns, count)
+        }
         Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {
             Err(Error::Unsupported(
                 "subqueries are not allowed in a scalar user-defined function body".to_string(),
@@ -1640,6 +1725,10 @@ fn planned_children<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         Expr::IsDistinctFrom { left, right, .. } => {
             out.push(left);
             out.push(right);
+        }
+        Expr::StrictNull { args, body, .. } => {
+            out.extend(args.iter());
+            out.push(body);
         }
         Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {}
     }
@@ -1898,6 +1987,21 @@ fn substitute_inner(expr: Expr, args: &[Expr], count: &mut usize) -> Result<Expr
             right: Box::new(substitute_inner(*right, args, count)?),
             negated,
         },
+        Expr::StrictNull {
+            args: sargs,
+            body,
+            ty,
+        } => {
+            let mut out_args = Vec::with_capacity(sargs.len());
+            for a in sargs {
+                out_args.push(substitute_inner(a, args, count)?);
+            }
+            Expr::StrictNull {
+                args: out_args,
+                body: Box::new(substitute_inner(*body, args, count)?),
+                ty,
+            }
+        }
         Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {
             return Err(Error::Unsupported(
                 "subqueries are not allowed in a scalar user-defined function body".to_string(),
@@ -1997,11 +2101,11 @@ impl crate::Engine {
         name: &str,
         arg_types: &[SqlType],
     ) -> Option<UserFunction> {
-        let wanted: Vec<String> = arg_types.iter().map(|t| sql_type_name(*t)).collect();
+        let wanted: Vec<String> = arg_types.iter().map(|t| identity_type_name(*t)).collect();
         self.user_functions_named(name).into_iter().find(|f| {
             f.arg_types()
                 .iter()
-                .map(|t| sql_type_name(*t))
+                .map(|t| identity_type_name(*t))
                 .collect::<Vec<_>>()
                 == wanted
         })
@@ -2123,7 +2227,7 @@ impl crate::Engine {
     /// Remove the overload with exactly these argument types.
     /// Returns whether it existed.
     pub(crate) fn remove_user_function(&self, name: &str, arg_types: &[SqlType]) -> bool {
-        let wanted: Vec<String> = arg_types.iter().map(|t| sql_type_name(*t)).collect();
+        let wanted: Vec<String> = arg_types.iter().map(|t| identity_type_name(*t)).collect();
         let mut removed: Option<UserFunction> = None;
         {
             let mut functions = self.functions.write().unwrap_or_else(|p| p.into_inner());
@@ -2132,7 +2236,7 @@ impl crate::Engine {
                     let hit = f
                         .arg_types()
                         .iter()
-                        .map(|t| sql_type_name(*t))
+                        .map(|t| identity_type_name(*t))
                         .collect::<Vec<_>>()
                         == wanted;
                     if hit {
@@ -2526,6 +2630,11 @@ impl<'e> DepCollector<'e> {
                 }
             }
         }
+        if let Some(fetch) = &q.fetch {
+            if let Some(quantity) = &fetch.quantity {
+                self.expr(quantity, &scope);
+            }
+        }
     }
 
     fn set_expr(&mut self, body: &sast::SetExpr, scope: &mut DepScope) {
@@ -2560,6 +2669,11 @@ impl<'e> DepCollector<'e> {
                 sast::SelectItem::ExprWithAlias { expr, .. } => self.expr(expr, scope),
                 sast::SelectItem::ExprWithAliases { expr, .. } => self.expr(expr, scope),
                 _ => {}
+            }
+        }
+        if let Some(sast::Distinct::On(exprs)) = &select.distinct {
+            for e in exprs {
+                self.expr(e, scope);
             }
         }
         for lv in &select.lateral_views {
@@ -2599,15 +2713,44 @@ impl<'e> DepCollector<'e> {
         scope.truncate(base_len);
     }
 
+    fn join_constraint(&mut self, c: &sast::JoinConstraint, scope: &DepScope) {
+        if let sast::JoinConstraint::On(e) = c {
+            self.expr(e, scope);
+        }
+    }
+
     fn table_with_joins(&mut self, twj: &sast::TableWithJoins, scope: &mut DepScope) {
         self.table_factor(&twj.relation, scope);
         for join in &twj.joins {
             self.table_factor(&join.relation, scope);
-            if let sast::JoinOperator::AsOf {
-                match_condition, ..
-            } = &join.join_operator
-            {
-                self.expr(match_condition, scope);
+            // Review N1: every join constraint expression counts
+            // (ON … in all join kinds, ASOF match condition).
+            match &join.join_operator {
+                sast::JoinOperator::AsOf {
+                    match_condition,
+                    constraint,
+                } => {
+                    self.expr(match_condition, scope);
+                    self.join_constraint(constraint, scope);
+                }
+                sast::JoinOperator::Inner(c)
+                | sast::JoinOperator::Join(c)
+                | sast::JoinOperator::Left(c)
+                | sast::JoinOperator::LeftOuter(c)
+                | sast::JoinOperator::Right(c)
+                | sast::JoinOperator::RightOuter(c)
+                | sast::JoinOperator::FullOuter(c)
+                | sast::JoinOperator::CrossJoin(c)
+                | sast::JoinOperator::Semi(c)
+                | sast::JoinOperator::LeftSemi(c)
+                | sast::JoinOperator::RightSemi(c)
+                | sast::JoinOperator::Anti(c)
+                | sast::JoinOperator::LeftAnti(c)
+                | sast::JoinOperator::RightAnti(c)
+                | sast::JoinOperator::StraightJoin(c) => {
+                    self.join_constraint(c, scope);
+                }
+                _ => {}
             }
         }
     }
@@ -2668,6 +2811,17 @@ impl<'e> DepCollector<'e> {
         for ob in &spec.order_by {
             self.expr(&ob.expr, scope);
         }
+        if let Some(frame) = &spec.window_frame {
+            for bound in [Some(&frame.start_bound), frame.end_bound.as_ref()] {
+                match bound {
+                    Some(sast::WindowFrameBound::Preceding(Some(e)))
+                    | Some(sast::WindowFrameBound::Following(Some(e))) => {
+                        self.expr(e, scope);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     fn function_arguments(
@@ -2681,6 +2835,28 @@ impl<'e> DepCollector<'e> {
                 self.record(name, &list.args, scope);
                 for arg in &list.args {
                     self.function_arg(arg, scope);
+                }
+                // Review N1: aggregate argument clauses
+                // (`array_agg(x ORDER BY depf(x))`, `... FILTER`
+                // handled by the caller, `WITHIN GROUP`, overflow
+                // filler, HAVING MAX/MIN bounds) are expression
+                // positions too.
+                for clause in &list.clauses {
+                    use sast::FunctionArgumentClause as C;
+                    match clause {
+                        C::Where(e) | C::Limit(e) => self.expr(e, scope),
+                        C::OrderBy(obs) => {
+                            for ob in obs {
+                                self.expr(&ob.expr, scope);
+                            }
+                        }
+                        C::OnOverflow(sast::ListAggOnOverflow::Truncate {
+                            filler: Some(e),
+                            ..
+                        }) => self.expr(e, scope),
+                        C::Having(bound) => self.expr(&bound.1, scope),
+                        _ => {}
+                    }
                 }
             }
             sast::FunctionArguments::Subquery(q) => self.query(q, scope),
@@ -2845,7 +3021,15 @@ impl<'e> DepCollector<'e> {
                     self.expr(for_e, scope);
                 }
             }
-            _ => {}
+            // Review N1: any expression form not enumerated above
+            // still contributes its child expressions (JSON access,
+            // operators, …), so no call site can hide in an
+            // unhandled AST shape.
+            other => {
+                for child in super::pg_compat::expr_children_read(other) {
+                    self.expr(child, scope);
+                }
+            }
         }
     }
 }

@@ -295,6 +295,13 @@ fn parse_option_value_word(cur: &mut SpecCursor<'_>) -> Option<String> {
     if cur.peek() == Some(b'=') {
         cur.pos += 1;
     }
+    cur.skip_ws();
+    // PostgreSQL permits a quoted string literal for option values, and
+    // asyncpg's COPY emits `FORMAT 'csv'`. Accept both that spelling and
+    // the bare `FORMAT csv` form.
+    if cur.peek() == Some(b'\'') {
+        return cur.string_literal();
+    }
     cur.word()
 }
 
@@ -958,6 +965,9 @@ pub(crate) struct BinaryParser {
     buffer: Vec<u8>,
     header_parsed: bool,
     finished: bool,
+    /// 0xFF bytes of PostgreSQL's optional 4-byte (-1) file trailer
+    /// consumed after the 2-byte row terminator, across chunks.
+    trailer_bytes: u8,
 }
 
 impl CopyInState {
@@ -995,6 +1005,7 @@ impl CopyInState {
                 buffer: Vec::new(),
                 header_parsed: false,
                 finished: false,
+                trailer_bytes: 0,
             }),
         };
         Ok(CopyInState {
@@ -1871,6 +1882,13 @@ impl CsvParser {
 
 const BINARY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\x00";
 
+/// Typmod sentinel marking a COPY-out `Symbol` column that actually
+/// carries INTERVAL results (`copy_out_column_defs`): binary COPY
+/// encodes those in PostgreSQL's 16-byte interval form
+/// (`time_us` i64 BE, days i32 BE, months i32 BE); text formats keep
+/// the PostgreSQL interval text.
+pub(crate) const OUT_INTERVAL_TYPMOD: i32 = -1186;
+
 fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar<'a>, ErrorInfo> {
     match def.ty {
         ColumnType::Bool => {
@@ -1954,6 +1972,16 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
             Ok(RawScalar::Float(v))
         }
         ColumnType::Timestamp => {
+            // Binary DATE is PostgreSQL's signed 4-byte day count
+            // (days since 2000-01-01); accept it for DATE columns
+            // (the legacy 8-byte µs form stays accepted too).
+            if def.is_date() && bytes.len() == 4 {
+                let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let ns = crate::sql::value::pg_days_to_date_ns(days).map_err(|_| {
+                    data_err(format!("date out of range for column {:?}", def.name))
+                })?;
+                return Ok(RawScalar::Timestamp(ns));
+            }
             if bytes.len() != 8 {
                 return Err(data_err(format!(
                     "invalid binary timestamp for column {:?}",
@@ -2006,7 +2034,12 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
 impl BinaryParser {
     fn feed(&mut self, data: &[u8], state: &mut CopyInState) -> Result<(), ErrorInfo> {
         if self.finished {
-            return if data.is_empty() {
+            // PostgreSQL appends a 4-byte -1 file trailer after the
+            // 2-byte row terminator; accept it (possibly split across
+            // CopyData messages), but nothing beyond it.
+            let total = self.trailer_bytes as usize + data.len();
+            return if total <= 4 && data.iter().all(|&b| b == 0xFF) {
+                self.trailer_bytes = total as u8;
                 Ok(())
             } else {
                 Err(after_eof_err())
@@ -2073,12 +2106,15 @@ impl BinaryParser {
             let nfields = i16::from_be_bytes([self.buffer[pos], self.buffer[pos + 1]]);
             if nfields == -1 {
                 self.finished = true;
-                // Anything buffered past the trailer (e.g. a whole
-                // second header+rows+trailer in one CopyData) is
-                // data after EOF — never silent data loss.
-                let extra = self.buffer.len() > pos + 2;
+                // PostgreSQL's optional 4-byte -1 file trailer may
+                // follow in this same chunk; anything past it (e.g. a
+                // whole second header+rows+trailer in one CopyData)
+                // is data after EOF — never silent data loss.
+                let extra = &self.buffer[pos + 2..];
+                let ok = extra.len() <= 4 && extra.iter().all(|&b| b == 0xFF);
+                self.trailer_bytes = extra.len() as u8;
                 self.buffer.clear();
-                return if extra { Err(after_eof_err()) } else { Ok(()) };
+                return if ok { Ok(()) } else { Err(after_eof_err()) };
             }
             if nfields < 0 {
                 self.buffer.drain(..pos);
@@ -2282,6 +2318,15 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
             // rather than a bogus 8-byte timestamp of zero.
             if let Value::Date(ns) = value {
                 out.extend_from_slice(&crate::sql::value::date_to_pg_days(*ns).to_be_bytes());
+            } else if def.is_date() {
+                // A DATE storage column whose value arrives as a
+                // plain timestamp still encodes as the 4-byte day
+                // count, exactly like the Value::Date case above.
+                let ns = match value {
+                    Value::Timestamp(ns) | Value::TimestampTz(ns) => *ns,
+                    _ => 0,
+                };
+                out.extend_from_slice(&crate::sql::value::date_to_pg_days(ns).to_be_bytes());
             } else if def.is_time() {
                 // COPY binary TIME: microseconds since midnight.
                 let us = match value {
@@ -2302,6 +2347,18 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
             }
         }
         ColumnType::Symbol => {
+            if def.typmod == OUT_INTERVAL_TYPMOD {
+                if let Value::Interval(iv) = value {
+                    // PostgreSQL binary interval: time (µs) i64 BE,
+                    // then days i32 BE, then months i32 BE.
+                    out.extend_from_slice(&(iv.ns.div_euclid(1_000)).to_be_bytes());
+                    out.extend_from_slice(&(iv.days as i32).to_be_bytes());
+                    out.extend_from_slice(&(iv.months as i32).to_be_bytes());
+                    let len = (out.len() - start - 4) as i32;
+                    out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+                    return;
+                }
+            }
             if let Some(text) = value.to_text() {
                 out.extend_from_slice(text.as_bytes());
             }
@@ -2498,14 +2555,28 @@ fn encode_field_binary_rs(out: &mut Vec<u8>, def: &ColumnDef, col: &crate::Resul
             match v.get(i).copied().flatten() {
                 None => out.extend_from_slice(&(-1i32).to_be_bytes()),
                 Some(ns) => {
-                    let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
-                    out.extend_from_slice(&8i32.to_be_bytes());
-                    out.extend_from_slice(&us.to_be_bytes());
+                    if def.is_date() {
+                        // Binary DATE: 4-byte day count.
+                        out.extend_from_slice(&4i32.to_be_bytes());
+                        out.extend_from_slice(
+                            &crate::sql::value::date_to_pg_days(ns).to_be_bytes(),
+                        );
+                    } else if def.is_time() {
+                        // Binary TIME: µs since midnight, no epoch shift.
+                        out.extend_from_slice(&8i32.to_be_bytes());
+                        out.extend_from_slice(&(ns.div_euclid(1_000)).to_be_bytes());
+                    } else {
+                        let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
+                        out.extend_from_slice(&8i32.to_be_bytes());
+                        out.extend_from_slice(&us.to_be_bytes());
+                    }
                 }
             }
             return;
         }
-        (ColumnType::Symbol, RC::Text(_) | RC::Symbol { .. }) => {
+        (ColumnType::Symbol, RC::Text(_) | RC::Symbol { .. })
+            if def.typmod != OUT_INTERVAL_TYPMOD =>
+        {
             match col.as_text_at(i) {
                 Some(Some(s)) => {
                     out.extend_from_slice(&(s.len() as i32).to_be_bytes());
@@ -2589,6 +2660,199 @@ pub(crate) fn encode_copy_out_rs(
     encode_copy_out_rs_precision(spec, defs, rs, cancel, 6)
 }
 
+/// `fmt::Write` sink that appends straight into a byte buffer. Lets the
+/// shortest-round-trip float and calendar timestamp formatters write into
+/// the CopyData buffer without allocating a `String` per cell.
+struct BytesWriter<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for BytesWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn push_char_bytes(out: &mut Vec<u8>, c: char) {
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+}
+
+/// Byte-buffer twin of [`escape_text_value`] (same escaping rules).
+fn escape_text_bytes(out: &mut Vec<u8>, text: &str, delim: char) {
+    for c in text.chars() {
+        match c {
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            c if c == delim => {
+                out.push(b'\\');
+                push_char_bytes(out, c);
+            }
+            c => push_char_bytes(out, c),
+        }
+    }
+}
+
+fn write_null_or_i64(out: &mut Vec<u8>, spec: &CopySpec, v: Option<i64>) {
+    use std::fmt::Write as _;
+    match v {
+        Some(n) => {
+            let mut w = BytesWriter(out);
+            let _ = write!(w, "{n}");
+        }
+        None => out.extend_from_slice(spec.null_str.as_bytes()),
+    }
+}
+
+/// Write one text-format cell into `out`, byte-identical to
+/// `cell_text_rs_precision` + `escape_text_value` but with no per-cell
+/// `String` allocation for numbers and timestamps.
+fn write_text_cell_bytes(
+    out: &mut Vec<u8>,
+    spec: &CopySpec,
+    col: &crate::ResultColumn,
+    i: usize,
+    digits: usize,
+) {
+    use crate::ResultColumn as RC;
+    use std::fmt::Write as _;
+    let delim = spec.delimiter.chars().next().unwrap_or('\t');
+    let null = |out: &mut Vec<u8>| out.extend_from_slice(spec.null_str.as_bytes());
+    match col {
+        RC::Bool(v) => match v.get(i) {
+            Some(Some(b)) => out.extend_from_slice(if *b { b"t" } else { b"f" }),
+            _ => null(out),
+        },
+        RC::Short(v) => write_null_or_i64(out, spec, v.get(i).and_then(|o| o.map(i64::from))),
+        RC::Int(v) => write_null_or_i64(out, spec, v.get(i).and_then(|o| o.map(i64::from))),
+        RC::Long(v) => write_null_or_i64(out, spec, v.get(i).copied().flatten()),
+        RC::Real(v) => match v.get(i).copied().flatten() {
+            Some(x) => {
+                let mut w = BytesWriter(out);
+                let _ = crate::sql::value::write_real(x, &mut w);
+            }
+            None => null(out),
+        },
+        RC::Float(v) => match v.get(i).copied().flatten() {
+            // `Value::to_text` maps a NaN float to NULL; keep that exact
+            // behaviour (the reference `cell_text_rs_precision` routes
+            // f64 through `to_text`), unlike `format_float` which spells
+            // NaN out. `real` (f32) is special-cased there and does print
+            // "NaN", so the Real arm above stays as-is.
+            Some(x) if x.is_nan() => null(out),
+            Some(x) => {
+                let mut w = BytesWriter(out);
+                let _ = crate::sql::value::write_float(x, &mut w);
+            }
+            None => null(out),
+        },
+        RC::Timestamp(v) => match v.get(i).copied().flatten() {
+            Some(ns) => {
+                let mut w = BytesWriter(out);
+                let _ = crate::sql::value::write_timestamp_ns_precision(ns, digits, &mut w);
+            }
+            None => null(out),
+        },
+        RC::Date(v) => match v.get(i).copied().flatten() {
+            Some(ns) => {
+                let mut w = BytesWriter(out);
+                let _ = write!(w, "{}", crate::sql::value::format_date_ns(ns));
+            }
+            None => null(out),
+        },
+        RC::Text(_) | RC::Symbol { .. } => match col.as_text_at(i) {
+            Some(Some(s)) => escape_text_bytes(out, s, delim),
+            _ => null(out),
+        },
+        // Rare kinds (NUMERIC/UUID) keep the original allocating route;
+        // they are formatted identically and never appear in the hot
+        // bulk-export shapes.
+        _ => match cell_text_rs_precision(col, i, digits) {
+            Some(text) => {
+                let text: &str = &text;
+                escape_text_bytes(out, text, delim);
+            }
+            None => null(out),
+        },
+    }
+}
+
+/// Parallel, columnar COPY OUT encoder. Encodes disjoint row ranges on
+/// the rayon pool, one CopyData payload per row (unchanged framing and
+/// row-count tag), and concatenates the groups in scan order so the byte
+/// stream is identical to the serial encoder.
+fn encode_copy_out_rs_bulk(
+    spec: &CopySpec,
+    defs: &[ColumnDef],
+    rs: &crate::ResultSet,
+    cancel: Option<&crate::CancelToken>,
+    digits: usize,
+    prefix: Vec<u8>,
+) -> Result<Vec<Vec<u8>>, crate::Error> {
+    use rayon::prelude::*;
+    const JOB_ROWS: usize = 4096;
+    let nrows = rs.row_count();
+    let jobs: Vec<(usize, usize)> = (0..nrows)
+        .step_by(JOB_ROWS)
+        .map(|s| (s, (s + JOB_ROWS).min(nrows)))
+        .collect();
+    let groups: Vec<std::result::Result<Vec<Vec<u8>>, crate::Error>> = jobs
+        .par_iter()
+        .map(|&(start, end)| {
+            crate::sql::cancel::check_token(cancel)?;
+            let mut rows: Vec<Vec<u8>> = Vec::with_capacity(end - start);
+            for ri in start..end {
+                if (ri - start) & 1023 == 0 {
+                    crate::sql::cancel::check_token(cancel)?;
+                }
+                let mut chunk = Vec::with_capacity(96);
+                match spec.format {
+                    CopyFormat::Binary => {
+                        chunk.extend_from_slice(&(defs.len() as i16).to_be_bytes());
+                        for (ci, def) in defs.iter().enumerate() {
+                            match rs.columns.get(ci) {
+                                Some(col) => encode_field_binary_rs(&mut chunk, def, col, ri),
+                                None => encode_field_binary(&mut chunk, def, &Value::Null),
+                            }
+                        }
+                    }
+                    CopyFormat::Text => {
+                        let delim = spec.delimiter.chars().next().unwrap_or('\t');
+                        for (ci, col) in rs.columns.iter().enumerate() {
+                            if ci > 0 {
+                                push_char_bytes(&mut chunk, delim);
+                            }
+                            write_text_cell_bytes(&mut chunk, spec, col, ri, digits);
+                        }
+                        chunk.push(b'\n');
+                    }
+                    CopyFormat::Csv => {
+                        let mut line = String::with_capacity(96);
+                        encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits);
+                        chunk.extend_from_slice(line.as_bytes());
+                    }
+                }
+                rows.push(chunk);
+            }
+            Ok(rows)
+        })
+        .collect();
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(nrows + 1);
+    for group in groups {
+        chunks.extend(group?);
+    }
+    if !prefix.is_empty() {
+        if chunks.is_empty() {
+            chunks.push(prefix);
+        } else {
+            let mut first = prefix;
+            first.extend_from_slice(&chunks[0]);
+            chunks[0] = first;
+        }
+    }
+    Ok(chunks)
+}
+
 /// [`encode_copy_out_rs`] with an explicit TIMESTAMP text precision.
 pub(crate) fn encode_copy_out_rs_precision(
     spec: &CopySpec,
@@ -2619,6 +2883,11 @@ pub(crate) fn encode_copy_out_rs_precision(
                 prefix.extend_from_slice(line.as_bytes());
             }
         }
+    }
+    // Large finite COPY (e.g. 10M rows) goes through the parallel
+    // columnar encoder; small results keep the original serial loop.
+    if nrows >= 8192 {
+        return encode_copy_out_rs_bulk(spec, defs, rs, cancel, digits, prefix);
     }
     for ri in 0..nrows {
         if ri & 4095 == 0 {
@@ -2870,6 +3139,51 @@ mod tests {
         // STDIN/STDOUT still parse with the new fields defaulted.
         let s = parse_copy_spec("COPY t FROM STDIN").expect("stdin");
         assert!(s.file_path.is_none() && !s.overwrite);
+    }
+
+    #[test]
+    fn parse_real_client_copy_option_spellings() {
+        // PostgreSQL 9.0+ accepts a parenthesised option list with or
+        // without WITH, for both COPY TO and COPY FROM. asyncpg emits a
+        // quoted value (`FORMAT 'csv'`); psycopg and psql emit the bare
+        // `FORMAT csv` / legacy `WITH CSV HEADER` spellings.
+        for sql in [
+            "COPY (SELECT 1 AS a) TO STDOUT (FORMAT csv, HEADER true)",
+            "COPY (SELECT 1 AS a) TO STDOUT WITH (FORMAT csv, HEADER true)",
+            "COPY (SELECT 1 AS a) TO STDOUT WITH CSV HEADER",
+            "COPY (SELECT 1 AS a) TO STDOUT (FORMAT 'csv', HEADER true)",
+        ] {
+            let s = parse_copy_spec(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            assert_eq!(s.direction, CopyDirection::Out, "{sql}");
+            assert!(s.query.is_some(), "{sql}");
+            assert_eq!(s.format, CopyFormat::Csv, "{sql}");
+            assert!(s.header, "{sql}");
+        }
+        for sql in [
+            "COPY t FROM STDIN (FORMAT csv)",
+            "COPY t FROM STDIN WITH (FORMAT csv)",
+            "COPY t FROM STDIN WITH CSV HEADER",
+            "COPY t FROM STDIN (FORMAT 'csv', HEADER true)",
+        ] {
+            let s = parse_copy_spec(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            assert_eq!(s.direction, CopyDirection::In, "{sql}");
+            assert_eq!(s.format, CopyFormat::Csv, "{sql}");
+        }
+        // Quoted text and binary values are accepted too.
+        assert_eq!(
+            parse_copy_spec("COPY (SELECT 1) TO STDOUT (FORMAT 'text')")
+                .expect("text")
+                .format,
+            CopyFormat::Text
+        );
+        assert_eq!(
+            parse_copy_spec("COPY t FROM STDIN (FORMAT 'binary')")
+                .expect("binary")
+                .format,
+            CopyFormat::Binary
+        );
+        // A genuinely unknown format is still rejected.
+        assert!(parse_copy_spec("COPY t FROM STDIN (FORMAT 'bogus')").is_err());
     }
 
     struct Rng(u64);
@@ -3469,6 +3783,39 @@ mod tests {
     }
 
     #[test]
+    fn binary_pg_file_trailer_is_accepted() {
+        // PostgreSQL writes a 4-byte -1 file trailer after the 2-byte
+        // row terminator (real drivers send both, sometimes split
+        // across CopyData messages); accept it, still reject junk.
+        let engine = fuzz_engine();
+        let us = 850_298_400_000_000i64;
+        let mut payload = binary_stream(&[(us, "AAPL", 1.5, 3)], true);
+        payload.extend_from_slice(&(-1i32).to_be_bytes());
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
+        state.feed(&engine, &payload);
+        assert_eq!(state.finish(&engine), 1);
+        assert!(state.error.is_none(), "{:?}", state.error);
+
+        // Split trailer across chunks: 2 bytes, then 2 bytes.
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
+        let mut first = binary_stream(&[(us, "AAPL", 1.5, 3)], true);
+        first.extend_from_slice(&[0xFF, 0xFF]);
+        state.feed(&engine, &first);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        state.feed(&engine, &[0xFF, 0xFF]);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(state.finish(&engine), 1);
+    }
+
+    #[test]
     fn text_data_after_eof_in_next_chunk_is_protocol_error() {
         let engine = fuzz_engine();
         let mut state = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
@@ -3765,6 +4112,75 @@ mod tests {
                 let new = encode_copy_out_rs(&spec, &defs, &rs, None).expect("encode rs");
                 assert_eq!(old, new, "fmt={fmt_sql} select={select_sql}");
             }
+        }
+    }
+
+    #[test]
+    fn copy_out_rs_bulk_matches_reference_all_formats() {
+        // >= 8192 rows take the parallel columnar encoder. Its bytes must
+        // equal the reference rows encoder exactly (text, csv, binary),
+        // including floats that need shortest-round-trip formatting,
+        // nanosecond timestamps, NULLs, and delimiters needing escapes.
+        let engine = fuzz_engine();
+        let mut vals = Vec::new();
+        for i in 0..10_000usize {
+            let sym = match i % 7 {
+                0 => "NULL".to_string(),
+                1 => "'A,B'".to_string(), // CSV delimiter / quote
+                2 => "'back\\\\slash'".to_string(),
+                _ => "'S'".to_string(),
+            };
+            let px = match i % 5 {
+                0 => "NULL".to_string(),
+                1 => "0.1".to_string(),
+                2 => "1234567.891011".to_string(),
+                3 => "-0.0".to_string(),
+                _ => format!("{}.{}", i / 100, i % 100),
+            };
+            let qty = if i % 9 == 0 {
+                "NULL".to_string()
+            } else {
+                (i as i64 - 5000).to_string()
+            };
+            vals.push(format!(
+                "('2026-01-{:02} {:02}:{:02}:{:02}.{:06}', {}, {}, {})",
+                1 + (i % 28),
+                (i / 3600) % 24,
+                (i / 60) % 60,
+                i % 60,
+                i * 137 % 1_000_000,
+                sym,
+                px,
+                qty
+            ));
+        }
+        // Batch the INSERT to keep the test quick.
+        for chunk in vals.chunks(500) {
+            engine
+                .execute(&format!("INSERT INTO fuzz_t VALUES {}", chunk.join(", ")))
+                .expect("seed");
+        }
+        let handle = engine.lookup_table("fuzz_t").expect("handle");
+        let defs = handle.schema().to_vec();
+        for fmt_sql in [
+            "COPY fuzz_t TO STDOUT",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT csv, HEADER true)",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT binary)",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT csv)",
+        ] {
+            let spec = parse_copy_spec(fmt_sql).expect("out spec");
+            let rs = match engine
+                .execute("SELECT ts, sym, px, qty FROM fuzz_t ORDER BY ts")
+                .expect("select")
+            {
+                crate::QueryResult::Rows(rs) => rs,
+                other => panic!("{other:?}"),
+            };
+            assert!(rs.row_count() >= 8192, "bulk threshold not reached");
+            let old = encode_copy_out(&spec, &defs, &rs.rows(), None).expect("encode rows");
+            let new = encode_copy_out_rs(&spec, &defs, &rs, None).expect("encode rs bulk");
+            assert_eq!(old.len(), new.len(), "{fmt_sql}: chunk count");
+            assert_eq!(old, new, "{fmt_sql}: bulk bytes differ");
         }
     }
 

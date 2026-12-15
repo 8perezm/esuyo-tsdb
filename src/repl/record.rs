@@ -1672,7 +1672,10 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
         }
         RecordKind::DropFunction { name, signature } => {
             check_name(name)?;
-            if signature.len() > 1024 {
+            // Signatures are bounded by the CREATE definition cap
+            // (1 MiB); the pre-fix 1024-byte cap made oversized
+            // functions undroppable (review N2).
+            if signature.len() > 1024 * 1024 {
                 return Err(corrupt(format!(
                     "DropFunction signature length {} out of range",
                     signature.len()
@@ -2673,7 +2676,7 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             let name = r.string()?;
             check_name(&name)?;
             let signature = r.string()?;
-            if signature.len() > 1024 {
+            if signature.len() > 1024 * 1024 {
                 return Err(corrupt(format!(
                     "DropFunction signature length {} out of range",
                     signature.len()
@@ -2750,6 +2753,28 @@ mod tests {
         w_u32(&mut p, 1);
         p.push(TAG_LONG);
         assert!(decode_payload(KIND_APPEND, &p).is_err());
+    }
+
+    #[test]
+    fn drop_function_long_signature_roundtrips() {
+        // Review N2: signatures over the pre-fix 1024-byte cap
+        // (e.g. a legacy ~200-parameter function) must encode and
+        // decode so the function stays droppable.
+        let sig = vec!["bigint"; 200].join(",");
+        assert!(sig.len() > 1024);
+        let rec = RecordKind::DropFunction {
+            name: "many200".to_string(),
+            signature: sig.clone(),
+        };
+        let bytes = encode_payload(&rec).expect("encode oversized signature");
+        let back = decode_payload(KIND_DROP_FUNCTION, &bytes).expect("decode");
+        match back {
+            RecordKind::DropFunction { name, signature } => {
+                assert_eq!(name, "many200");
+                assert_eq!(signature, sig);
+            }
+            other => panic!("expected DropFunction, got {other:?}"),
+        }
     }
 
     #[test]
