@@ -1101,7 +1101,7 @@ fn render_num_pattern(
         }
     }
     if let Some(upper) = th.filter(|_| !overflow) {
-        seg.extend(ordinal_suffix(&int_str, upper).chars());
+        seg.extend(num_ordinal_suffix(&int_str, upper).chars());
     }
     if fm {
         seg.retain(|c| *c != ' ');
@@ -1137,7 +1137,7 @@ fn anchor_sign_suffix(chars: Vec<char>, sign: char) -> Vec<char> {
     v
 }
 
-fn ordinal_suffix(int_str: &str, upper: bool) -> String {
+fn num_ordinal_suffix(int_str: &str, upper: bool) -> String {
     let digits = int_str.trim_start_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
     let last1 = digits.chars().last().unwrap_or('0');
