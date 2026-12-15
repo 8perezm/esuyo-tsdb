@@ -22,6 +22,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
@@ -74,6 +75,10 @@ struct SessionNotify {
     channels: HashSet<String>,
     pending: VecDeque<Notification>,
     pending_bytes: usize,
+    /// Whether the one-line cap-drop warning has been logged for
+    /// this session (review: stalled-listener drops are counted
+    /// and logged once, never per notification).
+    cap_drop_logged: bool,
 }
 
 #[derive(Default)]
@@ -104,6 +109,10 @@ pub enum ListenOp {
 #[derive(Default)]
 pub struct NotifyHub {
     inner: Mutex<HubState>,
+    /// Notifications dropped because a listener's pending queue
+    /// was at the per-session cap (stalled listener). Counted
+    /// here; logged once per session at first drop.
+    cap_dropped: AtomicU64,
 }
 
 impl NotifyHub {
@@ -316,7 +325,20 @@ impl NotifyHub {
             }
             let size = channel.len() + payload.len() + 16;
             if s.pending_bytes.saturating_add(size) > PER_SESSION_PENDING_CAP_BYTES {
-                continue; // slow listener: drop for this session only
+                // Stalled listener: drop for this session only —
+                // memory stays bounded by the cap and notifiers
+                // never block. Count every drop; log once per
+                // session (review: queue-cap drop observability).
+                self.cap_dropped.fetch_add(1, Ordering::Relaxed);
+                if !s.cap_drop_logged {
+                    s.cap_drop_logged = true;
+                    eprintln!(
+                        "[esuyo-notify] LISTEN pending queue full for a session; \
+                         dropping notifications for that listener until it drains \
+                         (cap {PER_SESSION_PENDING_CAP_BYTES} bytes)"
+                    );
+                }
+                continue;
             }
             s.pending.push_back(Notification {
                 pid,
@@ -357,6 +379,14 @@ impl NotifyHub {
             .values()
             .map(|s| s.pending_bytes as u64)
             .sum()
+    }
+
+    /// Notifications dropped so far because a listening
+    /// session's pending queue was at the per-session cap
+    /// (stalled listeners). Bounded-memory proof for operators:
+    /// this counter only ever grows when delivery was refused.
+    pub fn cap_dropped(&self) -> u64 {
+        self.cap_dropped.load(Ordering::Relaxed)
     }
 
     /// `pg_notification_queue_usage()`: fraction of the global
@@ -456,6 +486,13 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// Notifications dropped engine-wide because a listening
+    /// session's pending queue hit the per-session cap
+    /// (stalled listener; see `NotifyHub::cap_dropped`).
+    pub fn notify_cap_dropped_count(&self) -> u64 {
+        self.notify_hub.cap_dropped()
+    }
+
     /// Publish already-validated notifications (explicit COMMIT).
     pub(crate) fn publish_notifications(&self, pid: i32, notifications: &[(String, String)]) {
         for (channel, payload) in notifications {
@@ -516,6 +553,47 @@ mod tests {
         ));
         let long = "c".repeat(100);
         assert_eq!(normalize_channel(&long).len(), MAX_CHANNEL_BYTES);
+    }
+
+    #[test]
+    fn stalled_listener_queue_cap_drops_counted_and_bounded() {
+        // Review: a listener that never drains must stay bounded
+        // by the per-session cap, drops must be counted (the
+        // notifier itself never blocks or fails), and a healthy
+        // second listener keeps receiving.
+        let hub = NotifyHub::default();
+        hub.listen(1, "c"); // stalled: never drained below
+        hub.listen(2, "c"); // healthy
+        let payload = "x".repeat(MAX_PAYLOAD_BYTES);
+        let mut sent = 0usize;
+        while hub.cap_dropped() == 0 && sent < 5000 {
+            hub.publish(9, "c", &payload);
+            sent += 1;
+            hub.drain(2); // healthy listener keeps up
+        }
+        assert!(hub.cap_dropped() > 0, "cap drops must be counted");
+        assert!(
+            hub.pending_bytes() <= PER_SESSION_PENDING_CAP_BYTES as u64,
+            "stalled queue must stay within the cap, got {}",
+            hub.pending_bytes()
+        );
+        // Further full-size publishes still refuse (and count)
+        // for the stalled session only; the healthy one is
+        // unaffected. (A full-size payload is used because the
+        // headroom left after the first drop is by construction
+        // smaller than one such entry, while a tiny payload
+        // might still fit under the cap.)
+        let before = hub.cap_dropped();
+        assert_eq!(
+            hub.publish(9, "c", &payload),
+            1,
+            "only the healthy listener"
+        );
+        assert_eq!(hub.cap_dropped(), before + 1);
+        // Draining the stalled session frees its budget again.
+        let drained = hub.drain(1);
+        assert!(!drained.is_empty());
+        assert_eq!(hub.publish(9, "c", "after-drain"), 2);
     }
 
     #[test]
