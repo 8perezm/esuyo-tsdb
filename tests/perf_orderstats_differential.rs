@@ -34,8 +34,8 @@ fn f64_col(rs: &ResultSet, idx: usize) -> Vec<Option<f64>> {
     match &rs.columns[idx] {
         ResultColumn::Float(v) => v.clone(),
         ResultColumn::Long(v) => v.iter().map(|o| o.map(|x| x as f64)).collect(),
-        ResultColumn::Int(v) => v.iter().map(|o| o.map(|x| f64::from(x))).collect(),
-        ResultColumn::Short(v) => v.iter().map(|o| o.map(|x| f64::from(x))).collect(),
+        ResultColumn::Int(v) => v.iter().map(|o| o.map(f64::from)).collect(),
+        ResultColumn::Short(v) => v.iter().map(|o| o.map(f64::from)).collect(),
         ResultColumn::Real(v) => v.iter().map(|o| o.map(f64::from)).collect(),
         other => panic!("column {idx} is not numeric-float: {other:?}"),
     }
@@ -842,7 +842,7 @@ fn check_latest(engine: &Engine, rows: &[Row], layout: Layout, ctx: &str) {
     let winners = latest_winners(rows);
     assert_eq!(syms.len(), winners.len(), "winner count {ctx} {layout:?}");
     for (i, s) in syms.iter().enumerate() {
-        let w = winners[s].clone();
+        let w = winners[s];
         assert_eq!(tss[i], Some(w.ts_ns()), "winner ts {s:?} {ctx} {layout:?}");
         if layout.clustered() {
             // Within-slice order for equal ts is the seal's sort;
@@ -1002,7 +1002,7 @@ fn latest_on_unsealed_unsorted_partition() {
         let qtys = long_col(&rs, 3);
         assert_eq!(syms.len(), winners.len(), "where winner count {layout:?}");
         for (i, s) in syms.iter().enumerate() {
-            let w = winners[s].clone();
+            let w = winners[s];
             assert_eq!(tss[i], Some(w.ts_ns()), "where winner ts {s:?} {layout:?}");
             assert_eq!(qtys[i], w.qty, "where winner qty {s:?} {layout:?}");
         }
