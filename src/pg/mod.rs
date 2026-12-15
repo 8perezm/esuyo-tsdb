@@ -1432,6 +1432,10 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
                 "22003"
             } else if msg.contains("division by zero") {
                 "22012"
+            } else if msg.contains("step size must not be zero") {
+                // PostgreSQL: invalid_parameter_value for a
+                // generate_series step of zero (F7).
+                "22023"
             } else if msg.contains("ntile argument") || msg.contains("nth_value argument") {
                 // PostgreSQL: invalid_parameter_value for a
                 // non-positive ntile/nth_value argument.
@@ -2234,8 +2238,83 @@ fn infer_text_value(text: &str) -> Value {
     Value::Text(text.to_string())
 }
 
+/// Decode a PostgreSQL binary array value to its array-text form
+/// (`{1,2,3}`), so a whole-array binary parameter (e.g. `unnest($1)`
+/// with an int8-array OID) folds like the text-format parameter.
+/// Header: ndims, flags, element OID, then per-dimension
+/// (length, lower bound); elements are length-prefixed (-1 = NULL).
+#[allow(clippy::result_large_err)]
+fn decode_binary_array(bytes: &[u8]) -> Result<Value, ErrorInfo> {
+    fn be_i32(bytes: &[u8], pos: &mut usize) -> Result<i32, ErrorInfo> {
+        let end = pos.checked_add(4).filter(|&e| e <= bytes.len());
+        let Some(end) = end else {
+            return Err(param_error("truncated binary array parameter".to_string()));
+        };
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(&bytes[*pos..end]);
+        *pos = end;
+        Ok(i32::from_be_bytes(arr))
+    }
+    let mut pos = 0usize;
+    let ndims = be_i32(bytes, &mut pos)?;
+    let _flags = be_i32(bytes, &mut pos)?;
+    let elem_oid = be_i32(bytes, &mut pos)? as u32;
+    if !(0..=6).contains(&ndims) {
+        return Err(param_error("invalid binary array dimensions".to_string()));
+    }
+    let mut dims: Vec<usize> = Vec::with_capacity(ndims.max(0) as usize);
+    for _ in 0..ndims {
+        let len = be_i32(bytes, &mut pos)?;
+        let _lower = be_i32(bytes, &mut pos)?;
+        if len < 0 {
+            return Err(param_error("invalid binary array dimension".to_string()));
+        }
+        dims.push(len as usize);
+    }
+    let total: usize = dims.iter().product();
+    let mut elems: Vec<String> = Vec::with_capacity(total.min(1 << 20));
+    for _ in 0..total {
+        let len = be_i32(bytes, &mut pos)?;
+        if len < 0 {
+            elems.push("NULL".to_string());
+            continue;
+        }
+        let end = pos.checked_add(len as usize).filter(|&e| e <= bytes.len());
+        let Some(end) = end else {
+            return Err(param_error("truncated binary array element".to_string()));
+        };
+        let v = decode_binary(elem_oid, &bytes[pos..end])?;
+        pos = end;
+        let s = v.to_text().unwrap_or_default();
+        let needs_quote = s.is_empty()
+            || s.eq_ignore_ascii_case("NULL")
+            || s.chars()
+                .any(|c| matches!(c, ',' | '{' | '}' | '"' | '\\') || c.is_whitespace());
+        if needs_quote {
+            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+            elems.push(format!("\"{escaped}\""));
+        } else {
+            elems.push(s);
+        }
+    }
+    if dims.len() <= 1 {
+        return Ok(Value::Text(format!("{{{}}}", elems.join(","))));
+    }
+    // Multi-dimensional: nest rows per the outermost dimension.
+    let inner: usize = dims[1..].iter().product();
+    let mut rows: Vec<String> = Vec::with_capacity(dims[0]);
+    for r in 0..dims[0] {
+        let chunk = &elems[r * inner..(r + 1) * inner];
+        rows.push(format!("{{{}}}", chunk.join(",")));
+    }
+    Ok(Value::Text(format!("{{{}}}", rows.join(","))))
+}
+
 #[allow(clippy::result_large_err)]
 fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
+    if crate::sql::pg_compat::is_array_oid(oid) {
+        return decode_binary_array(bytes);
+    }
     match oid {
         16 => {
             if bytes.len() != 1 {
@@ -7301,6 +7380,34 @@ mod tests {
                 "symbol dictionary exceeds u32 indexes".to_string()
             )),
             "XX000"
+        );
+        // F7: a zero generate_series step is 22023, not 42804.
+        assert_eq!(
+            code_of(&EngineError::TypeError(
+                "step size must not be zero".to_string()
+            )),
+            "22023"
+        );
+    }
+
+    #[test]
+    fn binary_array_param_decodes_to_array_text() {
+        // int8[] {1, NULL, 3} in PostgreSQL binary array format.
+        let mut bytes: Vec<u8> = Vec::new();
+        for v in [1i32, 1, 20, 3, 1] {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        for elem in [1i64, -1, 3] {
+            if elem < 0 {
+                bytes.extend_from_slice(&(-1i32).to_be_bytes());
+            } else {
+                bytes.extend_from_slice(&8i32.to_be_bytes());
+                bytes.extend_from_slice(&elem.to_be_bytes());
+            }
+        }
+        assert_eq!(
+            decode_binary(1020, &bytes).ok(),
+            Some(Value::Text("{1,NULL,3}".to_string()))
         );
     }
 

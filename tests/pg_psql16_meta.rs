@@ -1249,8 +1249,10 @@ async fn psql16_describe_function_coverage() {
     assert_eq!(row_strings(&run), vec![vec![Some("bigint")]]);
     let run = run_simple(&client, "SELECT pg_catalog.pg_char_to_encoding('UTF8')").await;
     assert_eq!(row_strings(&run), vec![vec![Some("6")]]);
+    // Whole-array text unnest expands every element (PostgreSQL
+    // semantics; previously a stub returning only the first).
     let run = run_simple(&client, "SELECT pg_catalog.unnest('{a,b}')").await;
-    assert_eq!(row_strings(&run), vec![vec![Some("a")]]);
+    assert_eq!(row_strings(&run), vec![vec![Some("a")], vec![Some("b")]]);
     // `= ANY(column)` (psql's extended-statistics stage shape): the
     // column holds array-literal text; membership is elementwise.
     let run = run_simple(

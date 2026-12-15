@@ -191,7 +191,12 @@ impl crate::Engine {
             .collect();
         // Plan with dummy literals; unknown-typed slots are tried as
         // NULL, then Long, Text and Timestamp so both `WHERE ts > $1`
-        // and `LIMIT $1` plan successfully.
+        // and `LIMIT $1` plan successfully. Later modes (4, 5) retry
+        // hinted slots with planning-safe values (step 1 rather than
+        // the 0 dummy, which a constant TVF argument such as a
+        // `generate_series` step rejects during rewrite) and
+        // unhinted slots as Long(1) / array text, so Describe finds a
+        // plan whenever the bound statement can plan at all.
         let mut first_err: Option<Error> = None;
         let mut plan: Option<LogicalPlan> = None;
         // The first mode consumes the parsed statement; later modes
@@ -199,11 +204,37 @@ impl crate::Engine {
         // mode recursed over the whole AST and overflowed the stack
         // on deep expressions such as long AND chains (Finding 8).
         let mut stmt = Some(stmt);
-        for mode in 0..4u8 {
+        for mode in 0..6u8 {
             let dummies: Vec<Value> = (0..param_count)
                 .map(|i| {
                     let hint = hints.get(i).copied().flatten();
-                    match dummy_value(hint) {
+                    let base = dummy_value(hint);
+                    if mode >= 4 {
+                        return match hint {
+                            Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID) => {
+                                Value::Long(1)
+                            }
+                            Some(OID_FLOAT4) | Some(OID_FLOAT8) => Value::Float(1.0),
+                            Some(OID_BOOL) => Value::Bool(true),
+                            Some(_) => {
+                                if matches!(base, Value::Null) && mode == 4 {
+                                    Value::Long(1)
+                                } else if matches!(base, Value::Null) {
+                                    Value::Text("{1}".to_string())
+                                } else {
+                                    base
+                                }
+                            }
+                            None => {
+                                if mode == 4 {
+                                    Value::Long(1)
+                                } else {
+                                    Value::Text("{1}".to_string())
+                                }
+                            }
+                        };
+                    }
+                    match base {
                         Value::Null => match mode {
                             1 => Value::Long(0),
                             2 => Value::Text(String::new()),
@@ -221,10 +252,24 @@ impl crate::Engine {
             if substitute_params(&mut attempt, &dummies, &hints).is_err() {
                 continue;
             }
-            rewrite_statement(self, &mut attempt)?;
+            // Rewrite-time errors (e.g. a dummy zero TVF step) are
+            // trial failures, not immediate Describe failures: a
+            // later mode may plan. The first error is reported when
+            // no mode plans.
+            if let Err(e) = rewrite_statement(self, &mut attempt) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
             // N4b: Describe must type `nextval`/`currval`/`setval` without
             // executing them (a dry run that allocates would burn ids).
-            super::seq_functions::rewrite_plan_only(&mut attempt)?;
+            if let Err(e) = super::seq_functions::rewrite_plan_only(&mut attempt) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
             match self.plan_parsed(&attempt, extras.clone()) {
                 Ok(p) => {
                     plan = Some(p);
@@ -450,8 +495,36 @@ pub(crate) fn parse_one_with_params(
     Ok((stmt, extras))
 }
 
+/// Whether a client type OID is a PostgreSQL array type (the common
+/// element types; used for parameter folding in TVF arguments such as
+/// a whole-array `unnest($1)` parameter).
+pub(crate) fn is_array_oid(oid: u32) -> bool {
+    matches!(
+        oid,
+        1000..=1022
+            | 1027
+            | 1028
+            | 1033
+            | 1034
+            | 1040
+            | 1041
+            | 1083
+            | 1084
+            | 1115
+            | 1185
+            | 1186
+            | 1187
+            | 1231
+            | 199
+            | 2951
+            | 3807
+            | 3210
+    )
+}
+
 fn dummy_value(oid: Option<u32>) -> Value {
     match oid {
+        Some(o) if is_array_oid(o) => Value::Text("{1}".to_string()),
         Some(OID_BOOL) => Value::Bool(false),
         Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID) => Value::Long(0),
         Some(OID_FLOAT4) | Some(OID_FLOAT8) => Value::Float(0.0),
@@ -488,47 +561,271 @@ fn is_placeholder(text: &str) -> bool {
     t == "?" || (t.starts_with('$') && t[1..].chars().all(|c| c.is_ascii_digit()) && t.len() > 1)
 }
 
-/// Maximum `$n` (or count of `?`) in the statement.
+/// Maximum `$n` (or count of `?`) in the statement. This walk is
+/// deep: it descends into subquery / EXISTS / IN-subquery interiors
+/// and `UNNEST` factors, which the generic expression walkers do not
+/// (they stop at subquery nodes). Parameters there — a TVF argument
+/// inside a scalar subquery or CTE, an element of an `unnest`
+/// ARRAY — must count exactly like top-level ones, or the bind
+/// parameter count mismatches and the parameters never fold.
 pub(crate) fn placeholder_count(stmt: &sast::Statement) -> usize {
-    let mut max_n = 0usize;
-    let mut q_count = 0usize;
-    let _ = walk_statement(stmt, &mut |expr: &sast::Expr| {
+    #[derive(Default)]
+    struct Counting {
+        max_n: usize,
+        q_count: usize,
+    }
+    fn count_one(expr: &sast::Expr, st: &mut Counting) {
         if let sast::Expr::Value(v) = expr {
             if let sast::Value::Placeholder(p) = &v.value {
                 if p.trim() == "?" {
-                    q_count += 1;
+                    st.q_count += 1;
                 } else if let Some(n) = placeholder_index(p) {
-                    max_n = max_n.max(n);
+                    st.max_n = st.max_n.max(n);
                 }
             }
         }
-        Ok(())
-    });
-    if q_count > 0 {
-        q_count
+    }
+    fn count_expr(expr: &sast::Expr, st: &mut Counting) {
+        let mut subs: Vec<sast::Query> = Vec::new();
+        let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
+            count_one(e, st);
+            match e {
+                sast::Expr::Subquery(q) => subs.push((**q).clone()),
+                sast::Expr::Exists { subquery, .. } => subs.push((**subquery).clone()),
+                sast::Expr::In {
+                    target: sast::InTarget::Subquery(q),
+                    ..
+                } => subs.push((**q).clone()),
+                _ => {}
+            }
+            Ok(())
+        });
+        for q in &subs {
+            count_query(q, st);
+        }
+    }
+    fn count_query(q: &sast::Query, st: &mut Counting) {
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                count_query(&cte.query, st);
+            }
+        }
+        count_set_expr(&q.body, st);
+        if let Some(order_by) = &q.order_by {
+            if let sast::OrderByKind::Expressions(items) = &order_by.kind {
+                for item in items {
+                    count_expr(&item.expr, st);
+                }
+            }
+        }
+        if let Some(lc) = &q.limit_clause {
+            match lc {
+                sast::LimitClause::LimitOffset {
+                    limit,
+                    offset,
+                    limit_by,
+                } => {
+                    if let Some(e) = limit {
+                        count_expr(e, st);
+                    }
+                    if let Some(off) = offset {
+                        count_expr(&off.value, st);
+                    }
+                    for e in limit_by {
+                        count_expr(e, st);
+                    }
+                }
+                sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                    count_expr(offset, st);
+                    count_expr(limit, st);
+                }
+            }
+        }
+    }
+    fn count_set_expr(body: &sast::SetExpr, st: &mut Counting) {
+        match body {
+            sast::SetExpr::Select(sel) => count_select(sel, st),
+            sast::SetExpr::Query(q) => count_query(q, st),
+            sast::SetExpr::SetOperation { left, right, .. } => {
+                count_set_expr(left, st);
+                count_set_expr(right, st);
+            }
+            sast::SetExpr::Values(values) => {
+                for row in &values.rows {
+                    for e in &row.content {
+                        count_expr(e, st);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn count_select(sel: &sast::Select, st: &mut Counting) {
+        for item in &sel.projection {
+            match item {
+                sast::SelectItem::UnnamedExpr(e)
+                | sast::SelectItem::ExprWithAlias { expr: e, .. } => count_expr(e, st),
+                _ => {}
+            }
+        }
+        if let Some(e) = &sel.selection {
+            count_expr(e, st);
+        }
+        for tfj in &sel.from {
+            count_twj(tfj, st);
+        }
+        if let sast::GroupByExpr::Expressions(exprs, _) = &sel.group_by {
+            for e in exprs {
+                count_expr(e, st);
+            }
+        }
+        if let Some(e) = &sel.having {
+            count_expr(e, st);
+        }
+        if let Some(e) = &sel.qualify {
+            count_expr(e, st);
+        }
+    }
+    fn count_twj(tfj: &sast::TableWithJoins, st: &mut Counting) {
+        count_factor(&tfj.relation, st);
+        for j in &tfj.joins {
+            count_factor(&j.relation, st);
+            match &j.join_operator {
+                sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+                | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+                | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
+                | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
+                | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) => count_expr(e, st),
+                sast::JoinOperator::AsOf {
+                    match_condition, ..
+                } => count_expr(match_condition, st),
+                _ => {}
+            }
+        }
+    }
+    fn count_factor(tf: &sast::TableFactor, st: &mut Counting) {
+        match tf {
+            sast::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => count_twj(table_with_joins, st),
+            sast::TableFactor::Derived { subquery, .. } => count_query(subquery, st),
+            sast::TableFactor::TableFunction { expr, .. } => count_expr(expr, st),
+            sast::TableFactor::Function { args, .. } => {
+                for a in args {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        count_expr(e, st);
+                    }
+                }
+            }
+            sast::TableFactor::UNNEST { array_exprs, .. } => {
+                for e in array_exprs {
+                    count_expr(e, st);
+                }
+            }
+            sast::TableFactor::Table {
+                args: Some(targs), ..
+            } => {
+                for a in &targs.args {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        count_expr(e, st);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn count_stmt(stmt: &sast::Statement, st: &mut Counting) {
+        match stmt {
+            sast::Statement::Query(q) => count_query(q, st),
+            sast::Statement::Insert(ins) => {
+                if let Some(src) = &ins.source {
+                    count_query(src, st);
+                }
+                if let Some(ret) = &ins.returning {
+                    for item in ret {
+                        match item {
+                            sast::SelectItem::ExprWithAlias { expr, .. }
+                            | sast::SelectItem::UnnamedExpr(expr) => count_expr(expr, st),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            sast::Statement::Delete(del) => {
+                if let Some(e) = &del.selection {
+                    count_expr(e, st);
+                }
+                if let Some(ret) = &del.returning {
+                    for item in ret {
+                        match item {
+                            sast::SelectItem::ExprWithAlias { expr, .. }
+                            | sast::SelectItem::UnnamedExpr(expr) => count_expr(expr, st),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            sast::Statement::Update(upd) => {
+                for a in &upd.assignments {
+                    count_expr(&a.value, st);
+                }
+                if let Some(e) = &upd.selection {
+                    count_expr(e, st);
+                }
+                if let Some(ret) = &upd.returning {
+                    for item in ret {
+                        match item {
+                            sast::SelectItem::ExprWithAlias { expr, .. }
+                            | sast::SelectItem::UnnamedExpr(expr) => count_expr(expr, st),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            sast::Statement::Explain { statement, .. } => count_stmt(statement, st),
+            _ => {}
+        }
+    }
+    let mut st = Counting::default();
+    count_stmt(stmt, &mut st);
+    if st.q_count > 0 {
+        st.q_count
     } else {
-        max_n
+        st.max_n
     }
 }
 
+/// Substitute `$n` / `?` placeholders everywhere they can appear,
+/// including inside subquery, EXISTS and IN-subquery interiors,
+/// CTE bodies and `UNNEST` factors — the positions the generic
+/// statement walkers stop at. Without the deep descent a parameter
+/// in a constant-required position (a TVF argument in a subquery,
+/// an `unnest` ARRAY element) never folds to a constant.
 fn substitute_params(
     stmt: &mut sast::Statement,
     params: &[Value],
     hints: &[Option<u32>],
 ) -> Result<()> {
-    let mut seq = 0usize; // next index for `?` placeholders
-    walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
-        let placeholder: Option<String> = match expr {
-            sast::Expr::Value(v) => match &v.value {
-                sast::Value::Placeholder(p) if is_placeholder(p) => Some(p.clone()),
+    struct Subst<'a> {
+        params: &'a [Value],
+        hints: &'a [Option<u32>],
+        seq: usize, // next index for `?` placeholders
+    }
+    impl Subst<'_> {
+        fn replace_node(&mut self, expr: &mut sast::Expr) -> Result<()> {
+            let placeholder: Option<String> = match expr {
+                sast::Expr::Value(v) => match &v.value {
+                    sast::Value::Placeholder(p) if is_placeholder(p) => Some(p.clone()),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        };
-        if let Some(p) = placeholder {
+            };
+            let Some(p) = placeholder else {
+                return Ok(());
+            };
             let idx = if p.trim() == "?" {
-                let i = seq;
-                seq += 1;
+                let i = self.seq;
+                self.seq += 1;
                 i + 1 // 1-based
             } else {
                 placeholder_index(&p).unwrap_or(0)
@@ -537,16 +834,309 @@ fn substitute_params(
                 return Err(Error::Parse(format!("invalid parameter placeholder {p:?}")));
             }
             let slot = idx - 1;
-            let value = params.get(slot).cloned().ok_or_else(|| {
+            let value = self.params.get(slot).cloned().ok_or_else(|| {
                 Error::TypeError(format!(
                     "bind supplies {} parameters, but prepared statement requires a value for ${idx}",
-                    params.len()
+                    self.params.len()
                 ))
             })?;
-            let hint = hints.get(slot).copied().flatten();
+            let hint = self.hints.get(slot).copied().flatten();
             *expr = value_to_ast_expr(&value, hint);
+            Ok(())
         }
-        Ok(())
+
+        fn stmt(&mut self, stmt: &mut sast::Statement) -> Result<()> {
+            match stmt {
+                sast::Statement::Query(q) => self.query(q),
+                sast::Statement::Insert(ins) => {
+                    if let Some(src) = &mut ins.source {
+                        self.query(src)?;
+                    }
+                    if let Some(ret) = &mut ins.returning {
+                        for item in ret.iter_mut() {
+                            match item {
+                                sast::SelectItem::ExprWithAlias { expr, .. }
+                                | sast::SelectItem::UnnamedExpr(expr) => self.expr(expr)?,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                sast::Statement::Delete(del) => {
+                    if let Some(e) = &mut del.selection {
+                        self.expr(e)?;
+                    }
+                    if let Some(ret) = &mut del.returning {
+                        for item in ret.iter_mut() {
+                            match item {
+                                sast::SelectItem::ExprWithAlias { expr, .. }
+                                | sast::SelectItem::UnnamedExpr(expr) => self.expr(expr)?,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                sast::Statement::Update(upd) => {
+                    for a in &mut upd.assignments {
+                        self.expr(&mut a.value)?;
+                    }
+                    if let Some(e) = &mut upd.selection {
+                        self.expr(e)?;
+                    }
+                    if let Some(ret) = &mut upd.returning {
+                        for item in ret.iter_mut() {
+                            match item {
+                                sast::SelectItem::ExprWithAlias { expr, .. }
+                                | sast::SelectItem::UnnamedExpr(expr) => self.expr(expr)?,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                sast::Statement::Explain { statement, .. } => self.stmt(statement),
+                _ => Ok(()),
+            }
+        }
+
+        fn query(&mut self, q: &mut sast::Query) -> Result<()> {
+            if let Some(with) = &mut q.with {
+                for cte in with.cte_tables.iter_mut() {
+                    self.query(&mut cte.query)?;
+                }
+            }
+            self.set_expr(&mut q.body)?;
+            if let Some(order_by) = &mut q.order_by {
+                if let sast::OrderByKind::Expressions(items) = &mut order_by.kind {
+                    for item in items.iter_mut() {
+                        self.expr(&mut item.expr)?;
+                    }
+                }
+            }
+            if let Some(lc) = &mut q.limit_clause {
+                match lc {
+                    sast::LimitClause::LimitOffset {
+                        limit,
+                        offset,
+                        limit_by,
+                    } => {
+                        if let Some(e) = limit {
+                            self.expr(e)?;
+                        }
+                        if let Some(off) = offset {
+                            self.expr(&mut off.value)?;
+                        }
+                        for e in limit_by.iter_mut() {
+                            self.expr(e)?;
+                        }
+                    }
+                    sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                        self.expr(offset)?;
+                        self.expr(limit)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn set_expr(&mut self, body: &mut sast::SetExpr) -> Result<()> {
+            match body {
+                sast::SetExpr::Select(sel) => self.select(sel),
+                sast::SetExpr::Query(q) => self.query(q),
+                sast::SetExpr::SetOperation { left, right, .. } => {
+                    self.set_expr(left)?;
+                    self.set_expr(right)
+                }
+                sast::SetExpr::Values(values) => {
+                    for row in values.rows.iter_mut() {
+                        for e in row.content.iter_mut() {
+                            self.expr(e)?;
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn select(&mut self, sel: &mut sast::Select) -> Result<()> {
+            for item in sel.projection.iter_mut() {
+                match item {
+                    sast::SelectItem::UnnamedExpr(e)
+                    | sast::SelectItem::ExprWithAlias { expr: e, .. } => self.expr(e)?,
+                    _ => {}
+                }
+            }
+            if let Some(e) = &mut sel.selection {
+                self.expr(e)?;
+            }
+            for tfj in sel.from.iter_mut() {
+                self.twj(tfj)?;
+            }
+            if let sast::GroupByExpr::Expressions(exprs, _) = &mut sel.group_by {
+                for e in exprs.iter_mut() {
+                    self.expr(e)?;
+                }
+            }
+            if let Some(e) = &mut sel.having {
+                self.expr(e)?;
+            }
+            if let Some(e) = &mut sel.qualify {
+                self.expr(e)?;
+            }
+            Ok(())
+        }
+
+        fn twj(&mut self, tfj: &mut sast::TableWithJoins) -> Result<()> {
+            self.factor(&mut tfj.relation)?;
+            for j in tfj.joins.iter_mut() {
+                self.factor(&mut j.relation)?;
+                match &mut j.join_operator {
+                    sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+                    | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+                    | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
+                    | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
+                    | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) => self.expr(e)?,
+                    sast::JoinOperator::AsOf {
+                        match_condition, ..
+                    } => self.expr(match_condition)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
+        fn factor(&mut self, tf: &mut sast::TableFactor) -> Result<()> {
+            match tf {
+                sast::TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => self.twj(table_with_joins),
+                sast::TableFactor::Derived { subquery, .. } => self.query(subquery),
+                sast::TableFactor::TableFunction { expr, .. } => self.expr(expr),
+                sast::TableFactor::Function { args, .. } => {
+                    for a in args.iter_mut() {
+                        if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                            self.expr(e)?;
+                        }
+                    }
+                    Ok(())
+                }
+                // `FROM unnest(...)`: the array expressions carry the
+                // parameters (elements of ARRAY[...] included).
+                sast::TableFactor::UNNEST { array_exprs, .. } => {
+                    for e in array_exprs.iter_mut() {
+                        self.expr(e)?;
+                    }
+                    Ok(())
+                }
+                sast::TableFactor::Table { args, .. } => {
+                    if let Some(targs) = args.as_mut() {
+                        for a in targs.args.iter_mut() {
+                            if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                                self.expr(e)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn expr(&mut self, expr: &mut sast::Expr) -> Result<()> {
+            match expr {
+                sast::Expr::Subquery(q) => self.query(q),
+                sast::Expr::Exists { subquery, .. } => self.query(subquery),
+                sast::Expr::In {
+                    expr: inner,
+                    target: sast::InTarget::Subquery(q),
+                    ..
+                } => {
+                    self.expr(inner)?;
+                    self.query(q)
+                }
+                // Flat AND/OR chains: walk the left spine iteratively
+                // (operands in textual order) so a long chain cannot
+                // recurse once per link.
+                sast::Expr::BinaryOp { op, .. }
+                    if matches!(op, sast::BinaryOperator::And | sast::BinaryOperator::Or) =>
+                {
+                    let is_and = matches!(op, sast::BinaryOperator::And);
+                    let mut rights: Vec<*mut sast::Expr> = Vec::new();
+                    let mut cur_ptr: *mut sast::Expr = std::ptr::from_mut(expr);
+                    loop {
+                        // SAFETY: `cur_ptr` always points at a node on
+                        // the original left spine; `rights` holds the
+                        // disjoint right subtrees off that spine.
+                        let cur: &mut sast::Expr = unsafe { &mut *cur_ptr };
+                        match cur {
+                            sast::Expr::BinaryOp {
+                                op: cur_op,
+                                left,
+                                right,
+                            } if matches!(cur_op, sast::BinaryOperator::And) == is_and
+                                && matches!(
+                                    cur_op,
+                                    sast::BinaryOperator::And | sast::BinaryOperator::Or
+                                ) =>
+                            {
+                                rights.push(std::ptr::from_mut(&mut **right));
+                                cur_ptr = std::ptr::from_mut(&mut **left);
+                            }
+                            _ => break,
+                        }
+                    }
+                    // SAFETY: see above; the spine leaf is disjoint
+                    // from every pointer in `rights`.
+                    self.expr(unsafe { &mut *cur_ptr })?;
+                    for p in rights.into_iter().rev() {
+                        // SAFETY: same disjoint-subtree argument as
+                        // `walk_expr_mut`: each pointer is a distinct
+                        // right operand subtree; processing one cannot
+                        // move another (placeholder replacement drops
+                        // only that leaf).
+                        self.expr(unsafe { &mut *p })?;
+                    }
+                    Ok(())
+                }
+                _ => {
+                    let children = expr_child_ptrs_mut(expr);
+                    for ch in children {
+                        // SAFETY: see `walk_expr_mut`.
+                        self.expr(unsafe { &mut *ch })?;
+                    }
+                    self.replace_node(expr)
+                }
+            }
+        }
+    }
+    let mut st = Subst {
+        params,
+        hints,
+        seq: 0,
+    };
+    st.stmt(stmt)
+}
+
+/// Element type for the common PostgreSQL array OIDs (for folding a
+/// whole-array parameter to a typed array cast; unknown element
+/// types stay plain array text).
+fn array_elem_data_type(oid: u32) -> Option<sast::DataType> {
+    Some(match oid {
+        1000 => sast::DataType::Boolean,
+        1005 => sast::DataType::SmallInt(None),
+        1007 | 1010 => sast::DataType::Int(None),
+        1009 | 1015 | 1014 => sast::DataType::Text,
+        1020 => sast::DataType::Int8(None),
+        1021 => sast::DataType::Float(sast::ExactNumberInfo::None),
+        1022 => sast::DataType::Double(sast::ExactNumberInfo::None),
+        1115 | 1185 => sast::DataType::Timestamp(None, sast::TimezoneInfo::None),
+        1083 => sast::DataType::Date,
+        1231 => sast::DataType::Numeric(sast::ExactNumberInfo::None),
+        2951 => sast::DataType::Uuid,
+        _ => return None,
     })
 }
 
@@ -594,7 +1184,22 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
             }
         }
         Value::Text(s) => {
-            if is_ts_oid(hint) {
+            if let Some(o) = hint.filter(|o| is_array_oid(*o)) {
+                // Whole-array parameter (`unnest($1)`, `= ANY($1)`):
+                // keep the PostgreSQL array text, cast to the element
+                // array type when known so constant folding (and the
+                // empty-array template) sees a typed array.
+                match array_elem_data_type(o) {
+                    Some(elem) => cast_expr(
+                        string_value(s),
+                        sast::DataType::Array(sast::ArrayElemTypeDef::SquareBracket(
+                            Box::new(elem),
+                            None,
+                        )),
+                    ),
+                    None => string_value(s),
+                }
+            } else if is_ts_oid(hint) {
                 sast::Expr::TypedString(sast::TypedString {
                     data_type: sast::DataType::Timestamp(None, sast::TimezoneInfo::None),
                     value: sast::Value::SingleQuotedString(s.clone()).into(),
@@ -661,6 +1266,11 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
         rewrite_expr(engine, expr, &alias_map, catalog_only);
         Ok(())
     })?;
+    // Table-valued functions, SELECT-list SRFs, correlated-subquery
+    // decorrelation and ANY/ALL subqueries (`sql::tvf`) run before the
+    // legacy integer-series expansion below, which stays as a fallback
+    // for shapes the newer rewrite leaves alone.
+    super::tvf::rewrite(engine, stmt)?;
     rewrite_generate_series(stmt);
     rewrite_correlated(stmt);
     Ok(())
@@ -1160,14 +1770,14 @@ fn corr_aliases_of_tf(tf: &sast::TableFactor, out: &mut HashSet<String>) {
     }
 }
 
-fn corr_aliases_of_twj(tfj: &sast::TableWithJoins, out: &mut HashSet<String>) {
+pub(crate) fn corr_aliases_of_twj(tfj: &sast::TableWithJoins, out: &mut HashSet<String>) {
     corr_aliases_of_tf(&tfj.relation, out);
     for j in &tfj.joins {
         corr_aliases_of_tf(&j.relation, out);
     }
 }
 
-fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
+pub(crate) fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
     // Iterative in-order flattening of the AND tree (Finding 8);
     // leaves are emitted left-to-right exactly as the recursive form.
     let mut stack: Vec<&sast::Expr> = vec![expr];
@@ -1186,7 +1796,7 @@ fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
     }
 }
 
-fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
+pub(crate) fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
     let mut iter = exprs.into_iter();
     let first = iter.next()?;
     Some(iter.fold(first, |acc, e| sast::Expr::BinaryOp {
@@ -1197,7 +1807,7 @@ fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
 }
 
 /// (qualified first-components, unqualified identifiers) referenced.
-fn corr_refs(expr: &sast::Expr) -> (HashSet<String>, Vec<String>) {
+pub(crate) fn corr_refs(expr: &sast::Expr) -> (HashSet<String>, Vec<String>) {
     let mut qualified: HashSet<String> = HashSet::new();
     let mut unqualified: Vec<String> = Vec::new();
     let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
@@ -1459,7 +2069,7 @@ fn corr_push_join(sel: &mut sast::Select, plan: CorrPlan) {
     }
 }
 
-fn text_refs_alias(text: &str, alias: &str) -> bool {
+pub(crate) fn text_refs_alias(text: &str, alias: &str) -> bool {
     let needle = format!("{alias}.");
     let bytes = text.as_bytes();
     let mut start = 0usize;
@@ -1751,7 +2361,7 @@ fn rewrite_correlated(stmt: &mut sast::Statement) {
     }
 }
 
-fn func_last_name(func: &sast::Function) -> String {
+pub(crate) fn func_last_name(func: &sast::Function) -> String {
     match func.name.0.last() {
         Some(sast::ObjectNamePart::Identifier(id)) => id.value.to_ascii_lowercase(),
         _ => String::new(),
@@ -2838,7 +3448,7 @@ pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
 /// once per leg, so a longer chain is refused before the AST exists.
 pub(crate) const MAX_SET_LEGS: usize = if cfg!(debug_assertions) { 128 } else { 1024 };
 
-fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
+pub(crate) fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
     F: FnMut(&sast::Expr) -> Result<()>,
 {
@@ -4498,7 +5108,7 @@ where
     }
 }
 
-fn walk_expr_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
+pub(crate) fn walk_expr_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
 where
     F: FnMut(&mut sast::Expr) -> Result<()>,
 {
@@ -8367,17 +8977,17 @@ mod tests {
             .expect("create");
         e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 2)")
             .expect("insert");
-        // The LEFT JOIN decorrelation is a catalog-describe aid: on
-        // ordinary user tables several inner rows can match one
-        // outer row and the rewrite would silently multiply result
-        // rows, so correlated subqueries on user tables stay
-        // Unsupported (documented behaviour), explicit projection
-        // or not.
+        // User-table correlated EXISTS with an explicit projection is
+        // decorrelated by `sql::tvf` (DISTINCT keys + LEFT JOIN, so
+        // at most one derived row matches and rows never multiply);
+        // the legacy catalog-only rewrite below remains as fallback.
         match e
             .execute("SELECT x.sym FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.qty = x.qty)")
         {
-            Err(crate::Error::Unsupported(_)) => {}
-            other => panic!("user-table correlated EXISTS must be Unsupported, got {other:?}"),
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.row_count(), 1, "correlated EXISTS rows");
+            }
+            other => panic!("user-table correlated EXISTS must succeed, got {other:?}"),
         }
         // The same shape against virtual catalog relations (the
         // psql describe use case) is still rewritten and returns
