@@ -2241,9 +2241,136 @@ pub fn format_type_name(oid: i64) -> String {
         26 => "oid".into(),
         2950 => "uuid".into(),
         2205 => "regclass".into(),
+        1700 => "numeric".into(),
+        1082 => "date".into(),
+        114 => "json".into(),
+        3802 => "jsonb".into(),
         0 => "unknown".into(),
         other => format!("oid {other}"),
     }
+}
+
+#[cfg(test)]
+mod catalog_type_name_tests {
+    use super::*;
+
+    #[test]
+    fn type_name_to_oid_common_and_unknown() {
+        assert_eq!(type_name_to_oid("text"), Some(25));
+        assert_eq!(type_name_to_oid("int4"), Some(23));
+        assert_eq!(type_name_to_oid("TIMESTAMP"), Some(1114));
+        assert_eq!(type_name_to_oid("pg_catalog.varchar"), Some(1043));
+        assert_eq!(type_name_to_oid("no_such_type"), None);
+    }
+
+    #[test]
+    fn format_type_with_numeric_typmod() {
+        let tm = crate::types::encode_numeric_typmod(10, 2);
+        assert_eq!(
+            format_type_with_typmod(1700, i64::from(tm)),
+            "numeric(10,2)"
+        );
+        let tm0 = crate::types::encode_numeric_typmod(8, 0);
+        assert_eq!(format_type_with_typmod(1700, i64::from(tm0)), "numeric(8)");
+        assert_eq!(format_type_with_typmod(1700, -1), "numeric");
+    }
+}
+
+/// `format_type(oid, typmod)` with PostgreSQL typmod formatting. Only the
+/// types that carry a meaningful typmod in the catalog are special-cased;
+/// everything else falls back to the plain type name.
+pub fn format_type_with_typmod(oid: i64, typmod: i64) -> String {
+    if typmod < 0 {
+        return format_type_name(oid);
+    }
+    let tm = typmod as i32;
+    match oid {
+        1700 => {
+            let p = crate::types::numeric_precision(tm);
+            let s = crate::types::numeric_scale(tm);
+            match p {
+                None => "numeric".into(),
+                Some(p) if s == 0 => format!("numeric({p})"),
+                Some(p) => format!("numeric({p},{s})"),
+            }
+        }
+        1043 => format!("character varying({})", typmod - 4),
+        1042 => format!("character({})", typmod - 4),
+        _ => format_type_name(oid),
+    }
+}
+
+/// Reverse of [`format_type_name`] for `to_regtype(name)`: resolve a
+/// PostgreSQL type name (as sent by client type-introspection queries such
+/// as psycopg/SQLAlchemy's) to its catalog OID. Names are matched case
+/// insensitively and with surrounding whitespace/quotes trimmed, accepting
+/// both SQL spellings (`integer`, `character varying`) and pg aliases
+/// (`int4`, `varchar`). Unknown names resolve to `NULL`, as PostgreSQL's
+/// `to_regtype` does for a name that does not exist.
+pub fn type_name_to_oid(name: &str) -> Option<i64> {
+    let n = name.trim().trim_matches('"').trim().to_ascii_lowercase();
+    // Normalise simple typmod suffixes (e.g. `varchar(10)`, `numeric(8,2)`).
+    let head = match n.find('(') {
+        Some(p) => n[..p].trim_end(),
+        None => n.as_str(),
+    };
+    let oid = match head {
+        "bool" | "boolean" => 16,
+        "char" | "\"char\"" => 18,
+        "name" => 19,
+        "int2" | "smallint" | "smallserial" => 21,
+        "xid" => 28,
+        "int2vector" => 22,
+        "int4" | "int" | "integer" | "serial" | "serial4" => 23,
+        "oid" => 26,
+        "oidvector" => 30,
+        "text" => 25,
+        "tid" => 27,
+        "cid" => 29,
+        "json" => 114,
+        "point" => 600,
+        "float4" | "real" => 700,
+        "float8" | "double precision" | "double" | "float" => 701,
+        "unknown" => 705,
+        "circle" => 718,
+        "money" => 790,
+        "macaddr" => 829,
+        "inet" => 869,
+        "cidr" => 650,
+        "bpchar" | "character" => 1042,
+        "varchar" | "character varying" => 1043,
+        "date" => 1082,
+        "time" | "time without time zone" => 1083,
+        "timestamp" | "timestamp without time zone" => 1114,
+        "timestamptz" | "timestamp with time zone" => 1184,
+        "interval" => 1186,
+        "numeric" | "decimal" | "dec" => 1700,
+        "uuid" | "guid" => 2950,
+        "jsonb" => 3802,
+        "int8" | "bigint" | "bigserial" => 20,
+        "int2[]" | "smallint[]" => 1005,
+        "int4[]" | "integer[]" => 1007,
+        "oid[]" => 1028,
+        "text[]" => 1009,
+        "bool[]" | "boolean[]" => 1000,
+        "int8[]" | "bigint[]" => 1016,
+        "float4[]" | "real[]" => 1021,
+        "float8[]" | "double precision[]" => 1022,
+        "varchar[]" | "character varying[]" => 1015,
+        "regclass" => 2205,
+        "regtype" => 2206,
+        "regproc" => 24,
+        _ => {
+            // `pg_catalog.<name>` and any remaining alias: try stripping a
+            // schema prefix once more before giving up.
+            let tail = head.rsplit('.').next().unwrap_or(head).trim();
+            if tail != head {
+                return type_name_to_oid(tail);
+            }
+            return None;
+        }
+    };
+    Some(oid)
 }
 
 fn pg_size_pretty(mut v: i64) -> String {
@@ -2576,6 +2703,12 @@ pub fn apply_function_scalar(
             }
         }
         "format" => {
+            // Numeric specifiers must fail like an ordinary cast rather
+            // than silently emitting an empty string or zero.
+            fn bad_format_number(v: ScalarRef<'_>, dict: &SymSnapshot, ty: &str) -> Error {
+                let t = scalar_to_text_string(v, dict).unwrap_or_default();
+                Error::TypeError(format!("invalid {ty} literal: {t:?}"))
+            }
             let fmt = args.first().copied().unwrap_or(ScalarRef::Null);
             match scalar_to_text_string(fmt, dict) {
                 None => Ok(Value::Null),
@@ -2608,10 +2741,17 @@ pub fn apply_function_scalar(
                                 match (kind, a) {
                                     (Some('f'), ScalarRef::Null) => out.push_str("NULL"),
                                     (Some('f'), v) => {
-                                        let f = scalar_as_f64(v).unwrap_or(0.0);
+                                        let f = scalar_as_f64(v)
+                                            .ok_or_else(|| bad_format_number(v, dict, "double"))?;
                                         out.push_str(&format!("{f:.p$}"));
                                     }
-                                    (Some('s' | 'd' | 'I' | 'L'), v) => {
+                                    (Some('d'), ScalarRef::Null) => out.push_str("NULL"),
+                                    (Some('d'), v) => {
+                                        let n = scalar_as_i64(v)
+                                            .ok_or_else(|| bad_format_number(v, dict, "long"))?;
+                                        out.push_str(&n.to_string());
+                                    }
+                                    (Some('s' | 'I' | 'L'), v) => {
                                         let s = scalar_to_text_string(v, dict).unwrap_or_default();
                                         let s: String = s.chars().take(p).collect();
                                         out.push_str(&s);
@@ -2634,18 +2774,20 @@ pub fn apply_function_scalar(
                                     } else if kind == 'd' {
                                         match scalar_as_i64(a) {
                                             Some(n) => out.push_str(&n.to_string()),
-                                            None => out.push_str(
-                                                &scalar_as_f64(a)
-                                                    .map(|f| (f as i64).to_string())
-                                                    .unwrap_or_default(),
-                                            ),
+                                            None => match scalar_as_f64(a) {
+                                                Some(f) => out.push_str(&(f as i64).to_string()),
+                                                None => {
+                                                    return Err(bad_format_number(a, dict, "long"))
+                                                }
+                                            },
                                         }
                                     } else {
-                                        out.push_str(
-                                            &scalar_as_f64(a)
-                                                .map(|f| format!("{f:.6}"))
-                                                .unwrap_or_default(),
-                                        );
+                                        match scalar_as_f64(a) {
+                                            Some(f) => out.push_str(&format!("{f:.6}")),
+                                            None => {
+                                                return Err(bad_format_number(a, dict, "double"))
+                                            }
+                                        }
                                     }
                                     continue;
                                 }
@@ -2922,7 +3064,18 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let oid = scalar_as_i64(oid_arg).unwrap_or(0);
-            Ok(Value::Text(format_type_name(oid)))
+            let typmod = args.get(1).copied().and_then(scalar_as_i64).unwrap_or(-1);
+            Ok(Value::Text(format_type_with_typmod(oid, typmod)))
+        }
+        "to_regtype" => {
+            // PostgreSQL `to_regtype(name)` returns NULL for an unknown name
+            // (unlike the `::regtype` cast, which errors). Client introspection
+            // (psycopg/SQLAlchemy) calls this before issuing its type query.
+            let name_arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_to_text_string(name_arg, dict) {
+                None => Ok(Value::Null),
+                Some(s) => Ok(type_name_to_oid(&s).map(Value::Long).unwrap_or(Value::Null)),
+            }
         }
         "pg_encoding_to_char" => {
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -3316,8 +3469,31 @@ pub fn apply_function_scalar(
                     } else {
                         t
                     };
-                    Ok(Value::Text(first.trim_matches('"').to_string()))
+                    let first = first.trim().trim_matches('"');
+                    // pg_index.indkey / pg_constraint.conkey are integer
+                    // vectors stored as space-separated text; decode numeric
+                    // elements as integers so SQLAlchemy's reflection join on
+                    // pg_attribute.attnum (= unnest(indkey)) type-checks.
+                    if let Ok(n) = first.parse::<i64>() {
+                        return Ok(Value::Long(n));
+                    }
+                    Ok(Value::Text(first.to_string()))
                 }
+            }
+        }
+        "generate_subscripts" => {
+            // Single-value stub: in SELECT-list position this set-returning
+            // function yields its first subscript (1) for a non-NULL array,
+            // mirroring `unnest`'s first-element stub. SQLAlchemy's PK/index
+            // reflection pairs `generate_subscripts(indkey, 1)` with
+            // `unnest(indkey)` in the projection; returning 1 gives a correct
+            // single-column key (a multi-column key is degraded to its first
+            // column, like the existing unnest stub).
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Long(1))
             }
         }
         "pg_get_functiondef" => {
@@ -6126,6 +6302,172 @@ fn eval_bool_chain_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector
     Ok(acc)
 }
 
+/// One-row sub-view of `chunk` at row `i` (for the CASE per-row
+/// fallback; tombstone addressing shifts by `i`).
+fn row_chunk<'a>(chunk: &ChunkView<'a>, i: usize) -> ChunkView<'a> {
+    let slices = chunk
+        .slices
+        .iter()
+        .map(|s| {
+            s.as_ref().map(|c| match c {
+                ChunkCol::Storage(slice) => ChunkCol::Storage(sub_slice(*slice, i..i + 1)),
+                ChunkCol::BoolOpt(v) => ChunkCol::BoolOpt(&v[i..i + 1]),
+                ChunkCol::Text(v) => ChunkCol::Text(&v[i..i + 1]),
+                ChunkCol::Numeric(v) => ChunkCol::Numeric(&v[i..i + 1]),
+                ChunkCol::Uuid(v) => ChunkCol::Uuid(&v[i..i + 1]),
+            })
+        })
+        .collect();
+    ChunkView {
+        slices,
+        len: 1,
+        deleted: chunk.deleted.clone(),
+        base_row: chunk.base_row + i,
+        dict: chunk.dict,
+        now_ns: chunk.now_ns,
+    }
+}
+
+/// Vectorised CASE evaluation (all branches evaluated eagerly).
+/// See the `Expr::Case` arm in `eval_expr` for the per-row
+/// short-circuit fallback used when this errors.
+fn eval_case_vector<'a>(
+    operand: &Option<Box<Expr>>,
+    whens: &[(Expr, Expr)],
+    else_result: &Option<Box<Expr>>,
+    ty: SqlType,
+    chunk: &ChunkView<'a>,
+) -> Result<Vector<'a>> {
+    let operand_vec = match operand {
+        Some(o) => Some(eval_expr(o, chunk)?),
+        None => None,
+    };
+    let mut cond_vecs = Vec::with_capacity(whens.len());
+    let mut result_vecs = Vec::with_capacity(whens.len());
+    for (cond, res) in whens {
+        cond_vecs.push(eval_expr(cond, chunk)?);
+        result_vecs.push(eval_expr(res, chunk)?);
+    }
+    let else_vec = match else_result {
+        Some(e) => Some(eval_expr(e, chunk)?),
+        None => None,
+    };
+    let mut values = Vec::with_capacity(chunk.len);
+    for i in 0..chunk.len {
+        let mut chosen: Option<ScalarRef<'_>> = None;
+        match &operand_vec {
+            Some(ov) => {
+                let op_scalar = ov.get_scalar(i, chunk.dict);
+                if !op_scalar.is_null() {
+                    for (idx, cv) in cond_vecs.iter().enumerate() {
+                        let cs = cv.get_scalar(i, chunk.dict);
+                        if cs.is_null() {
+                            continue;
+                        }
+                        if let Ok(Some(Ordering::Equal)) =
+                            compare_scalars(op_scalar, cs, chunk.dict)
+                        {
+                            chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
+                            break;
+                        }
+                    }
+                }
+            }
+            None => {
+                for (idx, cv) in cond_vecs.iter().enumerate() {
+                    if matches!(cv.get_scalar(i, chunk.dict), ScalarRef::Bool(true)) {
+                        chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
+                        break;
+                    }
+                }
+            }
+        }
+        let scalar = match chosen {
+            Some(s) => s,
+            None => match &else_vec {
+                Some(ev) => ev.get_scalar(i, chunk.dict),
+                None => ScalarRef::Null,
+            },
+        };
+        values.push(cast_scalar(scalar, ty, chunk.dict)?);
+    }
+    build_typed_vector(values, ty)
+}
+
+/// Per-row CASE evaluation with PostgreSQL short-circuit
+/// semantics (review F3 fallback): each row evaluates its operand
+/// and WHENs in order, stopping at the first match, then only
+/// the selected result (or ELSE). Errors from branches a row
+/// selects propagate; errors in unselected branches never occur
+/// because those branches are not evaluated for that row.
+fn eval_case_per_row<'a>(
+    operand: &Option<Box<Expr>>,
+    whens: &[(Expr, Expr)],
+    else_result: &Option<Box<Expr>>,
+    ty: SqlType,
+    chunk: &ChunkView<'a>,
+) -> Result<Vector<'a>> {
+    let mut values = Vec::with_capacity(chunk.len);
+    for i in 0..chunk.len {
+        let row = row_chunk(chunk, i);
+        // Values borrow from vectors produced by evaluating on the
+        // one-row chunk; keep the owning vectors alive until the
+        // scalar is consumed below by scoping the whole row body.
+        let scalar = {
+            let operand_vec = match operand {
+                Some(o) => Some(eval_expr(o, &row)?),
+                None => None,
+            };
+            let mut chosen_expr: Option<&Expr> = None;
+            match &operand_vec {
+                Some(ov) => {
+                    let op_scalar = ov.get_scalar(0, row.dict);
+                    if !op_scalar.is_null() {
+                        for (cond, res) in whens {
+                            let cv = eval_expr(cond, &row)?;
+                            let cs = cv.get_scalar(0, row.dict);
+                            if cs.is_null() {
+                                continue;
+                            }
+                            if let Ok(Some(Ordering::Equal)) =
+                                compare_scalars(op_scalar, cs, row.dict)
+                            {
+                                chosen_expr = Some(res);
+                                break;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (cond, res) in whens {
+                        let cv = eval_expr(cond, &row)?;
+                        if matches!(cv.get_scalar(0, row.dict), ScalarRef::Bool(true)) {
+                            chosen_expr = Some(res);
+                            break;
+                        }
+                    }
+                }
+            }
+            let selected = match chosen_expr {
+                Some(e) => Some(e),
+                None => else_result.as_deref(),
+            };
+            // Materialise into an owned Value via a one-shot
+            // evaluation; cast_scalar below needs a ScalarRef, so
+            // evaluate eagerly into a Value and wrap it.
+            match selected {
+                Some(e) => {
+                    let v = eval_expr(e, &row)?;
+                    v.get_scalar(0, row.dict).to_value(row.dict)
+                }
+                None => Value::Null,
+            }
+        };
+        values.push(cast_scalar(value_scalar(&scalar), ty, chunk.dict)?);
+    }
+    build_typed_vector(values, ty)
+}
+
 pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
     match expr {
         Expr::Literal(v) => Ok(Vector::Const(v.clone())),
@@ -6250,60 +6592,18 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             else_result,
             ty,
         } => {
-            let operand_vec = match operand {
-                Some(o) => Some(eval_expr(o, chunk)?),
-                None => None,
-            };
-            let mut cond_vecs = Vec::with_capacity(whens.len());
-            let mut result_vecs = Vec::with_capacity(whens.len());
-            for (cond, res) in whens {
-                cond_vecs.push(eval_expr(cond, chunk)?);
-                result_vecs.push(eval_expr(res, chunk)?);
+            // Fast path evaluates every branch vectorised. If any
+            // branch (including one no row selects) errors — the
+            // classic `CASE WHEN x <> 0 THEN 100 / x ELSE 0 END`
+            // guard, review F3 — fall back to per-row evaluation
+            // with PostgreSQL short-circuit semantics: each row
+            // evaluates only its operand, WHENs in order up to the
+            // first match, and the selected result. Errors in
+            // branches a row actually selects still propagate.
+            match eval_case_vector(operand, whens, else_result, *ty, chunk) {
+                Ok(v) => Ok(v),
+                Err(_) => eval_case_per_row(operand, whens, else_result, *ty, chunk),
             }
-            let else_vec = match else_result {
-                Some(e) => Some(eval_expr(e, chunk)?),
-                None => None,
-            };
-            let mut values = Vec::with_capacity(chunk.len);
-            for i in 0..chunk.len {
-                let mut chosen: Option<ScalarRef<'_>> = None;
-                match &operand_vec {
-                    Some(ov) => {
-                        let op_scalar = ov.get_scalar(i, chunk.dict);
-                        if !op_scalar.is_null() {
-                            for (idx, cv) in cond_vecs.iter().enumerate() {
-                                let cs = cv.get_scalar(i, chunk.dict);
-                                if cs.is_null() {
-                                    continue;
-                                }
-                                if let Ok(Some(Ordering::Equal)) =
-                                    compare_scalars(op_scalar, cs, chunk.dict)
-                                {
-                                    chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        for (idx, cv) in cond_vecs.iter().enumerate() {
-                            if matches!(cv.get_scalar(i, chunk.dict), ScalarRef::Bool(true)) {
-                                chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
-                                break;
-                            }
-                        }
-                    }
-                }
-                let scalar = match chosen {
-                    Some(s) => s,
-                    None => match &else_vec {
-                        Some(ev) => ev.get_scalar(i, chunk.dict),
-                        None => ScalarRef::Null,
-                    },
-                };
-                values.push(cast_scalar(scalar, *ty, chunk.dict)?);
-            }
-            build_typed_vector(values, *ty)
         }
         Expr::Cast { expr, target } => {
             let arg = eval_expr(expr, chunk)?;

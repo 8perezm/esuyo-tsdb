@@ -889,3 +889,104 @@ async fn insert_statement_never_partially_visible_on_replica() {
     );
     drop(pair);
 }
+
+/// Poll until `sql` on `engine` yields exactly `want` (or the
+/// deadline passes). Used for UDF propagation assertions where
+/// the replica applies kinds 29/30 asynchronously.
+fn wait_query_value(engine: &Engine, sql: &str, want: &[Vec<Value>], timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(QueryResult::Rows(rs)) = engine.execute(sql) {
+            if rs.rows() == want {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Poll until `sql` on `engine` errors (function dropped).
+fn wait_query_error(engine: &Engine, sql: &str, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if engine.execute(sql).is_err() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// SQL user-defined functions replicate as WAL kinds 29/30:
+/// CREATE, OR REPLACE (body change), table-function CREATE and
+/// DROP all reach the replica (review F1 round-trip path).
+#[tokio::test(flavor = "multi_thread")]
+async fn udf_create_replace_drop_replicates() {
+    let pair = start_pair(1 << 20).await;
+    pair.leader
+        .execute("CREATE FUNCTION repl_dbl(x BIGINT) RETURNS BIGINT AS $$ SELECT x * 2 $$")
+        .expect("create scalar udf on leader");
+    assert!(
+        wait_query_value(
+            &pair.replica,
+            "SELECT repl_dbl(21)",
+            &[vec![Value::Long(42)]],
+            Duration::from_secs(20),
+        ),
+        "replica did not gain repl_dbl"
+    );
+    pair.leader
+        .execute(
+            "CREATE OR REPLACE FUNCTION repl_dbl(x BIGINT) RETURNS BIGINT AS $$ SELECT x * 3 $$",
+        )
+        .expect("replace scalar udf on leader");
+    assert!(
+        wait_query_value(
+            &pair.replica,
+            "SELECT repl_dbl(21)",
+            &[vec![Value::Long(63)]],
+            Duration::from_secs(20),
+        ),
+        "replica did not pick up OR REPLACE body"
+    );
+    pair.leader
+        .execute("CREATE FUNCTION repl_tf() RETURNS TABLE(v BIGINT) AS $$ SELECT 9 $$")
+        .expect("create table udf on leader");
+    assert!(
+        wait_query_value(
+            &pair.replica,
+            "SELECT * FROM repl_tf()",
+            &[vec![Value::Long(9)]],
+            Duration::from_secs(20),
+        ),
+        "replica did not gain repl_tf"
+    );
+    pair.leader
+        .execute("DROP FUNCTION repl_dbl(BIGINT)")
+        .expect("drop scalar udf on leader");
+    assert!(
+        wait_query_error(
+            &pair.replica,
+            "SELECT repl_dbl(21)",
+            Duration::from_secs(20)
+        ),
+        "replica still has repl_dbl after DROP"
+    );
+    pair.leader
+        .execute("DROP FUNCTION repl_tf()")
+        .expect("drop table udf on leader");
+    assert!(
+        wait_query_error(
+            &pair.replica,
+            "SELECT * FROM repl_tf()",
+            Duration::from_secs(20)
+        ),
+        "replica still has repl_tf after DROP"
+    );
+    drop(pair);
+}

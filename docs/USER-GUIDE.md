@@ -892,6 +892,102 @@ view leaves the view defined but its queries failing until the
 table exists again. `DROP VIEW [IF EXISTS] name[, …]` removes
 definitions.
 
+**User-defined functions.** `CREATE [OR REPLACE] FUNCTION name(args)
+RETURNS type LANGUAGE sql [STRICT] AS $$ body $$` defines a
+PostgreSQL-style SQL function. Scalar bodies are a single
+expression or `SELECT <expr>` (no `FROM`, no subqueries, no DML;
+leading `--`/`/* … */` comments are fine), and the PostgreSQL 16
+`RETURN <expr>` body form (including `RETURN (SELECT …)`) is
+accepted too. Bodies are **inlined at plan time**:
+arguments may be named (`f(x := 1)`, `f(x => 1)`), positional
+(`$1`), or omitted when a `DEFAULT` exists; calls work in
+`WHERE`, `GROUP BY`, `ORDER BY`, aggregate/window arguments,
+`INSERT`/`UPDATE`/`DELETE`, and the extended protocol
+(`prepare` reports the declared return type). Functions are
+**not** `STRICT` by default (PostgreSQL's called-on-null-input
+default); `STRICT` (or `RETURNS NULL ON NULL INPUT`) returns
+`NULL` without evaluating the body when any argument is `NULL`.
+Arguments and results are cast to the declared types.
+Overloading follows PostgreSQL resolution: only *implicit* casts
+make an overload viable (so `f(42)` does not match a `TEXT`
+overload, and numeric literals prefer `DOUBLE`); a call that
+matches several overloads equally well (e.g. an untyped `NULL`)
+is refused as ambiguous rather than guessed. Expansion is
+depth-capped (16) and size-capped after substitution, so
+recursive or explosively-doubling definitions fail with a clear
+error; likewise, over-deep bodies (e.g. several-hundred-term
+flat `x + x + …` chains) are refused at CREATE under the same
+expression-nesting limits as inline expressions. Defining a function whose name collides with a built-in
+aggregate, scalar, or window function is refused, and
+`pg_catalog.…`-qualified calls always resolve to builtins;
+there is a single user schema (`public`), so any other schema
+qualifier on `CREATE`/`DROP`/call is an error instead of being
+silently stripped. Quoted mixed-case names are distinct
+identifiers (`"Abs"` does not shadow `abs()`), are rendered
+quoted so they round-trip through persistence and replication,
+and names longer than 63 bytes are refused (PostgreSQL's
+identifier limit).
+
+Because inlining clones each argument at every parameter
+reference, a *volatile* argument (`random()`,
+`gen_random_uuid()`, …) bound to a parameter the body references
+more than once (the `STRICT` guard counts as a reference) is
+refused with a clear error instead of being evaluated several
+times — bind it to a single-use parameter or materialise it
+first; the same check applies to volatile `DEFAULT`s at CREATE.
+`CASE` guards short-circuit per PostgreSQL semantics
+(`CASE WHEN x <> 0 THEN 100 / x ELSE 0 END` is safe), including
+in vectorised scans.
+
+Table functions — `RETURNS TABLE(col type, …)` or `RETURNS SETOF
+type` with a `SELECT` body — are called in `FROM`
+(`FROM big_deals(25)`) and expanded like views; a scalar function
+may also be called in `FROM` (one row, one column named after
+the function). Their arguments must be constants (named notation
+and defaults work); parameters are substituted into the body
+query by name or `$n`, including in `LIMIT`/`OFFSET`. A
+parameter whose name collides with a `RETURNS TABLE` output
+column or with a column of a table in the body is refused at
+CREATE (rename the parameter or use `$n`). `generate_series`
+and `unnest` work inside table-function bodies. Set-returning
+functions cannot be called in the select list, table-function
+arguments cannot reference columns of sibling FROM items (no
+implicit LATERAL), and `nextval(...)` inside a body is refused
+(it needs session state the planner does not have; `nextval` as
+a call argument works and is evaluated once).
+
+Definitions persist per overload in
+`<root>/.functions/` (file names are length-bounded and
+injective for arbitrary quoted names), travel with snapshots,
+and replicate as WAL kinds 29/30 (manual and Raft) — **older
+binaries refuse them as `CorruptLog`**, same upgrade rule as
+views. A definition is verified to round-trip (re-parse to an
+identical function) before it is persisted or logged, so a
+CREATE that cannot be replayed on every node is refused at
+CREATE instead of poisoning the log; on apply, an un-replayable
+legacy record is skipped with a warning rather than bricking
+the node. `DROP FUNCTION [IF EXISTS] name[(types)]` removes one
+overload (the bare name works only when the overload is unique).
+Dependency protection is signature-aware and AST-based:
+dropping a function that a view — or another function body —
+actually calls (with matching argument types) is refused
+(`2BP01`), with or without `CASCADE`: drop the dependent first,
+or drop mutually-dependent functions together in one statement
+(`DROP FUNCTION md_a(BIGINT), md_b(BIGINT)`). `CREATE (OR
+REPLACE) FUNCTION` validates the body at CREATE (PostgreSQL
+`check_function_bodies` behaviour), including the return-type
+cast; `OR REPLACE` cannot change an existing overload's return
+type — drop and re-create instead. User functions appear in the
+`pg_proc` virtual catalog (`pronargs` counts all parameters;
+psql `\df` lists them); there are no `information_schema.routines`
+rows and no per-function privileges beyond the server's existing
+access model yet. Subqueries, aggregates and window functions
+inside scalar bodies, and any DML inside any body, are refused.
+A `STRICT` function in `WHERE` runs slower than the same
+expression inline (the null-guard `CASE` leaves the typed-kernel
+path, as an inline `CASE` guard would); non-`STRICT` functions
+run at inline speed.
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over
@@ -1612,19 +1708,29 @@ states merge in deterministic task order, so results are byte-identical
 at any rayon thread count. Ordered-set percentiles likewise use
 introselect on large groups instead of a full sort.
 
-**Floating-point sums depend on evaluation order.** IEEE-754 addition is
-not associative, so the low bits of a `double`/`real` `sum`/`avg` (and of
-`sum(x*y)`, VWAP and the financial aggregates above) can change with the
-order in which rows are accumulated — physical row order, partition seal
-state, where chunk boundaries fall, or whether a parallel/parted plan is
-used. The daily-bars/VWAP fast kernels use compensated (Neumaier)
-summation, so their result is the correctly-rounded-or-near sum — within
-one ULP of the exact arithmetic sum — and is stable across runs, rayon
-thread counts, seal state and restarts. Other float paths accumulate in
-a deterministic task order. PostgreSQL behaves the same way: `sum` and
-`avg` can differ in the last bit between serial and parallel plans, so
-the low bits of a float aggregate are not a stable value to rely on. Use
-`NUMERIC` when an order-independent, exact decimal sum is required.
+**Floating-point sums are compensated and order-independent.** Every float
+`sum`/`avg` — plain, `WHERE`-filtered, `GROUP BY`, `HAVING`, `SAMPLE BY`,
+the daily-bars/VWAP fast kernels, and `SUM/AVG(x) OVER (...)` window frames
+(running, `ROWS`/`RANGE` moving and full frames, with `PARTITION BY` and
+NULL skipping) — uses one shared three-tier Neumaier accumulator. Its
+result is the correctly-rounded-or-near sum (within one ULP of exact
+arithmetic) and is byte-identical across physical row order, partition seal
+state, chunk boundaries, rayon thread counts and restarts. Partial states
+merge their rounding residuals, including compensated subtraction of the
+row leaving a sliding window frame, so a large `+1e300`/`-1e300` pair
+cannot discard the small values in the same frame.
+
+**Overflow semantics.** Before an addition would overflow the accumulator,
+all tiers are rescaled by a power of two, so a later value of the opposite
+sign can bring a finite total back into range. A sum such as
+`1e308 + 1e308 - 1e308` therefore returns the exact finite `1e308` on
+*every* path, never `NULL` and never `Infinity`. A total that is genuinely
+too large to represent (for example `1e308 + 1e308`) returns `Infinity`
+(`-Infinity` for the negative case) on every path, consistent with
+PostgreSQL's `float8` sum — it is never reported as `NULL`. Only an actual
+`Infinity` input propagates a non-finite result; as in PostgreSQL, mixing
+`+Infinity` and `-Infinity` yields `NULL`. Use `NUMERIC` when an exact
+decimal sum is required.
 
 ### Covariance and correlation
 
@@ -1994,9 +2100,28 @@ ORMs, Grafana, DBeaver, pgAdmin and pgjdbc discover schema and activity
 through a fixed set of `information_schema` and `pg_catalog` queries. These
 are served as live virtual tables: they are rebuilt from engine metadata on
 every catalog query, in both the embedded engine (`:memory:`) and the
-server, and they report the same types through Describe in the simple and
-extended protocols. Nothing is guessed: unavailable values are `NULL`, not
-a plausible zero.
+server, and they report PostgreSQL's type OIDs through Describe in the
+simple and extended protocols: catalog columns carry a per-column wire OID
+override (`oid`=26, `name`=19, `int2vector`=22, `oidvector`=30, `inet`=869,
+`int4` ordinal positions, …) from the view definition through the result
+set to RowDescription. OIDs with a real binary encoder (`oid`=26, `name`=19,
+`int4`=23, `xid`=28, `float4`=700, `"char"`=18, `text`=25) honour the client's
+requested format and emit real PostgreSQL binary bytes, so binary-only clients
+such as asyncpg — which ignore the RowDescription format code and request
+binary for any OID they have a codec for — decode them natively. The remaining
+text-carried OIDs (`int2vector`=22, `oidvector`=30, `inet`=869, `int2[]`=1005,
+`oid[]`=1028) have no binary encoder here and stay text format; clients that
+insist on binary for those read the text representation. `to_regtype()` is
+supported for client type introspection, `generate_subscripts()` is accepted
+in SELECT-list position (first-subscript stub) for SQLAlchemy key reflection,
+and
+PRIMARY KEY columns report `attnotnull=true` / `is_nullable='NO'`, view
+columns appear in `pg_attribute`/`information_schema.columns`, numeric
+precision/scale survives `format_type()`, and `pg_class.relhasindex` is true
+for keyed tables. Nothing is guessed: unavailable values are `NULL`, not
+a plausible zero. Note: `CREATE TABLE`/`ALTER TABLE` accept `NOT NULL` and
+`REFERENCES` column options for client DDL compatibility, but they are not
+enforced and do not create foreign-key metadata.
 
 ```sql
 -- SQLAlchemy inspector / pgjdbc DatabaseMetaData
@@ -2029,9 +2154,15 @@ SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
 
 `pg_stat_activity` lists the **real** pgwire connections: their pid, the
 startup `user` / `application_name`, peer address, `active` / `idle` /
-`idle in transaction` state, current statement text and start timestamps.
+`idle in transaction` / `idle in transaction (aborted)` state, current
+statement text and start timestamps. An error inside an explicit block puts
+that session into the `(aborted)` state until `COMMIT`/`ROLLBACK`.
 `pg_backend_pid()` returns the same synthetic pid the connection registers
-here, so `pg_cancel_backend(pg_backend_pid())` signals self as in PostgreSQL.
+here, so `pg_cancel_backend(pg_backend_pid())` signals self: the current
+statement is interrupted with SQLSTATE `57014` (`QueryCanceled`), as
+documented here for this engine (the re-review's N11 expected the signal to
+be deferred, but the owner's specified behaviour is to cancel the calling
+statement).
 The row is removed when the connection drops. `pg_cancel_backend(pid)` and
 `pg_terminate_backend(pid)`
 accept a backend of the calling user and return `true` when it was
@@ -2055,6 +2186,17 @@ collect (`seq_scan`, `n_dead_tup`, column histogram) are `NULL`, never
 invented.
 `pg_stat_statements` is deliberately keyed by statement *kind* because the
 metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
+
+#### Checking with real clients
+
+`scripts/real_clients/` contains user-space checks that run on the Linux
+benchmark host against a live server (loopback only, one server, always torn
+down): `check_psycopg.py` (psycopg 3 type introspection and Describe OIDs),
+`check_sqlalchemy.py` (Inspector plus Core/ORM round trip),
+`check_asyncpg.py` (connect/prepare/fetch and type OID dispatch),
+`JdbcCheck.java` (pgjdbc `DatabaseMetaData` and a PreparedStatement round
+trip), and `run_checks.sh` (psql meta-commands plus all of the above). See
+`scripts/real_clients/README.md` for the tool paths and invocation.
 
 ### The designated timestamp / partition column
 
@@ -2602,7 +2744,17 @@ column lists are not supported, so list the values explicitly. At most
 256 generated columns are allowed. `NULL` aggregate inputs follow
 normal aggregate semantics (`sum` ignores NULLs and is NULL when no
 row matches; `count` is 0). With no input rows the result is empty but
-the schema is still reported. String `GROUP BY` keys are inferred as
+the schema is still reported. A `NULL` in the `IN` list matches rows
+whose pivot column is NULL (`IS NULL`, not `= NULL`, which is never
+true), so it produces a populated column rather than a permanently
+empty one.
+
+PIVOT works over a base table, a CTE, a subquery or a join. When a
+derived table supplies the input, its text-ish keys may arrive as TEXT
+rather than SYMBOL; mixed `(TEXT, DOUBLE)` implicit group keys are
+supported (the general grouping path uses canonical text keys when a
+key has no packed word), so these queries return the same rows as the
+equivalent direct pivot. String `GROUP BY` keys are inferred as
 `SYMBOL` internally; both `SYMBOL` and `TEXT` are `varchar` (OID 1043)
 on the wire, so `Describe` matches PostgreSQL.
 
@@ -2642,18 +2794,31 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM trades;
   `OFFSET`); `WITH TIES` and `PERCENT` are refused. `LIMIT ALL` also
   works. `VALUES` is usable as a query source.
 - `GROUPING()`/`GROUPING_ID()`, `IS DISTINCT FROM`, simple `CASE`,
-  `||` with NULL propagation, regex `~`/`~*`, `ILIKE`, `position()`
-  and `BETWEEN SYMMETRIC` work as in PostgreSQL.
+  `||` with NULL propagation, regex `~`/`~*` and `ILIKE`, `position()`
+  work as in PostgreSQL. `BETWEEN SYMMETRIC` is lowered to PostgreSQL's
+  `CASE WHEN a <= b THEN x BETWEEN a AND b ELSE x BETWEEN b AND a END`
+  and works in a select list, `WHERE`, `ORDER BY` and alongside further
+  `AND`/`OR` clauses. With a NULL bound the CASE condition is NULL, so
+  the ELSE branch decides: `5 BETWEEN SYMMETRIC NULL AND 10` is `false`.
+  A missing bound is a clean error (`0A000`), never a dropped connection.
 - Row constructors compare lexicographically with PostgreSQL NULL
-  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. Comparing rows of
-  different lengths is a type error.
+  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. For `<=`/`>=` the
+  first field is compared *strictly* (`a < c OR (a = c AND b <= d)`),
+  so `(1,2) <= (1,1)` is false. Comparing rows of different lengths is
+  a type error.
 - `ORDER BY expr USING <|>|<=|>=` maps to `ASC`/`DESC` (with `<=` and
   `>=` behaving the same as `<` and `>`); other operators are refused.
 - Scalar helpers: `to_hex(n)`, `md5(text)`, `translate(s, from, to)`,
-  `overlay(s PLACING r FROM i [FOR n])`,
+  `overlay(s PLACING r FROM i [FOR n])` (a start below 1 is an error,
+  as with `SUBSTRING`; a start past the end appends),
   `format(...)` (`%s`, `%d`, `%f`, `%.Nf`, `%I`, `%L`, `%%`; width and
-  position forms are refused), `LIKE ... ESCAPE`, `SIMILAR TO` /
-  `NOT SIMILAR TO`.
+  position forms are refused; a value that cannot be converted for
+  `%d`/`%f` raises a cast-style error instead of emitting an empty
+  string), `LIKE ... ESCAPE` and `SIMILAR TO` / `NOT SIMILAR TO`.
+  `ESCAPE ''` disables escaping entirely. With any escape character,
+  an escaped escape is one literal occurrence (`'!' SIMILAR TO '!!'
+  ESCAPE '!'` is true); a non-backslash escape makes `\` an ordinary
+  character. An invalid/overlong ESCAPE is an error, not a guess.
 - `TABLESAMPLE` is refused (`0A000`) rather than silently returning
   all rows. `encode()`/`decode()` are refused because `BYTEA` is not
   supported — use `to_hex()`/`md5()` for hex output.

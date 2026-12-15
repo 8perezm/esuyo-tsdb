@@ -1683,6 +1683,18 @@ fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> Fi
     }
 }
 
+/// Format for a D7 catalog OID override. OIDs with a real binary encoder in
+/// `encode_field` honour the client's requested format so binary-only clients
+/// (asyncpg) can decode them; the rest stay text (their binary layout is not
+/// produced by the engine).
+fn d7_field_format(oid: u32, format: Option<&Format>, idx: usize) -> FieldFormat {
+    if crate::sql::pg_catalog_schema::wire_oid_binary_safe(oid) {
+        field_format(format, idx)
+    } else {
+        FieldFormat::Text
+    }
+}
+
 fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldInfo> {
     rs.columns
         .iter()
@@ -1691,6 +1703,25 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
             // `typlen` is the PG fixed width reported in
             // RowDescription (negative = variable-width).
             let declared = rs.column_types.get(i).copied().unwrap_or(SqlType::Null);
+            // D7: a catalog view definition can carry a per-column wire
+            // OID override through `ResultSet::column_oids`. OIDs with a
+            // real binary encoder honour the client's requested format;
+            // the rest (vectors/arrays/inet) stay text-only.
+            if let Some(Some(oid)) = rs.column_oids.get(i) {
+                let ty = Type::from_oid(*oid).unwrap_or(Type::TEXT);
+                return FieldInfo::new(
+                    rs.column_names
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| format!("column{i}")),
+                    None,
+                    None,
+                    ty,
+                    d7_field_format(*oid, format, i),
+                )
+                .with_type_size(-1)
+                .with_type_modifier(-1);
+            }
             let (ty, typlen) = match declared {
                 // JSON and array results are stored in Text columns, but the
                 // declared logical type carries the wire OID (114/3802/array)
@@ -1956,10 +1987,14 @@ fn encode_field(
         match value {
             Value::Null => is_null = true,
             Value::Bool(b) => buf.put_u8(if *b { 1 } else { 0 }),
-            // Narrow wire types encode at their own width/OID.
-            Value::Long(v) => match *field.datatype() {
-                Type::INT2 => buf.put_i16(*v as i16),
-                Type::INT4 => buf.put_i32(*v as i32),
+            // Narrow wire types encode at their own width/OID. D7 catalog
+            // OID columns (oid/xid/cid) are 4-byte unsigned integers in PG
+            // binary; asyncpg requests binary for them and would otherwise
+            // read 8 bytes as a 4-byte uint (buffer underrun).
+            Value::Long(v) => match field.datatype().oid() {
+                21 => buf.put_i16(*v as i16),      // int2
+                23 => buf.put_i32(*v as i32),      // int4
+                26..=28 => buf.put_u32(*v as u32), // oid / cid / xid
                 _ => buf.put_i64(*v),
             },
             Value::Float(v) => match *field.datatype() {
@@ -2181,7 +2216,12 @@ fn encode_field_from_column(
                 None => is_null = true,
             },
             crate::ResultColumn::Long(v) => match v.get(row_idx).copied().flatten() {
-                Some(x) => buf.put_i64(x),
+                Some(x) => match field.datatype().oid() {
+                    // D7 oid/xid/cid catalog columns are 4-byte uints in
+                    // PostgreSQL binary; asyncpg-style clients request them.
+                    26..=28 => buf.put_u32(x as u32),
+                    _ => buf.put_i64(x),
+                },
                 None => is_null = true,
             },
             crate::ResultColumn::Real(v) => match v.get(row_idx).copied().flatten() {
@@ -2971,6 +3011,24 @@ impl QueryParser for PgQueryParser {
                     .iter()
                     .enumerate()
                     .map(|(i, col)| {
+                        // D7: a catalog view column carries its real PG
+                        // type OID via the view definition; Describe must
+                        // report that OID rather than the engine's storage
+                        // type. Honour binary for OIDs with a real encoder.
+                        if let Some(oid) =
+                            crate::sql::pg_catalog_schema::wire_oid_for_column(&col.name, col.ty)
+                        {
+                            let pg_ty = Type::from_oid(oid).unwrap_or(Type::TEXT);
+                            return FieldInfo::new(
+                                col.name.clone(),
+                                None,
+                                None,
+                                pg_ty,
+                                d7_field_format(oid, column_format, i),
+                            )
+                            .with_type_size(-1)
+                            .with_type_modifier(-1);
+                        }
                         FieldInfo::new(
                             col.name.clone(),
                             None,
@@ -3214,6 +3272,16 @@ fn fields_from_select_plan(
         .zip(sel.output_types())
         .enumerate()
         .map(|(i, (name, ty))| {
+            // D7: prepared statements build RowDescription from the plan
+            // (no materialised ResultSet), so consult the catalog view
+            // definition here as well. Honour binary for OIDs with a real
+            // encoder; the rest stay text-only.
+            if let Some(oid) = crate::sql::pg_catalog_schema::wire_oid_for_column(&name, ty) {
+                let pg_ty = Type::from_oid(oid).unwrap_or(Type::TEXT);
+                return FieldInfo::new(name, None, None, pg_ty, d7_field_format(oid, format, i))
+                    .with_type_size(-1)
+                    .with_type_modifier(-1);
+            }
             let (pg_ty, typlen) = match ty {
                 SqlType::Bool => (Type::BOOL, 1),
                 SqlType::Short => (Type::INT2, 2),
@@ -3990,6 +4058,7 @@ where
     // before the caller feeds the response, so clients see the
     // notice ahead of the command-complete for the statement that
     // caused it.
+    let is_error = matches!(resp, Response::Error(_));
     let mut idle_state = "idle";
     {
         let session = session_state(client, &inner.engine);
@@ -3998,11 +4067,19 @@ where
             send_notice(client, "01000", &notice).await;
         }
         if inner.engine.explicit_tx_is_active(sid) {
-            idle_state = "idle in transaction";
+            if is_error {
+                inner.engine.explicit_tx_mark_aborted(sid);
+            }
+            // PostgreSQL stays in the aborted state for every later
+            // statement until COMMIT/ROLLBACK, not just the failed one.
+            idle_state = if inner.engine.explicit_tx_is_aborted(sid) {
+                "idle in transaction (aborted)"
+            } else {
+                "idle in transaction"
+            };
         }
     }
     if let Some(kind) = session_kind {
-        let is_error = matches!(resp, Response::Error(_));
         inner
             .engine
             .metrics_registry()
@@ -8456,6 +8533,7 @@ mod tests {
                 crate::ResultColumn::Long(y.clone()),
             ],
             column_types: Vec::new(),
+            column_oids: Vec::new(),
         };
         let t0 = std::time::Instant::now();
         let mut sink: usize = 0;
@@ -8854,6 +8932,7 @@ mod tests {
                     column_names: vec!["c".to_string()],
                     columns: vec![col.clone()],
                     column_types: Vec::new(),
+                    column_oids: Vec::new(),
                 };
                 let fields = fields_from_result_set(&rs, fmt.as_ref());
                 for i in 0..col.len() {
@@ -9012,6 +9091,7 @@ mod tests {
                 SqlType::Array(1016),
                 SqlType::Long,
             ],
+            column_oids: Vec::new(),
         };
         let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
         assert_eq!(fields[0].format(), FieldFormat::Binary); // json binary == raw text
@@ -9062,6 +9142,7 @@ mod tests {
                 crate::ResultColumn::Long(x.clone()),
             ],
             column_types: Vec::new(),
+            column_oids: Vec::new(),
         };
         for fmt in [None, Some(Format::UnifiedBinary)] {
             let rs = mk_rs();
@@ -9088,6 +9169,7 @@ mod tests {
             column_names: vec!["c".to_string()],
             columns: vec![crate::ResultColumn::Long(Vec::new())],
             column_types: Vec::new(),
+            column_oids: Vec::new(),
         };
         let fields = fields_from_result_set(&rs, None);
         let mut stream = Box::pin(row_stream(rs, fields, 6, crate::sql::tz::Zone::utc()));

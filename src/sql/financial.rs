@@ -29,6 +29,7 @@ use crate::error::{Error, Result};
 use super::cancel::check_token;
 use super::cancel::CancelToken;
 use super::catalog::SymSnapshot;
+use super::compensated::CompensatedSum;
 use super::expr::{compare_values, AggFunc};
 use super::plan::{AggregateDef, WindowDef, WindowFunc};
 use super::value::{SqlType, Value};
@@ -36,10 +37,10 @@ use super::value::{SqlType, Value};
 /// Mutable per-group state shared by the generic aggregate executor.
 #[derive(Clone)]
 pub(crate) enum FinAggState {
-    /// Float accumulators for `wavg`/`vwap`/`weighted_sum`.
+    /// Compensated float accumulators for `wavg`/`vwap`/`weighted_sum`.
     Weighted {
-        sum_wv: f64,
-        sum_w: f64,
+        sum_wv: CompensatedSum,
+        sum_w: CompensatedSum,
         n: u64,
         sum_only: bool,
     },
@@ -115,6 +116,27 @@ impl ValueOrder {
             }
         }
     }
+
+    /// `(element at k, element at k + 1)` for `k + 1 < len`: one
+    /// introselect at `k` plus the minimum of the right partition,
+    /// instead of two full introselects. The pair is exactly the two
+    /// adjacent sorted elements percentile interpolation needs.
+    fn pair(&mut self, k: usize, dict: &SymSnapshot) -> (Value, Value) {
+        match self {
+            ValueOrder::Sorted(sorted) => (sorted[k].clone(), sorted[k + 1].clone()),
+            ValueOrder::Selected(values) => {
+                let (_, mid, right) =
+                    values.select_nth_unstable_by(k, |a, b| compare_values(a, b, dict));
+                let a = mid.clone();
+                let b = right
+                    .iter()
+                    .min_by(|x, y| compare_values(x, y, dict))
+                    .expect("right partition non-empty")
+                    .clone();
+                (a, b)
+            }
+        }
+    }
 }
 
 impl FinAggState {
@@ -148,8 +170,8 @@ impl FinAggState {
                 }
             } else {
                 FinAggState::Weighted {
-                    sum_wv: 0.0,
-                    sum_w: 0.0,
+                    sum_wv: CompensatedSum::default(),
+                    sum_w: CompensatedSum::default(),
                     n: 0,
                     sum_only,
                 }
@@ -184,8 +206,8 @@ impl FinAggState {
                 if a.is_nan() || b.is_nan() {
                     return Ok(());
                 }
-                *sum_wv += a * b;
-                *sum_w += a;
+                sum_wv.push(a * b);
+                sum_w.push(a);
                 *n += 1;
             }
             FinAggState::WeightedDec {
@@ -274,8 +296,8 @@ impl FinAggState {
                     ..
                 },
             ) => {
-                *sum_wv += *owv;
-                *sum_w += *ow;
+                sum_wv.merge(*owv);
+                sum_w.merge(*ow);
                 *n += *on;
             }
             (
@@ -383,11 +405,11 @@ impl FinAggState {
                 }
                 let sum_only = matches!(self, FinAggState::Weighted { sum_only: true, .. });
                 let value = if sum_only {
-                    *sum_wv
-                } else if *sum_w == 0.0 {
+                    sum_wv.total()
+                } else if sum_w.total() == 0.0 {
                     return Ok(Value::Null);
                 } else {
-                    *sum_wv / *sum_w
+                    sum_wv.total() / sum_w.total()
                 };
                 Ok(float_value(value))
             }
@@ -483,11 +505,12 @@ impl FinAggState {
                     let lo_dec = pos.trunc(0);
                     let lo = lo_dec.to_f64() as usize;
                     let weight = pos.sub(&lo_dec)?;
-                    let a = as_decimal(&ord.at(lo, dict))?;
                     if lo + 1 >= n || weight.is_zero() {
-                        return Ok(Value::Numeric(a));
+                        return Ok(Value::Numeric(as_decimal(&ord.at(lo, dict))?));
                     }
-                    let b = as_decimal(&ord.at(lo + 1, dict))?;
+                    let (av, bv) = ord.pair(lo, dict);
+                    let a = as_decimal(&av)?;
+                    let b = as_decimal(&bv)?;
                     let interpolated = a.add(&weight.mul(&b.sub(&a)?)?)?;
                     Ok(Value::Numeric(interpolated))
                 } else {
@@ -497,11 +520,12 @@ impl FinAggState {
                     let pos = p * (n - 1) as f64;
                     let lo = pos.floor() as usize;
                     let frac = pos - lo as f64;
-                    let a = as_f64(&ord.at(lo, dict))?;
                     if lo + 1 >= n || frac == 0.0 {
-                        return Ok(float_value(a));
+                        return Ok(float_value(as_f64(&ord.at(lo, dict))?));
                     }
-                    let b = as_f64(&ord.at(lo + 1, dict))?;
+                    let (av, bv) = ord.pair(lo, dict);
+                    let a = as_f64(&av)?;
+                    let b = as_f64(&bv)?;
                     Ok(float_value(a + frac * (b - a)))
                 }
             }
@@ -621,22 +645,29 @@ pub(crate) fn compute_window_generic(
                         result[sorted[pos]] = v;
                     }
                 } else {
-                    let mut pref = vec![0f64; m + 1];
-                    let mut cnt = vec![0u64; m + 1];
-                    for i in 0..m {
-                        checked(base + i)?;
-                        let (v, c) = num(value_at(i)).map_or((0.0, 0), |x| (x, 1));
-                        pref[i + 1] = pref[i] + v;
-                        cnt[i + 1] = cnt[i] + c;
-                    }
+                    // Sliding compensated window sum: add the entering row
+                    // and compensated-subtract the leaving row. A prefix-sum
+                    // difference (`pref[pos+1] - pref[l]`) is itself lossy
+                    // when large prefixes cancel, so keep a compensated
+                    // running sum of just the current window instead.
+                    let mut acc = CompensatedSum::default();
+                    let mut c: u64 = 0;
                     for pos in 0..m {
                         checked(base + pos)?;
-                        let l = pos.saturating_sub(win - 1);
-                        let c = cnt[pos + 1] - cnt[l];
+                        if let Some(x) = num(value_at(pos)) {
+                            acc.push(x);
+                            c += 1;
+                        }
+                        if pos >= win {
+                            if let Some(x) = num(value_at(pos - win)) {
+                                acc.push(-x);
+                                c -= 1;
+                            }
+                        }
                         let v = if c == 0 {
                             Value::Null
                         } else {
-                            let s = pref[pos + 1] - pref[l];
+                            let s = acc.total();
                             if is_avg {
                                 Value::Float(s / c as f64)
                             } else if matches!(

@@ -173,6 +173,152 @@ def verify(conn, table, rows, label, fails):
             check(vwap, exact_float(e["pq"] / e["qty"]), "%s %s %s VWAP" % (label, d, sym), fails)
 
 
+def verify_filtered(conn, table, rows, label, fails):
+    """R1: WHERE-filtered aggregate (generic accumulator) must be exact."""
+    q = ("SELECT sym, date_trunc('day', ts) AS d, SUM(px), AVG(px) "
+         "FROM %s WHERE px IS NOT NULL "
+         "GROUP BY sym, date_trunc('day', ts) ORDER BY d, sym" % table)
+    got = conn.execute(q).fetchall()
+    ref = reference(rows)  # px IS NOT NULL keeps exactly the rows reference counts
+    if len(got) != len(ref):
+        fails.append("%s filtered row count %d != %d" % (label, len(got), len(ref)))
+        return
+    for sym, day, s, avg in got:
+        d = day.isoformat(sep=" ") if hasattr(day, "isoformat") else str(day)
+        e = ref[(d[:10], sym)]
+        check(s, exact_float(e["sum"]), "%s %s %s filtered SUM" % (label, d, sym), fails)
+        check(avg, exact_float(e["sum"] / e["n"]), "%s %s %s filtered AVG" % (label, d, sym), fails)
+
+
+def verify_window(conn, table, rows, n, label, fails):
+    """R1: sliding window msum/mavg must use compensated add/remove."""
+    q = ("SELECT ts, msum(px, %d) OVER (ORDER BY ts) AS s, "
+         "mavg(px, %d) OVER (ORDER BY ts) AS a FROM %s ORDER BY ts" % (n, n, table))
+    got = conn.execute(q).fetchall()
+    ordered = sorted(rows)
+    if len(got) != len(ordered):
+        fails.append("%s window row count %d != %d" % (label, len(got), len(ordered)))
+        return
+    for pos, (_, s, a) in enumerate(got):
+        l = max(0, pos - n + 1)
+        vals = [r[2] for r in ordered[l:pos + 1] if r[2] is not None]
+        exact = float(sum(Fraction(v) for v in vals)) if vals else None
+        if exact is None:
+            continue
+        check(float(s), exact, "%s window pos%d msum" % (label, pos), fails)
+        check(float(a), exact / len(vals), "%s window pos%d mavg" % (label, pos), fails)
+
+
+def nonnull(v, label, fails):
+    """F1: the overflow result must be a value, never SQL NULL."""
+    if v is None:
+        fails.append("%s: got NULL (must never be NULL)" % label)
+        print("FAIL", fails[-1], flush=True)
+        return False
+    return True
+
+
+def verify_overflow(conn, fails):
+    """F1: 1e308 + 1e308 - 1e308 is a finite 1e308 on EVERY path.
+
+    A naive compensated accumulator overflows on the second term and can
+    never recover; the plain route then reports NULL while GROUP BY reports
+    Infinity. The scaled accumulator must agree on all of them.
+    """
+    rows = [
+        ("2026-01-01 09:00:00", "S0", 1e308, 1),
+        ("2026-01-01 09:01:00", "S0", 1e308, 1),
+        ("2026-01-01 09:02:00", "S0", -1e308, 1),
+    ]
+    conn.execute("DROP TABLE IF EXISTS t_ovf")
+    insert(conn, "t_ovf", rows, seal_last=False)
+    exact_sum = float(sum((Fraction(r[2]) for r in rows), Fraction(0)))
+    exact_avg = float(sum((Fraction(r[2]) for r in rows), Fraction(0)) / 3)
+    queries = [
+        ("SELECT SUM(px), AVG(px) FROM t_ovf", "plain", (exact_sum, exact_avg)),
+        ("SELECT SUM(px), AVG(px) FROM t_ovf GROUP BY sym", "group", (exact_sum, exact_avg)),
+        ("SELECT SUM(px), AVG(px) FROM t_ovf GROUP BY sym HAVING COUNT(*) >= 0", "having", (exact_sum, exact_avg)),
+        ("SELECT SUM(px), AVG(px) FROM t_ovf SAMPLE BY 1d", "sample", (exact_sum, exact_avg)),
+    ]
+    for q, label, expected in queries:
+        got = conn.execute(q).fetchall()
+        if len(got) != 1:
+            fails.append("%s overflow row count %d != 1" % (label, len(got)))
+            continue
+        for j, (v, e) in enumerate(zip(got[0], expected)):
+            if nonnull(v, "%s overflow c%d" % (label, j), fails):
+                check(float(v), e, "%s overflow c%d" % (label, j), fails)
+    # The filter drops the -1e308 row: 1e308 + 1e308 genuinely overflows.
+    # Every path must report +Infinity, never NULL.
+    filtered = conn.execute("SELECT SUM(px) FROM t_ovf WHERE px > -1e308").fetchall()
+    if nonnull(filtered[0][0], "filtered overflow", fails):
+        fv = float(filtered[0][0])
+        if not (math.isinf(fv) and fv > 0):
+            fails.append("filtered overflow: got %r, expected +Infinity" % fv)
+            print("FAIL", fails[-1], flush=True)
+    win = conn.execute(
+        "SELECT ts, SUM(px) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING "
+        "AND UNBOUNDED FOLLOWING) FROM t_ovf ORDER BY ts"
+    ).fetchall()
+    for i, r in enumerate(win):
+        if nonnull(r[1], "overflow window r%d" % i, fails):
+            check(float(r[1]), exact_sum, "overflow window r%d" % i, fails)
+    conn.execute("DROP TABLE t_ovf")
+
+
+def verify_window_over(conn, fails):
+    """F2: ordinary SUM/AVG OVER (running/full/moving) vs a Fraction oracle.
+
+    The full frame of 1 + 2 + 1e300 - 1e300 + 3 must be 6, not 3; the
+    2-preceding frame at row 4 must be 2, not -1.
+    """
+    rows = [
+        ("2026-01-01 09:00:00", "S0", 1.0, 1),
+        ("2026-01-01 09:01:00", "S0", 2.0, 1),
+        ("2026-01-01 09:02:00", "S0", 1e300, 1),
+        ("2026-01-01 09:03:00", "S0", -1e300, 1),
+        ("2026-01-01 09:04:00", "S0", 3.0, 1),
+    ]
+    conn.execute("DROP TABLE IF EXISTS t_over")
+    insert(conn, "t_over", rows, seal_last=False)
+    fr = [Fraction(r[2]) for r in rows]
+    cum = []
+    s = Fraction(0)
+    for v in fr:
+        s += v
+        cum.append(float(s))
+    total = float(s)
+    moving = []
+    for i in range(len(fr)):
+        s = sum(fr[max(0, i - 2):i + 1], Fraction(0))
+        moving.append(float(s))
+
+    cases = [
+        ("SELECT ts, SUM(px) OVER (ORDER BY ts ROWS UNBOUNDED PRECEDING), "
+         "AVG(px) OVER (ORDER BY ts ROWS UNBOUNDED PRECEDING) FROM t_over ORDER BY ts",
+         cum, [c / (i + 1) for i, c in enumerate(cum)], "running"),
+        ("SELECT ts, SUM(px) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING "
+         "AND UNBOUNDED FOLLOWING), AVG(px) OVER (ORDER BY ts ROWS BETWEEN "
+         "UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t_over ORDER BY ts",
+         [total] * len(fr), [total / len(fr)] * len(fr), "full"),
+        ("SELECT ts, SUM(px) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), "
+         "AVG(px) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) "
+         "FROM t_over ORDER BY ts",
+         moving, [m / min(i + 1, 3) for i, m in enumerate(moving)], "moving"),
+    ]
+    for q, sums, avgs, label in cases:
+        got = conn.execute(q).fetchall()
+        if len(got) != len(fr):
+            fails.append("%s window row count %d != %d" % (label, len(got), len(fr)))
+            continue
+        for i, r in enumerate(got):
+            if nonnull(r[1], "%s SUM r%d" % (label, i), fails):
+                check(float(r[1]), sums[i], "%s SUM r%d" % (label, i), fails)
+            if nonnull(r[2], "%s AVG r%d" % (label, i), fails):
+                check(float(r[2]), avgs[i], "%s AVG r%d" % (label, i), fails)
+    conn.execute("DROP TABLE t_over")
+
+
 def sealed_vs_hybrid(conn, rows, fails):
     """Same data, fully sealed vs unsealed tail: results must agree to 1 ULP."""
     insert(conn, "t_sealed", rows, seal_last=True)
@@ -206,6 +352,8 @@ def main():
         conn.execute("DROP TABLE IF EXISTS t_a")
         insert(conn, "t_a", rows_a, seal_last=False)
         verify(conn, "t_a", rows_a, "D1a", fails)
+        verify_filtered(conn, "t_a", rows_a, "D1a", fails)
+        verify_window(conn, "t_a", rows_a, 5, "D1a", fails)
         conn.execute("DROP TABLE t_a")
 
         # Adversarial magnitudes across symbols/days.
@@ -216,6 +364,10 @@ def main():
             insert(conn, table, rows, seal_last=False)
             verify(conn, table, rows, "seed%d" % seed, fails)
             conn.execute("DROP TABLE %s" % table)
+
+        # F1/F2: overflow recovery and ordinary SUM/AVG OVER windows.
+        verify_overflow(conn, fails)
+        verify_window_over(conn, fails)
 
         sealed_vs_hybrid(conn, adversarial_rows(55, 1000), fails)
     finally:

@@ -22,6 +22,7 @@ fn ok(engine: &Engine, sql: &str) -> ResultSet {
             column_names: Vec::new(),
             columns: Vec::new(),
             column_types: Vec::new(),
+            column_oids: Vec::new(),
         },
     }
 }

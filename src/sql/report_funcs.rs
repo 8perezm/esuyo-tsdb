@@ -182,9 +182,15 @@ pub fn overlay(args: &[ScalarRef<'_>], dict: &SymSnapshot) -> Result<Value> {
     };
     let chars: Vec<char> = s.chars().collect();
     let len = chars.len();
-    // PostgreSQL clamps a start past the end to append; a start before
-    // the beginning is treated as 1. Negative/zero positions clamp to 1.
-    let start = start.clamp(1, len.saturating_add(1) as i64);
+    // PostgreSQL appends when the start is past the end, but a start
+    // below 1 is an error (overlay is defined via SUBSTRING(s FROM 1
+    // FOR start-1), so a negative length is illegal). Never clamp it.
+    if start < 1 {
+        return Err(Error::TypeError(
+            "overlay start must be at least 1 (negative substring length not allowed)".into(),
+        ));
+    }
+    let start = start.min(len.saturating_add(1) as i64);
     let begin = (start - 1) as usize;
     let span = count.unwrap_or(what.chars().count() as i64).max(0) as usize;
     let end = (begin + span).min(len);
@@ -195,18 +201,25 @@ pub fn overlay(args: &[ScalarRef<'_>], dict: &SymSnapshot) -> Result<Value> {
 }
 
 /// Translate a SQL `SIMILAR TO` pattern into an anchored Rust regex.
-fn similar_regex(pattern: &str) -> String {
+/// `escape` is `Some('\\')` by default, the caller's `ESCAPE` character,
+/// or `None` for `ESCAPE ''` (no escape mechanism at all). Only the chosen
+/// escape character introduces a literal; in particular, with a non-`\`
+/// escape a backslash is an ordinary character, and `!!` with ESCAPE '!'
+/// is one literal `!` rather than an escaped backslash.
+fn similar_regex(pattern: &str, escape: Option<char>) -> Result<String> {
     let mut out = String::from("^(");
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
+        if Some(c) == escape {
+            let Some(n) = chars.next() else {
+                return Err(Error::TypeError(
+                    "SIMILAR TO pattern must not end with escape character".into(),
+                ));
+            };
+            out.push_str(&regex::escape(&n.to_string()));
+            continue;
+        }
         match c {
-            '\\' => {
-                if let Some(n) = chars.next() {
-                    out.push_str(&regex::escape(&n.to_string()));
-                } else {
-                    out.push_str("\\\\");
-                }
-            }
             '%' => out.push_str(".*"),
             '_' => out.push('.'),
             // POSIX quantifiers/groups/classes are part of SIMILAR TO.
@@ -215,7 +228,33 @@ fn similar_regex(pattern: &str) -> String {
         }
     }
     out.push_str(")$");
-    out
+    Ok(out)
+}
+
+/// Parse an ESCAPE argument: `None` input means the default backslash;
+/// an empty string means "no escape" (`ESCAPE ''`); anything longer than
+/// one character is an error.
+fn escape_char<'a>(
+    arg: Option<ScalarRef<'a>>,
+    dict: &'a SymSnapshot,
+    what: &str,
+) -> Result<Option<char>> {
+    let Some(arg) = arg else {
+        return Ok(Some('\\'));
+    };
+    if arg.is_null() {
+        return Ok(None);
+    }
+    let text = text_arg(arg, dict)
+        .ok_or_else(|| Error::TypeError(format!("{what} ESCAPE must be text")))?;
+    let mut chars = text.chars();
+    let first = chars.next();
+    if chars.next().is_some() {
+        return Err(Error::TypeError(format!(
+            "{what} ESCAPE must be a single character"
+        )));
+    }
+    Ok(first)
 }
 
 /// `SIMILAR TO`: SQL regex with `%`/`_` wildcards, anchored to the whole
@@ -230,20 +269,8 @@ pub fn similar_to(args: &[ScalarRef<'_>], dict: &SymSnapshot, negated: bool) -> 
     let s = text_arg(s, dict).ok_or_else(|| Error::TypeError("SIMILAR TO requires text".into()))?;
     let pat = text_arg(pat, dict)
         .ok_or_else(|| Error::TypeError("SIMILAR TO pattern must be text".into()))?;
-    let escape = match args.get(2).copied() {
-        Some(ScalarRef::Null) | None => None,
-        Some(v) => text_arg(v, dict),
-    };
-    let pat = match escape {
-        Some(esc) if esc.chars().count() == 1 => pat.replace(&esc, "\\"),
-        Some(_) => {
-            return Err(Error::TypeError(
-                "SIMILAR TO ESCAPE must be a single character".into(),
-            ))
-        }
-        None => pat,
-    };
-    let re = regex::RegexBuilder::new(&similar_regex(&pat))
+    let escape = escape_char(args.get(2).copied(), dict, "SIMILAR TO")?;
+    let re = regex::RegexBuilder::new(&similar_regex(&pat, escape)?)
         .case_insensitive(false)
         .dot_matches_new_line(true)
         .build()
@@ -273,17 +300,10 @@ pub fn like_escape(
     let s = text_arg(s, dict).ok_or_else(|| Error::TypeError("LIKE requires text".into()))?;
     let pat =
         text_arg(pat, dict).ok_or_else(|| Error::TypeError("LIKE pattern must be text".into()))?;
-    let esc =
-        text_arg(esc, dict).ok_or_else(|| Error::TypeError("LIKE ESCAPE must be text".into()))?;
-    let escape = esc
-        .chars()
-        .next()
-        .ok_or_else(|| Error::TypeError("LIKE ESCAPE must be a single character".into()))?;
-    if esc.chars().count() != 1 {
-        return Err(Error::TypeError(
-            "LIKE ESCAPE must be a single character".into(),
-        ));
-    }
+    // PostgreSQL permits `ESCAPE ''`: an empty escape disables escaping
+    // entirely, so `%` and `_` are always wildcards. A longer string is
+    // still a type error.
+    let escape = escape_char(Some(esc), dict, "LIKE")?;
     let value: String = if case_insensitive {
         s.to_lowercase()
     } else {
@@ -305,7 +325,7 @@ pub fn like_escape(
     let mut toks: Vec<Tok> = Vec::with_capacity(p.len());
     let mut i = 0usize;
     while i < p.len() {
-        if p[i] == escape {
+        if escape == Some(p[i]) {
             i += 1;
             if i >= p.len() {
                 return Err(Error::TypeError("LIKE ESCAPE at end of pattern".into()));

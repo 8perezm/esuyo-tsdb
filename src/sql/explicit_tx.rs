@@ -92,6 +92,9 @@ pub(crate) struct ExplicitTxState {
     /// WARNING notices queued for the wire layer to send after the
     /// current statement (drained by the pg layer).
     notices: Vec<String>,
+    /// A statement failed inside this block: PostgreSQL then reports
+    /// `idle in transaction (aborted)` until COMMIT/ROLLBACK (N12).
+    aborted: bool,
 }
 
 /// Normalise a savepoint name the way PostgreSQL folds identifiers:
@@ -202,6 +205,28 @@ impl crate::Engine {
             return false;
         }
         self.explicit_txs_lock().contains_key(&session_id)
+    }
+
+    /// Mark the session's block aborted after a statement error. The
+    /// wire layer reports `idle in transaction (aborted)` until the
+    /// block ends (N12).
+    pub(crate) fn explicit_tx_mark_aborted(&self, session_id: u64) {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(tx) = self.explicit_txs_lock().get_mut(&session_id) {
+            tx.aborted = true;
+        }
+    }
+
+    /// Whether the session's block is in PostgreSQL's aborted state.
+    pub(crate) fn explicit_tx_is_aborted(&self, session_id: u64) -> bool {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.explicit_txs_lock()
+            .get(&session_id)
+            .is_some_and(|tx| tx.aborted)
     }
 
     /// [`Self::explicit_tx_is_active`] for the calling thread's

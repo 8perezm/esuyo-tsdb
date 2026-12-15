@@ -442,3 +442,253 @@ fn rewrite_declines_compact_interval_spellings() {
         "verbose interval did not take the rewrite"
     );
 }
+
+/// R1: every float SUM/AVG path — not just the bars fast kernel — must be
+/// compensated. With the bars fast path deliberately disarmed, the same
+/// cancellation dataset used by `fast_path_float_sums_exact` must produce
+/// the exact answers on the generic/materialised path, byte-for-byte
+/// identical whether the data is sealed or unsealed. Filtering and window
+/// `msum`/`mavg` (which use compensated add/remove) are checked too.
+#[test]
+fn generic_float_sums_exact_across_seal_and_filter() {
+    let _serial = serial();
+    set_bars_fastpath_enabled(false);
+
+    let sealed = build_exact(true);
+    let hybrid = build_exact(false);
+
+    // Same query, sealed vs unsealed partitions: identical float bits.
+    let gs = rows(&sealed, EXACT_SQL);
+    let gh = rows(&hybrid, EXACT_SQL);
+    assert_eq!(gs.len(), gh.len(), "seal-state row count");
+    for (i, (a, b)) in gs.iter().zip(gh.iter()).enumerate() {
+        for (j, (ca, cb)) in a.iter().zip(b.iter()).enumerate() {
+            cell_eq(ca.as_deref(), cb.as_deref(), &format!("seal r{i}c{j}"));
+        }
+    }
+
+    // Generic path must be accurate, not merely self-consistent.
+    for (i, (sum, avg, pq, vwap)) in [
+        (165.0f64, 13.75f64, 828.0f64, 828.0 / 55.0),
+        (4.0, 2.0, 7.0, 7.0 / 3.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = &gs[i];
+        assert_exact_float(r[2].as_deref(), *sum, &format!("generic d{i} SUM(px)"));
+        assert_exact_float(r[3].as_deref(), *avg, &format!("generic d{i} AVG(px)"));
+        assert_exact_float(r[4].as_deref(), *pq, &format!("generic d{i} SUM(px*qty)"));
+        assert_exact_float(r[6].as_deref(), *vwap, &format!("generic d{i} VWAP"));
+    }
+
+    // WHERE-filtered generic path: the +/-1e300 pair is retained (px IS NOT
+    // NULL is true for all rows), so the filter still exercises cancellation.
+    let filtered = rows(
+        &sealed,
+        "SELECT sym, date_trunc('day', ts) AS d, SUM(px) AS s, AVG(px) AS a \
+         FROM t WHERE px IS NOT NULL GROUP BY sym, date_trunc('day', ts) ORDER BY d, sym",
+    );
+    assert_eq!(filtered.len(), 2, "filtered group count");
+    assert_exact_float(filtered[0][2].as_deref(), 165.0, "filtered SUM(px)");
+    assert_exact_float(filtered[0][3].as_deref(), 13.75, "filtered AVG(px)");
+
+    set_bars_fastpath_enabled(true);
+}
+
+/// F1: a finite sum whose *intermediate* value overflows must be finite and
+/// identical on every execution path. The scaled accumulator rescales before
+/// overflow, so `1e308 + 1e308 - 1e308` is `1e308`, never `NULL`/`Infinity`.
+#[test]
+fn overflow_sum_is_finite_and_consistent_across_paths() {
+    let _serial = serial();
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE ovf (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+    );
+    for (i, v) in ["1e308", "1e308", "-1e308"].iter().enumerate() {
+        ok(
+            &engine,
+            &format!("INSERT INTO ovf VALUES ('2026-01-01 09:{i:02}:00.000000', 'S0', {v}, 1)"),
+        );
+    }
+
+    for &enabled in &[true, false] {
+        set_bars_fastpath_enabled(enabled);
+        let label = if enabled { "fast" } else { "generic" };
+
+        let plain = rows(&engine, "SELECT SUM(px), AVG(px) FROM ovf");
+        assert_exact_float(plain[0][0].as_deref(), 1e308, &format!("{label} plain SUM"));
+        assert_exact_float(
+            plain[0][1].as_deref(),
+            1e308 / 3.0,
+            &format!("{label} plain AVG"),
+        );
+
+        for (sql, name) in [
+            (
+                "SELECT sym, SUM(px), AVG(px) FROM ovf GROUP BY sym",
+                "group",
+            ),
+            (
+                "SELECT sym, SUM(px), AVG(px) FROM ovf GROUP BY sym HAVING COUNT(*) >= 0",
+                "having",
+            ),
+        ] {
+            let r = rows(&engine, sql);
+            assert_eq!(r.len(), 1, "{label} {name} row count");
+            assert_exact_float(r[0][1].as_deref(), 1e308, &format!("{label} {name} SUM"));
+            assert_exact_float(
+                r[0][2].as_deref(),
+                1e308 / 3.0,
+                &format!("{label} {name} AVG"),
+            );
+        }
+
+        let sampled = rows(&engine, "SELECT SUM(px), AVG(px) FROM ovf SAMPLE BY 1d");
+        assert_exact_float(
+            sampled[0][0].as_deref(),
+            1e308,
+            &format!("{label} SAMPLE BY SUM"),
+        );
+        assert_exact_float(
+            sampled[0][1].as_deref(),
+            1e308 / 3.0,
+            &format!("{label} SAMPLE BY AVG"),
+        );
+
+        // The filter drops the -1e308 row, so the remaining 1e308 + 1e308
+        // genuinely overflows: every path must report +Infinity, never NULL.
+        let filtered = rows(&engine, "SELECT SUM(px) FROM ovf WHERE px > -1e308");
+        let fv: f64 = filtered[0][0]
+            .as_deref()
+            .unwrap_or_else(|| panic!("{label} filtered SUM is NULL"))
+            .parse()
+            .expect("float text");
+        assert!(
+            fv.is_infinite() && fv.is_sign_positive(),
+            "{label} filtered SUM = {fv}, expected +Infinity"
+        );
+
+        // Window frames must agree with the plain aggregate on the same rows.
+        let win = rows(
+            &engine,
+            "SELECT ts, SUM(px) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING \
+             AND UNBOUNDED FOLLOWING) FROM ovf ORDER BY ts",
+        );
+        for row in &win {
+            assert_exact_float(
+                row[1].as_deref(),
+                1e308,
+                &format!("{label} window full SUM"),
+            );
+        }
+    }
+    set_bars_fastpath_enabled(true);
+}
+
+/// F2: ordinary `SUM/AVG(x) OVER (...)` must use the shared compensated
+/// accumulator for running, full and moving frames. Naive f64 prefixes lose
+/// the small `1 + 2` when `1e300` and `-1e300` cancel: the full frame returns
+/// 3.0 instead of 6.0 and the 2-preceding frame returns -1 instead of 2.
+#[test]
+fn ordinary_window_sum_avg_over_compensated() {
+    let _serial = serial();
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE w (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+    );
+    for (i, v) in ["1.0", "2.0", "1e300", "-1e300", "3.0"].iter().enumerate() {
+        ok(
+            &engine,
+            &format!("INSERT INTO w VALUES ('2026-01-01 09:{i:02}:00.000000', 'S', {v}, 1)"),
+        );
+    }
+
+    let check_col = |out: &[Vec<Option<String>>], col: usize, want: &[f64], label: &str| {
+        assert_eq!(out.len(), want.len(), "{label} row count");
+        for (i, &e) in want.iter().enumerate() {
+            assert_exact_float(out[i][col].as_deref(), e, &format!("{label} r{i}"));
+        }
+    };
+
+    let running = rows(
+        &engine,
+        "SELECT ts, SUM(px) OVER (ORDER BY ts ROWS UNBOUNDED PRECEDING), \
+                AVG(px) OVER (ORDER BY ts ROWS UNBOUNDED PRECEDING) FROM w ORDER BY ts",
+    );
+    check_col(&running, 1, &[1.0, 3.0, 1e300, 3.0, 6.0], "running SUM");
+    check_col(
+        &running,
+        2,
+        &[1.0, 1.5, 1e300 / 3.0, 0.75, 1.2],
+        "running AVG",
+    );
+
+    let full = rows(
+        &engine,
+        "SELECT ts, SUM(px) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING \
+         AND UNBOUNDED FOLLOWING), \
+         AVG(px) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING \
+         AND UNBOUNDED FOLLOWING) FROM w ORDER BY ts",
+    );
+    check_col(&full, 1, &[6.0; 5], "full SUM");
+    check_col(&full, 2, &[1.2; 5], "full AVG");
+
+    let moving = rows(
+        &engine,
+        "SELECT ts, SUM(px) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), \
+                AVG(px) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
+         FROM w ORDER BY ts",
+    );
+    check_col(&moving, 1, &[1.0, 3.0, 1e300, 2.0, 3.0], "moving SUM");
+    check_col(
+        &moving,
+        2,
+        &[1.0, 1.5, 1e300 / 3.0, 2.0 / 3.0, 1.0],
+        "moving AVG",
+    );
+
+    // An expression argument exercises the generic (non-column) window path.
+    let expr = rows(
+        &engine,
+        "SELECT ts, SUM(px * 2.0) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING \
+         AND UNBOUNDED FOLLOWING) FROM w ORDER BY ts",
+    );
+    check_col(&expr, 1, &[12.0; 5], "generic full SUM");
+}
+
+/// R1: sliding window `msum`/`mavg` use compensated add/remove, so a frame
+/// containing a cancelling 1e300 pair still yields the exact small sum.
+/// A naive prefix-sum difference would return 3.0 instead of 6.0 here.
+#[test]
+fn window_sliding_sum_compensated_add_remove() {
+    let _serial = serial();
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE w (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    let vals = ["1.0", "2.0", "1e300", "-1e300", "3.0"];
+    for (i, v) in vals.iter().enumerate() {
+        ok(
+            &engine,
+            &format!("INSERT INTO w VALUES ('2026-01-01 09:{i:02}:00.000000', 'S', {v})"),
+        );
+    }
+    let out = rows(
+        &engine,
+        "SELECT ts, msum(px, 5) OVER (ORDER BY ts) AS s, \
+                mavg(px, 5) OVER (ORDER BY ts) AS a FROM w ORDER BY ts",
+    );
+    assert_eq!(out.len(), 5, "window row count");
+    // The last frame spans all five rows: 1 + 2 + 1e300 - 1e300 + 3 = 6.
+    assert_exact_float(out[4][1].as_deref(), 6.0, "window msum with cancellation");
+    assert_exact_float(
+        out[4][2].as_deref(),
+        6.0 / 5.0,
+        "window mavg with cancellation",
+    );
+}
