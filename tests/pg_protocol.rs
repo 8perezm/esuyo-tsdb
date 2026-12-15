@@ -2370,3 +2370,209 @@ async fn wire_typed_binary_params_and_results() {
 
     handle.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Review-tz pgwire defects: #2 (extended-protocol multi-partition
+// session zone), #5 (COPY FROM zone), #8 (aware binary parameter
+// type), #17 (COPY TO zone), #20 (transactional SET).
+// ---------------------------------------------------------------------------
+
+/// Binary `timestamptz` parameter value (microseconds since
+/// 2000-01-01) without needing tokio-postgres' chrono feature.
+#[derive(Debug)]
+struct PgTsBinary(i64);
+
+impl tokio_postgres::types::ToSql for PgTsBinary {
+    fn accepts(ty: &Type) -> bool {
+        matches!(ty, &Type::TIMESTAMPTZ | &Type::TIMESTAMP | &Type::UNKNOWN)
+    }
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Send + Sync>> {
+        out.extend_from_slice(&self.0.to_be_bytes());
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+    tokio_postgres::types::to_sql_checked!();
+}
+
+/// Binary `timestamptz` result value (microseconds since
+/// 2000-01-01); `&[u8]` only accepts BYTEA columns, so read the
+/// raw 8 bytes through a dedicated `FromSql` wrapper.
+#[derive(Debug)]
+struct PgTsOut(i64);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for PgTsOut {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let arr: [u8; 8] = raw.try_into().map_err(|_| "bad timestamptz width")?;
+        Ok(PgTsOut(i64::from_be_bytes(arr)))
+    }
+    fn accepts(ty: &Type) -> bool {
+        matches!(ty, &Type::TIMESTAMPTZ | &Type::TIMESTAMP)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_tz_session_copy_and_params() {
+    use futures::SinkExt as _;
+
+    let engine = Arc::new(Engine::in_memory());
+    for sql in [
+        "CREATE TABLE mp (ts TIMESTAMP, tz TIMESTAMPTZ, sym SYMBOL, px DOUBLE)",
+        "INSERT INTO mp VALUES \
+         ('2024-11-03 05:30:00', TIMESTAMPTZ '2024-11-03 05:30:00+00', 'A', 2), \
+         ('2024-02-10 05:30:00', TIMESTAMPTZ '2024-02-10 05:30:00+00', 'A', 4)",
+        "CREATE TABLE cf (ts TIMESTAMP, tz TIMESTAMPTZ, sym SYMBOL)",
+        "CREATE TABLE ct (ts TIMESTAMP, tz TIMESTAMPTZ, sym SYMBOL)",
+        "INSERT INTO ct VALUES ('2024-01-15 12:00:00', '2024-01-15 17:00:00+00', 'A')",
+    ] {
+        engine
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("seed {sql}: {e}"));
+    }
+    let (addr, handle) = start_server(Arc::clone(&engine), AuthMode::Trust, None).await;
+    let mut client = connect_ok(addr, "esuyo", None).await;
+
+    // Defect #20: SET is transactional; interval form accepted;
+    // SHOW canonicalises case.
+    simple_text_rows(&mut client, "SET TIME ZONE 'America/New_York'").await;
+    simple_text_rows(&mut client, "BEGIN").await;
+    simple_text_rows(&mut client, "SET TIME ZONE 'UTC'").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("UTC".to_string())]]
+    );
+    simple_text_rows(&mut client, "ROLLBACK").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("America/New_York".to_string())]],
+        "ROLLBACK must restore the BEGIN-time session zone"
+    );
+    simple_text_rows(&mut client, "SET TIME ZONE 'asia/kolkata'").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("Asia/Kolkata".to_string())]]
+    );
+    simple_text_rows(&mut client, "SET TIME ZONE INTERVAL '5 hours'").await;
+    assert_eq!(
+        simple_text_rows(
+            &mut client,
+            "SELECT (TIMESTAMPTZ '2024-01-15 12:00:00+00')::text"
+        )
+        .await,
+        vec![vec![Some("2024-01-15 17:00:00.000000+05".to_string())]]
+    );
+
+    // Defect #2 over the extended protocol (binary params/results):
+    // multi-partition TIMESTAMPTZ text rendering uses the session
+    // zone; the instant itself is unchanged.
+    simple_text_rows(&mut client, "SET TIME ZONE 'America/New_York'").await;
+    let stmt = client
+        .prepare_typed("SELECT (tz)::text FROM mp WHERE px = $1", &[Type::FLOAT8])
+        .await
+        .expect("prepare tz text");
+    let row = client
+        .query_one(&stmt, &[&2.0f64])
+        .await
+        .expect("extended tz text");
+    assert_eq!(row.get::<_, String>(0), "2024-11-03 01:30:00.000000-04");
+    let stmt = client
+        .prepare_typed("SELECT tz FROM mp WHERE px = $1", &[Type::FLOAT8])
+        .await
+        .expect("prepare tz bytes");
+    let row = client
+        .query_one(&stmt, &[&2.0f64])
+        .await
+        .expect("extended tz binary");
+    assert_eq!(stmt.columns()[0].type_(), &Type::TIMESTAMPTZ);
+    assert_eq!(
+        row.get::<_, PgTsOut>(0).0,
+        (1_730_611_800i64 - 946_684_800) * 1_000_000,
+        "stored instant is 2024-11-03 05:30:00Z regardless of session zone"
+    );
+
+    // Defect #8: a bare aware (binary timestamptz) parameter keeps
+    // its type: Describe reports OID 1184, pg_typeof agrees, and
+    // the binary result value round-trips.
+    // Typed prepare mirrors a real driver (psycopg) sending the
+    // timestamptz type OID hint for an aware parameter value.
+    let stmt = client
+        .prepare_typed("SELECT $1", &[Type::TIMESTAMPTZ])
+        .await
+        .expect("prepare bare param");
+    // 2024-01-15 12:00:00+05:30 == 06:30:00Z == epoch 1705300200.
+    let pg_us = (1_705_300_200i64 - 946_684_800) * 1_000_000;
+    let row = client
+        .query_one(&stmt, &[&PgTsBinary(pg_us)])
+        .await
+        .expect("bare aware param");
+    assert_eq!(
+        stmt.columns()[0].type_(),
+        &Type::TIMESTAMPTZ,
+        "bare aware parameter must describe as timestamptz (1184)"
+    );
+    assert_eq!(row.get::<_, PgTsOut>(0).0, pg_us);
+    let stmt = client
+        .prepare_typed("SELECT pg_typeof($1)", &[Type::TIMESTAMPTZ])
+        .await
+        .expect("prepare pg_typeof param");
+    let row = client
+        .query_one(&stmt, &[&PgTsBinary(pg_us)])
+        .await
+        .expect("pg_typeof aware param");
+    assert_eq!(row.get::<_, String>(0), "timestamp with time zone");
+
+    // Defect #5: COPY FROM offset-less TIMESTAMPTZ text reads in
+    // the session zone (New York here), like INSERT.
+    let sink = client
+        .copy_in::<_, bytes::Bytes>("COPY cf FROM STDIN WITH (FORMAT csv)")
+        .await
+        .expect("copy in");
+    tokio::pin!(sink);
+    sink.send(bytes::Bytes::from_static(
+        b"2024-01-15 12:00:00,2024-01-15 12:00:00,N1\n",
+    ))
+    .await
+    .expect("copy chunk");
+    sink.finish().await.expect("copy finish");
+    assert_eq!(
+        simple_text_rows(&mut client, "SELECT (tz)::text FROM cf").await,
+        vec![vec![Some("2024-01-15 12:00:00.000000-05".to_string())]],
+        "COPY FROM must decode offset-less timestamptz in the session zone"
+    );
+    simple_text_rows(&mut client, "SET TIME ZONE 'UTC'").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SELECT (tz)::text FROM cf").await,
+        vec![vec![Some("2024-01-15 17:00:00.000000+00".to_string())]]
+    );
+
+    // Defect #17: COPY TO text renders TIMESTAMPTZ in the session
+    // zone, on both the streaming (plain table) and materialised
+    // (COPY (SELECT ...)) paths.
+    simple_text_rows(&mut client, "SET TIME ZONE 'America/New_York'").await;
+    for stmt_sql in [
+        "COPY ct TO STDOUT WITH (FORMAT text)",
+        "COPY (SELECT tz FROM ct) TO STDOUT WITH (FORMAT text)",
+    ] {
+        let stream = client
+            .copy_out(stmt_sql)
+            .await
+            .unwrap_or_else(|e| panic!("copy out {stmt_sql}: {e}"));
+        tokio::pin!(stream);
+        let mut data = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            data.extend_from_slice(&chunk.expect("copy chunk"));
+        }
+        let text = String::from_utf8_lossy(&data);
+        assert!(
+            text.contains("2024-01-15 12:00:00.000000-05"),
+            "COPY TO must render in session zone ({stmt_sql}): {text:?}"
+        );
+    }
+
+    handle.shutdown().await;
+}

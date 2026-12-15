@@ -112,7 +112,8 @@ below.
 ## Create a table and insert data
 
 Column types are `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
-`REAL`, `DOUBLE`, `NUMERIC(p,s)`, `TIMESTAMP`, and
+`REAL`, `DOUBLE`, `NUMERIC(p,s)`, `TIMESTAMP`, `TIMESTAMPTZ`
+(alias `TIMESTAMP WITH TIME ZONE`), `DATE`, `TIME`, and
 `SYMBOL`/`VARCHAR`/`TEXT` (the last three are dictionary-encoded text);
 `SMALLSERIAL`/`SERIAL`/`BIGSERIAL` add a generated sequence. Widths,
 aliases, aggregate result types, and the Raft-mode refusal of serial
@@ -323,8 +324,114 @@ SELECT extract(dow FROM '2026-12-11'::TIMESTAMP),   -- 5 (Friday)
 -- 5 | 2026 | 50 | 2026-12-11 10:20:00.000000 | 2026-12-11 10:20
 ```
 
-Time zones (`AT TIME ZONE`) and `TIME`/`INTERVAL` column types are not
-part of this branch; all timestamps remain UTC.
+#### Time zones, `TIMESTAMPTZ`, `TIME` and intervals
+
+Plain `TIMESTAMP` values remain UTC wall-clock nanoseconds. On top of
+that, the engine understands PostgreSQL time zones and the
+`timestamptz`/`time`/`interval` types:
+
+- **Zones are compiled in.** IANA zone data (2025b, via the pure-Rust
+  `chrono-tz` crate) ships inside the binary — there is no dependency on
+  the host OS tz database, and an unknown zone is refused with
+  `time zone "X" not recognized` (SQLSTATE `22023`). Zone names are
+  accepted case-insensitively (`america/new_york`), plus `UTC`/`GMT`,
+  POSIX names such as `EST5EDT`, `Etc/GMT+5`, and fixed offsets such as
+  `+05:30`, `-0500` or `+05`. Names with surrounding whitespace are
+  refused (`22023`), as in PostgreSQL. The classic abbreviations are
+  resolved as fixed offsets before any IANA lookup, again as in
+  PostgreSQL (`CET` is always `+01`, `EDT` is `-04`, even in July);
+  `Factory` is the fixed-zero zone. One deliberate deviation:
+  `localtime` is **not** mapped to the host zone (there is no host
+  tzdata by design) and is refused with `22023` like any unknown name.
+- **`AT TIME ZONE` / `timezone(zone, ts)` both directions.** A wall
+  `TIMESTAMP` yields a `TIMESTAMPTZ` instant; a `TIMESTAMPTZ` yields the
+  wall reading in that zone. DST edges follow PostgreSQL: a nonexistent
+  wall time (spring-forward gap) is read with the pre-transition offset,
+  and an ambiguous wall time (fall-back overlap) resolves to its first
+  occurrence (the pre-transition offset). Conversions are verified
+  against Python `zoneinfo` for every zone and transition through 2100
+  (`tests/tz_transitions.txt`, `scripts/gen_tz_vectors.py`). The rules
+  also continue past the compiled table's last year (2099): instants
+  from 2100 on are mapped onto the latest calendar-identical year
+  inside the table, so DST keeps recurring instead of freezing —
+  verified monthly for 2100–2200 across 30 zones
+  (`tests/tz_2100_offsets.txt`).
+
+```sql
+SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York';
+-- 2024-01-15 17:00:00.000000+00   (rendered in the UTC session zone)
+SELECT TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York';
+-- 2024-11-03 05:30:00.000000+00   (ambiguous: EDT, first occurrence)
+SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
+-- 2024-01-15 12:00:00.000000      (plain wall timestamp)
+```
+
+- **`SET TIME ZONE` / `SET timezone = 'zone'`** sets the per-session
+  zone (default UTC). `SHOW TIME ZONE` / `SHOW timezone` report it
+  (in canonical form, e.g. `Asia/Kolkata`) and `RESET TIME ZONE`
+  restores UTC. As in PostgreSQL the setting is transactional:
+  `ROLLBACK` (or committing a failed block, or rolling back to a
+  savepoint) restores the value from `BEGIN`/the savepoint, while a
+  successful `COMMIT` keeps it. The interval form
+  `SET TIME ZONE INTERVAL '5 hours'` is also accepted (whole seconds
+  only, no months, within ±16 h) and shows as `+05`. The session zone controls how
+  `TIMESTAMPTZ` values render, how offset-less `TIMESTAMPTZ` input is
+  read, `extract(...)`/`date_part(...)` on `TIMESTAMPTZ`/`TIME`, and the
+  two-argument `date_trunc` on a `TIMESTAMPTZ`. Invalid zones are
+  refused at `SET` time with `22023`.
+- **`TIMESTAMPTZ` columns** store the UTC instant (8-byte ns, like
+  `TIMESTAMP`) but use a distinct schema token (`timestamptz`), so an
+  older binary refuses a database containing one rather than silently
+  misreading it. Text input may carry an offset (`2024-01-15
+  12:00:00+05:30`); offset-less input is read in the session zone. Text
+  output renders `YYYY-MM-DD HH:MM:SS.ffffff±HH[:MM]` in the session
+  zone. `now()`/`current_timestamp` are unchanged: they still return
+  plain `TIMESTAMP` (UTC).
+- **`TIME` columns** store nanoseconds since midnight and likewise use
+  a distinct schema token (`time`). `TIME '06:30:15'`, `'06:30:15'::time`
+  and `ts::time` work; comparisons, `BETWEEN`, `GROUP BY`, `min`/`max`,
+  `extract` and `time ± interval` (wrapping modulo 24 h) behave as in
+  PostgreSQL, and `time - time` returns an `interval`. There is no
+  separate `TIMETZ` type: an offset suffix on `TIME` input is ignored.
+- **`date_trunc(unit, ts, zone)`** (three-argument form) truncates in
+  the named zone and returns a `TIMESTAMPTZ`; on a plain `TIMESTAMP`
+  the zone is validated (an unknown zone is refused with `22023`, as
+  in PostgreSQL) but otherwise has no effect (wall truncation), as an
+  allowed extension.
+- **Intervals are real calendar values** (months + days + time, like
+  PostgreSQL), not a nanosecond count. `interval '1 month'` added to a
+  timestamp advances the calendar month with month-end clamping
+  (`2024-01-31 + interval '1 month'` → `2024-02-29`), `interval *
+  number` and `number * interval` scale all three fields with the
+  PostgreSQL fractional spill (a fraction of a month becomes days at
+  30 days/month, a fraction of a day becomes time, and the time part
+  rounds to the nearest microsecond: `interval '1 day'/3` →
+  `08:00:00`, `interval '1 month'*0.5` → `15 days`), and
+  `justify_days`/`justify_hours`/`justify_minutes`/`justify_interval`
+  normalize signs and over-long fields the PostgreSQL way
+  (`justify_interval(interval '1 mon -3 hours')` → `29 days 21:00:00`;
+  `justify_interval(interval '3000 hours')` → `4 mons 5 days`;
+  `justify_minutes` is the identity because the time field already
+  renders as hours). Literal spellings include ISO 8601
+  (`P1Y2M3DT4H5M6.789S`, `P1W`), the SQL-standard `Y-M` form
+  (`'1-2'` → `1 year 2 mons`), a leading `@`, trailing `ago`, and
+  fractional/`decade`/`century`/`millennium` units.
+  `extract(field FROM interval)` works, and `TIMESTAMP - TIMESTAMP`
+  (like `TIMESTAMPTZ - TIMESTAMPTZ`) returns an `interval` of whole
+  days plus a same-sign time remainder. `INTERVAL` columns are **not** supported — `CREATE
+  TABLE` refuses them; intervals are expression values only.
+
+See [Limits](#limits-and-differences-from-postgresql) for the remaining
+small deviations (for example `timezone(zone, time)` returning the
+time-of-day unchanged).
+
+`LIKE`/`ILIKE` on a `SYMBOL` column follows PostgreSQL NULL semantics:
+`NULL LIKE ...` is NULL, so a NULL symbol matches neither the positive nor
+the negated (`NOT LIKE`) form. The pattern is evaluated once per distinct
+dictionary entry rather than once per row, so a filter such as
+`WHERE sym LIKE 'SYM0%'` costs the same on a 100-symbol, 50M-row table as on
+a small one apart from the symbol-id scan itself. `ESCAPE` is not supported;
+the usual `%` and `_` wildcards are.
 
 ### Timestamp precision and client-introspection helpers
 
@@ -385,6 +492,9 @@ spellings stay as aliases for the 8-byte types:
 | `DOUBLE` (`DOUBLE PRECISION`, `FLOAT`, `FLOAT8`) | 8 B IEEE float | NaN |
 | `NUMERIC(p,s)` / `DECIMAL(p,s)` | 8 B for `p ≤ 18`, 16 B for `19 ≤ p ≤ 38`, variable-length for `p > 38` or unconstrained | NULL is a zero-length blob |
 | `TIMESTAMP` | 8 B ns | least `i64` |
+| `TIMESTAMPTZ` (`TIMESTAMP WITH TIME ZONE`) | 8 B ns instant (UTC) | least `i64` |
+| `DATE` | 8 B ns (UTC midnight) | least `i64` |
+| `TIME` | 8 B ns since midnight | least `i64` |
 | `UUID` (`GUID`) | 16 B | all-zero GUID |
 | `SYMBOL` / `VARCHAR` / `TEXT` | 4 B dictionary index | `u32::MAX` |
 
@@ -966,26 +1076,47 @@ replaced atomically. `SUBSCRIBE` remains STDOUT-only.
 Security properties (all enforced at open time, not by a separate check):
 
 * paths are resolved one component at a time with `openat(O_NOFOLLOW)`;
-  symlinks (even ones pointing back inside) and `..` that escapes the
-  copy dir are refused;
+  symlinks are never followed (a final-component symlink is refused, and
+  `WITH (OVERWRITE)` replaces the link itself rather than its target),
+  and `..` that escapes the copy dir is refused;
 * only regular files are accepted — FIFOs, device files (`/dev/*`),
   `/proc/*`, directories and sockets are refused;
+* `COPY FROM` also refuses a file with more than one hard link: confinement
+  is by pathname, so a hardlink in the copy dir could otherwise expose a
+  file whose content lives outside it. Keep the copy dir on a filesystem
+  the operator controls, and do not share it with untrusted writers;
 * NUL bytes, control characters, non-UTF-8 names and paths over 4096
   bytes (or components over 255) are refused;
 * a file larger than `--copy-file-max-bytes` (default 1 GiB) is refused
   from `fstat` on the opened descriptor, and growth during the load also
   fails the statement;
 * `COPY TO` writes mode-0600 data to a temporary file in the same
-  directory, fsyncs it, then publishes it with an atomic
-  `renameat2(RENAME_NOREPLACE)` (or `renameat` with `OVERWRITE`);
+  directory named `.esuyo-copy-<pid>-<counter>-<nanos>-<attempt:03x>`
+  (decimal numbers, then three lowercase hex digits), fsyncs it, then
+  publishes it with an atomic `renameat2(RENAME_NOREPLACE)` (or
+  `renameat` with `OVERWRITE`). A process killed mid-copy can leave that
+  temp file behind; at startup the server removes only entries matching
+  that exact name pattern and only if they are regular files — symlinks
+  are never followed and nothing else in the copy dir is touched. Do not
+  share one copy dir between two servers;
 * the same cancellation and all-or-nothing transaction semantics as
   `COPY FROM STDIN` apply; statement privileges are unchanged (the
   server currently has a single authenticated user, treated as
   superuser; writes are additionally gated by leader/standalone role);
+* `COPY FROM` is refused inside an explicit transaction block, and `COPY TO`
+  is refused with `0A000` while the session has staged rows (commit first)
+  — neither form silently reads or omits uncommitted writes;
 * in replicated modes only the leader reads/writes the file — followers
-  apply replicated rows and never open local files. The gateway treats
-  these statements as ordinary leader-bound writes and passes them
-  through; the client sends no CopyData and receives no CopyOutResponse.
+  refuse `COPY TO` with `25006` before touching any file, and apply
+  replicated rows without opening local files. The gateway treats these
+  statements as ordinary leader-bound writes and passes them through; the
+  client sends no CopyData and receives no CopyOutResponse.
+
+Operator note: the server has one authenticated user, so any client that
+can connect can use the copy dir. With `--auth trust` (loopback only) any
+local process can connect without a password; avoid a world-writable copy
+dir, and avoid `--copy-dir /` on `:memory:` engines, which would expose any
+regular file the server OS user can read (bounded by the size limit).
 
 Files are streamed with large buffered reads/writes, so memory stays
 bounded and there are no per-row syscalls. INSERT performance is
@@ -1218,6 +1349,20 @@ With `ALIGN TO FIRST OBSERVATION` each key's buckets instead start at
 that key's first observed timestamp: for `SAMPLE BY 1h ALIGN TO FIRST
 OBSERVATION` the AAPL rows land in buckets starting `09:30` (both days),
 not `09:00`.
+
+A trailing `TIME ZONE 'zone'` clause aligns buckets to that zone's
+local clock instead of UTC — for `SAMPLE BY 1d TIME ZONE
+'America/New_York'` the local day of 2024-03-10 is a 23-hour bucket
+(05:00Z–04:00Z) and 2024-11-03 is a 25-hour bucket. Bucket labels remain
+the bucket-start instant as a plain (UTC) timestamp, exactly as without
+the clause. The repeated fall-back hour produces two distinct buckets
+labelled by their start instants (the EDT and EST occurrences of
+01:00), `FILL` steps over the zone's real boundaries (so the 23-hour
+spring day is emitted as a bucket and the repeated hour is
+synthesised when empty), and with `ALIGN TO FIRST OBSERVATION` the
+buckets are spaced in absolute time from the anchor instant. Zoned
+`SAMPLE BY` always uses the generic path, so it is slower than the UTC
+fast paths; an unknown zone is refused with `22023`.
 
 Rules the planner enforces: the table needs a designated timestamp
 column; an explicit `GROUP BY` with `SAMPLE BY` is unsupported; the
@@ -1532,6 +1677,20 @@ fall back to the generic collecting kernel. In both cases partial
 states merge in deterministic task order, so results are byte-identical
 at any rayon thread count. Ordered-set percentiles likewise use
 introselect on large groups instead of a full sort.
+
+**Floating-point sums depend on evaluation order.** IEEE-754 addition is
+not associative, so the low bits of a `double`/`real` `sum`/`avg` (and of
+`sum(x*y)`, VWAP and the financial aggregates above) can change with the
+order in which rows are accumulated — physical row order, partition seal
+state, where chunk boundaries fall, or whether a parallel/parted plan is
+used. The daily-bars/VWAP fast kernels use compensated (Neumaier)
+summation, so their result is the correctly-rounded-or-near sum — within
+one ULP of the exact arithmetic sum — and is stable across runs, rayon
+thread counts, seal state and restarts. Other float paths accumulate in
+a deterministic task order. PostgreSQL behaves the same way: `sum` and
+`avg` can differ in the last bit between serial and parallel plans, so
+the low bits of a float aggregate are not a stable value to rely on. Use
+`NUMERIC` when an order-independent, exact decimal sum is required.
 
 ### Covariance and correlation
 
@@ -1918,7 +2077,7 @@ SELECT * FROM pg_catalog.pg_constraint;   -- same constraints, PG column names
 SELECT * FROM pg_catalog.pg_index;         -- PK / UNIQUE backing indexes
 SELECT * FROM information_schema.sequences;
 SELECT * FROM pg_catalog.pg_class WHERE relkind = 'S';   -- psql \ds
-SELECT * FROM information_schema.views;   -- empty: CREATE VIEW is unsupported
+SELECT * FROM information_schema.views;   -- CREATE VIEW definitions (relkind 'v' in pg_class)
 
 -- psql \d / \dt use these (already supported)
 SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c
@@ -1935,9 +2094,12 @@ SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
 ```
 
 `pg_stat_activity` lists the **real** pgwire connections: their pid, the
-startup `user` / `application_name`, peer address, `active` / `idle` state,
-current statement text and start timestamps. The row is removed when the
-connection drops. `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`
+startup `user` / `application_name`, peer address, `active` / `idle` /
+`idle in transaction` state, current statement text and start timestamps.
+`pg_backend_pid()` returns the same synthetic pid the connection registers
+here, so `pg_cancel_backend(pg_backend_pid())` signals self as in PostgreSQL.
+The row is removed when the connection drops. `pg_cancel_backend(pid)` and
+`pg_terminate_backend(pid)`
 accept a backend of the calling user and return `true` when it was
 signalled, `false` for an unknown pid or another user's backend;
 termination makes every later statement on that backend fail with SQLSTATE
@@ -1947,11 +2109,16 @@ view is empty there.
 `pg_stat_user_tables` reports `n_live_tup` from the engine's visible row
 count and `n_tup_ins` / `n_tup_upd` / `n_tup_del` from per-table counters
 maintained on the storage publish paths (relaxed atomics, one add per
-batch — INSERT throughput is unchanged). `last_vacuum` is set by a real
-VACUUM and is `NULL` until one happens. On a replicated leader the
-apply-side append also counts as an insert on that node; a replica counts
-the rows it applies. Statistics the engine does not collect (`seq_scan`,
-`n_dead_tup`, column histogram) are `NULL`, never invented.
+batch — INSERT throughput is unchanged). `last_vacuum` and `vacuum_count`
+are set by a real VACUUM (including an in-memory one, which is a successful
+no-op) and are `NULL` / `0` until one happens. **These per-table counters are
+in-memory atomics and reset to zero on a clean restart** (except
+`n_live_tup`, which is recomputed from live rows); a monitoring dashboard
+that needs history across restarts must persist it externally. On a
+replicated leader the apply-side append also counts as an insert on that
+node; a replica counts the rows it applies. Statistics the engine does not
+collect (`seq_scan`, `n_dead_tup`, column histogram) are `NULL`, never
+invented.
 `pg_stat_statements` is deliberately keyed by statement *kind* because the
 metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
 
@@ -1967,18 +2134,24 @@ SELECT table_name, designated_timestamp, cluster_by, row_count,
 
 `designated_timestamp` is the ordinary `TIMESTAMP` column that keys the
 daily partitions (`DATE` columns never do); it is `NULL` for an unpartitioned
-table. (`information_schema.views`, `routines`, `parameters`, `statistics`
-and `pg_locks` are truthfully empty: this branch has no CREATE VIEW, no
-user-defined routines, no ANALYZE data and no user-visible lock manager.)
+table. (`routines`, `parameters`, `statistics` and `pg_locks` are truthfully
+empty: this branch has no user-defined routines, no ANALYZE data and no
+user-visible lock manager.) User views created with `CREATE VIEW` are queryable
+and are reported in `information_schema.views`, `information_schema.tables`
+(as `VIEW`) and `pg_class` (`relkind = 'v'`).
 
-### Wiring PRIMARY KEYs from the keyed-table branch
+### PRIMARY KEY / UNIQUE / FOREIGN KEY constraints
 
-This branch does not yet accept table constraints in `CREATE TABLE` — the
-keyed-table work is owned by another worker and is not merged here. No
-constraint is invented from column types: `table_constraints` and friends
-are empty today. Every view is generated from the engine's declared
-metadata, so when the keyed-table branch lands it only has to call one
-method at CREATE/ALTER time:
+Keyed tables are supported: `CREATE TABLE ... (id LONG PRIMARY KEY, ...)`
+records real constraints, and `table_constraints`, `key_column_usage`,
+`constraint_column_usage`, `referential_constraints`, `pg_constraint` and
+`pg_index` report them with no guessing — unkeyed tables have no rows. Each
+PRIMARY KEY / UNIQUE constraint has a backing index with a matching row in
+`pg_class` (`relkind = 'i'`) and `pg_constraint.conindid`, so the joins used
+by `psql \di`, SQLAlchemy `get_indexes` and pgjdbc `getIndexInfo` agree.
+`pg_get_indexdef(oid)` and `pg_get_constraintdef(oid)` return the definitions.
+No constraint is invented from column types. Every view is generated from
+the engine's declared metadata; a caller registers constraints through:
 
 ```rust
 use esuyo_tsdb::sql::catalog_meta::{ConstraintKind, TableConstraint};
@@ -2254,14 +2427,18 @@ rows:
   ```
 - **`EXPLAIN`** — one text column named `QUERY PLAN` describing the
   planned shape (scans, joins, filters, grouping, ordering, limits).
-  Only `FORMAT TEXT` is supported; other formats and options are
-  refused rather than approximated. `EXPLAIN ANALYZE` executes the
-  statement and appends measured rows scanned/returned, partitions
-  scanned and execution time lines.
+  `FORMAT TEXT` and `FORMAT JSON` are supported; other formats
+  (`YAML`, `XML`) are refused rather than approximated. `FORMAT JSON`
+  emits a PostgreSQL-shaped JSON array with a `Plan` object, returned
+  as `varchar` (OID 1043), not the `json` type (OID 114) — see
+  [Report-style SQL](#report-style-sql-pivot-unpivot-explain-json-and-compatibility).
+  `EXPLAIN ANALYZE` executes the statement and appends measured rows
+  scanned/returned, partitions scanned and execution time lines.
 
   ```sql
   EXPLAIN SELECT sym, count(*) FROM trades GROUP BY sym;
   EXPLAIN (ANALYZE, FORMAT TEXT) SELECT count(*) FROM trades;
+  EXPLAIN (FORMAT JSON) SELECT sym, count(*) FROM trades GROUP BY sym;
   ```
 - **Table-valued functions in `FROM`** — `generate_series` and `unnest`
   with constant arguments (literals, or parameters bound through the
@@ -2363,6 +2540,224 @@ rows:
   (`SELECT a, count(DISTINCT (a, b)) … GROUP BY a`) is refused with
   `0A000` instead of guessing a per-group answer.
 
+## JSON and array aggregates and functions
+
+PostgreSQL-compatible JSON and array aggregates/functions are available
+on both in-memory and on-disk tables (including sealed/updated rows).
+
+**JSON aggregates** — `json_agg`, `jsonb_agg`, `json_object_agg(key,
+value)`, `jsonb_object_agg(key, value)`. They support `FILTER (WHERE
+…)` and `DISTINCT`, plain and grouped/`SAMPLE BY` aggregation:
+
+```sql
+SELECT json_agg(v) FROM trades;
+SELECT jsonb_agg(DISTINCT sym) FROM trades;
+SELECT json_object_agg(sym, qty) FROM trades WHERE qty IS NOT NULL;
+SELECT json_agg(px) FILTER (WHERE up) FROM trades;
+```
+
+**JSON scalar functions/operators** — `to_json`, `to_jsonb`,
+`json_build_object`, `jsonb_build_object`, `json_extract_path`,
+`json_extract_path_text`, the `->` (JSON) and `->>` (text) operators,
+and `::json` / `::jsonb` casts:
+
+```sql
+SELECT to_json('he said "hi"'::text);          -- "he said \"hi\""
+SELECT json_build_object('a', 1, 'b', 2);      -- {"a" : 1, "b" : 2}
+SELECT '{"a":[10,20]}'::json -> 'a' ->> 1;     -- 20
+SELECT '{ "b" : 2, "a" : 1 }'::jsonb;          -- {"a": 1, "b": 2}
+```
+
+**Array aggregates/functions** — `array_agg` (keeps NULL elements),
+`string_agg(delim)`, `array_to_string`, `string_to_array`,
+`cardinality`, `array_length` / `array_upper`, `array_position`,
+`array_cat`, `array_append` and `array_prepend`. `array_agg` and
+`string_agg` support `DISTINCT`:
+
+```sql
+SELECT array_agg(DISTINCT sym) FROM trades;
+SELECT array_to_string(array_agg(sym), ', ') FROM trades;
+SELECT cardinality('{1,2,3}');                 -- 3
+SELECT string_to_array('a,b,,c', ',');         -- {a,b,"",c}
+```
+
+**Result types on the wire.** The result text is PostgreSQL's own
+text representation, and the declared result type carries the exact
+OID so clients that decode by OID (e.g. psycopg) get native JSON
+objects and arrays rather than plain strings: `json` = 114, `jsonb`
+= 3802, and arrays use the element-type array OID (`_int8` = 1016,
+`_int4` = 1007, `_text` = 1009, …). All are variable-width (RowDescription
+typlen `-1`). There is no `json`/`jsonb`/array *column* storage type:
+these values are carried as text internally and parsed by the client
+according to the reported OID. If a client requests **binary** result
+format, `jsonb` and array fields are still reported and encoded as
+*text* (so the client uses its text loader) — the engine does not
+produce their real PostgreSQL binary encodings. `json`'s binary form
+is its raw text, so it works in either format.
+
+**Text formatting and NULL semantics.** `json` preserves input/key
+order and PostgreSQL's `"key" : value` spacing; `jsonb` canonicalises
+(sorts keys by (length, bytes), last duplicate key wins, converts
+exponent-form numbers such as `1e2` to plain `100`) and uses
+`"key": value`; array elements are comma-separated. A `double
+precision` entering JSON follows PostgreSQL's `float8out` rule:
+scientific notation with a signed, at-least-two-digit exponent when
+the decimal exponent is below −4 or above 15 (`1e16` → `1e+16`,
+`1e-5` → `1e-05`), plain decimal otherwise (`1e15` →
+`1000000000000000`). `json_agg` / `jsonb_agg` turn SQL NULL inputs
+into JSON `null` and return SQL NULL on an empty group; object keys
+may not be NULL (the scalar `*_build_object` builders refuse a NULL
+key with `42804`, like `json_object_agg`); `array_agg` keeps NULL
+elements; `string_agg` skips them. FILTER removes rows entirely
+(without inserting a JSON null), and `DISTINCT` keeps one of each
+value. A float `NaN` is this engine's NULL sentinel, so `to_json`
+renders it as JSON `null`; `NUMERIC` specials are real values and
+render as JSON strings such as `"NaN"`.
+
+**Caveats:** an `ORDER BY` *inside* an aggregate call
+(`array_agg(x ORDER BY y)`, `json_agg(x ORDER BY y)`) is parsed but
+refused (`0A000`) rather than silently ignored — use a subquery with
+`ORDER BY` instead. Aggregate element order otherwise follows scan /
+task order and can change across a parallel merge, a seal, or between
+a leader and its replicas (see [Limits](#limits-and-differences-from-postgresql));
+add a deterministic `ORDER BY` on the outer query when order matters.
+Malformed JSON/array input is refused (`22P02` / a type error), never
+silently returned as NULL. Expected text in the tests is derived from
+PostgreSQL's documented output rules and an independent Python model
+(`tests/sql/json_model.py`); native psycopg decoding is exercised by
+the review harness in text format, and the binary-format fallback for
+jsonb/arrays is covered by both a wire-level unit test and the harness.
+
+## Report-style SQL: PIVOT, UNPIVOT, EXPLAIN JSON and compatibility
+
+These report-oriented features work on disk and in-memory tables,
+across day partitions, with NULLs and empty input, sealed/unsealed and
+deleted/updated rows, and on both the simple and extended (prepared)
+protocols. Extended-protocol `Describe` reports the same column names
+and wire types the query returns, so a client can bind and display the
+result without executing it.
+
+### PIVOT
+
+`PIVOT` turns rows into columns: one output column per value in an
+explicit `IN` list, each holding an aggregate. The SQL-standard form
+is a table factor in `FROM`:
+
+```sql
+SELECT * FROM trades
+  PIVOT (sum(qty) FOR sym IN ('AAPL' AS aapl, 'MSFT' AS msft));
+```
+
+Non-pivot, non-aggregate columns become the implicit `GROUP BY` keys.
+Multiple aggregates are allowed and are named `<value>_<aggregate>`:
+
+```sql
+SELECT d, "AAPL_sum_qty", "AAPL_count_qty"
+FROM trades PIVOT (sum(qty), count(qty) FOR sym IN ('AAPL','MSFT'));
+```
+
+A DuckDB-style statement form is also accepted and rewritten to the
+same plan; it requires an explicit `GROUP BY`:
+
+```sql
+PIVOT trades ON sym IN ('AAPL','MSFT') USING sum(qty) GROUP BY d;
+```
+
+`PIVOT IN (ANY)` and `IN (SELECT ...)` are refused (`0A000`) — dynamic
+column lists are not supported, so list the values explicitly. At most
+256 generated columns are allowed. `NULL` aggregate inputs follow
+normal aggregate semantics (`sum` ignores NULLs and is NULL when no
+row matches; `count` is 0). With no input rows the result is empty but
+the schema is still reported. A `NULL` in the `IN` list matches rows
+whose pivot column is NULL (`IS NULL`, not `= NULL`, which is never
+true), so it produces a populated column rather than a permanently
+empty one.
+
+PIVOT works over a base table, a CTE, a subquery or a join. When a
+derived table supplies the input, its text-ish keys may arrive as TEXT
+rather than SYMBOL; mixed `(TEXT, DOUBLE)` implicit group keys are
+supported (the general grouping path uses canonical text keys when a
+key has no packed word), so these queries return the same rows as the
+equivalent direct pivot. String `GROUP BY` keys are inferred as
+`SYMBOL` internally; both `SYMBOL` and `TEXT` are `varchar` (OID 1043)
+on the wire, so `Describe` matches PostgreSQL.
+
+### UNPIVOT
+
+`UNPIVOT` is the inverse: it turns columns into rows, one row per
+listed column, with a value column and a name column:
+
+```sql
+SELECT * FROM wide UNPIVOT (qty FOR sym IN (aapl, msft));
+```
+
+NULLs are excluded by default; `INCLUDE NULLS` keeps them as rows with
+a NULL value:
+
+```sql
+SELECT * FROM wide UNPIVOT INCLUDE NULLS (qty FOR sym IN (aapl, msft));
+```
+
+### `EXPLAIN (FORMAT JSON)`
+
+`FORMAT JSON` emits a PostgreSQL-shaped JSON array with a `Plan`
+object (`Node Type`, `Relation Name`, `Plans`, …); `ANALYZE` adds
+`Actual Rows`/`Actual Loops` and a top-level `Execution Time`. The
+column is `QUERY PLAN` of type `varchar` (OID 1043), not `json` (OID
+114), because the engine has no JSON type. `FORMAT YAML`/`XML` are
+refused.
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT * FROM trades;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM trades;
+```
+
+### FETCH and other compatibility shapes
+
+- `FETCH FIRST|NEXT n ROWS ONLY` lowers to `LIMIT` (optionally with
+  `OFFSET`); `WITH TIES` and `PERCENT` are refused. `LIMIT ALL` also
+  works. `VALUES` is usable as a query source.
+- `GROUPING()`/`GROUPING_ID()`, `IS DISTINCT FROM`, simple `CASE`,
+  `||` with NULL propagation, regex `~`/`~*` and `ILIKE`, `position()`
+  work as in PostgreSQL. `BETWEEN SYMMETRIC` is lowered to PostgreSQL's
+  `CASE WHEN a <= b THEN x BETWEEN a AND b ELSE x BETWEEN b AND a END`
+  and works in a select list, `WHERE`, `ORDER BY` and alongside further
+  `AND`/`OR` clauses. With a NULL bound the CASE condition is NULL, so
+  the ELSE branch decides: `5 BETWEEN SYMMETRIC NULL AND 10` is `false`.
+  A missing bound is a clean error (`0A000`), never a dropped connection.
+- Row constructors compare lexicographically with PostgreSQL NULL
+  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. For `<=`/`>=` the
+  first field is compared *strictly* (`a < c OR (a = c AND b <= d)`),
+  so `(1,2) <= (1,1)` is false. Comparing rows of different lengths is
+  a type error.
+- `ORDER BY expr USING <|>|<=|>=` maps to `ASC`/`DESC` (with `<=` and
+  `>=` behaving the same as `<` and `>`); other operators are refused.
+- Scalar helpers: `to_hex(n)`, `md5(text)`, `translate(s, from, to)`,
+  `overlay(s PLACING r FROM i [FOR n])` (a start below 1 is an error,
+  as with `SUBSTRING`; a start past the end appends),
+  `format(...)` (`%s`, `%d`, `%f`, `%.Nf`, `%I`, `%L`, `%%`; width and
+  position forms are refused; a value that cannot be converted for
+  `%d`/`%f` raises a cast-style error instead of emitting an empty
+  string), `LIKE ... ESCAPE` and `SIMILAR TO` / `NOT SIMILAR TO`.
+  `ESCAPE ''` disables escaping entirely. With any escape character,
+  an escaped escape is one literal occurrence (`'!' SIMILAR TO '!!'
+  ESCAPE '!'` is true); a non-backslash escape makes `\` an ordinary
+  character. An invalid/overlong ESCAPE is an error, not a guess.
+- `TABLESAMPLE` is refused (`0A000`) rather than silently returning
+  all rows. `encode()`/`decode()` are refused because `BYTEA` is not
+  supported — use `to_hex()`/`md5()` for hex output.
+
+```sql
+SELECT sym, qty FROM trades ORDER BY qty USING <;
+SELECT md5('abc'), to_hex(255), translate('abcde','abc','XY');
+SELECT 'a_c%d' LIKE 'a\_c\%d' ESCAPE '\';   -- t
+SELECT 5 BETWEEN SYMMETRIC 10 AND 1;       -- t
+SELECT sym FROM trades FETCH FIRST 2 ROWS ONLY;
+```
+
+See `tests/report_sql.rs` for examples checked against an independent
+Python model.
+
 ## Limits and differences from PostgreSQL
 
 Differences that will bite if you assume stock PostgreSQL behaviour,
@@ -2432,6 +2827,14 @@ each verified against the code/tests on this branch:
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
   [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
   Unknown features fail with `0A000` and the connection stays usable.
+- **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` is refused
+  rather than silently returning all rows; `encode()`/`decode()` are
+  refused (no `BYTEA`). Dynamic `PIVOT` (`IN (ANY)`, `IN (SELECT …)`)
+  and DuckDB `PIVOT` without an explicit `IN` list/`GROUP BY` are
+  refused; `WITH TIES`/`PERCENT` on `FETCH`, `FORMAT YAML`/`XML` on
+  `EXPLAIN`, and non-`< > <= >=` ordering operators in `ORDER BY ...
+  USING` are refused. See
+  [Report-style SQL](#report-style-sql-pivot-unpivot-explain-json-and-compatibility).
 - **Types and values:** storage widths are `bool` 1 B (no NULL),
   `smallint` 2 B, `integer` 4 B, `long`/`timestamp`/`float` 8 B,
   `real` 4 B, `numeric(p,s)` 8 B (`p ≤ 18`) or 16 B (`19 ≤ p ≤ 38`),
@@ -2446,13 +2849,25 @@ each verified against the code/tests on this branch:
   default (PostgreSQL-compatible), or nine with
   `SET esuyo_timestamp_precision = 9`. Binary wire/binary `COPY` remain
   microsecond-fixed; `ts::text` always uses the six-digit cast. See
-  [Timestamp precision](#timestamp-precision-and-client-introspection-helpers);
-  `::timestamptz` is treated as UTC.
-  Timestamp ± interval arithmetic **is** supported, including on a
-  column (`SELECT ts + interval '1 day' FROM t`, and literal forms such
-  as `'2026-12-11 10:00:00'::timestamp + interval '1 day'`), returning a
-  `timestamp`. A bare `INTERVAL '1 day'` expression (without a timestamp
-  operand) is still unsupported (`0A000`).
+  [Timestamp precision](#timestamp-precision-and-client-introspection-helpers).
+  `TIMESTAMPTZ` and `TIME` are real types now (distinct schema tokens
+  `timestamptz`/`time` over the same 8-byte storage, so older binaries
+  refuse such tables); casting a wall timestamp to `timestamptz` reads
+  it in the session zone, as in PostgreSQL. Timestamp ± interval
+  arithmetic **is** supported, including on a column (`SELECT ts +
+  interval '1 day' FROM t`, and literal forms such as
+  `'2026-12-11 10:00:00'::timestamp + interval '1 day'`), returning a
+  `timestamp`, and bare `INTERVAL` expressions are fully supported
+  (arithmetic, scaling, `extract`, `justify_*`) — but `INTERVAL`
+  **columns** are refused at `CREATE TABLE`. See
+  [Time zones, TIMESTAMPTZ, TIME and intervals](#time-zones-timestamptz-time-and-intervals)
+  for zone semantics and the accepted deviations:
+  `date_trunc(unit, plain_timestamp, zone)` validates the zone but
+  otherwise ignores it, `localtime` is refused (no host tzdata by
+  design), `timezone(zone, time)` returns the time-of-day unchanged, `TIMETZ`
+  input offsets are ignored, and inserting a `TIMESTAMPTZ` value into a
+  plain `TIMESTAMP` column stores the instant nanoseconds unchanged on
+  some paths instead of converting to the session wall reading.
 
  - **DATE arithmetic and casts (PostgreSQL semantics):** `DATE` is a distinct
    SQL type whose stored bytes are the same UTC-midnight nanoseconds used by

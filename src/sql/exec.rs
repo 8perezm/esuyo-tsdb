@@ -43,6 +43,36 @@ use super::expr::{
 };
 use super::ext_agg::{ExtAggFunc, ExtAggState};
 use super::financial::{compute_window_generic, FinAggState};
+
+/// Test-only switch: when disarmed, the symbol+bucket fast paths decline
+/// and the same SQL runs through the materialised generic aggregation
+/// path. Enabled in production; see `tests/bars_sym_bucket_differential.rs`.
+#[cfg(feature = "fault-inject")]
+static BARS_FASTPATH_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+#[cfg(feature = "fault-inject")]
+pub fn set_bars_fastpath_enabled(enabled: bool) {
+    BARS_FASTPATH_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(feature = "fault-inject")]
+pub(crate) fn bars_fastpath_enabled() -> bool {
+    BARS_FASTPATH_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(feature = "fault-inject")]
+static BARS_FASTPATH_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "fault-inject")]
+pub fn bars_fastpath_hits() -> u64 {
+    BARS_FASTPATH_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(feature = "fault-inject")]
+pub fn reset_bars_fastpath_hits() {
+    BARS_FASTPATH_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(feature = "fault-inject")]
+pub(crate) fn note_bars_fastpath_hit() {
+    BARS_FASTPATH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
     LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan,
@@ -53,8 +83,8 @@ use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
 use super::value::{
     date_of_timestamp_ns, day_start_ns, decimal_to_i64_round, float_to_i64_round, format_float,
-    format_timestamp_ns, parse_timestamp_ns, ExecStats, QueryResult, ResultColumn, ResultSet,
-    SqlType, Value,
+    format_timestamp_ns, parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns, ExecStats,
+    QueryResult, ResultColumn, ResultSet, SqlType, Value,
 };
 
 /// Rows per parallel chunk task.
@@ -981,11 +1011,19 @@ pub fn execute_plan<'a>(
             }
         }
         LogicalPlan::Vacuum { tables, date } => {
-            if repl_wal_ready(engine)? {
+            let result = if repl_wal_ready(engine)? {
                 repl_vacuum(engine, tables, *date, stats.cancel_token())
             } else {
                 execute_vacuum(engine, tables, *date, stats.cancel_token())
+            };
+            // A VACUUM statement always publishes `last_vacuum` /
+            // `vacuum_count`, on both the in-memory and the WAL-backed
+            // (replicated) paths — even when nothing was reclaimable.
+            // `execute_vacuum` / `repl_vacuum` own only the actual work.
+            if result.is_ok() {
+                publish_vacuum_stats(engine, tables, *date);
             }
+            result
         }
         LogicalPlan::Drop { names, if_exists } => {
             if repl_wal_ready(engine)? {
@@ -1054,8 +1092,14 @@ pub fn execute_plan<'a>(
         LogicalPlan::RenameTable { old, new } => {
             execute_rename(engine, old, new, stats.cancel_token())
         }
-        LogicalPlan::Explain { inner, analyze } => {
+        LogicalPlan::Explain {
+            inner,
+            analyze,
+            json,
+        } => {
             let mut lines = super::query_shapes::explain_lines(inner);
+            let mut actual_rows = 0usize;
+            let mut elapsed_ms = 0.0f64;
             if *analyze {
                 let started = std::time::Instant::now();
                 let mut inner_stats = ExecStats {
@@ -1065,12 +1109,14 @@ pub fn execute_plan<'a>(
                 match inner.as_ref() {
                     LogicalPlan::Select(qp) => {
                         let rs = execute_query(engine, qp, dict, now_ns, &mut inner_stats)?;
-                        lines.push(format!("Rows returned: {}", rs.rows().len()));
+                        actual_rows = rs.rows().len();
+                        lines.push(format!("Rows returned: {actual_rows}"));
                     }
                     _ => {
                         let rs = execute_plan(engine, inner, dict, now_ns, &mut inner_stats)?;
                         if let QueryResult::Rows(rs) = rs {
-                            lines.push(format!("Rows returned: {}", rs.rows().len()));
+                            actual_rows = rs.rows().len();
+                            lines.push(format!("Rows returned: {actual_rows}"));
                         }
                     }
                 }
@@ -1079,15 +1125,25 @@ pub fn execute_plan<'a>(
                     inner_stats.partitions_scanned
                 ));
                 lines.push(format!("Rows scanned: {}", inner_stats.rows_scanned));
-                lines.push(format!(
-                    "Execution time: {:.3} ms",
-                    started.elapsed().as_secs_f64() * 1e3
-                ));
+                elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+                lines.push(format!("Execution time: {elapsed_ms:.3} ms"));
             }
-            let rows: Vec<Vec<Value>> = lines.into_iter().map(|l| vec![Value::Text(l)]).collect();
+            let text = if *json {
+                super::explain_json::build(engine, inner, *analyze, actual_rows, elapsed_ms)
+            } else {
+                lines.join("\n")
+            };
+            // FORMAT TEXT keeps one line per row (existing behaviour);
+            // FORMAT JSON is a single JSON document in one row. Both are
+            // carried as text on the wire; see docs/USER-GUIDE.md.
+            let rows: Vec<Vec<Value>> = if *json {
+                vec![vec![Value::Text(text)]]
+            } else {
+                lines.into_iter().map(|l| vec![Value::Text(l)]).collect()
+            };
             Ok(QueryResult::Rows(ResultSet::from_rows(
-                vec!["QUERY PLAN".to_string()],
-                &[SqlType::Text],
+                vec![super::explain_json::result_column_name()],
+                &[super::explain_json::result_type()],
                 rows,
             )?))
         }
@@ -2201,6 +2257,20 @@ fn execute_vacuum(
         tag: "VACUUM".to_string(),
         rows_affected: 0,
     })
+}
+
+/// Publish `last_vacuum` / `vacuum_count` for every table a VACUUM
+/// statement targeted. Called once per successful statement from the
+/// dispatch, independent of whether the WAL-backed or in-memory path
+/// performed the reclamation, so the statistics stay truthful in both
+/// modes (a no-op VACUUM is still a VACUUM).
+fn publish_vacuum_stats(engine: &crate::Engine, tables: &[String], date: Option<Date>) {
+    if let Ok(targets) = vacuum_targets(engine, tables, date) {
+        let now_ns = super::value::now_ns();
+        for (handle, _) in &targets {
+            handle.table_stats().note_vacuum(now_ns);
+        }
+    }
 }
 
 /// Leader-side `VacuumPartition` entries: source + predicted expected
@@ -3825,7 +3895,16 @@ fn execute_delete(
             if seq_sensitive {
                 tasks.iter().map(scan_one).collect()
             } else {
-                tasks.par_iter().map(scan_one).collect()
+                {
+                    let zone = super::tz::current_zone();
+                    tasks
+                        .par_iter()
+                        .map(|t| {
+                            let _zone_guard = super::tz::enter_zone_value(zone);
+                            scan_one(t)
+                        })
+                        .collect()
+                }
             }
         };
         let chunk_hits = match scan_pool {
@@ -5059,7 +5138,12 @@ fn raw_scalar_to_value(v: RawScalar<'_>) -> Value {
 
 /// Old-row value at `idx` of a storage slice as a [`Value`] (RETURNING
 /// capture; symbol ids resolve through `dict`).
-fn slice_value_at(slice: ColumnSlice<'_>, idx: usize, dict: &SymSnapshot) -> Value {
+fn slice_value_at(
+    slice: ColumnSlice<'_>,
+    idx: usize,
+    dict: &SymSnapshot,
+    def: &ColumnDef,
+) -> Value {
     match slice {
         ColumnSlice::Bool(v) => match v.get(idx) {
             Some(b) => Value::Bool(*b != 0),
@@ -5093,7 +5177,19 @@ fn slice_value_at(slice: ColumnSlice<'_>, idx: usize, dict: &SymSnapshot) -> Val
             _ => Value::Null,
         },
         ColumnSlice::Timestamp(v) => match v.get(idx) {
-            Some(x) if *x != TIMESTAMP_NULL => Value::Timestamp(*x),
+            Some(x) if *x != TIMESTAMP_NULL => {
+                // Re-tag typmod-marked TIME/TIMESTAMPTZ/DATE storage so
+                // patch/RETURNING consumers see the seeded value kind.
+                if def.is_time() {
+                    Value::Time(*x)
+                } else if def.is_timestamptz() {
+                    Value::TimestampTz(*x)
+                } else if def.is_date() {
+                    Value::Date(*x)
+                } else {
+                    Value::Timestamp(*x)
+                }
+            }
             _ => Value::Null,
         },
         ColumnSlice::Numeric8 { coeff, scale } => match coeff.get(idx) {
@@ -5230,6 +5326,14 @@ fn raw_cell_value(def: &ColumnDef, cell: &[u8], dict: &SymSnapshot) -> Result<Va
             let x = i64::from_le_bytes(take(8)?.try_into().expect("8 bytes"));
             if x == TIMESTAMP_NULL {
                 Value::Null
+            } else if def.is_time() {
+                // Typmod-marked TIME/TIMESTAMPTZ/DATE storage: re-tag so
+                // successor-patch consumers keep the seeded value kind.
+                Value::Time(x)
+            } else if def.is_timestamptz() {
+                Value::TimestampTz(x)
+            } else if def.is_date() {
+                Value::Date(x)
             } else {
                 Value::Timestamp(x)
             }
@@ -5940,7 +6044,16 @@ fn execute_update(
         )
     };
     let scans: Vec<Result<Option<UpdatePartitionScan>>> = if parallel_parts {
-        let run = || parts.par_iter().map(scan_part).collect::<Vec<_>>();
+        let zone = super::tz::current_zone();
+        let run = || {
+            parts
+                .par_iter()
+                .map(|part| {
+                    let _zone_guard = super::tz::enter_zone_value(zone);
+                    scan_part(part)
+                })
+                .collect::<Vec<_>>()
+        };
         match delete_scan_pool_for_statement().0 {
             Some(pool) => pool.install(run),
             None => run(),
@@ -6011,7 +6124,7 @@ fn execute_update(
                 for &pos in positions {
                     let v = match new_values.get(&idx).and_then(|m| m.get(&pos)) {
                         Some(v) => v.clone(),
-                        None => slice_value_at(slice, pos as usize, dict),
+                        None => slice_value_at(slice, pos as usize, dict, def),
                     };
                     push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
                 }
@@ -6410,7 +6523,7 @@ fn execute_update_mem(
                 for &pos in positions {
                     let v = match new_values.get(&idx).and_then(|m| m.get(&pos)) {
                         Some(v) => v.clone(),
-                        None => slice_value_at(slice, pos as usize, dict),
+                        None => slice_value_at(slice, pos as usize, dict, def),
                     };
                     push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
                 }
@@ -8137,7 +8250,12 @@ impl<'a> RawScalar<'a> {
             Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
             // DATE is stored as midnight ns; the raw executor layer is
             // type-erased and the planned result type re-tags it on output.
-            Value::Date(ns) => RawScalar::Timestamp(*ns),
+            // TIME/TIMESTAMPTZ likewise travel as their storage ns.
+            Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
+            // INTERVAL has no storage column; render PG text so uses
+            // against typed columns fail with a type error, not a
+            // silent zero.
+            Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
             Value::Numeric(d) => RawScalar::Numeric(d.clone()),
             Value::Uuid(u) => RawScalar::Uuid(*u),
         }
@@ -8477,7 +8595,18 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
             RawScalar::Null => out.push(TIMESTAMP_NULL),
             RawScalar::Timestamp(ns) => out.push(*ns),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
-                out.push(parse_timestamp_ns(v.as_str().unwrap_or_default())?)
+                // Typmod-marked TIME/TIMESTAMPTZ columns parse their
+                // text form (session zone for offset-less tstz);
+                // plain TIMESTAMP (and DATE) keep timestamp parsing.
+                let text = v.as_str().unwrap_or_default();
+                let ns = if def.is_time() {
+                    parse_time_ns(text)?
+                } else if def.is_timestamptz() {
+                    parse_timestamptz_ns(text, super::tz::current_zone())?
+                } else {
+                    parse_timestamp_ns(text)?
+                };
+                out.push(ns)
             }
             other => {
                 return Err(Error::TypeError(format!(
@@ -12733,7 +12862,8 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
             }
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
-        Value::Date(ns) => RawScalar::Timestamp(*ns),
+        Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
+        Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
         Value::Numeric(d) => RawScalar::Numeric(d.clone()),
         Value::Uuid(u) => RawScalar::Uuid(*u),
     })
@@ -13083,6 +13213,7 @@ fn const_timestamp(expr: &Expr, dict: &SymSnapshot, now_ns: i64) -> Option<i64> 
         // A DATE literal is UTC midnight, so using it as a pruning bound
         // keeps the whole matching day (never prunes it away).
         Value::Date(ns) => Some(*ns),
+        Value::TimestampTz(ns) => Some(*ns),
         Value::Text(text) => parse_timestamp_ns(text).ok(),
         _ => None,
     }
@@ -14465,7 +14596,8 @@ impl KeyVal {
             Value::Timestamp(ns) => KeyVal::Timestamp(*ns),
             // Dates group/distinct by their midnight ns: two timestamps on
             // the same day cast to DATE collapse to one group.
-            Value::Date(ns) => KeyVal::Timestamp(*ns),
+            Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => KeyVal::Timestamp(*ns),
+            Value::Interval(iv) => KeyVal::Text(crate::sql::tz::format_interval_pg(*iv)),
             Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
             Value::Uuid(u) => KeyVal::Uuid(*u),
         }
@@ -14519,9 +14651,11 @@ enum AggKind {
     /// Collected non-NULL values for `median` (generic path only).
     Median(Vec<Value>),
     /// Collected values (NULLs included) for `array_agg` (generic path).
-    List(Vec<Value>),
-    /// Collected non-NULL values + literal delimiter for `string_agg`.
-    StrList(Vec<Value>, Option<String>),
+    /// Each value carries its inline-ORDER BY keys (empty when unordered).
+    List(Vec<(Value, Vec<Value>)>),
+    /// Collected non-NULL values + literal delimiter for `string_agg`,
+    /// with inline-ORDER BY keys per value.
+    StrList(Vec<(Value, Vec<Value>)>, Option<String>),
     /// Ordered-set / weighted aggregates (see `sql::financial`).
     Financial(FinAggState),
     /// Extension aggregates (see `sql::ext_agg`).
@@ -14660,6 +14794,7 @@ fn update_agg(
     state: &mut AggState,
     def: &AggregateDef,
     args: &[Option<&Value>],
+    order_vals: &[Value],
     dict: &SymSnapshot,
 ) -> Result<()> {
     let arg = args.first().copied().flatten();
@@ -14679,8 +14814,13 @@ fn update_agg(
         AggFunc::ArrayAgg => {
             // array_agg keeps NULLs (unlike the other aggregates).
             let Some(value) = arg else { return Ok(()) };
+            if let Some(seen) = &mut state.seen {
+                if !seen.insert(KeyVal::of(value)) {
+                    return Ok(());
+                }
+            }
             if let AggKind::List(values) = &mut state.kind {
-                values.push(value.clone());
+                values.push((value.clone(), order_vals.to_vec()));
             }
             Ok(())
         }
@@ -14690,8 +14830,13 @@ fn update_agg(
             if value.is_null() {
                 return Ok(());
             }
+            if let Some(seen) = &mut state.seen {
+                if !seen.insert(KeyVal::of(value)) {
+                    return Ok(());
+                }
+            }
             if let AggKind::StrList(values, _) = &mut state.kind {
-                values.push(value.clone());
+                values.push((value.clone(), order_vals.to_vec()));
             }
             Ok(())
         }
@@ -14947,6 +15092,49 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
     Ok(())
 }
 
+/// Sort collected `(value, order-keys)` pairs by the aggregate's inline
+/// ORDER BY. `nulls_first` is a per-key override (PostgreSQL default:
+/// NULLS LAST for ASC, NULLS FIRST for DESC when unspecified).
+fn sort_collected(
+    items: &mut [(Value, Vec<Value>)],
+    order_by: &[super::plan::AggregateOrder],
+    dict: &SymSnapshot,
+) {
+    if order_by.is_empty() {
+        return;
+    }
+    items.sort_by(|a, b| {
+        for (k, o) in order_by.iter().enumerate() {
+            let av = a.1.get(k).unwrap_or(&Value::Null);
+            let bv = b.1.get(k).unwrap_or(&Value::Null);
+            let mut ord = if av.is_null() != bv.is_null() {
+                // PostgreSQL default: NULLS FIRST for DESC, NULLS LAST for ASC.
+                let nulls_first = o.nulls_first.unwrap_or(o.desc);
+                if av.is_null() {
+                    if nulls_first {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                } else if nulls_first {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            } else {
+                compare_values(av, bv, dict)
+            };
+            if o.desc {
+                ord = ord.reverse();
+            }
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+}
+
 fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Result<Value> {
     Ok(match &state.kind {
         AggKind::Count(n) => Value::Long(i64::try_from(*n).unwrap_or(i64::MAX)),
@@ -15031,7 +15219,10 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             if values.is_empty() {
                 Value::Null
             } else {
-                Value::Text(format_pg_array_literal(values))
+                let mut items = values.clone();
+                sort_collected(&mut items, &def.order_by, dict);
+                let vals: Vec<Value> = items.into_iter().map(|(v, _)| v).collect();
+                Value::Text(format_pg_array_literal(&vals))
             }
         }
         AggKind::StrList(values, delim) => match delim {
@@ -15040,9 +15231,11 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
                 if values.is_empty() {
                     Value::Null
                 } else {
-                    let parts: Vec<String> = values
+                    let mut items = values.clone();
+                    sort_collected(&mut items, &def.order_by, dict);
+                    let parts: Vec<String> = items
                         .iter()
-                        .map(|v| v.to_text().unwrap_or_default())
+                        .map(|(v, _)| v.to_text().unwrap_or_default())
                         .collect();
                     Value::Text(parts.join(d))
                 }
@@ -15085,6 +15278,8 @@ pub(crate) fn median_value(values: &[Value], dict: &SymSnapshot) -> Result<Value
         (Value::Float(x), Value::Long(y)) => float_value(x / 2.0 + (*y as f64) / 2.0),
         (Value::Timestamp(x), Value::Timestamp(y)) => Value::Timestamp(ns_midpoint(*x, *y)),
         (Value::Date(x), Value::Date(y)) => Value::Date(ns_midpoint(*x, *y)),
+        (Value::Time(x), Value::Time(y)) => Value::Time(ns_midpoint(*x, *y)),
+        (Value::TimestampTz(x), Value::TimestampTz(y)) => Value::TimestampTz(ns_midpoint(*x, *y)),
         (Value::Numeric(x), Value::Numeric(y)) => {
             Value::Numeric(x.add(y)?.div(&Decimal::from_i64(2))?)
         }
@@ -15222,6 +15417,17 @@ struct PackedKey {
     w: [u64; 4],
     nulls: u32,
     len: u32,
+}
+
+/// Group key for the general path. Multi-key grouping normally packs each
+/// key into a `PackedKey`, but derived tables can carry TEXT (or exact
+/// numeric) group keys that have no packed word. Those use a canonical
+/// per-column text key so a mixed `(TEXT, DOUBLE)` key set still groups
+/// correctly instead of failing with an internal error.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum MultiGroupKey {
+    Packed(PackedKey),
+    Text(String),
 }
 
 /// Open-addressing single-word key table for the one-key packed
@@ -15480,6 +15686,11 @@ fn numeric_typed_ok(def: &AggregateDef) -> bool {
         // UUID aggregates to the generic Value path, which sees the real
         // values through `ScalarRef::Uuid` / `KeyVal::Uuid`.
         Some(SqlType::Uuid) => false,
+        // INTERVAL has no typed-slice accumulator (fresh_acc would
+        // default to MinMaxI and silently drop interval values, e.g.
+        // `max(ts - ts)` after TIMESTAMP-TIMESTAMP became interval):
+        // route to the generic Value path like UUID above.
+        Some(SqlType::Interval) => false,
         Some(SqlType::Numeric(_)) => match def.func {
             AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
                 matches!(def.arg, Some(Expr::Column { .. })) && numeric_agg_scale(def).is_some()
@@ -15489,6 +15700,30 @@ fn numeric_typed_ok(def: &AggregateDef) -> bool {
         },
         _ => true,
     }
+}
+
+/// Whether `def` is `SUM(a * b)` over two plain fixed-width numeric
+/// columns with a float result. The direct parted kernel folds the
+/// product into the float accumulator without materialising a
+/// full-length product vector; every other arithmetic shape stays on
+/// the generic path.
+fn mul_pair_shape(def: &AggregateDef) -> bool {
+    if def.func != AggFunc::Sum || def.ty != SqlType::Float || def.distinct {
+        return false;
+    }
+    let plain = |e: &Expr| match e {
+        Expr::Column { ty, .. } => matches!(ty, SqlType::Float | SqlType::Long),
+        _ => false,
+    };
+    matches!(
+        def.arg.as_ref(),
+        Some(Expr::Binary {
+            op: BinaryOp::Multiply,
+            left,
+            right,
+            ..
+        }) if plain(left) && plain(right)
+    )
 }
 
 /// `agg_mode` eligibility that also admits supported arithmetic expression
@@ -15874,7 +16109,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             } else {
                 match def.ty {
                     SqlType::Float | SqlType::Real => Acc::MinMaxF(None, false),
-                    SqlType::Timestamp | SqlType::Date => Acc::MinMaxTS(None, false),
+                    SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+                        Acc::MinMaxTS(None, false)
+                    }
                     SqlType::Bool => Acc::MinMaxB(None, false),
                     _ => Acc::MinMaxI(None, false),
                 }
@@ -15891,7 +16128,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             } else {
                 match def.ty {
                     SqlType::Float | SqlType::Real => Acc::MinMaxF(None, true),
-                    SqlType::Timestamp | SqlType::Date => Acc::MinMaxTS(None, true),
+                    SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+                        Acc::MinMaxTS(None, true)
+                    }
                     SqlType::Bool => Acc::MinMaxB(None, true),
                     _ => Acc::MinMaxI(None, true),
                 }
@@ -16009,10 +16248,11 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
         // MIN/MAX over DATE uses the timestamp accumulator (midnight ns);
         // re-tag the final value with the planned DATE type.
         Acc::MinMaxTS(best, _) => {
-            let wrap = if def.ty == SqlType::Date {
-                Value::Date
-            } else {
-                Value::Timestamp
+            let wrap = match def.ty {
+                SqlType::Date => Value::Date,
+                SqlType::Time => Value::Time,
+                SqlType::TimestampTz => Value::TimestampTz,
+                _ => Value::Timestamp,
             };
             best.map_or(Value::Null, wrap)
         }
@@ -19017,12 +19257,41 @@ impl KeyCol<'_> {
                     }
                 }
                 ScalarRef::Text(_) => None,
-                // Numeric/UUID keys decline the packed-gid fast path.
+                // Numeric/UUID/interval keys decline the packed-gid fast path.
                 ScalarRef::Numeric8(..)
                 | ScalarRef::Numeric16(..)
                 | ScalarRef::Decimal(_)
-                | ScalarRef::Uuid(_) => None,
+                | ScalarRef::Uuid(_)
+                | ScalarRef::Interval(_) => None,
             },
+        }
+    }
+
+    /// Canonical text form of row `i`, used when the key set cannot be
+    /// packed (a TEXT or exact-numeric key reached the multi-key path).
+    /// Values are type-prefixed so different SQL types cannot collide.
+    fn key_text(&self, i: usize, dict: &SymSnapshot) -> String {
+        match self {
+            KeyCol::Sym(s) => match s.get(i) {
+                Some(&idx) if canon_symbol(idx, dict.len()) != SYMBOL_NULL => {
+                    format!("s:{}", dict.get_str(idx).unwrap_or("<unknown>"))
+                }
+                _ => "n".to_string(),
+            },
+            KeyCol::I(c) => c
+                .get(i)
+                .map_or_else(|| "n".to_string(), |v| format!("i:{v}")),
+            KeyCol::F(c) => c
+                .get(i)
+                .map_or_else(|| "n".to_string(), |v| format!("f:{}", f64_key_word(v))),
+            KeyCol::B(c) => c
+                .get(i)
+                .map_or_else(|| "n".to_string(), |b| format!("b:{b}")),
+            KeyCol::Text(t) => t
+                .get(i)
+                .and_then(|o| o.as_ref())
+                .map_or_else(|| "n".to_string(), |s| format!("t:{s}")),
+            KeyCol::Any(v) => format!("v:{:?}", v.get_value(i, dict)),
         }
     }
 }
@@ -19228,19 +19497,24 @@ fn compute_gids(
                 )?;
             }
             _ => {
-                let mut table = SingleTable::new();
+                // A non-packable single key (text/exact numeric from a
+                // derived table): use its canonical text form instead of
+                // failing the whole query.
+                let mut map: FxHashMap<String, u32> = fx_map_with_capacity(len.clamp(16, 8192));
                 for i in 0..len {
                     if !kept(mask, i) {
                         continue;
                     }
-                    let (word, is_null) = keycols[0]
-                        .try_word(i, dict)
-                        .ok_or_else(|| internal_err("text key reached the packed grouping path"))?;
-                    let candidate = next_gid(reps.len())?;
-                    let (gid, inserted) = table.get_or_insert(word, is_null, candidate);
-                    if inserted {
-                        reps.push(i);
-                    }
+                    let key = keycols[0].key_text(i, dict);
+                    let gid = match map.entry(key) {
+                        MapEntry::Occupied(e) => *e.get(),
+                        MapEntry::Vacant(e) => {
+                            let gid = next_gid(reps.len())?;
+                            e.insert(gid);
+                            reps.push(i);
+                            gid
+                        }
+                    };
                     gids[i] = gid;
                 }
             }
@@ -19248,9 +19522,11 @@ fn compute_gids(
         return Ok(GidResult { gids, reps });
     }
 
-    // Packed-key hash path (2..=4 keys — text keys in multi-key
-    // grouping are routed to the generic path by `agg_mode`).
-    let mut map: FxHashMap<PackedKey, u32> = fx_map_with_capacity(len.clamp(16, 8192));
+    // Packed-key hash path (2..=4 keys). A derived table can carry a
+    // TEXT/exact-numeric group key that has no packed word; use a
+    // canonical text key for the whole row in that case so mixed
+    // (TEXT, DOUBLE) key sets still group correctly.
+    let mut map: FxHashMap<MultiGroupKey, u32> = fx_map_with_capacity(len.clamp(16, 8192));
     for i in 0..len {
         if !kept(mask, i) {
             continue;
@@ -19260,16 +19536,33 @@ fn compute_gids(
             nulls: 0,
             len: nkeys as u32,
         };
+        let mut packable = true;
         for (pos, kc) in keycols.iter().enumerate() {
-            let (word, is_null) = kc
-                .try_word(i, dict)
-                .ok_or_else(|| internal_err("text key reached the packed grouping path"))?;
-            pk.w[pos] = word;
-            if is_null {
-                pk.nulls |= 1 << pos;
+            match kc.try_word(i, dict) {
+                Some((word, is_null)) => {
+                    pk.w[pos] = word;
+                    if is_null {
+                        pk.nulls |= 1 << pos;
+                    }
+                }
+                None => {
+                    packable = false;
+                    break;
+                }
             }
         }
-        match map.entry(pk) {
+        let key = if packable {
+            MultiGroupKey::Packed(pk)
+        } else {
+            MultiGroupKey::Text(
+                keycols
+                    .iter()
+                    .map(|kc| kc.key_text(i, dict))
+                    .collect::<Vec<_>>()
+                    .join("\u{1}"),
+            )
+        };
+        match map.entry(key) {
             MapEntry::Occupied(entry) => gids[i] = *entry.get(),
             MapEntry::Vacant(entry) => {
                 let gid = next_gid(reps.len())?;
@@ -21152,19 +21445,19 @@ fn vector_to_result_column(
                 .iter()
                 .map(|&x| if x == i64::MIN { None } else { Some(x) })
                 .collect();
-            if ty == SqlType::Date {
-                ResultColumn::Date(vals)
-            } else {
-                ResultColumn::Timestamp(vals)
+            match ty {
+                SqlType::Date => ResultColumn::Date(vals),
+                SqlType::Time => ResultColumn::Time(vals),
+                SqlType::TimestampTz => ResultColumn::TimestampTz(vals),
+                _ => ResultColumn::Timestamp(vals),
             }
         }
-        Vector::TimestampVec(s) => {
-            if ty == SqlType::Date {
-                ResultColumn::Date(s.clone())
-            } else {
-                ResultColumn::Timestamp(s.clone())
-            }
-        }
+        Vector::TimestampVec(s) => match ty {
+            SqlType::Date => ResultColumn::Date(s.clone()),
+            SqlType::Time => ResultColumn::Time(s.clone()),
+            SqlType::TimestampTz => ResultColumn::TimestampTz(s.clone()),
+            _ => ResultColumn::Timestamp(s.clone()),
+        },
         Vector::Numeric8Slice { coeff, scale } => ResultColumn::Numeric(
             coeff
                 .iter()
@@ -21195,6 +21488,7 @@ fn vector_to_result_column(
         }
         Vector::UuidVec(s) => ResultColumn::Uuid(s.clone()),
         Vector::UuidOptSlice(s) => ResultColumn::Uuid(s.to_vec()),
+        Vector::IntervalVec(s) => ResultColumn::Interval(s.clone()),
     };
     let kind_ok = match (&col, ty) {
         (ResultColumn::Bool(_), SqlType::Bool) => true,
@@ -21205,6 +21499,9 @@ fn vector_to_result_column(
         (ResultColumn::Float(_), SqlType::Float) => true,
         (ResultColumn::Timestamp(_), SqlType::Timestamp) => true,
         (ResultColumn::Date(_), SqlType::Date) => true,
+        (ResultColumn::Time(_), SqlType::Time) => true,
+        (ResultColumn::TimestampTz(_), SqlType::TimestampTz) => true,
+        (ResultColumn::Interval(_), SqlType::Interval) => true,
         (ResultColumn::Numeric(_), SqlType::Numeric(_)) => true,
         (ResultColumn::Uuid(_), SqlType::Uuid) => true,
         (ResultColumn::Text(_), _) => expected_text,
@@ -21283,11 +21580,23 @@ fn compact_result_column(col: &mut ResultColumn, mask: &[bool], kept: usize) {
             }
             *v = out;
         }
-        ResultColumn::Timestamp(v) | ResultColumn::Date(v) => {
+        ResultColumn::Timestamp(v)
+        | ResultColumn::Date(v)
+        | ResultColumn::Time(v)
+        | ResultColumn::TimestampTz(v) => {
             let mut out = Vec::with_capacity(kept);
             for (i, &x) in v.iter().enumerate() {
                 if mask.get(i).copied().unwrap_or(false) {
                     out.push(x);
+                }
+            }
+            *v = out;
+        }
+        ResultColumn::Interval(v) => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, x) in v.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(*x);
                 }
             }
             *v = out;
@@ -21456,6 +21765,9 @@ fn append_result_columns(dst: &mut Vec<ResultColumn>, src: Vec<ResultColumn>) ->
             (ResultColumn::Float(a), ResultColumn::Float(mut b)) => a.append(&mut b),
             (ResultColumn::Timestamp(a), ResultColumn::Timestamp(mut b)) => a.append(&mut b),
             (ResultColumn::Date(a), ResultColumn::Date(mut b)) => a.append(&mut b),
+            (ResultColumn::Time(a), ResultColumn::Time(mut b)) => a.append(&mut b),
+            (ResultColumn::TimestampTz(a), ResultColumn::TimestampTz(mut b)) => a.append(&mut b),
+            (ResultColumn::Interval(a), ResultColumn::Interval(mut b)) => a.append(&mut b),
             (ResultColumn::Numeric(a), ResultColumn::Numeric(mut b)) => a.append(&mut b),
             (ResultColumn::Uuid(a), ResultColumn::Uuid(mut b)) => a.append(&mut b),
             (ResultColumn::Text(a), ResultColumn::Text(mut b)) => a.append(&mut b),
@@ -21540,6 +21852,21 @@ fn gather_result_columns(
                     .map(|&p| b.get(p as usize).copied().flatten())
                     .collect(),
             ),
+            ResultColumn::Time(b) => ResultColumn::Time(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::TimestampTz(b) => ResultColumn::TimestampTz(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Interval(b) => ResultColumn::Interval(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
             ResultColumn::Text(b) => ResultColumn::Text(
                 perm.iter()
                     .map(|&p| b.get(p as usize).cloned().flatten())
@@ -21587,6 +21914,9 @@ fn clone_result_slice(rs: &ResultSet, start: usize, n: usize) -> ResultSet {
             RC::Float(v) => RC::Float(v[start..end].to_vec()),
             RC::Timestamp(v) => RC::Timestamp(v[start..end].to_vec()),
             RC::Date(v) => RC::Date(v[start..end].to_vec()),
+            RC::Time(v) => RC::Time(v[start..end].to_vec()),
+            RC::TimestampTz(v) => RC::TimestampTz(v[start..end].to_vec()),
+            RC::Interval(v) => RC::Interval(v[start..end].to_vec()),
             RC::Numeric(v) => RC::Numeric(v[start..end].to_vec()),
             RC::Uuid(v) => RC::Uuid(v[start..end].to_vec()),
             RC::Text(v) => RC::Text(v[start..end].to_vec()),
@@ -21656,7 +21986,18 @@ fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<
                     v.truncate(l);
                 }
             }
-            ResultColumn::Timestamp(v) | ResultColumn::Date(v) => {
+            ResultColumn::Timestamp(v)
+            | ResultColumn::Date(v)
+            | ResultColumn::Time(v)
+            | ResultColumn::TimestampTz(v) => {
+                if offset > 0 {
+                    v.drain(0..offset.min(v.len()));
+                }
+                if let Some(l) = limit {
+                    v.truncate(l);
+                }
+            }
+            ResultColumn::Interval(v) => {
                 if offset > 0 {
                     v.drain(0..offset.min(v.len()));
                 }
@@ -22073,6 +22414,16 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
         }
         arg_vectors.push(vectors);
     }
+    // Inline ORDER BY keys for collecting aggregates (array_agg/string_agg).
+    let mut order_vectors: Vec<Vec<super::expr::Vector<'_>>> =
+        Vec::with_capacity(plan.aggregates.len());
+    for def in &plan.aggregates {
+        let mut vecs = Vec::with_capacity(def.order_by.len());
+        for o in &def.order_by {
+            vecs.push(eval_expr(&o.expr, chunk)?);
+        }
+        order_vectors.push(vecs);
+    }
 
     // Single-symbol-column fast path: group on raw dictionary indexes.
     let sym_slice: Option<&[u32]> = if plan.group_by.len() == 1
@@ -22112,10 +22463,11 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
             (key, values)
         };
         let group = ensure_group(plan, key, key_values, &mut result);
-        for (def, (state, vectors)) in plan
+        for (aidx, (def, (state, vectors))) in plan
             .aggregates
             .iter()
             .zip(group.states.iter_mut().zip(arg_vectors.iter()))
+            .enumerate()
         {
             // Fixed stack array: every planned aggregate has at most two
             // operands, so the generic path never allocates per row.
@@ -22124,7 +22476,11 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
                 owned[k] = vector.as_ref().map(|v| v.get_value(i, dict));
             }
             let args = [owned[0].as_ref(), owned[1].as_ref()];
-            update_agg(state, def, &args, dict)?;
+            let order_vals: Vec<Value> = order_vectors[aidx]
+                .iter()
+                .map(|v| v.get_value(i, dict))
+                .collect();
+            update_agg(state, def, &args, &order_vals, dict)?;
         }
     }
     Ok(result)
@@ -22363,10 +22719,12 @@ pub fn execute_select<'a>(
                         deleted: partition.deleted_state().cloned(),
                     });
                 }
+                let zone = super::tz::current_zone();
                 let (mut sels, mut sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
                     .par_iter()
                     .zip(scanned_dates.par_iter())
                     .map(|(source, date)| {
+                        let _zone_guard = super::tz::enter_zone_value(zone);
                         attr_selection(
                             &handle,
                             *date,
@@ -22531,7 +22889,12 @@ fn estimated_column_bytes(col: &ResultColumn) -> u64 {
         ResultColumn::Bool(_) => 2,
         ResultColumn::Short(_) => 4,
         ResultColumn::Int(_) => 8,
-        ResultColumn::Long(_) | ResultColumn::Timestamp(_) | ResultColumn::Date(_) => 16,
+        ResultColumn::Long(_)
+        | ResultColumn::Timestamp(_)
+        | ResultColumn::Date(_)
+        | ResultColumn::Time(_)
+        | ResultColumn::TimestampTz(_) => 16,
+        ResultColumn::Interval(_) => 40,
         ResultColumn::Real(_) => 8,
         ResultColumn::Float(_) => 16,
         ResultColumn::Numeric(_) => 32,
@@ -22789,9 +23152,13 @@ fn run_select<'a>(
         }
     };
 
+    let zone = super::tz::current_zone();
     let outputs: Vec<TaskOutput> = tasks
         .par_iter()
-        .map(run_task)
+        .map(|task| {
+            let _zone_guard = super::tz::enter_zone_value(zone);
+            run_task(task)
+        })
         .map(|out| {
             let out = out?;
             if !charge_upfront {
@@ -22886,9 +23253,11 @@ fn merge_typed_dense_sym(
                 slot_refs[slot].push(((ci as u64) << 32) | base as u64);
             }
         }
+        let zone = super::tz::current_zone();
         order
             .par_iter()
             .map(|&slot| -> Result<(u32, Vec<Acc>)> {
+                let _zone_guard = super::tz::enter_zone_value(zone);
                 let mut accs: Vec<Acc> = defs.iter().map(fresh_acc).collect();
                 for &packed in &slot_refs[slot as usize] {
                     let ci = (packed >> 32) as usize;
@@ -23283,6 +23652,126 @@ fn finish_with_no_sources(plan: &SelectPlan, dict: &SymSnapshot, now_ns: i64) ->
 // materialised-relation executor for joins / derived tables / CTEs.
 // ---------------------------------------------------------------------------
 
+/// Fixed-width epoch-aligned bucket interval (ns) implied by a
+/// `date_trunc` / `time_bucket` / `xbar` expression over `ts_idx`.
+/// Calendar units that are not an epoch offset (ISO week, month,
+/// quarter, year) are declined so the generic path keeps their exact
+/// semantics.
+fn sym_bucket_interval(expr: &Expr, ts_idx: usize) -> Option<i64> {
+    let Expr::Function { name, args, .. } = expr else {
+        return None;
+    };
+    let is_ts = |e: &Expr| matches!(e, Expr::Column { idx, .. } if *idx == ts_idx);
+    match (name.as_str(), args.as_slice()) {
+        ("date_trunc", [unit, ts]) if is_ts(ts) => {
+            let Expr::Literal(Value::Text(u)) = unit else {
+                return None;
+            };
+            match u.trim().to_ascii_lowercase().as_str() {
+                "second" | "seconds" => Some(1_000_000_000),
+                "minute" | "minutes" => Some(60_000_000_000),
+                "hour" | "hours" => Some(3_600_000_000_000),
+                "day" | "days" => Some(crate::sql::value::NS_PER_DAY),
+                _ => None,
+            }
+        }
+        ("time_bucket" | "xbar" | "bar", [interval, ts]) if is_ts(ts) => {
+            let Expr::Literal(Value::Text(t)) = interval else {
+                return None;
+            };
+            // The generic time_bucket/xbar parser rejects compact
+            // spellings such as '1h', '2h' and '1s' ("needs a unit").
+            // Only rewrite text it would also accept: a number and a
+            // unit word separated by whitespace. Declining anything
+            // else keeps the generic path (and its old error) intact.
+            if t.split_whitespace().count() < 2 {
+                return None;
+            }
+            crate::sql::pg_compat::parse_interval_ns(t).filter(|&ns| ns > 0)
+        }
+        _ => None,
+    }
+}
+
+/// Rewrite `GROUP BY sym, <time bucket>` into the equivalent SAMPLE BY
+/// plan so both spellings share the symbol-slice bucket kernel. The
+/// bucket expression in the projection/ORDER BY becomes a bare
+/// reference to the designated timestamp, which `sample_synthetic_parts`
+/// then replaces with the synthetic bucket column. Anything this cannot
+/// prove equivalent (other keys, HAVING, LIMIT, non-aligned buckets)
+/// returns `None` and keeps the generic GROUP BY path.
+fn rewrite_sym_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> Option<SelectPlan> {
+    #[cfg(feature = "fault-inject")]
+    if !bars_fastpath_enabled() {
+        return None;
+    }
+    if plan.sample_by.is_some()
+        || plan.latest_on.is_some()
+        || plan.source.is_some()
+        || !plan.windows.is_empty()
+        || plan.group_by.len() != 2
+        || plan.having.is_some()
+        || plan.distinct
+        || plan.limit.is_some()
+        || plan.offset != 0
+        || plan.table.is_none()
+    {
+        return None;
+    }
+    let table = plan.table.as_ref()?;
+    let handle = engine.lookup_table(table).ok()?;
+    let ts_idx = handle.designated_ts_index()?;
+    let sym_pos = plan.group_by.iter().position(|e| {
+        matches!(
+            e,
+            Expr::Column {
+                ty: SqlType::Symbol,
+                ..
+            }
+        )
+    })?;
+    let bucket_expr = &plan.group_by[1 - sym_pos];
+    let interval = sym_bucket_interval(bucket_expr, ts_idx)?;
+    let sym_idx = match &plan.group_by[sym_pos] {
+        Expr::Column { idx, .. } => *idx,
+        _ => return None,
+    };
+    if interval <= 0 || crate::sql::value::NS_PER_DAY % interval != 0 {
+        return None;
+    }
+
+    let mut out = plan.clone();
+    let ts_ref = Expr::Column {
+        idx: ts_idx,
+        name: plan
+            .columns
+            .get(ts_idx)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "ts".to_string()),
+        ty: SqlType::Timestamp,
+    };
+    let replace_bucket = |e: &Expr| -> Expr {
+        rewrite_expr_nodes(e, &|node| (node == bucket_expr).then(|| ts_ref.clone()))
+    };
+    for item in &mut out.projection {
+        item.expr = replace_bucket(&item.expr);
+    }
+    for item in &mut out.order_by {
+        item.expr = replace_bucket(&item.expr);
+    }
+    out.group_by = Vec::new();
+    out.sample_by = Some(SamplePlan {
+        interval_ns: interval,
+        fill: FillSpec::None,
+        align_first: false,
+        ts_idx,
+        key_cols: vec![sym_idx],
+        zone: None,
+    });
+    out.is_aggregate = true;
+    Some(out)
+}
+
 /// Execute a planned query (single `SELECT` or `UNION [ALL]`). Scalar
 /// and `IN`/`EXISTS` subqueries (already verified uncorrelated by the
 /// planner) are executed once here and rewritten to literals before
@@ -23312,6 +23801,13 @@ pub fn execute_query(
                 ));
             }
             let rewritten = rewrite_select_plan(engine, sel, dict, now_ns, stats)?;
+            if rewritten.sample_by.is_none() {
+                if let Some(bucketed) = rewrite_sym_time_bucket_group(engine, &rewritten) {
+                    #[cfg(feature = "fault-inject")]
+                    note_bars_fastpath_hit();
+                    return execute_sample_by(engine, &bucketed, dict, now_ns, stats);
+                }
+            }
             if rewritten.sample_by.is_some() {
                 return execute_sample_by(engine, &rewritten, dict, now_ns, stats);
             }
@@ -23441,6 +23937,18 @@ fn relcol_to_result_column(
                 .collect(),
         ),
         (RelCol::Timestamp(v), SqlType::Date) => ResultColumn::Date(
+            v.iter()
+                .take(n)
+                .map(|&x| if x == i64::MIN { None } else { Some(x) })
+                .collect(),
+        ),
+        (RelCol::Timestamp(v), SqlType::Time) => ResultColumn::Time(
+            v.iter()
+                .take(n)
+                .map(|&x| if x == i64::MIN { None } else { Some(x) })
+                .collect(),
+        ),
+        (RelCol::Timestamp(v), SqlType::TimestampTz) => ResultColumn::TimestampTz(
             v.iter()
                 .take(n)
                 .map(|&x| if x == i64::MIN { None } else { Some(x) })
@@ -23814,9 +24322,11 @@ fn run_plan_over_relation(
     }
     let prof = exec_profile_enabled();
     let t_chunks = prof.then(std::time::Instant::now);
+    let zone = super::tz::current_zone();
     let outputs: Vec<TaskOutput> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel)?;
             let chunk = relation_chunk(rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
@@ -24067,24 +24577,40 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
-        SqlType::Timestamp | SqlType::Date => RelCol::Timestamp(
+        SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+            RelCol::Timestamp(
+                vals.iter()
+                    .map(|v| match v {
+                        Value::Timestamp(ns)
+                        | Value::Date(ns)
+                        | Value::Time(ns)
+                        | Value::TimestampTz(ns) => *ns,
+                        Value::Long(x) => *x,
+                        _ => i64::MIN,
+                    })
+                    .collect(),
+            )
+        }
+        SqlType::Interval => RelCol::Text(
             vals.iter()
                 .map(|v| match v {
-                    Value::Timestamp(ns) | Value::Date(ns) => *ns,
-                    Value::Long(x) => *x,
-                    _ => i64::MIN,
-                })
-                .collect(),
-        ),
-        SqlType::Symbol | SqlType::Text => RelCol::Text(
-            vals.iter()
-                .map(|v| match v {
-                    Value::Text(s) => Some(s.clone()),
+                    Value::Interval(iv) => Some(crate::sql::tz::format_interval_pg(*iv)),
                     Value::Null => None,
                     other => other.to_text(),
                 })
                 .collect(),
         ),
+        SqlType::Symbol | SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
+            RelCol::Text(
+                vals.iter()
+                    .map(|v| match v {
+                        Value::Text(s) => Some(s.clone()),
+                        Value::Null => None,
+                        other => other.to_text(),
+                    })
+                    .collect(),
+            )
+        }
         SqlType::Numeric(_) => RelCol::Numeric(
             vals.iter()
                 .map(|v| match v {
@@ -26851,6 +27377,115 @@ fn bucket_start_ns(ts: i64, interval: i64, anchor: i64) -> i64 {
     )
 }
 
+/// Zoned `SAMPLE BY` bucket label for instant `ts`: the largest
+/// bucket-boundary instant at or before `ts`. Boundaries are the
+/// instants whose wall reading sits on the interval grid (epoch
+/// anchored in wall space), plus the transition instant itself when
+/// the grid wall falls inside a spring-forward gap. Occurrence
+/// aware: in the repeated fall-back hour the same grid wall occurs
+/// twice, and rows in the second occurrence label to the second
+/// occurrence's start instant instead of merging into the first
+/// (defect #3).
+fn zoned_bucket_label(zone: &crate::sql::tz::Zone, ts: i64, interval: i64) -> i64 {
+    let wall = zone.utc_to_wall(ts);
+    let pb = bucket_start_ns(wall, interval, 0);
+    let cands = zone.wall_candidates(pb);
+    if let Some(&c) = cands.iter().rev().find(|&&c| c <= ts) {
+        return c;
+    }
+    if !cands.is_empty() {
+        // Every occurrence starts after `ts` (should not happen for
+        // a wall bucket containing `ts`); fold-0 is the least-wrong
+        // label.
+        return cands[0];
+    }
+    // Grid wall inside a spring-forward gap: the bucket starts at
+    // the transition instant, where the wall jumps past the gap.
+    zone.gap_boundary_instant(pb)
+}
+
+/// Every zoned bucket-boundary instant for grid walls in
+/// `wall_lo..=wall_hi` (step `interval`), sorted and deduplicated.
+/// A gap grid wall contributes the transition instant (which may
+/// coincide with the next wall's occurrence — deduplicated).
+fn zoned_boundary_instants(
+    zone: &crate::sql::tz::Zone,
+    wall_lo: i64,
+    wall_hi: i64,
+    interval: i64,
+) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut w = wall_lo;
+    loop {
+        let cands = zone.wall_candidates(w);
+        if cands.is_empty() {
+            out.push(zone.gap_boundary_instant(w));
+        } else {
+            out.extend(cands);
+        }
+        if w >= wall_hi {
+            break;
+        }
+        match w.checked_add(interval) {
+            Some(next) if next > w => w = next,
+            _ => break,
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Zoned bucket-boundary instants strictly between labels `a` and
+/// `b` (the buckets `FILL` must synthesise between two observed
+/// buckets). Walks grid walls from one step before `a`'s wall bucket
+/// to one step after `b`'s, so gap-transition labels (whose wall is
+/// past the gap) and repeated fall-back walls are both covered.
+fn zoned_boundaries_between(
+    zone: &crate::sql::tz::Zone,
+    a: i64,
+    b: i64,
+    interval: i64,
+) -> Vec<i64> {
+    if b <= a {
+        return Vec::new();
+    }
+    let wall_lo = bucket_start_ns(zone.utc_to_wall(a), interval, 0).saturating_sub(interval);
+    let wall_hi = bucket_start_ns(zone.utc_to_wall(b), interval, 0).saturating_add(interval);
+    zoned_boundary_instants(zone, wall_lo, wall_hi, interval)
+        .into_iter()
+        .filter(|&x| x > a && x < b)
+        .collect()
+}
+
+/// Number of zoned bucket steps from label `a` to label `b` (the
+/// count of boundary instants in `(a, b]`). Wall-space: a 47-hour
+/// spring-forward span over a 1-day grid is 2 steps, and the
+/// fall-back repeated hour counts as its own step (defects #3/#4).
+/// Returns `None` when the walk would exceed `cap` wall steps plus
+/// a per-day slack for repeated walls, so absurd ranges error out
+/// instead of enumerating forever.
+fn zoned_steps_between(
+    zone: &crate::sql::tz::Zone,
+    a: i64,
+    b: i64,
+    interval: i64,
+    cap: i64,
+) -> Option<i128> {
+    if b <= a {
+        return Some(0);
+    }
+    let wall_lo = bucket_start_ns(zone.utc_to_wall(a), interval, 0).saturating_sub(interval);
+    let wall_hi = bucket_start_ns(zone.utc_to_wall(b), interval, 0).saturating_add(interval);
+    let walk_steps = (i128::from(wall_hi) - i128::from(wall_lo)) / i128::from(interval) + 1;
+    let day_slack = (i128::from(b) - i128::from(a)) / i128::from(crate::sql::value::NS_PER_DAY) + 2;
+    if walk_steps > i128::from(cap) + 4 * day_slack + 4 {
+        return None;
+    }
+    let bounds = zoned_boundary_instants(zone, wall_lo, wall_hi, interval);
+    Some(bounds.iter().filter(|&&x| x > a && x <= b).count() as i128)
+}
+
 /// LINEAR-fill interpolation between two `Numeric` anchors (task
 /// N3: `sum(bigint)`/numeric aggregates return `Numeric`, so they
 /// must interpolate like `Long` aggregates did). Exact i128
@@ -26897,6 +27532,20 @@ fn apply_sample_fill(
     if matches!(sample.fill, FillSpec::None) || rows.is_empty() {
         return Ok(rows);
     }
+    // Zoned (non-align-first) fills step in wall space: the labels
+    // between two observed buckets are the zone's bucket boundaries,
+    // whose instant spacing is 23 h/25 h across DST changes, not
+    // `interval_ns` (defects #3/#4). Align-first buckets are spaced
+    // in instant space even with a zone, so they keep the plain
+    // stepping below.
+    let fill_zone: Option<crate::sql::tz::Zone> = if sample.align_first {
+        None
+    } else {
+        sample
+            .zone
+            .as_deref()
+            .and_then(|n| crate::sql::tz::parse_zone(n).ok())
+    };
     let nkeys = sample.key_cols.len();
     let agg_off = 1 + nkeys;
     let mut group_order: Vec<Vec<KeyVal>> = Vec::new();
@@ -26930,7 +27579,17 @@ fn apply_sample_fill(
         let first_ts = value_to_ts(grows[0].first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
         let last_ts =
             value_to_ts(grows[grows.len() - 1].first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
-        let total_steps = (last_ts as i128 - first_ts as i128) / sample.interval_ns as i128 + 1;
+        let total_steps = match fill_zone {
+            Some(z) => {
+                match zoned_steps_between(&z, first_ts, last_ts, sample.interval_ns, 5_000_000) {
+                    // `None` = absurd range: report it exactly like the
+                    // over-cap arithmetic total below.
+                    Some(steps) => steps + 1,
+                    None => i128::MAX,
+                }
+            }
+            None => (last_ts as i128 - first_ts as i128) / sample.interval_ns as i128 + 1,
+        };
         if total_steps > 5_000_000 {
             return Err(Error::Unsupported(
                 "SAMPLE BY FILL would generate more than 5000000 buckets".to_string(),
@@ -26977,11 +27636,17 @@ fn apply_sample_fill(
                     .collect()
             })
             .collect();
+        // Cache for zoned LINEAR step counts between anchor pairs
+        // (segment base offsets repeat for every filled bucket).
+        let zoned_step_cache: std::cell::RefCell<std::collections::HashMap<(i64, i64), i128>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
         let fill_agg = |prev: &[Value],
                         _next: &[Value],
-                        _step: i128,
-                        _total: i128,
-                        bucket: i64|
+                        step: i128,
+                        total: i128,
+                        bucket: i64,
+                        seg_pb: i64,
+                        seg_nb: i64|
          -> Vec<Value> {
             match &sample.fill {
                 FillSpec::Null => aggregates
@@ -27015,10 +27680,48 @@ fn apply_sample_fill(
                         let next_anchor = anchors.iter().find(|(ab, _)| *ab > bucket);
                         match (prev_anchor, next_anchor) {
                             (Some((pa_b, pa_v)), Some((na_b, na_v))) => {
-                                let step_a = (i128::from(bucket) - i128::from(*pa_b))
-                                    / i128::from(sample.interval_ns);
-                                let total_a = (i128::from(*na_b) - i128::from(*pa_b))
-                                    / i128::from(sample.interval_ns);
+                                // Steps are counted in bucket steps
+                                // between the anchors. Zoned: boundary
+                                // counts (23 h/25 h days, repeated
+                                // fall-back hour), composed from the
+                                // segment ends so the per-bucket walk
+                                // is only over the (usually zero-length)
+                                // anchor-to-segment bases. Plain: exact
+                                // instant division, as before.
+                                let (step_a, total_a) = match fill_zone {
+                                    Some(z) => {
+                                        let mut cache = zoned_step_cache.borrow_mut();
+                                        let pre =
+                                            *cache.entry((*pa_b, seg_pb)).or_insert_with(|| {
+                                                zoned_steps_between(
+                                                    &z,
+                                                    *pa_b,
+                                                    seg_pb,
+                                                    sample.interval_ns,
+                                                    i64::MAX / 2,
+                                                )
+                                                .unwrap_or(0)
+                                            });
+                                        let post =
+                                            *cache.entry((seg_nb, *na_b)).or_insert_with(|| {
+                                                zoned_steps_between(
+                                                    &z,
+                                                    seg_nb,
+                                                    *na_b,
+                                                    sample.interval_ns,
+                                                    i64::MAX / 2,
+                                                )
+                                                .unwrap_or(0)
+                                            });
+                                        (pre + step, pre + total + post)
+                                    }
+                                    None => (
+                                        (i128::from(bucket) - i128::from(*pa_b))
+                                            / i128::from(sample.interval_ns),
+                                        (i128::from(*na_b) - i128::from(*pa_b))
+                                            / i128::from(sample.interval_ns),
+                                    ),
+                                };
                                 match (pa_v, na_v) {
                                     (Value::Long(a), Value::Long(b)) => {
                                         let adj = div_round_i128(
@@ -27088,14 +27791,37 @@ fn apply_sample_fill(
                 let next_row = &grows[seg];
                 let pb = value_to_ts(prev_row.first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
                 let nb = value_to_ts(next_row.first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
-                let total = ((nb as i128 - pb as i128) / sample.interval_ns as i128).max(0);
                 let prev_agg: Vec<Value> = prev_row.get(agg_off..).unwrap_or(&[]).to_vec();
                 let next_agg: Vec<Value> = next_row.get(agg_off..).unwrap_or(&[]).to_vec();
-                let mut s: i128 = 1;
-                while s < total {
-                    let b = pb.saturating_add((s as i64).saturating_mul(sample.interval_ns));
-                    out.push(make_row(b, fill_agg(&prev_agg, &next_agg, s, total, b)));
-                    s += 1;
+                match fill_zone {
+                    Some(z) => {
+                        // Wall-space stepping: enumerate the zone's
+                        // bucket boundaries between the observed
+                        // labels (23 h spring day, repeated fall-back
+                        // hour) instead of dividing instants.
+                        let labels = zoned_boundaries_between(&z, pb, nb, sample.interval_ns);
+                        let total = labels.len() as i128 + 1;
+                        for (idx, b) in labels.into_iter().enumerate() {
+                            let s = idx as i128 + 1;
+                            out.push(make_row(
+                                b,
+                                fill_agg(&prev_agg, &next_agg, s, total, b, pb, nb),
+                            ));
+                        }
+                    }
+                    None => {
+                        let total = ((nb as i128 - pb as i128) / sample.interval_ns as i128).max(0);
+                        let mut s: i128 = 1;
+                        while s < total {
+                            let b =
+                                pb.saturating_add((s as i64).saturating_mul(sample.interval_ns));
+                            out.push(make_row(
+                                b,
+                                fill_agg(&prev_agg, &next_agg, s, total, b, pb, nb),
+                            ));
+                            s += 1;
+                        }
+                    }
                 }
             }
             out.push(grows[seg].clone());
@@ -27258,7 +27984,39 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             })
             .collect::<Option<Vec<Option<i64>>>>()
             .map(ResultColumn::Date),
-        SqlType::Symbol | SqlType::Text | SqlType::Null => rows
+        SqlType::Time => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Time(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i64>>>>()
+            .map(ResultColumn::Time),
+        SqlType::TimestampTz => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::TimestampTz(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i64>>>>()
+            .map(ResultColumn::TimestampTz),
+        SqlType::Interval => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Interval(iv)) => Some(Some(*iv)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<crate::sql::tz::PgInterval>>>>()
+            .map(ResultColumn::Interval),
+        SqlType::Symbol
+        | SqlType::Text
+        | SqlType::Null
+        | SqlType::Json
+        | SqlType::Jsonb
+        | SqlType::Array(_) => rows
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
@@ -27427,9 +28185,13 @@ fn finish_sample_by(
             let slice = &filled_rows[start..end];
             let tys = out_plan.output_types();
             let cols: Option<Vec<ResultColumn>> = if slice.len() >= 16_384 {
+                let zone = super::tz::current_zone();
                 (0..prefs.len())
                     .into_par_iter()
-                    .map(|i| build_sample_column(slice, pos_of(prefs[i]), tys[i]))
+                    .map(|i| {
+                        let _zone_guard = super::tz::enter_zone_value(zone);
+                        build_sample_column(slice, pos_of(prefs[i]), tys[i])
+                    })
                     .collect()
             } else {
                 prefs
@@ -27540,11 +28302,70 @@ fn finish_sample_by(
     entries_to_result_set(out_plan, entries)
 }
 
+/// Neumaier compensated summation for the fast-path float aggregates.
+///
+/// A plain `sum += x` loses the low-order bits whenever magnitudes differ,
+/// and can be arbitrarily wrong when large values cancel (e.g. `+1e300`
+/// followed by `-1e300` discards a small running total). This accumulator
+/// carries the rounding residual (`corr`) alongside the running total, so
+/// the final value is the correctly-rounded (or at most one ULP away) sum
+/// of the inputs regardless of their evaluation order. That makes the
+/// fast-path `SUM` / `AVG` / `SUM(a*b)` results accurate and deterministic
+/// across runs, thread counts, seal state and restarts, instead of being
+/// an artefact of the order in which the kernel happens to see the rows.
+#[derive(Clone, Copy, Default)]
+struct CompensatedSum {
+    sum: f64,
+    corr: f64,
+    corr2: f64,
+}
+
+impl CompensatedSum {
+    /// Knuth's branchless two-sum: `a + b == hi + lo` exactly for finite
+    /// inputs. Branchless keeps the hot loop vectorisation-friendly.
+    #[inline]
+    fn two_sum(a: f64, b: f64) -> (f64, f64) {
+        let s = a + b;
+        let bv = s - a;
+        let av = s - bv;
+        (s, (a - av) + (b - bv))
+    }
+
+    #[inline]
+    fn push(&mut self, x: f64) {
+        // Infinities/NaN carry no meaningful compensation; fall back to
+        // plain addition so the usual +/-Inf/NaN propagation is kept.
+        if !self.sum.is_finite() || !x.is_finite() {
+            self.sum += x;
+            return;
+        }
+        // Neumaier two-sum gives the exact rounding error `e` of this
+        // addition. Accumulate `e` with its own compensation so tiny
+        // residuals are not lost when large residuals dominate `corr`.
+        let (t, e) = Self::two_sum(self.sum, x);
+        self.sum = t;
+        let (u, f) = Self::two_sum(self.corr, e);
+        self.corr = u;
+        self.corr2 += f;
+    }
+
+    #[inline]
+    fn total(self) -> f64 {
+        if self.sum.is_finite() {
+            (self.sum + self.corr) + self.corr2
+        } else {
+            self.sum
+        }
+    }
+}
+
 /// Direct typed-slice aggregate over one bucket run (Phase 7c
 /// Q9all): mirrors `fused_acc_update` + `finalize_acc` semantics
-/// exactly (same null sentinels, same float→i128 error propagation,
+/// (same null sentinels, same float→i128 error propagation,
 /// same fallthroughs for bool/symbol args), but the dispatch happens
-/// once per (aggregate, run) instead of once per row.
+/// once per (aggregate, run) instead of once per row. Float `SUM`/`AVG`
+/// use [`CompensatedSum`] so the result is accurate and order-independent
+/// rather than a sequential fold's last-bit artefact.
 fn parted_direct_agg(
     def: &AggregateDef,
     arg_ty: Option<SqlType>,
@@ -27636,12 +28457,12 @@ fn parted_direct_agg(
                 matches!(arg_ty, Some(SqlType::Float) | Some(SqlType::Real))
             };
             if float_target {
-                let (mut sum, mut n) = (0f64, 0u64);
+                let (mut acc, mut n) = (CompensatedSum::default(), 0u64);
                 match &view {
                     RunView::F(v) => {
                         for &x in *v {
                             if !x.is_nan() {
-                                sum += x;
+                                acc.push(x);
                                 n += 1;
                             }
                         }
@@ -27649,7 +28470,7 @@ fn parted_direct_agg(
                     RunView::R(v) => {
                         for &x in *v {
                             if !x.is_nan() {
-                                sum += f64::from(x);
+                                acc.push(f64::from(x));
                                 n += 1;
                             }
                         }
@@ -27657,7 +28478,7 @@ fn parted_direct_agg(
                     RunView::I(v, null) => {
                         for &x in *v {
                             if x != *null {
-                                sum += x as f64;
+                                acc.push(x as f64);
                                 n += 1;
                             }
                         }
@@ -27665,7 +28486,7 @@ fn parted_direct_agg(
                     RunView::S(v) => {
                         for &x in *v {
                             if x != SHORT_NULL {
-                                sum += f64::from(x);
+                                acc.push(f64::from(x));
                                 n += 1;
                             }
                         }
@@ -27673,7 +28494,7 @@ fn parted_direct_agg(
                     RunView::I32(v) => {
                         for &x in *v {
                             if x != INT_NULL {
-                                sum += f64::from(x);
+                                acc.push(f64::from(x));
                                 n += 1;
                             }
                         }
@@ -27681,9 +28502,9 @@ fn parted_direct_agg(
                     _ => {}
                 }
                 if def.func == AggFunc::Sum {
-                    finalize_acc(&Acc::SumFloat(sum, n), def)
+                    finalize_acc(&Acc::SumFloat(acc.total(), n), def)
                 } else {
-                    finalize_acc(&Acc::AvgFloat(sum, n), def)
+                    finalize_acc(&Acc::AvgFloat(acc.total(), n), def)
                 }
             } else {
                 let (mut sum, mut n) = (0i128, 0u64);
@@ -27895,16 +28716,120 @@ fn parted_direct_agg(
                 }
             }
         }
+        AggFunc::First | AggFunc::Last => {
+            // Match the generic/typed semantics: FIRST keeps the first
+            // non-NULL value in scan (ts-ascending slice) order, LAST
+            // keeps the last one. NaN is the float NULL sentinel.
+            let first = def.func == AggFunc::First;
+            let mut out = Value::Null;
+            let from_i = |x: i64| -> Value {
+                match def.ty {
+                    SqlType::Bool => Value::Bool(x != 0),
+                    SqlType::Timestamp => Value::Timestamp(x),
+                    _ => Value::Long(x),
+                }
+            };
+            match &view {
+                RunView::F(v) => {
+                    if first {
+                        for &x in v.iter() {
+                            if !x.is_nan() {
+                                out = Value::Float(x);
+                                break;
+                            }
+                        }
+                    } else {
+                        for &x in v.iter() {
+                            if !x.is_nan() {
+                                out = Value::Float(x);
+                            }
+                        }
+                    }
+                }
+                RunView::R(v) => {
+                    if first {
+                        for &x in v.iter() {
+                            if !x.is_nan() {
+                                out = Value::Float(f64::from(x));
+                                break;
+                            }
+                        }
+                    } else {
+                        for &x in v.iter() {
+                            if !x.is_nan() {
+                                out = Value::Float(f64::from(x));
+                            }
+                        }
+                    }
+                }
+                RunView::I(v, null) => {
+                    if first {
+                        for &x in v.iter() {
+                            if x != *null {
+                                out = from_i(x);
+                                break;
+                            }
+                        }
+                    } else {
+                        for &x in v.iter() {
+                            if x != *null {
+                                out = from_i(x);
+                            }
+                        }
+                    }
+                }
+                RunView::S(v) => {
+                    if first {
+                        for &x in v.iter() {
+                            if x != SHORT_NULL {
+                                out = from_i(i64::from(x));
+                                break;
+                            }
+                        }
+                    } else {
+                        for &x in v.iter() {
+                            if x != SHORT_NULL {
+                                out = from_i(i64::from(x));
+                            }
+                        }
+                    }
+                }
+                RunView::I32(v) => {
+                    if first {
+                        for &x in v.iter() {
+                            if x != INT_NULL {
+                                out = from_i(i64::from(x));
+                                break;
+                            }
+                        }
+                    } else {
+                        for &x in v.iter() {
+                            if x != INT_NULL {
+                                out = from_i(i64::from(x));
+                            }
+                        }
+                    }
+                }
+                RunView::B(v) => {
+                    let pick = if first { v.first() } else { v.last() };
+                    if let Some(&x) = pick {
+                        out = Value::Bool(x != 0);
+                    }
+                }
+                _ => {}
+            }
+            Ok(out)
+        }
         _ => Err(internal_err("direct parted SAMPLE BY arg shape changed")),
     }
 }
 
 /// Per-column statistics for fused direct parted SAMPLE BY runs:
-/// one sequential pass over a run computes everything several
-/// aggregates over the same column need (Q9all: avg/min/max over
-/// `px`). Float summation is sequential in row order, exactly as
-/// [`parted_direct_agg`] does per aggregate, so results are
-/// identical. The i128 sum (and truncated int min/max) are only
+/// one pass over a run computes everything several aggregates over
+/// the same column need (Q9all: avg/min/max over `px`). Float
+/// summation uses [`CompensatedSum`], matching [`parted_direct_agg`]'s
+/// accuracy rather than depending on evaluation order. The i128 sum
+/// (and truncated int min/max) are only
 /// accumulated when some grouped def actually needs them, preserving
 /// `parted_direct_agg`'s error propagation (no spurious errors from
 /// defs that never convert).
@@ -27916,16 +28841,24 @@ struct ColStats {
     f_max: Option<f64>,
     i_min: Option<i64>,
     i_max: Option<i64>,
+    /// First/last non-NULL values in scan order (FIRST/LAST).
+    f_first: Option<f64>,
+    f_last: Option<f64>,
+    i_first: Option<i64>,
+    i_last: Option<i64>,
 }
 
-fn col_stats_f(v: &[f64], need_i128: bool) -> Result<ColStats> {
-    let (mut f_sum, mut n) = (0.0f64, 0u64);
+fn col_stats_f(v: &[f64], need_i128: bool, need_sum: bool) -> Result<ColStats> {
+    let (mut acc, mut n) = (CompensatedSum::default(), 0u64);
     let (mut f_min, mut f_max): (Option<f64>, Option<f64>) = (None, None);
     let (mut i128_sum, mut i_min, mut i_max): (i128, Option<i64>, Option<i64>) = (0, None, None);
+    let (mut f_first, mut f_last): (Option<f64>, Option<f64>) = (None, None);
     if need_i128 {
-        for &x in v {
+        for &x in v.iter() {
             if !x.is_nan() {
-                f_sum += x;
+                if need_sum {
+                    acc.push(x);
+                }
                 n += 1;
                 i128_sum += float_value_to_i128(x)?;
                 let xi = x as i64;
@@ -27941,12 +28874,18 @@ fn col_stats_f(v: &[f64], need_i128: bool) -> Result<ColStats> {
                 if f_max.is_none_or(|c| x > c) {
                     f_max = Some(x);
                 }
+                if f_first.is_none() {
+                    f_first = Some(x);
+                }
+                f_last = Some(x);
             }
         }
     } else {
-        for &x in v {
+        for &x in v.iter() {
             if !x.is_nan() {
-                f_sum += x;
+                if need_sum {
+                    acc.push(x);
+                }
                 n += 1;
                 if f_min.is_none_or(|c| x < c) {
                     f_min = Some(x);
@@ -27954,29 +28893,40 @@ fn col_stats_f(v: &[f64], need_i128: bool) -> Result<ColStats> {
                 if f_max.is_none_or(|c| x > c) {
                     f_max = Some(x);
                 }
+                if f_first.is_none() {
+                    f_first = Some(x);
+                }
+                f_last = Some(x);
             }
         }
     }
     Ok(ColStats {
-        f_sum,
+        f_sum: acc.total(),
         i128_sum,
         n,
         f_min,
         f_max,
         i_min,
         i_max,
+        f_first,
+        f_last,
+        i_first: None,
+        i_last: None,
     })
 }
 
-fn col_stats_i(v: &[i64], null: i64, need_f: bool) -> ColStats {
+fn col_stats_i(v: &[i64], null: i64, need_f: bool, need_sum: bool) -> ColStats {
     let (mut i128_sum, mut n) = (0i128, 0u64);
     let (mut i_min, mut i_max): (Option<i64>, Option<i64>) = (None, None);
-    let mut f_sum = 0.0f64;
+    let (mut i_first, mut i_last): (Option<i64>, Option<i64>) = (None, None);
+    let mut acc = CompensatedSum::default();
     if need_f {
-        for &x in v {
+        for &x in v.iter() {
             if x != null {
                 i128_sum += i128::from(x);
-                f_sum += x as f64;
+                if need_sum {
+                    acc.push(x as f64);
+                }
                 n += 1;
                 if i_min.is_none_or(|c| x < c) {
                     i_min = Some(x);
@@ -27984,10 +28934,14 @@ fn col_stats_i(v: &[i64], null: i64, need_f: bool) -> ColStats {
                 if i_max.is_none_or(|c| x > c) {
                     i_max = Some(x);
                 }
+                if i_first.is_none() {
+                    i_first = Some(x);
+                }
+                i_last = Some(x);
             }
         }
     } else {
-        for &x in v {
+        for &x in v.iter() {
             if x != null {
                 i128_sum += i128::from(x);
                 n += 1;
@@ -27997,19 +28951,27 @@ fn col_stats_i(v: &[i64], null: i64, need_f: bool) -> ColStats {
                 if i_max.is_none_or(|c| x > c) {
                     i_max = Some(x);
                 }
+                if i_first.is_none() {
+                    i_first = Some(x);
+                }
+                i_last = Some(x);
             }
         }
     }
     // int->float conversion is monotone, so float extremes derive
     // from the int extremes without a second accumulation branch.
     ColStats {
-        f_sum,
+        f_sum: acc.total(),
         i128_sum,
         n,
         f_min: i_min.map(|x| x as f64),
         f_max: i_max.map(|x| x as f64),
         i_min,
         i_max,
+        f_first: i_first.map(|x| x as f64),
+        f_last: i_last.map(|x| x as f64),
+        i_first,
+        i_last,
     }
 }
 
@@ -28059,6 +29021,21 @@ fn finalize_from_stats(
                 )
             }
         }
+        AggFunc::First | AggFunc::Last => {
+            let is_first = def.func == AggFunc::First;
+            if def.ty == SqlType::Float || def.ty == SqlType::Real {
+                let v = if is_first { st.f_first } else { st.f_last };
+                Ok(v.map_or(Value::Null, Value::Float))
+            } else {
+                let v = if is_first { st.i_first } else { st.i_last };
+                Ok(match (v, def.ty) {
+                    (Some(x), SqlType::Timestamp) => Value::Timestamp(x),
+                    (Some(x), SqlType::Bool) => Value::Bool(x != 0),
+                    (Some(x), _) => Value::Long(x),
+                    (None, _) => Value::Null,
+                })
+            }
+        }
         _ => Err(internal_err("direct parted SAMPLE BY arg shape changed")),
     }
 }
@@ -28072,6 +29049,75 @@ fn def_needs_i128(def: &AggregateDef, arg_ty: Option<SqlType>, is_float_view: bo
         AggFunc::Min | AggFunc::Max => is_float_view && def.ty != SqlType::Float,
         _ => false,
     }
+}
+
+/// `SUM(a * b)` over two plain numeric slices, folded straight into a
+/// [`CompensatedSum`] without materialising the product vector. The
+/// per-row product and NaN/NULL checks still mirror `eval_expr`'s
+/// `price * size`, but accumulation is compensated so the VWAP numerator
+/// is the accurate, order-independent sum rather than a sequential
+/// fold's last-bit artefact (the old chunk-order mirroring was neither
+/// exact nor stable, see D1b in the adversarial review).
+fn parted_direct_mul_sum(
+    left: &ColumnSlice<'_>,
+    right: &ColumnSlice<'_>,
+    range: &std::ops::Range<usize>,
+    def: &AggregateDef,
+) -> Result<Value> {
+    let (mut acc, mut n) = (CompensatedSum::default(), 0u64);
+    match (left, right) {
+        (ColumnSlice::Float(x), ColumnSlice::Long(y)) => {
+            for i in range.clone() {
+                let (Some(&a), Some(&b)) = (x.get(i), y.get(i)) else {
+                    continue;
+                };
+                if a.is_nan() || b == LONG_NULL {
+                    continue;
+                }
+                let v = a * (b as f64);
+                if !v.is_nan() {
+                    acc.push(v);
+                    n += 1;
+                }
+            }
+        }
+        (ColumnSlice::Long(y), ColumnSlice::Float(x)) => {
+            for i in range.clone() {
+                let (Some(&b), Some(&a)) = (y.get(i), x.get(i)) else {
+                    continue;
+                };
+                if b == LONG_NULL || a.is_nan() {
+                    continue;
+                }
+                let v = (b as f64) * a;
+                if !v.is_nan() {
+                    acc.push(v);
+                    n += 1;
+                }
+            }
+        }
+        (ColumnSlice::Float(x), ColumnSlice::Float(y)) => {
+            for i in range.clone() {
+                let (Some(&a), Some(&b)) = (x.get(i), y.get(i)) else {
+                    continue;
+                };
+                if a.is_nan() || b.is_nan() {
+                    continue;
+                }
+                let v = a * b;
+                if !v.is_nan() {
+                    acc.push(v);
+                    n += 1;
+                }
+            }
+        }
+        _ => {
+            return Err(internal_err(
+                "direct parted SAMPLE BY mul operand shape changed",
+            ))
+        }
+    }
+    finalize_acc(&Acc::SumFloat(acc.total(), n), def)
 }
 
 /// Bucket rows for one parted slice via gallop bucket boundaries +
@@ -28106,16 +29152,41 @@ fn parted_sample_direct_rows(
             }
         }
     }
+    // `sum(a * b)` operands are kept as two plain slices so the product
+    // can be folded into the accumulator without a temporary vector.
+    let mut mul_slices: Vec<Option<(ColumnSlice<'_>, ColumnSlice<'_>)>> =
+        vec![None; plan.aggregates.len()];
+    for (di, def) in plan.aggregates.iter().enumerate() {
+        if !mul_pair_shape(def) {
+            continue;
+        }
+        if let Some(Expr::Binary { left, right, .. }) = &def.arg {
+            if let (Expr::Column { idx: li, .. }, Expr::Column { idx: ri, .. }) =
+                (left.as_ref(), right.as_ref())
+            {
+                mul_slices[di] = Some((
+                    source.column_slice(schema, *li)?,
+                    source.column_slice(schema, *ri)?,
+                ));
+            }
+        }
+    }
     // Fused groups (computed once, not per bucket run): defs sharing
     // one F/I column share one stats pass per run. Groups with <2
     // members and all other shapes use parted_direct_agg as before.
-    // (col_idx, is_float_view, null_sentinel, need_i128, need_f)
-    let mut groups: Vec<(usize, bool, i64, bool, bool)> = Vec::new();
+    // (col_idx, is_float_view, null_sentinel, need_i128, need_f, need_sum)
+    let mut groups: Vec<(usize, bool, i64, bool, bool, bool)> = Vec::new();
     let mut group_of: Vec<Option<usize>> = vec![None; plan.aggregates.len()];
     for (di, def) in plan.aggregates.iter().enumerate() {
         if !matches!(
             def.func,
-            AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+            AggFunc::Count
+                | AggFunc::Sum
+                | AggFunc::Avg
+                | AggFunc::Min
+                | AggFunc::Max
+                | AggFunc::First
+                | AggFunc::Last
         ) {
             continue;
         }
@@ -28141,17 +29212,26 @@ fn parted_sample_direct_rows(
             AggFunc::Min | AggFunc::Max => def.ty == SqlType::Float,
             _ => false,
         };
+        // Only pay for compensated accumulation when some def in the
+        // group actually reads the float sum (SUM/AVG); MIN/MAX/FIRST/
+        // LAST groups skip it entirely.
+        let need_sum = match def.func {
+            AggFunc::Sum => matches!(def.ty, SqlType::Float | SqlType::Real),
+            AggFunc::Avg => matches!(arg_ty, Some(SqlType::Float | SqlType::Real)),
+            _ => false,
+        };
         match groups
             .iter_mut()
-            .position(|(c, f, _, _, _)| *c == *idx && *f == is_float)
+            .position(|(c, f, _, _, _, _)| *c == *idx && *f == is_float)
         {
             Some(gi) => {
                 groups[gi].3 |= need_i;
                 groups[gi].4 |= need_f;
+                groups[gi].5 |= need_sum;
                 group_of[di] = Some(gi);
             }
             None => {
-                groups.push((*idx, is_float, null, need_i, need_f));
+                groups.push((*idx, is_float, null, need_i, need_f, need_sum));
                 group_of[di] = Some(groups.len() - 1);
             }
         }
@@ -28202,20 +29282,22 @@ fn parted_sample_direct_rows(
         }
         for (di, def) in plan.aggregates.iter().enumerate() {
             let gi = group_of[di].filter(|&g| fused_groups[g]);
-            let value = if let Some(gi) = gi {
+            let value = if let Some((l, r)) = mul_slices.get(di).and_then(|o| o.as_ref()) {
+                parted_direct_mul_sum(l, r, &run, def)?
+            } else if let Some(gi) = gi {
                 if group_stats[gi].is_none() {
-                    let (_, is_float, null, need_i, need_f) = groups[gi];
+                    let (_, is_float, null, need_i, need_f, need_sum) = groups[gi];
                     let rep = group_rep[gi];
                     let _ = is_float;
                     let stats = match arg_slices.get(rep).and_then(|s| s.as_ref()) {
                         Some(ColumnSlice::Float(v)) => {
-                            col_stats_f(v.get(run.clone()).unwrap_or(&[]), need_i)?
+                            col_stats_f(v.get(run.clone()).unwrap_or(&[]), need_i, need_sum)?
                         }
                         Some(ColumnSlice::Long(v)) => {
-                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f)
+                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f, need_sum)
                         }
                         Some(ColumnSlice::Timestamp(v)) => {
-                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f)
+                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f, need_sum)
                         }
                         _ => unreachable!("fused group view changed"),
                     };
@@ -28358,6 +29440,10 @@ fn try_sample_by_parted(
     now_ns: i64,
     stats: &mut ExecStats,
 ) -> Option<Result<ResultSet>> {
+    #[cfg(feature = "fault-inject")]
+    if !bars_fastpath_enabled() {
+        return None;
+    }
     let dict_ref: &SymSnapshot = dict.as_ref();
     let sample = plan.sample_by.as_ref()?;
     if sample.align_first
@@ -28388,12 +29474,25 @@ fn try_sample_by_parted(
         !d.distinct
             && matches!(
                 d.func,
-                AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+                AggFunc::Count
+                    | AggFunc::Sum
+                    | AggFunc::Avg
+                    | AggFunc::Min
+                    | AggFunc::Max
+                    | AggFunc::First
+                    | AggFunc::Last
             )
             && numeric_typed_ok(d)
             && match &d.arg {
                 None => d.func == AggFunc::Count,
                 Some(Expr::Column { .. }) => true,
+                // `sum(a * b)` over two plain numeric columns is
+                // folded by the direct weighted kernel without
+                // materialising the product.
+                Some(Expr::Binary {
+                    op: BinaryOp::Multiply,
+                    ..
+                }) => d.func == AggFunc::Sum && mul_pair_shape(d),
                 _ => false,
             }
     });
@@ -28406,6 +29505,26 @@ fn try_sample_by_parted(
         Err(e) => return Some(Err(e)),
     };
     let schema = handle.schema().to_vec();
+    // FIRST/LAST need a materialised `Value` from the slice; only the
+    // fixed-width numeric/timestamp/bool column kinds are supported by
+    // the direct kernel (symbols need the dictionary, numerics need
+    // coefficient decoding). Other shapes stay on the generic path.
+    if plan.aggregates.iter().any(|d| {
+        matches!(d.func, AggFunc::First | AggFunc::Last)
+            && !matches!(&d.arg, Some(Expr::Column { idx, .. })
+            if matches!(
+                schema.get(*idx).map(|c| c.ty),
+                Some(ColumnType::Long)
+                    | Some(ColumnType::Int)
+                    | Some(ColumnType::Short)
+                    | Some(ColumnType::Float)
+                    | Some(ColumnType::Real)
+                    | Some(ColumnType::Bool)
+                    | Some(ColumnType::Timestamp)
+            ))
+    }) {
+        return None;
+    }
     if handle.designated_ts_index() != Some(sample.ts_idx) {
         return None;
     }
@@ -28444,20 +29563,24 @@ fn try_sample_by_parted(
     let mem_guard;
     let mut sources: Vec<PartitionSource<'_>> = Vec::new();
     let mut parteds: Vec<std::sync::Arc<crate::attributes::PartedIndex>> = Vec::new();
+    // Partitions without a complete parted index (an unsealed tail)
+    // cannot use the slice kernel; they are computed by the generic
+    // path and merged with the sealed partitions' rows below.
+    let mut plain_dates: Vec<Date> = Vec::new();
     let key_name = schema[key_idx].name.clone();
     if handle.is_in_memory() {
         mem_guard = handle.mem_guard();
         let guard = mem_guard.as_ref()?;
         for date in &scanned_dates {
             let Some(pi) = handle.parted_index_for(*date).ok().flatten() else {
-                *stats = saved_stats;
-                return None;
+                plain_dates.push(*date);
+                continue;
             };
             if let Some(columns) = guard.get(date) {
                 let row_count = columns.first().map_or(0, super::catalog::MemColumn::len);
                 if pi.body_rows() != row_count {
-                    *stats = saved_stats;
-                    return None;
+                    plain_dates.push(*date);
+                    continue;
                 }
                 sources.push(PartitionSource::Mem { columns, row_count });
                 parteds.push(pi);
@@ -28473,18 +29596,13 @@ fn try_sample_by_parted(
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
-            let _ = date;
             let pi = match snap.partition.parted_index(&key_name) {
-                Ok(Some(pi)) => pi,
+                Ok(Some(pi)) if pi.body_rows() == snap.row_count => pi,
                 _ => {
-                    *stats = saved_stats;
-                    return None;
+                    plain_dates.push(*date);
+                    continue;
                 }
             };
-            if pi.body_rows() != snap.row_count {
-                *stats = saved_stats;
-                return None;
-            }
             snap_rows.push(snap.row_count);
             snapshots.push(Arc::clone(&snap.partition));
             parteds.push(pi);
@@ -28537,6 +29655,19 @@ fn try_sample_by_parted(
         now_ns,
         sym_filter_ids.is_some(),
     );
+    // The fused per-row branch below only implements Count/Sum/Avg/Min/Max.
+    // FIRST/LAST and the mul-fusion need the direct slice kernel, so a
+    // filter that is not fully discharged by pruning/slice selection has
+    // to stay on the materialised generic path (same results, no error).
+    if !direct_ok
+        && plan
+            .aggregates
+            .iter()
+            .any(|d| mul_pair_shape(d) || matches!(d.func, AggFunc::First | AggFunc::Last))
+    {
+        *stats = saved_stats;
+        return None;
+    }
 
     // Slice work items: (source idx, sym slot (dict id or num_symbols
     // for NULL), ts-windowed range).
@@ -28582,9 +29713,11 @@ fn try_sample_by_parted(
     let interval = sample.interval_ns;
     let null_slot = |pi: &crate::attributes::PartedIndex| pi.num_symbols();
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let per_slice: Vec<Vec<Value>> = match work
         .par_iter()
         .map(|w| -> Result<Vec<Vec<Value>>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             let source = &sources[w.source];
             let pi = &parteds[w.source];
@@ -28702,7 +29835,65 @@ fn try_sample_by_parted(
         Ok(per_partition) => per_partition.into_iter().flatten().collect(),
         Err(e) => return Some(Err(e)),
     };
-    let rows_out: Vec<Vec<Value>> = per_slice;
+    let mut rows_out: Vec<Vec<Value>> = per_slice;
+    if !plain_dates.is_empty() {
+        // Recompute the unsealed tail through the generic SAMPLE BY
+        // path with a date-scoped WHERE, then merge. Allowed bucket
+        // widths divide a day, so a bucket never spans two partitions
+        // and the two row sets are disjoint.
+        let mut tail_plan = plan.clone();
+        let ts_expr = Expr::Column {
+            idx: sample.ts_idx,
+            name: schema[sample.ts_idx].name.clone(),
+            ty: SqlType::Timestamp,
+        };
+        let mut scoped: Option<Expr> = None;
+        for date in &plain_dates {
+            let lo = day_start_ns(*date);
+            let range_pred = Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(Expr::Binary {
+                    op: BinaryOp::GtEq,
+                    left: Box::new(ts_expr.clone()),
+                    right: Box::new(Expr::Literal(Value::Timestamp(lo))),
+                    ty: SqlType::Bool,
+                }),
+                right: Box::new(Expr::Binary {
+                    op: BinaryOp::Lt,
+                    left: Box::new(ts_expr.clone()),
+                    right: Box::new(Expr::Literal(Value::Timestamp(
+                        lo.saturating_add(crate::sql::value::NS_PER_DAY),
+                    ))),
+                    ty: SqlType::Bool,
+                }),
+                ty: SqlType::Bool,
+            };
+            scoped = Some(match scoped {
+                None => range_pred,
+                Some(prev) => Expr::Binary {
+                    op: BinaryOp::Or,
+                    left: Box::new(prev),
+                    right: Box::new(range_pred),
+                    ty: SqlType::Bool,
+                },
+            });
+        }
+        if let Some(scoped) = scoped {
+            tail_plan.where_expr = Some(match &plan.where_expr {
+                None => scoped,
+                Some(existing) => Expr::Binary {
+                    op: BinaryOp::And,
+                    left: Box::new(existing.clone()),
+                    right: Box::new(scoped),
+                    ty: SqlType::Bool,
+                },
+            });
+        }
+        match sample_by_materialized_rows(engine, &tail_plan, sample, dict, now_ns, stats) {
+            Ok((tail_rows, _, _)) => rows_out.extend(tail_rows),
+            Err(e) => return Some(Err(e)),
+        }
+    }
     if handle.is_in_memory() {
         stats.columns_opened = plan
             .referenced_columns
@@ -28748,6 +29939,10 @@ fn try_sample_by_streaming(
     now_ns: i64,
     stats: &mut ExecStats,
 ) -> Option<Result<ResultSet>> {
+    #[cfg(feature = "fault-inject")]
+    if !bars_fastpath_enabled() {
+        return None;
+    }
     let dict_ref: &SymSnapshot = dict.as_ref();
     let sample = plan.sample_by.as_ref()?;
     if sample.align_first || plan.source.is_some() || !plan.windows.is_empty() {
@@ -29092,9 +30287,11 @@ fn try_sample_by_streaming(
     // are byte-identical to the serial emission order. Slot states
     // are stamp-activated and reset in place on activation, avoiding
     // a Vec<AggState> alloc/drop per (bucket, symbol).
+    let zone = super::tz::current_zone();
     let outcomes: Vec<Result<Option<Vec<Vec<Value>>>>> = segments
         .par_iter()
         .map(|seg| -> Result<Option<Vec<Vec<Value>>>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token_stream.as_deref())?;
             let source = &sources[seg.source_idx];
             let info = &infos[seg.source_idx];
@@ -29208,7 +30405,10 @@ fn try_sample_by_streaming(
                             }
                             let args = [owned[0].as_ref(), owned[1].as_ref()];
                             if let Some(state) = slot_states.get_mut(j) {
-                                update_agg(state, def, &args, dict_ref)?;
+                                // SAMPLE BY path: inline ORDER BY collecting
+                                // aggregates are not expanded here; the
+                                // generic GROUP BY path carries their keys.
+                                update_agg(state, def, &args, &[], dict_ref)?;
                             }
                         }
                     }
@@ -29275,27 +30475,18 @@ fn try_sample_by_streaming(
     ))
 }
 
-fn execute_sample_by(
+/// Materialised SAMPLE BY rows in the intermediate [bucket, key..., aggs...]
+/// shape. Shared by the normal finish path and by the hybrid merge for an
+/// unsealed tail, so both compute aggregates in exactly the same order.
+fn sample_by_materialized_rows(
     engine: &crate::Engine,
     plan: &SelectPlan,
+    sample: &SamplePlan,
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &mut ExecStats,
-) -> Result<ResultSet> {
+) -> Result<(Vec<Vec<Value>>, Vec<Expr>, SelectPlan)> {
     let dict_ref: &SymSnapshot = dict.as_ref();
-    let sample = plan
-        .sample_by
-        .clone()
-        .ok_or_else(|| internal_err("SAMPLE BY plan missing"))?;
-    // Parted (clustered) path first: per-slice parallel bucketing.
-    if let Some(result) = try_sample_by_parted(engine, plan, dict, now_ns, stats) {
-        return result;
-    }
-    // Streaming path for the covered shape (single base table,
-    // calendar alignment, sorted partitions, <=1 symbol key).
-    if let Some(result) = try_sample_by_streaming(engine, plan, dict, now_ns, stats) {
-        return result;
-    }
     let mut rel = materialize_base_relation(engine, plan, dict, now_ns, stats)?;
 
     // Per-row timestamp / key values from the materialised base.
@@ -29333,6 +30524,10 @@ fn execute_sample_by(
             }
         }
     }
+    let sample_zone = sample
+        .zone
+        .as_deref()
+        .and_then(|n| crate::sql::tz::parse_zone(n).ok());
     let mut buckets: Vec<i64> = Vec::with_capacity(rel.len);
     for (i, ts_opt) in ts_vals.iter().copied().enumerate() {
         if i & (CHUNK_ROWS - 1) == 0 {
@@ -29354,7 +30549,18 @@ fn execute_sample_by(
                 } else {
                     0
                 };
-                buckets.push(bucket_start_ns(ts, sample.interval_ns, anchor));
+                buckets.push(match sample_zone {
+                    // ALIGN TO FIRST OBSERVATION with a zone buckets
+                    // in absolute instant space from the anchor
+                    // instant (the non-zoned align-first rule): a
+                    // wall-space grid mis-buckets rows after a
+                    // spring-forward gap (defect #7).
+                    Some(_) if sample.align_first => {
+                        bucket_start_ns(ts, sample.interval_ns, anchor)
+                    }
+                    Some(zone) => zoned_bucket_label(&zone, ts, sample.interval_ns),
+                    None => bucket_start_ns(ts, sample.interval_ns, anchor),
+                });
             }
         }
     }
@@ -29362,7 +30568,7 @@ fn execute_sample_by(
     rel.cols.push(RelCol::Timestamp(buckets));
 
     let (ts_name, _bucket_expr, group_by, out_plan) =
-        sample_synthetic_parts(plan, &sample, bucket_idx);
+        sample_synthetic_parts(plan, sample, bucket_idx);
 
     // Synthetic identity plan: [group keys..., aggregates...], HAVING
     // applied by finalize before FILL (observed groups only).
@@ -29392,12 +30598,44 @@ fn execute_sample_by(
     synthetic.is_aggregate = true;
 
     let rs = run_plan_over_relation(&synthetic, &rel, dict, now_ns, stats.cancel_token())?;
+    Ok((rs.rows(), group_by, out_plan))
+}
+
+fn execute_sample_by(
+    engine: &crate::Engine,
+    plan: &SelectPlan,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<ResultSet> {
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    let sample = plan
+        .sample_by
+        .clone()
+        .ok_or_else(|| internal_err("SAMPLE BY plan missing"))?;
+    // Parted (clustered) path first: per-slice parallel bucketing.
+    // Zone-aligned buckets are generic-path only (local calendar days
+    // are not fixed-width epoch buckets).
+    if sample.zone.is_none() {
+        if let Some(result) = try_sample_by_parted(engine, plan, dict, now_ns, stats) {
+            #[cfg(feature = "fault-inject")]
+            note_bars_fastpath_hit();
+            return result;
+        }
+        // Streaming path for the covered shape (single base table,
+        // calendar alignment, sorted partitions, <=1 symbol key).
+        if let Some(result) = try_sample_by_streaming(engine, plan, dict, now_ns, stats) {
+            return result;
+        }
+    }
+    let (rows, group_by, out_plan) =
+        sample_by_materialized_rows(engine, plan, &sample, dict, now_ns, stats)?;
     finish_sample_by(
         plan,
         &sample,
         &group_by,
         &out_plan,
-        rs.rows(),
+        rows,
         dict_ref,
         now_ns,
         stats.cancel_token(),
@@ -30470,8 +31708,15 @@ impl RelCol {
             }
             SqlType::Real | SqlType::Float => RelCol::Float(Vec::new()),
             SqlType::Symbol => RelCol::Symbol(Vec::new()),
-            SqlType::Timestamp | SqlType::Date => RelCol::Timestamp(Vec::new()),
-            SqlType::Text => RelCol::Text(Vec::new()),
+            SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+                RelCol::Timestamp(Vec::new())
+            }
+            // Materialised INTERVAL results travel as PG text (the
+            // scalar evaluator parses it back where compared).
+            SqlType::Interval => RelCol::Text(Vec::new()),
+            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
+                RelCol::Text(Vec::new())
+            }
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
             SqlType::Uuid => RelCol::Uuid(Vec::new()),
         }
@@ -30577,6 +31822,13 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 }
                 (RelCol::Symbol(v), _) => v.push(SYMBOL_NULL),
                 (RelCol::Timestamp(v), Value::Timestamp(ns)) => v.push(ns),
+                // DATEs are stored as start-of-day nanoseconds, exactly
+                // like TIMESTAMPs (and TIME / TIMESTAMPTZ): without these
+                // arms a DATE projected by a derived table / DISTINCT ON
+                // rewrite silently became NULL.
+                (RelCol::Timestamp(v), Value::Date(ns))
+                | (RelCol::Timestamp(v), Value::Time(ns))
+                | (RelCol::Timestamp(v), Value::TimestampTz(ns)) => v.push(ns),
                 (RelCol::Timestamp(v), Value::Long(x)) => v.push(x),
                 (RelCol::Timestamp(v), _) => v.push(i64::MIN),
                 (RelCol::Text(v), Value::Text(s)) => v.push(Some(s)),
@@ -32729,8 +33981,13 @@ impl GatheredCol {
             SqlType::Bool => GatheredCol::BoolOpt(vec![None; n]),
             SqlType::Real | SqlType::Float => GatheredCol::Float(vec![f64::NAN; n]),
             SqlType::Symbol => GatheredCol::Symbol(vec![SYMBOL_NULL; n]),
-            SqlType::Timestamp | SqlType::Date => GatheredCol::Timestamp(vec![i64::MIN; n]),
-            SqlType::Text => GatheredCol::Text(vec![None; n]),
+            SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+                GatheredCol::Timestamp(vec![i64::MIN; n])
+            }
+            SqlType::Interval => GatheredCol::Text(vec![None; n]),
+            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
+                GatheredCol::Text(vec![None; n])
+            }
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
             SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).
@@ -33793,7 +35050,7 @@ fn decompose_asof(
     }
     let designated = |cols: &[CombinedColumn], off: usize, side: &str| -> Result<Expr> {
         cols.iter()
-            .position(|c| c.ty == SqlType::Timestamp)
+            .position(|c| matches!(c.ty, SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date))
             .map(|idx| Expr::Column {
                 idx: idx + off,
                 name: cols[idx].name.clone(),
@@ -33815,7 +35072,11 @@ fn decompose_asof(
     };
     for (e, side) in [(&left_time, "left"), (&right_time, "right")] {
         match e.ty() {
-            SqlType::Timestamp | SqlType::Long | SqlType::Null => {}
+            SqlType::Timestamp
+            | SqlType::TimestampTz
+            | SqlType::Date
+            | SqlType::Long
+            | SqlType::Null => {}
             other => {
                 return Err(Error::TypeError(format!(
                     "ASOF JOIN {side} time expression must be a timestamp, got {other}"
@@ -34072,9 +35333,11 @@ fn execute_asof_join(
     };
 
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let results: Vec<(Option<usize>, u64)> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<(Option<usize>, u64)> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             let mut examined: u64 = 0;
             let Some(lt) = left_times.get(i).copied().flatten() else {
@@ -34623,7 +35886,7 @@ fn wstate_finalize(
                 let mut args: Vec<Option<&Value>> = Vec::with_capacity(1 + extra_vals.len());
                 args.push(Some(&v));
                 args.extend(extra_vals.iter().map(Some));
-                update_agg(&mut state, def, &args, dict)?;
+                update_agg(&mut state, def, &args, &[], dict)?;
             }
             return finalize_agg(&state, def, dict);
         }
@@ -35177,11 +36440,13 @@ fn execute_window_join(
     // thread count cannot change them.
     let cancel_token = stats.cancel_token.clone();
     let defs: &[AggregateDef] = &plan.aggregates;
+    let zone = super::tz::current_zone();
     let per_group: Vec<Vec<(usize, Vec<Value>)>> = groups
         .into_values()
         .collect::<Vec<WGroup>>()
         .into_par_iter()
         .map(|g| {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             sweep_window_group(
                 &g,
                 w,
@@ -35273,9 +36538,11 @@ fn try_build_window_join_columns<'s>(
 
     // Kept row indexes (HAVING filter), in left-relation order.
     let cancel = stats.cancel_token();
+    let zone = super::tz::current_zone();
     let kept_opts: Vec<Option<u32>> = match (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<u32>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -35488,9 +36755,11 @@ fn finish_window_join<'s>(
         return result;
     }
     let cancel = stats.cancel_token();
+    let zone = super::tz::current_zone();
     let mut entries: Vec<Entry> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<Entry>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -36075,9 +37344,11 @@ fn wj_transpose_part(
         .as_u32s();
     let rows = part.ts.len.min(syms.len());
     let nchunks = rows.div_ceil(CHUNK_ROWS);
+    let zone = super::tz::current_zone();
     let per_chunk: Vec<Vec<WjPart>> = (0..nchunks)
         .into_par_iter()
         .map(|ci| -> Result<Vec<WjPart>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel)?;
             let start = ci * CHUNK_ROWS;
             let end = (start + CHUNK_ROWS).min(rows);
@@ -37211,9 +38482,11 @@ fn try_window_join_direct(
     let cancel_token = stats.cancel_token.clone();
     let defs: &[AggregateDef] = &plan.aggregates;
     let nslots = slots.len();
+    let zone = super::tz::current_zone();
     let per_key: Vec<WjKeyOut> = match distinct
         .par_iter()
         .map(|&sid| -> Result<WjKeyOut> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             let seg_slice = &flat[offsets[sid as usize]..offsets[sid as usize + 1]];
             let mut segs: Vec<WjSeg> = Vec::with_capacity(parts.len());
             for (pi, part) in parts.iter().enumerate() {
@@ -37660,9 +38933,11 @@ fn try_asof_direct(
             start = end;
         }
         let cancel_token = stats.cancel_token.clone();
+        let zone = super::tz::current_zone();
         let chunked: Vec<AsofMatchChunk> = match ranges
             .par_iter()
             .map(|range| -> Result<AsofMatchChunk> {
+                let _zone_guard = super::tz::enter_zone_value(zone);
                 check_token(cancel_token.as_deref())?;
                 let mut cursors: Vec<Option<AsofCursor>> = vec![None; dict.len()];
                 let mut out: AsofMatchChunk = Vec::with_capacity(range.end - range.start);
@@ -37718,9 +38993,11 @@ fn try_asof_direct(
         };
         chunked.into_iter().flatten().collect()
     } else {
+        let zone = super::tz::current_zone();
         match (0..left_rel.len)
             .into_par_iter()
             .map(|i| -> Result<(Option<(usize, usize)>, u64)> {
+                let _zone_guard = super::tz::enter_zone_value(zone);
                 check_token(cancel_token.as_deref())?;
                 let mut examined: u64 = 0;
                 let mut found: Option<(usize, usize)> = None;
@@ -38279,9 +39556,11 @@ fn try_execute_join_streaming(
     };
     let is_left_join = *join_type == JoinType::Left;
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let outputs = tasks
         .par_iter()
         .map(|task| {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             stream_join_task(
                 &sources[task.source],
@@ -39101,9 +40380,11 @@ fn try_execute_asof_streaming_agg(
         start = end;
     }
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let chunk_out = ranges
         .par_iter()
         .map(|range| -> Result<(TaskOutput, u64)> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             let left_chunk = relation_chunk(&left_rel, range.clone(), dict_ref, now_ns);
             let chunk_len = left_chunk.len;
@@ -39377,9 +40658,11 @@ fn execute_select_complex(
     let prof = exec_profile_enabled();
     let t_chunks = prof.then(std::time::Instant::now);
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let outputs: Vec<TaskOutput> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             let chunk = relation_chunk(&rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
@@ -40333,6 +41616,7 @@ mod tests {
             arg: None,
             extra_args: Vec::new(),
             delim: None,
+            order_by: Vec::new(),
             distinct: false,
             star: false,
             ty: SqlType::Long,

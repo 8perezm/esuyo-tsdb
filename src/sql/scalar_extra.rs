@@ -77,6 +77,7 @@ fn kind(s: ScalarRef<'_>) -> &'static str {
         ScalarRef::Text(_) => "text",
         ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => "numeric",
         ScalarRef::Uuid(_) => "uuid",
+        ScalarRef::Interval(_) => "interval",
     }
 }
 
@@ -656,6 +657,22 @@ pub(crate) fn apply_extra(
     dict: &SymSnapshot,
     now_ns: i64,
 ) -> Result<Option<Value>> {
+    // Report-style PostgreSQL functions live in their own module so the
+    // shared dispatchers stay small (see docs/USER-GUIDE.md).
+    match name {
+        "to_hex" => return super::report_funcs::to_hex(args).map(Some),
+        "md5" => return super::report_funcs::md5(args, dict).map(Some),
+        "translate" => return super::report_funcs::translate(args, dict).map(Some),
+        "overlay" => return super::report_funcs::overlay(args, dict).map(Some),
+        "like_escape" | "ilike_escape" => {
+            return super::report_funcs::like_escape(args, dict, false, name == "ilike_escape")
+                .map(Some)
+        }
+        "similar_to" | "not_similar_to" => {
+            return super::report_funcs::similar_to(args, dict, name == "not_similar_to").map(Some)
+        }
+        _ => {}
+    }
     let value = match name {
         "cbrt" => {
             if arg(args, 0).is_null() {

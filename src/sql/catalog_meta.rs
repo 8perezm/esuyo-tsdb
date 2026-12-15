@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use crate::types::{ColumnDefault, ColumnType};
 
@@ -151,6 +151,8 @@ pub struct TableStats {
     deletes: AtomicU64,
     /// Nanoseconds since Unix epoch of the last VACUUM; 0 = never.
     last_vacuum_ns: AtomicI64,
+    /// Number of VACUUMs (standalone or background) published so far.
+    vacuum_count: AtomicU64,
     /// Last DELETE/UPDATE txid whose rows were counted, so a replicated
     /// replay of the same commit does not double-count. 0 = local path.
     last_delete_txid: AtomicU64,
@@ -191,14 +193,16 @@ impl TableStats {
 
     pub fn note_vacuum(&self, now_ns: i64) {
         self.last_vacuum_ns.store(now_ns, Ordering::Relaxed);
+        self.vacuum_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn snapshot(&self) -> (u64, u64, u64, i64) {
+    pub fn snapshot(&self) -> (u64, u64, u64, i64, u64) {
         (
             self.inserts.load(Ordering::Relaxed),
             self.updates.load(Ordering::Relaxed),
             self.deletes.load(Ordering::Relaxed),
             self.last_vacuum_ns.load(Ordering::Relaxed),
+            self.vacuum_count.load(Ordering::Relaxed),
         )
     }
 }
@@ -297,6 +301,33 @@ pub fn sequence_pg_type(ty: ColumnType) -> &'static str {
     }
 }
 
+/// Definitions of real catalog objects, keyed by the oid the catalog
+/// views publish. Scalar functions (`pg_get_indexdef`,
+/// `pg_get_constraintdef`) have no engine handle, so the view builder
+/// publishes the exact SQL text here as it synthesises the rows.
+/// Rebuilt on every catalog refresh, hence always consistent with the
+/// rows a client just read.
+static DEFINITIONS: OnceLock<Mutex<BTreeMap<i64, String>>> = OnceLock::new();
+
+fn definitions() -> &'static Mutex<BTreeMap<i64, String>> {
+    DEFINITIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Publish a definition for `oid` (called by the catalog view builder).
+pub fn set_definition(oid: i64, sql: impl Into<String>) {
+    if let Ok(mut map) = definitions().lock() {
+        map.insert(oid, sql.into());
+    }
+}
+
+/// The published definition for `oid`, if the object exists.
+pub fn definition(oid: i64) -> Option<String> {
+    definitions()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&oid).cloned())
+}
+
 /// Stable, engine-independent oid for a sequence relation (`pg_class`).
 /// Derived from the sequence id so replicas with the same schema agree.
 pub fn sequence_oid(id: u64) -> i64 {
@@ -305,7 +336,7 @@ pub fn sequence_oid(id: u64) -> i64 {
 
 /// Helper used by `pg_stat_database`: total tuples inserted across all
 /// tables (the engine's metrics counter), independent of any one view.
-pub fn totals_by_table(engine: &crate::Engine) -> BTreeMap<String, (u64, u64, u64, i64)> {
+pub fn totals_by_table(engine: &crate::Engine) -> BTreeMap<String, (u64, u64, u64, i64, u64)> {
     let catalog = engine
         .catalog()
         .read()
