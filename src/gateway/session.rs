@@ -1297,6 +1297,23 @@ impl Session {
         if !word.eq_ignore_ascii_case("SET") && !word.eq_ignore_ascii_case("RESET") {
             return;
         }
+        // Identity statements are owned by the gateway (it applies
+        // the authenticated role itself via SET SESSION AUTHORIZATION
+        // on each backend connection). Recording a client-supplied
+        // SET ROLE / SET SESSION AUTHORIZATION would replay a forged
+        // identity onto fresh backends after that auth step; the
+        // backend also refuses forgeries, but fail closed here too
+        // and never replay client identity changes.
+        {
+            let rest = trimmed[word_end..].trim_start();
+            let rest_end = rest
+                .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+                .unwrap_or(rest.len());
+            let second = &rest[..rest_end];
+            if second.eq_ignore_ascii_case("role") || second.eq_ignore_ascii_case("session") {
+                return;
+            }
+        }
         // Append-only, coalescing only *consecutive* duplicates:
         // SET x='a'; SET x='b'; SET x='a' must replay ending at 'a',
         // which the old anywhere-dedup broke ('a' was dropped).

@@ -1957,6 +1957,8 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::UniqueViolation(_) => "23505",
         EngineError::ConflictTargetMismatch(_) => "42P10",
         EngineError::PkIndexLimit(_) => "53400",
+        EngineError::InvalidGrantOperation(_) => "0LP01",
+        EngineError::InvalidParameterValue(_) => "22023",
         EngineError::PermissionDenied(_) => "42501",
         EngineError::UndefinedRole(_) => "42704",
         EngineError::DuplicateObject(_) => "42710",
@@ -4084,6 +4086,15 @@ where
         if !engine.session_may_select(sid, &tables) {
             return None;
         }
+        // Full plan-privilege check (column-level included): decline
+        // to the materialised path, which produces the canonical
+        // 42501 error.
+        if engine
+            .check_plan_privileges_for_session(sid, &plan)
+            .is_err()
+        {
+            return None;
+        }
     }
 
     // The streaming arm must not bypass the preflight the normal SELECT
@@ -5323,7 +5334,12 @@ where
         SessionCmd::CopyIn(spec) => {
             {
                 let sid = lock_session(&session).seq_session_id;
-                if let Err(e) = inner.engine.check_copy_privilege(sid, &spec.table, true) {
+                if let Err(e) = inner.engine.check_copy_privilege(
+                    sid,
+                    &spec.table,
+                    spec.columns.as_deref(),
+                    true,
+                ) {
                     return Response::Error(Box::new(map_engine_error(&e)));
                 }
             }
@@ -5345,7 +5361,12 @@ where
         SessionCmd::CopyOut(spec) => {
             if spec.query.is_none() {
                 let sid = lock_session(&session).seq_session_id;
-                if let Err(e) = inner.engine.check_copy_privilege(sid, &spec.table, false) {
+                if let Err(e) = inner.engine.check_copy_privilege(
+                    sid,
+                    &spec.table,
+                    spec.columns.as_deref(),
+                    false,
+                ) {
                     return Response::Error(Box::new(map_engine_error(&e)));
                 }
             }
@@ -5942,6 +5963,13 @@ where
         arming.abort();
         return Response::Error(Box::new(map_engine_error(&e)));
     }
+    {
+        let sid = lock_session(session).seq_session_id;
+        if let Err(e) = engine.check_plan_privileges_for_session(sid, &plan) {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    }
     let dict = engine.symbol_snapshot();
     let now_ns = crate::sql::value::now_ns();
 
@@ -6231,6 +6259,7 @@ async fn subscription_response<C>(
     client: &mut C,
     spec: CopySpec,
     arming: QueryCancel,
+    sid: u64,
 ) -> Response
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -6242,7 +6271,7 @@ where
         lag_seq: inner.config.subscription_lag_seq,
         lag_secs: inner.config.subscription_lag_secs,
     };
-    match subscription::start_subscription(inner.engine.clone(), spec, arming, &limits) {
+    match subscription::start_subscription(inner.engine.clone(), spec, arming, &limits, sid) {
         Ok(Some((body, start_seq, ncols, format_code))) => {
             send_notice(
                 client,
@@ -6357,7 +6386,8 @@ where
 
     // Live subscription: a commit-following COPY-out (PUBSUB design).
     if spec.subscribe.is_some() {
-        return subscription_response(inner, client, spec, arming).await;
+        let sid = lock_session(&session).seq_session_id;
+        return subscription_response(inner, client, spec, arming, sid).await;
     }
     let tok = arming.token.clone();
     // One COPY TO statement. The streamed path hands this to the
@@ -6427,6 +6457,13 @@ where
     if let Err(e) = crate::sql::ts_syntax::lock_cursor(&ts_cursor).finish() {
         metrics.fail();
         return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    {
+        let sid = lock_session(&session).seq_session_id;
+        if let Err(e) = engine.check_plan_privileges_for_session(sid, &plan) {
+            metrics.fail();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
     }
     let dict = engine.symbol_snapshot();
     let now_ns = crate::sql::value::now_ns();

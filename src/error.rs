@@ -283,6 +283,20 @@ pub enum Error {
     /// wire as SQLSTATE `42710` (`duplicate_object`).
     #[error("{0}")]
     DuplicateObject(String),
+    /// An invalid grant operation: a role-membership grant that would
+    /// create a cycle or a self-membership. Surfaced over PostgreSQL
+    /// as SQLSTATE `0LP01` (`invalid_grant_operation`), as in
+    /// PostgreSQL 18.
+    #[error("{0}")]
+    InvalidGrantOperation(String),
+
+    /// A parameter value is invalid in context (e.g. `SET ROLE` /
+    /// `SET SESSION AUTHORIZATION` naming a role that does not
+    /// exist). Surfaced over PostgreSQL as SQLSTATE `22023`
+    /// (`invalid_parameter_value`), as in PostgreSQL.
+    #[error("{0}")]
+    InvalidParameterValue(String),
+
     /// A `NOTIFY`/`pg_notify` payload exceeded PostgreSQL's 8000-byte
     /// limit (`payload string too long`). Surfaced over PostgreSQL
     /// as SQLSTATE `54000` (program_limit_exceeded), as in PostgreSQL.

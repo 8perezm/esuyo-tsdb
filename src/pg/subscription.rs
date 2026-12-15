@@ -395,13 +395,18 @@ fn envelope_types(defs: &[ColumnDef]) -> Vec<SqlType> {
         .collect()
 }
 
-fn planned_and_validated(engine: &Arc<Engine>, sql: &str) -> Result<(String, Option<Expr>)> {
+fn planned_and_validated(
+    engine: &Arc<Engine>,
+    sql: &str,
+    sid: u64,
+) -> Result<(String, Option<Expr>)> {
     let (stmt, extras) = engine.parse_one(sql)?;
     let ts = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
         extras,
     )));
     let plan = crate::sql::plan::plan_statement(engine, &stmt, ts.clone())?;
     crate::sql::ts_syntax::lock_cursor(&ts).finish()?;
+    engine.check_plan_privileges_for_session(sid, &plan)?;
     match plan {
         crate::sql::plan::LogicalPlan::Select(qp) => match *qp {
             crate::sql::plan::QueryPlan::Select(sel)
@@ -520,16 +525,17 @@ fn generation_intervals(wal: &Wal, table: &str) -> Result<(Vec<NameInterval>, u6
     }
 }
 
-fn build_plan(engine: &Arc<Engine>, spec: CopySpec) -> Result<(Plan, (u64, u64))> {
+fn build_plan(engine: &Arc<Engine>, spec: CopySpec, sid: u64) -> Result<(Plan, (u64, u64))> {
     let sub = spec.subscribe.expect("subscription spec");
     let (sql, explicit_columns) = match spec.query.as_deref() {
         Some(q) => (q.to_string(), parse_projection(q)),
         None => (String::new(), spec.columns.as_deref().map(|c| c.to_vec())),
     };
     let (table, where_expr) = if spec.query.is_some() {
-        let (t, w) = planned_and_validated(engine, &sql)?;
+        let (t, w) = planned_and_validated(engine, &sql, sid)?;
         (t, w)
     } else {
+        engine.check_copy_privilege(sid, &spec.table, explicit_columns.as_deref(), false)?;
         (spec.table.clone(), None)
     };
     if table.is_empty() {
@@ -1197,11 +1203,12 @@ pub(crate) fn start_subscription(
     spec: CopySpec,
     arming: QueryCancel,
     limits: &SubLimits,
+    sid: u64,
 ) -> Result<Option<(SubscriptionBody, u64, usize, i8)>> {
     let Some(permit) = try_producer_permit(limits) else {
         return Ok(None);
     };
-    let (plan, mut cursor) = build_plan(&engine, spec)?;
+    let (plan, mut cursor) = build_plan(&engine, spec, sid)?;
 
     // A resume cursor that pre-dates WAL retention cannot be honoured:
     // the commits it still owes are gone. Do NOT substitute the current

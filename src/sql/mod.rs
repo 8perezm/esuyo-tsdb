@@ -308,7 +308,7 @@ pub struct Engine {
         std::sync::Mutex<std::collections::HashMap<u64, explicit_tx::ExplicitTxState>>,
     pub(crate) explicit_tx_any_active: std::sync::atomic::AtomicBool,
     /// Multi-user role catalog (`.roles`, WAL kind 33); see `roles`.
-    pub(crate) roles: std::sync::RwLock<roles::RoleCatalog>,
+    pub(crate) roles: std::sync::RwLock<std::sync::Arc<roles::RoleCatalog>>,
     /// Registered wire-session identities keyed by pgwire session id.
     pub(crate) role_sessions: std::sync::Mutex<std::collections::HashMap<u64, roles::SessionRole>>,
     /// Sessions terminated because their role was dropped.
@@ -357,7 +357,7 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
-            roles: std::sync::RwLock::new(roles::RoleCatalog::default()),
+            roles: std::sync::RwLock::new(Arc::new(roles::RoleCatalog::default())),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
@@ -408,7 +408,7 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
-            roles: std::sync::RwLock::new(roles::RoleCatalog::default()),
+            roles: std::sync::RwLock::new(Arc::new(roles::RoleCatalog::default())),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),

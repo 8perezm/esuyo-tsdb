@@ -2575,9 +2575,17 @@ SET SESSION AUTHORIZATION other;   -- superuser only; DEFAULT restores
 ```
 
 `SET ROLE` requires membership in the target role (or superuser);
-`SET SESSION AUTHORIZATION` requires superuser. The gateway applies
-`SET SESSION AUTHORIZATION <role>` on each backend connection (see
-[The gateway](#the-gateway)).
+membership is checked transitively and ignoring `INHERIT` flags —
+a `NOINHERIT` role may still `SET ROLE` to any role it is a member
+of, directly or through intermediate memberships (matching
+PostgreSQL); the flag only suppresses automatic inheritance.
+`SET SESSION AUTHORIZATION` to *another* role requires superuser,
+but setting it to your own name is allowed for any role (again as
+in PostgreSQL — a no-op for the identity, but accepted). The
+gateway applies `SET SESSION AUTHORIZATION <role>` on each backend
+connection (see [The gateway](#the-gateway)), and refuses to
+record/replay client-supplied `SET ROLE` / `SET SESSION
+AUTHORIZATION` statements.
 
 ### Privileges and ownership
 
@@ -2603,23 +2611,59 @@ on it; DDL on an existing object (`DROP`/`ALTER`/`RENAME TABLE`,
 superuser. Any login role may `CREATE TABLE`/`VIEW`/`FUNCTION` (it
 becomes the owner) — there is no per-schema `CREATE` privilege.
 
+`REVOKE` follows PostgreSQL's dependency model: the default is
+`RESTRICT` (refused with `2BP01` while another role's grant was made
+using the revoked privilege), `CASCADE` propagates the loss
+transitively, and `REVOKE GRANT OPTION FOR ...` /
+`REVOKE ADMIN OPTION FOR ...` remove only the grant/admin option.
+A non-owner grantor revoking a grant removes only its own record —
+privileges granted by someone else survive; the object owner (or a
+superuser) revoking removes every grantor's record. Membership
+self-grants and cycles are refused with `0LP01`.
+
 Two deliberate deviations from stock PostgreSQL to know before you
 rely on them:
 
 - **Views and functions are invoker-rights.** Views are expanded at
   plan time and UDFs run in the caller's identity, so the *caller*
   needs the privileges on the underlying tables. A view does **not**
-  leak its owner's access.
+  leak its owner's access. (PostgreSQL views normally run with the
+  view owner's rights; esuyo deliberately does not, because a
+  definer-rights view would silently widen access whenever the
+  owner is more privileged than the caller.)
 - **Column grants are best-effort.** Enforcement uses the columns
   referenced by the plan; for derived tables/CTEs column attribution
   degrades to the base tables it can resolve. Use table-level grants
   where you need a hard guarantee.
+- **`VACUUM` requires table ownership.** `VACUUM t` is limited to the
+  table owner (or a superuser), and a bare `VACUUM` (all tables)
+  requires superuser. PostgreSQL additionally lets a role with the
+  `pg_maintain` predefined role — or any role, for its own tables in
+  some configurations — vacuum; esuyo has no maintenance-role
+  concept, so ownership is the only non-superuser path. This is the
+  conservative choice: vacuum reclaims storage and rewrites
+  partitions, so it stays with the owner.
+- **`DROP ROLE` terminates live sessions.** Dropping a role kills
+  its open connections: their next statement fails instead of
+  continuing. PostgreSQL refuses to drop a role with active
+  connections only implicitly (via `pg_terminate_backend` being a
+  manual step); esuyo terminates them deterministically so a dropped
+  identity can never keep acting. Reconnecting requires the role to
+  be re-created.
+- **Standalone sequences have a narrowed option set.** `CREATE
+  SEQUENCE name [START [WITH] n] [INCREMENT [BY] n]` is stored in
+  the role catalog (entities named `[AS type]`, bounds, `CACHE`,
+  `CYCLE`, `OWNED BY` are accepted and ignored — there is no
+  bounds/cycling enforcement), and `nextval`/`currval`/`setval`
+  enforce `USAGE`/`SELECT`/`UPDATE` sequence privileges
+  PostgreSQL-style. Serial-column sequences are unchanged.
 
 ### Catalog views and functions
 
-`pg_roles`, `pg_user`, `pg_authid` (the `rolpassword` verifier is
-visible only to superuser sessions, `NULL` otherwise) and
-`pg_auth_members` carry real rows; so do
+`pg_roles`, `pg_user` and `pg_auth_members` carry real rows, with
+`rolpassword` masked to `NULL` for non-superusers. `pg_authid`
+itself is superuser-only (`42501` for any other role, as in
+PostgreSQL). Also carrying real rows:
 `information_schema.role_table_grants`, `information_schema.table_privileges`,
 `information_schema.role_column_grants` and
 `information_schema.column_privileges` (owner and `PUBLIC` grants
@@ -2639,7 +2683,7 @@ The catalog lives in `<data-dir>/.roles` (atomic replace, like
 `.views/`/`.functions/`), so restarts, snapshots and backups carry
 it; protect that file like the data itself — it holds password
 verifiers. In a cluster the catalog replicates as WAL record kind
-31 (a whole-catalog snapshot; a new object's owner is piggybacked
+33 (a whole-catalog snapshot; a new object's owner is piggybacked
 atomically onto its `CREATE TABLE`/`VIEW`/`FUNCTION` batch), in
 both manual leader/replica streaming and Raft, and replicas enforce
 the same grants. Kind 33 records only appear once roles exist

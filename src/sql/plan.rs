@@ -37,6 +37,7 @@ use super::value::{
 
 /// A planned statement.
 #[derive(Debug, Clone)]
+#[allow(private_interfaces)]
 pub enum LogicalPlan {
     /// `CREATE TABLE`.
     Create {

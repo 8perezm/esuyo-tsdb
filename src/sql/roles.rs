@@ -50,6 +50,27 @@ pub const PRIV_ALL: u8 = 127;
 /// `__esuyo_public__` would collide; accepted and documented).
 pub const PUBLIC_GRANTEE: &str = "__esuyo_public__";
 
+/// `(key…, (bits, grant_option))` snapshots used by rename walks.
+type GrantorRec3 = ((String, String, String), (u8, bool));
+type GrantorRec4 = ((String, String, String, String), (u8, bool));
+
+/// Sequence privilege bits (separate space from table privileges):
+/// USAGE (nextval/currval), SELECT (currval), UPDATE (nextval/setval).
+pub const SEQ_PRIV_USAGE: u8 = 1;
+pub const SEQ_PRIV_SELECT: u8 = 2;
+pub const SEQ_PRIV_UPDATE: u8 = 4;
+
+/// One standalone `CREATE SEQUENCE` object. `id` is the allocator id
+/// (stable hash of the name, so it survives restart/rename-free
+/// reloads without consuming the role oid space).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequenceDef {
+    pub id: u64,
+    pub name: String,
+    pub start: i64,
+    pub increment: i64,
+}
+
 /// SCRAM iteration count for new verifiers (matches the wire default).
 pub const ROLE_SCRAM_ITERATIONS: usize = 4096;
 
@@ -121,6 +142,33 @@ pub(crate) fn privs_to_string(bits: u8) -> String {
     out.join(",")
 }
 
+pub(crate) fn seq_privs_to_string(bits: u8) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    if bits & SEQ_PRIV_USAGE != 0 {
+        out.push("USAGE");
+    }
+    if bits & SEQ_PRIV_SELECT != 0 {
+        out.push("SELECT");
+    }
+    if bits & SEQ_PRIV_UPDATE != 0 {
+        out.push("UPDATE");
+    }
+    out.join(",")
+}
+
+fn parse_seq_privs(s: &str) -> u8 {
+    let mut bits = 0u8;
+    for p in s.split(',') {
+        match p.trim() {
+            "USAGE" => bits |= SEQ_PRIV_USAGE,
+            "SELECT" => bits |= SEQ_PRIV_SELECT,
+            "UPDATE" => bits |= SEQ_PRIV_UPDATE,
+            _ => {}
+        }
+    }
+    bits
+}
+
 fn parse_privs(s: &str) -> u8 {
     let mut bits = 0u8;
     for p in s.split(',') {
@@ -188,6 +236,22 @@ pub struct RoleCatalog {
     pub owners: BTreeMap<String, String>,
     /// (creator role, grantee) -> privilege bits for future objects
     pub default_privs: BTreeMap<(String, String), u8>,
+    /// Grantor records behind the merged grants above:
+    /// (table, grantee, grantor) -> (bits, grant_option). REVOKE
+    /// CASCADE/RESTRICT walks these (PostgreSQL dependency model):
+    /// a non-owner grantor revokes only its own record, while the
+    /// object owner / a superuser revokes every grantor's record.
+    pub table_grant_grantors: BTreeMap<(String, String, String), (u8, bool)>,
+    /// (table, column, grantee, grantor) -> (bits, grant_option)
+    pub column_grant_grantors: BTreeMap<(String, String, String, String), (u8, bool)>,
+    /// (member, granted role, grantor) -> admin_option
+    pub membership_grantors: BTreeMap<(String, String, String), bool>,
+    /// Standalone sequences by name (`CREATE SEQUENCE`).
+    pub sequences: BTreeMap<String, SequenceDef>,
+    /// (sequence, grantee) -> (SEQ_PRIV bits, grant_option)
+    pub sequence_grants: BTreeMap<(String, String), (u8, bool)>,
+    /// (sequence, grantee, grantor) -> (bits, grant_option)
+    pub sequence_grant_grantors: BTreeMap<(String, String, String), (u8, bool)>,
     pub next_oid: u64,
     /// Bumped on every mutation; per-session effective sets are cached
     /// against it (O(1) check per statement between mutations).
@@ -245,6 +309,46 @@ impl RoleCatalog {
             out.push_str(&format!(
                 "DEFAULT\t{creator}\t{grantee}\t{}\n",
                 privs_to_string(*bits)
+            ));
+        }
+        for ((table, grantee, grantor), (bits, go)) in &self.table_grant_grantors {
+            out.push_str(&format!(
+                "TGRANTOR\t{table}\t{grantee}\t{grantor}\t{}\t{}\n",
+                privs_to_string(*bits),
+                *go as u8
+            ));
+        }
+        for ((table, col, grantee, grantor), (bits, go)) in &self.column_grant_grantors {
+            out.push_str(&format!(
+                "CGRANTOR\t{table}\t{col}\t{grantee}\t{grantor}\t{}\t{}\n",
+                privs_to_string(*bits),
+                *go as u8
+            ));
+        }
+        for ((member, role, grantor), admin) in &self.membership_grantors {
+            out.push_str(&format!(
+                "MGRANTOR\t{member}\t{role}\t{grantor}\t{}\n",
+                *admin as u8
+            ));
+        }
+        for s in self.sequences.values() {
+            out.push_str(&format!(
+                "SEQ\t{}\t{}\t{}\t{}\n",
+                s.name, s.id, s.start, s.increment
+            ));
+        }
+        for ((seq, grantee), (bits, go)) in &self.sequence_grants {
+            out.push_str(&format!(
+                "SEQGRANT\t{seq}\t{grantee}\t{}\t{}\n",
+                seq_privs_to_string(*bits),
+                *go as u8
+            ));
+        }
+        for ((seq, grantee, grantor), (bits, go)) in &self.sequence_grant_grantors {
+            out.push_str(&format!(
+                "SEQGRANTOR\t{seq}\t{grantee}\t{grantor}\t{}\t{}\n",
+                seq_privs_to_string(*bits),
+                *go as u8
             ));
         }
         out
@@ -338,10 +442,155 @@ impl RoleCatalog {
                     cat.default_privs
                         .insert((f[1].to_string(), f[2].to_string()), parse_privs(f[3]));
                 }
+                "TGRANTOR" => {
+                    if f.len() != 6 {
+                        return None;
+                    }
+                    cat.table_grant_grantors.insert(
+                        (f[1].to_string(), f[2].to_string(), f[3].to_string()),
+                        (parse_privs(f[4]), f[5] == "1"),
+                    );
+                }
+                "CGRANTOR" => {
+                    if f.len() != 7 {
+                        return None;
+                    }
+                    cat.column_grant_grantors.insert(
+                        (
+                            f[1].to_string(),
+                            f[2].to_string(),
+                            f[3].to_string(),
+                            f[4].to_string(),
+                        ),
+                        (parse_privs(f[5]), f[6] == "1"),
+                    );
+                }
+                "MGRANTOR" => {
+                    if f.len() != 5 {
+                        return None;
+                    }
+                    cat.membership_grantors.insert(
+                        (f[1].to_string(), f[2].to_string(), f[3].to_string()),
+                        f[4] == "1",
+                    );
+                }
+                "SEQ" => {
+                    if f.len() != 5 {
+                        return None;
+                    }
+                    let def = SequenceDef {
+                        name: f[1].to_string(),
+                        id: f[2].parse().ok()?,
+                        start: f[3].parse().ok()?,
+                        increment: f[4].parse().ok()?,
+                    };
+                    cat.sequences.insert(def.name.clone(), def);
+                }
+                "SEQGRANT" => {
+                    if f.len() != 5 {
+                        return None;
+                    }
+                    cat.sequence_grants.insert(
+                        (f[1].to_string(), f[2].to_string()),
+                        (parse_seq_privs(f[3]), f[4] == "1"),
+                    );
+                }
+                "SEQGRANTOR" => {
+                    if f.len() != 6 {
+                        return None;
+                    }
+                    cat.sequence_grant_grantors.insert(
+                        (f[1].to_string(), f[2].to_string(), f[3].to_string()),
+                        (parse_seq_privs(f[4]), f[5] == "1"),
+                    );
+                }
                 _ => return None,
             }
         }
+        cat.synthesize_legacy_grantors();
         Some(cat)
+    }
+
+    /// Backfill grantor records for merged grants that predate them
+    /// (catalogs written before grantor tracking): attribute the
+    /// grant to the object owner (or the conventional bootstrap
+    /// name), which preserves owner/superuser revoke semantics.
+    fn synthesize_legacy_grantors(&mut self) {
+        let table_keys: Vec<(String, String)> = self.table_grants.keys().cloned().collect();
+        for (t, g) in table_keys {
+            let has = self
+                .table_grant_grantors
+                .keys()
+                .any(|(tt, gg, _)| tt == &t && gg == &g);
+            if !has {
+                if let Some(v) = self.table_grants.get(&(t.clone(), g.clone())).copied() {
+                    let grantor = self
+                        .owners
+                        .get(&t)
+                        .cloned()
+                        .unwrap_or_else(|| "esuyo".to_string());
+                    self.table_grant_grantors.insert((t, g, grantor), v);
+                }
+            }
+        }
+        let col_keys: Vec<(String, String, String)> = self.column_grants.keys().cloned().collect();
+        for (t, c, g) in col_keys {
+            let has = self
+                .column_grant_grantors
+                .keys()
+                .any(|(tt, cc, gg, _)| tt == &t && cc == &c && gg == &g);
+            if !has {
+                if let Some(v) = self
+                    .column_grants
+                    .get(&(t.clone(), c.clone(), g.clone()))
+                    .copied()
+                {
+                    let grantor = self
+                        .owners
+                        .get(&t)
+                        .cloned()
+                        .unwrap_or_else(|| "esuyo".to_string());
+                    self.column_grant_grantors.insert((t, c, g, grantor), v);
+                }
+            }
+        }
+        let mem_keys: Vec<(String, String)> = self
+            .memberships
+            .iter()
+            .flat_map(|(m, gs)| gs.keys().map(move |r| (m.clone(), r.clone())))
+            .collect();
+        for (m, r) in mem_keys {
+            let has = self
+                .membership_grantors
+                .keys()
+                .any(|(mm, rr, _)| mm == &m && rr == &r);
+            if !has {
+                let admin = self
+                    .memberships
+                    .get(&m)
+                    .and_then(|gs| gs.get(&r))
+                    .copied()
+                    .unwrap_or(false);
+                self.membership_grantors.insert((m, r.clone(), r), admin);
+            }
+        }
+        let seq_keys: Vec<(String, String)> = self.sequence_grants.keys().cloned().collect();
+        for (s, g) in seq_keys {
+            let has = self
+                .sequence_grant_grantors
+                .keys()
+                .any(|(ss, gg, _)| ss == &s && gg == &g);
+            if !has {
+                if let Some(v) = self.sequence_grants.get(&(s.clone(), g.clone())).copied() {
+                    let grantor = self
+                        .owners
+                        .get(&s)
+                        .cloned()
+                        .unwrap_or_else(|| "esuyo".to_string());
+                    self.sequence_grant_grantors.insert((s, g, grantor), v);
+                }
+            }
+        }
     }
 
     /// Effective role set for `current` (transitive membership closure
@@ -381,6 +630,667 @@ impl RoleCatalog {
         }
         let (set, _) = self.effective_set(role);
         set.contains(target)
+    }
+
+    /// Transitive membership ignoring every role's INHERIT flag —
+    /// the `SET ROLE` permission test (PostgreSQL: NOINHERIT only
+    /// suppresses automatic privilege inheritance, never the right
+    /// to switch to a role one is a member of, directly or through
+    /// intermediate memberships).
+    pub fn is_member_of_any_inherit(&self, role: &str, target: &str) -> bool {
+        if role == target {
+            return true;
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut stack = vec![role.to_string()];
+        while let Some(r) = stack.pop() {
+            if !seen.insert(r.clone()) {
+                continue;
+            }
+            if let Some(granted) = self.memberships.get(&r) {
+                for g in granted.keys() {
+                    if g == target {
+                        return true;
+                    }
+                    stack.push(g.clone());
+                }
+            }
+        }
+        false
+    }
+
+    // -- grantor-record recomputation + REVOKE CASCADE -----------------
+    //
+    // Merged grants (`table_grants` etc.) are the union of the
+    // per-grantor records. REVOKE removes records (all grantors for
+    // the object owner / a superuser, only the executor's own
+    // records otherwise — PostgreSQL semantics, verified against a
+    // PG 18 oracle incl. diamonds), then CASCADE propagates the
+    // loss to grants made *by* the losing grantee, transitively;
+    // RESTRICT (the default) refuses with 2BP01 when any dependent
+    // grant exists.
+
+    fn table_grant_bits_go(&self, t: &str, g: &str) -> (u8, u8) {
+        let mut bits = 0u8;
+        let mut go = 0u8;
+        let mut any = false;
+        for ((tt, gg, _), (b, o)) in &self.table_grant_grantors {
+            if tt == t && gg == g {
+                any = true;
+                bits |= b;
+                if *o {
+                    go |= b;
+                }
+            }
+        }
+        if !any {
+            if let Some((b, o)) = self.table_grants.get(&(t.to_string(), g.to_string())) {
+                return (*b, if *o { *b } else { 0 });
+            }
+        }
+        (bits, go)
+    }
+
+    fn recompute_table_grant(&mut self, t: &str, g: &str) {
+        if !self
+            .table_grant_grantors
+            .keys()
+            .any(|(tt, gg, _)| tt == t && gg == g)
+        {
+            // No records left: the merged entry must go too (revoke
+            // paths synthesize a record for legacy merged grants
+            // before removing, so "no records" here means revoked).
+            self.table_grants.remove(&(t.to_string(), g.to_string()));
+            return;
+        }
+        let (bits, go) = self.table_grant_bits_go(t, g);
+        if bits == 0 && go == 0 {
+            self.table_grants.remove(&(t.to_string(), g.to_string()));
+        } else {
+            self.table_grants
+                .insert((t.to_string(), g.to_string()), (bits, go != 0));
+        }
+    }
+
+    fn column_grant_bits_go(&self, t: &str, c: &str, g: &str) -> (u8, u8) {
+        let mut bits = 0u8;
+        let mut go = 0u8;
+        let mut any = false;
+        for ((tt, cc, gg, _), (b, o)) in &self.column_grant_grantors {
+            if tt == t && cc == c && gg == g {
+                any = true;
+                bits |= b;
+                if *o {
+                    go |= b;
+                }
+            }
+        }
+        if !any {
+            if let Some((b, o)) =
+                self.column_grants
+                    .get(&(t.to_string(), c.to_string(), g.to_string()))
+            {
+                return (*b, if *o { *b } else { 0 });
+            }
+        }
+        (bits, go)
+    }
+
+    fn recompute_column_grant(&mut self, t: &str, c: &str, g: &str) {
+        if !self
+            .column_grant_grantors
+            .keys()
+            .any(|(tt, cc, gg, _)| tt == t && cc == c && gg == g)
+        {
+            self.column_grants
+                .remove(&(t.to_string(), c.to_string(), g.to_string()));
+            return;
+        }
+        let (bits, go) = self.column_grant_bits_go(t, c, g);
+        if bits == 0 && go == 0 {
+            self.column_grants
+                .remove(&(t.to_string(), c.to_string(), g.to_string()));
+        } else {
+            self.column_grants.insert(
+                (t.to_string(), c.to_string(), g.to_string()),
+                (bits, go != 0),
+            );
+        }
+    }
+
+    fn sequence_grant_bits_go(&self, s: &str, g: &str) -> (u8, u8) {
+        let mut bits = 0u8;
+        let mut go = 0u8;
+        let mut any = false;
+        for ((ss, gg, _), (b, o)) in &self.sequence_grant_grantors {
+            if ss == s && gg == g {
+                any = true;
+                bits |= b;
+                if *o {
+                    go |= b;
+                }
+            }
+        }
+        if !any {
+            if let Some((b, o)) = self.sequence_grants.get(&(s.to_string(), g.to_string())) {
+                return (*b, if *o { *b } else { 0 });
+            }
+        }
+        (bits, go)
+    }
+
+    fn recompute_sequence_grant(&mut self, s: &str, g: &str) {
+        if !self
+            .sequence_grant_grantors
+            .keys()
+            .any(|(ss, gg, _)| ss == s && gg == g)
+        {
+            self.sequence_grants.remove(&(s.to_string(), g.to_string()));
+            return;
+        }
+        let (bits, go) = self.sequence_grant_bits_go(s, g);
+        if bits == 0 && go == 0 {
+            self.sequence_grants.remove(&(s.to_string(), g.to_string()));
+        } else {
+            self.sequence_grants
+                .insert((s.to_string(), g.to_string()), (bits, go != 0));
+        }
+    }
+
+    fn recompute_membership(&mut self, member: &str, role: &str) {
+        let has_records = self
+            .membership_grantors
+            .keys()
+            .any(|(m, r, _)| m == member && r == role);
+        if !has_records {
+            if let Some(granted) = self.memberships.get_mut(member) {
+                granted.remove(role);
+            }
+            if self.memberships.get(member).is_some_and(|g| g.is_empty()) {
+                self.memberships.remove(member);
+            }
+            return;
+        }
+        let admin = self
+            .membership_grantors
+            .iter()
+            .any(|((m, r, _), a)| m == member && r == role && *a);
+        let any = self
+            .membership_grantors
+            .keys()
+            .any(|(m, r, _)| m == member && r == role);
+        match self.memberships.get_mut(member) {
+            Some(granted) => {
+                if any {
+                    granted.insert(role.to_string(), admin);
+                } else {
+                    granted.remove(role);
+                }
+            }
+            None => {
+                if any {
+                    self.memberships
+                        .entry(member.to_string())
+                        .or_default()
+                        .insert(role.to_string(), admin);
+                }
+            }
+        }
+        if self.memberships.get(member).is_some_and(|g| g.is_empty()) {
+            self.memberships.remove(member);
+        }
+    }
+
+    fn membership_edge_admin(&self, member: &str, role: &str) -> (bool, bool) {
+        let has_records = self
+            .membership_grantors
+            .keys()
+            .any(|(m, r, _)| m == member && r == role);
+        if has_records {
+            let edge = self
+                .membership_grantors
+                .keys()
+                .any(|(m, r, _)| m == member && r == role);
+            let admin = self
+                .membership_grantors
+                .iter()
+                .any(|((m, r, _), a)| m == member && r == role && *a);
+            (edge, admin)
+        } else {
+            match self.memberships.get(member).and_then(|g| g.get(role)) {
+                Some(a) => (true, *a),
+                None => (false, false),
+            }
+        }
+    }
+
+    /// REVOKE one table privilege (or its GRANT OPTION) from `g`,
+    /// cascading to grants made by `g` when `cascade` is set.
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_table_grant_cascade(
+        &mut self,
+        t: &str,
+        g: &str,
+        bits: u8,
+        grant_option_for: bool,
+        cascade: bool,
+        executor_all: bool,
+        executor: &str,
+    ) -> Result<()> {
+        // Legacy merged grant without records: synthesize one record
+        // attributed to the owner so the walk below has a node.
+        if !self
+            .table_grant_grantors
+            .keys()
+            .any(|(tt, gg, _)| tt == t && gg == g)
+        {
+            if let Some(v) = self
+                .table_grants
+                .get(&(t.to_string(), g.to_string()))
+                .copied()
+            {
+                let grantor = self
+                    .owners
+                    .get(t)
+                    .cloned()
+                    .unwrap_or_else(|| "esuyo".to_string());
+                self.table_grant_grantors
+                    .insert((t.to_string(), g.to_string(), grantor), v);
+            }
+        }
+        let has_dependents = self
+            .table_grant_grantors
+            .iter()
+            .any(|((_, _, grantor), (rbits, _))| grantor == g && rbits & bits != 0);
+        if has_dependents && !cascade {
+            return Err(Error::DependentColumn(
+                "dependent privileges exist".to_string(),
+            ));
+        }
+        let (before_bits, before_go) = self.table_grant_bits_go(t, g);
+        let keys: Vec<(String, String, String)> = self
+            .table_grant_grantors
+            .keys()
+            .filter(|(tt, gg, grantor)| tt == t && gg == g && (executor_all || grantor == executor))
+            .cloned()
+            .collect();
+        for k in keys {
+            if grant_option_for {
+                if let Some(rec) = self.table_grant_grantors.get_mut(&k) {
+                    rec.1 = false;
+                }
+            } else if let Some(rec) = self.table_grant_grantors.get_mut(&k) {
+                rec.0 &= !bits;
+            }
+            if !grant_option_for && self.table_grant_grantors.get(&k).is_some_and(|r| r.0 == 0) {
+                self.table_grant_grantors.remove(&k);
+            }
+        }
+        self.recompute_table_grant(t, g);
+        let (after_bits, after_go) = self.table_grant_bits_go(t, g);
+        let mut pending: Vec<(String, u8)> = vec![(
+            g.to_string(),
+            (before_bits & !after_bits) | (before_go & !after_go),
+        )];
+        let mut processed: BTreeMap<String, u8> = BTreeMap::new();
+        while let Some((holder, loss)) = pending.pop() {
+            if loss == 0 {
+                continue;
+            }
+            let done = processed.entry(holder.clone()).or_default();
+            if *done & loss == loss {
+                continue;
+            }
+            *done |= loss;
+            let downstream: Vec<String> = self
+                .table_grant_grantors
+                .iter()
+                .filter(|((tt, _, grantor), (rbits, _))| {
+                    tt == t && grantor == &holder && rbits & loss != 0
+                })
+                .map(|((_, gg, _), _)| gg.clone())
+                .collect();
+            for g2 in downstream {
+                if g2 == holder {
+                    continue;
+                }
+                let (bb, bg) = self.table_grant_bits_go(t, &g2);
+                let key = (t.to_string(), g2.clone(), holder.clone());
+                if let Some(rec) = self.table_grant_grantors.get_mut(&key) {
+                    rec.0 &= !loss;
+                }
+                if self
+                    .table_grant_grantors
+                    .get(&key)
+                    .is_some_and(|r| r.0 == 0)
+                {
+                    self.table_grant_grantors.remove(&key);
+                }
+                self.recompute_table_grant(t, &g2);
+                let (ab, ag) = self.table_grant_bits_go(t, &g2);
+                let nl = (bb & !ab) | (bg & !ag);
+                if nl != 0 {
+                    pending.push((g2, nl));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Column-grant twin of [`Self::revoke_table_grant_cascade`].
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_column_grant_cascade(
+        &mut self,
+        t: &str,
+        c: &str,
+        g: &str,
+        bits: u8,
+        grant_option_for: bool,
+        cascade: bool,
+        executor_all: bool,
+        executor: &str,
+    ) -> Result<()> {
+        if !self
+            .column_grant_grantors
+            .keys()
+            .any(|(tt, cc, gg, _)| tt == t && cc == c && gg == g)
+        {
+            if let Some(v) = self
+                .column_grants
+                .get(&(t.to_string(), c.to_string(), g.to_string()))
+                .copied()
+            {
+                let grantor = self
+                    .owners
+                    .get(t)
+                    .cloned()
+                    .unwrap_or_else(|| "esuyo".to_string());
+                self.column_grant_grantors
+                    .insert((t.to_string(), c.to_string(), g.to_string(), grantor), v);
+            }
+        }
+        let has_dependents =
+            self.column_grant_grantors
+                .iter()
+                .any(|((tt, cc, _, grantor), (rbits, _))| {
+                    tt == t && cc == c && grantor == g && rbits & bits != 0
+                });
+        if has_dependents && !cascade {
+            return Err(Error::DependentColumn(
+                "dependent privileges exist".to_string(),
+            ));
+        }
+        let (before_bits, before_go) = self.column_grant_bits_go(t, c, g);
+        let keys: Vec<(String, String, String, String)> = self
+            .column_grant_grantors
+            .keys()
+            .filter(|(tt, cc, gg, grantor)| {
+                tt == t && cc == c && gg == g && (executor_all || grantor == executor)
+            })
+            .cloned()
+            .collect();
+        for k in keys {
+            if grant_option_for {
+                if let Some(rec) = self.column_grant_grantors.get_mut(&k) {
+                    rec.1 = false;
+                }
+            } else if let Some(rec) = self.column_grant_grantors.get_mut(&k) {
+                rec.0 &= !bits;
+            }
+            if !grant_option_for && self.column_grant_grantors.get(&k).is_some_and(|r| r.0 == 0) {
+                self.column_grant_grantors.remove(&k);
+            }
+        }
+        self.recompute_column_grant(t, c, g);
+        let (after_bits, after_go) = self.column_grant_bits_go(t, c, g);
+        let mut pending: Vec<(String, u8)> = vec![(
+            g.to_string(),
+            (before_bits & !after_bits) | (before_go & !after_go),
+        )];
+        let mut processed: BTreeMap<String, u8> = BTreeMap::new();
+        while let Some((holder, loss)) = pending.pop() {
+            if loss == 0 {
+                continue;
+            }
+            let done = processed.entry(holder.clone()).or_default();
+            if *done & loss == loss {
+                continue;
+            }
+            *done |= loss;
+            let downstream: Vec<String> = self
+                .column_grant_grantors
+                .iter()
+                .filter(|((tt, cc, _, grantor), (rbits, _))| {
+                    tt == t && cc == c && grantor == &holder && rbits & loss != 0
+                })
+                .map(|((_, _, gg, _), _)| gg.clone())
+                .collect();
+            for g2 in downstream {
+                if g2 == holder {
+                    continue;
+                }
+                let (bb, bg) = self.column_grant_bits_go(t, c, &g2);
+                let key = (t.to_string(), c.to_string(), g2.clone(), holder.clone());
+                if let Some(rec) = self.column_grant_grantors.get_mut(&key) {
+                    rec.0 &= !loss;
+                }
+                if self
+                    .column_grant_grantors
+                    .get(&key)
+                    .is_some_and(|r| r.0 == 0)
+                {
+                    self.column_grant_grantors.remove(&key);
+                }
+                self.recompute_column_grant(t, c, &g2);
+                let (ab, ag) = self.column_grant_bits_go(t, c, &g2);
+                let nl = (bb & !ab) | (bg & !ag);
+                if nl != 0 {
+                    pending.push((g2, nl));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sequence-grant twin of [`Self::revoke_table_grant_cascade`].
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_sequence_grant_cascade(
+        &mut self,
+        s: &str,
+        g: &str,
+        bits: u8,
+        grant_option_for: bool,
+        cascade: bool,
+        executor_all: bool,
+        executor: &str,
+    ) -> Result<()> {
+        if !self
+            .sequence_grant_grantors
+            .keys()
+            .any(|(ss, gg, _)| ss == s && gg == g)
+        {
+            if let Some(v) = self
+                .sequence_grants
+                .get(&(s.to_string(), g.to_string()))
+                .copied()
+            {
+                let grantor = self
+                    .owners
+                    .get(s)
+                    .cloned()
+                    .unwrap_or_else(|| "esuyo".to_string());
+                self.sequence_grant_grantors
+                    .insert((s.to_string(), g.to_string(), grantor), v);
+            }
+        }
+        let has_dependents = self
+            .sequence_grant_grantors
+            .iter()
+            .any(|((_, _, grantor), (rbits, _))| grantor == g && rbits & bits != 0);
+        if has_dependents && !cascade {
+            return Err(Error::DependentColumn(
+                "dependent privileges exist".to_string(),
+            ));
+        }
+        let (before_bits, before_go) = self.sequence_grant_bits_go(s, g);
+        let keys: Vec<(String, String, String)> = self
+            .sequence_grant_grantors
+            .keys()
+            .filter(|(ss, gg, grantor)| ss == s && gg == g && (executor_all || grantor == executor))
+            .cloned()
+            .collect();
+        for k in keys {
+            if grant_option_for {
+                if let Some(rec) = self.sequence_grant_grantors.get_mut(&k) {
+                    rec.1 = false;
+                }
+            } else if let Some(rec) = self.sequence_grant_grantors.get_mut(&k) {
+                rec.0 &= !bits;
+            }
+            if !grant_option_for
+                && self
+                    .sequence_grant_grantors
+                    .get(&k)
+                    .is_some_and(|r| r.0 == 0)
+            {
+                self.sequence_grant_grantors.remove(&k);
+            }
+        }
+        self.recompute_sequence_grant(s, g);
+        let (after_bits, after_go) = self.sequence_grant_bits_go(s, g);
+        let mut pending: Vec<(String, u8)> = vec![(
+            g.to_string(),
+            (before_bits & !after_bits) | (before_go & !after_go),
+        )];
+        let mut processed: BTreeMap<String, u8> = BTreeMap::new();
+        while let Some((holder, loss)) = pending.pop() {
+            if loss == 0 {
+                continue;
+            }
+            let done = processed.entry(holder.clone()).or_default();
+            if *done & loss == loss {
+                continue;
+            }
+            *done |= loss;
+            let downstream: Vec<String> = self
+                .sequence_grant_grantors
+                .iter()
+                .filter(|((ss, _, grantor), (rbits, _))| {
+                    ss == s && grantor == &holder && rbits & loss != 0
+                })
+                .map(|((_, gg, _), _)| gg.clone())
+                .collect();
+            for g2 in downstream {
+                if g2 == holder {
+                    continue;
+                }
+                let (bb, bg) = self.sequence_grant_bits_go(s, &g2);
+                let key = (s.to_string(), g2.clone(), holder.clone());
+                if let Some(rec) = self.sequence_grant_grantors.get_mut(&key) {
+                    rec.0 &= !loss;
+                }
+                if self
+                    .sequence_grant_grantors
+                    .get(&key)
+                    .is_some_and(|r| r.0 == 0)
+                {
+                    self.sequence_grant_grantors.remove(&key);
+                }
+                self.recompute_sequence_grant(s, &g2);
+                let (ab, ag) = self.sequence_grant_bits_go(s, &g2);
+                let nl = (bb & !ab) | (bg & !ag);
+                if nl != 0 {
+                    pending.push((g2, nl));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// REVOKE a role membership (or its ADMIN OPTION) from `member`,
+    /// cascading to memberships granted *by* `member` in the same
+    /// role, transitively.
+    fn revoke_membership_cascade(
+        &mut self,
+        member: &str,
+        role: &str,
+        admin_option_for: bool,
+        cascade: bool,
+        executor_all: bool,
+        executor: &str,
+    ) -> Result<()> {
+        if !self
+            .membership_grantors
+            .keys()
+            .any(|(m, r, _)| m == member && r == role)
+        {
+            let (edge, admin) = self.membership_edge_admin(member, role);
+            if edge {
+                self.membership_grantors.insert(
+                    (member.to_string(), role.to_string(), role.to_string()),
+                    admin,
+                );
+            }
+        }
+        let has_dependents = self
+            .membership_grantors
+            .keys()
+            .any(|(_, r, grantor)| r == role && grantor == member);
+        if has_dependents && !cascade {
+            return Err(Error::DependentColumn(
+                "dependent privileges exist".to_string(),
+            ));
+        }
+        let (before_edge, before_admin) = self.membership_edge_admin(member, role);
+        let keys: Vec<(String, String, String)> = self
+            .membership_grantors
+            .keys()
+            .filter(|(m, r, grantor)| {
+                m == member && r == role && (executor_all || grantor == executor)
+            })
+            .cloned()
+            .collect();
+        for k in keys {
+            if admin_option_for {
+                if let Some(rec) = self.membership_grantors.get_mut(&k) {
+                    *rec = false;
+                }
+            } else {
+                self.membership_grantors.remove(&k);
+            }
+        }
+        self.recompute_membership(member, role);
+        let (after_edge, after_admin) = self.membership_edge_admin(member, role);
+        let mut pending: Vec<String> = Vec::new();
+        if (before_edge && !after_edge) || (before_admin && !after_admin) {
+            pending.push(member.to_string());
+        }
+        let mut processed: BTreeSet<String> = BTreeSet::new();
+        while let Some(holder) = pending.pop() {
+            if !processed.insert(holder.clone()) {
+                continue;
+            }
+            let downstream: Vec<String> = self
+                .membership_grantors
+                .keys()
+                .filter(|(_, r, grantor)| r == role && grantor == &holder)
+                .map(|(m, _, _)| m.clone())
+                .collect();
+            for m2 in downstream {
+                if m2 == holder {
+                    continue;
+                }
+                let (be, _) = self.membership_edge_admin(&m2, role);
+                self.membership_grantors
+                    .remove(&(m2.clone(), role.to_string(), holder.clone()));
+                self.recompute_membership(&m2, role);
+                let (ae, _) = self.membership_edge_admin(&m2, role);
+                if be && !ae {
+                    pending.push(m2);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// ADMIN OPTION edges: roles `user` may grant/revoke (direct edges
@@ -620,7 +1530,9 @@ pub struct IdentitySnapshot {
     pub current_user: String,
     pub effective: BTreeSet<String>,
     pub superuser: bool,
-    pub catalog: RoleCatalog,
+    /// Shared snapshot (Arc): installing one per statement is O(1)
+    /// instead of cloning every grant map (perf gate).
+    pub catalog: Arc<RoleCatalog>,
     pub bootstrap_user: String,
     /// True when this identity came from a registered wire session
     /// (unregistered embedded callers keep bootstrap semantics).
@@ -655,7 +1567,7 @@ pub fn default_identity() -> IdentitySnapshot {
         current_user: "esuyo".to_string(),
         effective: BTreeSet::from(["esuyo".to_string()]),
         superuser: true,
-        catalog: RoleCatalog::default(),
+        catalog: Arc::new(RoleCatalog::default()),
         bootstrap_user: "esuyo".to_string(),
         registered: false,
     }
@@ -1007,6 +1919,13 @@ impl crate::Engine {
 
     /// Snapshot of the role catalog (cloned; catalogs are small).
     pub fn roles_snapshot(&self) -> RoleCatalog {
+        (**self.roles.read().unwrap_or_else(|p| p.into_inner())).clone()
+    }
+
+    /// Shared snapshot of the role catalog (O(1); the per-statement
+    /// identity path). Mutations install a fresh Arc, so snapshots
+    /// are immutable.
+    pub fn roles_snapshot_arc(&self) -> Arc<RoleCatalog> {
         self.roles.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
@@ -1077,7 +1996,7 @@ impl crate::Engine {
             );
             RoleCatalog::default()
         });
-        *self.roles.write().unwrap_or_else(|p| p.into_inner()) = cat;
+        *self.roles.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(cat);
     }
 
     /// Persist `cat` to `<root>/.roles` (atomic temp-file + rename +
@@ -1115,7 +2034,7 @@ impl crate::Engine {
         self.persist_roles(&cat)?;
         let dropped: Vec<String> = {
             let mut guard = self.roles.write().unwrap_or_else(|p| p.into_inner());
-            let old = std::mem::replace(&mut *guard, cat.clone());
+            let old = std::mem::replace(&mut *guard, Arc::new(cat.clone()));
             let mut d = Vec::new();
             for name in old.roles.keys() {
                 if !cat.roles.contains_key(name) {
@@ -1224,9 +2143,14 @@ impl crate::Engine {
             }
             let entry = cat
                 .table_grants
-                .entry((table.to_string(), grantee))
+                .entry((table.to_string(), grantee.clone()))
                 .or_insert((0, false));
             entry.0 |= bits;
+            let rec = cat
+                .table_grant_grantors
+                .entry((table.to_string(), grantee, creator.to_string()))
+                .or_insert((0, false));
+            rec.0 |= bits;
         }
     }
 
@@ -1244,6 +2168,16 @@ impl crate::Engine {
             keep
         });
         cat.column_grants.retain(|(t, _, _), _| {
+            let keep = t != key;
+            changed |= !keep;
+            keep
+        });
+        cat.table_grant_grantors.retain(|(t, _, _), _| {
+            let keep = t != key;
+            changed |= !keep;
+            keep
+        });
+        cat.column_grant_grantors.retain(|(t, _, _, _), _| {
             let keep = t != key;
             changed |= !keep;
             keep
@@ -1287,6 +2221,36 @@ impl crate::Engine {
             cat.column_grants
                 .remove(&(old.to_string(), col.clone(), grantee.clone()));
             cat.column_grants.insert((new.to_string(), col, grantee), v);
+            changed = true;
+        }
+        let tkeys: Vec<GrantorRec3> = cat
+            .table_grant_grantors
+            .iter()
+            .filter(|((t, _, _), _)| t == old)
+            .map(|((_, g, gr), v)| ((g.clone(), gr.clone(), String::new()), *v))
+            .collect();
+        for ((grantee, grantor, _), v) in tkeys {
+            cat.table_grant_grantors
+                .remove(&(old.to_string(), grantee.clone(), grantor.clone()));
+            cat.table_grant_grantors
+                .insert((new.to_string(), grantee, grantor), v);
+            changed = true;
+        }
+        let ckeys2: Vec<GrantorRec3> = cat
+            .column_grant_grantors
+            .iter()
+            .filter(|((t, _, _, _), _)| t == old)
+            .map(|((_, c, g, gr), v)| ((c.clone(), g.clone(), gr.clone()), *v))
+            .collect();
+        for ((col, grantee, grantor), v) in ckeys2 {
+            cat.column_grant_grantors.remove(&(
+                old.to_string(),
+                col.clone(),
+                grantee.clone(),
+                grantor.clone(),
+            ));
+            cat.column_grant_grantors
+                .insert((new.to_string(), col, grantee, grantor), v);
             changed = true;
         }
         if changed {
@@ -1356,7 +2320,7 @@ impl crate::Engine {
     }
 
     pub(crate) fn identity_for_session(&self, sid: u64) -> IdentitySnapshot {
-        let cat = self.roles_snapshot();
+        let cat = self.roles_snapshot_arc();
         let bootstrap = self.bootstrap_user_name();
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         match sessions.get_mut(&sid) {
@@ -1472,7 +2436,7 @@ impl crate::Engine {
             }
         }
         if let Some(cols) = columns {
-            if (priv_bit == PRIV_SELECT || priv_bit == PRIV_UPDATE)
+            if (priv_bit == PRIV_SELECT || priv_bit == PRIV_UPDATE || priv_bit == PRIV_INSERT)
                 && !cols.is_empty()
                 && cols.iter().all(|c| {
                     snap.effective.iter().any(|g| {
@@ -1542,14 +2506,73 @@ impl crate::Engine {
 
     /// COPY privilege probe for the pg frontend (COPY statements are
     /// executed outside the planner there in places): FROM needs
-    /// INSERT, TO needs SELECT.
-    pub fn check_copy_privilege(&self, sid: u64, table: &str, from: bool) -> Result<()> {
+    /// INSERT, TO needs SELECT. With an explicit column list the
+    /// privilege may be column-level (PostgreSQL COPY semantics);
+    /// without one it must be table-level (all columns are read /
+    /// written).
+    pub fn check_copy_privilege(
+        &self,
+        sid: u64,
+        table: &str,
+        columns: Option<&[String]>,
+        from: bool,
+    ) -> Result<()> {
         let ident = self.identity_for_session(sid);
         if !self.enforcement_active(&ident) {
             return Ok(());
         }
         let bit = if from { PRIV_INSERT } else { PRIV_SELECT };
-        self.require_table_priv(&ident, table, bit, None)
+        self.require_table_priv(&ident, table, bit, columns)
+    }
+
+    /// Sequence privilege gate for `nextval`/`currval`/`setval` on a
+    /// standalone sequence (PostgreSQL: USAGE allows nextval/currval,
+    /// SELECT allows currval, UPDATE allows nextval/setval; the
+    /// owner and superusers always pass). Serial-column sequences
+    /// are not gated here (existing behaviour: the INSERT privilege
+    /// that drives the default is the gate).
+    pub(crate) fn check_sequence_privilege(
+        &self,
+        ident: &IdentitySnapshot,
+        seq: &str,
+        kind: &str,
+    ) -> Result<()> {
+        if !self.enforcement_active(ident) || ident.superuser {
+            return Ok(());
+        }
+        let owner = ident
+            .catalog
+            .owners
+            .get(seq)
+            .cloned()
+            .unwrap_or_else(|| ident.bootstrap_user.clone());
+        if ident.effective.contains(&owner) {
+            return Ok(());
+        }
+        let need: u8 = match kind {
+            "nextval" => SEQ_PRIV_USAGE | SEQ_PRIV_UPDATE,
+            "currval" => SEQ_PRIV_USAGE | SEQ_PRIV_SELECT,
+            "setval" => SEQ_PRIV_UPDATE,
+            _ => SEQ_PRIV_USAGE,
+        };
+        let ok = ident.effective.iter().any(|g| {
+            ident
+                .catalog
+                .sequence_grants
+                .get(&(seq.to_string(), g.clone()))
+                .is_some_and(|(bits, _)| bits & need != 0)
+        }) || ident
+            .catalog
+            .sequence_grants
+            .get(&(seq.to_string(), PUBLIC_GRANTEE.to_string()))
+            .is_some_and(|(bits, _)| bits & need != 0);
+        if ok {
+            Ok(())
+        } else {
+            Err(permission_denied(format!(
+                "permission denied for sequence {seq}"
+            )))
+        }
     }
 
     /// Whether session `sid` may SELECT every table in `tables`
@@ -1788,9 +2811,10 @@ impl crate::Engine {
             _ => "",
         };
         let ident = self.session_identity_for(None);
-        let is_role_stmt = (first == "create" && (second == "role" || second == "user"))
+        let is_role_stmt = (first == "create"
+            && (second == "role" || second == "user" || second == "sequence"))
             || (first == "alter" && (second == "role" || second == "user"))
-            || (first == "drop" && (second == "role" || second == "user"))
+            || (first == "drop" && (second == "role" || second == "user" || second == "sequence"))
             || first == "grant"
             || first == "revoke"
             || (first == "set" && (second == "role" || second == "session"))
@@ -1926,8 +2950,20 @@ impl crate::Engine {
         let mut cur = Cursor::new(toks);
         let first = toks.first().cloned();
         match first {
-            Some(Tok::Word(w)) if w == "create" => self.stmt_create_role(&mut cur, ident, cancel),
-            Some(Tok::Word(w)) if w == "drop" => self.stmt_drop_role(&mut cur, ident, cancel),
+            Some(Tok::Word(w)) if w == "create" => {
+                if matches!(toks.get(1), Some(Tok::Word(x)) if x == "sequence") {
+                    self.stmt_create_sequence(&mut cur, ident, cancel)
+                } else {
+                    self.stmt_create_role(&mut cur, ident, cancel)
+                }
+            }
+            Some(Tok::Word(w)) if w == "drop" => {
+                if matches!(toks.get(1), Some(Tok::Word(x)) if x == "sequence") {
+                    self.stmt_drop_sequence(&mut cur, ident, cancel)
+                } else {
+                    self.stmt_drop_role(&mut cur, ident, cancel)
+                }
+            }
             Some(Tok::Word(w)) if w == "alter" => {
                 if matches!(toks.get(1), Some(Tok::Word(x)) if x == "default") {
                     self.stmt_alter_default_privileges(&mut cur, ident, cancel)
@@ -2169,6 +3205,11 @@ impl crate::Engine {
                     .entry(name.clone())
                     .or_default()
                     .insert(r.clone(), false);
+                // Grantor = the granted role (PostgreSQL's CREATE ROLE
+                // IN ROLE semantics); the executor is not retained by
+                // the mutate closure.
+                cat.membership_grantors
+                    .insert((name.clone(), r.clone(), r.clone()), false);
             }
             Ok(())
         })?;
@@ -2255,6 +3296,112 @@ impl crate::Engine {
                     {
                         cat.column_grants.insert((t, c, new_name.clone()), v);
                     }
+                }
+                // grantor maps + sequence grants: rename grantee and
+                // grantor occurrences of the role.
+                let tg: Vec<GrantorRec3> = cat
+                    .table_grant_grantors
+                    .iter()
+                    .filter(|((_, g, gr), _)| g == &name || gr == &name)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for ((t, g, gr), v) in tg {
+                    cat.table_grant_grantors
+                        .remove(&(t.clone(), g.clone(), gr.clone()));
+                    cat.table_grant_grantors.insert(
+                        (
+                            t,
+                            if g == name { new_name.clone() } else { g },
+                            if gr == name { new_name.clone() } else { gr },
+                        ),
+                        v,
+                    );
+                }
+                let cg: Vec<GrantorRec4> = cat
+                    .column_grant_grantors
+                    .iter()
+                    .filter(|((_, _, g, gr), _)| g == &name || gr == &name)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for ((t, c, g, gr), v) in cg {
+                    cat.column_grant_grantors.remove(&(
+                        t.clone(),
+                        c.clone(),
+                        g.clone(),
+                        gr.clone(),
+                    ));
+                    cat.column_grant_grantors.insert(
+                        (
+                            t,
+                            c,
+                            if g == name { new_name.clone() } else { g },
+                            if gr == name { new_name.clone() } else { gr },
+                        ),
+                        v,
+                    );
+                }
+                let mg: Vec<((String, String, String), bool)> = cat
+                    .membership_grantors
+                    .iter()
+                    .filter(|((m, r, gr), _)| m == &name || r == &name || gr == &name)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for ((m, r, gr), v) in mg {
+                    cat.membership_grantors
+                        .remove(&(m.clone(), r.clone(), gr.clone()));
+                    cat.membership_grantors.insert(
+                        (
+                            if m == name { new_name.clone() } else { m },
+                            if r == name { new_name.clone() } else { r },
+                            if gr == name { new_name.clone() } else { gr },
+                        ),
+                        v,
+                    );
+                }
+                let sg: Vec<((String, String), (u8, bool))> = cat
+                    .sequence_grants
+                    .iter()
+                    .filter(|((_, g), _)| g == &name)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for ((s, _), v) in sg {
+                    cat.sequence_grants.remove(&(s.clone(), name.clone()));
+                    cat.sequence_grants.insert((s, new_name.clone()), v);
+                }
+                let sgg: Vec<GrantorRec3> = cat
+                    .sequence_grant_grantors
+                    .iter()
+                    .filter(|((_, g, gr), _)| g == &name || gr == &name)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for ((s, g, gr), v) in sgg {
+                    cat.sequence_grant_grantors
+                        .remove(&(s.clone(), g.clone(), gr.clone()));
+                    cat.sequence_grant_grantors.insert(
+                        (
+                            s,
+                            if g == name { new_name.clone() } else { g },
+                            if gr == name { new_name.clone() } else { gr },
+                        ),
+                        v,
+                    );
+                }
+                // default-privilege keys referencing the role
+                let dp: Vec<((String, String), u8)> = cat
+                    .default_privs
+                    .iter()
+                    .filter(|((c, g), _)| c == &name || g == &name)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for ((c, g), v) in dp {
+                    cat.default_privs.remove(&(c.clone(), g.clone()));
+                    cat.default_privs.insert(
+                        (
+                            if c == name { new_name.clone() } else { c },
+                            if g == name { new_name.clone() } else { g },
+                        ),
+                        v,
+                    );
                 }
                 // sessions follow the rename for live identity
                 Ok(())
@@ -2456,6 +3603,15 @@ impl crate::Engine {
                 for granted in cat.memberships.values_mut() {
                     granted.remove(name);
                 }
+                cat.table_grant_grantors
+                    .retain(|(_, g, gr), _| g != name && gr != name);
+                cat.column_grant_grantors
+                    .retain(|(_, _, g, gr), _| g != name && gr != name);
+                cat.membership_grantors
+                    .retain(|(m, r, gr), _| m != name && r != name && gr != name);
+                cat.sequence_grants.retain(|(_, g), _| g != name);
+                cat.sequence_grant_grantors
+                    .retain(|(_, g, gr), _| g != name && gr != name);
                 cat.default_privs.retain(|(c, g), _| c != name && g != name);
             }
             Ok(())
@@ -2491,13 +3647,19 @@ impl crate::Engine {
                     "unexpected tokens in SET SESSION AUTHORIZATION",
                 ));
             }
-            if self.enforcement_active(ident) && !ident.superuser {
-                return Err(permission_denied(
-                    "must be superuser to set session authorization",
-                ));
-            }
+            // PostgreSQL: a nonexistent role is 22023 (checked for
+            // superusers too); setting the session authorization to
+            // one's own name is allowed for any role (A2); anything
+            // else requires superuser.
             if self.role_def(&target).is_none() && target != ident.bootstrap_user {
-                return Err(Error::UndefinedRole(target.clone()));
+                return Err(Error::InvalidParameterValue(format!(
+                    "role \"{target}\" does not exist"
+                )));
+            }
+            if self.enforcement_active(ident) && !ident.superuser && target != ident.session_user {
+                return Err(permission_denied(format!(
+                    "permission denied to set session authorization \"{target}\""
+                )));
             }
             let sid = crate::sql::sequences::current_session_id();
             self.register_role_session(sid, &target);
@@ -2539,17 +3701,26 @@ impl crate::Engine {
                 }
             }
             Some(t) => {
+                // PostgreSQL checks existence first (22023 for a
+                // nonexistent role, superusers included), then
+                // membership. The membership test ignores INHERIT
+                // flags (A1): NOINHERIT suppresses automatic
+                // inheritance, not the right to SET ROLE to a role
+                // one is a (transitive) member of.
+                if self.role_def(&t).is_none() && t != ident.bootstrap_user {
+                    return Err(Error::InvalidParameterValue(format!(
+                        "role \"{t}\" does not exist"
+                    )));
+                }
                 if self.enforcement_active(ident)
                     && !ident.superuser
-                    && !ident.catalog.is_member_of(&ident.session_user, &t)
-                    && t != ident.session_user
+                    && !ident
+                        .catalog
+                        .is_member_of_any_inherit(&ident.session_user, &t)
                 {
                     return Err(permission_denied(format!(
                         "permission denied to set role \"{t}\""
                     )));
-                }
-                if self.role_def(&t).is_none() && t != ident.bootstrap_user {
-                    return Err(Error::UndefinedRole(t.clone()));
                 }
                 let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(s) = sessions.get_mut(&sid) {
@@ -2602,7 +3773,11 @@ impl crate::Engine {
             } else if let Some(bit) = priv_bit(&w) {
                 cur.pos += 1;
                 bits |= bit;
-                if (bit == PRIV_SELECT || bit == PRIV_UPDATE) && cur.eat_sym('(') {
+                if matches!(
+                    bit,
+                    PRIV_SELECT | PRIV_UPDATE | PRIV_INSERT | PRIV_REFERENCES
+                ) && cur.eat_sym('(')
+                {
                     let mut cols = Vec::new();
                     loop {
                         match cur.ident() {
@@ -2674,15 +3849,33 @@ impl crate::Engine {
         if ident.effective.contains(&owner) {
             return true;
         }
-        // Existing grant with GRANT OPTION covering the request.
-        let _ = columns;
-        ident.effective.iter().any(|g| {
+        // Existing grant with GRANT OPTION covering the request. A
+        // table-level grant option covers column grants; a
+        // column-level grant option covers only its own columns
+        // (PostgreSQL: GRANT SELECT (b) with only (a) grant option
+        // is refused 42501).
+        let table_go = ident.effective.iter().any(|g| {
             ident
                 .catalog
                 .table_grants
                 .get(&(table.to_string(), g.clone()))
                 .is_some_and(|(have, go)| *go && (have & bits) == bits)
-        })
+        });
+        if table_go {
+            return true;
+        }
+        match columns {
+            Some(cols) => cols.iter().all(|c| {
+                ident.effective.iter().any(|g| {
+                    ident
+                        .catalog
+                        .column_grants
+                        .get(&(table.to_string(), c.clone(), g.clone()))
+                        .is_some_and(|(have, go)| *go && (have & bits) == bits)
+                })
+            }),
+            None => false,
+        }
     }
 
     fn stmt_grant(
@@ -2709,9 +3902,35 @@ impl crate::Engine {
         // Detect: next tokens are role name(s) followed by TO (grant)
         // — privilege keywords are checked first.
         let first_word = cur.peek_word().unwrap_or("").to_string();
-        let is_priv_start = priv_bit(&first_word).is_some() || first_word == "all";
+        if revoke && first_word == "admin" {
+            return self.stmt_grant_membership(cur, ident, cancel, revoke, true);
+        }
+        let is_priv_start =
+            priv_bit(&first_word).is_some() || first_word == "all" || first_word == "usage";
         if !is_priv_start {
-            return self.stmt_grant_membership(cur, ident, cancel, revoke);
+            return self.stmt_grant_membership(cur, ident, cancel, revoke, false);
+        }
+        // ON SEQUENCE form (SELECT/UPDATE overlap table privileges,
+        // so look ahead for the ON SEQUENCE keywords).
+        let is_sequence = {
+            let mut seq = false;
+            let mut i = cur.pos;
+            while i < cur.toks.len() {
+                if matches!(cur.toks.get(i), Some(Tok::Word(w)) if w == "on")
+                    && matches!(cur.toks.get(i + 1), Some(Tok::Word(w)) if w == "sequence")
+                {
+                    seq = true;
+                    break;
+                }
+                if matches!(cur.toks.get(i), Some(Tok::Word(w)) if w == "to" || w == "from") {
+                    break;
+                }
+                i += 1;
+            }
+            seq
+        };
+        if is_sequence {
+            return self.stmt_grant_sequence(cur, ident, cancel, revoke, grant_option_for);
         }
         let (bits, columns) = self.parse_privilege_list(cur)?;
         if !cur.eat_word("on") {
@@ -2759,6 +3978,7 @@ impl crate::Engine {
         }
         let grantees = self.parse_grantees(cur)?;
         let mut with_grant_option = false;
+        let mut cascade = false;
         if !revoke {
             if cur.eat_word("with") {
                 if !cur.eat_word("grant") || !cur.eat_word("option") {
@@ -2767,8 +3987,10 @@ impl crate::Engine {
                 with_grant_option = true;
             }
         } else {
-            cur.eat_word("cascade");
-            cur.eat_word("restrict");
+            cascade = cur.eat_word("cascade");
+            if !cascade {
+                cur.eat_word("restrict");
+            }
         }
         cur.eat_word("granted");
         if cur.peek_word() == Some("by") {
@@ -2807,26 +4029,59 @@ impl crate::Engine {
                 return Err(Error::UndefinedRole(g.clone()));
             }
         }
+        let executor = ident.current_user.clone();
+        let bootstrap = ident.bootstrap_user.clone();
         let cat = self.mutate_catalog(|cat, _eng| {
             for t in &tables {
+                let owner = cat
+                    .owners
+                    .get(t)
+                    .cloned()
+                    .unwrap_or_else(|| bootstrap.clone());
+                let executor_all = ident.superuser || ident.effective.contains(&owner);
                 for g in &grantees {
-                    if let Some(cols) = &columns {
+                    if revoke {
+                        if let Some(cols) = &columns {
+                            for c in cols {
+                                cat.revoke_column_grant_cascade(
+                                    t,
+                                    c,
+                                    g,
+                                    bits,
+                                    grant_option_for,
+                                    cascade,
+                                    executor_all,
+                                    &executor,
+                                )?;
+                            }
+                        } else {
+                            cat.revoke_table_grant_cascade(
+                                t,
+                                g,
+                                bits,
+                                grant_option_for,
+                                cascade,
+                                executor_all,
+                                &executor,
+                            )?;
+                        }
+                    } else if let Some(cols) = &columns {
                         for c in cols {
                             let entry = cat
                                 .column_grants
                                 .entry((t.clone(), c.clone(), g.clone()))
                                 .or_insert((0, false));
-                            if revoke {
-                                if grant_option_for {
-                                    entry.1 = false;
-                                } else {
-                                    entry.0 &= !bits;
-                                }
-                            } else {
-                                entry.0 |= bits;
-                                if with_grant_option {
-                                    entry.1 = true;
-                                }
+                            entry.0 |= bits;
+                            if with_grant_option {
+                                entry.1 = true;
+                            }
+                            let rec = cat
+                                .column_grant_grantors
+                                .entry((t.clone(), c.clone(), g.clone(), executor.clone()))
+                                .or_insert((0, false));
+                            rec.0 |= bits;
+                            if with_grant_option {
+                                rec.1 = true;
                             }
                         }
                     } else {
@@ -2834,17 +4089,17 @@ impl crate::Engine {
                             .table_grants
                             .entry((t.clone(), g.clone()))
                             .or_insert((0, false));
-                        if revoke {
-                            if grant_option_for {
-                                entry.1 = false;
-                            } else {
-                                entry.0 &= !bits;
-                            }
-                        } else {
-                            entry.0 |= bits;
-                            if with_grant_option {
-                                entry.1 = true;
-                            }
+                        entry.0 |= bits;
+                        if with_grant_option {
+                            entry.1 = true;
+                        }
+                        let rec = cat
+                            .table_grant_grantors
+                            .entry((t.clone(), g.clone(), executor.clone()))
+                            .or_insert((0, false));
+                        rec.0 |= bits;
+                        if with_grant_option {
+                            rec.1 = true;
                         }
                     }
                 }
@@ -2866,7 +4121,16 @@ impl crate::Engine {
         ident: &IdentitySnapshot,
         cancel: Option<&crate::sql::cancel::CancelToken>,
         revoke: bool,
+        admin_option_for: bool,
     ) -> Result<QueryResult> {
+        if admin_option_for {
+            // REVOKE ADMIN OPTION FOR role FROM member
+            if !cur.eat_word("admin") || !cur.eat_word("option") || !cur.eat_word("for") {
+                return Err(parse_error(
+                    "expected ADMIN OPTION FOR in REVOKE ADMIN OPTION FOR",
+                ));
+            }
+        }
         let mut roles = Vec::new();
         loop {
             match cur.ident() {
@@ -2886,11 +4150,18 @@ impl crate::Engine {
         }
         let members = self.parse_grantees(cur)?;
         let mut with_admin = false;
+        let mut cascade = false;
         if cur.eat_word("with") {
             if !cur.eat_word("admin") || !cur.eat_word("option") {
                 return Err(parse_error("expected ADMIN OPTION after WITH"));
             }
             with_admin = true;
+        }
+        if revoke {
+            cascade = cur.eat_word("cascade");
+            if !cascade {
+                cur.eat_word("restrict");
+            }
         }
         cur.eat_word("granted");
         if cur.peek_word() == Some("by") {
@@ -2927,37 +4198,64 @@ impl crate::Engine {
                 }
             }
         }
+        let executor = ident.current_user.clone();
         let cat = self.mutate_catalog(|cat, _eng| {
             for m in &members {
                 for r in &roles {
-                    if m == r {
-                        return Err(parse_error(format!(
-                            "role \"{m}\" cannot be a member of itself"
-                        )));
-                    }
-                    // Cycle check: adding m -> r must not create a loop.
-                    if cat.is_member_of(r, m) {
-                        return Err(parse_error(format!(
-                            "granting role \"{r}\" to \"{m}\" would create a membership cycle"
-                        )));
-                    }
                     if revoke {
-                        if let Some(granted) = cat.memberships.get_mut(m) {
-                            granted.remove(r);
-                        }
-                    } else {
-                        cat.memberships
+                        // The granted role itself (and superusers)
+                        // revoke every grantor's record; anyone else
+                        // only their own.
+                        let executor_all = ident.superuser || executor == *r;
+                        cat.revoke_membership_cascade(
+                            m,
+                            r,
+                            admin_option_for,
+                            cascade,
+                            executor_all,
+                            &executor,
+                        )?;
+                        continue;
+                    }
+                    if m == r {
+                        return Err(Error::InvalidGrantOperation(format!(
+                            "role \"{m}\" is a member of role \"{r}\""
+                        )));
+                    }
+                    // Cycle check (grant only): adding m -> r must
+                    // not create a loop. PostgreSQL: 0LP01.
+                    if cat.is_member_of(r, m) {
+                        return Err(Error::InvalidGrantOperation(format!(
+                            "role \"{m}\" is a member of role \"{r}\""
+                        )));
+                    }
+                    {
+                        let e = cat
+                            .memberships
                             .entry(m.clone())
                             .or_default()
-                            .insert(r.clone(), with_admin);
-                        // Materialize the member row if it was the
-                        // virtual bootstrap role.
-                        if !cat.roles.contains_key(m) {
-                            let mut def = RoleDef::new(10, m);
-                            def.login = true;
-                            def.superuser = m == &ident.bootstrap_user;
-                            cat.roles.insert(m.clone(), def);
+                            .entry(r.clone())
+                            .or_insert(false);
+                        if with_admin {
+                            *e = true;
                         }
+                    }
+                    {
+                        let rec = cat
+                            .membership_grantors
+                            .entry((m.clone(), r.clone(), executor.clone()))
+                            .or_insert(false);
+                        if with_admin {
+                            *rec = true;
+                        }
+                    }
+                    // Materialize the member row if it was the
+                    // virtual bootstrap role.
+                    if !cat.roles.contains_key(m) {
+                        let mut def = RoleDef::new(10, m);
+                        def.login = true;
+                        def.superuser = m == &ident.bootstrap_user;
+                        cat.roles.insert(m.clone(), def);
                     }
                 }
             }
@@ -2965,6 +4263,379 @@ impl crate::Engine {
         })?;
         let tag = if revoke { "REVOKE ROLE" } else { "GRANT ROLE" };
         crate::sql::exec::commit_role_catalog(self, cat, tag, cancel)
+    }
+
+    fn grantor_may_grant_sequence(&self, ident: &IdentitySnapshot, seq: &str, bits: u8) -> bool {
+        if !self.enforcement_active(ident) || ident.superuser {
+            return true;
+        }
+        let owner = ident
+            .catalog
+            .owners
+            .get(seq)
+            .cloned()
+            .unwrap_or_else(|| ident.bootstrap_user.clone());
+        if ident.effective.contains(&owner) {
+            return true;
+        }
+        ident.effective.iter().any(|g| {
+            ident
+                .catalog
+                .sequence_grants
+                .get(&(seq.to_string(), g.clone()))
+                .is_some_and(|(have, go)| *go && (have & bits) == bits)
+        })
+    }
+
+    fn stmt_grant_sequence(
+        &self,
+        cur: &mut Cursor,
+        ident: &IdentitySnapshot,
+        cancel: Option<&crate::sql::cancel::CancelToken>,
+        revoke: bool,
+        grant_option_for: bool,
+    ) -> Result<QueryResult> {
+        let mut bits = 0u8;
+        loop {
+            let w = match cur.peek_word().map(str::to_string) {
+                Some(w) => w,
+                None => return Err(parse_error("expected sequence privilege name")),
+            };
+            if w == "all" {
+                cur.pos += 1;
+                cur.eat_word("privileges");
+                bits |= SEQ_PRIV_USAGE | SEQ_PRIV_SELECT | SEQ_PRIV_UPDATE;
+            } else if w == "usage" {
+                cur.pos += 1;
+                bits |= SEQ_PRIV_USAGE;
+            } else if w == "select" {
+                cur.pos += 1;
+                bits |= SEQ_PRIV_SELECT;
+            } else if w == "update" {
+                cur.pos += 1;
+                bits |= SEQ_PRIV_UPDATE;
+            } else {
+                return Err(parse_error(format!("unknown sequence privilege {w:?}")));
+            }
+            if !cur.eat_sym(',') {
+                break;
+            }
+        }
+        if !cur.eat_word("on") {
+            return Err(parse_error("expected ON in GRANT/REVOKE"));
+        }
+        cur.eat_word("sequence");
+        let mut seqs: Vec<String> = Vec::new();
+        loop {
+            match cur.object_name() {
+                Some(s) => seqs.push(s),
+                None => return Err(parse_error("expected sequence name in GRANT/REVOKE ON")),
+            }
+            if !cur.eat_sym(',') {
+                break;
+            }
+        }
+        if revoke {
+            if !cur.eat_word("from") {
+                return Err(parse_error("expected FROM in REVOKE"));
+            }
+        } else if !cur.eat_word("to") {
+            return Err(parse_error("expected TO in GRANT"));
+        }
+        let grantees = self.parse_grantees(cur)?;
+        let mut with_grant_option = false;
+        let mut cascade = false;
+        if !revoke {
+            if cur.eat_word("with") {
+                if !cur.eat_word("grant") || !cur.eat_word("option") {
+                    return Err(parse_error("expected GRANT OPTION after WITH"));
+                }
+                with_grant_option = true;
+            }
+        } else {
+            cascade = cur.eat_word("cascade");
+            if !cascade {
+                cur.eat_word("restrict");
+            }
+        }
+        cur.eat_word("granted");
+        if cur.peek_word() == Some("by") {
+            cur.pos += 1;
+            let _ = cur.ident();
+        }
+        if !cur.at_end() {
+            return Err(parse_error("unexpected trailing tokens in GRANT/REVOKE"));
+        }
+        for s in &seqs {
+            if !ident.catalog.sequences.contains_key(s) {
+                return Err(Error::TableNotFound(format!("sequence \"{s}\"")));
+            }
+            if !self.grantor_may_grant_sequence(ident, s, bits) {
+                return Err(permission_denied(format!(
+                    "permission denied for sequence {s}"
+                )));
+            }
+        }
+        for g in &grantees {
+            if g != PUBLIC_GRANTEE && self.role_def(g).is_none() {
+                return Err(Error::UndefinedRole(g.clone()));
+            }
+        }
+        let executor = ident.current_user.clone();
+        let bootstrap = ident.bootstrap_user.clone();
+        let cat = self.mutate_catalog(|cat, _eng| {
+            for s in &seqs {
+                let owner = cat
+                    .owners
+                    .get(s)
+                    .cloned()
+                    .unwrap_or_else(|| bootstrap.clone());
+                let executor_all = ident.superuser || ident.effective.contains(&owner);
+                for g in &grantees {
+                    if revoke {
+                        cat.revoke_sequence_grant_cascade(
+                            s,
+                            g,
+                            bits,
+                            grant_option_for,
+                            cascade,
+                            executor_all,
+                            &executor,
+                        )?;
+                    } else {
+                        let entry = cat
+                            .sequence_grants
+                            .entry((s.clone(), g.clone()))
+                            .or_insert((0, false));
+                        entry.0 |= bits;
+                        if with_grant_option {
+                            entry.1 = true;
+                        }
+                        let rec = cat
+                            .sequence_grant_grantors
+                            .entry((s.clone(), g.clone(), executor.clone()))
+                            .or_insert((0, false));
+                        rec.0 |= bits;
+                        if with_grant_option {
+                            rec.1 = true;
+                        }
+                    }
+                }
+            }
+            if revoke {
+                cat.sequence_grants.retain(|_, (b, go)| *b != 0 || *go);
+            }
+            Ok(())
+        })?;
+        let tag = if revoke { "REVOKE" } else { "GRANT" };
+        crate::sql::exec::commit_role_catalog(self, cat, tag, cancel)
+    }
+
+    fn stmt_create_sequence(
+        &self,
+        cur: &mut Cursor,
+        ident: &IdentitySnapshot,
+        cancel: Option<&crate::sql::cancel::CancelToken>,
+    ) -> Result<QueryResult> {
+        cur.eat_word("create");
+        loop {
+            if !(cur.eat_word("temporary")
+                || cur.eat_word("temp")
+                || cur.eat_word("unlogged")
+                || cur.eat_word("global")
+                || cur.eat_word("local"))
+            {
+                break;
+            }
+        }
+        if !cur.eat_word("sequence") {
+            return Err(parse_error("expected SEQUENCE after CREATE"));
+        }
+        let if_not_exists = if cur.eat_word("if") {
+            if !cur.eat_word("not") || !cur.eat_word("exists") {
+                return Err(parse_error(
+                    "expected NOT EXISTS after IF in CREATE SEQUENCE",
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        let name = cur
+            .object_name()
+            .ok_or_else(|| parse_error("expected sequence name after CREATE SEQUENCE"))?;
+        let mut start: i64 = 1;
+        let mut increment: i64 = 1;
+        while let Some(w) = cur.peek_word().map(str::to_string) {
+            match w.as_str() {
+                "start" => {
+                    cur.pos += 1;
+                    cur.eat_word("with");
+                    match cur.next() {
+                        Some(Tok::Word(n)) => {
+                            start = n
+                                .parse()
+                                .map_err(|_| parse_error("expected integer START"))?
+                        }
+                        _ => return Err(parse_error("expected integer START")),
+                    }
+                }
+                "increment" => {
+                    cur.pos += 1;
+                    cur.eat_word("by");
+                    match cur.next() {
+                        Some(Tok::Word(n)) => {
+                            increment = n
+                                .parse()
+                                .map_err(|_| parse_error("expected integer INCREMENT"))?
+                        }
+                        _ => return Err(parse_error("expected integer INCREMENT")),
+                    }
+                }
+                "minvalue" | "maxvalue" | "cache" => {
+                    cur.pos += 1;
+                    let _ = cur.next();
+                }
+                "no" => {
+                    cur.pos += 1;
+                    let _ = cur.ident();
+                }
+                "cycle" | "nocycle" => {
+                    cur.pos += 1;
+                }
+                "as" => {
+                    cur.pos += 1;
+                    let _ = cur.ident();
+                }
+                "owned" => {
+                    // OWNED BY NONE|table.column: consume the rest.
+                    cur.pos += 1;
+                    cur.eat_word("by");
+                    let _ = cur.object_name();
+                    if cur.eat_sym('.') {
+                        let _ = cur.ident();
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !cur.at_end() {
+            return Err(parse_error("unexpected tokens in CREATE SEQUENCE"));
+        }
+        if increment == 0 {
+            return Err(Error::InvalidParameterValue(
+                "INCREMENT must not be zero".to_string(),
+            ));
+        }
+        if self.role_def(&name).is_some() && ident.catalog.sequences.contains_key(&name) {
+            if if_not_exists {
+                return command("CREATE SEQUENCE");
+            }
+            return Err(Error::DuplicateObject(format!(
+                "sequence \"{name}\" already exists"
+            )));
+        }
+        if ident.catalog.sequences.contains_key(&name) {
+            if if_not_exists {
+                return command("CREATE SEQUENCE");
+            }
+            return Err(Error::DuplicateObject(format!(
+                "sequence \"{name}\" already exists"
+            )));
+        }
+        if self.table_exists(&name) {
+            return Err(Error::DuplicateObject(format!("\"{name}\" already exists")));
+        }
+        let id = crate::types::stable_table_id(&name);
+        let owner = ident.current_user.clone();
+        let def = SequenceDef {
+            id,
+            name: name.clone(),
+            start,
+            increment,
+        };
+        // Seed the allocator before commit so the pending SeqSetVal
+        // drains into the same WAL batch (replicated modes).
+        if start >= 1 {
+            let _ = self
+                .sequences()
+                .set_value(id, start, false, crate::types::ColumnType::Long);
+        }
+        let cat = self.mutate_catalog(|cat, _eng| {
+            cat.sequences.insert(def.name.clone(), def);
+            cat.owners.insert(name.clone(), owner.clone());
+            Ok(())
+        })?;
+        crate::sql::exec::commit_role_catalog(self, cat, "CREATE SEQUENCE", cancel)
+    }
+
+    fn stmt_drop_sequence(
+        &self,
+        cur: &mut Cursor,
+        ident: &IdentitySnapshot,
+        cancel: Option<&crate::sql::cancel::CancelToken>,
+    ) -> Result<QueryResult> {
+        cur.eat_word("drop");
+        loop {
+            if !(cur.eat_word("temporary")
+                || cur.eat_word("temp")
+                || cur.eat_word("unlogged")
+                || cur.eat_word("global")
+                || cur.eat_word("local"))
+            {
+                break;
+            }
+        }
+        if !cur.eat_word("sequence") {
+            return Err(parse_error("expected SEQUENCE after DROP"));
+        }
+        let if_exists = if cur.eat_word("if") {
+            if !cur.eat_word("exists") {
+                return Err(parse_error("expected EXISTS after IF in DROP SEQUENCE"));
+            }
+            true
+        } else {
+            false
+        };
+        let mut names = Vec::new();
+        loop {
+            match cur.object_name() {
+                Some(n) => names.push(n),
+                None => return Err(parse_error("expected sequence name in DROP SEQUENCE")),
+            }
+            if !cur.eat_sym(',') {
+                break;
+            }
+        }
+        let mut cascade = false;
+        if cur.eat_word("cascade") {
+            cascade = true;
+        } else {
+            cur.eat_word("restrict");
+        }
+        let _ = cascade;
+        if !cur.at_end() {
+            return Err(parse_error("unexpected tokens in DROP SEQUENCE"));
+        }
+        for n in &names {
+            if !ident.catalog.sequences.contains_key(n) {
+                if if_exists {
+                    continue;
+                }
+                return Err(Error::TableNotFound(format!("sequence \"{n}\"")));
+            }
+            self.require_owner(ident, n, n)?;
+        }
+        let cat = self.mutate_catalog(|cat, _eng| {
+            for n in &names {
+                cat.sequences.remove(n);
+                cat.owners.remove(n);
+                cat.sequence_grants.retain(|(s, _), _| s != n);
+                cat.sequence_grant_grantors.retain(|(s, _, _), _| s != n);
+            }
+            Ok(())
+        })?;
+        crate::sql::exec::commit_role_catalog(self, cat, "DROP SEQUENCE", cancel)
     }
 
     fn stmt_alter_default_privileges(
@@ -3373,6 +5044,13 @@ impl crate::Engine {
         collect_query_tables(query, &mut tables, &mut quals);
         let cols_by_table = referenced_columns_by_table(query);
         for t in &tables {
+            // S5: pg_authid (password verifiers) is superuser-only;
+            // other pg_* catalogs stay world-readable (masked where
+            // needed, e.g. pg_roles returns NULL verifiers).
+            if t.eq_ignore_ascii_case("pg_authid") {
+                self.require_superuser(ident, "select from pg_authid")?;
+                continue;
+            }
             if self.is_system_table(t) {
                 continue;
             }
@@ -3398,6 +5076,10 @@ impl crate::Engine {
 
     fn check_sql_tables_select(&self, ident: &IdentitySnapshot, sql: &str) -> Result<()> {
         for t in extract_from_tables(sql) {
+            if t.eq_ignore_ascii_case("pg_authid") {
+                self.require_superuser(ident, "select from pg_authid")?;
+                continue;
+            }
             if self.is_system_table(&t) {
                 continue;
             }
@@ -3442,9 +5124,26 @@ impl crate::Engine {
     /// are checked as the caller) — funnels through here.
     pub(crate) fn check_plan_privileges(&self, plan: &LogicalPlan) -> Result<()> {
         let ident = self.session_identity_for(None);
-        if !self.enforcement_active(&ident) {
+        self.check_plan_privileges_for(&ident, plan)
+    }
+
+    /// Plan-privilege check for an explicit wire session (COPY /
+    /// subscription frontends plan + execute outside the engine's
+    /// thread-local session, previously bypassing S1 checks).
+    pub fn check_plan_privileges_for_session(&self, sid: u64, plan: &LogicalPlan) -> Result<()> {
+        let ident = self.identity_for_session(sid);
+        self.check_plan_privileges_for(&ident, plan)
+    }
+
+    fn check_plan_privileges_for(
+        &self,
+        ident: &IdentitySnapshot,
+        plan: &LogicalPlan,
+    ) -> Result<()> {
+        if !self.enforcement_active(ident) {
             return Ok(());
         }
+        let ident = ident.clone();
         match plan {
             LogicalPlan::Create { .. } => Ok(()),
             // An index belongs to its table: only the table owner (or a
@@ -3616,7 +5315,7 @@ impl crate::Engine {
             LogicalPlan::Select(query) => self.check_query_select(&ident, query),
             LogicalPlan::Alter(alter) => self.require_owner(&ident, &alter.table, &alter.table),
             LogicalPlan::RenameTable { old, .. } => self.require_owner(&ident, old, old),
-            LogicalPlan::Explain { inner, .. } => self.check_plan_privileges(inner),
+            LogicalPlan::Explain { inner, .. } => self.check_plan_privileges_for(&ident, inner),
         }
     }
 }

@@ -81,6 +81,7 @@ pub enum BinaryOp {
 
 /// Aggregate functions recognised by the planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(private_interfaces)]
 pub enum AggFunc {
     /// `count(*)` / `count(col)` / `count(DISTINCT col)`
     Count,

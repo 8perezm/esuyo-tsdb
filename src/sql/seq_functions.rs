@@ -145,15 +145,19 @@ impl Visitor<'_> {
                     return Err(type_error_count("nextval", 1, args.len()));
                 }
                 self.check_leader()?;
-                let (seq_id, ty) = resolve(self.engine, args[0])?;
-                self.engine.sequences().next_value(seq_id, ty)?
+                let (seq_id, ty, def) = resolve_full(self.engine, args[0])?;
+                self.check_seq_priv(&def, "nextval")?;
+                let raw = self.engine.sequences().next_value(seq_id, ty)?;
+                display_value(raw, &def)
             }
             "currval" => {
                 if args.len() != 1 {
                     return Err(type_error_count("currval", 1, args.len()));
                 }
-                let (seq_id, _) = resolve(self.engine, args[0])?;
-                self.engine.sequences().currval(seq_id, self.session_id)?
+                let (seq_id, _, def) = resolve_full(self.engine, args[0])?;
+                self.check_seq_priv(&def, "currval")?;
+                let raw = self.engine.sequences().currval(seq_id, self.session_id)?;
+                display_value(raw, &def)
             }
             "setval" => {
                 if !(2..=3).contains(&args.len()) {
@@ -163,7 +167,8 @@ impl Visitor<'_> {
                     )));
                 }
                 self.check_leader()?;
-                let (seq_id, ty) = resolve(self.engine, args[0])?;
+                let (seq_id, ty, def) = resolve_full(self.engine, args[0])?;
+                self.check_seq_priv(&def, "setval")?;
                 let value = literal_i64(args[1]).ok_or_else(|| {
                     Error::TypeError("setval value must be an integer literal".into())
                 })?;
@@ -173,9 +178,19 @@ impl Visitor<'_> {
                         Error::TypeError("setval is_called must be a boolean literal".into())
                     })?,
                 };
-                self.engine
-                    .sequences()
-                    .set_value(seq_id, value, is_called, ty)?
+                match &def {
+                    Some(d) => {
+                        let raw = raw_value(value, d)?;
+                        self.engine
+                            .sequences()
+                            .set_value(seq_id, raw, is_called, ty)?;
+                        value
+                    }
+                    None => self
+                        .engine
+                        .sequences()
+                        .set_value(seq_id, value, is_called, ty)?,
+                }
             }
             _ => unreachable!(),
         };
@@ -203,6 +218,54 @@ impl Visitor<'_> {
         self.leader_checked = true;
         Ok(())
     }
+
+    /// Privilege gate for standalone sequences only (serial-column
+    /// sequences keep the INSERT-privilege behaviour, where the
+    /// default fires inside an authorized INSERT).
+    fn check_seq_priv(
+        &self,
+        def: &Option<crate::sql::roles::SequenceDef>,
+        kind: &str,
+    ) -> Result<()> {
+        if let Some(d) = def {
+            let ident = self.engine.identity_for_session(self.session_id);
+            self.engine
+                .check_sequence_privilege(&ident, &d.name, kind)?;
+        }
+        Ok(())
+    }
+}
+
+/// Map an allocator (raw, unit-step) value to the value a standalone
+/// sequence with START/INCREMENT displays.
+fn display_value(raw: i64, def: &Option<crate::sql::roles::SequenceDef>) -> i64 {
+    match def {
+        Some(d) if d.increment != 1 => d
+            .start
+            .saturating_add(raw.saturating_sub(d.start).saturating_mul(d.increment)),
+        _ => raw,
+    }
+}
+
+/// Inverse of [`display_value`] for `setval`: the displayed value
+/// must lie on the sequence's arithmetic grid.
+fn raw_value(displayed: i64, d: &crate::sql::roles::SequenceDef) -> Result<i64> {
+    if d.increment == 1 {
+        return Ok(displayed);
+    }
+    let diff = displayed.checked_sub(d.start).ok_or_else(|| {
+        Error::InvalidParameterValue(format!(
+            "setval: value {displayed} is out of range for sequence \"{}\"",
+            d.name
+        ))
+    })?;
+    if diff % d.increment != 0 {
+        return Err(Error::InvalidParameterValue(format!(
+            "setval: value {displayed} is not congruent to the start of sequence \"{}\" modulo its increment {}",
+            d.name, d.increment
+        )));
+    }
+    Ok(d.start + diff / d.increment)
 }
 
 fn type_error_count(name: &str, expected: usize, got: usize) -> Error {
@@ -273,7 +336,10 @@ fn literal_string(expr: &sast::Expr) -> Option<String> {
 /// `pg_get_serial_sequence` returns) and the `sequence_<id>` spelling the
 /// catalogs render. Schema qualification and casing are normalised as
 /// PostgreSQL normalises unquoted identifiers.
-fn resolve(engine: &Engine, expr: &sast::Expr) -> Result<(u64, ColumnType)> {
+fn resolve_full(
+    engine: &Engine,
+    expr: &sast::Expr,
+) -> Result<(u64, ColumnType, Option<crate::sql::roles::SequenceDef>)> {
     let raw = literal_string(expr)
         .ok_or_else(|| Error::TypeError("sequence name must be a string literal".into()))?;
     let name = raw
@@ -284,9 +350,24 @@ fn resolve(engine: &Engine, expr: &sast::Expr) -> Result<(u64, ColumnType)> {
         .trim_matches('"')
         .to_ascii_lowercase();
 
+    // Standalone CREATE SEQUENCE registry (role catalog).
+    {
+        let cat = engine.roles_snapshot_arc();
+        if let Some(def) = cat.sequences.get(&name) {
+            return Ok((def.id, ColumnType::Long, Some(def.clone())));
+        }
+        if let Some(id_text) = name.strip_prefix("sequence_") {
+            if let Ok(id) = id_text.parse::<u64>() {
+                if let Some(def) = cat.sequences.values().find(|d| d.id == id) {
+                    return Ok((def.id, ColumnType::Long, Some(def.clone())));
+                }
+            }
+        }
+    }
+
     if let Some(id_text) = name.strip_prefix("sequence_") {
         if let Ok(id) = id_text.parse::<u64>() {
-            return Ok((id, type_for_id(engine, id)));
+            return Ok((id, type_for_id(engine, id), None));
         }
     }
     let catalog = engine.catalog();
@@ -299,7 +380,7 @@ fn resolve(engine: &Engine, expr: &sast::Expr) -> Result<(u64, ColumnType)> {
                 continue;
             };
             if format!("{}_{}_seq", handle.name(), def.name).eq_ignore_ascii_case(&name) {
-                return Ok((id, def.ty));
+                return Ok((id, def.ty, None));
             }
         }
     }

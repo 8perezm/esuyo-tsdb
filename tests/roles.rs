@@ -20,6 +20,8 @@ fn sqlstate(e: &Error) -> &'static str {
         Error::UndefinedRole(_) => "42704",
         Error::DuplicateObject(_) => "42710",
         Error::DependentColumn(_) => "2BP01",
+        Error::InvalidGrantOperation(_) => "0LP01",
+        Error::InvalidParameterValue(_) => "22023",
         _ => "other",
     }
 }
@@ -267,11 +269,15 @@ fn membership_set_role_and_identity() {
         .execute_as_user("SET ROLE other", 9401, "alice")
         .unwrap_err();
     assert_eq!(sqlstate(&err), "42501", "{err}");
-    // SET SESSION AUTHORIZATION is superuser-only
+    // SET SESSION AUTHORIZATION to another (existing) role is
+    // superuser-only; to self is allowed for any role (A2).
+    e.execute("CREATE ROLE bob LOGIN PASSWORD 'pw'").unwrap();
     let err = e
         .execute_as_user("SET SESSION AUTHORIZATION bob", 9401, "alice")
         .unwrap_err();
     assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute_as_user("SET SESSION AUTHORIZATION alice", 9401, "alice")
+        .unwrap();
     e.execute_as_user("SET SESSION AUTHORIZATION other", 9402, "esuyo")
         .unwrap();
 }
@@ -288,16 +294,36 @@ fn catalog_views_have_real_rows() {
     let names: Vec<&str> = rows.iter().filter_map(|r| r[0].as_deref()).collect();
     assert!(names.contains(&"alice"), "pg_roles: {rows:?}");
     assert!(names.contains(&"esuyo"), "pg_roles bootstrap row: {rows:?}");
-    // alice (non-superuser session) never sees verifier material
-    let r = e
+    // S5: pg_authid (verifier material) is superuser-only — a plain
+    // role gets 42501, PostgreSQL-style. pg_roles stays readable with
+    // the verifier masked to NULL.
+    let err = e
         .execute_as_user(
             "SELECT count(*) FROM pg_authid WHERE rolpassword IS NOT NULL",
             9501,
             "alice",
         )
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    let r = e
+        .execute_as_user(
+            "SELECT rolpassword FROM pg_roles WHERE rolname = 'alice'",
+            9501,
+            "alice",
+        )
         .unwrap();
     let rows = rows_text(&r);
-    assert_eq!(rows[0][0].as_deref(), Some("0"), "masked: {rows:?}");
+    assert_eq!(rows[0][0], None, "pg_roles masked: {rows:?}");
+    // superusers can read pg_authid
+    let r = e
+        .execute("SELECT count(*) FROM pg_authid WHERE rolpassword IS NOT NULL")
+        .unwrap();
+    let rows = rows_text(&r);
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("1"),
+        "superuser pg_authid: {rows:?}"
+    );
     // privilege introspection functions agree with the catalog
     let r = e
         .execute_as_user("SELECT has_table_privilege('t', 'SELECT')", 9501, "alice")
@@ -755,6 +781,483 @@ async fn gateway_role_smoke() {
     let err = connect_as(gw_addr, "ghosty", "badpw").await.unwrap_err();
     assert_eq!(err.code().map(|c| c.code()), Some("28P01"), "{err}");
 
+    // Forged identity changes from the client must not escalate:
+    // SET SESSION AUTHORIZATION to a writer (or the bootstrap
+    // superuser) is refused and the session stays `reader`.
+    let reader = connect_as(gw_addr, "reader", "readerpw")
+        .await
+        .expect("reader login again");
+    for forged in [
+        "SET SESSION AUTHORIZATION writer",
+        "SET SESSION AUTHORIZATION esuyo",
+    ] {
+        let err = reader.simple_query(forged).await.unwrap_err();
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("42501"),
+            "{forged}: {err}"
+        );
+    }
+    let err = reader
+        .simple_query("INSERT INTO t VALUES (9)")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{err}");
+    drop(reader);
+
+    // Username injection attempts (quotes / unicode / very long /
+    // embedded NUL) must all fail closed at login, never matching a
+    // real role or corrupting the verifier lookup query.
+    for evil in [
+        "reader' OR '1'='1".to_string(),
+        "reader\"x".to_string(),
+        "réader".to_string(),
+        "a".repeat(300),
+        "reader\u{0}evil".to_string(),
+    ] {
+        let mut cfg = tokio_postgres::Config::new();
+        cfg.host("127.0.0.1")
+            .port(gw_addr.port())
+            .user(&evil)
+            .password("readerpw")
+            .dbname("esuyo");
+        let res = cfg.connect(NoTls).await;
+        assert!(res.is_err(), "injected username {evil:?} must not log in");
+        if evil.starts_with("reader'") {
+            let err = res.err().unwrap();
+            assert_eq!(err.code().map(|c| c.code()), Some("28P01"), "{err}");
+        }
+    }
+
     drop(gw);
     drop(pg);
+}
+
+// ---------------------------------------------------------------------
+// Regression tests for docs/review-roles.md security defects (Part 1)
+// and Part 2 hardening checks.
+// ---------------------------------------------------------------------
+
+/// S1 sweep (engine side): an unprivileged role is refused 42501 on
+/// every statement shape, not just plain SELECT/INSERT.
+#[test]
+fn unprivileged_statement_shapes_denied() {
+    let e = seeded();
+    e.execute("CREATE TABLE u (a LONG)").unwrap();
+    e.execute("CREATE ROLE mallory LOGIN PASSWORD 'pw'")
+        .unwrap();
+    e.execute("CREATE VIEW v AS SELECT a FROM t").unwrap();
+    for sql in [
+        "SELECT a FROM t",
+        "SELECT * FROM t",
+        "SELECT count(*) FROM t",
+        "SELECT t.a FROM t JOIN u ON t.a = u.a",
+        "SELECT a FROM t WHERE a IN (SELECT a FROM u)",
+        "SELECT a FROM v",
+        "EXPLAIN SELECT a FROM t",
+        "EXPLAIN ANALYZE SELECT a FROM t",
+        "INSERT INTO t VALUES (3, 'z', 3.5)",
+        "INSERT INTO t SELECT a, b, c FROM t",
+        "UPDATE t SET a = 9 WHERE a = 1",
+        "DELETE FROM t WHERE a = 1",
+        "TRUNCATE t",
+        "CREATE VIEW v2 AS SELECT a FROM t",
+        "DROP TABLE t",
+        "ALTER TABLE t ADD COLUMN d LONG",
+    ] {
+        let err = e.execute_as_user(sql, 9901, "mallory").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // RETURNING needs SELECT on top of INSERT.
+    e.execute("GRANT INSERT ON t TO mallory").unwrap();
+    let err = e
+        .execute_as_user(
+            "INSERT INTO t VALUES (3, 'z', 3.5) RETURNING a",
+            9901,
+            "mallory",
+        )
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute_as_user("INSERT INTO t VALUES (3, 'z', 3.5)", 9901, "mallory")
+        .unwrap();
+}
+
+/// S2/S3/S4: REVOKE CASCADE/RESTRICT (default RESTRICT), GRANT OPTION
+/// FOR, depth-3 chains and diamonds vs the PostgreSQL oracle.
+#[test]
+fn revoke_cascade_restrict_and_diamonds() {
+    let e = seeded();
+    for r in ["mem", "leaf", "other", "aa", "bb", "cc"] {
+        e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'pw'"))
+            .unwrap();
+    }
+    let can = |sid: u64, user: &str| e.execute_as_user("SELECT a FROM t", sid, user).is_ok();
+
+    // owner -> mem (GO) -> leaf
+    e.execute("GRANT SELECT ON t TO mem WITH GRANT OPTION")
+        .unwrap();
+    e.execute_as_user("GRANT SELECT ON t TO leaf", 9911, "mem")
+        .unwrap();
+    assert!(can(9912, "leaf"));
+    // RESTRICT (the default): refused while leaf's grant depends on mem
+    let err = e.execute("REVOKE SELECT ON t FROM mem").unwrap_err();
+    assert_eq!(sqlstate(&err), "2BP01", "{err}");
+    assert!(can(9912, "leaf"), "failed revoke changes nothing");
+    // CASCADE: the whole chain loses the privilege
+    e.execute("REVOKE SELECT ON t FROM mem CASCADE").unwrap();
+    assert!(!can(9912, "leaf"));
+    assert!(!can(9911, "mem"));
+
+    // GRANT OPTION FOR: mem keeps SELECT, leaf loses it
+    e.execute("GRANT SELECT ON t TO mem WITH GRANT OPTION")
+        .unwrap();
+    e.execute_as_user("GRANT SELECT ON t TO leaf", 9911, "mem")
+        .unwrap();
+    let err = e
+        .execute("REVOKE GRANT OPTION FOR SELECT ON t FROM mem")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "2BP01", "{err}");
+    e.execute("REVOKE GRANT OPTION FOR SELECT ON t FROM mem CASCADE")
+        .unwrap();
+    assert!(can(9911, "mem"));
+    assert!(!can(9912, "leaf"));
+
+    // Depth 3: owner -> aa (GO) -> bb (GO) -> cc; revoke aa CASCADE.
+    e.execute("GRANT SELECT ON t TO aa WITH GRANT OPTION")
+        .unwrap();
+    e.execute_as_user("GRANT SELECT ON t TO bb WITH GRANT OPTION", 9913, "aa")
+        .unwrap();
+    e.execute_as_user("GRANT SELECT ON t TO cc", 9914, "bb")
+        .unwrap();
+    assert!(can(9915, "cc"));
+    e.execute("REVOKE SELECT ON t FROM aa CASCADE").unwrap();
+    assert!(!can(9913, "aa") && !can(9914, "bb") && !can(9915, "cc"));
+
+    // Diamond: leaf granted by both mem and other.
+    e.execute("GRANT SELECT ON t TO mem WITH GRANT OPTION")
+        .unwrap();
+    e.execute("GRANT SELECT ON t TO other WITH GRANT OPTION")
+        .unwrap();
+    e.execute_as_user("GRANT SELECT ON t TO leaf", 9911, "mem")
+        .unwrap();
+    e.execute_as_user("GRANT SELECT ON t TO leaf", 9916, "other")
+        .unwrap();
+    // non-owner revokes only its own record: leaf keeps access
+    e.execute_as_user("REVOKE SELECT ON t FROM leaf", 9911, "mem")
+        .unwrap();
+    assert!(can(9912, "leaf"));
+    // owner revoking mem CASCADE removes mem's grant to leaf, but
+    // leaf survives via other's grant
+    e.execute("REVOKE SELECT ON t FROM mem CASCADE").unwrap();
+    assert!(can(9912, "leaf"));
+    // revoking the last grantor (owner, CASCADE) removes it all
+    e.execute("REVOKE SELECT ON t FROM other CASCADE").unwrap();
+    assert!(!can(9912, "leaf"));
+}
+
+/// S3 (membership): ADMIN OPTION FOR cascade, RESTRICT default,
+/// plain membership cascade.
+#[test]
+fn membership_admin_option_and_cascade() {
+    let e = seeded();
+    e.execute("CREATE ROLE grp NOLOGIN").unwrap();
+    e.execute("CREATE ROLE mem LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE leaf LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT SELECT ON t TO grp").unwrap();
+    e.execute("GRANT grp TO mem WITH ADMIN OPTION").unwrap();
+    e.execute_as_user("GRANT grp TO leaf", 9921, "mem").unwrap();
+    assert!(e.execute_as_user("SELECT a FROM t", 9922, "leaf").is_ok());
+    // RESTRICT default: mem's membership is depended on by leaf
+    let err = e.execute("REVOKE grp FROM mem").unwrap_err();
+    assert_eq!(sqlstate(&err), "2BP01", "{err}");
+    // ADMIN OPTION FOR CASCADE: mem keeps the membership, leaf loses it
+    e.execute("REVOKE ADMIN OPTION FOR grp FROM mem CASCADE")
+        .unwrap();
+    assert!(e.execute_as_user("SELECT a FROM t", 9921, "mem").is_ok());
+    let err = e
+        .execute_as_user("SELECT a FROM t", 9922, "leaf")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // plain revoke CASCADE removes mem's edge; leaf's own edge
+    // (granted here by the superuser, an independent grantor) is
+    // not mem's dependent and survives — per-grantor semantics.
+    e.execute("GRANT grp TO leaf").unwrap();
+    e.execute("REVOKE grp FROM mem CASCADE").unwrap();
+    assert!(e.execute_as_user("SELECT a FROM t", 9921, "mem").is_err());
+    assert!(e.execute_as_user("SELECT a FROM t", 9922, "leaf").is_ok());
+    e.execute("REVOKE grp FROM leaf").unwrap();
+    assert!(e.execute_as_user("SELECT a FROM t", 9922, "leaf").is_err());
+}
+
+/// A1 + A2 + M2: NOINHERIT roles may SET ROLE to any (transitive)
+/// membership; SET SESSION AUTHORIZATION to self is allowed;
+/// nonexistent roles are 22023 for SET ROLE and SET SESSION
+/// AUTHORIZATION, superusers included.
+#[test]
+fn noinherit_set_role_and_session_authorization() {
+    let e = seeded();
+    e.execute("CREATE ROLE top NOLOGIN").unwrap();
+    e.execute("CREATE ROLE mid NOLOGIN NOINHERIT").unwrap();
+    e.execute("CREATE ROLE leaf LOGIN PASSWORD 'pw' NOINHERIT")
+        .unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT SELECT ON t TO top").unwrap();
+    e.execute("GRANT mid TO leaf").unwrap();
+    e.execute("GRANT top TO mid").unwrap();
+    // NOINHERIT chain: no automatic inheritance...
+    let err = e
+        .execute_as_user("SELECT a FROM t", 9931, "leaf")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // ...but SET ROLE to the transitive membership works.
+    e.execute_as_user("SET ROLE top", 9931, "leaf").unwrap();
+    e.execute_as_user("SELECT a FROM t", 9931, "leaf").unwrap();
+    e.execute_as_user("RESET ROLE", 9931, "leaf").unwrap();
+    // nonexistent role: 22023 (plain user and superuser alike)
+    let err = e
+        .execute_as_user("SET ROLE ghost", 9931, "leaf")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "22023", "{err}");
+    let err = e.execute("SET ROLE ghost").unwrap_err();
+    assert_eq!(sqlstate(&err), "22023", "{err}");
+    // SET SESSION AUTHORIZATION: self OK, other existing 42501, ghost 22023
+    e.execute_as_user("SET SESSION AUTHORIZATION alice", 9932, "alice")
+        .unwrap();
+    let err = e
+        .execute_as_user("SET SESSION AUTHORIZATION leaf", 9932, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    let err = e
+        .execute_as_user("SET SESSION AUTHORIZATION ghost", 9932, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "22023", "{err}");
+    let err = e.execute("SET SESSION AUTHORIZATION ghost").unwrap_err();
+    assert_eq!(sqlstate(&err), "22023", "{err}");
+}
+
+/// M1: membership cycles and self-grants are 0LP01 (grant side only).
+#[test]
+fn membership_cycles_are_0lp01() {
+    let e = seeded();
+    for r in ["ra", "rb", "rc"] {
+        e.execute(&format!("CREATE ROLE {r} NOLOGIN")).unwrap();
+    }
+    let err = e.execute("GRANT ra TO ra").unwrap_err();
+    assert_eq!(sqlstate(&err), "0LP01", "{err}");
+    e.execute("GRANT ra TO rb").unwrap();
+    e.execute("GRANT rb TO rc").unwrap();
+    let err = e.execute("GRANT rc TO ra").unwrap_err();
+    assert_eq!(sqlstate(&err), "0LP01", "{err}");
+    // revoking is never a cycle error
+    e.execute("REVOKE rc FROM ra").unwrap();
+}
+
+/// A6: standalone CREATE SEQUENCE with START/INCREMENT, nextval /
+/// currval / setval and per-privilege enforcement.
+#[test]
+fn standalone_sequences() {
+    let e = seeded();
+    e.execute("CREATE SEQUENCE s1 START WITH 10 INCREMENT BY 5")
+        .unwrap();
+    let val = |sql: &str| -> String { rows_text(&e.execute(sql).unwrap())[0][0].clone().unwrap() };
+    assert_eq!(val("SELECT nextval('s1')"), "10");
+    assert_eq!(val("SELECT nextval('s1')"), "15");
+    assert_eq!(val("SELECT currval('s1')"), "15");
+    assert_eq!(val("SELECT setval('s1', 100)"), "100");
+    assert_eq!(val("SELECT nextval('s1')"), "105");
+    // off-grid setval is 22023
+    let err = e.execute("SELECT setval('s1', 103)").unwrap_err();
+    assert_eq!(sqlstate(&err), "22023", "{err}");
+    // duplicate create is 42710
+    let err = e.execute("CREATE SEQUENCE s1").unwrap_err();
+    assert_eq!(sqlstate(&err), "42710", "{err}");
+
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE bob LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE carol LOGIN PASSWORD 'pw'").unwrap();
+    // no privilege: nextval refused 42501
+    let err = e
+        .execute_as_user("SELECT nextval('s1')", 9941, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // USAGE: nextval + currval
+    e.execute("GRANT USAGE ON SEQUENCE s1 TO alice").unwrap();
+    let r = e
+        .execute_as_user("SELECT nextval('s1')", 9941, "alice")
+        .unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("110"));
+    e.execute_as_user("SELECT currval('s1')", 9941, "alice")
+        .unwrap();
+    // SELECT-only: nextval refused
+    e.execute("GRANT SELECT ON SEQUENCE s1 TO bob").unwrap();
+    let err = e
+        .execute_as_user("SELECT nextval('s1')", 9942, "bob")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // UPDATE: setval allowed
+    e.execute("GRANT UPDATE ON SEQUENCE s1 TO carol").unwrap();
+    e.execute_as_user("SELECT setval('s1', 200)", 9943, "carol")
+        .unwrap();
+    let r = e
+        .execute_as_user("SELECT nextval('s1')", 9941, "alice")
+        .unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("205"));
+    // sequence grant cascade: owner -> mem2 (GO) -> leaf2
+    e.execute("CREATE ROLE mem2 LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE leaf2 LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT USAGE ON SEQUENCE s1 TO mem2 WITH GRANT OPTION")
+        .unwrap();
+    e.execute_as_user("GRANT USAGE ON SEQUENCE s1 TO leaf2", 9944, "mem2")
+        .unwrap();
+    let err = e
+        .execute("REVOKE USAGE ON SEQUENCE s1 FROM mem2")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "2BP01", "{err}");
+    e.execute("REVOKE USAGE ON SEQUENCE s1 FROM mem2 CASCADE")
+        .unwrap();
+    let err = e
+        .execute_as_user("SELECT nextval('s1')", 9945, "leaf2")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // drop removes the sequence
+    e.execute("DROP SEQUENCE s1").unwrap();
+    let err = e.execute("SELECT nextval('s1')").unwrap_err();
+    assert_ne!(sqlstate(&err), "42501", "{err}");
+    e.execute("DROP SEQUENCE IF EXISTS s1").unwrap();
+}
+
+/// Part 2b: a torn `.roles.tmp` left by kill -9 mid-persist is
+/// ignored on restart (the committed `.roles` is always the old or
+/// the new whole file), and the catalog file never contains a
+/// plaintext password.
+#[test]
+fn torn_roles_tmp_ignored_and_no_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'alice-secret-pw'")
+            .unwrap();
+    }
+    // Simulate kill -9 during the next persist: garbage tmp file.
+    std::fs::write(dir.path().join(".roles.tmp"), b"ROLE\tpartial-garba").unwrap();
+    let e = Engine::open(dir.path()).unwrap();
+    assert!(e.role_can_login("alice"), "committed .roles must survive");
+    let content = std::fs::read(dir.path().join(".roles")).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&content).contains("alice-secret-pw"),
+        ".roles must hold verifiers only"
+    );
+    // Even a corrupt .roles must not brick startup (empty catalog).
+    std::fs::write(dir.path().join(".roles"), b"not a catalog at all\n").unwrap();
+    let e2 = Engine::open(dir.path()).unwrap();
+    assert!(!e2.role_can_login("alice"));
+}
+
+/// S1 (wire): COPY TO/FROM enforce privileges for the wire session,
+/// including COPY (SELECT ...) and column lists; prepared statements
+/// are re-checked on re-execute after REVOKE (M3-adjacent gate).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_copy_privileges_and_reexecute() {
+    use futures::StreamExt;
+    let engine = Arc::new(seeded());
+    engine
+        .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw'")
+        .unwrap();
+    engine
+        .execute("CREATE ROLE mallory LOGIN PASSWORD 'mallorypw'")
+        .unwrap();
+    engine.execute("GRANT SELECT (a) ON t TO alice").unwrap();
+    let server: ServerHandle = pg_start(engine.clone(), pg_config(AuthMode::Scram))
+        .await
+        .expect("pg start");
+    let addr = server.local_addr();
+
+    async fn copy_out_text(client: &Client, sql: &str) -> Result<String, tokio_postgres::Error> {
+        let mut stream = Box::pin(client.copy_out(sql).await?);
+        let mut out = String::new();
+        while let Some(item) = stream.next().await {
+            out.push_str(&String::from_utf8_lossy(&item?));
+        }
+        Ok(out)
+    }
+
+    // mallory: nothing — both COPY forms refused 42501
+    let mallory = connect_as(addr, "mallory", "mallorypw").await.unwrap();
+    let err = copy_out_text(&mallory, "COPY t TO STDOUT")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{err}");
+    let err = copy_out_text(&mallory, "COPY (SELECT a FROM t) TO STDOUT")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{err}");
+    drop(mallory);
+
+    // alice: SELECT (a) only
+    let alice = connect_as(addr, "alice", "alicepw").await.unwrap();
+    let text = copy_out_text(&alice, "COPY (SELECT a FROM t) TO STDOUT")
+        .await
+        .expect("column SELECT copy");
+    assert!(text.contains("1") && text.contains("2"), "{text}");
+    let text = copy_out_text(&alice, "COPY t (a) TO STDOUT")
+        .await
+        .expect("column-list copy");
+    assert!(text.contains("1"), "{text}");
+    // full-table COPY needs table-level SELECT
+    let err = copy_out_text(&alice, "COPY t TO STDOUT").await.unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{err}");
+    // COPY FROM needs INSERT (column-level suffices with a list).
+    // A refused COPY IN closes the client connection, so the denied
+    // attempt runs on its own connection.
+    {
+        let denied = connect_as(addr, "alice", "alicepw").await.unwrap();
+        let stmt = denied.prepare("COPY t (a) FROM STDIN").await.unwrap();
+        assert!(denied.copy_in::<_, bytes::Bytes>(&stmt).await.is_err());
+    }
+    drop(alice);
+    engine.execute("GRANT INSERT (a) ON t TO alice").unwrap();
+    let alice = connect_as(addr, "alice", "alicepw").await.unwrap();
+    let stmt = alice.prepare("COPY t (a) FROM STDIN").await.unwrap();
+    let sink = alice
+        .copy_in::<_, bytes::Bytes>(&stmt)
+        .await
+        .expect("copy in with INSERT (a)");
+    tokio::pin!(sink);
+    use futures::SinkExt;
+    sink.as_mut()
+        .send(bytes::Bytes::copy_from_slice(b"7\n"))
+        .await
+        .unwrap();
+    sink.as_mut().finish().await.expect("copy in finish");
+
+    // prepared statement re-execute after REVOKE is refused
+    // (SELECT b: alice's surviving column grant covers only a)
+    engine.execute("GRANT SELECT ON t TO alice").unwrap();
+    let prep = alice.prepare("SELECT b FROM t").await.unwrap();
+    alice.query(&prep, &[]).await.expect("prepared select");
+    engine.execute("REVOKE SELECT ON t FROM alice").unwrap();
+    let err = alice.query(&prep, &[]).await.unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{err}");
+    drop(alice);
+    drop(server);
+}
+
+/// M3: a role at its CONNECTION LIMIT is refused at login with 53300.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_connection_limit_53300() {
+    let engine = Arc::new(seeded());
+    engine
+        .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw' CONNECTION LIMIT 1")
+        .unwrap();
+    let server: ServerHandle = pg_start(engine.clone(), pg_config(AuthMode::Trust))
+        .await
+        .expect("pg start");
+    let addr = server.local_addr();
+    let first = connect_as(addr, "alice", "anything")
+        .await
+        .expect("first login");
+    let err = connect_as(addr, "alice", "anything").await.unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("53300"), "{err}");
+    drop(first);
+    drop(server);
 }
