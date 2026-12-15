@@ -241,9 +241,9 @@ pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
             Ok(()) => {
                 let _ = repl.mark_synced_to(upto);
             }
-            Err(e) => eprintln!(
-                "esuyo: post-vacuum checkpoint sync failed ({e}); watermark not advanced"
-            ),
+            Err(e) => {
+                eprintln!("esuyo: post-vacuum checkpoint sync failed ({e}); watermark not advanced")
+            }
         }
     }
 }
