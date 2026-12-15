@@ -146,6 +146,12 @@ impl CopyDir {
             if !same_file(&dir_fd, &root) {
                 return Err("--copy-dir changed while starting the server".to_string());
             }
+            // F4: best-effort cleanup of temp files left behind by a
+            // process killed mid COPY TO. Only entries whose name matches
+            // this feature's exact temp-name pattern and that are regular
+            // files are removed; nothing else is touched and symlinks are
+            // never followed.
+            sweep_stale_temps(&dir_fd);
             Ok(CopyDir {
                 root,
                 dir_fd,
@@ -197,6 +203,16 @@ impl CopyDir {
             return Err(FileError::new(
                 "42501",
                 "COPY FROM requires a regular file (fifos, devices and directories are refused)",
+            ));
+        }
+        // F3: confinement is by pathname only. A hardlink placed in the
+        // copy-dir points at an inode whose content may live outside it
+        // (the data dir, another user's drop box, ...), so refuse any
+        // multi-linked file. Legit import files are single-linked.
+        if st.st_nlink > 1 {
+            return Err(FileError::new(
+                "42501",
+                "COPY FROM refuses a multi-linked file (hardlink); the copy directory must be on a filesystem the operator controls",
             ));
         }
         if st.st_size < 0 || (st.st_size as u64) > self.max_bytes {
@@ -394,7 +410,16 @@ impl CopyDir {
                     };
                     if fd < 0 {
                         let e = io::Error::last_os_error();
-                        if e.raw_os_error() == Some(libc::ELOOP) {
+                        // O_DIRECTORY|O_NOFOLLOW yields ELOOP for a
+                        // symlink opened as the final component, but
+                        // ENOTDIR when a symlinked directory appears as
+                        // an intermediate component. Confirm with a
+                        // no-follow stat so both spellings refuse alike
+                        // with the symlink SQLSTATE (42501).
+                        if e.raw_os_error() == Some(libc::ELOOP)
+                            || (e.raw_os_error() == Some(libc::ENOTDIR)
+                                && is_symlink_at(dir_fd.as_raw_fd(), &c))
+                        {
                             return Err(FileError::new(
                                 "42501",
                                 "COPY file path refuses symlinks (a path component is a symlink)",
@@ -665,6 +690,93 @@ fn same_file(fd: &std::os::fd::OwnedFd, path: &Path) -> bool {
     }
 }
 
+/// True when `name` is a symlink in `dir_fd`, checked without following it.
+#[cfg(unix)]
+fn is_symlink_at(dir_fd: i32, name: &std::ffi::CStr) -> bool {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let r = unsafe {
+        libc::fstatat(
+            dir_fd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    r == 0 && unsafe { st.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFLNK
+}
+
+/// The exact name pattern of this feature's COPY TO temp files:
+/// `.esuyo-copy-<pid>-<counter>-<nanos>-<attempt:03x>`, where the first
+/// three fields are non-empty decimal numbers and the last is exactly
+/// three lowercase hex digits. Anything else is never swept.
+#[cfg(unix)]
+fn is_stale_temp_name(name: &[u8]) -> bool {
+    const PREFIX: &[u8] = b".esuyo-copy-";
+    let Some(rest) = name.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let fields: Vec<&[u8]> = rest.split(|b| *b == b'-').collect();
+    if fields.len() != 4 {
+        return false;
+    }
+    let decimal = |f: &[u8]| !f.is_empty() && f.iter().all(u8::is_ascii_digit);
+    decimal(fields[0])
+        && decimal(fields[1])
+        && decimal(fields[2])
+        && fields[3].len() == 3
+        && fields[3]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// Best-effort startup sweep of leftover COPY TO temp files. Everything is
+/// done through the pinned directory descriptor: a duplicate is handed to
+/// `fdopendir` so the server's own handle survives. Only exact-pattern
+/// regular files are unlinked; a symlink with a matching name is never
+/// followed (checked with `AT_SYMLINK_NOFOLLOW`) and is left alone, and
+/// `unlinkat` removes only the entry in this directory.
+#[cfg(unix)]
+fn sweep_stale_temps(dir_fd: &std::os::fd::OwnedFd) {
+    let owned = match dup_fd(dir_fd.as_raw_fd()) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let raw = owned.into_raw_fd();
+    let d = unsafe { libc::fdopendir(raw) };
+    if d.is_null() {
+        unsafe { libc::close(raw) };
+        return;
+    }
+    loop {
+        let ent = unsafe { libc::readdir(d) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if !is_stale_temp_name(name.to_bytes()) {
+            continue;
+        }
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let r = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if r != 0 || unsafe { st.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
+            continue;
+        }
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0);
+        }
+    }
+    unsafe {
+        libc::closedir(d);
+    }
+}
+
 fn within_root(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
@@ -712,5 +824,38 @@ mod tests {
         assert!(within_root(Path::new("/srv/copy"), &root));
         assert!(!within_root(Path::new("/srv/copy2/a.csv"), &root));
         assert!(!within_root(Path::new("/srv/other/a.csv"), &root));
+    }
+
+    #[test]
+    fn stale_temp_pattern_matches_only_this_features_names() {
+        // Exact names produced by prepare_write (all four fields).
+        for ok in [
+            ".esuyo-copy-123-4-1797326749389607252-000",
+            ".esuyo-copy-1-0-0-00a",
+            ".esuyo-copy-99999-18446744073709551615-42-0ff",
+        ] {
+            assert!(is_stale_temp_name(ok.as_bytes()), "rejected {ok:?}");
+        }
+        // Anything else must never be swept: wrong prefix, missing or
+        // extra fields, non-decimal ids, wrong attempt width / case,
+        // ordinary data files, and names that merely start similarly.
+        for bad in [
+            "data.csv",
+            ".esuyo-copy-123-4-179-000.bak",
+            ".esuyo-copy-123-4-179-00",
+            ".esuyo-copy-123-4-179-0000",
+            ".esuyo-copy-123-4-179-ABC",
+            ".esuyo-copy-123-4-179-00g",
+            ".esuyo-copy-abc-4-179-000",
+            ".esuyo-copy-123--179-000",
+            ".esuyo-copy-123-4--000",
+            ".esuyo-copy-123-4-179",
+            ".esuyo-copy-123-4-179-extra-000",
+            ".esuyo-copy-1-2-3-000 ",
+            ".esuyo-temp-123-4-179-000",
+            "esuyo-copy-123-4-179-000",
+        ] {
+            assert!(!is_stale_temp_name(bad.as_bytes()), "accepted {bad:?}");
+        }
     }
 }

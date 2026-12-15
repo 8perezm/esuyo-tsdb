@@ -401,13 +401,258 @@ async fn copy_query_to_file_nonstreamable_shape() {
 }
 
 // ---------------------------------------------------------------------------
-// Adversarial / security properties
+// Review regressions (F1–F4)
 // ---------------------------------------------------------------------------
+
+/// F2: with staged rows in the session, `COPY TO` a file must be refused
+/// with `0A000` before creating either a temp or a final file — the
+/// materialised path would otherwise silently omit the staged row.
+#[tokio::test]
+async fn to_file_with_staged_rows_is_refused_disk() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    client
+        .batch_execute("BEGIN; INSERT INTO trades VALUES ('2026-12-11 10:00:00','STAGED',1,1,1);")
+        .await
+        .expect("begin + stage row");
+
+    let err = client
+        .simple_query("COPY trades TO 'staged.csv' WITH (FORMAT csv, HEADER)")
+        .await
+        .expect_err("staged COPY TO must be refused");
+    assert_eq!(db_code(&err), "0A000", "wrong sqlstate: {}", db_msg(&err));
+    assert!(
+        db_msg(&err).contains("staged") || db_msg(&err).contains("COMMIT"),
+        "unexpected message: {}",
+        db_msg(&err)
+    );
+    assert_eq!(
+        std::fs::read_dir(copy.path())
+            .expect("read copy dir")
+            .count(),
+        0,
+        "staged COPY TO touched the copy dir"
+    );
+    client.batch_execute("ROLLBACK").await.expect("rollback");
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn to_file_with_staged_rows_is_refused_memory() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let r = rig_memory(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    client
+        .batch_execute("BEGIN; INSERT INTO trades VALUES ('2026-12-11 10:00:00','STAGED',1,1,1);")
+        .await
+        .expect("begin + stage row");
+    let err = client
+        .simple_query("COPY trades TO 'staged-mem.csv' WITH (FORMAT csv, HEADER)")
+        .await
+        .expect_err("staged COPY TO must be refused");
+    assert_eq!(db_code(&err), "0A000", "wrong sqlstate: {}", db_msg(&err));
+    assert_eq!(
+        std::fs::read_dir(copy.path())
+            .expect("read copy dir")
+            .count(),
+        0,
+        "staged COPY TO touched the copy dir"
+    );
+    client.batch_execute("ROLLBACK").await.expect("rollback");
+    r.server.shutdown().await;
+}
+
+/// F3: a hardlink in the copy dir whose content lives outside it must be
+/// refused on the opened descriptor, and no rows may land.
+#[tokio::test]
+#[cfg(unix)]
+async fn from_hardlink_to_outside_file_is_refused() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let outside = tempfile::tempdir().expect("outside dir");
+    let secret = outside.path().join("secret.csv");
+    write(&secret, b"2026-12-11 00:00:00\tSECRET\t1\t1\t1\n");
+    let link = copy.path().join("import.csv");
+    std::fs::hard_link(&secret, &link).expect("hardlink into copy dir");
+
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    let err = client
+        .simple_query(&format!("COPY trades FROM {}", lit(&link)))
+        .await
+        .expect_err("hardlink must be refused");
+    assert_eq!(db_code(&err), "42501", "wrong sqlstate: {}", db_msg(&err));
+    assert!(
+        db_msg(&err).contains("link") || db_msg(&err).contains("filesystem"),
+        "unexpected message: {}",
+        db_msg(&err)
+    );
+    let rows = query(&client, "SELECT COUNT(*) FROM trades")
+        .await
+        .expect("count");
+    assert_eq!(rows[0][0].as_deref(), Some("0"), "no rows must land");
+    r.server.shutdown().await;
+}
+
+/// F4: at startup only exact-pattern regular temp files are swept. Other
+/// files (including a symlink that merely matches the name pattern) are
+/// left untouched and the symlink target is never followed.
+#[tokio::test]
+#[cfg(unix)]
+async fn startup_sweep_removes_only_exact_temp_files_and_never_follows_symlinks() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let outside = tempfile::tempdir().expect("outside dir");
+    let victim = outside.path().join("victim.txt");
+    write(&victim, b"keep me\n");
+
+    let stale = copy
+        .path()
+        .join(".esuyo-copy-4242-7-1797326749389607252-000");
+    write(&stale, b"partial export\n");
+    let keep = copy.path().join("data.csv");
+    write(&keep, b"keep\n");
+    let near_miss = copy.path().join(".esuyo-copy-1-2-3-00ff");
+    write(&near_miss, b"not ours\n");
+    let link = copy.path().join(".esuyo-copy-1-2-3-00f");
+    std::os::unix::fs::symlink(&victim, &link).expect("symlink with matching name");
+
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    assert!(!stale.exists(), "exact-pattern stale temp was not swept");
+    assert!(keep.exists(), "unrelated file was removed");
+    assert!(near_miss.exists(), "near-miss name was removed");
+    assert!(
+        link.symlink_metadata().is_ok(),
+        "matching-name symlink was removed"
+    );
+    assert_eq!(
+        std::fs::read(&victim).unwrap().as_slice(),
+        &b"keep me\n"[..],
+        "symlink target changed"
+    );
+    r.server.shutdown().await;
+}
+
+/// F1: `COPY TO` a file on a follower is a write on that node. It must be
+/// refused with `25006` before any filesystem work, including for a
+/// missing table, and leave the follower's copy dir untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn follower_copy_to_file_is_refused_before_touching_copy_dir() {
+    use esuyo_tsdb::repl::net::{start_node, NodeConfig};
+    use esuyo_tsdb::repl::state::Role;
+    use esuyo_tsdb::{EngineOptions, ReplConfig, ReplState};
+
+    fn repl_engine(
+        root: &std::path::Path,
+        role: Role,
+        node: &str,
+    ) -> (Arc<Engine>, Arc<ReplState>) {
+        let rcfg = ReplConfig {
+            node_id: node.to_string(),
+            initial_role: Some(role),
+            ack_mode: esuyo_tsdb::AckMode::Local,
+            ..Default::default()
+        };
+        let state = ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+        let _ = state.set_role(role);
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..EngineOptions::default()
+        };
+        let engine = Engine::open_with_options(root, opts).expect("engine");
+        (Arc::new(engine), state)
+    }
+
+    let secret = b"copyfile-f1-secret".to_vec();
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let copy = tempfile::tempdir().expect("copy dir");
+
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    leader
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+        .expect("create on leader");
+    leader
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00','A',1,1)")
+        .expect("insert on leader");
+    let lnode = start_node(
+        Arc::clone(&leader),
+        Arc::clone(&lstate),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".to_string()),
+            follow_addr: None,
+        },
+    )
+    .await
+    .expect("leader node");
+    let laddr = lnode.repl_addr().expect("leader repl addr").to_string();
+
+    let (follower, fstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    fstate
+        .set_leader_addr(Some(laddr.clone()))
+        .expect("leader addr");
+    let fnode = start_node(
+        Arc::clone(&follower),
+        Arc::clone(&fstate),
+        NodeConfig {
+            secret: Some(secret),
+            listen_addr: Some("127.0.0.1:0".to_string()),
+            follow_addr: Some(laddr),
+        },
+    )
+    .await
+    .expect("follower node");
+    let seeded = lstate.applied_seq();
+    assert!(
+        fstate.wait_for_seq(seeded, std::time::Duration::from_secs(20)),
+        "follower did not catch up"
+    );
+
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        copy_dir: Some(copy.path().to_path_buf()),
+        copy_file_max_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let server = start(Arc::clone(&follower), cfg)
+        .await
+        .expect("pg on follower");
+    let client = connect(server.local_addr()).await;
+
+    for sql in [
+        "COPY trades TO 'f-out.csv' WITH (FORMAT csv)",
+        "COPY no_such_table TO 'f-missing.csv'",
+    ] {
+        let err = client
+            .simple_query(sql)
+            .await
+            .expect_err("follower COPY TO must be refused");
+        assert_eq!(db_code(&err), "25006", "{sql}: {}", db_msg(&err));
+    }
+    assert_eq!(
+        std::fs::read_dir(copy.path())
+            .expect("read copy dir")
+            .count(),
+        0,
+        "follower touched its copy dir"
+    );
+
+    server.shutdown().await;
+    fnode.shutdown();
+    lnode.shutdown();
+}
 
 fn db_msg(e: &tokio_postgres::Error) -> String {
     e.as_db_error()
         .map(|d| d.message().to_string())
         .unwrap_or_else(|| e.to_string())
+}
+
+fn db_code(e: &tokio_postgres::Error) -> String {
+    e.as_db_error()
+        .map(|d| d.code().code().to_string())
+        .unwrap_or_default()
 }
 
 async fn refused(client: &Client, sql: &str) -> String {

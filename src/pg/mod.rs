@@ -4531,6 +4531,34 @@ where
         Some(d) => d,
         None => return file_error_response(copy_file::CopyDir::disabled_error()),
     };
+
+    // F1: writing a server-side file is a write on this node, so it must
+    // pass the same gate as COPY FROM (CopyInState -> CopyTxState) BEFORE
+    // any filesystem work. A follower / read-only engine is refused with
+    // 25006 and its copy-dir is never touched — not even by a temp file.
+    if let Err(e) = inner.engine.check_writes_allowed() {
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    if let Err(e) = crate::sql::exec::copy_tx_mode(&inner.engine) {
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
+
+    // F2: COPY TO reads committed state only. While this session holds
+    // staged rows it must fail loudly (0A000, like COPY TO STDOUT) rather
+    // than silently omit them — and it must do so before creating a temp
+    // file or running the query.
+    {
+        let sid = lock_session(session).seq_session_id;
+        if inner.engine.explicit_tx_buffer_nonempty(sid) {
+            return Response::Error(Box::new(err_info(
+                "0A000",
+                crate::sql::explicit_tx::read_own_writes_message(
+                    inner.engine.explicit_tx_table(sid).as_deref(),
+                ),
+            )));
+        }
+    }
+
     let timeout_ms = resolve_statement_timeout(inner, session);
     let arming = arm_query_cancel(client, timeout_ms).await;
     let token = arming.token.clone();
