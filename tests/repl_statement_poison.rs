@@ -155,6 +155,7 @@ fn apply_of_invalid_seal_partition_is_warned_noop() {
                 name: "plain".to_string(),
                 schema,
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("create");

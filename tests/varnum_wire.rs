@@ -307,8 +307,7 @@ async fn tx_abort_after_chunk_leaves_no_var_pair() {
         .await
         .expect("seed");
 
-    // Plain BEGIN/ROLLBACK are documented no-ops here (writes are
-    // applied eagerly); the real transaction is the atomic-COPY TX.
+    // Autocommit COPY: the atomic-COPY TX is the transaction here.
     set_tx_fault(esuyo_tsdb::TX_FAULT_AFTER_CHUNK_LAND);
     let err = copy_in(
         &client,

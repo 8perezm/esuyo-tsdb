@@ -805,7 +805,12 @@ async fn backend_death_mid_transaction_surfaces_error_and_recovers() {
     let deadline = std::time::Instant::now() + Duration::from_secs(12);
     loop {
         if let Ok(v) = try_i64(&client2, "SELECT COUNT(*) FROM tx").await {
-            assert!(v >= 1, "promoted leader lost the pinned write: {v}");
+            // Real transactions: the pinned INSERT was only staged
+            // on the dead leader and never committed, so it dies
+            // with the backend — exactly as a crashed PostgreSQL
+            // backend loses its open transaction. (The old
+            // fake-transaction engine had applied it eagerly.)
+            assert_eq!(v, 0, "uncommitted staged write survived backend death");
             break;
         }
         assert!(
