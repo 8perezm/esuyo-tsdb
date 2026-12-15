@@ -663,6 +663,15 @@ impl Engine {
                 }
             }
         }
+        drop(registry);
+        // Schedule background (re)builds: partitions with a valid
+        // sidecar load it in the builder thread; missing/stale
+        // sidecars rebuild from partition data. Never blocks open.
+        for arc in self.all_indexes() {
+            if let Ok(handle) = self.lookup_table(&arc.def.table) {
+                arc.spawn_build_all(&handle, self.symbol_snapshot());
+            }
+        }
     }
 
     /// Whether an index named `name` (normalized) exists.
@@ -730,6 +739,13 @@ impl Engine {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .insert(def.name.clone(), Arc::clone(&arc));
+        // Background-build derived structures (sidecars / `.gidx`)
+        // per partition; queries scan individual partitions until
+        // theirs is ready. Best-effort: a missing table (inert
+        // definition) simply never schedules.
+        if let Ok(handle) = self.lookup_table(&def.table) {
+            arc.spawn_build_all(&handle, self.symbol_snapshot());
+        }
         Ok(arc)
     }
 
@@ -788,6 +804,65 @@ impl Engine {
                         def.name.clone(),
                         Arc::new(indexes::SecondaryIndex::new(def)),
                     );
+            }
+        }
+    }
+
+    /// Reconcile index definitions on `table` with an ALTER TABLE
+    /// schema change (DROP COLUMN / RENAME COLUMN / ALTER TYPE),
+    /// driven by stable column ids: a dropped column drops every
+    /// index that references it (PostgreSQL semantics), a retyped
+    /// column (`retyped_ids`) likewise drops its indexes, and a
+    /// renamed column rewrites the definition (persisted file via
+    /// `store_index`, which also schedules a background rebuild).
+    /// Idempotent: safe to re-run on WAL replay of the same alter.
+    /// Called from `schema_alter::apply_alter_table_record` before
+    /// the handle swap publishes, on standalone and replicated
+    /// nodes alike, so definition changes travel with the alter
+    /// record on every node.
+    pub(crate) fn adjust_indexes_for_alter(
+        &self,
+        table: &str,
+        old_schema: &mut [crate::types::ColumnDef],
+        final_schema: &[crate::types::ColumnDef],
+        retyped_ids: &[u32],
+    ) {
+        crate::types::normalize_column_ids(old_schema);
+        for arc in self.indexes_for_table(table) {
+            let def = arc.def.clone();
+            let mut new_columns: Vec<String> = Vec::with_capacity(def.columns.len());
+            let mut drop = false;
+            for col_name in &def.columns {
+                let Some(old) = old_schema
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                else {
+                    drop = true;
+                    break;
+                };
+                if retyped_ids.contains(&old.id) {
+                    drop = true;
+                    break;
+                }
+                match final_schema.iter().find(|c| c.id == old.id) {
+                    Some(fin) => new_columns.push(fin.name.clone()),
+                    None => {
+                        drop = true;
+                        break;
+                    }
+                }
+            }
+            if drop {
+                self.remove_index(&def.name);
+            } else if new_columns != def.columns {
+                let mut new_def = def.clone();
+                new_def.columns = new_columns;
+                if let Err(e) = self.store_index(&new_def) {
+                    eprintln!(
+                        "warning: failed to persist altered index {:?}: {e}",
+                        def.name
+                    );
+                }
             }
         }
     }

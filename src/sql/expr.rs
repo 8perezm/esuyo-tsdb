@@ -3111,6 +3111,7 @@ pub fn apply_function_scalar(
         | "pg_total_relation_size"
         | "pg_relation_size"
         | "pg_table_size"
+        | "pg_indexes_size"
         | "pg_tablespace_size" => Ok(Value::Long(8192)),
         "pg_size_pretty" => {
             let x = args.first().copied().unwrap_or(ScalarRef::Null);

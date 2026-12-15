@@ -68,6 +68,59 @@ fn count(engine: &Engine, table: &str) -> i64 {
     }
 }
 
+/// EXPLAIN text of `sql` (a SELECT) joined into one string.
+fn explain_text(engine: &Engine, sql: &str) -> String {
+    text_rows(engine, sql)
+        .iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Poll EXPLAIN until the background build for `idx` reports ready
+/// (the probe SELECT must be boundable by the index).
+fn wait_index_ready(engine: &Engine, probe_sql: &str, idx: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        // Execute the probe too: actual queries are what schedule
+        // lazy background builds for partitions created after the
+        // index (EXPLAIN alone must not mutate anything).
+        let _ = engine.execute(probe_sql);
+        let plan = explain_text(engine, &format!("EXPLAIN {probe_sql}"));
+        if plan.contains(&format!("Index Scan using {idx}")) && plan.contains("(ready)") {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "index {idx} never became ready; last plan:\n{plan}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Find a file whose name ends with `suffix` anywhere under `dir`.
+fn find_file(dir: &std::path::Path, suffix: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(suffix))
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Differential model: indexed queries must equal brute-force scans.
 // ---------------------------------------------------------------------------
@@ -418,6 +471,24 @@ fn clustered_table_indexes_and_latest_on_stay_correct() {
             ),
             vec![vec![l(1)]]
         );
+        // ts range + indexed equality on the clustered (parted)
+        // table: the secondary index bounds candidates and the ts
+        // window intersects them.
+        wait_index_ready(engine, "SELECT sym FROM c WHERE acct = 10", "idx_c_acct");
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT sym, px FROM c WHERE ts >= '2026-01-01 00:00:02' AND acct = 10 ORDER BY px"
+            ),
+            vec![vec![t("AAA"), Value::Float(150.0)]]
+        );
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT sym, px FROM c WHERE ts < '2026-01-02 00:00:00' AND acct = 10 ORDER BY px"
+            ),
+            vec![vec![t("AAA"), Value::Float(100.0)]]
+        );
     });
 }
 
@@ -652,20 +723,82 @@ fn rename_table_keeps_indexes_working() {
 }
 
 #[test]
-fn drop_column_leaves_index_inert_not_wrong() {
+fn drop_column_drops_dependent_index() {
     both_backends(|engine| {
         ok(engine, "CREATE TABLE t (a LONG, b LONG)");
         ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
         ok(engine, "INSERT INTO t VALUES (1, 10)");
         ok(engine, "ALTER TABLE t DROP COLUMN a");
-        // Documented limitation: the definition is inert (its column
-        // is gone), so enforcement stops instead of corrupting results.
+        // The dependent index definition is dropped with the column
+        // (catalog + registry + persisted file agree), so the name
+        // is free again and enforcement on `a` stops.
+        let names = text_rows(
+            engine,
+            "SELECT indexname FROM pg_indexes WHERE tablename = 't'",
+        );
+        assert!(names.is_empty(), "index survived DROP COLUMN: {names:?}");
         ok(engine, "INSERT INTO t VALUES (20)");
         assert_eq!(
             value_rows(engine, "SELECT b FROM t WHERE b = 10"),
             vec![vec![l(10)]]
         );
-        ok(engine, "DROP INDEX uq_t_a");
+        ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (b)");
+        let _ = unique_err(engine, "INSERT INTO t VALUES (10)");
+    });
+}
+
+#[test]
+fn alter_rename_and_retype_column_indexes() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (a LONG, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        ok(engine, "INSERT INTO t VALUES (1, 10), (2, 20)");
+        // RENAME COLUMN rewrites the definition in place.
+        ok(engine, "ALTER TABLE t RENAME COLUMN a TO x");
+        let defs = text_rows(
+            engine,
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'uq_t_a'",
+        );
+        assert_eq!(defs.len(), 1, "renamed index missing: {defs:?}");
+        assert!(
+            defs[0][0].as_deref().unwrap_or("").contains("\"x\""),
+            "indexdef after rename: {defs:?}"
+        );
+        let _ = unique_err(engine, "INSERT INTO t VALUES (1, 99)");
+        wait_index_ready(engine, "SELECT v FROM t WHERE x = 2", "uq_t_a");
+        assert_eq!(
+            value_rows(engine, "SELECT v FROM t WHERE x = 2"),
+            vec![vec![l(20)]]
+        );
+        // ALTER TYPE (retype) drops the dependent index.
+        ok(engine, "ALTER TABLE t ALTER COLUMN x TYPE DOUBLE");
+        let names = text_rows(
+            engine,
+            "SELECT indexname FROM pg_indexes WHERE tablename = 't'",
+        );
+        assert!(names.is_empty(), "retyped index survived: {names:?}");
+        ok(engine, "INSERT INTO t VALUES (1.0, 99)");
+        assert_eq!(count(engine, "t"), 3);
+    });
+}
+
+#[test]
+fn truncate_keeps_indexes_consistent() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (a LONG, v LONG)");
+        ok(engine, "INSERT INTO t VALUES (1, 10), (2, 20)");
+        ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        wait_index_ready(engine, "SELECT v FROM t WHERE a = 1", "uq_t_a");
+        ok(engine, "TRUNCATE TABLE t");
+        assert_eq!(count(engine, "t"), 0);
+        // Pre-truncate keys are free again; new keys still enforce.
+        ok(engine, "INSERT INTO t VALUES (1, 11)");
+        let _ = unique_err(engine, "INSERT INTO t VALUES (1, 12)");
+        wait_index_ready(engine, "SELECT v FROM t WHERE a = 1", "uq_t_a");
+        assert_eq!(
+            value_rows(engine, "SELECT v FROM t WHERE a = 1"),
+            vec![vec![l(11)]]
+        );
     });
 }
 
@@ -711,6 +844,43 @@ fn catalog_rows_for_secondary_indexes() {
             "SELECT relname, relkind FROM pg_class WHERE relname = 'idx_t_a'",
         );
         assert_eq!(kinds, vec![vec![Some("idx_t_a".into()), Some("i".into())]]);
+        // pg_stat_user_indexes + size functions once the index has
+        // served seeks. 100 rows so a point seek passes the ≤10%
+        // selectivity gate that guards real seeks.
+        let mut bulk = String::from("INSERT INTO t VALUES ");
+        for i in 1..=100i64 {
+            if i > 1 {
+                bulk.push_str(", ");
+            }
+            bulk.push_str(&format!("({i}, {})", i * 10));
+        }
+        ok(engine, &bulk);
+        wait_index_ready(engine, "SELECT b FROM t WHERE a = 1", "idx_t_a");
+        let _ = value_rows(engine, "SELECT b FROM t WHERE a = 1");
+        let _ = value_rows(engine, "SELECT b FROM t WHERE a = 2");
+        let scans = value_rows(
+            engine,
+            "SELECT idx_scan, idx_tup_read FROM pg_stat_user_indexes \
+             WHERE indexrelname = 'idx_t_a'",
+        );
+        assert_eq!(scans.len(), 1, "pg_stat_user_indexes rows: {scans:?}");
+        match (&scans[0][0], &scans[0][1]) {
+            (Value::Long(s), Value::Long(r)) => {
+                assert!(*s >= 1, "idx_scan should count seeks: {scans:?}");
+                assert!(*r >= 1, "idx_tup_read should count candidates: {scans:?}");
+            }
+            other => panic!("unexpected stat row {other:?}"),
+        }
+        let rel_size = value_rows(engine, "SELECT pg_relation_size('idx_t_a')");
+        match &rel_size[0][0] {
+            Value::Long(n) => assert!(*n >= 0, "negative relation size"),
+            other => panic!("pg_relation_size not Long: {other:?}"),
+        }
+        let idx_bytes = value_rows(engine, "SELECT pg_indexes_size('t')");
+        match &idx_bytes[0][0] {
+            Value::Long(n) => assert!(*n >= 0, "negative indexes size"),
+            other => panic!("pg_indexes_size not Long: {other:?}"),
+        }
     });
 }
 
@@ -719,18 +889,25 @@ fn explain_text_shows_index_scan() {
     both_backends(|engine| {
         ok(engine, "CREATE TABLE t (a LONG, v LONG)");
         ok(engine, "INSERT INTO t VALUES (1, 10), (2, 20)");
-        let plan = |sql: &str| {
-            text_rows(engine, sql)
-                .iter()
-                .map(|r| r[0].clone().unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let plan = |sql: &str| explain_text(engine, sql);
         let before = plan("EXPLAIN SELECT v FROM t WHERE a = 1");
         assert!(!before.contains("Index Scan"), "no index yet:\n{before}");
         ok(engine, "CREATE INDEX idx_t_a ON t (a)");
+        // Background build: immediately after CREATE the plan must
+        // not claim a scan it cannot do yet — it says building
+        // (or, if the tiny build already finished, ready).
+        let during = plan("EXPLAIN SELECT v FROM t WHERE a = 1");
+        assert!(
+            during.contains("(ready)") || during.contains("building"),
+            "plan must state readiness:\n{during}"
+        );
+        wait_index_ready(engine, "SELECT v FROM t WHERE a = 1", "idx_t_a");
         let after = plan("EXPLAIN SELECT v FROM t WHERE a = 1");
         assert!(after.contains("Index Scan using idx_t_a"), "plan:\n{after}");
+        // JSON form carries the index node too.
+        let json = plan("EXPLAIN (FORMAT JSON) SELECT v FROM t WHERE a = 1");
+        assert!(json.contains("Index Scan"), "json plan node:\n{json}");
+        assert!(json.contains("idx_t_a"), "json index name:\n{json}");
         let unfiltered = plan("EXPLAIN SELECT v FROM t");
         assert!(
             !unfiltered.contains("Index Scan"),
@@ -781,6 +958,67 @@ fn indexes_and_unique_enforcement_survive_restart() {
         ok(&engine, "INSERT INTO t VALUES (1, 100)");
         assert_eq!(count(&engine, "t"), 3);
     }
+}
+
+#[test]
+fn sidecar_persists_and_corruption_rebuilds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut expected: Vec<Vec<Value>> = Vec::new();
+    {
+        let engine = Engine::open(dir.path()).expect("open 1");
+        ok(&engine, "CREATE TABLE t (a LONG, v LONG)");
+        let mut sql = String::from("INSERT INTO t VALUES ");
+        for i in 0..2000i64 {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!("({i}, {})", i * 10));
+            expected.push(vec![l(i), l(i * 10)]);
+        }
+        ok(&engine, &sql);
+        ok(&engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        wait_index_ready(&engine, "SELECT v FROM t WHERE a = 7", "uq_t_a");
+        // The background build persisted a sidecar next to the data.
+        let sidecar =
+            find_file(dir.path(), "uq_t_a.sidx").expect("sidecar written by background build");
+        assert!(
+            std::fs::metadata(&sidecar).expect("sidecar meta").len() > 44,
+            "sidecar too small: {sidecar:?}"
+        );
+    }
+    {
+        // Restart: ready again from the sidecar without a query
+        // having to rebuild (correctness spot-checks included).
+        let engine = Engine::open(dir.path()).expect("open 2");
+        wait_index_ready(&engine, "SELECT v FROM t WHERE a = 7", "uq_t_a");
+        assert_eq!(
+            value_rows(
+                &engine,
+                "SELECT a, v FROM t WHERE a IN (7, 1999) ORDER BY a"
+            ),
+            vec![vec![l(7), l(70)], vec![l(1999), l(19990)]]
+        );
+        let size = value_rows(&engine, "SELECT pg_relation_size('uq_t_a')");
+        match &size[0][0] {
+            Value::Long(n) => assert!(*n > 44, "sidecar bytes reported: {n}"),
+            other => panic!("pg_relation_size not Long: {other:?}"),
+        }
+    }
+    // Corrupt every sidecar byte stream; a reopen must detect the
+    // checksum mismatch and rebuild — never trust.
+    let sidecar = find_file(dir.path(), "uq_t_a.sidx").expect("sidecar still there");
+    std::fs::write(&sidecar, b"garbage-garbage").expect("corrupt sidecar");
+    {
+        let engine = Engine::open(dir.path()).expect("open 3");
+        wait_index_ready(&engine, "SELECT v FROM t WHERE a = 7", "uq_t_a");
+        assert_eq!(
+            value_rows(&engine, "SELECT v FROM t WHERE a = 7"),
+            vec![vec![l(70)]]
+        );
+        let _ = unique_err(&engine, "INSERT INTO t VALUES (7, 999)");
+        assert_eq!(count(&engine, "t"), 2000);
+    }
+    assert_eq!(expected.len(), 2000);
 }
 
 // ---------------------------------------------------------------------------
@@ -951,6 +1189,97 @@ mod server_tests {
         assert_eq!(count(&engine, "t"), 2);
 
         drop(client);
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn snapshot_carries_index_definitions() {
+        // A follower catching up by snapshot (having missed the WAL
+        // DDL) must receive the index definition in the snapshot
+        // payload tree: `.indexes/<name>.sql` rides the same
+        // tree-walk as table data.
+        let base = tempfile::tempdir().expect("tempdir");
+        let leader_root = base.path().join("leader");
+        let snap_dir = base.path().join("snap");
+        let (leader, lstate) = repl_engine(&leader_root, Role::Leader, "snap-leader");
+        ok(&leader, "CREATE TABLE t (a LONG, v LONG)");
+        ok(&leader, "INSERT INTO t VALUES (1, 10), (2, 20)");
+        ok(&leader, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        let _manifest = esuyo_tsdb::repl::snapshot::create_snapshot(&leader, &lstate, &snap_dir)
+            .expect("create snapshot");
+        let def_file = find_file(&snap_dir, "uq_t_a.sql")
+            .expect("index definition file inside snapshot payload");
+        let text = std::fs::read_to_string(&def_file).expect("read snapshotted def");
+        assert!(text.contains("uq_t_a"), "snapshotted def: {text}");
+        // And the manifest lists it (install verifies per-file
+        // lengths/CRCs from this list).
+        let manifest_text =
+            std::fs::read_to_string(snap_dir.join("snapshot.manifest")).expect("manifest");
+        assert!(
+            manifest_text.contains("uq_t_a"),
+            "manifest must list the index definition file"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_writers_exactly_one_wins_unique_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("open"));
+        ok(&engine, "CREATE TABLE t (a LONG, v LONG)");
+        ok(&engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        let server = pg_start(Arc::clone(&engine), pg_config(None))
+            .await
+            .expect("pg start");
+        let port = server.local_addr().port();
+
+        // 4 racing single-statement inserts of the same key (the
+        // test server caps connections at 5): exactly one lands;
+        // the rest get 23505.
+        let mut joins = Vec::new();
+        for v in 0..4 {
+            joins.push(tokio::spawn(async move {
+                let client = connect(port).await;
+                client
+                    .simple_query(&format!("INSERT INTO t VALUES (42, {v})"))
+                    .await
+                    .map_err(|e| db_code(&e))
+            }));
+        }
+        let mut wins = 0usize;
+        for j in joins {
+            match j.await.expect("join") {
+                Ok(_) => wins += 1,
+                Err(code) => assert_eq!(code.as_deref(), Some("23505"), "loser error: {code:?}"),
+            }
+        }
+        assert_eq!(wins, 1, "exactly one racing insert may win");
+        assert_eq!(count(&engine, "t"), 1);
+
+        // Two explicit transactions racing the same key: exactly
+        // one commit succeeds; the loser surfaces 23505 (at INSERT
+        // or COMMIT depending on staging) and nothing extra lands.
+        let c1 = connect(port).await;
+        let c2 = connect(port).await;
+        c1.simple_query("BEGIN").await.expect("begin 1");
+        c2.simple_query("BEGIN").await.expect("begin 2");
+        let r1 = c1.simple_query("INSERT INTO t VALUES (77, 1)").await;
+        let r2 = c2.simple_query("INSERT INTO t VALUES (77, 2)").await;
+        let ok1 = r1.is_ok() && c1.simple_query("COMMIT").await.is_ok();
+        let ok2 = r2.is_ok() && c2.simple_query("COMMIT").await.is_ok();
+        assert_ne!(
+            ok1, ok2,
+            "exactly one racing tx may commit (r1={r1:?} r2={r2:?})"
+        );
+        let _ = c1.simple_query("ROLLBACK").await;
+        let _ = c2.simple_query("ROLLBACK").await;
+        assert_eq!(
+            value_rows(&engine, "SELECT COUNT(*) FROM t WHERE a = 77"),
+            vec![vec![l(1)]],
+            "racing txs landed both rows"
+        );
+
+        drop(c1);
+        drop(c2);
         server.shutdown().await;
     }
 

@@ -21,6 +21,7 @@ use super::value::SqlType;
 struct Node {
     node_type: String,
     relation: Option<String>,
+    index_name: Option<String>,
     alias: Option<String>,
     join_type: Option<String>,
     plan_rows: Option<usize>,
@@ -205,6 +206,54 @@ fn select_node(engine: &crate::Engine, sel: &SelectPlan) -> Node {
     if let Some(w) = &sel.where_expr {
         child.filter = Some(expr_label(w, 3));
     }
+    // Index node (legacy single-table plans): the first usable
+    // registered index names the access path. Ready indexes flip
+    // the node to "Index Scan"; still-building indexes keep the
+    // honest "Seq Scan" node type but carry the Index Name, mirroring
+    // the text plan's "(index … building)" line.
+    if sel.source.is_none() {
+        if let Some(table) = &sel.table {
+            fn conjuncts_of(e: &Expr, out: &mut Vec<Expr>) {
+                match e {
+                    Expr::Binary {
+                        op: super::expr::BinaryOp::And,
+                        left,
+                        right,
+                        ..
+                    } => {
+                        conjuncts_of(left, out);
+                        conjuncts_of(right, out);
+                    }
+                    other => out.push(other.clone()),
+                }
+            }
+            let mut conjuncts: Vec<Expr> = Vec::new();
+            if let Some(w) = &sel.where_expr {
+                conjuncts_of(w, &mut conjuncts);
+            }
+            if !conjuncts.is_empty() {
+                let dict = engine.symbol_snapshot();
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as i64);
+                for index in engine.indexes_for_table(table) {
+                    if super::indexes::def_usable_for_explain(
+                        &index.def,
+                        &sel.schema,
+                        &conjuncts,
+                        &dict,
+                        now_ns,
+                    ) {
+                        child.index_name = Some(index.def.name.clone());
+                        if engine.lookup_table(table).is_ok_and(|h| index.is_ready(&h)) {
+                            child.node_type = "Index Scan".to_string();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
     root.children.push(child);
 
     // Decorators wrap the node built so far, mirroring the textual plan.
@@ -375,6 +424,11 @@ fn node_json(node: &Node, indent: usize) -> String {
         "Relation Name",
         node.relation.as_deref(),
     ));
+    fields.push_str(&option_str(
+        &child_pad,
+        "Index Name",
+        node.index_name.as_deref(),
+    ));
     fields.push_str(&option_str(&child_pad, "Alias", node.alias.as_deref()));
     fields.push_str(&option_str(
         &child_pad,
@@ -441,7 +495,7 @@ pub fn build(
         // totals to the root and to base-table scan nodes (where the work
         // happens) rather than fabricate per-node numbers.
         fn stamp(node: &mut Node, rows: usize, elapsed_ms: f64, is_root: bool) {
-            if node.node_type == "Seq Scan" || is_root {
+            if node.node_type == "Seq Scan" || node.node_type == "Index Scan" || is_root {
                 node.actual_rows = Some(rows);
                 node.actual_time_ms = Some(elapsed_ms);
             }

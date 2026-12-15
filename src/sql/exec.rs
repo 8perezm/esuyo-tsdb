@@ -5962,6 +5962,11 @@ fn enforce_unique_update(
     def: &super::indexes::IndexDef,
     pairs: &[(Vec<Value>, Vec<Value>)],
 ) -> Result<()> {
+    // Index-accelerated path when built (see indexes.rs); the
+    // scan-based multiset check below is the not-ready fallback.
+    if let Some(result) = super::indexes::update_unique_via_index(engine, handle, def, pairs) {
+        return result;
+    }
     let rows = super::keyed::scan_rows(engine, handle.name(), &def.columns)?;
     let proj: Vec<usize> = (0..def.columns.len()).collect();
     let mut counts: std::collections::HashMap<Vec<u8>, usize> =
@@ -8159,7 +8164,15 @@ fn explain_index_line(
     for index in engine.indexes_for_table(table) {
         if super::indexes::def_usable_for_explain(&index.def, &sel.schema, &conjuncts, dict, now_ns)
         {
-            return Some(format!("Index Scan using {} on {}", index.def.name, table));
+            // Readiness is part of the plan text: while a
+            // background build is running the planner scans, and
+            // the plan says so instead of claiming an index scan.
+            let ready = engine.lookup_table(table).is_ok_and(|h| index.is_ready(&h));
+            return Some(if ready {
+                format!("Index Scan using {} on {} (ready)", index.def.name, table)
+            } else {
+                format!("Seq Scan on {table} (index {} building)", index.def.name)
+            });
         }
     }
     None
@@ -8238,8 +8251,10 @@ fn execute_create_index(
         let rec = engine.log_and_apply_batch_locked(vec![record])?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
+        // `store_index` schedules the background build (sidecar /
+        // `.gidx` per partition); the table stays readable and
+        // writable while it runs.
         engine.store_index(def)?;
-        build_index_artifacts(&handle, def);
     }
     Ok(tag())
 }
@@ -8303,45 +8318,6 @@ fn execute_drop_index(
         tag: "DROP INDEX".to_string(),
         rows_affected: 0,
     })
-}
-
-/// Eager derived-structure build for a freshly stored standalone
-/// index: single-column SYMBOL indexes build+persist `.gidx` for
-/// every existing partition (disk) or the mem grouped cache, so
-/// the first post-CREATE query seeks immediately. All other
-/// indexes arm their lazy per-partition caches on first use.
-/// Best-effort: any failure leaves lazy builds to the query path.
-fn build_index_artifacts(handle: &TableHandle, def: &super::indexes::IndexDef) {
-    if def.columns.len() != 1 {
-        return;
-    }
-    let schema = handle.schema();
-    let Some(col_idx) = schema
-        .iter()
-        .position(|c| c.name.eq_ignore_ascii_case(&def.columns[0]))
-    else {
-        return;
-    };
-    if schema[col_idx].ty != ColumnType::Symbol {
-        return;
-    }
-    if handle.is_in_memory() {
-        if let Some(guard) = handle.mem_guard() {
-            for (date, cols) in guard.iter() {
-                if let Some(col) = cols.get(col_idx) {
-                    if let ColumnSlice::Symbol(v) = col.as_slice() {
-                        let _ = handle.mem_group_index(*date, col_idx, v);
-                    }
-                }
-            }
-        }
-    } else if let Ok(dates) = handle.list_dates() {
-        for date in dates {
-            if let Ok(snap) = handle.disk_snapshot(date) {
-                let _ = snap.partition.group_index(&schema[col_idx].name);
-            }
-        }
-    }
 }
 
 /// Evaluate a literal-only boolean expression (all columns already
@@ -9616,9 +9592,24 @@ pub(crate) fn append_partitioned(
                     return Err(super::indexes::unique_violation_index(def));
                 }
             }
-            let existing = super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
-            if seen.intersection(&existing).next().is_some() {
-                return Err(super::indexes::unique_violation_index(def));
+            // Index-accelerated membership (O(batch log n)) when the
+            // index is built; scan fallback while it builds. Runs
+            // under the delete+commit guards taken above, so check
+            // + append are atomic w.r.t. other writers here.
+            let ordered_keys: Vec<Vec<u8>> = proposed_rows
+                .iter()
+                .filter_map(|r| super::indexes::ordered_key_of(r, &idxs))
+                .collect();
+            match super::indexes::index_contains_any(engine, handle, def, &ordered_keys) {
+                Some(true) => return Err(super::indexes::unique_violation_index(def)),
+                Some(false) => {}
+                None => {
+                    let existing =
+                        super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
+                    if seen.intersection(&existing).next().is_some() {
+                        return Err(super::indexes::unique_violation_index(def));
+                    }
+                }
             }
         }
     }
@@ -10158,6 +10149,10 @@ pub(crate) struct CopyTxState {
     /// duplicates against committed data fail at commit.
     unique_defs: Vec<super::indexes::IndexDef>,
     unique_seen: Vec<std::collections::HashSet<Vec<u8>>>,
+    /// Order-encoded landed keys (parallel to `unique_seen`) for
+    /// the index-accelerated commit check; empty per def until the
+    /// first `land` accumulates.
+    unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>>,
     /// Standalone-mode live-row retention for the commit tick (no WAL
     /// to re-read rows from). Unused in WAL modes.
     #[cfg(feature = "server")]
@@ -10289,6 +10284,8 @@ impl CopyTxState {
             .collect();
         let unique_seen: Vec<std::collections::HashSet<Vec<u8>>> =
             vec![std::collections::HashSet::new(); unique_defs.len()];
+        let unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>> =
+            vec![std::collections::HashSet::new(); unique_defs.len()];
         let state = CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
@@ -10302,6 +10299,7 @@ impl CopyTxState {
             landed_rows: 0,
             unique_defs,
             unique_seen,
+            unique_seen_ordered,
             #[cfg(feature = "server")]
             live_retention: LiveCopyRetention::default(),
         };
@@ -10463,7 +10461,7 @@ impl CopyTxState {
             let symbols = engine.symbol_snapshot();
             for (_, columns) in &partitions {
                 let rows = super::keyed::column_data_rows(schema, columns, &symbols)?;
-                for (def, seen) in self.unique_defs.iter().zip(self.unique_seen.iter_mut()) {
+                for (di, def) in self.unique_defs.iter().enumerate() {
                     let Some(idxs) = def.column_indexes(schema) else {
                         continue;
                     };
@@ -10471,8 +10469,11 @@ impl CopyTxState {
                         if super::indexes::has_null_component(row, &idxs) {
                             continue;
                         }
-                        if !seen.insert(super::keyed::encode_key(row, &idxs)) {
+                        if !self.unique_seen[di].insert(super::keyed::encode_key(row, &idxs)) {
                             return Err(super::indexes::unique_violation_index(def));
+                        }
+                        if let Some(k) = super::indexes::ordered_key_of(row, &idxs) {
+                            self.unique_seen_ordered[di].insert(k);
                         }
                     }
                 }
@@ -10997,9 +10998,20 @@ impl CopyTxState {
             return Ok(());
         }
         let schema = handle.schema();
-        for (def, seen) in self.unique_defs.iter().zip(self.unique_seen.iter()) {
+        for (di, def) in self.unique_defs.iter().enumerate() {
+            let seen = &self.unique_seen[di];
             if seen.is_empty() || def.column_indexes(schema).is_none() {
                 continue;
+            }
+            // Index-accelerated membership when built (commit runs
+            // under the table's commit guard at both call sites, so
+            // check + publish are atomic w.r.t. other writers);
+            // scan fallback while building.
+            let ordered: Vec<Vec<u8>> = self.unique_seen_ordered[di].iter().cloned().collect();
+            match super::indexes::index_contains_any(engine, handle, def, &ordered) {
+                Some(true) => return Err(super::indexes::unique_violation_index(def)),
+                Some(false) => continue,
+                None => {}
             }
             let existing = super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
             if seen.intersection(&existing).next().is_some() {
@@ -14921,6 +14933,32 @@ fn attr_selection(
                     SourceSelection::Positions(positions),
                     selection_enforced_mask(conjuncts, designated, dict, now_ns, ts_exact, None),
                 );
+            }
+        }
+        // Secondary index + ts range: when a registered index can
+        // bound the non-ts conjuncts, prefer its candidates and
+        // intersect with the ts window (cheaper than scanning the
+        // whole ts window when the indexed predicate is selective;
+        // correctness never depends on it — the mask stays
+        // all-false and WHERE is re-evaluated over candidates).
+        if !tail_nonempty && (pruning.lo.is_some() || pruning.hi.is_some()) {
+            if let Some(engine) = engine {
+                if let Some(positions) = super::indexes::secondary_positions(
+                    engine, handle, date, schema, source, conjuncts, dict, now_ns,
+                ) {
+                    let positions: Vec<u32> = match ts_slice {
+                        Some(ts) => positions
+                            .into_iter()
+                            .filter(|&p| {
+                                let t = ts[p as usize];
+                                pruning.lo.is_none_or(|v| t >= v)
+                                    && pruning.hi.is_none_or(|v| t <= v)
+                            })
+                            .collect(),
+                        None => positions,
+                    };
+                    return (SourceSelection::Positions(positions), no_mask());
+                }
             }
         }
         // Timestamp-window-only probe over a fully sealed body.

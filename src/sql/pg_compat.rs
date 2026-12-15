@@ -11,6 +11,7 @@
 //! shape of the parsed statement.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use sqlparser::ast as sast;
 
@@ -2772,6 +2773,129 @@ fn interval_extract_expr(field: &str, ns: i64) -> Option<sast::Expr> {
     })
 }
 
+/// Literal string / numeric-oid argument of a size-function call
+/// (unwrapping `'x'::regclass` casts). Numeric arguments come back
+/// prefixed `\0oid:` so the caller can resolve synthetic oids.
+fn size_arg_literal(expr: &sast::Expr) -> Option<String> {
+    match expr {
+        sast::Expr::Value(v) => match &v.value {
+            sast::Value::SingleQuotedString(s) | sast::Value::DoubleQuotedString(s) => {
+                Some(s.clone())
+            }
+            sast::Value::Number(n, _) => Some(format!("\0oid:{n}")),
+            _ => None,
+        },
+        sast::Expr::Cast { expr, .. } => size_arg_literal(expr),
+        _ => None,
+    }
+}
+
+/// Total bytes of every file under a partition directory tree.
+fn dir_tree_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => stack.push(path),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// Bytes of `handle`'s on-disk partition data (0 for mem tables).
+fn table_dir_bytes(handle: &super::catalog::TableHandle) -> u64 {
+    if handle.is_in_memory() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(dates) = handle.list_dates() {
+        for date in dates {
+            if let Ok(snap) = handle.disk_snapshot(date) {
+                total += dir_tree_bytes(snap.partition.path());
+            }
+        }
+    }
+    total
+}
+
+/// Measured byte count for a `pg_*_size('<name-or-oid>')` literal
+/// call, or `None` to keep the scalar-stub fallback.
+fn pg_size_literal(engine: &crate::Engine, fname: &str, arg: &sast::Expr) -> Option<u64> {
+    let raw = size_arg_literal(arg)?;
+    // Resolve the argument to (index arc, table handle) — exactly
+    // one of them where the name/oid is known.
+    let (index_arc, table_handle) = if let Some(oid_s) = raw.strip_prefix("\0oid:") {
+        let oid: i64 = oid_s.parse().ok()?;
+        if (600_000..600_000 + engine.all_indexes().len() as i64).contains(&oid) {
+            let arc = engine
+                .all_indexes()
+                .into_iter()
+                .nth((oid - 600_000) as usize)?;
+            let handle = engine.lookup_table(&arc.def.table).ok()?;
+            (Some(arc), Some(handle))
+        } else {
+            return None;
+        }
+    } else {
+        let name = raw.rsplit('.').next().unwrap_or(&raw);
+        match engine
+            .all_indexes()
+            .into_iter()
+            .find(|i| i.def.name.eq_ignore_ascii_case(name))
+        {
+            Some(arc) => {
+                let handle = engine.lookup_table(&arc.def.table).ok()?;
+                (Some(arc), Some(handle))
+            }
+            None => match engine.lookup_table(name) {
+                Ok(handle) => (None, Some(handle)),
+                Err(_) => return None,
+            },
+        }
+    };
+    let index_bytes = |arc: &Arc<super::indexes::SecondaryIndex>,
+                       h: &super::catalog::TableHandle| { arc.disk_bytes(h) };
+    match fname {
+        "pg_relation_size" => match (&index_arc, &table_handle) {
+            (Some(arc), Some(h)) => Some(index_bytes(arc, h)),
+            (None, Some(h)) => Some(table_dir_bytes(h)),
+            _ => None,
+        },
+        "pg_table_size" => match (&index_arc, &table_handle) {
+            (None, Some(h)) => Some(table_dir_bytes(h)),
+            _ => None,
+        },
+        "pg_indexes_size" => {
+            let h = table_handle?;
+            let mut total = 0u64;
+            for arc in engine.indexes_for_table(h.name()) {
+                total += index_bytes(&arc, &h);
+            }
+            Some(total)
+        }
+        "pg_total_relation_size" => match (&index_arc, &table_handle) {
+            (Some(arc), Some(h)) => Some(index_bytes(arc, h)),
+            (None, Some(h)) => {
+                let mut total = table_dir_bytes(h);
+                for arc in engine.indexes_for_table(h.name()) {
+                    total += index_bytes(&arc, h);
+                }
+                Some(total)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn rewrite_expr(
     engine: &crate::Engine,
     expr: &mut sast::Expr,
@@ -2798,6 +2922,39 @@ fn rewrite_expr(
                 };
                 *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
                 return;
+            }
+        }
+    }
+    // Size functions with a literal relation argument fold to the
+    // measured byte count at rewrite time (the scalar stubs in
+    // `expr.rs` have no engine access and return a placeholder):
+    // `pg_relation_size('<index>')` reports the index sidecar /
+    // `.gidx` bytes, `pg_indexes_size('<table>')` the sum over the
+    // table's indexes, table forms report partition-directory
+    // bytes. Non-literal arguments keep the stub behavior.
+    if let sast::Expr::Function(f) = expr {
+        let fname = f
+            .name
+            .0
+            .last()
+            .map(|p| match p {
+                sast::ObjectNamePart::Identifier(i) => i.value.to_ascii_lowercase(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        if matches!(
+            fname.as_str(),
+            "pg_relation_size" | "pg_table_size" | "pg_indexes_size" | "pg_total_relation_size"
+        ) {
+            let first_arg = match &f.args {
+                sast::FunctionArguments::List(list) => list.args.first(),
+                _ => None,
+            };
+            if let Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(arg))) = first_arg {
+                if let Some(bytes) = pg_size_literal(engine, &fname, arg) {
+                    *expr = sast::Expr::Value(sast::Value::Number(bytes.to_string(), false).into());
+                    return;
+                }
             }
         }
     }
@@ -5628,6 +5785,9 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Internal: key-ordinal rows backing LATERAL unnest(indkey/conkey)
     // reflection queries (appended last so all other oids stay stable).
     "_key_columns",
+    // Secondary-index statistics (appended after `_key_columns` so
+    // every oid above stays stable).
+    "pg_stat_user_indexes",
 ];
 
 /// Whether `name` is a virtual catalog/view relation (legacy list or
@@ -6285,6 +6445,16 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("autovacuum_count", long),
             ("analyze_count", long),
             ("autoanalyze_count", long),
+        ]),
+        "pg_stat_user_indexes" => s(&[
+            ("relid", long),
+            ("indexrelid", long),
+            ("schemaname", text),
+            ("relname", text),
+            ("indexrelname", text),
+            ("idx_scan", long),
+            ("idx_tup_read", long),
+            ("idx_tup_fetch", long),
         ]),
         "pg_stat_statements" => s(&[
             ("userid", long),
@@ -8272,6 +8442,34 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 col("indexdef", ColumnType::Symbol),
             ],
             pg_indexes_rows,
+        ));
+    }
+
+    // --- pg_stat_user_indexes -------------------------------------------
+    // One row per secondary CREATE INDEX: cumulative seek counts
+    // served by the entry-cache path (grouped-symbol `.gidx` seeks
+    // are not counted here — no per-index counter exists on that
+    // path — so those rows read 0 until a seek goes through the
+    // secondary cache).
+    {
+        let mut stat_rows: Vec<Vec<Value>> = Vec::new();
+        for (pos, index) in sec_indexes.iter().enumerate() {
+            let (idx_scan, idx_tup_read) = index.stats();
+            stat_rows.push(vec![
+                lng(table_oid(engine, &index.def.table)),
+                lng(sec_oid_of(pos)),
+                txt("public"),
+                txt(&index.def.table),
+                txt(&index.def.name),
+                lng(idx_scan as i64),
+                lng(idx_tup_read as i64),
+                nul(), // idx_tup_fetch: heap fetches not tracked separately
+            ]);
+        }
+        defs.push((
+            "pg_stat_user_indexes".into(),
+            compat_view_schema("pg_stat_user_indexes").expect("schema"),
+            stat_rows,
         ));
     }
 

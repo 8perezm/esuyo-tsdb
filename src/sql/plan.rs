@@ -2923,6 +2923,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "pg_postmaster_start_time"
             | "pg_relation_is_publishable"
             | "pg_relation_size"
+            | "pg_indexes_size"
             | "pg_size_pretty"
             | "pg_sleep"
             | "pg_statistics_obj_is_visible"
@@ -14327,6 +14328,7 @@ impl<'a> ExprPlanner<'a> {
             | "pg_total_relation_size"
             | "pg_relation_size"
             | "pg_table_size"
+            | "pg_indexes_size"
             | "pg_tablespace_size"
             | "pg_database_size_pretty" => {
                 // pg_relation_size also has a (relid, fork) form.
