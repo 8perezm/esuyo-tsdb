@@ -92,7 +92,7 @@ impl JsonAggState {
             }
             let key_ty = self.key_ty;
             let text = if key_ty == SqlType::Json || key_ty == SqlType::Jsonb {
-                sql_to_json(key_value, key_ty, true)?
+                sql_to_json(key_value, key_ty, true, key_ty == SqlType::Jsonb)?
             } else {
                 key_value.to_text().unwrap_or_default()
             };
@@ -112,12 +112,9 @@ impl JsonAggState {
         // text is escaped into a JSON string, exactly like PostgreSQL.
         let fragment = sql_to_json(
             value,
-            if canonical {
-                SqlType::Jsonb
-            } else {
-                SqlType::Json
-            },
+            value_ty,
             value_ty == SqlType::Json || value_ty == SqlType::Jsonb,
+            canonical,
         )?;
         let dedup_key = match &key {
             Some(k) => format!("{k}\u{0}{fragment}"),

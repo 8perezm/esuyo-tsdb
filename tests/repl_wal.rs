@@ -218,6 +218,7 @@ fn wal_batch_record_roundtrip_and_torn_batch_is_atomic() {
     let batch = RecordKind::Batch {
         entries: vec![append_kind(0), append_kind(1)],
     };
+    let logical_len;
     {
         let wal = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("open");
         wal.append(RecordKind::Noop, 1).expect("noop");
@@ -228,18 +229,25 @@ fn wal_batch_record_roundtrip_and_torn_batch_is_atomic() {
             RecordKind::Batch { entries } => assert_eq!(entries.len(), 2),
             other => panic!("expected Batch, got {other:?}"),
         }
+        // Segments are pre-sized; tear at the logical record end, not
+        // the physical file length (which is the full segment size).
+        logical_len = wal
+            .segment_infos()
+            .into_iter()
+            .map(|(_, _, len)| len)
+            .max()
+            .expect("segment info");
         wal.close().expect("close");
     }
     // Tear the batch frame in half: reopening must drop the WHOLE
     // batch (last_seq stays at the Noop), never half its entries.
     let seg = wal_dir.join(format!("{:020}.seg", 1));
-    let full_len = std::fs::metadata(&seg).expect("meta").len();
     {
         let f = std::fs::OpenOptions::new()
             .write(true)
             .open(&seg)
             .expect("seg");
-        f.set_len(full_len - 3).expect("tear");
+        f.set_len(logical_len - 3).expect("tear");
     }
     let wal = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("reopen");
     assert_eq!(wal.last_seq(), 1, "torn Batch must vanish whole");

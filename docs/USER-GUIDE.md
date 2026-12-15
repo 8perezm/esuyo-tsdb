@@ -420,6 +420,36 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   (like `TIMESTAMPTZ - TIMESTAMPTZ`) returns an `interval` of whole
   days plus a same-sign time remainder. `INTERVAL` columns are **not** supported — `CREATE
   TABLE` refuses them; intervals are expression values only.
+- **Round-2 temporal details.** `SET LOCAL TIME ZONE ...` applies only
+  inside a transaction block (warning `25001` and no-op in autocommit)
+  and reverts at both `COMMIT` and `ROLLBACK`. `date_trunc` on a
+  `TIMESTAMPTZ` is occurrence-aware in a fall-back overlap: the second
+  `01:30` truncates to the second `01:00` (EST), so `GROUP BY
+  date_trunc('hour', ts)` keeps the two repeated hours apart.
+  `date_trunc(unit, interval)` truncates the interval itself,
+  `make_interval(...)` accepts both named (`years => 1`) and positional
+  arguments, and `age(a, b)` computes the symbolic difference, as in
+  PostgreSQL. `extract` also accepts `decade`/`century`/`millennium`
+  (with PostgreSQL's truncating interval rules) and `julian`.
+  Interval typmods mask fields PostgreSQL-style:
+  `INTERVAL '1 day 2:03:04' HOUR TO MINUTE` → `1 day 02:03:00`
+  (fields above the leading one are kept; smaller fields are cut).
+  `generate_series` has a `timestamptz` overload returning real
+  `TIMESTAMPTZ` rows (OID 1184): month/day steps are wall-clock steps
+  in the session zone, time steps are absolute (so an hourly series
+  visits both occurrences of a repeated hour). `DATE = TIMESTAMPTZ`
+  compares at session-zone midnight (`(DATE '2024-01-15')::timestamptz`
+  is midnight in the session zone), `TIME` casts anchor at
+  `2000-01-01` (`TIME '12:30'::timestamp` → `2000-01-01 12:30:00`),
+  and window `RANGE ... PRECEDING` frames work over
+  `TIMESTAMPTZ`/`DATE` orderings. `to_json`/`to_jsonb` render temporal
+  values in PostgreSQL's forms (`2024-01-15T12:00:00-05:00` for
+  `timestamptz`, `06:30:15` for `time`). `ARRAY[...]` constructors and
+  `::date[]`/`::timestamptz[]`/`::time[]`/`::interval[]`/`::text[]`
+  casts are supported, with the PostgreSQL array element OIDs.
+  Binary `COPY` uses the PostgreSQL wire widths: `DATE` is a 4-byte
+  day count since 2000-01-01 (both directions) and `INTERVAL` COPY TO
+  emits the 16-byte (time, days, months) triple.
 
 See [Limits](#limits-and-differences-from-postgresql) for the remaining
 small deviations (for example `timezone(zone, time)` returning the
@@ -882,13 +912,26 @@ Overloading follows PostgreSQL resolution: only *implicit* casts
 make an overload viable (so `f(42)` does not match a `TEXT`
 overload, and numeric literals prefer `DOUBLE`); a call that
 matches several overloads equally well (e.g. an untyped `NULL`)
-is refused as ambiguous rather than guessed. Expansion is
+is refused as ambiguous rather than guessed — except that an
+exact-arity overload beats one filled from `DEFAULT`s, as in
+PostgreSQL. Temporal and JSON parameter types accept the usual
+implicit/text-literal arguments (`f('2026-01-02')` for a
+`TIMESTAMPTZ` parameter, `f('{"a":1}')` for `JSON`/`JSONB`), and
+`TIMESTAMP`/`DATE`↔`TIMESTAMPTZ` casts apply implicitly; return
+casts follow the same assignment rules. A numeric typmod is not
+part of a function's identity (`NUMERIC(10,2)` and `NUMERIC` are
+the same overload, as in PostgreSQL — the typmod still applies
+rounding), and at most 100 parameters may be declared. Expansion is
 depth-capped (16) and size-capped after substitution, so
 recursive or explosively-doubling definitions fail with a clear
 error; likewise, over-deep bodies (e.g. several-hundred-term
 flat `x + x + …` chains) are refused at CREATE under the same
 expression-nesting limits as inline expressions. Defining a function whose name collides with a built-in
-aggregate, scalar, or window function is refused, and
+aggregate, scalar, or window function is refused — the refusal is
+derived from the engine's full builtin registry (every scalar,
+window and aggregate/alias name, plus the `*_is_visible` wildcard
+family), so e.g. `md5`, `to_hex`, `translate`, `timezone` and
+`justify_days` cannot be shadowed either — and
 `pg_catalog.…`-qualified calls always resolve to builtins;
 there is a single user schema (`public`), so any other schema
 qualifier on `CREATE`/`DROP`/call is an error instead of being
@@ -913,9 +956,15 @@ Table functions — `RETURNS TABLE(col type, …)` or `RETURNS SETOF
 type` with a `SELECT` body — are called in `FROM`
 (`FROM big_deals(25)`) and expanded like views; a scalar function
 may also be called in `FROM` (one row, one column named after
-the function). Their arguments must be constants (named notation
-and defaults work); parameters are substituted into the body
-query by name or `$n`, including in `LIMIT`/`OFFSET`. A
+the function); when both a scalar and a table overload exist,
+`FROM` prefers the table one and falls back to the scalar one
+when no table overload matches. Their arguments must be
+constants (named notation and defaults work); parameters are
+substituted into the body query by name or `$n` — quoted
+parameter names match verbatim (including in `LIMIT`/`OFFSET`),
+while unquoted names fold to lowercase as usual. `LIMIT NULL`
+means no limit and `OFFSET NULL` means zero, in plain queries
+and in function bodies too. A
 parameter whose name collides with a `RETURNS TABLE` output
 column or with a column of a table in the body is refused at
 CREATE (rename the parameter or use `$n`). `generate_series`
@@ -938,8 +987,12 @@ CREATE instead of poisoning the log; on apply, an un-replayable
 legacy record is skipped with a warning rather than bricking
 the node. `DROP FUNCTION [IF EXISTS] name[(types)]` removes one
 overload (the bare name works only when the overload is unique).
-Dependency protection is signature-aware and AST-based:
-dropping a function that a view — or another function body —
+Dependency protection is signature-aware and AST-based — every
+expression position is walked (select list, `WHERE`, `GROUP BY`,
+`HAVING`, `ORDER BY`, `JOIN … ON`/`USING`, window
+specifications, `CASE`, subqueries, CTEs, `LATERAL`, aggregate
+`FILTER`/`ORDER BY`, `DISTINCT ON`, `LIMIT`): dropping a
+function that a view — or another function body —
 actually calls (with matching argument types) is refused
 (`2BP01`), with or without `CASCADE`: drop the dependent first,
 or drop mutually-dependent functions together in one statement
@@ -948,15 +1001,19 @@ REPLACE) FUNCTION` validates the body at CREATE (PostgreSQL
 `check_function_bodies` behaviour), including the return-type
 cast; `OR REPLACE` cannot change an existing overload's return
 type — drop and re-create instead. User functions appear in the
-`pg_proc` virtual catalog (`pronargs` counts all parameters;
+`pg_proc` virtual catalog (`pronargs` counts all parameters,
+`pronargtypes` only those without defaults — as in PostgreSQL;
 psql `\df` lists them); there are no `information_schema.routines`
 rows and no per-function privileges beyond the server's existing
 access model yet. Subqueries, aggregates and window functions
 inside scalar bodies, and any DML inside any body, are refused.
-A `STRICT` function in `WHERE` runs slower than the same
-expression inline (the null-guard `CASE` leaves the typed-kernel
-path, as an inline `CASE` guard would); non-`STRICT` functions
-run at inline speed.
+A `STRICT` function runs at inline speed too: its null guard is
+a dedicated CASE-free node that evaluates each argument once
+and, when no argument row is NULL, evaluates the body
+vectorised exactly as if inlined (the arguments are moved, not
+cloned). Only when some argument rows are NULL does it mask the
+body vector (falling back to per-row evaluation on the non-NULL
+rows if the body itself errors).
 
 ## Loading data with COPY
 
@@ -1678,19 +1735,29 @@ states merge in deterministic task order, so results are byte-identical
 at any rayon thread count. Ordered-set percentiles likewise use
 introselect on large groups instead of a full sort.
 
-**Floating-point sums depend on evaluation order.** IEEE-754 addition is
-not associative, so the low bits of a `double`/`real` `sum`/`avg` (and of
-`sum(x*y)`, VWAP and the financial aggregates above) can change with the
-order in which rows are accumulated — physical row order, partition seal
-state, where chunk boundaries fall, or whether a parallel/parted plan is
-used. The daily-bars/VWAP fast kernels use compensated (Neumaier)
-summation, so their result is the correctly-rounded-or-near sum — within
-one ULP of the exact arithmetic sum — and is stable across runs, rayon
-thread counts, seal state and restarts. Other float paths accumulate in
-a deterministic task order. PostgreSQL behaves the same way: `sum` and
-`avg` can differ in the last bit between serial and parallel plans, so
-the low bits of a float aggregate are not a stable value to rely on. Use
-`NUMERIC` when an order-independent, exact decimal sum is required.
+**Floating-point sums are compensated and order-independent.** Every float
+`sum`/`avg` — plain, `WHERE`-filtered, `GROUP BY`, `HAVING`, `SAMPLE BY`,
+the daily-bars/VWAP fast kernels, and `SUM/AVG(x) OVER (...)` window frames
+(running, `ROWS`/`RANGE` moving and full frames, with `PARTITION BY` and
+NULL skipping) — uses one shared three-tier Neumaier accumulator. Its
+result is the correctly-rounded-or-near sum (within one ULP of exact
+arithmetic) and is byte-identical across physical row order, partition seal
+state, chunk boundaries, rayon thread counts and restarts. Partial states
+merge their rounding residuals, including compensated subtraction of the
+row leaving a sliding window frame, so a large `+1e300`/`-1e300` pair
+cannot discard the small values in the same frame.
+
+**Overflow semantics.** Before an addition would overflow the accumulator,
+all tiers are rescaled by a power of two, so a later value of the opposite
+sign can bring a finite total back into range. A sum such as
+`1e308 + 1e308 - 1e308` therefore returns the exact finite `1e308` on
+*every* path, never `NULL` and never `Infinity`. A total that is genuinely
+too large to represent (for example `1e308 + 1e308`) returns `Infinity`
+(`-Infinity` for the negative case) on every path, consistent with
+PostgreSQL's `float8` sum — it is never reported as `NULL`. Only an actual
+`Infinity` input propagates a non-finite result; as in PostgreSQL, mixing
+`+Infinity` and `-Infinity` yields `NULL`. Use `NUMERIC` when an exact
+decimal sum is required.
 
 ### Covariance and correlation
 
@@ -2060,9 +2127,28 @@ ORMs, Grafana, DBeaver, pgAdmin and pgjdbc discover schema and activity
 through a fixed set of `information_schema` and `pg_catalog` queries. These
 are served as live virtual tables: they are rebuilt from engine metadata on
 every catalog query, in both the embedded engine (`:memory:`) and the
-server, and they report the same types through Describe in the simple and
-extended protocols. Nothing is guessed: unavailable values are `NULL`, not
-a plausible zero.
+server, and they report PostgreSQL's type OIDs through Describe in the
+simple and extended protocols: catalog columns carry a per-column wire OID
+override (`oid`=26, `name`=19, `int2vector`=22, `oidvector`=30, `inet`=869,
+`int4` ordinal positions, …) from the view definition through the result
+set to RowDescription. OIDs with a real binary encoder (`oid`=26, `name`=19,
+`int4`=23, `xid`=28, `float4`=700, `"char"`=18, `text`=25) honour the client's
+requested format and emit real PostgreSQL binary bytes, so binary-only clients
+such as asyncpg — which ignore the RowDescription format code and request
+binary for any OID they have a codec for — decode them natively. The remaining
+text-carried OIDs (`int2vector`=22, `oidvector`=30, `inet`=869, `int2[]`=1005,
+`oid[]`=1028) have no binary encoder here and stay text format; clients that
+insist on binary for those read the text representation. `to_regtype()` is
+supported for client type introspection, `generate_subscripts()` is accepted
+in SELECT-list position (first-subscript stub) for SQLAlchemy key reflection,
+and
+PRIMARY KEY columns report `attnotnull=true` / `is_nullable='NO'`, view
+columns appear in `pg_attribute`/`information_schema.columns`, numeric
+precision/scale survives `format_type()`, and `pg_class.relhasindex` is true
+for keyed tables. Nothing is guessed: unavailable values are `NULL`, not
+a plausible zero. Note: `CREATE TABLE`/`ALTER TABLE` accept `NOT NULL` and
+`REFERENCES` column options for client DDL compatibility, but they are not
+enforced and do not create foreign-key metadata.
 
 ```sql
 -- SQLAlchemy inspector / pgjdbc DatabaseMetaData
@@ -2095,9 +2181,15 @@ SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
 
 `pg_stat_activity` lists the **real** pgwire connections: their pid, the
 startup `user` / `application_name`, peer address, `active` / `idle` /
-`idle in transaction` state, current statement text and start timestamps.
+`idle in transaction` / `idle in transaction (aborted)` state, current
+statement text and start timestamps. An error inside an explicit block puts
+that session into the `(aborted)` state until `COMMIT`/`ROLLBACK`.
 `pg_backend_pid()` returns the same synthetic pid the connection registers
-here, so `pg_cancel_backend(pg_backend_pid())` signals self as in PostgreSQL.
+here, so `pg_cancel_backend(pg_backend_pid())` signals self: the current
+statement is interrupted with SQLSTATE `57014` (`QueryCanceled`), as
+documented here for this engine (the re-review's N11 expected the signal to
+be deferred, but the owner's specified behaviour is to cancel the calling
+statement).
 The row is removed when the connection drops. `pg_cancel_backend(pid)` and
 `pg_terminate_backend(pid)`
 accept a backend of the calling user and return `true` when it was
@@ -2121,6 +2213,17 @@ collect (`seq_scan`, `n_dead_tup`, column histogram) are `NULL`, never
 invented.
 `pg_stat_statements` is deliberately keyed by statement *kind* because the
 metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
+
+#### Checking with real clients
+
+`scripts/real_clients/` contains user-space checks that run on the Linux
+benchmark host against a live server (loopback only, one server, always torn
+down): `check_psycopg.py` (psycopg 3 type introspection and Describe OIDs),
+`check_sqlalchemy.py` (Inspector plus Core/ORM round trip),
+`check_asyncpg.py` (connect/prepare/fetch and type OID dispatch),
+`JdbcCheck.java` (pgjdbc `DatabaseMetaData` and a PreparedStatement round
+trip), and `run_checks.sh` (psql meta-commands plus all of the above). See
+`scripts/real_clients/README.md` for the tool paths and invocation.
 
 ### The designated timestamp / partition column
 

@@ -1164,8 +1164,20 @@ async fn catalog_virtual_tables() {
         .await
         .expect("pg_class");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get::<_, String>(0), "trades");
-    assert_eq!(rows[0].get::<_, String>(1), "r");
+    // relname is `name` (19) and decodes as String; relkind is the PG
+    // single-byte `"char"` type (18), which tokio-postgres has no String
+    // decoder for, so read its rendering through the text protocol (D7).
+    let relname: String = rows[0].get(0);
+    assert_eq!(relname, "trades");
+    let msgs = client
+        .simple_query("SELECT relkind FROM pg_class WHERE relname = 'trades'")
+        .await
+        .expect("pg_class relkind");
+    let relkind = msgs.into_iter().find_map(|m| match m {
+        tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+        _ => None,
+    });
+    assert_eq!(relkind.as_deref(), Some("r"));
 
     // pg_catalog-qualified and bare spellings both resolve.
     let rows = client
@@ -2573,6 +2585,182 @@ async fn pgwire_tz_session_copy_and_params() {
             "COPY TO must render in session zone ({stmt_sql}): {text:?}"
         );
     }
+
+    handle.shutdown().await;
+}
+
+/// N21: `SET LOCAL TIME ZONE` outside a transaction block is a no-op;
+/// inside one it applies for the block only and reverts at both
+/// COMMIT and ROLLBACK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_set_local_time_zone_scoping() {
+    let engine = Arc::new(Engine::in_memory());
+    let (addr, handle) = start_server(Arc::clone(&engine), AuthMode::Trust, None).await;
+    let mut client = connect_ok(addr, "esuyo", None).await;
+
+    simple_text_rows(&mut client, "SET TIME ZONE 'UTC'").await;
+    // Outside a transaction block: no-op (PostgreSQL also emits a
+    // 25001 notice, which tokio-postgres does not surface here).
+    simple_text_rows(&mut client, "SET LOCAL TIME ZONE 'America/New_York'").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("UTC".to_string())]],
+        "SET LOCAL outside a transaction must not change the session zone"
+    );
+
+    // Inside a block: applies, then reverts at COMMIT.
+    simple_text_rows(&mut client, "BEGIN").await;
+    simple_text_rows(&mut client, "SET LOCAL TIME ZONE 'America/New_York'").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("America/New_York".to_string())]]
+    );
+    assert_eq!(
+        simple_text_rows(
+            &mut client,
+            "SELECT (TIMESTAMPTZ '2024-01-15 17:00:00+00')::text"
+        )
+        .await,
+        vec![vec![Some("2024-01-15 12:00:00.000000-05".to_string())]]
+    );
+    simple_text_rows(&mut client, "COMMIT").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("UTC".to_string())]],
+        "SET LOCAL must revert at COMMIT"
+    );
+
+    // And at ROLLBACK.
+    simple_text_rows(&mut client, "BEGIN").await;
+    simple_text_rows(&mut client, "SET LOCAL TIME ZONE 'Asia/Kolkata'").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("Asia/Kolkata".to_string())]]
+    );
+    simple_text_rows(&mut client, "ROLLBACK").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("UTC".to_string())]],
+        "SET LOCAL must revert at ROLLBACK"
+    );
+
+    handle.shutdown().await;
+}
+
+/// Binary COPY payload field extraction: `data` is a full PG binary
+/// COPY stream (19-byte header, one row, -1 terminator, -1 trailer).
+fn binary_copy_fields(data: &[u8]) -> Vec<Vec<u8>> {
+    assert!(data.len() >= 19, "binary COPY header missing");
+    assert_eq!(&data[0..11], b"PGCOPY\n\xff\r\n\0", "binary COPY signature");
+    let mut pos = 19;
+    let nfields = i16::from_be_bytes(data[pos..pos + 2].try_into().unwrap());
+    pos += 2;
+    assert!(nfields >= 0, "unexpected terminator before fields");
+    let mut fields = Vec::new();
+    for _ in 0..nfields {
+        let len = i32::from_be_bytes(data[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        assert!(len >= 0, "unexpected NULL in test payload");
+        fields.push(data[pos..pos + len as usize].to_vec());
+        pos += len as usize;
+    }
+    fields
+}
+
+fn binary_copy_row(fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+    out.extend_from_slice(&0u32.to_be_bytes()); // flags
+    out.extend_from_slice(&0u32.to_be_bytes()); // header extension length
+    out.extend_from_slice(&(fields.len() as i16).to_be_bytes());
+    for f in fields {
+        out.extend_from_slice(&(f.len() as i32).to_be_bytes());
+        out.extend_from_slice(f);
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out.extend_from_slice(&(-1i32).to_be_bytes());
+    out
+}
+
+/// N4 + N5: binary COPY uses the PostgreSQL wire widths — DATE is a
+/// 4-byte day count since 2000-01-01 (both directions) and INTERVAL
+/// is the 16-byte (time_us, days, months) triple on COPY TO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_binary_copy_date_and_interval() {
+    use futures::{SinkExt as _, StreamExt as _};
+
+    let engine = Arc::new(Engine::in_memory());
+    for sql in [
+        "CREATE TABLE bd (ts TIMESTAMP, d DATE, sym SYMBOL)",
+        "INSERT INTO bd VALUES ('2024-01-15 12:00:00', DATE '2024-01-15', 'A')",
+        "CREATE TABLE bd2 (ts TIMESTAMP, d DATE, sym SYMBOL)",
+    ] {
+        engine
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("seed {sql}: {e}"));
+    }
+    let (addr, handle) = start_server(Arc::clone(&engine), AuthMode::Trust, None).await;
+    let mut client = connect_ok(addr, "esuyo", None).await;
+
+    // N4 COPY TO: DATE field is exactly 4 bytes, 8780 days after
+    // 2000-01-01 (2024-01-15), big-endian.
+    let stream = client
+        .copy_out("COPY bd TO STDOUT WITH (FORMAT binary)")
+        .await
+        .expect("binary copy out date");
+    tokio::pin!(stream);
+    let mut data = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        data.extend_from_slice(&chunk.expect("copy chunk"));
+    }
+    let fields = binary_copy_fields(&data);
+    assert_eq!(fields.len(), 3, "ts, date, sym expected: {fields:?}");
+    assert_eq!(fields[1].len(), 4, "DATE binary field must be 4 bytes");
+    assert_eq!(
+        i32::from_be_bytes(fields[1].clone().try_into().unwrap()),
+        8780
+    );
+
+    // N5 COPY TO: INTERVAL field is 16 bytes (time_us, days, months).
+    let stream = client
+        .copy_out("COPY (SELECT INTERVAL '1 day 2 hours') TO STDOUT WITH (FORMAT binary)")
+        .await
+        .expect("binary copy out interval");
+    tokio::pin!(stream);
+    let mut data = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        data.extend_from_slice(&chunk.expect("copy chunk"));
+    }
+    let fields = binary_copy_fields(&data);
+    assert_eq!(fields.len(), 1, "one interval field expected: {fields:?}");
+    assert_eq!(
+        fields[0].len(),
+        16,
+        "INTERVAL binary field must be 16 bytes"
+    );
+    let time_us = i64::from_be_bytes(fields[0][0..8].try_into().unwrap());
+    let days = i32::from_be_bytes(fields[0][8..12].try_into().unwrap());
+    let months = i32::from_be_bytes(fields[0][12..16].try_into().unwrap());
+    assert_eq!((time_us, days, months), (7_200_000_000, 1, 0));
+
+    // N4 COPY FROM: a 4-byte PG day count decodes back to the date.
+    // ts = 2024-01-15 12:00:00 UTC = (1705320000 - 946684800) us.
+    let ts_us: i64 = (1_705_320_000i64 - 946_684_800) * 1_000_000;
+    let payload = binary_copy_row(&[&ts_us.to_be_bytes(), &8780i32.to_be_bytes(), b"A"]);
+    let sink = client
+        .copy_in::<_, bytes::Bytes>("COPY bd2 FROM STDIN WITH (FORMAT binary)")
+        .await
+        .expect("binary copy in");
+    tokio::pin!(sink);
+    sink.send(bytes::Bytes::from(payload))
+        .await
+        .expect("copy chunk");
+    sink.finish().await.expect("copy finish");
+    assert_eq!(
+        simple_text_rows(&mut client, "SELECT d::text FROM bd2").await,
+        vec![vec![Some("2024-01-15".to_string())]],
+        "4-byte PG day count must decode to 2024-01-15"
+    );
 
     handle.shutdown().await;
 }

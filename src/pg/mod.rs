@@ -884,6 +884,10 @@ struct SessionState {
     /// Per-savepoint `params` snapshots (name, snapshot), in
     /// SAVEPOINT order; ROLLBACK TO restores the named one.
     savepoint_params: Vec<(String, HashMap<String, String>)>,
+    /// Parameter names set with `SET LOCAL` in the current
+    /// transaction block: reverted to their BEGIN values at COMMIT
+    /// and ROLLBACK alike (review N21).
+    tx_local_params: Vec<String>,
     wrote_in_tx: bool,
     copy_in: Option<CopyInState>,
     /// Deferred executemany INSERT parameter sets (Phase 7b
@@ -984,6 +988,30 @@ fn lock_session(state: &std::sync::Mutex<SessionState>) -> std::sync::MutexGuard
 /// values stand. Savepoint snapshots never survive the block.
 fn end_tx_params(session: &std::sync::Mutex<SessionState>, restore: bool) {
     let mut guard = lock_session(session);
+    // SET LOCAL values revert at COMMIT too (not only ROLLBACK):
+    // restore every locally-set name from the BEGIN snapshot.
+    if !guard.tx_local_params.is_empty() {
+        let names: Vec<String> = std::mem::take(&mut guard.tx_local_params);
+        if let Some(snap) = &guard.tx_params_snapshot {
+            let saved: Vec<(String, Option<String>)> = names
+                .into_iter()
+                .map(|n| {
+                    let v = snap.get(&n).cloned();
+                    (n, v)
+                })
+                .collect();
+            for (name, value) in saved {
+                match value {
+                    Some(v) => {
+                        guard.params.insert(name, v);
+                    }
+                    None => {
+                        guard.params.remove(&name);
+                    }
+                }
+            }
+        }
+    }
     if restore {
         if let Some(snap) = guard.tx_params_snapshot.take() {
             guard.params = snap;
@@ -1020,6 +1048,8 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionCmd {
     Set(Vec<(String, String)>),
+    /// `SET LOCAL ...`: transactional-scope only (review N21).
+    SetLocal(Vec<(String, String)>),
     Reset(Option<String>),
     Show(String),
     ShowAll,
@@ -1176,6 +1206,7 @@ fn classify(sql: &str) -> SessionCmd {
             // of `SET timezone = 'zone'`.
             {
                 let (w1, a1) = first_word(rest.trim_start());
+                let set_local = w1 == "LOCAL";
                 let (w1, a1) = if w1 == "SESSION" || w1 == "LOCAL" {
                     first_word(a1.trim_start())
                 } else {
@@ -1198,7 +1229,12 @@ fn classify(sql: &str) -> SessionCmd {
                         } else {
                             unquote_value(v)
                         };
-                        return SessionCmd::Set(vec![("timezone".to_string(), value)]);
+                        let pairs = vec![("timezone".to_string(), value)];
+                        return if set_local {
+                            SessionCmd::SetLocal(pairs)
+                        } else {
+                            SessionCmd::Set(pairs)
+                        };
                     }
                 }
             }
@@ -1214,7 +1250,12 @@ fn classify(sql: &str) -> SessionCmd {
                     return SessionCmd::Set(vec![("transaction_isolation".to_string(), level)]);
                 }
             }
-            SessionCmd::Set(parse_set(rest))
+            let (w0, _) = first_word(rest.trim_start());
+            if w0 == "LOCAL" {
+                SessionCmd::SetLocal(parse_set(rest))
+            } else {
+                SessionCmd::Set(parse_set(rest))
+            }
         }
         "RESET" => {
             let mut r = rest.trim_start();
@@ -1642,6 +1683,18 @@ fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> Fi
     }
 }
 
+/// Format for a D7 catalog OID override. OIDs with a real binary encoder in
+/// `encode_field` honour the client's requested format so binary-only clients
+/// (asyncpg) can decode them; the rest stay text (their binary layout is not
+/// produced by the engine).
+fn d7_field_format(oid: u32, format: Option<&Format>, idx: usize) -> FieldFormat {
+    if crate::sql::pg_catalog_schema::wire_oid_binary_safe(oid) {
+        field_format(format, idx)
+    } else {
+        FieldFormat::Text
+    }
+}
+
 fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldInfo> {
     rs.columns
         .iter()
@@ -1650,6 +1703,25 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
             // `typlen` is the PG fixed width reported in
             // RowDescription (negative = variable-width).
             let declared = rs.column_types.get(i).copied().unwrap_or(SqlType::Null);
+            // D7: a catalog view definition can carry a per-column wire
+            // OID override through `ResultSet::column_oids`. OIDs with a
+            // real binary encoder honour the client's requested format;
+            // the rest (vectors/arrays/inet) stay text-only.
+            if let Some(Some(oid)) = rs.column_oids.get(i) {
+                let ty = Type::from_oid(*oid).unwrap_or(Type::TEXT);
+                return FieldInfo::new(
+                    rs.column_names
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| format!("column{i}")),
+                    None,
+                    None,
+                    ty,
+                    d7_field_format(*oid, format, i),
+                )
+                .with_type_size(-1)
+                .with_type_modifier(-1);
+            }
             let (ty, typlen) = match declared {
                 // JSON and array results are stored in Text columns, but the
                 // declared logical type carries the wire OID (114/3802/array)
@@ -1915,10 +1987,14 @@ fn encode_field(
         match value {
             Value::Null => is_null = true,
             Value::Bool(b) => buf.put_u8(if *b { 1 } else { 0 }),
-            // Narrow wire types encode at their own width/OID.
-            Value::Long(v) => match *field.datatype() {
-                Type::INT2 => buf.put_i16(*v as i16),
-                Type::INT4 => buf.put_i32(*v as i32),
+            // Narrow wire types encode at their own width/OID. D7 catalog
+            // OID columns (oid/xid/cid) are 4-byte unsigned integers in PG
+            // binary; asyncpg requests binary for them and would otherwise
+            // read 8 bytes as a 4-byte uint (buffer underrun).
+            Value::Long(v) => match field.datatype().oid() {
+                21 => buf.put_i16(*v as i16),      // int2
+                23 => buf.put_i32(*v as i32),      // int4
+                26..=28 => buf.put_u32(*v as u32), // oid / cid / xid
                 _ => buf.put_i64(*v),
             },
             Value::Float(v) => match *field.datatype() {
@@ -2140,7 +2216,12 @@ fn encode_field_from_column(
                 None => is_null = true,
             },
             crate::ResultColumn::Long(v) => match v.get(row_idx).copied().flatten() {
-                Some(x) => buf.put_i64(x),
+                Some(x) => match field.datatype().oid() {
+                    // D7 oid/xid/cid catalog columns are 4-byte uints in
+                    // PostgreSQL binary; asyncpg-style clients request them.
+                    26..=28 => buf.put_u32(x as u32),
+                    _ => buf.put_i64(x),
+                },
                 None => is_null = true,
             },
             crate::ResultColumn::Real(v) => match v.get(row_idx).copied().flatten() {
@@ -2899,6 +2980,7 @@ impl QueryParser for PgQueryParser {
                 ),
             ]),
             SessionCmd::Set(_)
+            | SessionCmd::SetLocal(_)
             | SessionCmd::Reset(_)
             | SessionCmd::Begin
             | SessionCmd::Commit
@@ -2929,6 +3011,24 @@ impl QueryParser for PgQueryParser {
                     .iter()
                     .enumerate()
                     .map(|(i, col)| {
+                        // D7: a catalog view column carries its real PG
+                        // type OID via the view definition; Describe must
+                        // report that OID rather than the engine's storage
+                        // type. Honour binary for OIDs with a real encoder.
+                        if let Some(oid) =
+                            crate::sql::pg_catalog_schema::wire_oid_for_column(&col.name, col.ty)
+                        {
+                            let pg_ty = Type::from_oid(oid).unwrap_or(Type::TEXT);
+                            return FieldInfo::new(
+                                col.name.clone(),
+                                None,
+                                None,
+                                pg_ty,
+                                d7_field_format(oid, column_format, i),
+                            )
+                            .with_type_size(-1)
+                            .with_type_modifier(-1);
+                        }
                         FieldInfo::new(
                             col.name.clone(),
                             None,
@@ -3172,6 +3272,16 @@ fn fields_from_select_plan(
         .zip(sel.output_types())
         .enumerate()
         .map(|(i, (name, ty))| {
+            // D7: prepared statements build RowDescription from the plan
+            // (no materialised ResultSet), so consult the catalog view
+            // definition here as well. Honour binary for OIDs with a real
+            // encoder; the rest stay text-only.
+            if let Some(oid) = crate::sql::pg_catalog_schema::wire_oid_for_column(&name, ty) {
+                let pg_ty = Type::from_oid(oid).unwrap_or(Type::TEXT);
+                return FieldInfo::new(name, None, None, pg_ty, d7_field_format(oid, format, i))
+                    .with_type_size(-1)
+                    .with_type_modifier(-1);
+            }
             let (pg_ty, typlen) = match ty {
                 SqlType::Bool => (Type::BOOL, 1),
                 SqlType::Short => (Type::INT2, 2),
@@ -3919,7 +4029,7 @@ where
     }
     sessions.set_query(backend_pid, sql);
     let session_kind = match classify(sql) {
-        SessionCmd::Set(_) => Some(crate::ops::StatementKind::Set),
+        SessionCmd::Set(_) | SessionCmd::SetLocal(_) => Some(crate::ops::StatementKind::Set),
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
         SessionCmd::Begin | SessionCmd::Savepoint(_) => Some(crate::ops::StatementKind::Begin),
@@ -3948,6 +4058,7 @@ where
     // before the caller feeds the response, so clients see the
     // notice ahead of the command-complete for the statement that
     // caused it.
+    let is_error = matches!(resp, Response::Error(_));
     let mut idle_state = "idle";
     {
         let session = session_state(client, &inner.engine);
@@ -3956,11 +4067,19 @@ where
             send_notice(client, "01000", &notice).await;
         }
         if inner.engine.explicit_tx_is_active(sid) {
-            idle_state = "idle in transaction";
+            if is_error {
+                inner.engine.explicit_tx_mark_aborted(sid);
+            }
+            // PostgreSQL stays in the aborted state for every later
+            // statement until COMMIT/ROLLBACK, not just the failed one.
+            idle_state = if inner.engine.explicit_tx_is_aborted(sid) {
+                "idle in transaction (aborted)"
+            } else {
+                "idle in transaction"
+            };
         }
     }
     if let Some(kind) = session_kind {
-        let is_error = matches!(resp, Response::Error(_));
         inner
             .engine
             .metrics_registry()
@@ -4120,6 +4239,52 @@ where
             }
             return Response::Execution(Tag::new("SET"));
         }
+        SessionCmd::SetLocal(mut pairs) => {
+            // PostgreSQL SET LOCAL outside a transaction block is a
+            // no-op with a 25001 warning; inside one it applies for
+            // the block only and reverts at COMMIT/ROLLBACK alike
+            // (review N21).
+            let sid = lock_session(&session).seq_session_id;
+            if !inner.engine.explicit_tx_is_active(sid) {
+                send_notice(
+                    client,
+                    "25001",
+                    "SET LOCAL can only be used in transaction blocks",
+                )
+                .await;
+                return Response::Execution(Tag::new("SET"));
+            }
+            for (name, value) in &mut pairs {
+                if name == "timezone" && !value.eq_ignore_ascii_case("DEFAULT") {
+                    if let Some(offset_name) = crate::sql::tz::zone_name_from_interval_text(value) {
+                        *value = offset_name;
+                    }
+                    match crate::sql::tz::parse_zone(value) {
+                        Ok(zone) => {
+                            *value = crate::sql::tz::canonical_zone_name(zone);
+                        }
+                        Err(_) => {
+                            return Response::Error(Box::new(err_info(
+                                "22023",
+                                crate::sql::tz::zone_error(value).to_string(),
+                            )));
+                        }
+                    }
+                }
+            }
+            let mut guard = lock_session(&session);
+            for (name, value) in pairs {
+                if value.eq_ignore_ascii_case("DEFAULT") {
+                    guard.params.remove(&name);
+                } else {
+                    guard.params.insert(name.clone(), value);
+                }
+                if !guard.tx_local_params.contains(&name) {
+                    guard.tx_local_params.push(name);
+                }
+            }
+            return Response::Execution(Tag::new("SET"));
+        }
         SessionCmd::Reset(name) => {
             let mut guard = lock_session(&session);
             match name {
@@ -4195,6 +4360,7 @@ where
                 let sid = guard.seq_session_id;
                 guard.tx_params_snapshot = Some(guard.params.clone());
                 guard.savepoint_params.clear();
+                guard.tx_local_params.clear();
                 drop(guard);
                 inner.engine.explicit_tx_begin(sid);
             }
@@ -4403,6 +4569,7 @@ where
                 guard.params.clear();
                 guard.tx_params_snapshot = None;
                 guard.savepoint_params.clear();
+                guard.tx_local_params.clear();
                 guard.wrote_in_tx = false;
             }
             if let Some(mem) = client
@@ -4829,7 +4996,12 @@ where
     };
 
     let engine = inner.engine.clone();
+    // The file load runs on a blocking thread: carry the session
+    // zone into it so offset-less TIMESTAMPTZ text parses exactly as
+    // it does over STDIN COPY (review N3).
+    let zone_name = resolve_session_zone_name(session);
     let joined = tokio::task::spawn_blocking(move || {
+        let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
         let mut state = state;
         let mut reader = std::io::BufReader::with_capacity(copy_file::READ_BUF, read_file.file);
         let mut buf = vec![0u8; copy_file::READ_BUF];
@@ -5139,7 +5311,10 @@ where
         // In-memory / non-streamable shapes: materialise the query,
         // then encode in bounded chunks to the file.
         let tok2 = token.clone();
+        let zone_name = resolve_session_zone_name(session);
+        let zn2 = zone_name.clone();
         let result = run_engine_blocking(engine, token.clone(), move |e| {
+            let _zone_guard = crate::sql::tz::enter_zone(&zn2);
             e.execute_with_cancel(&sql, tok2)
         })
         .await;
@@ -5152,7 +5327,11 @@ where
                     },
                     _ => Vec::new(),
                 });
-                match copy::encode_copy_out_rs_precision(&spec, &defs, &rs, Some(&token), digits) {
+                let encoded = {
+                    let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                    copy::encode_copy_out_rs_precision(&spec, &defs, &rs, Some(&token), digits)
+                };
+                match encoded {
                     Ok(chunks) => {
                         let prefix = copy::copy_out_initial_prefix(&spec, &defs);
                         for chunk in &chunks {
@@ -5232,8 +5411,9 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Date => (ColumnType::Timestamp, crate::types::DATE_TYPMOD),
                 SqlType::Time => (ColumnType::Timestamp, crate::types::TIME_TYPMOD),
                 SqlType::TimestampTz => (ColumnType::Timestamp, crate::types::TIMESTAMPTZ_TYPMOD),
-                // INTERVAL has no COPY-out storage form; render as text.
-                SqlType::Interval => (ColumnType::Symbol, -1),
+                // INTERVAL has no storage form; the typmod sentinel
+                // marks it so binary COPY emits PG's 16-byte interval.
+                SqlType::Interval => (ColumnType::Symbol, copy::OUT_INTERVAL_TYPMOD),
                 SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
                 SqlType::Uuid => (ColumnType::Uuid, -1),
                 SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => (ColumnType::Symbol, -1),
@@ -8353,6 +8533,7 @@ mod tests {
                 crate::ResultColumn::Long(y.clone()),
             ],
             column_types: Vec::new(),
+            column_oids: Vec::new(),
         };
         let t0 = std::time::Instant::now();
         let mut sink: usize = 0;
@@ -8751,6 +8932,7 @@ mod tests {
                     column_names: vec!["c".to_string()],
                     columns: vec![col.clone()],
                     column_types: Vec::new(),
+                    column_oids: Vec::new(),
                 };
                 let fields = fields_from_result_set(&rs, fmt.as_ref());
                 for i in 0..col.len() {
@@ -8909,6 +9091,7 @@ mod tests {
                 SqlType::Array(1016),
                 SqlType::Long,
             ],
+            column_oids: Vec::new(),
         };
         let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
         assert_eq!(fields[0].format(), FieldFormat::Binary); // json binary == raw text
@@ -8959,6 +9142,7 @@ mod tests {
                 crate::ResultColumn::Long(x.clone()),
             ],
             column_types: Vec::new(),
+            column_oids: Vec::new(),
         };
         for fmt in [None, Some(Format::UnifiedBinary)] {
             let rs = mk_rs();
@@ -8985,6 +9169,7 @@ mod tests {
             column_names: vec!["c".to_string()],
             columns: vec![crate::ResultColumn::Long(Vec::new())],
             column_types: Vec::new(),
+            column_oids: Vec::new(),
         };
         let fields = fields_from_result_set(&rs, None);
         let mut stream = Box::pin(row_stream(rs, fields, 6, crate::sql::tz::Zone::utc()));

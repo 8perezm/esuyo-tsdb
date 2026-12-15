@@ -119,6 +119,32 @@ impl SqlType {
         }
     }
 
+    /// Element type for a PostgreSQL array type OID (`1185` ->
+    /// `TIMESTAMPTZ`, `1182` -> `DATE`, ...). `None` for OIDs that are
+    /// not array types this engine models.
+    pub fn from_array_oid(oid: u32) -> Option<Self> {
+        Some(match oid {
+            1000 => SqlType::Bool,
+            1005 => SqlType::Short,
+            1007 => SqlType::Int,
+            1009 | 1015 => SqlType::Text,
+            // 1020 is this engine's legacy int8[] alias (decode_binary
+            // accepts it too); canonical bigint[] is 1016.
+            1016 | 1020 => SqlType::Long,
+            1021 => SqlType::Real,
+            1022 => SqlType::Float,
+            1115 => SqlType::Timestamp,
+            1182 => SqlType::Date,
+            1183 => SqlType::Time,
+            1185 => SqlType::TimestampTz,
+            1187 => SqlType::Interval,
+            1231 => SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED),
+            2951 => SqlType::Uuid,
+            3807 => SqlType::Jsonb,
+            _ => return None,
+        })
+    }
+
     /// Map a full column definition to its SQL type, preserving the
     /// numeric typmod.
     pub fn from_column_def(col: &ColumnDef) -> Self {
@@ -771,6 +797,11 @@ pub struct ResultSet {
     /// Declared output types (aligned with `column_names` when
     /// non-empty; carries numeric typmods to the wire layer).
     pub column_types: Vec<SqlType>,
+    /// Per-column PostgreSQL wire OID overrides from catalog view
+    /// definitions (`None` = derive the OID from the result column's
+    /// logical/storage type as before). This carries catalog OIDs such as
+    /// oid=26, name=19, int2vector=22 through to RowDescription.
+    pub column_oids: Vec<Option<u32>>,
 }
 
 impl ResultSet {
@@ -804,6 +835,7 @@ impl ResultSet {
             column_names,
             columns,
             column_types: types.to_vec(),
+            column_oids: Vec::new(),
         })
     }
 
@@ -839,6 +871,7 @@ impl ResultSet {
             column_names,
             columns,
             column_types: types.to_vec(),
+            column_oids: Vec::new(),
         })
     }
 
@@ -851,6 +884,7 @@ impl ResultSet {
                 .collect(),
             column_names,
             column_types: types.to_vec(),
+            column_oids: Vec::new(),
         }
     }
 
@@ -1976,6 +2010,48 @@ pub(crate) fn format_timestamptz_ns_precision(
     )
 }
 
+/// Trim a `.ffffff` fractional suffix the PostgreSQL JSON-way: trailing
+/// zeros removed, and the suffix dropped entirely when zero.
+fn trim_fraction(base: &str) -> String {
+    if let Some((head, frac)) = base.split_once('.') {
+        let trimmed = frac.trim_end_matches('0');
+        if trimmed.is_empty() {
+            return head.to_string();
+        }
+        return format!("{head}.{trimmed}");
+    }
+    base.to_string()
+}
+
+/// PostgreSQL JSON/ISO rendering of a plain timestamp:
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]`.
+pub(crate) fn format_timestamp_iso(ns: i64) -> String {
+    let base = format_timestamp_ns_precision(ns, 6);
+    trim_fraction(&base).replacen(' ', "T", 1)
+}
+
+/// PostgreSQL JSON rendering of a `TIME`: `HH:MM:SS[.fraction]`.
+pub(crate) fn format_time_iso(ns: i64) -> String {
+    trim_fraction(&format_time_ns(ns))
+}
+
+/// PostgreSQL JSON rendering of a `TIMESTAMPTZ` instant in `zone`:
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]±HH:MM[:SS]` — always a colon-form
+/// offset, as `to_json`/`to_jsonb`/`row_to_json` produce.
+pub(crate) fn format_timestamptz_iso(ns: i64, zone: crate::sql::tz::Zone) -> String {
+    let wall = zone.utc_to_wall(ns);
+    let mut out = format_timestamp_iso(wall);
+    let off = crate::sql::tz::format_offset(zone.offset_at(ns));
+    if off.len() == 3 {
+        // `+HH` -> `+HH:00` (JSON always carries minutes).
+        out.push_str(&off);
+        out.push_str(":00");
+    } else {
+        out.push_str(&off);
+    }
+    out
+}
+
 /// Whether a timestamp text carries an explicit zone designator
 /// (trailing `Z` or a numeric offset after the time part).
 pub(crate) fn text_has_zone_offset(text: &str) -> bool {
@@ -2123,6 +2199,30 @@ pub(crate) enum ExtractPart {
     Milliseconds,
     /// The seconds field times 1 000 000, as PostgreSQL.
     Microseconds,
+    /// `year / 10` (truncating), as PostgreSQL.
+    Decade,
+    /// `(year-1)/100+1` for positive years, as PostgreSQL.
+    Century,
+    /// `(year-1)/1000+1` for positive years, as PostgreSQL.
+    Millennium,
+}
+
+#[inline]
+fn century_of(year: i64) -> i64 {
+    if year > 0 {
+        (year - 1) / 100 + 1
+    } else {
+        year / 100
+    }
+}
+
+#[inline]
+fn millennium_of(year: i64) -> i64 {
+    if year > 0 {
+        (year - 1) / 1000 + 1
+    } else {
+        year / 1000
+    }
 }
 
 impl ExtractPart {
@@ -2160,11 +2260,18 @@ impl ExtractPart {
             Ok(ExtractPart::Milliseconds)
         } else if p.eq_ignore_ascii_case("microsecond") || p.eq_ignore_ascii_case("microseconds") {
             Ok(ExtractPart::Microseconds)
+        } else if p.eq_ignore_ascii_case("decade") || p.eq_ignore_ascii_case("decades") {
+            Ok(ExtractPart::Decade)
+        } else if p.eq_ignore_ascii_case("century") || p.eq_ignore_ascii_case("centuries") {
+            Ok(ExtractPart::Century)
+        } else if p.eq_ignore_ascii_case("millennium") || p.eq_ignore_ascii_case("millennia") {
+            Ok(ExtractPart::Millennium)
         } else {
             let other = p.to_ascii_lowercase();
             Err(format!(
                 "extract part {other:?} (supported: year, month, day, hour, minute, second, \
-                 dow, isodow, doy, week, isoyear, quarter, epoch, milliseconds, microseconds)"
+                 dow, isodow, doy, week, isoyear, quarter, decade, century, millennium, \
+                 julian, epoch, milliseconds, microseconds)"
             ))
         }
     }
@@ -2228,6 +2335,9 @@ impl ExtractPart {
             ExtractPart::Quarter => (i64::from(split_ns(ns).1) - 1) / 3 + 1,
             ExtractPart::Milliseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000_000,
             ExtractPart::Microseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000,
+            ExtractPart::Decade => split_ns(ns).0 / 10,
+            ExtractPart::Century => century_of(split_ns(ns).0),
+            ExtractPart::Millennium => millennium_of(split_ns(ns).0),
         }
     }
 
@@ -2686,7 +2796,8 @@ mod tests {
             let want_other = field.trim().to_ascii_lowercase();
             let want = format!(
                 "extract part {want_other:?} (supported: year, month, day, hour, minute, second, \
-                 dow, isodow, doy, week, isoyear, quarter, epoch, milliseconds, microseconds)"
+                 dow, isodow, doy, week, isoyear, quarter, decade, century, millennium, julian, \
+                 epoch, milliseconds, microseconds)"
             );
             match extract_part_ns(field, 0) {
                 Err(Error::Unsupported(msg)) => assert_eq!(msg, want),

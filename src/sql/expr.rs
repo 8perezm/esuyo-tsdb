@@ -29,10 +29,10 @@ use super::ext_agg::ExtAggFunc;
 use super::scalar_extra::{apply_extra, extract_float_field, extract_int_field};
 use super::tz::{self, PgInterval};
 use super::value::{
-    date_add_days, date_diff_days, date_trunc_ns, decimal_to_i64_round, float_to_i64_round,
-    float_to_i64_trunc, format_date_ns, format_time_ns, format_timestamptz_ns, parse_date_ns,
-    parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns, start_of_day_ns, ExtractPart, SqlType,
-    Value, NS_PER_DAY,
+    date_add_days, date_diff_days, date_trunc_ns, days_from_civil, decimal_to_i64_round,
+    float_to_i64_round, float_to_i64_trunc, format_date_ns, format_time_ns, format_timestamp_ns,
+    format_timestamptz_ns, parse_date_ns, parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns,
+    start_of_day_ns, ExtractPart, SqlType, Value, NS_PER_DAY,
 };
 
 /// Unary operators in the typed expression tree.
@@ -197,6 +197,46 @@ impl AggFunc {
             "weighted_avg" => Some(AggFunc::WAvg),
             name => ExtAggFunc::from_name(name).map(AggFunc::Ext),
         }
+    }
+
+    /// Every name (canonical and alias spellings) that
+    /// [`AggFunc::from_name`] resolves — the aggregate half of the
+    /// builtin registry a user function may not shadow (review N3).
+    #[allow(dead_code)] // registry API (review N3); used via plan.rs
+    pub fn all_names() -> Vec<&'static str> {
+        let mut out = vec![
+            "count",
+            "sum",
+            "min",
+            "max",
+            "avg",
+            "first",
+            "last",
+            "stddev_samp",
+            "stddev",
+            "stddev_pop",
+            "var_samp",
+            "variance",
+            "var_pop",
+            "median",
+            "array_agg",
+            "string_agg",
+            "percentile_cont",
+            "percentile_disc",
+            "wavg",
+            "vwap",
+            "weighted_sum",
+            "wsum",
+            "covar_samp",
+            "covariance",
+            "cov",
+            "covar_pop",
+            "corr",
+            "cor",
+            "weighted_avg",
+        ];
+        out.extend(ExtAggFunc::all_names());
+        out
     }
 
     /// Extension aggregate (implemented in `sql::ext_agg`).
@@ -395,6 +435,21 @@ pub enum Expr {
         /// Whether `NOT` is present.
         negated: bool,
     },
+    /// STRICT user-function null-propagation guard (review F11):
+    /// the result is NULL for every row where any argument in
+    /// `args` is NULL, and `body` is not evaluated for such rows.
+    /// This replaces the old CASE-wrapped guard (which cloned the
+    /// argument expressions and forced a per-row CASE path), so a
+    /// STRICT call over plain columns/constants vectorises exactly
+    /// like the inlined body.
+    StrictNull {
+        /// Strict argument expressions (evaluated once each).
+        args: Vec<Expr>,
+        /// Inlined body (arguments already substituted).
+        body: Box<Expr>,
+        /// Result type (the body's declared return type).
+        ty: SqlType,
+    },
 }
 
 impl Expr {
@@ -440,6 +495,7 @@ impl Expr {
             Expr::IsDistinctFrom { .. } | Expr::Exists { .. } => SqlType::Bool,
             Expr::ScalarSubquery { ty, .. } => *ty,
             Expr::InSubquery { .. } => SqlType::Bool,
+            Expr::StrictNull { ty, .. } => *ty,
         }
     }
 
@@ -511,6 +567,12 @@ impl Expr {
                 // not this query's; only the outer operand contributes.
                 Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
                 Expr::InSubquery { expr, .. } => stack.push(expr),
+                Expr::StrictNull { args, body, .. } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                    stack.push(body);
+                }
             }
         }
     }
@@ -578,6 +640,12 @@ impl Expr {
                 // Aggregates inside a subquery belong to the inner query.
                 Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
                 Expr::InSubquery { expr, .. } => stack.push(expr),
+                Expr::StrictNull { args, body, .. } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                    stack.push(body);
+                }
             }
         }
         false
@@ -648,6 +716,12 @@ impl Expr {
                 // inner query (subquery interiors excluded).
                 Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
                 Expr::InSubquery { expr, .. } => stack.push(expr),
+                Expr::StrictNull { args, body, .. } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                    stack.push(body);
+                }
             }
         }
         false
@@ -1372,10 +1446,217 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 target == SqlType::Jsonb,
             )?)),
         },
-        SqlType::Array(_) => Err(Error::Unsupported(
-            "CAST to an array type is not supported; use an ARRAY[...] literal".into(),
-        )),
+        SqlType::Array(oid) => {
+            // `'{...}'::elem[]`: parse the PostgreSQL array-literal
+            // text, cast every element to the element type, and
+            // re-render canonically. A bare scalar (no braces) is a
+            // one-element array, which is how folded bare array
+            // parameters arrive.
+            let elem_ty = SqlType::from_array_oid(oid).ok_or_else(|| {
+                Error::Unsupported(format!("cast to array OID {oid} is not supported"))
+            })?;
+            let rendered = match s {
+                ScalarRef::Null => return Ok(Value::Null),
+                ScalarRef::Text(t) => cast_array_literal_text(t, elem_ty, dict)?,
+                ScalarRef::Symbol(idx) => {
+                    let t = dict
+                        .get(idx)
+                        .ok_or_else(|| Error::TypeError("invalid symbol in array cast".into()))?;
+                    cast_array_literal_text(&t, elem_ty, dict)?
+                }
+                other => {
+                    let elem = format_array_element_text(other, elem_ty, elem_ty, dict)?;
+                    format_pg_array_literal(&[Some(elem)])
+                        .ok_or_else(|| Error::TypeError("cannot render array element".into()))?
+                }
+            };
+            Ok(Value::Text(rendered))
+        }
     }
+}
+
+/// Parse a PostgreSQL array-literal text (`{a,"b c",NULL}`) into its
+/// element texts (`None` for NULL elements). Bare text without braces
+/// is a single-element array. Backslash escapes inside quoted
+/// elements follow PostgreSQL's input rules.
+fn parse_pg_array_literal(text: &str) -> Result<Vec<Option<String>>> {
+    let t = text.trim();
+    if !t.starts_with('{') {
+        return Ok(vec![Some(t.to_string())]);
+    }
+    let bytes = t.as_bytes();
+    let mut pos = 1usize;
+    let mut out: Vec<Option<String>> = Vec::new();
+    let skip_ws = |pos: &mut usize| {
+        while *pos < bytes.len() && bytes[*pos] == b' ' {
+            *pos += 1;
+        }
+    };
+    skip_ws(&mut pos);
+    if pos < bytes.len() && bytes[pos] == b'}' {
+        return Ok(out);
+    }
+    loop {
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return Err(Error::TypeError(
+                "malformed array literal: missing '}'".into(),
+            ));
+        }
+        if bytes[pos] == b'"' {
+            pos += 1;
+            let mut elem = String::new();
+            loop {
+                if pos >= bytes.len() {
+                    return Err(Error::TypeError(
+                        "malformed array literal: unterminated quoted element".into(),
+                    ));
+                }
+                match bytes[pos] {
+                    b'\\' => {
+                        pos += 1;
+                        if pos < bytes.len() {
+                            // Copy the (possibly multi-byte) char.
+                            let ch_len = t[pos..].chars().next().map_or(1, |c| c.len_utf8());
+                            elem.push_str(&t[pos..pos + ch_len]);
+                            pos += ch_len;
+                        }
+                    }
+                    b'"' => {
+                        pos += 1;
+                        break;
+                    }
+                    _ => {
+                        let ch_len = t[pos..].chars().next().map_or(1, |c| c.len_utf8());
+                        elem.push_str(&t[pos..pos + ch_len]);
+                        pos += ch_len;
+                    }
+                }
+            }
+            out.push(Some(elem));
+        } else {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b',' && bytes[pos] != b'}' {
+                pos += 1;
+            }
+            let raw = t[start..pos].trim();
+            if raw.eq_ignore_ascii_case("null") {
+                out.push(None);
+            } else {
+                out.push(Some(raw.to_string()));
+            }
+        }
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return Err(Error::TypeError(
+                "malformed array literal: missing '}'".into(),
+            ));
+        }
+        match bytes[pos] {
+            b',' => pos += 1,
+            b'}' => break,
+            other => {
+                return Err(Error::TypeError(format!(
+                    "malformed array literal: unexpected '{}'",
+                    other as char
+                )))
+            }
+        }
+        skip_ws(&mut pos);
+        if pos < bytes.len() && bytes[pos] == b'}' {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Render element texts as a PostgreSQL array literal, applying
+/// PostgreSQL's output quoting (quote when the element is empty,
+/// looks like NULL, or contains whitespace, braces, commas, quotes
+/// or backslashes).
+fn format_pg_array_literal(elements: &[Option<String>]) -> Option<String> {
+    let mut out = String::from("{");
+    for (i, elem) in elements.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match elem {
+            None => out.push_str("NULL"),
+            Some(s) => {
+                let needs_quote = s.is_empty()
+                    || s.eq_ignore_ascii_case("null")
+                    || s.bytes().any(|b| {
+                        b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b',' | b'"' | b'\\')
+                    });
+                if needs_quote {
+                    out.push('"');
+                    for ch in s.chars() {
+                        if ch == '"' || ch == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(s);
+                }
+            }
+        }
+    }
+    out.push('}');
+    Some(out)
+}
+
+/// Format one scalar as an array element of type `elem_ty`, casting
+/// from its own type first (temporal elements render in their
+/// PostgreSQL forms: DATE `YYYY-MM-DD`, TIME `HH:MM:SS`, TIMESTAMPTZ
+/// in the session zone, INTERVAL via the PostgreSQL interval text).
+fn format_array_element_text(
+    s: ScalarRef<'_>,
+    source_ty: SqlType,
+    elem_ty: SqlType,
+    dict: &SymSnapshot,
+) -> Result<String> {
+    if s.is_null() {
+        return Err(Error::TypeError("NULL array element".into()));
+    }
+    let v = cast_expr_scalar(s, source_ty, elem_ty, dict)?;
+    Ok(match (&v, elem_ty) {
+        (Value::Date(ns), _) | (Value::Timestamp(ns), SqlType::Date) => format_date_ns(*ns),
+        (Value::Time(ns), _) | (Value::Timestamp(ns), SqlType::Time) => format_time_ns(*ns),
+        (Value::TimestampTz(ns), _) => format_timestamptz_ns(*ns, tz::current_zone()),
+        (Value::Timestamp(ns), SqlType::TimestampTz) => {
+            format_timestamptz_ns(*ns, tz::current_zone())
+        }
+        (Value::Timestamp(ns), _) => format_timestamp_ns(*ns),
+        (Value::Interval(iv), _) => tz::format_interval_pg(*iv),
+        (Value::Text(t), _) => t.clone(),
+        _ => v.to_text().unwrap_or_default(),
+    })
+}
+
+/// Cast every element of an array-literal text to `elem_ty` and
+/// re-render it canonically (the runtime side of `text::elem[]` and
+/// of bare whole-array parameters).
+fn cast_array_literal_text(text: &str, elem_ty: SqlType, dict: &SymSnapshot) -> Result<String> {
+    let elements = parse_pg_array_literal(text)?;
+    let mut rendered: Vec<Option<String>> = Vec::with_capacity(elements.len());
+    for elem in elements {
+        match elem {
+            None => rendered.push(None),
+            Some(t) => {
+                let s = ScalarRef::Text(&t);
+                rendered.push(Some(format_array_element_text(
+                    s,
+                    SqlType::Text,
+                    elem_ty,
+                    dict,
+                )?));
+            }
+        }
+    }
+    format_pg_array_literal(&rendered)
+        .ok_or_else(|| Error::TypeError("cannot render array literal".into()))
 }
 
 /// Cast a scalar to `target`, using the source expression's type to keep
@@ -1459,6 +1740,40 @@ fn cast_expr_scalar(
         return match s {
             ScalarRef::Null => Ok(Value::Null),
             ScalarRef::Timestamp(ns) => Ok(Value::Text(format_time_ns(ns))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    // DATE -> TIMESTAMPTZ: midnight of that calendar day read in the
+    // session zone (PostgreSQL). The stored ns is the zoneless
+    // midnight wall reading, so the zone conversion shifts it.
+    if source == SqlType::Date && target == SqlType::TimestampTz {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::TimestampTz(tz::current_zone().wall_to_utc(ns))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    // TIME -> TIMESTAMP / TIMESTAMPTZ / DATE: PostgreSQL anchors a
+    // bare time at 2000-01-01.
+    if source == SqlType::Time
+        && matches!(
+            target,
+            SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+        )
+    {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => {
+                let anchor = days_from_civil(2000, 1, 1) * NS_PER_DAY;
+                let wall = anchor.saturating_add(ns);
+                Ok(match target {
+                    SqlType::Timestamp => Value::Timestamp(wall),
+                    SqlType::TimestampTz => {
+                        Value::TimestampTz(tz::current_zone().wall_to_utc(wall))
+                    }
+                    _ => Value::Date(anchor),
+                })
+            }
             _ => cast_scalar(s, target, dict),
         };
     }
@@ -2000,9 +2315,136 @@ pub fn format_type_name(oid: i64) -> String {
         26 => "oid".into(),
         2950 => "uuid".into(),
         2205 => "regclass".into(),
+        1700 => "numeric".into(),
+        1082 => "date".into(),
+        114 => "json".into(),
+        3802 => "jsonb".into(),
         0 => "unknown".into(),
         other => format!("oid {other}"),
     }
+}
+
+#[cfg(test)]
+mod catalog_type_name_tests {
+    use super::*;
+
+    #[test]
+    fn type_name_to_oid_common_and_unknown() {
+        assert_eq!(type_name_to_oid("text"), Some(25));
+        assert_eq!(type_name_to_oid("int4"), Some(23));
+        assert_eq!(type_name_to_oid("TIMESTAMP"), Some(1114));
+        assert_eq!(type_name_to_oid("pg_catalog.varchar"), Some(1043));
+        assert_eq!(type_name_to_oid("no_such_type"), None);
+    }
+
+    #[test]
+    fn format_type_with_numeric_typmod() {
+        let tm = crate::types::encode_numeric_typmod(10, 2);
+        assert_eq!(
+            format_type_with_typmod(1700, i64::from(tm)),
+            "numeric(10,2)"
+        );
+        let tm0 = crate::types::encode_numeric_typmod(8, 0);
+        assert_eq!(format_type_with_typmod(1700, i64::from(tm0)), "numeric(8)");
+        assert_eq!(format_type_with_typmod(1700, -1), "numeric");
+    }
+}
+
+/// `format_type(oid, typmod)` with PostgreSQL typmod formatting. Only the
+/// types that carry a meaningful typmod in the catalog are special-cased;
+/// everything else falls back to the plain type name.
+pub fn format_type_with_typmod(oid: i64, typmod: i64) -> String {
+    if typmod < 0 {
+        return format_type_name(oid);
+    }
+    let tm = typmod as i32;
+    match oid {
+        1700 => {
+            let p = crate::types::numeric_precision(tm);
+            let s = crate::types::numeric_scale(tm);
+            match p {
+                None => "numeric".into(),
+                Some(p) if s == 0 => format!("numeric({p})"),
+                Some(p) => format!("numeric({p},{s})"),
+            }
+        }
+        1043 => format!("character varying({})", typmod - 4),
+        1042 => format!("character({})", typmod - 4),
+        _ => format_type_name(oid),
+    }
+}
+
+/// Reverse of [`format_type_name`] for `to_regtype(name)`: resolve a
+/// PostgreSQL type name (as sent by client type-introspection queries such
+/// as psycopg/SQLAlchemy's) to its catalog OID. Names are matched case
+/// insensitively and with surrounding whitespace/quotes trimmed, accepting
+/// both SQL spellings (`integer`, `character varying`) and pg aliases
+/// (`int4`, `varchar`). Unknown names resolve to `NULL`, as PostgreSQL's
+/// `to_regtype` does for a name that does not exist.
+pub fn type_name_to_oid(name: &str) -> Option<i64> {
+    let n = name.trim().trim_matches('"').trim().to_ascii_lowercase();
+    // Normalise simple typmod suffixes (e.g. `varchar(10)`, `numeric(8,2)`).
+    let head = match n.find('(') {
+        Some(p) => n[..p].trim_end(),
+        None => n.as_str(),
+    };
+    let oid = match head {
+        "bool" | "boolean" => 16,
+        "char" | "\"char\"" => 18,
+        "name" => 19,
+        "int2" | "smallint" | "smallserial" => 21,
+        "xid" => 28,
+        "int2vector" => 22,
+        "int4" | "int" | "integer" | "serial" | "serial4" => 23,
+        "oid" => 26,
+        "oidvector" => 30,
+        "text" => 25,
+        "tid" => 27,
+        "cid" => 29,
+        "json" => 114,
+        "point" => 600,
+        "float4" | "real" => 700,
+        "float8" | "double precision" | "double" | "float" => 701,
+        "unknown" => 705,
+        "circle" => 718,
+        "money" => 790,
+        "macaddr" => 829,
+        "inet" => 869,
+        "cidr" => 650,
+        "bpchar" | "character" => 1042,
+        "varchar" | "character varying" => 1043,
+        "date" => 1082,
+        "time" | "time without time zone" => 1083,
+        "timestamp" | "timestamp without time zone" => 1114,
+        "timestamptz" | "timestamp with time zone" => 1184,
+        "interval" => 1186,
+        "numeric" | "decimal" | "dec" => 1700,
+        "uuid" | "guid" => 2950,
+        "jsonb" => 3802,
+        "int8" | "bigint" | "bigserial" => 20,
+        "int2[]" | "smallint[]" => 1005,
+        "int4[]" | "integer[]" => 1007,
+        "oid[]" => 1028,
+        "text[]" => 1009,
+        "bool[]" | "boolean[]" => 1000,
+        "int8[]" | "bigint[]" => 1016,
+        "float4[]" | "real[]" => 1021,
+        "float8[]" | "double precision[]" => 1022,
+        "varchar[]" | "character varying[]" => 1015,
+        "regclass" => 2205,
+        "regtype" => 2206,
+        "regproc" => 24,
+        _ => {
+            // `pg_catalog.<name>` and any remaining alias: try stripping a
+            // schema prefix once more before giving up.
+            let tail = head.rsplit('.').next().unwrap_or(head).trim();
+            if tail != head {
+                return type_name_to_oid(tail);
+            }
+            return None;
+        }
+    };
+    Some(oid)
 }
 
 fn pg_size_pretty(mut v: i64) -> String {
@@ -2051,6 +2493,28 @@ pub fn apply_function_scalar(
 ) -> Result<Value> {
     match name {
         "now" => Ok(Value::Timestamp(now_ns)),
+        // `ARRAY[...]` constructor (planned under this synthetic
+        // name): elements are cast to the array's element type and
+        // rendered as a PostgreSQL array literal.
+        "__array_ctor" => {
+            let elem_ty = match ty {
+                SqlType::Array(oid) => SqlType::from_array_oid(oid)
+                    .ok_or_else(|| Error::Unsupported(format!("array OID {oid} unsupported")))?,
+                _ => SqlType::Text,
+            };
+            let mut rendered: Vec<Option<String>> = Vec::with_capacity(args.len());
+            for (i, a) in args.iter().enumerate() {
+                if a.is_null() {
+                    rendered.push(None);
+                } else {
+                    let src = arg_tys.get(i).copied().unwrap_or(SqlType::Null);
+                    rendered.push(Some(format_array_element_text(*a, src, elem_ty, dict)?));
+                }
+            }
+            Ok(Value::Text(format_pg_array_literal(&rendered).ok_or_else(
+                || Error::TypeError("cannot render array literal".into()),
+            )?))
+        }
         // PostgreSQL client-introspection helpers. They are additive
         // match arms: no existing function evaluation is changed.
         "chr" => match args.first().copied().unwrap_or(ScalarRef::Null) {
@@ -2434,6 +2898,9 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let unit_text = scalar_to_text_string(unit, dict).unwrap_or_default();
+            if let ScalarRef::Interval(iv) = ts {
+                return Ok(Value::Interval(tz::date_trunc_interval(&unit_text, iv)?));
+            }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             if ty == SqlType::TimestampTz {
                 let zone = match args.get(2).copied() {
@@ -2456,6 +2923,38 @@ pub fn apply_function_scalar(
                 Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
             } else {
                 Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
+            }
+        }
+        "age" => {
+            let a = args.first().copied().unwrap_or(ScalarRef::Null);
+            let b = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if a.is_null() || b.is_null() {
+                return Ok(Value::Null);
+            }
+            if let (ScalarRef::Interval(ia), ScalarRef::Interval(ib)) = (a, b) {
+                // age(interval, interval): symbolic component
+                // difference, justified like PostgreSQL.
+                let diff = PgInterval {
+                    months: ia.months - ib.months,
+                    days: ia.days - ib.days,
+                    ns: ia.ns - ib.ns,
+                };
+                return Ok(Value::Interval(tz::justify_interval(diff)));
+            }
+            let a_ns = scalar_to_timestamp(a)?.unwrap_or(0);
+            let b_ns = scalar_to_timestamp(b)?.unwrap_or(0);
+            let a_ty = arg_tys.first().copied().unwrap_or(SqlType::Null);
+            let b_ty = arg_tys.get(1).copied().unwrap_or(SqlType::Null);
+            if a_ty == SqlType::TimestampTz || b_ty == SqlType::TimestampTz {
+                // TIMESTAMPTZ age is computed on session-zone wall
+                // readings, as in PostgreSQL.
+                let zone = tz::current_zone();
+                Ok(Value::Interval(tz::age_interval(
+                    zone.utc_to_wall(a_ns),
+                    zone.utc_to_wall(b_ns),
+                )))
+            } else {
+                Ok(Value::Interval(tz::age_interval(a_ns, b_ns)))
             }
         }
         "timezone" | "__at_time_zone" => {
@@ -2639,7 +3138,18 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let oid = scalar_as_i64(oid_arg).unwrap_or(0);
-            Ok(Value::Text(format_type_name(oid)))
+            let typmod = args.get(1).copied().and_then(scalar_as_i64).unwrap_or(-1);
+            Ok(Value::Text(format_type_with_typmod(oid, typmod)))
+        }
+        "to_regtype" => {
+            // PostgreSQL `to_regtype(name)` returns NULL for an unknown name
+            // (unlike the `::regtype` cast, which errors). Client introspection
+            // (psycopg/SQLAlchemy) calls this before issuing its type query.
+            let name_arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_to_text_string(name_arg, dict) {
+                None => Ok(Value::Null),
+                Some(s) => Ok(type_name_to_oid(&s).map(Value::Long).unwrap_or(Value::Null)),
+            }
         }
         "pg_encoding_to_char" => {
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -3033,8 +3543,31 @@ pub fn apply_function_scalar(
                     } else {
                         t
                     };
-                    Ok(Value::Text(first.trim_matches('"').to_string()))
+                    let first = first.trim().trim_matches('"');
+                    // pg_index.indkey / pg_constraint.conkey are integer
+                    // vectors stored as space-separated text; decode numeric
+                    // elements as integers so SQLAlchemy's reflection join on
+                    // pg_attribute.attnum (= unnest(indkey)) type-checks.
+                    if let Ok(n) = first.parse::<i64>() {
+                        return Ok(Value::Long(n));
+                    }
+                    Ok(Value::Text(first.to_string()))
                 }
+            }
+        }
+        "generate_subscripts" => {
+            // Single-value stub: in SELECT-list position this set-returning
+            // function yields its first subscript (1) for a non-NULL array,
+            // mirroring `unnest`'s first-element stub. SQLAlchemy's PK/index
+            // reflection pairs `generate_subscripts(indkey, 1)` with
+            // `unnest(indkey)` in the projection; returning 1 gives a correct
+            // single-column key (a multi-column key is degraded to its first
+            // column, like the existing unnest stub).
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Long(1))
             }
         }
         "pg_get_functiondef" => {
@@ -3351,12 +3884,9 @@ pub fn apply_function_scalar(
             let value = x.to_value(dict);
             Ok(Value::Text(super::json_value::sql_to_json(
                 &value,
-                if canonical {
-                    SqlType::Jsonb
-                } else {
-                    SqlType::Json
-                },
+                xt,
                 xt == SqlType::Json || xt == SqlType::Jsonb,
+                canonical,
             )?))
         }
         "json_build_object" | "jsonb_build_object" => {
@@ -3379,12 +3909,9 @@ pub fn apply_function_scalar(
                 let vt = arg_tys.get(2 * i + 1).copied().unwrap_or(SqlType::Null);
                 let fragment = super::json_value::sql_to_json(
                     &pair[1].to_value(dict),
-                    if canonical {
-                        SqlType::Jsonb
-                    } else {
-                        SqlType::Json
-                    },
+                    vt,
                     vt == SqlType::Json || vt == SqlType::Jsonb,
+                    canonical,
                 )?;
                 // Last duplicate key wins, as in PostgreSQL.
                 if let Some(existing) = members.iter_mut().find(|(k, _)| *k == key) {
@@ -3739,6 +4266,39 @@ impl<'a> Vector<'a> {
     /// Materialize row `i` as a [`Value`].
     pub fn get_value(&self, i: usize, dict: &SymSnapshot) -> Value {
         self.get_scalar(i, dict).to_value(dict)
+    }
+
+    /// Whether any of the first `len` rows is NULL, mirroring
+    /// [`Vector::get_scalar`] exactly (sentinels, NaN-as-NULL for
+    /// float slices, out-of-range reads as NULL). Slice/vector
+    /// variants scan their storage directly — no per-row
+    /// `ScalarRef` materialisation — which keeps the STRICT
+    /// guard's no-NULL fast path (review F11) at typed-kernel
+    /// speed. Exotic variants fall back to the `get_scalar` loop.
+    pub fn any_null_in(&self, len: usize, dict: &SymSnapshot) -> bool {
+        let n = len;
+        match self {
+            Vector::Const(v) => n > 0 && v.is_null(),
+            Vector::BoolSlice(v) => v.len() < n,
+            Vector::BoolVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
+            Vector::ShortSlice(v) => v.len() < n || v[..n].contains(&SHORT_NULL),
+            Vector::IntSlice(v) => v.len() < n || v[..n].contains(&INT_NULL),
+            Vector::LongSlice(v) => v.len() < n || v[..n].contains(&LONG_NULL),
+            Vector::LongVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
+            Vector::RealSlice(v) => v.len() < n || v[..n].iter().any(|x| x.is_nan()),
+            Vector::FloatSlice(v) => v.len() < n || v[..n].iter().any(|x| x.is_nan()),
+            Vector::FloatVec(v) => {
+                v.len() < n
+                    || v[..n]
+                        .iter()
+                        .any(|x| x.is_none() || x.is_some_and(|f| f.is_nan()))
+            }
+            Vector::TimestampSlice(v) => v.len() < n || v[..n].contains(&TIMESTAMP_NULL),
+            Vector::TimestampVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
+            Vector::SymbolSlice(v) => v.len() < n || v[..n].contains(&SYMBOL_NULL),
+            Vector::TextVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
+            _ => (0..n).any(|i| self.get_scalar(i, dict).is_null()),
+        }
     }
 }
 
@@ -6355,6 +6915,66 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             }
             Ok(Vector::BoolVec(out))
         }
+        Expr::StrictNull { args, body, ty } => {
+            // Review F11: evaluate each strict argument once
+            // (plain columns/constants are borrowed/const vectors,
+            // so this is free on the hot path) and the body once,
+            // vectorised — no CASE, no per-row materialisation
+            // when no argument row is NULL.
+            let mut arg_vecs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_vecs.push(eval_expr(a, chunk)?);
+            }
+            let null_row = |i: usize| {
+                arg_vecs
+                    .iter()
+                    .any(|v| v.get_scalar(i, chunk.dict).is_null())
+            };
+            if !arg_vecs
+                .iter()
+                .any(|v| v.any_null_in(chunk.len, chunk.dict))
+            {
+                return eval_expr(body, chunk);
+            }
+            match eval_expr(body, chunk) {
+                Ok(body_vec) => {
+                    let mut values = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        if null_row(i) {
+                            values.push(Value::Null);
+                        } else {
+                            values.push(cast_scalar(
+                                body_vec.get_scalar(i, chunk.dict),
+                                *ty,
+                                chunk.dict,
+                            )?);
+                        }
+                    }
+                    build_typed_vector(values, *ty)
+                }
+                Err(_) => {
+                    // The body errors somewhere (possibly on a
+                    // NULL-argument row the guard must skip, as
+                    // in the CASE fallback): evaluate the body
+                    // per row only where every strict argument
+                    // is non-NULL.
+                    let mut values = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        if null_row(i) {
+                            values.push(Value::Null);
+                            continue;
+                        }
+                        let row = row_chunk(chunk, i);
+                        let value = {
+                            let v = eval_expr(body, &row)?;
+                            cast_scalar(v.get_scalar(0, row.dict), *ty, row.dict)?
+                        };
+                        values.push(value);
+                    }
+                    build_typed_vector(values, *ty)
+                }
+            }
+        }
         // Uncorrelated subqueries are rewritten to literals / IN lists by
         // the executor (`execute_query`) before any chunk evaluation;
         // reaching here means an internal call site skipped rewriting.
@@ -6924,6 +7544,19 @@ pub fn eval_group_expr(
             let rv = eval_group_expr(right, group_exprs, key_values, agg_values, dict, now_ns)?;
             let distinct = is_distinct_scalars(value_scalar(&lv), value_scalar(&rv), dict)?;
             Ok(Value::Bool(distinct != *negated))
+        }
+        Expr::StrictNull { args, body, ty } => {
+            // Review F11: any NULL strict argument yields NULL
+            // without evaluating the body.
+            for a in args {
+                let v = eval_group_expr(a, group_exprs, key_values, agg_values, dict, now_ns)?;
+                if v.is_null() {
+                    // `is_null` on Value: NULL literal only.
+                    return Ok(Value::Null);
+                }
+            }
+            let v = eval_group_expr(body, group_exprs, key_values, agg_values, dict, now_ns)?;
+            cast_scalar(value_scalar(&v), *ty, dict)
         }
         Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => Err(
             Error::Unsupported("subquery was not rewritten before evaluation (internal)".into()),
