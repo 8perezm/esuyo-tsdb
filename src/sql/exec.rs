@@ -83,8 +83,8 @@ use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
 use super::value::{
     date_of_timestamp_ns, day_start_ns, decimal_to_i64_round, float_to_i64_round, format_float,
-    format_timestamp_ns, parse_timestamp_ns, ExecStats, QueryResult, ResultColumn, ResultSet,
-    SqlType, Value,
+    format_timestamp_ns, parse_timestamp_ns, symbol_text_at, ExecStats, QueryResult, ResultColumn,
+    ResultSet, SqlType, Value,
 };
 
 /// Rows per parallel chunk task.
@@ -15356,7 +15356,15 @@ fn numeric_typed_ok(def: &AggregateDef) -> bool {
         // values through `ScalarRef::Uuid` / `KeyVal::Uuid`.
         Some(SqlType::Uuid) => false,
         Some(SqlType::Numeric(_)) => match def.func {
-            AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
+            // Sum over a plain numeric column may run typed even
+            // without a fixed-tier typmod: the `SumNum` accumulator
+            // locks its scale from the first value and promotes to
+            // exact `Decimal` adds on any scale/cell surprise,
+            // reproducing the generic `SumDecimal` arithmetic
+            // (see `num_sum_push_dec`). Avg/Min/Max keep requiring
+            // the typmod scale.
+            AggFunc::Sum => matches!(def.arg, Some(Expr::Column { .. })),
+            AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
                 matches!(def.arg, Some(Expr::Column { .. })) && numeric_agg_scale(def).is_some()
             }
             AggFunc::Count | AggFunc::First | AggFunc::Last => true,
@@ -15744,6 +15752,11 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
         AggFunc::Sum => {
             if let Some(scale) = numeric_agg_scale(def) {
                 Acc::SumNum(NumSumState::new(scale))
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                // Unconstrained numeric sum: scale 0 is only the
+                // unlocked placeholder; the first push locks the
+                // true scale (or promotes to exact Decimal adds).
+                Acc::SumNum(NumSumState::new(0))
             } else if matches!(def.ty, SqlType::Float | SqlType::Real) {
                 Acc::SumFloat(0.0, 0)
             } else {
@@ -24604,13 +24617,13 @@ fn wval_cmp(a: WVal, b: WVal) -> std::cmp::Ordering {
 /// `sorted` holds row indexes in window order; all arithmetic is on
 /// typed scalars (`f64`, `i128`, typed sentinels) with no per-row `Value`.
 #[allow(clippy::too_many_arguments)]
-fn compute_financial_window_typed(
+fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
     def: &WindowDef,
     arg: &WinCol<'_>,
     sorted: &[u32],
-    out: &mut RelCol,
     gs: usize,
     cancel: Option<&CancelToken>,
+    emit: &mut F,
 ) -> Option<()> {
     let m = sorted.len();
     if m == 0 {
@@ -24642,7 +24655,7 @@ fn compute_financial_window_typed(
                             let s = pref[pos + 1] - pref[l];
                             WVal::F(if is_avg { s / c as f64 } else { s })
                         };
-                        win_set(out, sorted[pos] as usize, v);
+                        emit(pos, v);
                     }
                 } else {
                     let mut pref = vec![0i128; m + 1];
@@ -24663,7 +24676,7 @@ fn compute_financial_window_typed(
                         } else {
                             WVal::I(i128_to_i64_clamped(pref[pos + 1] - pref[l]))
                         };
-                        win_set(out, sorted[pos] as usize, v);
+                        emit(pos, v);
                     }
                 }
             }
@@ -24677,11 +24690,7 @@ fn compute_financial_window_typed(
                 }
                 for pos in 0..m {
                     let l = pos.saturating_sub(win - 1);
-                    win_set(
-                        out,
-                        sorted[pos] as usize,
-                        WVal::I((pref[pos + 1] - pref[l]) as i64),
-                    );
+                    emit(pos, WVal::I((pref[pos + 1] - pref[l]) as i64));
                 }
             }
             AggFunc::Min | AggFunc::Max => {
@@ -24724,7 +24733,7 @@ fn compute_financial_window_typed(
                         Some(&f) if f >= l => arg.scalar(sorted[f] as usize),
                         _ => WVal::Null,
                     };
-                    win_set(out, sorted[pos] as usize, v);
+                    emit(pos, v);
                 }
             }
             AggFunc::StddevSamp => {
@@ -24756,7 +24765,7 @@ fn compute_financial_window_typed(
                         let var = ((b - a * a / c as f64) / (c - 1) as f64).max(0.0);
                         WVal::F(var.sqrt())
                     };
-                    win_set(out, sorted[pos] as usize, v);
+                    emit(pos, v);
                 }
             }
             _ => return None,
@@ -24781,7 +24790,7 @@ fn compute_financial_window_typed(
                     },
                     _ => WVal::Null,
                 };
-                win_set(out, row, v);
+                emit(pos, v);
                 prev = Some(cur);
             }
         }
@@ -24804,21 +24813,21 @@ fn compute_financial_window_typed(
                     }
                     _ => WVal::Null,
                 };
-                win_set(out, row, v);
+                emit(pos, v);
                 prev = Some(cur);
             }
         }
         WindowFunc::Fills => {
             let mut last: WVal = WVal::Null;
-            for &pos in sorted {
-                if checked(gs + pos as usize) {
+            for (idx, &row) in sorted.iter().enumerate() {
+                if checked(gs + row as usize) {
                     return None;
                 }
-                let cur = arg.scalar(pos as usize);
+                let cur = arg.scalar(row as usize);
                 if !cur.is_null_like() {
                     last = cur;
                 }
-                win_set(out, pos as usize, last);
+                emit(idx, last);
             }
         }
         _ => return None,
@@ -24896,13 +24905,29 @@ fn compute_window_column_fast(
         None => None,
         Some(d) => Some(WinCol::from_rel(rel, win_plain_column(d)?)?),
     };
-    // Numeric-result windows (sum/avg over bigint or numeric
-    // arguments, task N3 §11.4) decline the typed fast path: its
-    // WVal writes have no exact-Decimal accumulator (sums beyond
-    // i64 must stay exact), so the generic Value path finalizes
-    // them. (Numeric *arguments* already decline above via
-    // `WinCol::from_rel`.)
-    if matches!(def.ty, SqlType::Numeric(_)) {
+    // Numeric-result windows (sum/avg over bigint arguments, task
+    // N3 §11.4) run the typed kernels only for the shapes whose
+    // generic arithmetic they reproduce exactly: `sum` over an
+    // integer argument uses the same checked-i128 prefix sums with
+    // i64-clamped finals as the generic Value kernel (whose clamped
+    // `Long` values convert to `Numeric` in `relcol_from_values`
+    // exactly as `win_set`'s Numeric arm converts the clamped
+    // `WVal::I`), and `avg` over an integer argument uses the same
+    // f64 prefix-sum/count finals (converted via
+    // `Decimal::from_f64` on both paths). Everything else with a
+    // numeric result — numeric arguments (already declined via
+    // `WinCol::from_rel`), float/timestamp arguments, and the
+    // financial `Moving` functions — keeps declining to the generic
+    // path, which finalizes those with exact `Decimal` arithmetic.
+    if matches!(def.ty, SqlType::Numeric(_))
+        && !matches!(
+            (&def.func, &arg_col),
+            (
+                WindowFunc::Agg(AggFunc::Sum | AggFunc::Avg),
+                Some(WinCol::I(_))
+            )
+        )
+    {
         return None;
     }
     // RANGE frames with an offset bound are evaluated only by the
@@ -24952,13 +24977,12 @@ fn compute_window_column_fast(
         // The newer ranking/value functions (percent_rank, cume_dist,
         // ntile, nth_value, prds, differ, moving median) likewise
         // decline to the generic path.
-        WindowFunc::Ema
-        | WindowFunc::PercentRank
-        | WindowFunc::CumeDist
-        | WindowFunc::Ntile
-        | WindowFunc::NthValue
-        | WindowFunc::Prds
-        | WindowFunc::Differ => return None,
+        WindowFunc::Ema | WindowFunc::Prds | WindowFunc::Differ => return None,
+        WindowFunc::PercentRank | WindowFunc::CumeDist | WindowFunc::Ntile => {}
+        WindowFunc::NthValue => match &arg_col {
+            Some(_) => {}
+            None => return None,
+        },
         WindowFunc::Moving(_) => return None,
         WindowFunc::Lag | WindowFunc::Lead | WindowFunc::FirstValue | WindowFunc::LastValue => {}
         WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {}
@@ -25377,56 +25401,382 @@ fn compute_window_column_fast(
             (perm, segments)
         };
 
-    for (gs, ge) in segments {
-        if cancelled_at(gs) {
-            return None;
-        }
-        let m = ge - gs;
-        if m == 0 {
-            continue;
-        }
-        // Order within the segment: skip the sort when already ordered.
+    // Segment kernels run sequentially for small inputs (the
+    // original loop: per-segment already-ordered check, then the
+    // kernel writing into the output column by original row) or in
+    // parallel across segments for large ones (segments sorted by
+    // packed order keys in parallel, kernels writing a
+    // perm-ordered buffer slice per segment, then one scatter back
+    // to original row order). Segments are independent once the
+    // permutation fixed partition+order, so results are
+    // thread-count invariant either way. Both paths share the
+    // per-segment kernel body below through its `emit(pos, value)`
+    // sink (pos = position in the segment's sorted order).
+    let use_parallel = n >= 8192;
+    let result: Option<RelCol> = if use_parallel {
         if let Some((ocol, desc, nulls_first)) = &order {
             let nulls_first_eff = nulls_first.unwrap_or(*desc);
-            let oriented = |row: usize| -> (u8, u64) {
-                match ocol.packed(row) {
-                    None => (if nulls_first_eff { 0 } else { 1 }, 0),
-                    Some(p) => (
-                        if nulls_first_eff { 1 } else { 0 },
-                        if *desc { !p } else { p },
-                    ),
-                }
-            };
-            let mut already = true;
-            for p in 1..m {
-                if cancelled_at(gs + p) {
-                    return None;
-                }
-                if oriented(perm[gs + p] as usize) < oriented(perm[gs + p - 1] as usize) {
-                    already = false;
-                    break;
-                }
-            }
-            if !already {
-                let seg = perm.get_mut(gs..ge)?;
-                if cancel.is_some() {
-                    // Cancellable merge sort (checked per chunk of
-                    // merges); row tiebreaker keeps order identical.
-                    if merge_sort_cancellable(
-                        seg,
-                        |&a, &b| (oriented(a as usize), a).cmp(&(oriented(b as usize), b)),
-                        cancel,
-                    )
-                    .is_err()
-                    {
+            let parts = split_by_segments(&mut perm, &segments)?;
+            let sorted_ok = parts
+                .into_par_iter()
+                .map(|seg| -> Option<()> {
+                    if cancel.is_some_and(|t| t.is_cancelled()) {
                         return None;
                     }
-                } else {
-                    seg.sort_unstable_by_key(|&row| (oriented(row as usize), row));
+                    let m = seg.len();
+                    if m <= 1 {
+                        return Some(());
+                    }
+                    // Packed order key in one u128: rank bits (NULL
+                    // placement), oriented key bits, then the row id
+                    // (the stable tiebreaker), so one tuple sort
+                    // reproduces the `(rank, bits, row)` order.
+                    let mut keys: Vec<(u128, u32)> = Vec::with_capacity(m);
+                    for &row in seg.iter() {
+                        let (rank, bits) = match ocol.packed(row as usize) {
+                            None => (if nulls_first_eff { 0u8 } else { 1u8 }, 0u64),
+                            Some(p) => (
+                                if nulls_first_eff { 1u8 } else { 0u8 },
+                                if *desc { !p } else { p },
+                            ),
+                        };
+                        let key = ((rank as u128) << 96) | ((bits as u128) << 32) | u128::from(row);
+                        keys.push((key, row));
+                    }
+                    keys.sort_unstable();
+                    for (slot, &(_, row)) in seg.iter_mut().zip(keys.iter()) {
+                        *slot = row;
+                    }
+                    Some(())
+                })
+                .collect::<Option<Vec<()>>>()
+                .is_some();
+            if !sorted_ok {
+                return None;
+            }
+        }
+        match RelCol::empty_like(def.ty) {
+            RelCol::Float(_) => {
+                let buf = run_parallel(
+                    def,
+                    &perm,
+                    &segments,
+                    &arg_col,
+                    &default_col,
+                    &order,
+                    cancel,
+                    f64::NAN,
+                    |slot: &mut f64, v| {
+                        *slot = match v {
+                            WVal::F(x) => x,
+                            WVal::I(x) | WVal::T(x) => x as f64,
+                            _ => f64::NAN,
+                        };
+                    },
+                )?;
+                Some(RelCol::Float(buf))
+            }
+            RelCol::Long(_) => {
+                let buf = run_parallel(
+                    def,
+                    &perm,
+                    &segments,
+                    &arg_col,
+                    &default_col,
+                    &order,
+                    cancel,
+                    LONG_NULL,
+                    |slot: &mut i64, v| {
+                        *slot = match v {
+                            WVal::I(x) | WVal::T(x) => x,
+                            _ => LONG_NULL,
+                        };
+                    },
+                )?;
+                Some(RelCol::Long(buf))
+            }
+            RelCol::Bool(_) => {
+                let buf = run_parallel(
+                    def,
+                    &perm,
+                    &segments,
+                    &arg_col,
+                    &default_col,
+                    &order,
+                    cancel,
+                    None,
+                    |slot: &mut Option<bool>, v| {
+                        *slot = match v {
+                            WVal::B(b) => Some(b),
+                            _ => None,
+                        };
+                    },
+                )?;
+                Some(RelCol::Bool(buf))
+            }
+            RelCol::Timestamp(_) => {
+                let buf = run_parallel(
+                    def,
+                    &perm,
+                    &segments,
+                    &arg_col,
+                    &default_col,
+                    &order,
+                    cancel,
+                    i64::MIN,
+                    |slot: &mut i64, v| {
+                        *slot = match v {
+                            WVal::T(x) => x,
+                            _ => i64::MIN,
+                        };
+                    },
+                )?;
+                Some(RelCol::Timestamp(buf))
+            }
+            RelCol::Symbol(_) => {
+                let buf = run_parallel(
+                    def,
+                    &perm,
+                    &segments,
+                    &arg_col,
+                    &default_col,
+                    &order,
+                    cancel,
+                    SYMBOL_NULL,
+                    |slot: &mut u32, v| {
+                        *slot = match v {
+                            WVal::S(x) => x,
+                            _ => SYMBOL_NULL,
+                        };
+                    },
+                )?;
+                Some(RelCol::Symbol(buf))
+            }
+            RelCol::Numeric(_) => {
+                let buf = run_parallel(
+                    def,
+                    &perm,
+                    &segments,
+                    &arg_col,
+                    &default_col,
+                    &order,
+                    cancel,
+                    None,
+                    |slot: &mut Option<Decimal>, v| {
+                        *slot = match v {
+                            WVal::I(x) => Some(Decimal::from_i64(x)),
+                            WVal::F(x) => Some(Decimal::from_f64(x)),
+                            _ => None,
+                        };
+                    },
+                )?;
+                Some(RelCol::Numeric(buf))
+            }
+            RelCol::Text(_) => {
+                let buf = run_parallel(
+                    def,
+                    &perm,
+                    &segments,
+                    &arg_col,
+                    &default_col,
+                    &order,
+                    cancel,
+                    None,
+                    |slot: &mut Option<String>, _v| {
+                        *slot = None;
+                    },
+                )?;
+                Some(RelCol::Text(buf))
+            }
+            RelCol::Uuid(_) => {
+                let buf = run_parallel(
+                    def,
+                    &perm,
+                    &segments,
+                    &arg_col,
+                    &default_col,
+                    &order,
+                    cancel,
+                    None,
+                    |slot: &mut Option<crate::uuid::Uuid>, _v| {
+                        *slot = None;
+                    },
+                )?;
+                Some(RelCol::Uuid(buf))
+            }
+        }
+    } else {
+        for &(gs, ge) in &segments {
+            if cancelled_at(gs) {
+                return None;
+            }
+            let m = ge - gs;
+            if m == 0 {
+                continue;
+            }
+            // Order within the segment: skip the sort when already ordered.
+            if let Some((ocol, desc, nulls_first)) = &order {
+                let nulls_first_eff = nulls_first.unwrap_or(*desc);
+                let oriented = |row: usize| -> (u8, u64) {
+                    match ocol.packed(row) {
+                        None => (if nulls_first_eff { 0 } else { 1 }, 0),
+                        Some(p) => (
+                            if nulls_first_eff { 1 } else { 0 },
+                            if *desc { !p } else { p },
+                        ),
+                    }
+                };
+                let mut already = true;
+                for p in 1..m {
+                    if cancelled_at(gs + p) {
+                        return None;
+                    }
+                    if oriented(perm[gs + p] as usize) < oriented(perm[gs + p - 1] as usize) {
+                        already = false;
+                        break;
+                    }
+                }
+                if !already {
+                    let seg = perm.get_mut(gs..ge)?;
+                    if cancel.is_some() {
+                        // Cancellable merge sort (checked per chunk of
+                        // merges); row tiebreaker keeps order identical.
+                        if merge_sort_cancellable(
+                            seg,
+                            |&a, &b| (oriented(a as usize), a).cmp(&(oriented(b as usize), b)),
+                            cancel,
+                        )
+                        .is_err()
+                        {
+                            return None;
+                        }
+                    } else {
+                        seg.sort_unstable_by_key(|&row| (oriented(row as usize), row));
+                    }
                 }
             }
         }
-        let sorted = &perm[gs..ge];
+        for &(gs, ge) in &segments {
+            if cancelled_at(gs) {
+                return None;
+            }
+            let sorted = &perm[gs..ge];
+            let mut emit = |pos: usize, v: WVal| win_set(&mut out, sorted[pos] as usize, v);
+            window_segment_kernel(
+                def,
+                &arg_col,
+                &default_col,
+                &order,
+                sorted,
+                gs,
+                cancel,
+                &mut emit,
+            )?;
+        }
+        Some(out)
+    };
+
+    /// Split `buf` into one mutable slice per segment. Segments
+    /// must tile `buf` contiguously from 0 (both segment builders
+    /// guarantee this); anything else declines (`None`).
+    fn split_by_segments<'a, T>(
+        buf: &'a mut [T],
+        segments: &[(usize, usize)],
+    ) -> Option<Vec<&'a mut [T]>> {
+        let total = buf.len();
+        let mut parts: Vec<&mut [T]> = Vec::with_capacity(segments.len());
+        let mut rest: &mut [T] = buf;
+        let mut expect = 0usize;
+        for &(gs, ge) in segments {
+            if gs != expect || ge < gs {
+                return None;
+            }
+            let (head, tail) = rest.split_at_mut(ge - gs);
+            parts.push(head);
+            rest = tail;
+            expect = ge;
+        }
+        if expect != total {
+            return None;
+        }
+        Some(parts)
+    }
+
+    /// Run the segment kernels in parallel over a perm-ordered
+    /// output buffer (each segment owns a disjoint buffer slice),
+    /// then scatter the buffer back to original row order. `init`
+    /// is the NULL sentinel for the output kind (the sequential
+    /// path's `extend_nulls` prefill); `set` mirrors `win_set`'s
+    /// per-kind conversion of one emitted value. Any segment
+    /// declining (cancellation, unsupported shape) declines the
+    /// whole call.
+    #[allow(clippy::too_many_arguments)]
+    fn run_parallel<T, F>(
+        def: &WindowDef,
+        perm: &[u32],
+        segments: &[(usize, usize)],
+        arg_col: &Option<WinCol<'_>>,
+        default_col: &Option<WinCol<'_>>,
+        order: &Option<(WinCol<'_>, bool, Option<bool>)>,
+        cancel: Option<&CancelToken>,
+        init: T,
+        set: F,
+    ) -> Option<Vec<T>>
+    where
+        T: Clone + Default + Send,
+        F: Fn(&mut T, WVal) + Sync,
+    {
+        let n = perm.len();
+        let mut buf: Vec<T> = vec![init; n];
+        let parts = split_by_segments(&mut buf, segments)?;
+        parts
+            .into_par_iter()
+            .zip(segments.par_iter())
+            .map(|(buf_seg, &(gs, ge))| {
+                let sorted = &perm[gs..ge];
+                let mut emit = |pos: usize, v: WVal| set(&mut buf_seg[pos], v);
+                window_segment_kernel(
+                    def,
+                    arg_col,
+                    default_col,
+                    order,
+                    sorted,
+                    gs,
+                    cancel,
+                    &mut emit,
+                )
+            })
+            .collect::<Option<Vec<()>>>()?;
+        let mut outv: Vec<T> = vec![T::default(); n];
+        for (i, &row) in perm.iter().enumerate() {
+            outv[row as usize] = std::mem::take(&mut buf[i]);
+        }
+        Some(outv)
+    }
+
+    /// One partition segment's kernel over its sorted rows;
+    /// `emit(pos, value)` records the result for the row at sorted
+    /// position `pos`. Shared by the sequential and parallel
+    /// drivers above. This is the former in-loop body of
+    /// `compute_window_column_fast`, with `win_set` by original row
+    /// replaced by the position-based sink.
+    #[allow(clippy::too_many_arguments)]
+    fn window_segment_kernel<F: FnMut(usize, WVal)>(
+        def: &WindowDef,
+        arg_col: &Option<WinCol<'_>>,
+        default_col: &Option<WinCol<'_>>,
+        order: &Option<(WinCol<'_>, bool, Option<bool>)>,
+        sorted: &[u32],
+        gs: usize,
+        cancel: Option<&CancelToken>,
+        emit: &mut F,
+    ) -> Option<()> {
+        let cancelled_at =
+            |i: usize| i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled());
+        let m = sorted.len();
+        if m == 0 {
+            return Some(());
+        }
 
         // Financial window functions use typed scalar kernels over the
         // already-partitioned/ordered permutation. Any unsupported shape
@@ -25438,16 +25788,21 @@ fn compute_window_column_fast(
             let Some(arg) = &arg_col else {
                 return None;
             };
-            compute_financial_window_typed(def, arg, sorted, &mut out, gs, cancel)?;
-            continue;
+            compute_financial_window_typed(def, arg, sorted, gs, cancel, emit)?;
+            return Some(());
         }
 
         // Peer groups over the order key (when needed).
-        let need_peers = matches!(def.func, WindowFunc::Rank | WindowFunc::DenseRank)
-            || match &def.frame {
-                None => !def.order_by.is_empty(),
-                Some(fr) => !fr.rows,
-            };
+        let need_peers = matches!(
+            def.func,
+            WindowFunc::Rank
+                | WindowFunc::DenseRank
+                | WindowFunc::PercentRank
+                | WindowFunc::CumeDist
+        ) || match &def.frame {
+            None => !def.order_by.is_empty(),
+            Some(fr) => !fr.rows,
+        };
         // Lazy allocation (Phase 7c Q11): ROWS-frame lag/lead/avg
         // never read peer bounds; allocating two m-sized vecs per
         // segment per window was pure overhead there. Consumers use
@@ -25538,11 +25893,11 @@ fn compute_window_column_fast(
 
         match &def.func {
             WindowFunc::RowNumber => {
-                for (pos, &row) in sorted.iter().enumerate() {
+                for pos in 0..m {
                     if cancelled_at(pos) {
                         return None;
                     }
-                    win_set(&mut out, row as usize, WVal::I(pos as i64 + 1));
+                    emit(pos, WVal::I(pos as i64 + 1));
                 }
             }
             WindowFunc::Rank | WindowFunc::DenseRank => {
@@ -25559,8 +25914,8 @@ fn compute_window_column_fast(
                         WVal::I(dense)
                     };
                     let e = peer_end.get(s).copied().unwrap_or(m - 1);
-                    for &row in sorted.iter().skip(s).take(e - s + 1) {
-                        win_set(&mut out, row as usize, v);
+                    for k in s..=e {
+                        emit(k, v);
                     }
                     s = e + 1;
                 }
@@ -25587,7 +25942,7 @@ fn compute_window_column_fast(
                     } else {
                         WVal::Null
                     };
-                    win_set(&mut out, row as usize, v);
+                    emit(pos, v);
                 }
             }
             WindowFunc::FirstValue | WindowFunc::LastValue => {
@@ -25595,7 +25950,7 @@ fn compute_window_column_fast(
                     return None;
                 };
                 let first = matches!(def.func, WindowFunc::FirstValue);
-                for (pos, &row) in sorted.iter().enumerate() {
+                for pos in 0..m {
                     if cancelled_at(pos) {
                         return None;
                     }
@@ -25603,13 +25958,13 @@ fn compute_window_column_fast(
                         Some((l, r)) => arg.scalar(sorted[if first { l } else { r }] as usize),
                         None => WVal::Null,
                     };
-                    win_set(&mut out, row as usize, v);
+                    emit(pos, v);
                 }
             }
             WindowFunc::Agg(func) => match func {
                 AggFunc::Count => {
                     if def.star {
-                        for (pos, &row) in sorted.iter().enumerate() {
+                        for pos in 0..m {
                             if cancelled_at(pos) {
                                 return None;
                             }
@@ -25617,7 +25972,7 @@ fn compute_window_column_fast(
                                 Some((l, r)) => r - l + 1,
                                 None => 0,
                             };
-                            win_set(&mut out, row as usize, WVal::I(len as i64));
+                            emit(pos, WVal::I(len as i64));
                         }
                     } else {
                         let Some(arg) = &arg_col else {
@@ -25630,7 +25985,7 @@ fn compute_window_column_fast(
                             }
                             pref[i + 1] = pref[i] + if arg.is_null(row as usize) { 0 } else { 1 };
                         }
-                        for (pos, &row) in sorted.iter().enumerate() {
+                        for pos in 0..m {
                             if cancelled_at(pos) {
                                 return None;
                             }
@@ -25638,7 +25993,7 @@ fn compute_window_column_fast(
                                 Some((l, r)) => pref[r + 1] - pref[l],
                                 None => 0,
                             };
-                            win_set(&mut out, row as usize, WVal::I(c as i64));
+                            emit(pos, WVal::I(c as i64));
                         }
                     }
                 }
@@ -25656,7 +26011,7 @@ fn compute_window_column_fast(
                         pref[i + 1] = pref[i] + v;
                         cnt[i + 1] = cnt[i] + c;
                     }
-                    for (pos, &row) in sorted.iter().enumerate() {
+                    for pos in 0..m {
                         if cancelled_at(pos) {
                             return None;
                         }
@@ -25666,7 +26021,7 @@ fn compute_window_column_fast(
                             }
                             _ => WVal::Null,
                         };
-                        win_set(&mut out, row as usize, v);
+                        emit(pos, v);
                     }
                 }
                 AggFunc::Sum => {
@@ -25683,7 +26038,7 @@ fn compute_window_column_fast(
                         pref[i + 1] = pref[i] + v;
                         cnt[i + 1] = cnt[i] + c;
                     }
-                    for (pos, &row) in sorted.iter().enumerate() {
+                    for pos in 0..m {
                         if cancelled_at(pos) {
                             return None;
                         }
@@ -25698,7 +26053,7 @@ fn compute_window_column_fast(
                             }
                             _ => WVal::Null,
                         };
-                        win_set(&mut out, row as usize, v);
+                        emit(pos, v);
                     }
                 }
                 AggFunc::Avg => {
@@ -25715,7 +26070,7 @@ fn compute_window_column_fast(
                         pref[i + 1] = pref[i] + v;
                         cnt[i + 1] = cnt[i] + c;
                     }
-                    for (pos, &row) in sorted.iter().enumerate() {
+                    for pos in 0..m {
                         if cancelled_at(pos) {
                             return None;
                         }
@@ -25730,7 +26085,7 @@ fn compute_window_column_fast(
                             }
                             None => WVal::Null,
                         };
-                        win_set(&mut out, row as usize, v);
+                        emit(pos, v);
                     }
                 }
                 AggFunc::Min | AggFunc::Max => {
@@ -25780,7 +26135,6 @@ fn compute_window_column_fast(
                                 inserted += 1;
                             }
                         }
-                        let row = sorted[pos] as usize;
                         let v = match frame_range(pos) {
                             Some((l, _)) => {
                                 while matches!(deque.front(), Some(&f) if f < l) {
@@ -25793,17 +26147,79 @@ fn compute_window_column_fast(
                             }
                             None => WVal::Null,
                         };
-                        win_set(&mut out, row, v);
+                        emit(pos, v);
                     }
                 }
                 _ => return None,
             },
+            WindowFunc::PercentRank => {
+                for pos in 0..m {
+                    if cancelled_at(pos) {
+                        return None;
+                    }
+                    // (rank - 1) / (rows - 1); rank is the peer
+                    // group's first position + 1. A single-row
+                    // partition is defined as 0 by PostgreSQL.
+                    emit(
+                        pos,
+                        WVal::F(if m <= 1 {
+                            0.0
+                        } else {
+                            peer_start.get(pos).copied().unwrap_or(pos) as f64 / (m - 1) as f64
+                        }),
+                    );
+                }
+            }
+            WindowFunc::CumeDist => {
+                for pos in 0..m {
+                    if cancelled_at(pos) {
+                        return None;
+                    }
+                    let upto = peer_end.get(pos).copied().unwrap_or(pos);
+                    emit(pos, WVal::F((upto + 1) as f64 / m as f64));
+                }
+            }
+            WindowFunc::Ntile => {
+                let buckets = def.offset.max(1) as usize;
+                for pos in 0..m {
+                    if cancelled_at(pos) {
+                        return None;
+                    }
+                    emit(pos, WVal::I(ntile_bucket(pos, m, buckets) as i64));
+                }
+            }
+            WindowFunc::NthValue => {
+                let Some(arg) = &arg_col else {
+                    return None;
+                };
+                for pos in 0..m {
+                    if cancelled_at(pos) {
+                        return None;
+                    }
+                    let v = match frame_range(pos) {
+                        Some((l, r)) => {
+                            // `offset` is the 1-based n from the
+                            // frame's first row; compare in i128 so
+                            // a huge literal cannot wrap.
+                            let target = l as i128 + def.offset as i128 - 1;
+                            if target >= l as i128 && target <= r as i128 {
+                                arg.scalar(sorted[target as usize] as usize)
+                            } else {
+                                WVal::Null
+                            }
+                        }
+                        None => WVal::Null,
+                    };
+                    emit(pos, v);
+                }
+            }
             // Financial windows are handled before this match; a decline
             // here routes them to the generic Value kernel.
             _ => return None,
         }
+        Some(())
     }
-    Some(out)
+    result
 }
 
 /// Exact numeric window `SUM`/`AVG` over one sorted partition
@@ -31784,6 +32200,135 @@ fn materialize_table(
     Ok(out)
 }
 
+/// Convert one result column into the relation column
+/// [`relation_from_rows`] would build from the same cells (after
+/// [`ResultSet::rows`] renders them as `Value`s). Returns `None` for
+/// a (declared type, column variant) pair with no exact typed
+/// conversion; the caller then falls back to the row-wise path, so
+/// observable semantics never change. Symbol-typed outputs resolve
+/// to text columns here directly, mirroring the rebuild at the end
+/// of `relation_from_rows`.
+fn result_column_to_relcol(col: &ResultColumn, ty: SqlType) -> Option<RelCol> {
+    use ResultColumn as RC;
+    Some(match (ty, col) {
+        (SqlType::Bool, RC::Bool(v)) => RelCol::Bool(v.clone()),
+        (SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null, RC::Long(v)) => {
+            RelCol::Long(v.iter().map(|o| o.unwrap_or(LONG_NULL)).collect())
+        }
+        (SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null, RC::Short(v)) => {
+            RelCol::Long(v.iter().map(|o| o.map_or(LONG_NULL, i64::from)).collect())
+        }
+        (SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null, RC::Int(v)) => {
+            RelCol::Long(v.iter().map(|o| o.map_or(LONG_NULL, i64::from)).collect())
+        }
+        (SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null, RC::Float(v)) => {
+            RelCol::Long(
+                v.iter()
+                    .map(|o| o.map_or(LONG_NULL, |f| f.round_ties_even() as i64))
+                    .collect(),
+            )
+        }
+        (SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null, RC::Real(v)) => {
+            RelCol::Long(
+                v.iter()
+                    .map(|o| o.map_or(LONG_NULL, |f| f64::from(f).round_ties_even() as i64))
+                    .collect(),
+            )
+        }
+        // Numeric columns under a Long-typed declaration decline:
+        // the row-wise path maps them to LONG_NULL, not a rounded
+        // conversion, so only the fallback reproduces it exactly.
+        (SqlType::Real | SqlType::Float, RC::Float(v)) => {
+            RelCol::Float(v.iter().map(|o| o.unwrap_or(f64::NAN)).collect())
+        }
+        (SqlType::Real | SqlType::Float, RC::Real(v)) => {
+            RelCol::Float(v.iter().map(|o| o.map_or(f64::NAN, f64::from)).collect())
+        }
+        (SqlType::Real | SqlType::Float, RC::Long(v)) => {
+            RelCol::Float(v.iter().map(|o| o.map_or(f64::NAN, |x| x as f64)).collect())
+        }
+        (SqlType::Real | SqlType::Float, RC::Short(v)) => {
+            RelCol::Float(v.iter().map(|o| o.map_or(f64::NAN, f64::from)).collect())
+        }
+        (SqlType::Real | SqlType::Float, RC::Int(v)) => {
+            RelCol::Float(v.iter().map(|o| o.map_or(f64::NAN, f64::from)).collect())
+        }
+        // Numeric columns under a Float-typed declaration likewise
+        // decline (row-wise path maps them to NaN).
+        (SqlType::Timestamp | SqlType::Date, RC::Timestamp(v) | RC::Date(v)) => {
+            RelCol::Timestamp(v.iter().map(|o| o.unwrap_or(i64::MIN)).collect())
+        }
+        (SqlType::Timestamp | SqlType::Date, RC::Long(v)) => {
+            RelCol::Timestamp(v.iter().map(|o| o.unwrap_or(i64::MIN)).collect())
+        }
+        (SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_), RC::Text(v)) => {
+            RelCol::Text(v.clone())
+        }
+        (
+            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) | SqlType::Symbol,
+            RC::Symbol { ids, symbols, len },
+        ) => RelCol::Text(
+            ids.iter()
+                .map(|o| symbol_text_at(symbols, *len, *o).map(str::to_string))
+                .collect(),
+        ),
+        (SqlType::Symbol, RC::Text(v)) => RelCol::Text(v.clone()),
+        (SqlType::Numeric(_), RC::Numeric(v)) => RelCol::Numeric(v.clone()),
+        (SqlType::Numeric(_), RC::Long(v)) => {
+            RelCol::Numeric(v.iter().map(|o| o.map(Decimal::from_i64)).collect())
+        }
+        (SqlType::Numeric(_), RC::Short(v)) => RelCol::Numeric(
+            v.iter()
+                .map(|o| o.map(|x| Decimal::from_i64(i64::from(x))))
+                .collect(),
+        ),
+        (SqlType::Numeric(_), RC::Int(v)) => RelCol::Numeric(
+            v.iter()
+                .map(|o| o.map(|x| Decimal::from_i64(i64::from(x))))
+                .collect(),
+        ),
+        (SqlType::Numeric(_), RC::Float(v)) => {
+            RelCol::Numeric(v.iter().map(|o| o.map(Decimal::from_f64)).collect())
+        }
+        (SqlType::Numeric(_), RC::Real(v)) => RelCol::Numeric(
+            v.iter()
+                .map(|o| o.map(|f| Decimal::from_f64(f64::from(f))))
+                .collect(),
+        ),
+        (SqlType::Uuid, RC::Uuid(v)) => RelCol::Uuid(v.clone()),
+        _ => return None,
+    })
+}
+
+/// Columnar [`relation_from_rows`] over an executed result set:
+/// converts each typed result column directly, avoiding the
+/// row-wise `Value` materialisation (one heap row per result row)
+/// that `rs.rows()` + `relation_from_rows` would pay for derived /
+/// CTE bodies. Falls back to the row-wise path on any shape the
+/// typed conversion does not cover exactly.
+fn relation_from_result_set(rs: &ResultSet, types: &[SqlType]) -> Relation {
+    if rs.columns.len() == types.len() {
+        let n = rs.row_count();
+        if rs.columns.iter().all(|c| c.len() == n) {
+            let mut cols: Vec<RelCol> = Vec::with_capacity(types.len());
+            let mut covered = true;
+            for (col, ty) in rs.columns.iter().zip(types.iter()) {
+                match result_column_to_relcol(col, *ty) {
+                    Some(c) => cols.push(c),
+                    None => {
+                        covered = false;
+                        break;
+                    }
+                }
+            }
+            if covered {
+                return Relation { len: n, cols };
+            }
+        }
+    }
+    relation_from_rows(&rs.rows(), types)
+}
+
 /// Materialise a derived table / CTE body by executing its query.
 fn materialize_query_relation(
     engine: &crate::Engine,
@@ -31794,7 +32339,7 @@ fn materialize_query_relation(
 ) -> Result<Relation> {
     let rs = execute_query(engine, query, dict, now_ns, stats)?;
     let types = query.output_types();
-    Ok(relation_from_rows(&rs.rows(), &types))
+    Ok(relation_from_result_set(&rs, &types))
 }
 
 /// Rebuild `expr` with column indexes remapped through `map`

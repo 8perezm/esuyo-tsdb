@@ -541,7 +541,7 @@ fn numeric_columns_eq(a: &ResultColumn, b: &ResultColumn) -> bool {
 
 /// Resolve one stored symbol cell (`None` = NULL) within a snapshot
 /// watermark; `None` also covers ids at/beyond the watermark.
-fn symbol_text_at(symbols: &SharedSymbols, len: usize, id: Option<u32>) -> Option<&str> {
+pub(crate) fn symbol_text_at(symbols: &SharedSymbols, len: usize, id: Option<u32>) -> Option<&str> {
     id.and_then(|idx| symbols.get_str_within(idx, len))
 }
 
