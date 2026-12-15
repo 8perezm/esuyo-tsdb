@@ -981,3 +981,180 @@ fn sealed_cross_partition_disk() {
         ]
     );
 }
+
+#[test]
+fn impossible_frames_rejected_and_reversed_frames_work() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE ik (k LONG, v LONG)");
+        ok(engine, "INSERT INTO ik VALUES (1,10),(2,20),(3,30),(4,40)");
+        ok(engine, "CREATE TABLE rt (k TIMESTAMP, v LONG)");
+        ok(
+            engine,
+            "INSERT INTO rt VALUES ('2026-01-01',1),('2026-01-02',2),('2026-01-03',3)",
+        );
+
+        // ROWS: a frame starting after the current row cannot reach back.
+        assert_err_contains(
+            engine,
+            "SELECT COUNT(*) OVER (ORDER BY k \
+             ROWS BETWEEN 2 FOLLOWING AND 1 PRECEDING) FROM ik",
+            "frame starting from following row cannot end with preceding row",
+        );
+        assert_err_contains(
+            engine,
+            "SELECT COUNT(*) OVER (ORDER BY k \
+             ROWS BETWEEN 2 FOLLOWING AND CURRENT ROW) FROM ik",
+            "frame starting from following row cannot end with current row",
+        );
+        assert_err_contains(
+            engine,
+            "SELECT COUNT(*) OVER (ORDER BY k \
+             ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM ik",
+            "frame ending at preceding row cannot start with current row",
+        );
+
+        // RANGE with numeric offsets: same three rejections.
+        assert_err_contains(
+            engine,
+            "SELECT COUNT(*) OVER (ORDER BY k \
+             RANGE BETWEEN 2 FOLLOWING AND 1 PRECEDING) FROM ik",
+            "frame starting from following row cannot end with preceding row",
+        );
+        assert_err_contains(
+            engine,
+            "SELECT COUNT(*) OVER (ORDER BY k \
+             RANGE BETWEEN 2 FOLLOWING AND CURRENT ROW) FROM ik",
+            "frame starting from following row cannot end with current row",
+        );
+        assert_err_contains(
+            engine,
+            "SELECT COUNT(*) OVER (ORDER BY k \
+             RANGE BETWEEN CURRENT ROW AND 1 PRECEDING) FROM ik",
+            "frame ending at preceding row cannot start with current row",
+        );
+
+        // RANGE with an INTERVAL offset over a timestamp key.
+        assert_err_contains(
+            engine,
+            "SELECT COUNT(*) OVER (ORDER BY k \
+             RANGE BETWEEN INTERVAL '2' DAY FOLLOWING AND INTERVAL '1' DAY PRECEDING) FROM rt",
+            "frame starting from following row cannot end with preceding row",
+        );
+        assert_err_contains(
+            engine,
+            "SELECT COUNT(*) OVER (ORDER BY k \
+             RANGE BETWEEN INTERVAL '2' DAY FOLLOWING AND CURRENT ROW) FROM rt",
+            "frame starting from following row cannot end with current row",
+        );
+
+        // Reversed but valid frames keep working (their end is still later
+        // than their start), for both ROWS and RANGE units.
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT COUNT(*) OVER (ORDER BY k \
+                 ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS c FROM ik ORDER BY k"
+            ),
+            vec![
+                row(&[Some("0")]),
+                row(&[Some("1")]),
+                row(&[Some("2")]),
+                row(&[Some("2")])
+            ]
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT COUNT(*) OVER (ORDER BY k \
+                 ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS c FROM ik ORDER BY k"
+            ),
+            vec![
+                row(&[Some("2")]),
+                row(&[Some("2")]),
+                row(&[Some("1")]),
+                row(&[Some("0")])
+            ]
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT COUNT(*) OVER (ORDER BY k \
+                 RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) AS c FROM ik ORDER BY k"
+            ),
+            vec![
+                row(&[Some("0")]),
+                row(&[Some("1")]),
+                row(&[Some("2")]),
+                row(&[Some("2")])
+            ]
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT COUNT(*) OVER (ORDER BY k \
+                 RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS c FROM ik ORDER BY k"
+            ),
+            vec![
+                row(&[Some("2")]),
+                row(&[Some("2")]),
+                row(&[Some("1")]),
+                row(&[Some("0")])
+            ]
+        );
+    });
+}
+
+#[test]
+fn median_far_apart_timestamps_no_overflow() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE far (ts TIMESTAMP, d DATE)");
+        ok(
+            engine,
+            "INSERT INTO far VALUES \
+             ('1700-01-01 00:00:00', '1700-01-01'), \
+             ('2250-01-01 00:00:00', '2250-01-01')",
+        );
+        // Independent calculation: y-x = 17_356_291_200_000_000_000 ns
+        // overflows i64; the i128 midpoint is 157_809_600_000_000_000 ns
+        // = 1975-01-01 12:00:00 (the arithmetic midpoint, not the review's
+        // rounded 1975-01-01 00:00:00).
+        assert_eq!(
+            text_rows(engine, "SELECT MEDIAN(ts) FROM far"),
+            vec![row(&[Some("1975-01-01 12:00:00.000000")])]
+        );
+        // DATE inputs reach the median kernel as timestamp values in this
+        // engine; the important point is that the far-apart midpoint is the
+        // in-range 1975 value rather than a wrapped 1682 timestamp.
+        assert_eq!(
+            text_rows(engine, "SELECT MEDIAN(d) FROM far"),
+            vec![row(&[Some("1975-01-01 12:00:00.000000")])]
+        );
+        // The window form routes through the same helper: the first row's
+        // frame holds only 1700, the second holds both endpoints.
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT MEDIAN(ts) OVER (ORDER BY ts) AS m \
+                 FROM far ORDER BY ts"
+            ),
+            vec![
+                row(&[Some("1700-01-01 00:00:00.000000")]),
+                row(&[Some("1975-01-01 12:00:00.000000")]),
+            ]
+        );
+
+        // Large i64 values: MMED (moving median) routes through the same
+        // helper; the even-n midpoint must not overflow or lose the middle.
+        ok(engine, "CREATE TABLE bigl (v LONG)");
+        ok(
+            engine,
+            "INSERT INTO bigl VALUES (9000000000000000000),(9200000000000000000)",
+        );
+        let rows = text_rows(
+            engine,
+            "SELECT MMED(v, 2) OVER (ORDER BY v) AS m FROM bigl ORDER BY v",
+        );
+        assert_close(cell_f64(&rows, 0, 0), Some(9.0e18), "mmed large first");
+        assert_close(cell_f64(&rows, 1, 0), Some(9.1e18), "mmed large midpoint");
+    });
+}

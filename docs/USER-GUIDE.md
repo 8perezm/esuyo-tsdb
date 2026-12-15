@@ -1202,7 +1202,7 @@ rolling value is needed. `DISTINCT` is refused for all of them.
 | `twap(ts, px)` | `double` / `numeric` | time-weighted average price (convention below) |
 | `regr_slope(Y,X)`, `regr_intercept(Y,X)` | `double` | regression slope / intercept |
 | `regr_count`, `regr_avgx`, `regr_avgy`, `regr_sxx`, `regr_syy`, `regr_sxy`, `regr_r2` | `bigint` / `double` | the other regression statistics from the same `(Y,X)` pairs |
-| `skewness(x)`, `kurtosis(x)` | `double` | population skewness `m3/m2^1.5`, excess kurtosis `m4/m2^2 - 3` |
+| `skewness(x)`, `kurtosis(x)` | `double` | bias-corrected **sample** skewness and sample excess kurtosis (PostgreSQL/pandas/Excel convention) |
 
 Aliases: `every` = `bool_and`; `prd` = `product`; `arg_max` = `max_by`;
 `arg_min` = `min_by`; `weighted_avg(weight, value)` = `wavg(weight, value)`
@@ -1245,10 +1245,21 @@ intercept; `regr_r2` returns NULL when X is constant and 1 when only Y is
 constant, as in PostgreSQL. Accumulation is relative to the first sample
 and rebased on merge, preserving precision for values with a large offset.
 
-`skewness` and `kurtosis` use population central moments with the same
-denominator `n` for every order: `skewness = m3 / m2^(3/2)` (NULL for fewer
-than 3 values), `kurtosis = m4 / m2^2 - 3` (excess kurtosis, NULL for fewer
-than 4 values). Both return NULL when the variance is zero.
+`skewness` and `kurtosis` use the bias-corrected **sample** estimators that
+PostgreSQL, pandas and Excel use (PostgreSQL has no population variants).
+Writing `s` for the sample standard deviation `sqrt(m2 * n / (n - 1))` and
+`m2`/`m3`/`m4` for the central moments divided by `n`:
+
+```text
+skewness = [n / ((n-1)(n-2))] * Σ ((x-mean)/s)^3     (NULL for n < 3)
+kurtosis = [n(n+1) / ((n-1)(n-2)(n-3))] * Σ ((x-mean)/s)^4
+           - 3(n-1)^2 / ((n-2)(n-3))                 (NULL for n < 4)
+```
+
+Both return NULL when the variance is zero. For example the asymmetric data
+`1, 2, 3, 4, 10` gives `skewness = 1.697056274847714` and
+`kurtosis = 3.1519999999999992` (the population forms would instead give
+`1.1384…` and `-0.212`).
 
 ```sql
 SELECT sym, bool_and(px > 100), count_if(px > 100), product(qty),

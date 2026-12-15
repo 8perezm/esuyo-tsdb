@@ -7067,6 +7067,27 @@ fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<Wi
     if matches!(end, FrameBound::UnboundedPreceding) {
         return type_error("window frame cannot end with UNBOUNDED PRECEDING");
     }
+    // PostgreSQL rejects impossible bound orderings instead of silently
+    // evaluating them as empty frames (SQLSTATE 42P20, windowing_error).
+    // A frame that starts after the current row cannot extend backwards to
+    // CURRENT ROW or to a PRECEDING bound; likewise a frame starting at
+    // CURRENT ROW cannot end at a PRECEDING bound. Reversed *valid* frames
+    // (e.g. 2 PRECEDING AND 1 PRECEDING, 1 FOLLOWING AND 2 FOLLOWING) are
+    // unaffected: their end is still later than their start.
+    let is_preceding =
+        |b: FrameBound| matches!(b, FrameBound::Preceding(_) | FrameBound::RangePreceding(_));
+    let is_following =
+        |b: FrameBound| matches!(b, FrameBound::Following(_) | FrameBound::RangeFollowing(_));
+    if is_following(start) && (is_preceding(end) || end == FrameBound::CurrentRow) {
+        return type_error(if is_preceding(end) {
+            "frame starting from following row cannot end with preceding row"
+        } else {
+            "frame starting from following row cannot end with current row"
+        });
+    }
+    if start == FrameBound::CurrentRow && is_preceding(end) {
+        return type_error("frame ending at preceding row cannot start with current row");
+    }
     if !rows {
         for b in [start, end] {
             if matches!(b, FrameBound::Preceding(_) | FrameBound::Following(_)) {
@@ -9230,10 +9251,13 @@ impl<'a> ExprPlanner<'a> {
                 return self.plan_financial_aggregate(agg, &arg_asts, &[], filter_expr);
             }
             if let AggFunc::Ext(ext) = agg {
-                if filter_expr.is_some() {
-                    return unsupported("FILTER with this aggregate (use CASE in its argument)");
-                }
-                return self.plan_ext_aggregate(ext, &arg_asts, distinct);
+                // FILTER is folded into the first argument with the same
+                // CASE rewrite the built-in aggregates use. Every extension
+                // state skips a NULL first argument, so a filtered-out row
+                // never contributes — including the two-argument functions
+                // (max_by/min_by, twap, regr_*) whose second operand is
+                // non-NULL: they check the first operand before using it.
+                return self.plan_ext_aggregate(ext, &arg_asts, distinct, &filter_expr);
             }
             return self.plan_aggregate(agg, &arg_asts, distinct, filter_expr);
         }
@@ -9909,6 +9933,7 @@ impl<'a> ExprPlanner<'a> {
         func: ExtAggFunc,
         arg_asts: &[sast::FunctionArg],
         distinct: bool,
+        filter: &Option<Expr>,
     ) -> Result<Expr> {
         let name = func.as_str();
         if distinct {
@@ -9928,7 +9953,10 @@ impl<'a> ExprPlanner<'a> {
                 func.argc()
             ));
         }
-        let first = expr_arg(self, &arg_asts[0])?;
+        // A FILTER (WHERE p) rejects a row exactly like a NULL first
+        // argument; all extension states skip NULL first arguments, so the
+        // row is discarded before the second operand is ever inspected.
+        let first = wrap_filter_arg(filter, expr_arg(self, &arg_asts[0])?);
         let second = if func.argc() == 2 {
             Some(expr_arg(self, &arg_asts[1])?)
         } else {
