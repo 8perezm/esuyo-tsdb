@@ -142,9 +142,23 @@ static PAUSE_REACHED: AtomicU32 = AtomicU32::new(0);
 static PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "fault-inject"))]
 static FAIL_BUILD: AtomicBool = AtomicBool::new(false);
+// Scope the hook to a partition root. The pause state is process-global,
+// so without a scope, unrelated vacuums from other tests in the same test
+// binary park at the hook and satisfy `wait_pause`, letting a test proceed
+// while its own vacuum is not yet parked. Only jobs under `PAUSE_ROOT`
+// park; `None` keeps the original global behaviour.
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn set_pause(point: u32) {
+    set_pause_for_root(point, None);
+}
+
+/// Arm a pause hook that only affects vacuums under `root`.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_pause_for_root(point: u32, root: Option<&std::path::Path>) {
+    *PAUSE_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root.map(std::path::Path::to_path_buf);
     PAUSE_RELEASE.store(false, Ordering::SeqCst);
     PAUSE_REACHED.store(0, Ordering::SeqCst);
     PAUSE_POINT.store(point, Ordering::SeqCst);
@@ -173,19 +187,36 @@ pub fn fail_next_build() {
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
-fn pause(point: u32) {
-    if PAUSE_POINT.load(Ordering::SeqCst) == point {
-        PAUSE_REACHED.store(point, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !PAUSE_RELEASE.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        PAUSE_POINT.store(0, Ordering::SeqCst);
+fn pause_applies(
+    point: u32,
+    armed: u32,
+    root: &std::path::Path,
+    scoped: &Option<std::path::PathBuf>,
+) -> bool {
+    armed == point && scoped.as_ref().is_none_or(|t| root.starts_with(t))
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn pause(point: u32, root: &std::path::Path) {
+    // Drop the scope guard before parking: holding it would serialize
+    // every other vacuum worker in the process behind this one.
+    let applies = {
+        let scoped = PAUSE_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+        pause_applies(point, PAUSE_POINT.load(Ordering::SeqCst), root, &scoped)
+    };
+    if !applies {
+        return;
     }
+    PAUSE_REACHED.store(point, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !PAUSE_RELEASE.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    PAUSE_POINT.store(0, Ordering::SeqCst);
 }
 
 #[cfg(not(any(test, feature = "fault-inject")))]
-fn pause(_point: u32) {}
+fn pause(_point: u32, _root: &std::path::Path) {}
 
 fn fence_vacuum(fence: &VacuumFence) -> u64 {
     fence
@@ -559,7 +590,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
             });
             return;
         }
-        pause(1);
+        pause(1, &job.root);
         #[cfg(any(test, feature = "fault-inject"))]
         if FAIL_BUILD.swap(false, Ordering::SeqCst) {
             stats_add(|s| s.retries += 1);
@@ -609,7 +640,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         };
         built.expected_desc = job.expected_desc;
         stats_add(|s| s.builds += 1);
-        pause(2);
+        pause(2, &job.root);
         let tmp_dir = built.tmp_dir.clone();
         let decoded_dir = built.decoded_dir.clone();
         match publish(job, built) {
@@ -685,7 +716,7 @@ fn publish(
     job: &Job,
     mut built: crate::vacuum::BuiltVacuum,
 ) -> std::result::Result<VacuumOutcome, PublishError> {
-    pause(3);
+    pause(3, &job.root);
     if target_retired(job) {
         return Err(PublishError::Fence);
     }
@@ -780,6 +811,41 @@ fn stats_add(f: impl FnOnce(&mut BgVacuumStats)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A root-scoped pause must only park vacuums under that root.
+    /// Otherwise foreign vacuums in the same test binary park at the
+    /// global hook and satisfy `wait_pause` before the test's own
+    /// vacuum is parked, racing the settle-barrier assertion.
+    #[test]
+    fn pause_hook_is_scoped_to_its_root() {
+        use std::path::{Path, PathBuf};
+        let scoped = Some(PathBuf::from("/engine/a"));
+        assert!(pause_applies(
+            2,
+            2,
+            Path::new("/engine/a/2026-12-11/t"),
+            &scoped
+        ));
+        assert!(!pause_applies(
+            2,
+            2,
+            Path::new("/engine/b/2026-12-11/t"),
+            &scoped
+        ));
+        assert!(!pause_applies(
+            2,
+            0,
+            Path::new("/engine/a/2026-12-11/t"),
+            &scoped
+        ));
+        // Unscoped (`set_pause`) keeps the original global behaviour.
+        assert!(pause_applies(
+            2,
+            2,
+            Path::new("/engine/b/2026-12-11/t"),
+            &None
+        ));
+    }
 
     fn signal(done: bool, error: Option<(std::io::ErrorKind, String)>) -> DoneSignal {
         Arc::new((
