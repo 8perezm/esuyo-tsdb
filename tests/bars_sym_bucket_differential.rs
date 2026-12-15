@@ -15,6 +15,13 @@ use esuyo_tsdb::{
     bars_fastpath_hits, reset_bars_fastpath_hits, set_bars_fastpath_enabled, Engine, QueryResult,
 };
 
+/// The fast-path toggle and hit counter are process-global, so these tests must not overlap.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
     match engine.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")) {
         QueryResult::Rows(rs) => rs.to_text_rows(),
@@ -240,6 +247,7 @@ fn compare_all(engine: &Engine, label: &str) {
 
 #[test]
 fn bars_sym_bucket_randomised_differential() {
+    let _serial = serial();
     set_bars_fastpath_enabled(true);
 
     // Clean clustered+sealed data: the fast kernel must actually run.
@@ -350,6 +358,7 @@ const EXACT_SQL: &str = "SELECT sym, date_trunc('day', ts) AS d, SUM(px) AS s, A
 /// (neither the old 203254.24... nor the reviewed 201093.56...).
 #[test]
 fn fast_path_float_sums_exact() {
+    let _serial = serial();
     set_bars_fastpath_enabled(true);
 
     for &seal_day2 in &[true, false] {
@@ -406,6 +415,7 @@ fn fast_path_float_sums_exact() {
 /// still take the rewrite.
 #[test]
 fn rewrite_declines_compact_interval_spellings() {
+    let _serial = serial();
     set_bars_fastpath_enabled(true);
     let engine = build(false, 99);
     for spelling in ["1h", "2h", "1s"] {
