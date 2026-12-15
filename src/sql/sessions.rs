@@ -309,8 +309,17 @@ impl SessionRegistry {
 mod tests {
     use super::*;
 
+    // `registry()` is a process-wide `OnceLock`; these tests call `clear()`
+    // and assert exact snapshots. Without serialization the harness runs
+    // them concurrently and each one sees (or wipes) another's backends.
+    static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn registry_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn snapshot_tracks_real_sessions_and_lifecycle() {
+        let _g = registry_test_lock();
         let r = registry();
         r.clear();
         let guard = r.register(42, "esuyo", "psql", "127.0.0.1", Some(5432));
@@ -337,6 +346,7 @@ mod tests {
 
     #[test]
     fn cancel_and_terminate_check_the_calling_user() {
+        let _g = registry_test_lock();
         let r = registry();
         r.clear();
         let _g = r.register(7, "alice", "app", "::1", None);
@@ -352,6 +362,7 @@ mod tests {
 
     #[test]
     fn cancel_reaches_the_active_statement_token() {
+        let _g = registry_test_lock();
         let r = registry();
         r.clear();
         let _g = r.register(11, "esuyo", "jdbc", "127.0.0.1", None);

@@ -461,7 +461,11 @@ pub struct MetricsSnapshot {
     /// `/ready` input: accepting queries (see [`readiness`]).
     pub ready: bool,
     pub role: Option<String>,
+    /// Logical WAL bytes (the number retention enforces).
     pub wal_bytes: Option<u64>,
+    /// Failed segment preallocations since process start; >0 means the
+    /// fdatasync fast path is degraded to grow-on-write + fsync.
+    pub wal_prealloc_warnings: Option<u64>,
     pub partitions: Option<u64>,
     pub sealed_partitions: Option<u64>,
     pub tables: Option<u64>,
@@ -658,10 +662,19 @@ pub fn render_prometheus(snap: &MetricsSnapshot) -> String {
         help(
             "esuyo_wal_bytes",
             "gauge",
-            "Bytes of WAL segment files on disk.",
+            "Logical WAL bytes (retention basis; the active segment may be physically pre-sized).",
             &mut out,
         );
         render_gauge(&mut out, "esuyo_wal_bytes", "", v as f64);
+    }
+    if let Some(v) = snap.wal_prealloc_warnings {
+        help(
+            "esuyo_wal_prealloc_warnings",
+            "counter",
+            "Failed WAL segment preallocations; fast path degraded to grow-on-write + fsync.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_wal_prealloc_warnings", "", v as f64);
     }
     if let Some(v) = snap.partitions {
         help(
@@ -1035,8 +1048,11 @@ pub fn count_partitions(root: &Path) -> (u64, u64, u64) {
     (tables.len() as u64, partitions, sealed)
 }
 
-/// Total bytes of `*.seg` WAL segment files directly inside `dir`
-/// (0 when the directory does not exist yet).
+/// Total physical bytes of `*.seg` WAL segment files directly inside
+/// `dir` (0 when the directory does not exist yet). With preallocation
+/// the active segment can idle at `segment_bytes` (64 MiB by default)
+/// per node; live replication engines report `Wal::logical_bytes()`
+/// instead so the metric and retention use the same number.
 pub fn wal_bytes_in(dir: &Path) -> u64 {
     let mut total = 0u64;
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1088,7 +1104,17 @@ pub fn engine_snapshot(engine: &crate::Engine) -> MetricsSnapshot {
             snap.applied_seq = Some(applied);
             snap.last_write_seq = Some(last_write);
             snap.term = Some(state.term());
-            snap.wal_bytes = Some(wal_bytes_in(&state.wal_dir()));
+            // F7: report the same logical number retention enforces.
+            // A pre-sized active segment can hold up to `segment_bytes`
+            // of idle zero bytes per node; that is a physical-side
+            // detail, not a record-count/retention quantity.
+            snap.wal_bytes = Some(
+                state
+                    .wal()
+                    .map(|w| w.logical_bytes())
+                    .unwrap_or_else(|| wal_bytes_in(&state.wal_dir())),
+            );
+            snap.wal_prealloc_warnings = Some(crate::repl::log::prealloc_warn_count());
 
             let rows: BTreeMap<String, String> = state.status_rows().into_iter().collect();
             let wal_last: u64 = rows

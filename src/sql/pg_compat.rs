@@ -4974,7 +4974,7 @@ pub(crate) fn stmt_mentions_wait_for_seq(stmt: &sast::Statement) -> bool {
     found
 }
 
-fn expr_children_read(expr: &sast::Expr) -> Vec<&sast::Expr> {
+pub(crate) fn expr_children_read(expr: &sast::Expr) -> Vec<&sast::Expr> {
     let mut out: Vec<&sast::Expr> = Vec::new();
     collect_children_read(expr, &mut out);
     out
@@ -5905,10 +5905,18 @@ fn generated_catalog_schema(name: &str) -> Option<Vec<ColumnDef>> {
 }
 
 /// Legacy columns retained on top of the generated PG16 header schema
-/// (appended at the end). Currently none are required — add entries
-/// here when a query needs a column the PG16.16 header does not have.
-fn catalog_extra_columns(_name: &str) -> Vec<(&'static str, ColumnType)> {
-    Vec::new()
+/// (appended at the end, matched by name when rows are reordered).
+/// Add entries here when a query needs a column the PG16.16 header
+/// does not have.
+fn catalog_extra_columns(name: &str) -> Vec<(&'static str, ColumnType)> {
+    match name {
+        // `pronargtypes` was removed from the PG16 pg_proc header
+        // but psql `\df` (and older clients) still select it
+        // (review N14); the hand-written virtual pg_proc schema
+        // already carries it, so planning must agree.
+        "pg_proc" => vec![("pronargtypes", ColumnType::Symbol)],
+        _ => Vec::new(),
+    }
 }
 
 /// Re-express rows built against `old` schema under `new` schema

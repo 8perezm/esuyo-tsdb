@@ -199,6 +199,46 @@ impl AggFunc {
         }
     }
 
+    /// Every name (canonical and alias spellings) that
+    /// [`AggFunc::from_name`] resolves — the aggregate half of the
+    /// builtin registry a user function may not shadow (review N3).
+    #[allow(dead_code)] // registry API (review N3); used via plan.rs
+    pub fn all_names() -> Vec<&'static str> {
+        let mut out = vec![
+            "count",
+            "sum",
+            "min",
+            "max",
+            "avg",
+            "first",
+            "last",
+            "stddev_samp",
+            "stddev",
+            "stddev_pop",
+            "var_samp",
+            "variance",
+            "var_pop",
+            "median",
+            "array_agg",
+            "string_agg",
+            "percentile_cont",
+            "percentile_disc",
+            "wavg",
+            "vwap",
+            "weighted_sum",
+            "wsum",
+            "covar_samp",
+            "covariance",
+            "cov",
+            "covar_pop",
+            "corr",
+            "cor",
+            "weighted_avg",
+        ];
+        out.extend(ExtAggFunc::all_names());
+        out
+    }
+
     /// Extension aggregate (implemented in `sql::ext_agg`).
     pub fn is_ext(self) -> bool {
         matches!(self, AggFunc::Ext(_))
@@ -395,6 +435,21 @@ pub enum Expr {
         /// Whether `NOT` is present.
         negated: bool,
     },
+    /// STRICT user-function null-propagation guard (review F11):
+    /// the result is NULL for every row where any argument in
+    /// `args` is NULL, and `body` is not evaluated for such rows.
+    /// This replaces the old CASE-wrapped guard (which cloned the
+    /// argument expressions and forced a per-row CASE path), so a
+    /// STRICT call over plain columns/constants vectorises exactly
+    /// like the inlined body.
+    StrictNull {
+        /// Strict argument expressions (evaluated once each).
+        args: Vec<Expr>,
+        /// Inlined body (arguments already substituted).
+        body: Box<Expr>,
+        /// Result type (the body's declared return type).
+        ty: SqlType,
+    },
 }
 
 impl Expr {
@@ -440,6 +495,7 @@ impl Expr {
             Expr::IsDistinctFrom { .. } | Expr::Exists { .. } => SqlType::Bool,
             Expr::ScalarSubquery { ty, .. } => *ty,
             Expr::InSubquery { .. } => SqlType::Bool,
+            Expr::StrictNull { ty, .. } => *ty,
         }
     }
 
@@ -511,6 +567,12 @@ impl Expr {
                 // not this query's; only the outer operand contributes.
                 Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
                 Expr::InSubquery { expr, .. } => stack.push(expr),
+                Expr::StrictNull { args, body, .. } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                    stack.push(body);
+                }
             }
         }
     }
@@ -578,6 +640,12 @@ impl Expr {
                 // Aggregates inside a subquery belong to the inner query.
                 Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
                 Expr::InSubquery { expr, .. } => stack.push(expr),
+                Expr::StrictNull { args, body, .. } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                    stack.push(body);
+                }
             }
         }
         false
@@ -648,6 +716,12 @@ impl Expr {
                 // inner query (subquery interiors excluded).
                 Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
                 Expr::InSubquery { expr, .. } => stack.push(expr),
+                Expr::StrictNull { args, body, .. } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                    stack.push(body);
+                }
             }
         }
         false
@@ -4194,6 +4268,39 @@ impl<'a> Vector<'a> {
     pub fn get_value(&self, i: usize, dict: &SymSnapshot) -> Value {
         self.get_scalar(i, dict).to_value(dict)
     }
+
+    /// Whether any of the first `len` rows is NULL, mirroring
+    /// [`Vector::get_scalar`] exactly (sentinels, NaN-as-NULL for
+    /// float slices, out-of-range reads as NULL). Slice/vector
+    /// variants scan their storage directly — no per-row
+    /// `ScalarRef` materialisation — which keeps the STRICT
+    /// guard's no-NULL fast path (review F11) at typed-kernel
+    /// speed. Exotic variants fall back to the `get_scalar` loop.
+    pub fn any_null_in(&self, len: usize, dict: &SymSnapshot) -> bool {
+        let n = len;
+        match self {
+            Vector::Const(v) => n > 0 && v.is_null(),
+            Vector::BoolSlice(v) => v.len() < n,
+            Vector::BoolVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
+            Vector::ShortSlice(v) => v.len() < n || v[..n].contains(&SHORT_NULL),
+            Vector::IntSlice(v) => v.len() < n || v[..n].contains(&INT_NULL),
+            Vector::LongSlice(v) => v.len() < n || v[..n].contains(&LONG_NULL),
+            Vector::LongVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
+            Vector::RealSlice(v) => v.len() < n || v[..n].iter().any(|x| x.is_nan()),
+            Vector::FloatSlice(v) => v.len() < n || v[..n].iter().any(|x| x.is_nan()),
+            Vector::FloatVec(v) => {
+                v.len() < n
+                    || v[..n]
+                        .iter()
+                        .any(|x| x.is_none() || x.is_some_and(|f| f.is_nan()))
+            }
+            Vector::TimestampSlice(v) => v.len() < n || v[..n].contains(&TIMESTAMP_NULL),
+            Vector::TimestampVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
+            Vector::SymbolSlice(v) => v.len() < n || v[..n].contains(&SYMBOL_NULL),
+            Vector::TextVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
+            _ => (0..n).any(|i| self.get_scalar(i, dict).is_null()),
+        }
+    }
 }
 
 /// One column available to a [`ChunkView`]: either a storage slice
@@ -6809,6 +6916,66 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             }
             Ok(Vector::BoolVec(out))
         }
+        Expr::StrictNull { args, body, ty } => {
+            // Review F11: evaluate each strict argument once
+            // (plain columns/constants are borrowed/const vectors,
+            // so this is free on the hot path) and the body once,
+            // vectorised — no CASE, no per-row materialisation
+            // when no argument row is NULL.
+            let mut arg_vecs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_vecs.push(eval_expr(a, chunk)?);
+            }
+            let null_row = |i: usize| {
+                arg_vecs
+                    .iter()
+                    .any(|v| v.get_scalar(i, chunk.dict).is_null())
+            };
+            if !arg_vecs
+                .iter()
+                .any(|v| v.any_null_in(chunk.len, chunk.dict))
+            {
+                return eval_expr(body, chunk);
+            }
+            match eval_expr(body, chunk) {
+                Ok(body_vec) => {
+                    let mut values = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        if null_row(i) {
+                            values.push(Value::Null);
+                        } else {
+                            values.push(cast_scalar(
+                                body_vec.get_scalar(i, chunk.dict),
+                                *ty,
+                                chunk.dict,
+                            )?);
+                        }
+                    }
+                    build_typed_vector(values, *ty)
+                }
+                Err(_) => {
+                    // The body errors somewhere (possibly on a
+                    // NULL-argument row the guard must skip, as
+                    // in the CASE fallback): evaluate the body
+                    // per row only where every strict argument
+                    // is non-NULL.
+                    let mut values = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        if null_row(i) {
+                            values.push(Value::Null);
+                            continue;
+                        }
+                        let row = row_chunk(chunk, i);
+                        let value = {
+                            let v = eval_expr(body, &row)?;
+                            cast_scalar(v.get_scalar(0, row.dict), *ty, row.dict)?
+                        };
+                        values.push(value);
+                    }
+                    build_typed_vector(values, *ty)
+                }
+            }
+        }
         // Uncorrelated subqueries are rewritten to literals / IN lists by
         // the executor (`execute_query`) before any chunk evaluation;
         // reaching here means an internal call site skipped rewriting.
@@ -7378,6 +7545,19 @@ pub fn eval_group_expr(
             let rv = eval_group_expr(right, group_exprs, key_values, agg_values, dict, now_ns)?;
             let distinct = is_distinct_scalars(value_scalar(&lv), value_scalar(&rv), dict)?;
             Ok(Value::Bool(distinct != *negated))
+        }
+        Expr::StrictNull { args, body, ty } => {
+            // Review F11: any NULL strict argument yields NULL
+            // without evaluating the body.
+            for a in args {
+                let v = eval_group_expr(a, group_exprs, key_values, agg_values, dict, now_ns)?;
+                if v.is_null() {
+                    // `is_null` on Value: NULL literal only.
+                    return Ok(Value::Null);
+                }
+            }
+            let v = eval_group_expr(body, group_exprs, key_values, agg_values, dict, now_ns)?;
+            cast_scalar(value_scalar(&v), *ty, dict)
         }
         Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => Err(
             Error::Unsupported("subquery was not rewritten before evaluation (internal)".into()),
