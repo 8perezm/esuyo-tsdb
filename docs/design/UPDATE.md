@@ -101,7 +101,16 @@ the pinned prior update overlay. Rows appended after the snapshot — by INSERT,
 COPY commit, or replication apply — are never scanned, never patched, and survive
 untouched. All `SET` expressions (and `WHERE`) read the row image *as of the
 snapshot*: `SET a = b, b = a` swaps, and a later assignment never sees an earlier
-assignment's result.
+assignment's result. The disk scan is index-driven (§12): per partition a
+candidate superset from `attr_selection` (designated-ts span, parted
+slice, group-index positions) is re-evaluated with the full `WHERE`, and
+partitions scan in parallel on the cooperative DELETE scan pools (the
+gentle pool while an INSERT stream is active), merged in date order so
+matched positions, `RETURNING` order and the first error are identical
+to the sequential scan. Statements containing sequence-allocating
+expressions (`DEFAULT`/`nextval` in `SET` or `WHERE`) always scan
+sequentially — partitions in date order, rows in physical order, no
+index narrowing — so serial allocation order never changes.
 
 ### 2.3 Atomic visibility
 
@@ -181,7 +190,12 @@ live overlay's identity (`VacuumFence.updated` / the compress publish
 revalidation), encode/write from a patched image, and GC the pointer + patch
 file at publish — a concurrent UPDATE publishing a new overlay mid-build
 discards the build (`SchemaChanged`, retryable) instead of being dropped by the
-flip. COMPRESS baking is the way forward for partitions that cannot be sealed
+flip. One bake subtlety: when the overlay patches the partition's cluster
+column, the baked body's symbol slices change membership, so the old parted
+index (even deletion-adjusted) no longer describes the body — VACUUM drops it
+(publishing a plain, unsealed generation; a later SEAL re-clusters) and
+COMPRESS likewise does not carry it over, instead of serving stale slices
+after the pointer is GC'd. COMPRESS baking is the way forward for partitions that cannot be sealed
 (unclustered tables, or the newest open day once closed): close the partition,
 then `COMPRESS TABLE`. (An already-compressed partition stays an idempotent
 COMPRESS no-op with the overlay on top; VACUUM bakes that form.)
@@ -194,7 +208,8 @@ Backup/snapshot copies include `.updated` + `.upd-*.bin` like `.deleted` +
   `delete_guard` for the whole statement (no lost updates, no torn overlays).
   INSERT/COPY/SELECT never take it.
 - Auto-seal is deferred via the existing delete holds; `bg_seal::wait_all_settled`
-  runs before the snapshot, exactly as DELETE.
+  and `bg_vacuum::wait_all_settled` run before the snapshot, exactly as DELETE
+  (a background vacuum flip would otherwise spuriously fence the statement).
 - Explicit SEAL/ALTER/DROP racing the scan moves gen/layout/schema and aborts the
   statement with retryable `SchemaChanged` (SQLSTATE `40001`) at the commit
   recheck — never a prefix.
@@ -255,6 +270,26 @@ last-update-txid make races `SchemaChanged` and replay idempotent, mirroring
   (shared-host run); a 1-row-matching UPDATE on the 1M-row table took
   67ms / 148ms on the same runs (v1 scans sequentially — no index fast
   path), versus 67µs / 167µs for the same statement on a 1-row table.
+  Follow-up measurements on the combined index-driven scan (§12,
+  release, `~/bench/run/quiet`, 1M-row disk tables): the speed bench
+  (20 partitions) FAST vs `ESUYO_MUTATION_LEGACY_SCAN=1` — 1-row
+  UPDATE `WHERE n=12345` 3.44ms vs 4.72ms, `WHERE sym='S3' AND
+  n=12345` 1.27ms vs 2.33ms, 200 small UPDATEs 599ms vs 818ms. The
+  cost breakdown (single-partition 1M rows) floors at ~4.7ms for
+  repeats with a 1-cell predecessor (journal / patch / pointer
+  fsyncs). The previously dominant cost — a 1-row UPDATE after a
+  full-table UPDATE paying a `Value` decode/re-encode of the whole
+  1M-cell predecessor — is removed on the standalone path by merging
+  predecessor patch bytes verbatim (`successor_patches_standalone`):
+  best-of-5 20.5ms with the byte merge vs 107.7ms with the decoded
+  merge forced (same binary, A/B), so the byte merge is kept; what
+  remains is the overlay design's inherent whole-successor rewrite
+  (patch-file write + patched-slice materialisation in the scan).
+  INSERT latency during a full-table UPDATE (`update_bench`,
+  alternating FAST/LEGACY runs under `quiet`): p99 ratios 1.13 /
+  1.29 (FAST) vs 1.30 / 1.19 (LEGACY) — no systematic regression
+  from the parallel scan; one run on a loaded host breached the
+  bench's 1.5 assert at 1.64 while seeding ran 2.3x slow.
 - pgwire: simple + extended protocol (`$n` params — psycopg and tokio-postgres
   test clients), `UPDATE n` tags, RETURNING types.
 - Gates: `cargo fmt --check`, `cargo clippy --all-features --all-targets -- -D

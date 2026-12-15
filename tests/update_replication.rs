@@ -321,3 +321,62 @@ fn update_vacuum_then_compress_replay_converges() {
     let (replica2, _rstate2) = repl_engine(rdir.path(), Role::Replica, "replica");
     assert_eq!(snapshot(&replica2), expected, "restart lost baked values");
 }
+
+/// VACUUM after an UPDATE of the cluster column publishes a generation
+/// without the sorted-symbol index. The follower must predict the same
+/// layout, or it fences every such vacuum and asks for a snapshot.
+#[test]
+fn vacuum_after_cluster_column_update_converges_on_the_follower() {
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-cluster-patch");
+    leader
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    leader
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAPL', 1.0), \
+             ('2026-12-11 10:00:01', 'MSFT', 2.0), \
+             ('2026-12-11 10:00:02', 'AAPL', 3.0)",
+        )
+        .expect("insert");
+    leader
+        .execute("SEAL TABLE trades FOR DATE '2026-12-11'")
+        .expect("seal");
+    assert_eq!(
+        update(&leader, "UPDATE trades SET sym = 'ZZ' WHERE sym = 'AAPL'"),
+        2
+    );
+    leader
+        .execute("VACUUM TABLE trades FOR DATE '2026-12-11'")
+        .expect("vacuum");
+    let expected = snapshot(&leader);
+
+    let records = lstate
+        .wal()
+        .expect("leader wal")
+        .read_from(0, 10_000)
+        .expect("read leader wal");
+    let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "replica-cluster-patch");
+    let part = rdir.path().join("2026.12.11").join("trades");
+    for rec in &records {
+        replica.apply_log_record(rec).expect("replica replay");
+        if matches!(rec.kind, RecordKind::VacuumPartition { .. }) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while part.join(".updated").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "replica vacuum did not publish (fenced: {})",
+                    rstate.needs_snapshot()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            replica
+                .apply_log_record(rec)
+                .expect("idempotent vacuum replay");
+        }
+    }
+    assert!(!rstate.needs_snapshot(), "follower fenced the vacuum");
+    assert_eq!(snapshot(&replica), expected);
+}

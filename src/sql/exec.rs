@@ -4732,7 +4732,12 @@ struct StagedUpdate {
     gen_name: String,
     layout: crate::partition::LayoutDesc,
     snapshot_end: usize,
+    /// Value-tier successor for the replicated `UpdateCommit`
+    /// record; empty on the standalone path.
     successor: Vec<(usize, Vec<u32>, ColumnData)>,
+    /// Byte-tier successor patches for the standalone commit
+    /// (predecessor cells reused verbatim); empty when replicated.
+    successor_patches: Vec<crate::partition::UpdatedColumnPatch>,
     prev_txid: Option<u64>,
 }
 
@@ -4984,6 +4989,268 @@ fn successor_columns(
     Ok(out)
 }
 
+/// Merge two sorted fixed-width patch cell lists: rows at or
+/// above their side's cap are dropped (the predecessor-cap rule of
+/// `prev_patch_values`; the new side passes `usize::MAX`);
+/// on a position tie the `new` cell wins.
+fn merge_fixed_patch_cells(
+    prev_positions: &[u32],
+    prev_cells: &[u8],
+    prev_cap: usize,
+    new_positions: &[u32],
+    new_cells: &[u8],
+    new_cap: usize,
+    width: usize,
+) -> (Vec<u32>, Vec<u8>) {
+    let mut positions = Vec::with_capacity(prev_positions.len() + new_positions.len());
+    let mut cells = Vec::with_capacity((prev_positions.len() + new_positions.len()) * width);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < prev_positions.len() || j < new_positions.len() {
+        while i < prev_positions.len() && prev_positions[i] as usize >= prev_cap {
+            i += 1;
+        }
+        while j < new_positions.len() && new_positions[j] as usize >= new_cap {
+            j += 1;
+        }
+        if i >= prev_positions.len() {
+            let end = new_positions.partition_point(|p| (*p as usize) < new_cap);
+            positions.extend_from_slice(&new_positions[j..end]);
+            cells.extend_from_slice(&new_cells[j * width..end * width]);
+            break;
+        }
+        if j >= new_positions.len() {
+            // Sorted positions: everything at/above the cap is a suffix.
+            let end = prev_positions.partition_point(|p| (*p as usize) < prev_cap);
+            positions.extend_from_slice(&prev_positions[i..end]);
+            cells.extend_from_slice(&prev_cells[i * width..end * width]);
+            break;
+        }
+        if prev_positions[i] < new_positions[j] {
+            positions.push(prev_positions[i]);
+            cells.extend_from_slice(&prev_cells[i * width..i * width + width]);
+            i += 1;
+        } else {
+            positions.push(new_positions[j]);
+            cells.extend_from_slice(&new_cells[j * width..j * width + width]);
+            j += 1;
+            if prev_positions[i] == positions[positions.len() - 1] {
+                i += 1;
+            }
+        }
+    }
+    (positions, cells)
+}
+
+/// `(next_offset, record-with-length-prefix)` for the variable-tier
+/// record starting at `off` in `cells`.
+fn var_patch_record(cells: &[u8], off: usize) -> Option<(usize, &[u8])> {
+    let len_bytes: [u8; 4] = cells.get(off..off + 4)?.try_into().ok()?;
+    let end = off + 4 + u32::from_le_bytes(len_bytes) as usize;
+    Some((end, cells.get(off..end)?))
+}
+
+/// Variable-tier analogue of [`merge_fixed_patch_cells`]: records
+/// are copied verbatim (length prefix included), never decoded.
+fn merge_var_patch_cells(
+    prev_positions: &[u32],
+    prev_cells: &[u8],
+    prev_cap: usize,
+    new_positions: &[u32],
+    new_cells: &[u8],
+    new_cap: usize,
+) -> (Vec<u32>, Vec<u8>) {
+    let mut positions = Vec::with_capacity(prev_positions.len() + new_positions.len());
+    let mut cells = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut i_off, mut j_off) = (0usize, 0usize);
+    while i < prev_positions.len() || j < new_positions.len() {
+        while i < prev_positions.len() && prev_positions[i] as usize >= prev_cap {
+            match var_patch_record(prev_cells, i_off) {
+                Some((next, _)) => i_off = next,
+                None => i = prev_positions.len(),
+            }
+            if i < prev_positions.len() {
+                i += 1;
+            }
+        }
+        while j < new_positions.len() && new_positions[j] as usize >= new_cap {
+            match var_patch_record(new_cells, j_off) {
+                Some((next, _)) => j_off = next,
+                None => j = new_positions.len(),
+            }
+            if j < new_positions.len() {
+                j += 1;
+            }
+        }
+        if i >= prev_positions.len() {
+            let end = new_positions.partition_point(|p| (*p as usize) < new_cap);
+            positions.extend_from_slice(&new_positions[j..end]);
+            let mut off = j_off;
+            for _ in j..end {
+                off = var_patch_record(new_cells, off)
+                    .expect("encoded new cells")
+                    .0;
+            }
+            cells.extend_from_slice(&new_cells[j_off..off]);
+            break;
+        }
+        if j >= new_positions.len() {
+            // Sorted positions: everything at/above the cap is a suffix.
+            let end = prev_positions.partition_point(|p| (*p as usize) < prev_cap);
+            positions.extend_from_slice(&prev_positions[i..end]);
+            let mut off = i_off;
+            for _ in i..end {
+                off = var_patch_record(prev_cells, off)
+                    .expect("validated prev cells")
+                    .0;
+            }
+            cells.extend_from_slice(&prev_cells[i_off..off]);
+            break;
+        }
+        let (_, prev_rec) = var_patch_record(prev_cells, i_off).expect("validated prev cells");
+        let (j_next, new_rec) = var_patch_record(new_cells, j_off).expect("encoded new cells");
+        if prev_positions[i] < new_positions[j] {
+            positions.push(prev_positions[i]);
+            cells.extend_from_slice(prev_rec);
+            i_off += prev_rec.len();
+            i += 1;
+        } else {
+            positions.push(new_positions[j]);
+            cells.extend_from_slice(new_rec);
+            j_off = j_next;
+            j += 1;
+            if prev_positions[i] == new_positions[j - 1] {
+                i_off += prev_rec.len();
+                i += 1;
+            }
+        }
+    }
+    (positions, cells)
+}
+
+/// Build successor patches for the standalone commit at the byte
+/// level: predecessor patch cells are reused verbatim (they were
+/// validated against the schema at load and their bytes round-trip
+/// every value exactly — including NULL sentinels and variable-tier
+/// records — so no `Value` round-trip can change an answer), and
+/// only this statement's new cells are encoded (after the usual
+/// `push_typed` validation in `successor_columns` and symbol
+/// interning). Columns in neither the predecessor nor the new
+/// values are absent; predecessor columns unknown to the schema are
+/// skipped, exactly as `prev_patch_values` skips them.
+fn successor_patches_standalone(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    prev: Option<&crate::partition::UpdatedState>,
+    new_successor: Vec<(usize, Vec<u32>, ColumnData)>,
+) -> Result<Vec<crate::partition::UpdatedColumnPatch>> {
+    use crate::partition::UpdatedColumnPatch;
+    let bad = |def: &ColumnDef, what: &str| {
+        Error::CorruptColumnFile(format!("UPDATE patch for column {:?}: {what}", def.name))
+    };
+    let mut new_by_col: BTreeMap<usize, (Vec<u32>, Vec<u8>)> = BTreeMap::new();
+    for (col_idx, positions, values) in new_successor {
+        let def = &schema[col_idx];
+        let symbol_ids = intern_successor_symbols(engine, def, &values)?;
+        let (width, cells) =
+            crate::partition::patch_cells_from_values(def, &values, symbol_ids.as_deref())?;
+        let want = if def.is_variable_numeric() {
+            0
+        } else {
+            def.width() as u32
+        };
+        if width != want {
+            return Err(bad(def, "encoded width does not match the column"));
+        }
+        new_by_col.insert(col_idx, (positions, cells));
+    }
+    let mut prev_by_col: BTreeMap<usize, Vec<&UpdatedColumnPatch>> = BTreeMap::new();
+    if let Some(prev) = prev {
+        for patch in &prev.patches {
+            if let Some(col_idx) = schema.iter().position(|d| d.name == patch.name) {
+                prev_by_col.entry(col_idx).or_default().push(patch);
+            }
+        }
+    }
+    let prev_cap = prev.map(|p| p.snapshot_end).unwrap_or(0);
+    let mut cols: Vec<usize> = prev_by_col.keys().copied().collect();
+    for col_idx in new_by_col.keys() {
+        if !cols.contains(col_idx) {
+            cols.push(*col_idx);
+        }
+    }
+    cols.sort_unstable();
+    let mut out = Vec::with_capacity(cols.len());
+    for col_idx in cols {
+        let def = &schema[col_idx];
+        let variable = def.is_variable_numeric();
+        let want = if variable { 0 } else { def.width() as u32 };
+        let (mut positions, mut cells): (Vec<u32>, Vec<u8>) = (Vec::new(), Vec::new());
+        if let Some(patches) = prev_by_col.get(&col_idx) {
+            for patch in patches {
+                if patch.width != want {
+                    return Err(bad(
+                        def,
+                        "predecessor patch width does not match the column",
+                    ));
+                }
+                if variable {
+                    (positions, cells) = merge_var_patch_cells(
+                        &positions,
+                        &cells,
+                        prev_cap,
+                        &patch.positions,
+                        &patch.cells,
+                        prev_cap,
+                    );
+                } else {
+                    (positions, cells) = merge_fixed_patch_cells(
+                        &positions,
+                        &cells,
+                        prev_cap,
+                        &patch.positions,
+                        &patch.cells,
+                        prev_cap,
+                        want as usize,
+                    );
+                }
+            }
+        }
+        if let Some((new_positions, new_cells)) = new_by_col.remove(&col_idx) {
+            if variable {
+                (positions, cells) = merge_var_patch_cells(
+                    &positions,
+                    &cells,
+                    prev_cap,
+                    &new_positions,
+                    &new_cells,
+                    usize::MAX,
+                );
+            } else {
+                (positions, cells) = merge_fixed_patch_cells(
+                    &positions,
+                    &cells,
+                    prev_cap,
+                    &new_positions,
+                    &new_cells,
+                    usize::MAX,
+                    want as usize,
+                );
+            }
+        }
+        if positions.is_empty() {
+            continue;
+        }
+        out.push(UpdatedColumnPatch::new(
+            def.name.clone(),
+            want,
+            positions,
+            cells,
+        ));
+    }
+    Ok(out)
+}
+
 /// Reject an explicit `NULL` into a serial column (mirrors INSERT's
 /// not-null rule for `nextval` columns).
 fn check_update_serial_null(def: &ColumnDef, v: &Value) -> Result<()> {
@@ -5053,6 +5320,9 @@ struct UpdatePartitionScan {
     layout: crate::partition::LayoutDesc,
     snapshot_end: usize,
     successor: Vec<(usize, Vec<u32>, ColumnData)>,
+    /// Byte-tier successor patches for the standalone commit
+    /// (predecessor cells reused verbatim); empty when replicated.
+    successor_patches: Vec<crate::partition::UpdatedColumnPatch>,
     prev_txid: Option<u64>,
     new_values: BTreeMap<usize, BTreeMap<u32, Value>>,
     matched: Vec<u32>,
@@ -5095,10 +5365,17 @@ fn scan_update_partition(
     let prev_txid = prev_updated.as_ref().map(|s| s.txid);
     let deleted = snap.deleted.clone();
 
-    // Successor merge map seeded from the predecessor overlay.
-    let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = match &prev_updated {
-        Some(prev) => prev_patch_values(schema, prev, dict)?,
-        None => BTreeMap::new(),
+    // Replicated commits need the successor as typed `ColumnData`
+    // for the WAL record (built from the decoded `Value` merge);
+    // standalone commits merge predecessor patch bytes verbatim in
+    // `successor_patches_standalone` below, so the predecessor is
+    // never decoded to `Value`s.
+    let replicated = engine.replication().is_some();
+    // Successor merge map seeded from the predecessor overlay
+    // (replicated path only).
+    let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = match (&prev_updated, replicated) {
+        (Some(prev), true) => prev_patch_values(schema, prev, dict)?,
+        _ => BTreeMap::new(),
     };
     let mut new_values: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
     let mut matched: Vec<u32> = Vec::new();
@@ -5177,10 +5454,16 @@ fn scan_update_partition(
         for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
             let col_idx = assignment.0;
             let col_new = new_values.entry(col_idx).or_default();
-            let col_merged = merged.entry(col_idx).or_default();
+            let mut col_merged = if replicated {
+                Some(merged.entry(col_idx).or_default())
+            } else {
+                None
+            };
             for (&pos, v) in phys_matched.iter().zip(values.iter()) {
                 col_new.insert(pos, v.clone());
-                col_merged.insert(pos, v.clone());
+                if let Some(col_merged) = col_merged.as_deref_mut() {
+                    col_merged.insert(pos, v.clone());
+                }
             }
         }
         matched.extend(phys_matched);
@@ -5190,7 +5473,20 @@ fn scan_update_partition(
     }
     // Successor build validates every new value (push_typed) here,
     // pre-marker: a type/overflow error aborts the whole statement.
-    let successor = successor_columns(schema, &merged, schema.len())?;
+    // Replicated: typed successor over the decoded merge.
+    // Standalone: byte merge over the predecessor patch cells (only
+    // this statement's new values go through push_typed).
+    let (successor, successor_patches) = if replicated {
+        (
+            successor_columns(schema, &merged, schema.len())?,
+            Vec::new(),
+        )
+    } else {
+        let new_successor = successor_columns(schema, &new_values, schema.len())?;
+        let patches =
+            successor_patches_standalone(engine, schema, prev_updated.as_deref(), new_successor)?;
+        (Vec::new(), patches)
+    };
     Ok(Some(UpdatePartitionScan {
         date,
         part_root,
@@ -5198,6 +5494,7 @@ fn scan_update_partition(
         layout,
         snapshot_end,
         successor,
+        successor_patches,
         prev_txid,
         new_values,
         matched,
@@ -5275,6 +5572,14 @@ fn execute_update(
     }
     if let Some(root) = engine.root() {
         crate::bg_seal::wait_all_settled(root);
+        // A pending background VACUUM flips the generation and
+        // bakes/GCs overlays exactly like a vacuuming seal (DELETE
+        // §9.5). Without this wait the snapshot below pins the
+        // pre-flip layout and the commit recheck fails the UPDATE
+        // with a spurious layout-change error whenever a vacuum
+        // was merely in flight. Settle first, then pin (parity
+        // with `execute_delete`).
+        crate::bg_vacuum::wait_all_settled(root);
     }
     let mut parts = Vec::with_capacity(dates.len());
     for (date, snap) in dates.iter().zip(handle.disk_snapshots_grouped(&dates)) {
@@ -5357,6 +5662,7 @@ fn execute_update(
             layout: scan.layout,
             snapshot_end: scan.snapshot_end,
             successor: scan.successor,
+            successor_patches: scan.successor_patches,
             prev_txid: scan.prev_txid,
         });
         matched_by_date.push((scan.date, scan.matched, scan.new_values));
@@ -5456,18 +5762,26 @@ fn execute_update(
         }
     };
     for s in &staged {
-        let mut patches: Vec<UpdatedColumnPatch> = Vec::with_capacity(s.successor.len());
-        for (col_idx, positions, values) in &s.successor {
-            let def = &schema[*col_idx];
-            let symbol_ids = intern_successor_symbols(engine, def, values)?;
-            let (width, cells) =
-                crate::partition::patch_cells_from_values(def, values, symbol_ids.as_deref())?;
-            patches.push(UpdatedColumnPatch::new(
-                def.name.clone(),
-                width,
-                positions.clone(),
-                cells,
-            ));
+        // Byte-merged successor patches (the normal standalone
+        // path); the typed successor is only a defensive fallback.
+        let mut patches: Vec<UpdatedColumnPatch> = if s.successor_patches.is_empty() {
+            Vec::with_capacity(s.successor.len())
+        } else {
+            s.successor_patches.clone()
+        };
+        if s.successor_patches.is_empty() {
+            for (col_idx, positions, values) in &s.successor {
+                let def = &schema[*col_idx];
+                let symbol_ids = intern_successor_symbols(engine, def, values)?;
+                let (width, cells) =
+                    crate::partition::patch_cells_from_values(def, values, symbol_ids.as_deref())?;
+                patches.push(UpdatedColumnPatch::new(
+                    def.name.clone(),
+                    width,
+                    positions.clone(),
+                    cells,
+                ));
+            }
         }
         let bytes = encode_updated_patches(&patches);
         if let Err(e) = write_updated_patch_file(&s.part_root, txid, &bytes) {

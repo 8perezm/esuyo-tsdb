@@ -117,6 +117,21 @@ fn patch_for<'a>(
     state.and_then(|s| s.patches.iter().find(|p| p.name == def.name))
 }
 
+/// Whether the live overlay patches the partition's cluster
+/// (parted-index) column. When it does, the body survivors keep
+/// storage order but their cluster values change row-by-row, so
+/// the deletion-adjusted OLD symbol slices no longer describe the
+/// baked body: publishing them would serve stale slices (a patched
+/// row stays in its old symbol's slice and never appears in its
+/// new symbol's). The safe publish drops the parted index (the
+/// generation goes out unsealed/raw; a later SEAL re-clusters).
+fn cluster_column_patched(root: &Path, updated: Option<&UpdatedState>) -> bool {
+    let Some(state) = updated else {
+        return false;
+    };
+    crate::attributes::read_cluster(root).is_some_and(|col| state.patches_column(&col))
+}
+
 /// (physical rows, tombstoned rows below physical, approx waste bytes).
 pub(crate) fn vacuum_waste(root: &Path, schema: &[ColumnDef]) -> Result<(usize, usize, u64)> {
     let rows = live_partition_rows(root, schema);
@@ -338,8 +353,15 @@ fn build_vacuum_generation_inner(
     };
 
     let parted = load_parted(&read_dir, root)?;
-    let (perm, new_offsets, body_survivors, num_symbols) =
+    let (perm, mut new_offsets, mut body_survivors, num_symbols) =
         survivor_perm(fence.rows, fence.deleted.as_deref(), parted.as_ref());
+    // A bake that patches the cluster column invalidates the old
+    // symbol slices (see `cluster_column_patched`): drop the parted
+    // index instead of publishing stale offsets over baked values.
+    if cluster_column_patched(root, fence.updated.as_deref()) {
+        new_offsets = None;
+        body_survivors = 0;
+    }
     let survivors = perm.len();
 
     let tmp_dir = root.join(format!(".vacuum-tmp-{gen_name}"));
@@ -683,8 +705,15 @@ pub(crate) fn predict_vacuum_desc(
     let storage = resolve_storage_dir(root);
     let compressed = CompressionPlan::load(&storage, schema)?.is_some();
     let parted = load_parted(&storage, root)?;
-    let (perm, new_offsets, body_survivors, _ns) =
+    let (perm, mut new_offsets, mut body_survivors, _ns) =
         survivor_perm(rows, deleted.as_deref(), parted.as_ref());
+    // Mirror the build (see `cluster_column_patched`): a baked
+    // cluster-column patch must predict the plain (no-parted)
+    // descriptor, or followers fence every vacuum out.
+    if cluster_column_patched(root, updated.as_deref()) {
+        new_offsets = None;
+        body_survivors = 0;
+    }
     let epoch = source.epoch.saturating_add(1);
     // Published body CRC (must equal the follower build's): a
     // compressed output publishes the run-based CRC over the new
@@ -818,12 +847,11 @@ mod tests {
     use crate::partition::DeletedPointer;
     use crate::types::{ColumnDef, ColumnType};
 
-    // `VACUUM_FAULT_POINT` is a process-global one-shot. The two tests
-    // below both drive `vacuum_partition_dir`, whose build hits every
-    // fault checkpoint, so a fault armed by one test can be consumed by
-    // (or make fail) the other when the test harness runs them in
-    // parallel. Serialize the tests that share the hook.
+    /// `set_vacuum_fault` is a process-global one-shot: the vacuum
+    /// tests that run a real vacuum must not overlap, or one
+    /// consumes the other's armed fault.
     static VACUUM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn vacuum_test_lock() -> std::sync::MutexGuard<'static, ()> {
         VACUUM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
