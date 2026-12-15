@@ -6054,7 +6054,7 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let parsed: PgStatement = portal.statement.statement.clone();
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         let params = match decode_params_in_session_zone(portal, &session) {
             Ok(p) => Some(p),
             Err(info) => return Ok(Response::Error(Box::new(info))),
