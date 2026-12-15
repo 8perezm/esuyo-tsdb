@@ -67,6 +67,13 @@ pub(crate) struct CopySpec {
     /// the plain `COPY table TO STDOUT` form. Only `TO STDOUT` is parsed
     /// here; FROM STDIN with a query is invalid in PostgreSQL too.
     pub query: Option<String>,
+    /// Server-side file path from `COPY ... FROM '<path>'` / `TO '<path>'`.
+    /// `None` for the STDIN/STDOUT forms. Enabled only when the server was
+    /// started with `--copy-dir`; see `pg::copy_file`.
+    pub file_path: Option<String>,
+    /// `WITH (OVERWRITE)` on a `COPY TO '<path>'`. Without it, an
+    /// existing target file is never replaced (default refuse).
+    pub overwrite: bool,
     pub columns: Option<Vec<String>>,
     pub direction: CopyDirection,
     pub format: CopyFormat,
@@ -415,29 +422,38 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
         ));
     }
     cur.skip_ws();
-    if cur.peek() == Some(b'\'') {
-        return Err(spec_err(
-            "0A000",
-            "COPY to/from a server-side file is not supported; use STDIN/STDOUT",
-        ));
-    }
-    if direction == CopyDirection::In {
-        if !cur.word_is("stdin") {
+    // A string literal here is a server-side file. The path is only
+    // resolved when executing, against the operator's --copy-dir; the
+    // parser accepts it syntactically regardless of whether the flag was
+    // given so the runtime error can say how to enable the feature.
+    let has_literal = cur.peek() == Some(b'\'')
+        || (matches!(cur.peek(), Some(b'E') | Some(b'e')) && cur.peek_at(1) == Some(b'\''));
+    let file_path = if has_literal {
+        cur.string_literal()
+    } else {
+        None
+    };
+    if file_path.is_none() {
+        if direction == CopyDirection::In {
+            if !cur.word_is("stdin") {
+                return Err(spec_err(
+                    "0A000",
+                    "COPY requires FROM STDIN or FROM '<server-side file>'",
+                ));
+            }
+        } else if !cur.word_is("stdout") {
             return Err(spec_err(
                 "0A000",
-                "only COPY FROM STDIN is supported by esuyo-tsdb",
+                "COPY requires TO STDOUT or TO '<server-side file>'",
             ));
         }
-    } else if !cur.word_is("stdout") {
-        return Err(spec_err(
-            "0A000",
-            "only COPY TO STDOUT is supported by esuyo-tsdb",
-        ));
     }
 
     let mut spec = CopySpec {
         table,
         query,
+        file_path,
+        overwrite: false,
         columns,
         direction,
         format: CopyFormat::Text,
@@ -553,6 +569,26 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
             return Err(spec_err(
                 "0A000",
                 "SUBSCRIBE is only supported with COPY TO STDOUT",
+            ));
+        }
+        if spec.file_path.is_some() {
+            return Err(spec_err(
+                "0A000",
+                "SUBSCRIBE is only supported with COPY TO STDOUT, not a server-side file",
+            ));
+        }
+    }
+    if spec.overwrite {
+        if spec.file_path.is_none() {
+            return Err(spec_err(
+                "0A000",
+                "OVERWRITE is only valid with COPY TO '<server-side file>'",
+            ));
+        }
+        if spec.direction == CopyDirection::In {
+            return Err(spec_err(
+                "0A000",
+                "OVERWRITE is only valid with COPY TO, not COPY FROM",
             ));
         }
     }
@@ -728,6 +764,26 @@ fn parse_one_option(
                     "0A000",
                     format!("COPY ENCODING {v:?} is not supported (only UTF8)"),
                 ));
+            }
+        }
+        "overwrite" => {
+            // Explicit opt-in for replacing an existing COPY TO target.
+            // A bare `OVERWRITE` means true; `= false` disables it.
+            spec.overwrite = true;
+            cur.skip_ws();
+            if cur.peek() == Some(b'=') {
+                cur.pos += 1;
+                cur.skip_ws();
+                let v = cur
+                    .word()
+                    .or_else(|| cur.string_literal())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                match v.as_str() {
+                    "true" | "on" | "yes" | "1" => spec.overwrite = true,
+                    "false" | "off" | "no" | "0" => spec.overwrite = false,
+                    _ => return Err(spec_err("42601", "COPY OVERWRITE expects true or false")),
+                }
             }
         }
         "subscribe" => {
@@ -2760,6 +2816,45 @@ mod tests {
     use crate::sql::exec::{resolve_target_indexes, PartitionedColumns};
     use crate::Engine;
 
+    #[test]
+    fn parse_server_side_file_forms() {
+        let s = parse_copy_spec("COPY t FROM '/srv/copy/a.csv' WITH (FORMAT csv, HEADER match)")
+            .expect("from file");
+        assert_eq!(s.direction, CopyDirection::In);
+        assert_eq!(s.file_path.as_deref(), Some("/srv/copy/a.csv"));
+        assert_eq!(s.format, CopyFormat::Csv);
+        assert!(s.header_match);
+
+        let s = parse_copy_spec(
+            "COPY t (ts, sym) TO 'rel/out.csv' WITH (FORMAT binary, OVERWRITE = true)",
+        )
+        .expect("to file");
+        assert_eq!(s.direction, CopyDirection::Out);
+        assert_eq!(s.file_path.as_deref(), Some("rel/out.csv"));
+        assert_eq!(s.format, CopyFormat::Binary);
+        assert!(s.overwrite);
+        assert_eq!(s.columns.as_deref().map(|c| c.len()), Some(2));
+
+        let s =
+            parse_copy_spec("COPY (SELECT * FROM t) TO '/srv/copy/q.csv'").expect("query to file");
+        assert!(s.query.is_some());
+        assert_eq!(s.file_path.as_deref(), Some("/srv/copy/q.csv"));
+
+        // OVERWRITE is refused where it has no meaning.
+        for bad in [
+            "COPY t FROM STDIN WITH (OVERWRITE)",
+            "COPY t TO STDOUT WITH (OVERWRITE)",
+            "COPY t FROM '/srv/copy/a.csv' WITH (OVERWRITE)",
+            "COPY (SELECT * FROM t) FROM '/srv/copy/a.csv'",
+            "COPY t TO '/srv/copy/a.csv' WITH (SUBSCRIBE)",
+        ] {
+            assert!(parse_copy_spec(bad).is_err(), "accepted {bad}");
+        }
+        // STDIN/STDOUT still parse with the new fields defaulted.
+        let s = parse_copy_spec("COPY t FROM STDIN").expect("stdin");
+        assert!(s.file_path.is_none() && !s.overwrite);
+    }
+
     struct Rng(u64);
 
     impl Rng {
@@ -3972,6 +4067,9 @@ mod tests {
                                     }
                                     crate::SqlType::Numeric(_) => ColumnType::Numeric,
                                     crate::SqlType::Uuid => ColumnType::Uuid,
+                                    crate::SqlType::Json
+                                    | crate::SqlType::Jsonb
+                                    | crate::SqlType::Array(_) => ColumnType::Symbol,
                                 },
                             )
                             .expect("def")

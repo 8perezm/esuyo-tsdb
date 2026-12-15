@@ -101,11 +101,11 @@ pub use schema_alter::{
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use sql::{
-    arm_delete_pause_for, arm_snapshot_pause_for, arm_update_pause_for,
+    arm_delete_pause_for, arm_snapshot_pause_for, arm_update_pause_for, bars_fastpath_hits,
     batch_fault_checkpoint_disarm, delete_fault_checkpoint_disarm, delete_pause_reached,
-    release_delete_pause, release_snapshot_pause, release_update_pause, set_batch_fault,
-    set_delete_fault, set_tx_fault, set_update_fault, snapshot_pause_reached,
-    update_fault_checkpoint_disarm, update_pause_reached,
+    release_delete_pause, release_snapshot_pause, release_update_pause, reset_bars_fastpath_hits,
+    set_bars_fastpath_enabled, set_batch_fault, set_delete_fault, set_tx_fault, set_update_fault,
+    snapshot_pause_reached, update_fault_checkpoint_disarm, update_pause_reached,
 };
 pub use sql::{
     CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,

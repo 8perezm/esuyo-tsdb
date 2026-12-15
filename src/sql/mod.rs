@@ -24,26 +24,35 @@
 //! Unsupported SQL yields [`crate::Error::Unsupported`] (or a parse/type
 //! error) rather than panicking.
 
+pub(crate) mod array_value;
 pub(crate) mod cancel;
 pub(crate) mod catalog;
+pub mod catalog_meta;
 pub(crate) mod exec;
+pub(crate) mod explain_json;
 pub(crate) mod explicit_tx;
 pub(crate) mod expr;
 pub(crate) mod ext_agg;
 pub(crate) mod financial;
+pub(crate) mod json_agg;
+pub(crate) mod json_value;
 pub(crate) mod keyed;
 pub(crate) mod mem_budget;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod pg_funcs;
+pub(crate) mod pivot;
 pub(crate) mod plan;
 pub(crate) mod query_shapes;
+pub(crate) mod report_funcs;
 pub(crate) mod scalar_extra;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
+pub mod sessions;
 #[cfg(feature = "server")]
 pub(crate) mod subscription;
 pub(crate) mod ts_syntax;
+pub(crate) mod tvf;
 pub(crate) mod tx;
 pub mod value;
 
@@ -87,10 +96,10 @@ pub use catalog::{arm_snapshot_pause_for, release_snapshot_pause, snapshot_pause
 pub use catalog::{SymSnapshot, TableHandle};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use exec::{
-    arm_delete_pause_for, arm_update_pause_for, batch_fault_checkpoint_disarm,
+    arm_delete_pause_for, arm_update_pause_for, bars_fastpath_hits, batch_fault_checkpoint_disarm,
     delete_fault_checkpoint_disarm, delete_pause_reached, release_delete_pause,
-    release_update_pause, set_batch_fault, set_delete_fault, set_update_fault,
-    update_fault_checkpoint_disarm, update_pause_reached,
+    release_update_pause, reset_bars_fastpath_hits, set_bars_fastpath_enabled, set_batch_fault,
+    set_delete_fault, set_update_fault, update_fault_checkpoint_disarm, update_pause_reached,
 };
 pub use exec::{
     BATCH_FAULT_AFTER_LOG, BATCH_FAULT_BEFORE_LOG, DELETE_FAULT_AFTER_FLIPS,
@@ -577,6 +586,35 @@ impl Engine {
     /// Leader-side serial sequence allocator (design §10).
     pub(crate) fn sequences(&self) -> Arc<sequences::SequenceAllocator> {
         Arc::clone(&self.sequences)
+    }
+
+    /// Greatest value any session has obtained from a sequence (`NULL`
+    /// when never advanced). Feeds the truthful `pg_sequences.last_value`.
+    pub fn sequence_last_value(&self, seq_id: u64) -> Option<i64> {
+        self.sequences.last_value(seq_id)
+    }
+
+    /// Attach declared constraints to a table. This is the single hook
+    /// the keyed-table branch needs: call it with the constraints parsed
+    /// from `CREATE TABLE ... PRIMARY KEY ...` and every client-introspection
+    /// view (information_schema, pg_constraint, pg_index) reports them.
+    pub fn set_table_constraints(
+        &self,
+        table: &str,
+        constraints: Vec<catalog_meta::TableConstraint>,
+    ) -> crate::error::Result<()> {
+        let handle = {
+            let catalog = self
+                .catalog()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            catalog
+                .get(&table.to_ascii_lowercase())
+                .cloned()
+                .ok_or_else(|| crate::Error::TableNotFound(table.to_string()))?
+        };
+        handle.set_constraints(constraints);
+        Ok(())
     }
 
     /// Test hook: the sequence id backing a serial column, so exhaustion
@@ -1495,7 +1533,7 @@ impl Engine {
                 stats.check_cancel()?;
                 QueryResult::Rows(rs)
             }
-            plan::LogicalPlan::Explain { inner, analyze }
+            plan::LogicalPlan::Explain { inner, analyze, .. }
                 if *analyze && matches!(**inner, plan::LogicalPlan::Select(_)) =>
             {
                 // EXPLAIN ANALYZE of a SELECT reads data: apply the

@@ -31,6 +31,146 @@ type PublishTarget = (Arc<TableHandle>, Date, usize);
 /// Publish targets grouped by table handle for one batched publish.
 type PublishGroup = (Arc<TableHandle>, Vec<(Date, usize)>);
 
+// --- Replay verify cache -------------------------------------------------
+//
+// Startup replay of a long WAL re-verifies every already-landed
+// Append against stored rows. That verification rebuilds three
+// partition snapshots per record (physical count, sealed parted
+// index probe, stored-rows snapshot), each re-statting and
+// re-opening the partition's files — for a multi-million-record
+// backlog that, not the WAL reads, dominated restart time. During
+// `replay_wal` only (single thread, repl write lock held, no
+// concurrent applies), consecutive records against an unchanged
+// partition can share those snapshots. The cache is therefore:
+//   * thread-local and enabled only inside `replay_wal`'s loop
+//     (live follower/leader applies never see it),
+//   * keyed by table-handle identity + date,
+//   * fully invalidated for a partition the moment an apply lands
+//     new rows in it, and cleared wholesale at any non-append-only
+//     record (seals, deletes, tx commits, schema changes —
+//     anything that can rewrite live files).
+// A missed invalidation would read a stale snapshot, so the
+// invalidation points are deliberately coarse.
+
+struct ReplayVerifyEntry {
+    /// Physical row count when the snapshot was taken (`None` until
+    /// a count probe ran for this partition).
+    count: Option<u64>,
+    /// `sealed_parted_index` probe result (`None` wraps the probe:
+    /// `Some(None)` = probed, partition not sealed-clustered).
+    pi: Option<Option<(usize, Arc<PartedIndex>)>>,
+    /// Physical snapshot for stored-row reads.
+    snap: Option<crate::sql::catalog::DiskSnapshot>,
+}
+
+thread_local! {
+    static REPLAY_VERIFY_CACHE: std::cell::RefCell<
+        Option<HashMap<(usize, Date), ReplayVerifyEntry>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// RAII switch for [`REPLAY_VERIFY_CACHE`]: enables a fresh cache
+/// for the replay loop and drops it (with the cached snapshots)
+/// on every exit path, errors included.
+struct ReplayVerifyGuard;
+
+impl ReplayVerifyGuard {
+    fn new() -> Self {
+        REPLAY_VERIFY_CACHE.with(|c| {
+            *c.borrow_mut() = Some(HashMap::new());
+        });
+        ReplayVerifyGuard
+    }
+}
+
+impl Drop for ReplayVerifyGuard {
+    fn drop(&mut self) {
+        REPLAY_VERIFY_CACHE.with(|c| {
+            *c.borrow_mut() = None;
+        });
+    }
+}
+
+/// Whether the replay verify cache is enabled on this thread.
+fn replay_verify_enabled() -> bool {
+    REPLAY_VERIFY_CACHE.with(|c| c.borrow().is_some())
+}
+
+fn replay_cache_key(handle: &Arc<TableHandle>, date: Date) -> (usize, Date) {
+    (Arc::as_ptr(handle) as usize, date)
+}
+
+/// Physical row count, served from the replay cache when enabled.
+fn replay_physical_count(handle: &Arc<TableHandle>, date: Date) -> Result<u64> {
+    if !replay_verify_enabled() {
+        return handle.physical_row_count_for_date(date).map(|n| n as u64);
+    }
+    let key = replay_cache_key(handle, date);
+    let hit = REPLAY_VERIFY_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|m| m.get(&key))
+            .and_then(|e| e.count)
+    });
+    if let Some(n) = hit {
+        return Ok(n);
+    }
+    let n = handle.physical_row_count_for_date(date)? as u64;
+    REPLAY_VERIFY_CACHE.with(|c| {
+        if let Some(map) = c.borrow_mut().as_mut() {
+            if map.len() >= 32 && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.entry(key)
+                .or_insert(ReplayVerifyEntry {
+                    count: Some(n),
+                    pi: None,
+                    snap: None,
+                })
+                .count = Some(n);
+        }
+    });
+    Ok(n)
+}
+
+/// Drop one partition's cached snapshots (an apply landed rows in
+/// it). No-op when the cache is disabled.
+fn replay_verify_invalidate(handle: &Arc<TableHandle>, date: Date) {
+    REPLAY_VERIFY_CACHE.with(|c| {
+        if let Some(map) = c.borrow_mut().as_mut() {
+            map.remove(&(Arc::as_ptr(handle) as usize, date));
+        }
+    });
+}
+
+/// Clear the whole replay verify cache (a non-append-only record
+/// is about to rewrite live files).
+fn replay_verify_clear_all() {
+    REPLAY_VERIFY_CACHE.with(|c| {
+        if let Some(map) = c.borrow_mut().as_mut() {
+            map.clear();
+        }
+    });
+}
+
+/// Whether a record kind only appends/stages (never rewrites live
+/// partition files), recursively for batches. Mirrors the
+/// snapshot-gate exemption in `apply_log_record_inner_impl`.
+fn replay_append_only(kind: &RecordKind) -> bool {
+    match kind {
+        RecordKind::Append { .. }
+        | RecordKind::TxChunk { .. }
+        | RecordKind::SeqAlloc { .. }
+        | RecordKind::SeqSetVal { .. }
+        | RecordKind::DeleteBegin { .. }
+        | RecordKind::DeleteChunk { .. }
+        | RecordKind::DeleteAbort { .. }
+        | RecordKind::Noop => true,
+        RecordKind::Batch { entries } => entries.iter().all(replay_append_only),
+        _ => false,
+    }
+}
+
 /// Collect the `(table, date)` partitions a plain INSERT-path record
 /// touches. Returns `true` only for an `Append` (or a `Batch` made
 /// solely of Appends plus layout-neutral `SeqAlloc`/`Noop` entries —
@@ -334,6 +474,16 @@ impl crate::Engine {
         self.apply_log_record_inner(record, false)
     }
 
+    /// Replay variant of [`Self::apply_log_record_locked`] for records
+    /// read out of this node's own WAL slot by `replay_wal`: the
+    /// ghost-record identity check (re-read the slot and compare
+    /// payloads) is vacuous for them by construction, and skipping
+    /// it avoids two payload encodes plus a per-record WAL re-read
+    /// on the startup path.
+    pub(crate) fn apply_log_record_locked_from_wal(&self, record: &LogRecord) -> Result<()> {
+        self.apply_log_record_inner_impl(record, false, true)
+    }
+
     /// Apply with an explicit leader-write flag: leader writes advance
     /// `last_write_seq` together with `applied_seq` in the same
     /// in-memory update (one state update per record, no per-record
@@ -343,7 +493,24 @@ impl crate::Engine {
         record: &LogRecord,
         leader_write: bool,
     ) -> Result<()> {
+        self.apply_log_record_inner_impl(record, leader_write, false)
+    }
+
+    fn apply_log_record_inner_impl(
+        &self,
+        record: &LogRecord,
+        leader_write: bool,
+        from_wal_slot: bool,
+    ) -> Result<()> {
         let state = self.replication();
+        // Replay verify cache: a non-append-only record can rewrite
+        // live partition files (seal/vacuum/delete/commit merges,
+        // schema changes), so drop every cached snapshot before it
+        // applies. Append-only records invalidate per-partition at
+        // their landing points in `apply_append`.
+        if from_wal_slot && replay_verify_enabled() && !replay_append_only(&record.kind) {
+            replay_verify_clear_all();
+        }
         // Write ban (failed COPY commit rollback): refuse further
         // log writes until restart rather than diverge physical
         // state further. Bookkeeping-only records still apply.
@@ -476,7 +643,8 @@ impl crate::Engine {
         // compared here, so they always match and apply normally;
         // an unavailable WAL slot (compacted/reset) proves nothing
         // and never skips.
-        let ghost_record = record.seq > floor
+        let ghost_record = !from_wal_slot
+            && record.seq > floor
             && state.as_ref().is_some_and(|s| {
                 record.seq <= s.applied_seq()
                     && s.wal().is_some_and(|wal| {
@@ -715,6 +883,42 @@ impl crate::Engine {
         state.mark_synced()
     }
 
+    /// Throttled form of [`Self::checkpoint_applied`] for the leader
+    /// write paths: at most one claim per interval (and only after
+    /// enough applied progress — see
+    /// `ReplState::claim_checkpoint_due`), run under the repl write
+    /// lock so `applied_seq` is stable across the filesystem sync,
+    /// exactly like the apply-time checkpoints. Without it a
+    /// plain-INSERT workload never checkpoints at all and a restart
+    /// replays the entire WAL from a stale watermark; with it the
+    /// replay tail is bounded to roughly one interval of writes.
+    /// Best-effort: a failed sync is dropped here (the next claim
+    /// retries) because the statement has already applied durably
+    /// through the WAL.
+    pub(crate) fn maybe_checkpoint_applied_locked(&self) {
+        let Some(state) = self.replication() else {
+            return;
+        };
+        if self.root().is_none() || !state.claim_checkpoint_due() {
+            return;
+        }
+        let _ = self.checkpoint_applied();
+    }
+
+    /// [`Self::maybe_checkpoint_applied_locked`] for callers holding
+    /// no locks (pipeline finishers): claim first, then take the
+    /// write lock for the checkpoint proper.
+    pub(crate) fn maybe_checkpoint_applied(&self) {
+        let Some(state) = self.replication() else {
+            return;
+        };
+        if self.root().is_none() || !state.claim_checkpoint_due() {
+            return;
+        }
+        let _lock = self.repl_write_lock().lock();
+        let _ = self.checkpoint_applied();
+    }
+
     /// Work out, before anything is replayed or re-applied, which
     /// transaction records below the on-disk floor to skip. One
     /// whose table was dropped or renamed away is discarded: the
@@ -729,46 +933,57 @@ impl crate::Engine {
         let floor = state.replay_floor().min(wal.last_seq());
         let mut open: std::collections::HashMap<u64, String> = Default::default();
         let mut settled: std::collections::HashSet<u64> = Default::default();
-        for seq in wal.first_seq().max(1)..=floor {
-            let Some(record) = wal.read_at(seq)? else {
+        // Batched span reads (see `replay_wal`): one WAL lock hold
+        // per segment run instead of a file open per record.
+        let mut seq = wal.first_seq().max(1);
+        while seq <= floor {
+            let to = seq.saturating_add(511).min(floor);
+            let frames = wal.read_range_raw(seq, to)?;
+            if frames.is_empty() {
                 return Err(Error::LogGap(format!("replay scan missing seq {seq}")));
-            };
-            let entries = match &record.kind {
-                RecordKind::Batch { entries } => entries.as_slice(),
-                other => std::slice::from_ref(other),
-            };
-            for entry in entries {
-                match entry {
-                    RecordKind::TxBegin { txid, table, .. } => {
-                        open.insert(*txid, table.clone());
-                    }
-                    RecordKind::TxCommit { txid, .. } | RecordKind::TxAbort { txid } => {
-                        open.remove(txid);
-                        settled.insert(*txid);
-                    }
-                    RecordKind::DeleteBegin { txid, table, .. } => {
-                        open.insert(*txid, table.clone());
-                    }
-                    RecordKind::DeleteCommitMarker { txid, .. }
-                    | RecordKind::DeleteAbort { txid } => {
-                        open.remove(txid);
-                        settled.insert(*txid);
-                    }
-                    other => {
-                        let Some(name) = removed_table_name(other) else {
-                            continue;
-                        };
-                        open.retain(|txid, table| {
-                            let gone = table == name;
-                            if gone {
-                                settled.insert(*txid);
-                                self.discard_tx_of_removed_table(*txid, name);
-                                self.discard_delete_of_removed_table(*txid);
-                            }
-                            !gone
-                        });
+            }
+            for frame in &frames {
+                let Some(record) = crate::repl::log::decode_frame_bytes(frame)? else {
+                    return Err(Error::LogGap(format!("replay scan missing seq {seq}")));
+                };
+                let entries = match &record.kind {
+                    RecordKind::Batch { entries } => entries.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                for entry in entries {
+                    match entry {
+                        RecordKind::TxBegin { txid, table, .. } => {
+                            open.insert(*txid, table.clone());
+                        }
+                        RecordKind::TxCommit { txid, .. } | RecordKind::TxAbort { txid } => {
+                            open.remove(txid);
+                            settled.insert(*txid);
+                        }
+                        RecordKind::DeleteBegin { txid, table, .. } => {
+                            open.insert(*txid, table.clone());
+                        }
+                        RecordKind::DeleteCommitMarker { txid, .. }
+                        | RecordKind::DeleteAbort { txid } => {
+                            open.remove(txid);
+                            settled.insert(*txid);
+                        }
+                        other => {
+                            let Some(name) = removed_table_name(other) else {
+                                continue;
+                            };
+                            open.retain(|txid, table| {
+                                let gone = table == name;
+                                if gone {
+                                    settled.insert(*txid);
+                                    self.discard_tx_of_removed_table(*txid, name);
+                                    self.discard_delete_of_removed_table(*txid);
+                                }
+                                !gone
+                            });
+                        }
                     }
                 }
+                seq += 1;
             }
         }
         let seal_floor = state.seal_replay_floor().min(floor);
@@ -2199,7 +2414,7 @@ impl crate::Engine {
         // Physical, not visible: earlier entries of this record may
         // already have landed rows in this partition that are not
         // published yet.
-        let current = handle.physical_row_count_for_date(date)? as u64;
+        let current = replay_physical_count(&handle, date)?;
         if start_row > current {
             return Err(Error::LogGap(format!(
                 "Append to {table:?} partition {date} start_row={start_row} ahead of current rows={current}"
@@ -2265,12 +2480,14 @@ impl crate::Engine {
                 return Ok(None);
             }
             handle.append_columns_data_borrowed(date, columns, mem_symbols.as_deref())?;
+            replay_verify_invalidate(&handle, date);
         } else {
             let to_append = slice_columns_tail(columns, skip);
             if to_append.is_empty() || row_count_of(&to_append) == 0 {
                 return Ok(None);
             }
             handle.append_columns_data(date, to_append, mem_symbols.as_deref())?;
+            replay_verify_invalidate(&handle, date);
         }
         // Physical rows now end at start_row + n (the overlap prefix
         // was already present; the tail appended the rest).
@@ -2418,6 +2635,42 @@ impl crate::Engine {
     /// only) the partition's persisted `.attrs` cluster line.
     /// `None` = not (yet) sealed clustered.
     fn sealed_parted_index(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+    ) -> Result<Option<(usize, Arc<PartedIndex>)>> {
+        if replay_verify_enabled() {
+            let key = replay_cache_key(handle, date);
+            let hit = REPLAY_VERIFY_CACHE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .and_then(|m| m.get(&key))
+                    .and_then(|e| e.pi.clone())
+            });
+            if let Some(pi) = hit {
+                return Ok(pi);
+            }
+            let pi = self.sealed_parted_index_compute(handle, date)?;
+            REPLAY_VERIFY_CACHE.with(|c| {
+                if let Some(map) = c.borrow_mut().as_mut() {
+                    if map.len() >= 32 && !map.contains_key(&key) {
+                        map.clear();
+                    }
+                    map.entry(key)
+                        .or_insert(ReplayVerifyEntry {
+                            count: None,
+                            pi: None,
+                            snap: None,
+                        })
+                        .pi = Some(pi.clone());
+                }
+            });
+            return Ok(pi);
+        }
+        self.sealed_parted_index_compute(handle, date)
+    }
+
+    fn sealed_parted_index_compute(
         &self,
         handle: &Arc<TableHandle>,
         date: Date,
@@ -2724,6 +2977,8 @@ impl crate::Engine {
                 }
                 out.push(row);
             }
+        } else if replay_verify_enabled() {
+            return self.stored_row_keys_cached(handle, date, range);
         } else {
             // Physical snapshot: overlap rows may have been appended
             // earlier in this same record (not yet published).
@@ -2742,6 +2997,51 @@ impl crate::Engine {
             }
         }
         Ok(out)
+    }
+
+    /// Cached-snapshot variant of the disk branch of
+    /// [`Self::stored_row_keys`] for startup replay: the physical
+    /// snapshot is built once per unchanged partition and reused
+    /// across records (see the replay verify cache notes above).
+    /// Invalidated per-partition when an apply lands rows and
+    /// cleared wholesale at non-append-only records.
+    fn stored_row_keys_cached(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+        range: Range<usize>,
+    ) -> Result<Vec<Vec<CellKey>>> {
+        let key = replay_cache_key(handle, date);
+        REPLAY_VERIFY_CACHE.with(|c| {
+            let mut guard = c.borrow_mut();
+            let map = guard.as_mut().expect("replay verify cache enabled");
+            if map.len() >= 32 && !map.contains_key(&key) {
+                map.clear();
+            }
+            let entry = map.entry(key).or_insert(ReplayVerifyEntry {
+                count: None,
+                pi: None,
+                snap: None,
+            });
+            if entry.snap.is_none() {
+                entry.snap = Some(handle.disk_snapshot_physical(date)?);
+            }
+            let snap = entry.snap.as_ref().expect("snapshot just stored");
+            let slices: Vec<ColumnSlice<'_>> = handle
+                .schema()
+                .iter()
+                .map(|def| snap.partition.column(&def.name))
+                .collect::<Result<Vec<_>>>()?;
+            let mut out = Vec::with_capacity(range.end.saturating_sub(range.start));
+            for r in range {
+                let mut row = Vec::with_capacity(slices.len());
+                for slice in &slices {
+                    row.push(slice_cell_key(slice, r)?);
+                }
+                out.push(row);
+            }
+            Ok(out)
+        })
     }
 
     /// Replay WAL records with seq > applied_seq (startup recovery).
@@ -2789,38 +3089,59 @@ impl crate::Engine {
             applied = first - 1;
             state.set_applied(applied)?;
         }
+        // Share per-partition snapshots across consecutive replay
+        // records (dropped on every exit via the guard).
+        let _verify_guard = ReplayVerifyGuard::new();
+        // Batched WAL reads: `read_range_raw` holds the WAL lock for
+        // one span read per segment run (frames are contiguous on
+        // disk), instead of an open+seek+read per record in
+        // `read_at`. On a never-checkpointed multi-million-record
+        // WAL the per-record path dominated restart time; the
+        // applies run outside the WAL lock exactly as before.
+        const REPLAY_CHUNK: u64 = 512;
         let mut count = 0usize;
-        loop {
+        'replay: loop {
             let next = applied + 1;
-            if next > wal.last_seq() {
+            let last = wal.last_seq();
+            if next > last {
                 break;
             }
-            let record = match wal.read_at(next)? {
-                Some(r) => r,
-                None => {
-                    return Err(Error::LogGap(format!(
-                        "WAL replay missing seq {next} (first={}, last={})",
-                        wal.first_seq(),
-                        wal.last_seq()
-                    )))
-                }
-            };
-            match self.apply_log_record_locked(&record) {
-                Ok(()) => {}
-                Err(_) if state.needs_snapshot() => {
-                    // A layout mismatch fenced this node during replay.
-                    // Stop here (applied_seq stays below the offending
-                    // record); startup succeeds and the follower asks
-                    // the leader for a snapshot instead of failing on
-                    // every restart (design §8.4.5).
-                    break;
-                }
-                Err(e) => return Err(e),
+            let to = next.saturating_add(REPLAY_CHUNK - 1).min(last);
+            let frames = wal.read_range_raw(next, to)?;
+            if frames.is_empty() {
+                return Err(Error::LogGap(format!(
+                    "WAL replay missing seq {next} (first={}, last={last})",
+                    wal.first_seq(),
+                )));
             }
-            applied = record.seq;
-            count += 1;
-            if count > 10_000_000 {
-                break;
+            for frame in &frames {
+                let record = match crate::repl::log::decode_frame_bytes(frame)? {
+                    Some(r) => r,
+                    None => {
+                        let missing = applied + 1;
+                        return Err(Error::LogGap(format!(
+                            "WAL replay missing seq {missing} (first={}, last={last})",
+                            wal.first_seq(),
+                        )));
+                    }
+                };
+                match self.apply_log_record_locked_from_wal(&record) {
+                    Ok(()) => {}
+                    Err(_) if state.needs_snapshot() => {
+                        // A layout mismatch fenced this node during replay.
+                        // Stop here (applied_seq stays below the offending
+                        // record); startup succeeds and the follower asks
+                        // the leader for a snapshot instead of failing on
+                        // every restart (design §8.4.5).
+                        break 'replay;
+                    }
+                    Err(e) => return Err(e),
+                }
+                applied = record.seq;
+                count += 1;
+                if count > 10_000_000 {
+                    break 'replay;
+                }
             }
         }
         // Design §2.4 step 4: on a node that takes writes, a tx still
@@ -2988,6 +3309,13 @@ impl crate::Engine {
                 // leader. Throttled to at most one directory scan/second.
                 if !raft_mode {
                     state.maybe_apply_retention();
+                }
+                // Bound restart replay (throttled; the write lock is
+                // already held by our caller, as `mark_synced`
+                // requires). Raft mode checkpoints through its own
+                // snapshot machinery.
+                if !raft_mode {
+                    self.maybe_checkpoint_applied_locked();
                 }
                 Ok(record)
             }
@@ -3484,6 +3812,9 @@ impl crate::Engine {
         if let Some(state) = self.replication() {
             state.pipeline_clear_if_idle();
         }
+        // Bound restart replay on long plain-INSERT runs (throttled;
+        // see `maybe_checkpoint_applied`).
+        self.maybe_checkpoint_applied();
         Ok(seq)
     }
 
@@ -3722,17 +4053,50 @@ pub(crate) fn removed_table_name(kind: &RecordKind) -> Option<&str> {
     }
 }
 
-/// Write out every dirty page of the filesystem holding `root`.
+/// Make durable exactly the files this checkpoint certifies, then return.
 /// v1 targets Linux; elsewhere this does nothing.
+///
+/// Correctness: `checkpoint_applied` calls this before writing the durable
+/// watermark, so everything an applied record changed must reach disk first.
+/// Plain-INSERT apply only creates/modifies files under `root`: the table
+/// partitions (possibly in nested directories) and their directory entries.
+/// WAL durability is separate — every WAL write is fsynced by `Wal` before it
+/// is acked — so the checkpoint does not need to flush the WAL here. Syncing
+/// each file under `root` (fdatasync flushes data plus the metadata needed to
+/// retrieve it) and each directory on the way (fsync persists the dentry)
+/// therefore covers every page this watermark depends on. `syncfs` would also
+/// flush unrelated dirty pages owned by other processes on the same filesystem;
+/// on a busy host those can stall the insert path for seconds, which is why we
+/// bound the sync to our own data directory instead.
 pub(crate) fn sync_filesystem(root: &std::path::Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        let dir = std::fs::File::open(root)?;
-        // SAFETY: `dir` is an open descriptor for the whole call.
-        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+
+        fn sync_tree(path: &std::path::Path) -> std::io::Result<()> {
+            if std::fs::metadata(path)?.is_dir() {
+                // SAFETY: `dir` lives until the fsync below returns.
+                let dir = std::fs::File::open(path)?;
+                if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for entry in std::fs::read_dir(path)? {
+                    sync_tree(&entry?.path())?;
+                }
+            } else {
+                // SAFETY: `file` lives until the fdatasync below returns.
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)?;
+                if unsafe { libc::fdatasync(file.as_raw_fd()) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
         }
+
+        sync_tree(root)?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = root;
@@ -4003,6 +4367,19 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// The throttled checkpoint must sync files and directories under the
+    /// data dir (not the whole filesystem), including nested partitions.
+    #[test]
+    fn checkpoint_sync_covers_nested_files_and_dirs() {
+        let root = std::env::temp_dir().join(format!("esuyo-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("t/part")).unwrap();
+        std::fs::write(root.join("t/part/seg.bin"), b"applied").unwrap();
+        sync_filesystem(&root).unwrap();
+        assert!(sync_filesystem(&root.join("missing")).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
     use crate::repl::state::{ReplConfig, ReplMode, ReplState};
     use crate::{Engine, EngineOptions};
 
