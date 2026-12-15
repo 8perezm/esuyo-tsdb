@@ -983,11 +983,11 @@ fn zone_abbreviations_aliases_and_whitespace() {
         // stay fixed offsets.
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'CET'",
-            "2024-07-15 10:00:00.000000+00",
+            "2024-07-15 10:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'CET'",
-            "2024-01-15 11:00:00.000000+00",
+            "2024-01-15 11:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'EDT'",
@@ -1542,22 +1542,22 @@ fn t1_embedded_tzdata_offsets() {
         (
             "SELECT (TIMESTAMPTZ '1902-06-19 12:53:33+00' \
              AT TIME ZONE 'Europe/Amsterdam')::text",
-            "1902-06-19 13:13:05.000000",
+            "1902-06-19 13:13:05",
         ),
         (
             "SELECT (TIMESTAMPTZ '1967-01-15 12:00:00+00' \
              AT TIME ZONE 'Atlantic/Reykjavik')::text",
-            "1967-01-15 11:00:00.000000",
+            "1967-01-15 11:00:00",
         ),
         (
             "SELECT (TIMESTAMPTZ '1945-06-15 12:00:00+00' \
              AT TIME ZONE 'Europe/Oslo')::text",
-            "1945-06-15 14:00:00.000000",
+            "1945-06-15 14:00:00",
         ),
         (
             "SELECT (TIMESTAMPTZ '2078-01-15 12:00:00+00' \
              AT TIME ZONE 'America/Vancouver')::text",
-            "2078-01-15 05:00:00.000000",
+            "2078-01-15 05:00:00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -1615,25 +1615,25 @@ fn t5_date_plus_interval_is_timestamp() {
             &e,
             "SELECT (DATE '2024-03-09' + INTERVAL '1 day 12:00:00')::text"
         ),
-        "2024-03-10 12:00:00.000000"
+        "2024-03-10 12:00:00"
     );
     assert_eq!(
         one(&e, "SELECT (DATE '2024-03-09' + INTERVAL '12 hours')::text"),
-        "2024-03-09 12:00:00.000000"
+        "2024-03-09 12:00:00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT (DATE '2024-03-09' - INTERVAL '1 day 12:00:00')::text"
         ),
-        "2024-03-07 12:00:00.000000"
+        "2024-03-07 12:00:00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT (INTERVAL '1 day 12:00:00' + DATE '2024-03-09')::text"
         ),
-        "2024-03-10 12:00:00.000000"
+        "2024-03-10 12:00:00"
     );
     match ok(&e, "SELECT DATE '2024-03-09' + INTERVAL '12 hours'") {
         QueryResult::Rows(rs) => assert_eq!(rs.column_types, vec![SqlType::Timestamp]),
@@ -1686,28 +1686,28 @@ fn t7_percentile_cont_temporal() {
             &e,
             "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY tz) FROM med"
         ),
-        "2024-01-15 13:00:00.000000+00"
+        "2024-01-15 13:00:00+00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY tz) FROM med"
         ),
-        "2024-01-15 12:30:00.000000+00"
+        "2024-01-15 12:30:00+00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY ts) FROM med"
         ),
-        "2024-01-15 13:00:00.000000"
+        "2024-01-15 13:00:00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY d) FROM med"
         ),
-        "2024-01-16 00:00:00.000000"
+        "2024-01-16 00:00:00"
     );
     match ok(
         &e,
@@ -1898,14 +1898,14 @@ fn t9_time_bucket_session_zone() {
             &e,
             "SELECT time_bucket('1 day', TIMESTAMPTZ '2024-11-03 04:30:00+00')"
         ),
-        "2024-11-03 00:00:00.000000-04"
+        "2024-11-03 00:00:00-04"
     );
     assert_eq!(
         one(
             &e,
             "SELECT date_trunc('day', TIMESTAMPTZ '2024-11-03 04:30:00+00')"
         ),
-        "2024-11-03 00:00:00.000000-04"
+        "2024-11-03 00:00:00-04"
     );
     ok(&e, "SET TIME ZONE 'UTC'");
 }
