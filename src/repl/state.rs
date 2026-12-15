@@ -846,6 +846,40 @@ impl ReplState {
         Ok(())
     }
 
+    /// Force `applied_seq` to the snapshot base `seq` (including
+    /// DOWNWARDS) and fsync the persisted state, for snapshot
+    /// install. Installing a snapshot older than this node's
+    /// previously applied seq (a duplicate or cached/stale snapshot
+    /// delivery) replaces the whole tree and resets the WAL to
+    /// `seq`, so the watermark must rest at exactly `seq`: the
+    /// monotonic [`Self::set_applied_persisted`] would keep the old
+    /// higher value, persisting a claim that records
+    /// `seq+1..=old` are applied when the installed tree lacks them
+    /// — after a restart, replay starts past the WAL end and those
+    /// records are never re-sent, wedging the follower at the
+    /// snapshot count forever. Unlike
+    /// [`Self::force_set_applied_persisted`] this PRESERVES any
+    /// layout fence (`needs_snapshot_seq`): the install path clears
+    /// the fence afterwards iff the snapshot is at/past the
+    /// offending record, and a pre-fence snapshot must leave the
+    /// fence (and the ask for a newer snapshot) in place.
+    pub(crate) fn force_set_applied_for_snapshot_install(&self, seq: u64) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            g.applied_seq = seq;
+            g.blocked_before_seq = 0;
+            g.synced_seq = 0;
+            g.replay_floor = 0;
+            g.settled_txs.clear();
+            g.name_epoch.clear();
+            g.pipeline_entries.clear();
+            g.pipeline_last_submitted_seq = 0;
+            self.persist_locked(&g)?;
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
     /// Advance `applied_seq` and fsync the persisted state. Used by
     /// snapshot install, where the snapshot seq becomes the new base
     /// and a stale persisted value would misdirect replay.
@@ -1624,12 +1658,18 @@ mod tests {
         let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
         let date = Date::parse("2026.12.11").expect("date");
         state.pipeline_seed_entry("m", date, 59);
-        let starts = state.pipeline_reserve(&[("m".to_string(), date, 1, 62)]);
+        let starts = state
+            .pipeline_reserve(&[("m".to_string(), date, 1)], &|_, _| Ok(62))
+            .expect("reserve");
         assert_eq!(starts, vec![59], "seeded post-shrink counter must win");
-        let starts = state.pipeline_reserve(&[("m".to_string(), date, 1, 62)]);
+        let starts = state
+            .pipeline_reserve(&[("m".to_string(), date, 1)], &|_, _| Ok(62))
+            .expect("reserve");
         assert_eq!(starts, vec![60]);
         // Keys the marker did not seed still take the caller's seed.
-        let other = state.pipeline_reserve(&[("other".to_string(), date, 2, 7)]);
+        let other = state
+            .pipeline_reserve(&[("other".to_string(), date, 2)], &|_, _| Ok(7))
+            .expect("reserve");
         assert_eq!(other, vec![7]);
         // Drain to idle: counters clear, next reserve reseeds.
         state.pipeline_complete();
@@ -1637,7 +1677,9 @@ mod tests {
         state.pipeline_complete();
         let _submit = state.pipeline_submit_lock();
         state.pipeline_clear_if_idle();
-        let starts = state.pipeline_reserve(&[("m".to_string(), date, 1, 59)]);
+        let starts = state
+            .pipeline_reserve(&[("m".to_string(), date, 1)], &|_, _| Ok(59))
+            .expect("reserve");
         assert_eq!(
             starts,
             vec![59],

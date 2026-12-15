@@ -468,7 +468,12 @@ pub fn create_snapshot(
         /// is safe to skip — cleanup only unlinks superseded
         /// generations, and the generation referenced at capture
         /// cannot flip while this snapshot holds the guard. Live
-        /// (truncation-capped) files keep the strict error path.
+        /// (truncation-capped) files are NEVER vanish-ok, even when
+        /// their storage dir is a `gen-*` dir: only superseded
+        /// generations are unlinked by cleanup, so a live file that
+        /// vanishes mid-copy is a real loss and must fail the
+        /// snapshot instead of being silently omitted (which would
+        /// install a tree missing visible rows).
         vanish_ok: bool,
     }
     let mut plan: Vec<CopyItem> = Vec::new();
@@ -512,7 +517,12 @@ pub fn create_snapshot(
         let under_compressed = compressed_storage_rels
             .iter()
             .any(|s| rel_s.starts_with(&format!("{s}/")));
-        let vanish_ok = under_gen_dir || under_compressed;
+        // A trunc-capped file is LIVE (its visible prefix is part of
+        // the captured tree), even under a `gen-*` storage dir.
+        // Cleanup only unlinks superseded generations, so a live
+        // file vanishing must take the strict error path in phase 2.
+        let trunc_capped = trunc_limits.contains_key(&rel_s);
+        let vanish_ok = (under_gen_dir || under_compressed) && !trunc_capped;
         let bytes = if !is_pointer_or_payload {
             if let Some(limit) = trunc_limits.get(&rel_s) {
                 CopyBytes::Capped(*limit)
@@ -565,6 +575,7 @@ pub fn create_snapshot(
                 // file that shrank below the limit (invisible-tail
                 // rollback) copies short — the manifest records the
                 // actual bytes, and install replays from `seq`.
+                phase2_vanish_fault_check(&root.join(&item.rel), &item.rel_s);
                 let mut f = match fs::File::open(root.join(&item.rel)) {
                     Ok(f) => f,
                     // Superseded generation unlinked by the deferred
@@ -840,6 +851,49 @@ fn parent_sync_fault_check() -> Result<()> {
     Ok(())
 }
 
+// Test-only fault hook for the phase-2 copy: unlink the next capped
+// source file whose relative path ends with the armed suffix, just
+// before it is opened. This deterministically reproduces the race
+// where the deferred superseded-generation cleanup sweep unlinks a
+// file between the walk/capture and its phase-2 copy (or, for a
+// live trunc-capped file, a loss that must fail the snapshot).
+// Thread-local, like the other fault hooks, and absent from
+// production builds. Armed on the calling thread only.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static PHASE2_VANISH_SUFFIX: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arm the phase-2 vanish fault on the calling thread: the first
+/// capped file whose snapshot-relative path ends with `rel_suffix`
+/// is unlinked from the leader tree just before its phase-2 copy
+/// opens it. Pass `None` to disarm.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_snapshot_phase2_vanish_fault(rel_suffix: Option<&str>) {
+    PHASE2_VANISH_SUFFIX.with(|c| *c.borrow_mut() = rel_suffix.map(str::to_string));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn phase2_vanish_fault_check(src: &Path, rel_s: &str) {
+    let armed = PHASE2_VANISH_SUFFIX.with(|c| {
+        let mut g = c.borrow_mut();
+        match g.as_deref() {
+            Some(suffix) if rel_s.ends_with(suffix) => {
+                *g = None;
+                true
+            }
+            _ => false,
+        }
+    });
+    if armed {
+        let _ = fs::remove_file(src);
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn phase2_vanish_fault_check(_src: &Path, _rel_s: &str) {}
+
 /// Sync the parent directory of `path` (F-03): the journal entry
 /// that makes a rename of `path` durable lives in its parent.
 fn sync_parent_of(path: &Path) -> Result<()> {
@@ -1108,7 +1162,16 @@ pub fn install_snapshot(
         }
     }
     state.forget_synced();
-    state.set_applied_persisted(manifest.seq)?;
+    // Force (not advance): a snapshot older than this node's
+    // applied seq replaces the tree and resets the WAL to
+    // `manifest.seq`, so the watermark must rest at exactly that
+    // seq in both memory and the persisted file. The monotonic
+    // advance would keep a stale higher applied_seq, and after a
+    // restart replay would start past the records the installed
+    // tree lacks, wedging the follower at the snapshot count.
+    // The layout fence is preserved here and cleared below only
+    // when this snapshot is at/past the offending record.
+    state.force_set_applied_for_snapshot_install(manifest.seq)?;
     // A layout fence is satisfied only by a snapshot at or past the
     // offending record: the installed tree then carries the leader's
     // exact layout AND that record's effects. A snapshot taken before
