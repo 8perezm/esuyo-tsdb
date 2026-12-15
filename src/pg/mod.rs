@@ -1309,6 +1309,15 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::Overflow(_) => "22003",
         EngineError::Unsupported(_) => "0A000",
         EngineError::UndefinedFunction(_) => "42883",
+        // PostgreSQL raises these impossible-frame-ordering errors as
+        // `windowing_error` (42P20), not a generic datatype mismatch.
+        EngineError::TypeError(msg)
+            if msg.starts_with("frame starting from following row")
+                || msg.starts_with("frame starting from current row")
+                || msg.starts_with("frame ending at preceding row") =>
+        {
+            "42P20"
+        }
         EngineError::TypeError(msg) => {
             if msg.contains("overflow") {
                 "22003"
@@ -6424,6 +6433,20 @@ mod tests {
         assert_eq!(
             code_of(&EngineError::SchemaMismatch("extra column".to_string())),
             "55000"
+        );
+        assert_eq!(
+            code_of(&EngineError::TypeError(
+                "frame starting from following row cannot end with preceding row".to_string()
+            )),
+            "42P20",
+            "impossible window frames are PostgreSQL windowing_error"
+        );
+        assert_eq!(
+            code_of(&EngineError::TypeError(
+                "expected boolean, got long".to_string()
+            )),
+            "42804",
+            "other type errors keep the datatype_mismatch code"
         );
         assert_eq!(
             code_of(&EngineError::Io(std::io::Error::from(

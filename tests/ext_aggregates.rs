@@ -391,12 +391,29 @@ fn moments(rows: &[&Row]) -> (f64, f64, f64, f64, usize) {
     (mean, m2, m3, m4, xs.len())
 }
 
+/// Bias-corrected sample skewness (PostgreSQL/pandas/Excel). `m` holds the
+/// population central moments (divided by n) and the count.
 fn skew(m: (f64, f64, f64, f64, usize)) -> Option<f64> {
-    (m.4 >= 3 && m.1 > 0.0).then(|| m.2 / (m.1 * m.1.sqrt()))
+    if m.4 < 3 || m.1 <= 0.0 {
+        return None;
+    }
+    let n = m.4 as f64;
+    let s = (m.1 * n / (n - 1.0)).sqrt();
+    Some(n / ((n - 1.0) * (n - 2.0)) * (n * m.2) / (s * s * s))
 }
 
+/// Bias-corrected sample excess kurtosis (PostgreSQL/pandas/Excel).
 fn kurt(m: (f64, f64, f64, f64, usize)) -> Option<f64> {
-    (m.4 >= 4 && m.1 > 0.0).then(|| m.3 / (m.1 * m.1) - 3.0)
+    if m.4 < 4 || m.1 <= 0.0 {
+        return None;
+    }
+    let n = m.4 as f64;
+    let s = (m.1 * n / (n - 1.0)).sqrt();
+    let s4 = (s * s) * (s * s);
+    Some(
+        n * (n + 1.0) / ((n - 1.0) * (n - 2.0) * (n - 3.0)) * (n * m.3) / s4
+            - 3.0 * (n - 1.0) * (n - 1.0) / ((n - 2.0) * (n - 3.0)),
+    )
 }
 
 /// (slope, intercept, count, avgx, avgy, sxx, syy, sxy, r2)
@@ -723,6 +740,14 @@ fn ext_parallel_safety_digest() {
              regr_sxy(px, v) FROM t GROUP BY sym ORDER BY sym",
             "SELECT ts, bool_and(v > 100), count_if(v > 100), mode(v), twap(ts, px) \
              FROM t SAMPLE BY 1h FILL(NULL) ORDER BY ts",
+            // FILTER on extension aggregates (including the two-argument
+            // ones) must give the same answer at 1 and 4 rayon threads.
+            "SELECT count_if(v > 100) FILTER (WHERE v > 100), \
+             product(v) FILTER (WHERE v > 100), \
+             max_by(v, k) FILTER (WHERE v > 100), \
+             twap(ts, px) FILTER (WHERE v > 100), \
+             regr_slope(px, v) FILTER (WHERE v > 100), \
+             skewness(px) FILTER (WHERE v > 100) FROM t",
         ] {
             for row in text_rows(&engine, sql) {
                 for c in row {
@@ -764,6 +789,176 @@ fn ext_parallel_safety_digest() {
         digests[0], digests[1],
         "results differ with rayon thread count"
     );
+}
+
+#[test]
+fn sample_moments_on_asymmetric_data() {
+    // Independent Python calculation for [1, 2, 3, 4, 10]:
+    //   sample skewness       = 1.697056274847714
+    //   sample excess kurtosis = 3.1519999999999992
+    // The population forms (1.1384..., -0.212) must NOT be returned.
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE sk (v DOUBLE)");
+    ok(&engine, "INSERT INTO sk VALUES (1),(2),(3),(4),(10)");
+    let got = text_rows(&engine, "SELECT SKEWNESS(v), KURTOSIS(v) FROM sk");
+    assert_eq!(got.len(), 1);
+    close(
+        got[0][0].as_deref(),
+        Some("1.697056274847714"),
+        "sample skewness",
+    );
+    close(
+        got[0][1].as_deref(),
+        Some("3.1519999999999992"),
+        "sample excess kurtosis",
+    );
+
+    // NULL below the required sample count and on zero variance.
+    ok(&engine, "CREATE TABLE tiny (v DOUBLE)");
+    ok(&engine, "INSERT INTO tiny VALUES (1),(2)");
+    assert_eq!(
+        text_rows(&engine, "SELECT SKEWNESS(v), KURTOSIS(v) FROM tiny"),
+        vec![vec![None, None]],
+        "n=2 -> NULL for both"
+    );
+    ok(&engine, "CREATE TABLE flat (v DOUBLE)");
+    ok(&engine, "INSERT INTO flat VALUES (7),(7),(7),(7),(7)");
+    assert_eq!(
+        text_rows(&engine, "SELECT SKEWNESS(v), KURTOSIS(v) FROM flat"),
+        vec![vec![None, None]],
+        "zero variance -> NULL for both"
+    );
+}
+
+/// Builds the FILTER dataset used by the next test. Rows with `v` outside
+/// (1, 100) or with NULL `v` must be skipped entirely by `FILTER (v>1 AND v<100)`.
+fn build_filter_data(engine: &Engine) {
+    ok(
+        engine,
+        "CREATE TABLE f (ts TIMESTAMP, g SYMBOL, v LONG, k LONG, px DOUBLE)",
+    );
+    ok(
+        engine,
+        "INSERT INTO f VALUES \
+         ('2026-01-01 00:00:00', 'A', 1, 5, 10.0), \
+         ('2026-01-01 01:00:00', 'A', 2, 3, 20.0), \
+         ('2026-01-01 02:00:00', 'B', 3, 1, 30.0), \
+         ('2026-01-01 03:00:00', 'B', 4, 7, 100.0), \
+         ('2026-01-01 04:00:00', 'B', NULL, 9, 1000.0), \
+         ('2026-01-01 05:00:00', 'B', 1000, 2, 500.0)",
+    );
+}
+
+const FILTER_AGGS: &[&str] = &[
+    "count_if(v > 2)",
+    "bool_and(v > 2)",
+    "bool_or(v > 2)",
+    "product(v)",
+    "bit_and(v)",
+    "bit_or(v)",
+    "mode(v)",
+    "max_by(v, k)",
+    "min_by(v, k)",
+    "twap(ts, px)",
+    "regr_slope(px, v)",
+    "regr_count(px, v)",
+    "skewness(px)",
+];
+
+fn filtered_select() -> String {
+    let cols = FILTER_AGGS
+        .iter()
+        .map(|a| format!("{a} FILTER (WHERE v > 1 AND v < 100)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("SELECT {cols} FROM f")
+}
+
+fn assert_filter_row(got: &[Option<String>], ctx: &str) {
+    // Filtered rows are v=2 (k=3,px=20), v=3 (k=1,px=30), v=4 (k=7,px=100).
+    assert_eq!(got.len(), 13, "{ctx}: column count");
+    close(got[0].as_deref(), Some("2"), &format!("{ctx} count_if"));
+    close(got[1].as_deref(), Some("f"), &format!("{ctx} bool_and"));
+    close(got[2].as_deref(), Some("t"), &format!("{ctx} bool_or"));
+    close(got[3].as_deref(), Some("24"), &format!("{ctx} product"));
+    close(got[4].as_deref(), Some("0"), &format!("{ctx} bit_and"));
+    close(got[5].as_deref(), Some("7"), &format!("{ctx} bit_or"));
+    close(got[6].as_deref(), Some("2"), &format!("{ctx} mode"));
+    close(got[7].as_deref(), Some("4"), &format!("{ctx} max_by"));
+    close(got[8].as_deref(), Some("3"), &format!("{ctx} min_by"));
+    close(got[9].as_deref(), Some("25"), &format!("{ctx} twap"));
+    close(got[10].as_deref(), Some("40"), &format!("{ctx} regr_slope"));
+    close(got[11].as_deref(), Some("3"), &format!("{ctx} regr_count"));
+    close(
+        got[12].as_deref(),
+        Some("1.6300591617118858"),
+        &format!("{ctx} skewness"),
+    );
+}
+
+#[test]
+fn filter_on_ext_aggregates_plain_grouped_sample_by() {
+    let engine = Engine::in_memory();
+    build_filter_data(&engine);
+
+    // Plain: the filter must exclude v=1, v=1000 and the NULL-v row.
+    let got = text_rows(&engine, &filtered_select());
+    assert_eq!(got.len(), 1, "plain row count");
+    assert_filter_row(&got[0], "plain");
+
+    // Grouped: group A has only v=1/2 -> filtered v=2 only; group B has
+    // v=3/4/NULL/1000 -> filtered v=3/4 only. Check a few representative
+    // columns with independently computed values.
+    let grouped = text_rows(
+        &engine,
+        "SELECT g, count_if(v > 2) FILTER (WHERE v > 1 AND v < 100) AS ci, \
+         product(v) FILTER (WHERE v > 1 AND v < 100) AS p, \
+         max_by(v, k) FILTER (WHERE v > 1 AND v < 100) AS mb, \
+         regr_count(px, v) FILTER (WHERE v > 1 AND v < 100) AS rc \
+         FROM f GROUP BY g ORDER BY g",
+    );
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(grouped[0][0].as_deref(), Some("A"));
+    close(grouped[0][1].as_deref(), Some("0"), "A count_if");
+    close(grouped[0][2].as_deref(), Some("2"), "A product");
+    close(grouped[0][3].as_deref(), Some("2"), "A max_by");
+    close(grouped[0][4].as_deref(), Some("1"), "A regr_count");
+    assert_eq!(grouped[1][0].as_deref(), Some("B"));
+    close(grouped[1][1].as_deref(), Some("2"), "B count_if");
+    close(grouped[1][2].as_deref(), Some("12"), "B product");
+    close(grouped[1][3].as_deref(), Some("4"), "B max_by");
+    close(grouped[1][4].as_deref(), Some("2"), "B regr_count");
+
+    // SAMPLE BY: hourly buckets; only 01:00/02:00/03:00 pass the filter.
+    let sampled = text_rows(
+        &engine,
+        "SELECT ts, count_if(v > 2) FILTER (WHERE v > 1 AND v < 100) AS ci, \
+         product(v) FILTER (WHERE v > 1 AND v < 100) AS p \
+         FROM f SAMPLE BY 1h FILL(NULL) ORDER BY ts",
+    );
+    assert_eq!(sampled.len(), 6, "sample-by bucket count");
+    for (i, ci, p) in [
+        (1, "0", Some("2")),
+        (2, "1", Some("3")),
+        (3, "1", Some("4")),
+    ] {
+        close(
+            sampled[i][1].as_deref(),
+            Some(ci),
+            &format!("sample ci row {i}"),
+        );
+        close(
+            sampled[i][2].as_deref(),
+            p,
+            &format!("sample product row {i}"),
+        );
+    }
+    // Buckets 00:00 (v=1 fails the filter), 04:00 (NULL v) and 05:00
+    // (v=1000 fails the filter) have no qualifying rows.
+    for i in [0, 4, 5] {
+        assert_eq!(sampled[i][1].as_deref(), Some("0"), "sample ci row {i}");
+        assert_eq!(sampled[i][2], None, "sample product row {i}");
+    }
 }
 
 /// The collecting aggregates that retain one entry per input charge the
