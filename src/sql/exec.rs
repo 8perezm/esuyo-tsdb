@@ -11703,7 +11703,10 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
         | AggFunc::PercentileDisc
         | AggFunc::WAvg
         | AggFunc::VWap
-        | AggFunc::WeightedSum => AggKind::Financial(FinAggState::new(def)),
+        | AggFunc::WeightedSum
+        | AggFunc::CovarSamp
+        | AggFunc::CovarPop
+        | AggFunc::Corr => AggKind::Financial(FinAggState::new(def)),
     };
     AggState {
         kind,
@@ -12964,12 +12967,16 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 }
             }
         }
-        // Median/array_agg/percentiles are routed to the generic path.
+        // Median/array_agg/percentiles/covariance are routed to the
+        // generic path by `agg_mode`; this arm is unreachable in practice.
         AggFunc::Median
         | AggFunc::ArrayAgg
         | AggFunc::StringAgg
         | AggFunc::PercentileCont
-        | AggFunc::PercentileDisc => Acc::Val(None),
+        | AggFunc::PercentileDisc
+        | AggFunc::CovarSamp
+        | AggFunc::CovarPop
+        | AggFunc::Corr => Acc::Val(None),
     }
 }
 
@@ -15961,6 +15968,9 @@ fn apply_kernel(
         AggFunc::PercentileCont | AggFunc::PercentileDisc => {
             Err(internal_err("percentile reached the typed kernel"))
         }
+        AggFunc::CovarSamp | AggFunc::CovarPop | AggFunc::Corr => {
+            Err(internal_err("covariance reached the typed kernel"))
+        }
     }
 }
 
@@ -16444,6 +16454,9 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
                 | AggFunc::StringAgg
                 | AggFunc::PercentileCont
                 | AggFunc::PercentileDisc
+                | AggFunc::CovarSamp
+                | AggFunc::CovarPop
+                | AggFunc::Corr
         ) || (d.func.is_weighted() && !weighted_typed_ok(d))
     }) {
         return AggMode::Generic;
@@ -21511,6 +21524,9 @@ fn compute_window_column_fast(
             | Some(WinCol::B(_)) => {}
             _ => return None,
         },
+        // EMA is recursive over the whole prefix; the generic Value
+        // kernel handles it (the typed per-frame kernels do not).
+        WindowFunc::Ema => return None,
         WindowFunc::Moving(_) => return None,
         WindowFunc::Lag | WindowFunc::Lead | WindowFunc::FirstValue | WindowFunc::LastValue => {}
         WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {}
@@ -22664,7 +22680,8 @@ fn compute_window_columns_generic(
                 WindowFunc::Moving(_)
                 | WindowFunc::Deltas
                 | WindowFunc::Ratios
-                | WindowFunc::Fills => {
+                | WindowFunc::Fills
+                | WindowFunc::Ema => {
                     compute_window_generic(def, &arg_vals, &sorted, &mut result, dict, cancel, 0)?;
                 }
                 WindowFunc::RowNumber => {

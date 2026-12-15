@@ -13,12 +13,14 @@ effort for now; correctness and availability are not.
 
 - **Status** is `present`, `partial`, or `missing` against the kdb+ capability,
   not against the project's own roadmap.
-- Evidence is a code path or test in this tree. I deliberately verified
-  doubtful claims against code rather than docs; two documentation claims were
-  wrong/stale (see **Verification notes** below). Both have since been
-  corrected: `docs/design/DELETE.md` now opens as IMPLEMENTED and documents
-  `DELETE ... RETURNING`, and the timestamp ± interval claim is stated
-  accurately.
+- Evidence is a code path or test in this tree. Doubtful claims were verified
+  against code and, for the financial aggregates, against independent
+  reference calculations (see **Verification notes** below). Four stale
+  documentation claims have been corrected: `docs/design/DELETE.md` now opens
+  as IMPLEMENTED and documents `DELETE ... RETURNING`; the timestamp ±
+  interval claim is stated accurately; `wj`/`wj1` is `present` (not
+  `missing`); and reclaimed deleted space is DONE via `VACUUM`, not just
+  `SEAL`/`ALTER`.
 - "kdb+" below means the publicly documented product: columnar splayed and
   partitioned tables, q language, `s`/`g`/`p`/`u` attributes, ns timestamps,
   `aj`/`wj`/`xbar`/`fby`/`wavg`/`percentile`/`piv`, tickerplant/RDB/HDB/gateway
@@ -46,12 +48,14 @@ syntax itself is called out as missing.
 | kdb+ capability | Status | Evidence / gap |
 |---|---|---|
 | `aj` (as-of join, last quote ≤ trade) | **present** | `ASOF JOIN` + `LT JOIN` (strict `<`) with `TOLERANCE`, equality keys plus one implicit time comparison. Executed in `src/sql/exec.rs` (`execute_asof_join`, `try_asof_direct`, `asof_cursor_*`, `AsofDecomp`/`decompose_asof`, parallel match/gather); planned via `JoinType::Asof` in `src/sql/plan.rs:4073`. Tests: `tests/sql/timeseries.test`, `tests/ts_reference.rs`, `tests/layout_differential.rs`. Single time comparison only; kdb+ `aj`/`aj0` allow more general key/time forms. |
-| `wj` / `wj1` (window/interval join) | **missing** | No window-join plan or executor exists — all `twj` hits in `src/sql/pg_compat.rs` are internal `TableWithJoins` identifiers, not a feature. `OVER (ROWS ...)` frames are row-based, not time-window joins per key. This is an explicit owner v1 requirement. |
+| `wj` / `wj1` (window/interval join) | **present** | `WINDOW JOIN … RANGE BETWEEN … [WJ1]` with per-key time-interval aggregation, prevailing-row semantics, `TIME(...)`, `HAVING` and first/last tie ordering; planned in `src/sql/plan.rs`, executed in `src/sql/exec.rs`, documented in `docs/USER-GUIDE.md` §WINDOW JOIN. Tests: `tests/window_join.rs`, `tests/q11_window.rs`. The earlier "missing" verdict was stale (see Verification note 5). `OVER (ROWS ...)` frames are still row-based and are a different feature. |
 | `xbar` (time bucketing / bars) | **present** | `SAMPLE BY <n><unit>` with `FILL(NONE|NULL|PREV|LINEAR|<const>)`, `ALIGN TO FIRST OBSERVATION`, compound intervals. `src/sql/plan.rs` (`SampleByPlan`), executor in `src/sql/exec.rs`; tests `tests/sql/timeseries.test`, `tests/ts_reference.rs`. |
 | Moving functions (`mavg`, `msum`, `mcount`, `mdev`, `mmin`, `mmax`, `mmed`) | **present** (except `mmed`) | Named `mavg/msum/mmin/mmax/mcount/mdev(x, n) OVER (...)` windows with typed slice kernels over the partition permutation (`WindowFunc::Moving`, `compute_financial_window_typed`), plus `ROWS n PRECEDING` frames and `mcount(*)`. Differential reference test: `tests/financial_aggregates.rs`. |
 | Running/accumulating functions (`sums`, `avgs`, `maxs`, `mins`, `deltas`, `ratios`, `fills`, `prds`) | **partial** | Running forms via default/`UNBOUNDED PRECEDING` window frames and `lag`/`lead`; `deltas(x)`, `ratios(x)` and `fills(x)` are now first-class window functions (typed kernels + generic fallback, tested in `tests/financial_aggregates.rs`). `prds` has no named form. |
 | Grouped/vector aggregates: `wavg`/VWAP | **present** | `wavg(weight, value)`, `vwap(price, size)`, `weighted_sum`/`wsum` in `AggFunc` / `sql::financial` with exact-decimal accumulators for numeric inputs; work in plain, grouped, filtered and `SAMPLE BY` shapes. Tests: `tests/financial_aggregates.rs`. |
 | Percentiles (`percentile`, `percentile_cont`/`disc`) | **present** | `percentile_cont(p) WITHIN GROUP (ORDER BY x)` (continuous interpolation, numeric-exact for `NUMERIC` inputs) and `percentile_disc(p)` returning an actual sorted value; NULLs skipped, parallel-safe collecting kernel. `median` remains available. Tests: `tests/financial_aggregates.rs`. |
+| Covariance / correlation (`covar_samp`, `covar_pop`, `corr`) | **present** | Two-operand `double precision` aggregates (aliases `cov`, `covariance`, `cor`). Pairwise NULL skipping, too-few-pairs / zero-variance → NULL, shifted cross-product accumulators merged in task order. Plain, grouped, filtered, `SAMPLE BY`, tombstoned and `UPDATE`d data in memory and on disk (clustered/sealed/compressed). Tests: `tests/financial_moments.rs`. No `OVER (...)` form (bucket via `SAMPLE BY`/`GROUP BY` in a derived table). |
+| Exponential moving average (`ema(x, n)`) | **present** | Span-`n` recursive EMA window (`alpha = 2/(n+1)`, first non-NULL seed, NULLs carried over), `OVER (PARTITION BY … ORDER BY …)`; no frame. Generic window kernel, any numeric argument, byte-identical across rayon thread counts. Tests: `tests/financial_moments.rs`. |
 | Pivots (`piv`, `crosstab`, `PIVOT`) | **missing** | No pivot/crosstab planner support; grouping + conditional aggregation is the only workaround. |
 | `fby` (group-then-apply vector op) | **partial** (composable) | `GROUP BY` and window `PARTITION BY` cover most uses; no `fby` syntax. `tests/sql/aggregates.test`, `tests/sql/windows.test`. |
 | Joins of each kind | **partial** | `INNER`/`JOIN`, `LEFT [OUTER]`, `CROSS`, comma joins, `ON`/`USING`, chained joins, `ASOF`/`LT`, derived tables; planned in `src/sql/plan.rs` (`JoinType`), tested in `tests/sql/joins.test`. Missing: `RIGHT`/`FULL`, `NATURAL`, `pj`/`uj`/`ej` q-join variants, correlated subqueries. Explicitly unsupported in `README.md` §SQL. |
@@ -124,7 +128,8 @@ syntax itself is called out as missing.
 2. **Docs said `ts + interval '1 day'` is unsupported.** Literal-interval folding to ns and `Timestamp ± integer` arithmetic are implemented. Now corrected: timestamp ± interval is documented as supported (verified on a non-empty column with psycopg); the real limits are literal intervals only, no interval column type, fixed-length day (86400 s), and bare `INTERVAL` expressions unsupported. Classified above as **partial**.
 3. **Compression is implemented**, contrary to earlier notes that it was only the `attcompression` catalog stub. `src/compress/`, `src/compression.rs`, `COMPRESS TABLE` and `tests/compression_sql.rs` are all present, and SQL `COMPRESS TABLE` now auto-closes older-than-newest open partitions (logged `ClosePartition` when replicated), so SQL-only clients can compress; the newest open day is refused/skipped and late rows for a closed/compressed date are refused (55000).
 4. **`gen_random_uuid`/`uuid` are now fully implemented** (task #5 below): first-class type, evaluator, wire OID, sentinel and tests. Treat the old "name list only" observation as historical.
-5. **Window joins (`WINDOW JOIN` / `WJ1`) are implemented**, contrary to earlier notes that only unrelated `twj` walkers existed; see `tests/window_join.rs`, `tests/q11_window.rs` and `docs/USER-GUIDE.md`.
+5. **Window joins (`WINDOW JOIN` / `WJ1`) are implemented**, contrary to earlier notes that only unrelated `twj` walkers existed; see `tests/window_join.rs`, `tests/q11_window.rs` and `docs/USER-GUIDE.md`. The §1 status row above was corrected from `missing` to `present` accordingly.
+6. **Financial aggregate rows re-verified against independent calculations.** `tests/financial_aggregates.rs` (wavg/VWAP, percentiles, moving/fill windows) and the new `tests/financial_moments.rs` (covar/corr, EMA, first/last, stddev/variance) compute every expected value with a self-contained reference that never calls the engine, across in-memory and on-disk data, two insertion layouts, NULLs and tombstones. The other `present` rows were checked against their code paths and the repository's own test suites (not a fresh independent calculation here). No overstatement was found in the aggregate rows; the stale wj and VACUUM claims were the corrections made.
 
 ---
 
@@ -138,20 +143,21 @@ Cluster throughput tuning is explicitly **not** in this list (owner: best effort
 | # | Item | Why it matters (value) | Size | Risk | Dependencies | Primary files / lane |
 |---|---|---|---|---|---|---|
 | 1 | **Window join (`wj`/`wj1`)** — per-key time-interval joins over quotes/trades — **DONE** | Owner requirement met: `WINDOW JOIN … RANGE BETWEEN …` with `WJ1`, prevailing rows, `TIME(...)`, `HAVING`; see `docs/USER-GUIDE.md` and `tests/window_join.rs` | M–L | M | — | Delivered in `src/sql/plan.rs`, `src/sql/exec.rs`, `tests/window_join.rs`, `tests/q11_window.rs` |
-| 2 | **Named financial aggregates**: `wavg`/VWAP, `percentile_cont`/`percentile_disc` — **DONE** | `vwap`, `wavg`, `weighted_sum`/`wsum`, `percentile_cont`/`percentile_disc` with exact decimal accumulators; see `docs/USER-GUIDE.md` and `tests/financial_aggregates.rs` | S–M | L–M | — | Delivered in `src/sql/expr.rs`, `src/sql/plan.rs`, `src/sql/exec.rs` |
+| 2 | **Named financial aggregates**: `wavg`/VWAP, `percentile_cont`/`disc`, `covar_*`/`corr`, `ema` — **DONE** | `vwap`, `wavg`, `weighted_sum`/`wsum`, `percentile_cont`/`percentile_disc`, `covar_samp`/`covar_pop`/`corr` and the `ema` window, all with independent-reference differential tests; see `docs/USER-GUIDE.md`, `tests/financial_aggregates.rs`, `tests/financial_moments.rs` | S–M | L–M | — | Delivered in `src/sql/{expr,plan,exec,financial}.rs` |
 | 3 | **Live feed / pub-sub**: `COPY … WITH (SUBSCRIBE)` over WAL seq cursors | Owner explicitly requires real-time feeds; closes the tickerplant/RDB gap | L | **H** — concurrency, backpressure, replay semantics, wire protocol | WAL/repl stream, bounded channel used by streaming SELECT | **v1 delivered**: `src/sql/subscription.rs`, `src/pg/subscription.rs`, `src/pg/copy.rs`, `src/pg/mod.rs`, `src/sql/catalog.rs`, `src/repl/apply.rs`, `src/gateway/session.rs`, `tests/pubsub_*.rs`. Follow-ups: replica fan-out, in-band baseline rows, continuous queries. Wire `LISTEN`/`NOTIFY` deliberately remain unsupported — the feed is in-band COPY. |
 | 4 | **RDB-like rolling in-memory view** tied to the subscription feed | Makes "recent ticks" a first-class query target rather than a whole-DB in-memory mode | M | M | Depends on #3 | `src/sql/catalog.rs`, `src/sql/exec.rs`, `tests/` — **Lane C** |
 | 5 | **GUID/UUID column type** (+ wire OID, sentinel) — **DONE** | Order/trade IDs are GUIDs in many venues; small but blocks realistic schemas | S–M | M — sentinel/wire/client parity | None | Delivered: `src/uuid.rs`, `src/types.rs`, `src/sql/{plan,expr,exec,value,catalog,pg_compat}.rs`, `src/pg/{mod,copy}.rs`, `src/repl/{record,net}.rs`, `tests/uuid_types.rs`, `docs/design/UUID.md` — **Lane B** |
 | 6 | **DELETE parity polish**: `DELETE ... RETURNING`, docs correction for `docs/design/DELETE.md` — **DONE** | Owner hard requirement is met; remaining rough edge and stale-doc trap removed | S | L | None | Delivered: `src/sql/{plan,exec,pg_compat}.rs`, `src/pg/mod.rs`, `src/error.rs`, `tests/delete_returning*.rs`, `docs/{design/DELETE,USER-GUIDE,PROTOCOL}.md`, `README.md` — **Lane A** |
-| 7 | **Moving and fill functions**: `mavg`/`msum`-style moving aggregates, `deltas`, `ratios`, `fills` (forward fill) — **DONE** | Documented in `docs/USER-GUIDE.md` ("Moving and row-to-row window functions"); typed slice kernels in `src/sql/exec.rs` | S–M | L | — | Delivered |
+| 7 | **Moving and fill functions**: `mavg`/`msum`-style moving aggregates, `deltas`, `ratios`, `fills` (forward fill), `ema` — **DONE** | Documented in `docs/USER-GUIDE.md` ("Moving and row-to-row window functions"); typed slice kernels in `src/sql/exec.rs`, EMA in `src/sql/financial.rs`; differential tests in `tests/financial_aggregates.rs` and `tests/financial_moments.rs` | S–M | L | — | Delivered |
 | 8 | **Reclaim deleted space** (DELETE design tasks 8/9, vacuum) — **DONE** | Deleted rows otherwise occupy disk and slow reads for good | M | M — crash safety, replication determinism | Background day sealing | Delivered: `src/vacuum.rs`, `src/bg_vacuum.rs`, `src/repl/record.rs` (kind 21), `src/sql/{ts_syntax,mod,exec,catalog}.rs`, `tests/vacuum_sql.rs`, `docs/{design/DELETE,OPERATIONS}.md` — explicit `VACUUM` SQL + threshold sweep + vacuum-on-seal, leader-logged and byte-identical on followers, every partition kind (open tail-merge, clustered, compressed). Not reclaimed: dictionary entries. — **Lane D** |
 | 9 | **Column compression** for closed partitions — **DONE** | `src/compress/`, `src/compression.rs`, `COMPRESS TABLE` SQL (auto-closes older-than-newest open partitions; newest open day refused/skipped), `tests/compression_sql.rs`, `scripts/check_compress_sql.py`. | L | **H** — on-disk format, mmap read path | — | Delivered |
 
 Notes on "needed for v1" (historical): items 1, 2, 3, 5, 6, 7 and 9 are all
 delivered in this tree — the table above is kept as a record of what was
 prioritised, not a to-do list. The remaining open item from this plan is #4
-(RDB-like rolling in-memory view); #8 (reclaiming deleted space) is handled by
-`SEAL`/`ALTER` rather than a `VACUUM` statement.
+(RDB-like rolling in-memory view). Item #8 (reclaiming deleted space) is DONE
+via the `VACUUM` SQL statement plus vacuum-on-seal, not merely `SEAL`/`ALTER`
+— the earlier note was stale and is corrected here.
 
 DELETE statements are present and broadly tested, including
 `RETURNING` (#6) and space reclamation (#8, DONE). What remains is

@@ -962,7 +962,7 @@ FROM trades ORDER BY sym, ts;
 (8 rows)
 ```
 
-### Financial aggregates: percentiles, VWAP and weighted sums
+### Financial aggregates: percentiles, VWAP, weighted sums, covariance and correlation
 
 Ordered-set percentiles use PostgreSQL's `WITHIN GROUP (ORDER BY ...)`
 syntax; the fraction may be any numeric expression (a literal in nearly
@@ -1009,6 +1009,39 @@ states merge in deterministic task order, so results are byte-identical
 at any rayon thread count. Ordered-set percentiles likewise use
 introselect on large groups instead of a full sort.
 
+### Covariance and correlation
+
+`covar_samp(x, y)`, `covar_pop(x, y)` and `corr(x, y)` compute the sample
+covariance (denominator `n-1`), population covariance (denominator `n`) and
+the Pearson correlation coefficient of two numeric columns. `cov` and
+`covariance` are aliases of `covar_samp`; `cor` is an alias of `corr`.
+Results are `double precision`; any numeric input type is accepted, with
+fixed-tier `NUMERIC` values converted to `double precision` just as for
+`stddev`/`variance`.
+
+**NULL / edge handling.** Pairs where either operand is NULL (or
+non-finite) are skipped. With no complete pair all three return NULL.
+`covar_samp` and `corr` need at least two pairs and return NULL otherwise;
+`covar_pop` is `0` for a single pair. `corr` also returns NULL when either
+operand is constant (zero variance) and clamps the result to `[-1, 1]`.
+Internally the sums are taken relative to the first `(x, y)` sample, so
+values clustered around a large offset keep their precision; per-chunk
+partials are rebased onto one shift when merged and produce the same
+result at any rayon thread count.
+
+```sql
+SELECT sym, covar_samp(qty, px), covar_pop(qty, px), corr(qty, px)
+FROM trades GROUP BY sym ORDER BY sym;
+```
+
+Like `wavg`/`vwap`, these two-operand aggregates work in plain selects,
+`GROUP BY`, `WHERE`-filtered queries, `HAVING` and `SAMPLE BY` buckets,
+over tombstoned and `UPDATE`d rows, in memory and on disk, including
+clustered, sealed and compressed partitions. They use the generic
+collecting kernel and are not offered as `OVER (...)` windows (bucket the
+rows with `SAMPLE BY`/`GROUP BY` in a derived table if you need a rolling
+value).
+
 ### Moving and row-to-row window functions
 
 In addition to the standard window functions above, kdb-style moving
@@ -1034,20 +1067,32 @@ CURRENT ROW`; `mcount(*)` counts all rows in that frame.
 | `deltas(x)` | `x - lag(x)` within the partition |
 | `ratios(x)` | `x / lag(x)` within the partition |
 | `fills(x)` | forward-filled `x` within the partition |
+| `ema(x, n)` | span-`n` exponential moving average over the prefix |
+
+`ema(x, n)` is recursive over all rows preceding the current row in the
+partition: with `alpha = 2/(n+1)`, `e[0] = x[0]` and
+`e[i] = alpha*x[i] + (1-alpha)*e[i-1]`. `n` must be a positive integer
+literal and an `OVER` frame is rejected — EMA always uses the whole
+prefix, not a bounded trailing frame. NULL inputs are skipped (the
+previous average is carried forward), so leading NULLs produce NULL and
+later NULLs leave the average unchanged. The result is `double precision`.
+EMA uses the generic window kernel, so it is available for any numeric
+argument shape and gives byte-identical results at any rayon thread count.
 
 ```sql
 SELECT sym, ts, px,
        mavg(px, 2) OVER (PARTITION BY sym ORDER BY ts) AS ma2,
        msum(qty, 2) OVER (PARTITION BY sym ORDER BY ts) AS qty2,
+       ema(px, 3)  OVER (PARTITION BY sym ORDER BY ts) AS ema3,
        deltas(px) OVER (PARTITION BY sym ORDER BY ts) AS dpx,
        ratios(px) OVER (PARTITION BY sym ORDER BY ts) AS rpx,
        fills(px) OVER (PARTITION BY sym ORDER BY ts) AS fpx
 FROM trades ORDER BY sym, ts;
 ```
 
-These windows use typed slice kernels over the partition permutation
-(no per-row `Value` for numeric arguments); expressions that are not
-plain columns fall back to the generic path. Like all window functions,
+The moving/fill windows use typed slice kernels over the partition
+permutation (no per-row `Value` for numeric arguments); EMA and expressions
+that are not plain columns use the generic path. Like all window functions,
 they cannot be combined with `GROUP BY`/aggregates in the same SELECT
 — put the aggregate in a derived table and window over that.
 

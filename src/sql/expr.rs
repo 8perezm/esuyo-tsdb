@@ -118,6 +118,12 @@ pub enum AggFunc {
     VWap,
     /// `weighted_sum(weight, value)` — weighted sum (`sum(w*v)`).
     WeightedSum,
+    /// `covar_samp(x, y)` — sample covariance (denominator n-1).
+    CovarSamp,
+    /// `covar_pop(x, y)` — population covariance (denominator n).
+    CovarPop,
+    /// `corr(x, y)` — Pearson correlation coefficient.
+    Corr,
 }
 
 impl AggFunc {
@@ -143,6 +149,9 @@ impl AggFunc {
             AggFunc::WAvg => "wavg",
             AggFunc::VWap => "vwap",
             AggFunc::WeightedSum => "weighted_sum",
+            AggFunc::CovarSamp => "covar_samp",
+            AggFunc::CovarPop => "covar_pop",
+            AggFunc::Corr => "corr",
         }
     }
 
@@ -168,6 +177,10 @@ impl AggFunc {
             "wavg" => Some(AggFunc::WAvg),
             "vwap" => Some(AggFunc::VWap),
             "weighted_sum" | "wsum" => Some(AggFunc::WeightedSum),
+            // PostgreSQL spellings first; kdb-style / terse aliases follow.
+            "covar_samp" | "covariance" | "cov" => Some(AggFunc::CovarSamp),
+            "covar_pop" => Some(AggFunc::CovarPop),
+            "corr" | "cor" => Some(AggFunc::Corr),
             _ => None,
         }
     }
@@ -185,9 +198,16 @@ impl AggFunc {
         matches!(self, AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum)
     }
 
+    /// Two-operand covariance / correlation aggregates. Like the weighted
+    /// aggregates, `arg` holds the first operand and `extra_args[0]` the
+    /// second; they use the generic collecting kernel.
+    pub fn is_moment(self) -> bool {
+        matches!(self, AggFunc::CovarSamp | AggFunc::CovarPop | AggFunc::Corr)
+    }
+
     /// Any aggregate implemented by the financial kernels (generic path).
     pub fn is_financial(self) -> bool {
-        self.is_ordered_set() || self.is_weighted()
+        self.is_ordered_set() || self.is_weighted() || self.is_moment()
     }
 }
 
