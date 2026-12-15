@@ -119,6 +119,21 @@ pub enum LogicalPlan {
         /// see `super::udf` dependency handling at DROP).
         cascade: bool,
     },
+    /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (cols)`
+    /// (see `super::indexes`).
+    CreateIndex {
+        /// The validated index definition.
+        def: super::indexes::IndexDef,
+        /// `IF NOT EXISTS` was given.
+        if_not_exists: bool,
+    },
+    /// `DROP INDEX [IF EXISTS] <name>[, ...]`.
+    DropIndex {
+        /// Index names (normalized).
+        names: Vec<String>,
+        /// `IF EXISTS` was given.
+        if_exists: bool,
+    },
     /// `UPDATE <table> SET ... FROM <source> [WHERE ...]`:
     /// assignments/WHERE are planned over the combined
     /// target++source scope (source columns offset by the target
@@ -948,6 +963,11 @@ pub struct SelectPlan {
     pub latest_on: Option<LatestPlan>,
     /// Window-function registry (ids referenced by [`Expr::Window`]).
     pub windows: Vec<WindowDef>,
+    /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses (empty for
+    /// a plain select). Acquired by the engine entry point before
+    /// execution; see `super::locks` for the table-granularity
+    /// guarantee.
+    pub locks: Vec<super::locks::LockSpec>,
 }
 
 impl SelectPlan {
@@ -1235,7 +1255,14 @@ fn sql_type_from_printed(printed_up: &str, dt: &str) -> Result<SqlType> {
         "JSONB" => SqlType::Jsonb,
         // UUID/GUID is a first-class 16-byte type (KDB-PARITY item 5).
         "UUID" | "GUID" => SqlType::Uuid,
-        "TIME" | "TIMETZ" => SqlType::Time,
+        // TIMETZ is refused rather than silently degraded to TIME
+        // with the UTC offset discarded (review tz3/T6).
+        "TIMETZ" | "TIME WITH TIME ZONE" => {
+            return Err(Error::Unsupported(
+                "type timetz is not supported (it carries a UTC offset this engine cannot store; use TIME or TIMESTAMPTZ instead)".to_string(),
+            ))
+        }
+        "TIME" => SqlType::Time,
         "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => SqlType::TimestampTz,
         _ if head.starts_with("INTERVAL") => SqlType::Interval,
         "REGCLASS" | "OID" | "REGPROC" | "REGPROCEDURE" | "REGTYPE" | "REGOPERATOR" | "REGOPER"
@@ -2177,6 +2204,7 @@ pub fn plan_statement(
         sast::Statement::Truncate(tr) => plan_truncate(tr),
         sast::Statement::CreateView(cv) => plan_create_view(engine, cv, &base_ctx),
         sast::Statement::CreateFunction(cf) => plan_create_function(engine, cf, &base_ctx),
+        sast::Statement::CreateIndex(ci) => plan_create_index(engine, ci),
         sast::Statement::DropFunction(df) => plan_drop_function(df),
         sast::Statement::AlterTable(at) => plan_alter_statement(engine, at, &base_ctx.ts),
         sast::Statement::Insert(ins) => plan_insert(engine, ins, &base_ctx),
@@ -2203,6 +2231,10 @@ pub fn plan_statement(
                     if_exists: *if_exists,
                 }),
                 sast::ObjectType::View => Ok(LogicalPlan::DropView {
+                    names: obj_names,
+                    if_exists: *if_exists,
+                }),
+                sast::ObjectType::Index => Ok(LogicalPlan::DropIndex {
                     names: obj_names,
                     if_exists: *if_exists,
                 }),
@@ -2581,6 +2613,87 @@ fn plan_create_view(
         name,
         query_sql: cv.query.to_string(),
         or_replace: cv.or_replace,
+    })
+}
+
+/// Plan `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table
+/// (col[, ...])`. The table and columns are resolved against the
+/// catalog now (PostgreSQL validates at CREATE); an unnamed index
+/// gets the PostgreSQL default name `{table}_{cols}_idx`.
+/// CONCURRENTLY, partial predicates, INCLUDE columns, non-btree
+/// access methods and NULLS NOT DISTINCT are refused explicitly.
+/// Column ASC/DESC and NULL ordering modifiers are accepted and
+/// ignored: equality/IN/range seeks are direction-independent.
+fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<LogicalPlan> {
+    if ci.concurrently || ci.r#async {
+        return unsupported("CREATE INDEX CONCURRENTLY");
+    }
+    if ci.predicate.is_some() {
+        return unsupported("partial CREATE INDEX ... WHERE");
+    }
+    if !ci.include.is_empty() {
+        return unsupported("CREATE INDEX ... INCLUDE");
+    }
+    if !ci.with.is_empty() || !ci.index_options.is_empty() || !ci.alter_options.is_empty() {
+        return unsupported("CREATE INDEX ... WITH / index options");
+    }
+    if let Some(using) = &ci.using {
+        if !matches!(using, sast::IndexType::BTree) {
+            return unsupported(format!("index access method {using} (only btree)"));
+        }
+    }
+    if ci.nulls_distinct == Some(false) {
+        return unsupported("CREATE UNIQUE INDEX ... NULLS NOT DISTINCT");
+    }
+    if ci.columns.is_empty() {
+        return type_error("CREATE INDEX has no columns");
+    }
+    let table = object_name_last(&ci.table_name)?;
+    let handle = engine.lookup_table(&table)?;
+    let schema = handle.schema();
+    let mut columns: Vec<String> = Vec::with_capacity(ci.columns.len());
+    for ic in &ci.columns {
+        if ic.operator_class.is_some() {
+            return unsupported("index operator classes");
+        }
+        let raw = match &ic.column.expr {
+            AstExpr::Identifier(id) => norm_ident(id),
+            AstExpr::CompoundIdentifier(parts) => {
+                // `t.col` spelling: resolve on the last part.
+                match parts.last() {
+                    Some(id) => norm_ident(id),
+                    None => return unsupported("empty index column name"),
+                }
+            }
+            _ => return unsupported("expression indexes"),
+        };
+        let canonical = schema
+            .iter()
+            .find(|c| c.name == raw || c.name.eq_ignore_ascii_case(&raw))
+            .map(|c| c.name.clone())
+            .ok_or_else(|| {
+                Error::UnknownColumn(format!("column {raw:?} does not exist on table {table:?}"))
+            })?;
+        if columns.contains(&canonical) {
+            return type_error(format!(
+                "column {canonical:?} appears more than once in CREATE INDEX"
+            ));
+        }
+        columns.push(canonical);
+    }
+    let name = match &ci.name {
+        Some(n) => object_name_last(n)?,
+        None => format!("{}_{}_idx", table, columns.join("_")),
+    };
+    validate_name(&name)?;
+    Ok(LogicalPlan::CreateIndex {
+        def: super::indexes::IndexDef {
+            name,
+            table,
+            columns,
+            unique: ci.unique,
+        },
+        if_not_exists: ci.if_not_exists,
     })
 }
 
@@ -3061,6 +3174,9 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "percent_rank"
             | "pg_backend_pid"
             | "pg_cancel_backend"
+            | "pg_listening_channels"
+            | "pg_notification_queue_usage"
+            | "pg_notify"
             | "pg_char_to_encoding"
             | "pg_collation_is_visible"
             | "pg_conversion_is_visible"
@@ -3099,6 +3215,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "pg_postmaster_start_time"
             | "pg_relation_is_publishable"
             | "pg_relation_size"
+            | "pg_indexes_size"
             | "pg_size_pretty"
             | "pg_sleep"
             | "pg_statistics_obj_is_visible"
@@ -4749,6 +4866,9 @@ pub(crate) fn is_volatile_function(name: &str) -> bool {
             | "pg_sleep"
             | "pg_cancel_backend"
             | "pg_terminate_backend"
+            | "pg_notify"
+            | "pg_notification_queue_usage"
+            | "pg_listening_channels"
     )
 }
 
@@ -6234,8 +6354,32 @@ fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Res
     } else {
         query
     };
-    if !query.locks.is_empty() || query.for_clause.is_some() {
-        return unsupported("locking clauses (FOR UPDATE/SHARE/XML/JSON)");
+    if query.for_clause.is_some() {
+        return unsupported("locking clauses (FOR XML/JSON)");
+    }
+    // `SELECT ... FOR UPDATE/SHARE/...`: extract the locking
+    // clauses (sqlparser carries FOR UPDATE/FOR SHARE with
+    // OF/NOWAIT/SKIP LOCKED; the NO KEY UPDATE / KEY SHARE
+    // spellings are widened to them by the pre-parser rewrite in
+    // `pg_compat::rewrite_lock_clause_strengths`). They attach to
+    // the innermost SelectPlan below and are acquired by the
+    // engine entry point before execution (`super::locks`).
+    let mut lock_specs: Vec<super::locks::LockSpec> = Vec::new();
+    for lc in &query.locks {
+        let mode = match lc.lock_type {
+            sast::LockType::Update => super::locks::LockMode::Update,
+            sast::LockType::Share => super::locks::LockMode::Share,
+        };
+        let of = match &lc.of {
+            Some(name) => Some(object_name_last(name)?),
+            None => None,
+        };
+        let wait = match lc.nonblock {
+            None => super::locks::LockWait::Wait,
+            Some(sast::NonBlock::Nowait) => super::locks::LockWait::NoWait,
+            Some(sast::NonBlock::SkipLocked) => super::locks::LockWait::SkipLocked,
+        };
+        lock_specs.push(super::locks::LockSpec { mode, of, wait });
     }
     if query.settings.is_some() || query.format_clause.is_some() {
         return unsupported("SETTINGS / FORMAT clauses");
@@ -6267,13 +6411,38 @@ fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Res
     } else {
         ctx
     };
-    plan_query_body(
+    let mut qp = plan_query_body(
         engine,
         &query.body,
         query.order_by.as_ref(),
         query.limit_clause.as_ref(),
         ctx,
-    )
+    )?;
+    if !lock_specs.is_empty() {
+        attach_lock_specs(&mut qp, lock_specs)?;
+    }
+    Ok(qp)
+}
+
+/// Attach locking clauses to the innermost `SelectPlan` of a
+/// planned query (derived-table rewrites wrap the real select).
+/// Locking clauses on set operations are refused, as in
+/// PostgreSQL.
+fn attach_lock_specs(qp: &mut QueryPlan, specs: Vec<super::locks::LockSpec>) -> Result<()> {
+    match qp {
+        QueryPlan::Select(sel) => {
+            if let Some(source) = &mut sel.source {
+                if let SourcePlan::Derived { query, .. } = &mut **source {
+                    return attach_lock_specs(query, specs);
+                }
+            }
+            sel.locks = specs;
+            Ok(())
+        }
+        QueryPlan::Union(_) | QueryPlan::SetOp(_) => {
+            unsupported("locking clauses (FOR UPDATE/SHARE) with set operations")
+        }
+    }
 }
 
 fn plan_query_body(
@@ -6424,6 +6593,7 @@ fn plan_values_query(
             sample_by: None,
             latest_on: None,
             windows: Vec::new(),
+            locks: Vec::new(),
         };
         let qp = QueryPlan::Select(Box::new(select));
         folded = Some(match folded {
@@ -7183,6 +7353,7 @@ fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
         sample_by: None,
         latest_on: None,
         windows: Vec::new(),
+        locks: Vec::new(),
     };
     Ok(QueryPlan::Select(Box::new(outer)))
 }
@@ -7322,6 +7493,7 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
         sample_by: None,
         latest_on: None,
         windows: Vec::new(),
+        locks: Vec::new(),
     };
     Ok(QueryPlan::Select(Box::new(outer)))
 }
@@ -9371,6 +9543,7 @@ fn plan_select_inner(
         sample_by,
         latest_on,
         windows,
+        locks: Vec::new(),
     };
 
     // --- QUALIFY rewrite -------------------------------------------------------
@@ -9470,6 +9643,7 @@ fn plan_select_inner(
             sample_by: None,
             latest_on: None,
             windows: Vec::new(),
+            locks: Vec::new(),
         };
         return Ok(outer);
     }
@@ -11011,6 +11185,7 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
             (BinaryOp::Plus | BinaryOp::Minus, SqlType::Interval, SqlType::Interval) => {
                 Ok(SqlType::Interval)
             }
+            (BinaryOp::Divide, SqlType::Interval, SqlType::Interval) => Ok(SqlType::Float),
             (BinaryOp::Multiply | BinaryOp::Divide, SqlType::Interval, r)
                 if r.is_numeric() || r == SqlType::Null =>
             {
@@ -11020,13 +11195,21 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
                 Ok(SqlType::Interval)
             }
             (BinaryOp::Plus, SqlType::Interval, r) if cal(r) || r == SqlType::Null => {
-                Ok(if r == SqlType::Null {
+                // PostgreSQL: date + interval -> timestamp (the time
+                // part is kept, not truncated to DATE; review tz3/T5).
+                Ok(if r == SqlType::Null || r == SqlType::Date {
                     SqlType::Timestamp
                 } else {
                     r
                 })
             }
-            (BinaryOp::Plus | BinaryOp::Minus, l, SqlType::Interval) if cal(l) => Ok(l),
+            (BinaryOp::Plus | BinaryOp::Minus, l, SqlType::Interval) if cal(l) => {
+                Ok(if l == SqlType::Date {
+                    SqlType::Timestamp
+                } else {
+                    l
+                })
+            }
             (BinaryOp::Plus, SqlType::Null, SqlType::Interval) => Ok(SqlType::Interval),
             (BinaryOp::Minus, SqlType::Interval, SqlType::Null) => Ok(SqlType::Interval),
             _ => Err(Error::UndefinedFunction(format!(
@@ -13821,10 +14004,19 @@ impl<'a> ExprPlanner<'a> {
             let value = wrap_filter_arg(&filter, value);
             let ty = match func {
                 AggFunc::PercentileCont => {
-                    if matches!(value.ty(), SqlType::Numeric(_)) {
-                        SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
-                    } else {
-                        SqlType::Float
+                    // PostgreSQL interpolates temporal/interval inputs
+                    // in their own type (date promotes to timestamp);
+                    // review tz3/T7.
+                    match value.ty() {
+                        SqlType::Numeric(_) => {
+                            SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
+                        }
+                        SqlType::TimestampTz
+                        | SqlType::Timestamp
+                        | SqlType::Interval
+                        | SqlType::Time => value.ty(),
+                        SqlType::Date => SqlType::Timestamp,
+                        _ => SqlType::Float,
                     }
                 }
                 _ => value.ty(),
@@ -14621,6 +14813,7 @@ impl<'a> ExprPlanner<'a> {
             | "pg_total_relation_size"
             | "pg_relation_size"
             | "pg_table_size"
+            | "pg_indexes_size"
             | "pg_tablespace_size"
             | "pg_database_size_pretty" => {
                 // pg_relation_size also has a (relid, fork) form.
@@ -14778,6 +14971,18 @@ impl<'a> ExprPlanner<'a> {
             "pg_backend_pid" => {
                 arity((0, 0))?;
                 SqlType::Long
+            }
+            "pg_notify" => {
+                arity((2, 2))?;
+                SqlType::Text
+            }
+            "pg_notification_queue_usage" => {
+                arity((0, 0))?;
+                SqlType::Float
+            }
+            "pg_listening_channels" => {
+                arity((0, 0))?;
+                SqlType::Text
             }
             "pg_cancel_backend" | "pg_terminate_backend" => {
                 arity((1, 1))?;

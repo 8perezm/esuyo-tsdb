@@ -1,6 +1,6 @@
 //! Multi-user roles & privileges: engine-level enforcement (via
 //! `execute_as_user`), durable `.roles` persistence across restart,
-//! two-node manual replication of the catalog (WAL kind 31), wire
+//! two-node manual replication of the catalog (WAL kind 33), wire
 //! auth per role (SCRAM / MD5 / cleartext) and a gateway smoke test.
 
 #![cfg(feature = "server")]
@@ -509,7 +509,7 @@ async fn wire_trust_requires_login_role() {
 }
 
 // ---------------------------------------------------------------------
-// Replication: role catalog follows WAL kind 31 to a replica
+// Replication: role catalog follows WAL kind 33 to a replica
 // ---------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -596,7 +596,7 @@ async fn replication_carries_role_catalog() {
     assert_eq!(sqlstate(&err), "42501", "{err}");
 
     // Objects created by alice after roles exist carry their owner
-    // to the replica in the same atomic batch (kind 31 piggyback).
+    // to the replica in the same atomic batch (kind 33 piggyback).
     leader
         .execute_as_user("CREATE VIEW v1 AS SELECT a FROM t", 9802, "alice")
         .unwrap();

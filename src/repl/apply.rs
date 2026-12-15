@@ -288,6 +288,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::CreateFunction { .. }
         | RecordKind::DropFunction { .. }
         | RecordKind::RoleCatalog { .. }
+        | RecordKind::CreateIndex { .. }
+        | RecordKind::DropIndex { .. }
         | RecordKind::RaftMembership { .. } => {}
     }
 }
@@ -1351,6 +1353,42 @@ impl crate::Engine {
                 self.remove_user_function_by_signature_str(name, signature);
                 self.catalog_object_dropped(&format!("func:{name}"));
             }
+            RecordKind::CreateIndex { name, definition } => {
+                // Indexes replicate as definition text (kinds
+                // 31/32; older binaries refuse them as
+                // CorruptLog — see USER-GUIDE). Apply stores the
+                // definition in the same registry +
+                // `.indexes/<name>.sql` file a standalone CREATE
+                // INDEX writes; derived structures (`.gidx`,
+                // entry caches) rebuild lazily from partition
+                // data, never from a shipped file.
+                //
+                // Fail-soft like CreateFunction: leaders validate
+                // before logging (including UNIQUE over live
+                // data), so new records always parse; this path
+                // only absorbs legacy/hand-corrupted records
+                // instead of bricking the node at replay.
+                let applied = (|| -> Result<()> {
+                    let def = crate::sql::indexes::IndexDef::parse_definition(definition)?;
+                    if def.name != *name {
+                        return Err(Error::CorruptLog(format!(
+                            "CreateIndex name {name:?} does not match definition for {:?}",
+                            def.name
+                        )));
+                    }
+                    self.store_index(&def)?;
+                    Ok(())
+                })();
+                if let Err(e) = applied {
+                    eprintln!(
+                        "warning: skipping unappliable CreateIndex record for {name:?} \
+                         (index will be missing on this node): {e}"
+                    );
+                }
+            }
+            RecordKind::DropIndex { name } => {
+                self.remove_index(name);
+            }
             RecordKind::Append {
                 table,
                 date,
@@ -1709,6 +1747,13 @@ impl crate::Engine {
                 old_name,
                 new_name,
             } => {
+                // Index definitions follow their table (names
+                // unchanged, caches dropped and rebuilt lazily).
+                // Retarget BEFORE the rename apply: it swaps handles
+                // via `remove_table(old)`, whose index cleanup must
+                // find the definitions already pointing at the new
+                // name.
+                self.rename_indexes_for_table(old_name, new_name);
                 crate::schema_alter::apply_rename_table_record(
                     self, *txid, *table_id, old_name, new_name, record_seq,
                 )?;

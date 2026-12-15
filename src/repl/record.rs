@@ -120,7 +120,7 @@ pub const KIND_CREATE_FUNCTION: u8 = 29;
 /// where `signature` is the comma-joined declared argument type
 /// names of the one overload to remove.
 pub const KIND_DROP_FUNCTION: u8 = 30;
-/// Role catalog snapshot (kind 31, multi-user access control): the
+/// Role catalog snapshot (kind 33, multi-user access control): the
 /// whole serialized role/grant catalog (`sql::roles` text format),
 /// replaced atomically on apply. One record per role/grant mutation
 /// (and piggybacked on CREATE TABLE/VIEW/FUNCTION batches to carry
@@ -129,7 +129,16 @@ pub const KIND_DROP_FUNCTION: u8 = 30;
 /// per-operation record family. Payload `[text]`. Older binaries
 /// reject this kind as `CorruptLog` and fence cleanly — see
 /// docs/USER-GUIDE.md ("Upgrading a replicated cluster").
-pub const KIND_ROLE_CATALOG: u8 = 31;
+pub const KIND_ROLE_CATALOG: u8 = 33;
+/// CREATE INDEX (kind 31): payload `[name][definition]` where
+/// `definition` is the canonical `CREATE [UNIQUE] INDEX ...`
+/// statement text. Older binaries reject this kind as
+/// `CorruptLog` and fence cleanly — see docs/USER-GUIDE.md
+/// ("Indexes").
+pub const KIND_CREATE_INDEX: u8 = 31;
+/// DROP INDEX (kind 32): payload `[name]`. Same older-binary
+/// behaviour as `KIND_CREATE_INDEX`.
+pub const KIND_DROP_INDEX: u8 = 32;
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -585,11 +594,25 @@ pub enum RecordKind {
         name: String,
         signature: String,
     },
-    /// Whole role-catalog snapshot (kind 31, `sql::roles`): apply
+    /// Whole role-catalog snapshot (kind 33, `sql::roles`): apply
     /// replaces the node's catalog with `text` (and persists it to
     /// `<root>/.roles`). Text is never interpreted as SQL.
     RoleCatalog {
         text: String,
+    },
+    /// CREATE INDEX (kind 31): `definition` is the canonical
+    /// CREATE INDEX statement text. Applied by storing it in the
+    /// node's index registry and (disk)
+    /// `<root>/.indexes/<name>.sql`; derived structures build
+    /// lazily from partition data. Older binaries reject kind 31
+    /// as `CorruptLog` (fence).
+    CreateIndex {
+        name: String,
+        definition: String,
+    },
+    /// DROP INDEX (kind 32): remove `name` from the index registry.
+    DropIndex {
+        name: String,
     },
 }
 
@@ -642,6 +665,8 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::CreateFunction { .. } => KIND_CREATE_FUNCTION,
         RecordKind::DropFunction { .. } => KIND_DROP_FUNCTION,
         RecordKind::RoleCatalog { .. } => KIND_ROLE_CATALOG,
+        RecordKind::CreateIndex { .. } => KIND_CREATE_INDEX,
+        RecordKind::DropIndex { .. } => KIND_DROP_INDEX,
     }
 }
 
@@ -1713,6 +1738,21 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             }
             w_str(&mut out, text);
         }
+        RecordKind::CreateIndex { name, definition } => {
+            check_name(name)?;
+            if definition.is_empty() || definition.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "CreateIndex definition length {} out of range",
+                    definition.len()
+                )));
+            }
+            w_str(&mut out, name);
+            w_str(&mut out, definition);
+        }
+        RecordKind::DropIndex { name } => {
+            check_name(name)?;
+            w_str(&mut out, name);
+        }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
@@ -2722,6 +2762,23 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 )));
             }
             RecordKind::RoleCatalog { text }
+        }
+        KIND_CREATE_INDEX => {
+            let name = r.string()?;
+            check_name(&name)?;
+            let definition = r.string()?;
+            if definition.is_empty() || definition.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "CreateIndex definition length {} out of range",
+                    definition.len()
+                )));
+            }
+            RecordKind::CreateIndex { name, definition }
+        }
+        KIND_DROP_INDEX => {
+            let name = r.string()?;
+            check_name(&name)?;
+            RecordKind::DropIndex { name }
         }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,

@@ -1041,9 +1041,11 @@ async fn session_selects_and_unsupported_statements() {
     let rows = client.query("SELECT 1", &[]).await.expect("select 1");
     assert_eq!(rows[0].get::<_, i64>(0), 1);
 
-    for sql in ["LISTEN chan", "NOTIFY chan, 'x'"] {
-        let err = client.simple_query(sql).await.expect_err(sql);
-        assert_eq!(db_code(&err).as_deref(), Some("0A000"), "{sql}: {err}");
+    for sql in ["LISTEN chan", "NOTIFY chan, 'x'", "UNLISTEN chan"] {
+        client
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql} must succeed: {e}"));
     }
     // DEALLOCATE is accepted (no-op tag).
     client
@@ -2642,6 +2644,76 @@ async fn pgwire_set_local_time_zone_scoping() {
         simple_text_rows(&mut client, "SHOW TIME ZONE").await,
         vec![vec![Some("UTC".to_string())]],
         "SET LOCAL must revert at ROLLBACK"
+    );
+
+    handle.shutdown().await;
+}
+
+/// T11 (round 3): a plain SET inside the same transaction as a
+/// SET LOCAL survives COMMIT (both orders); ROLLBACK still discards it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_set_local_then_set_survives_commit() {
+    let engine = Arc::new(Engine::in_memory());
+    let (addr, handle) = start_server(Arc::clone(&engine), AuthMode::Trust, None).await;
+    let mut client = connect_ok(addr, "esuyo", None).await;
+
+    simple_text_rows(&mut client, "SET TIME ZONE 'UTC'").await;
+    simple_text_rows(&mut client, "BEGIN").await;
+    simple_text_rows(&mut client, "SET LOCAL TIME ZONE 'Asia/Kolkata'").await;
+    simple_text_rows(&mut client, "SET TIME ZONE 'America/New_York'").await;
+    simple_text_rows(&mut client, "COMMIT").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("America/New_York".to_string())]],
+        "plain SET after SET LOCAL must survive COMMIT"
+    );
+
+    simple_text_rows(&mut client, "BEGIN").await;
+    simple_text_rows(&mut client, "SET TIME ZONE 'Asia/Kolkata'").await;
+    simple_text_rows(&mut client, "SET LOCAL TIME ZONE 'Europe/London'").await;
+    simple_text_rows(&mut client, "ROLLBACK").await;
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("America/New_York".to_string())]],
+        "ROLLBACK must restore the pre-transaction zone wholesale"
+    );
+
+    handle.shutdown().await;
+}
+
+/// T8 (round 3): startup `options=-c timezone=...` seeds the session
+/// zone, and timezone is reported via ParameterStatus (both cases).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_startup_timezone_option() {
+    let engine = Arc::new(Engine::in_memory());
+    let (addr, handle) = start_server(Arc::clone(&engine), AuthMode::Trust, None).await;
+    let mut config = tokio_postgres::Config::new();
+    config.host("127.0.0.1");
+    config.port(addr.port());
+    config.user("esuyo");
+    config.dbname("esuyo");
+    config.options("-c timezone=America/New_York");
+    let (mut client, connection) = config
+        .connect(NoTls)
+        .await
+        .unwrap_or_else(|e| panic!("connect with options should succeed: {e}"));
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    // tokio-postgres exposes no parameter_status() accessor; the
+    // ParameterStatus reporting itself is exercised by the Python
+    // harness (psycopg) in the round-3 review runs.
+    assert_eq!(
+        simple_text_rows(&mut client, "SHOW TIME ZONE").await,
+        vec![vec![Some("America/New_York".to_string())]]
+    );
+    assert_eq!(
+        simple_text_rows(
+            &mut client,
+            "SELECT (TIMESTAMPTZ '2024-01-15 17:00:00+00')::text"
+        )
+        .await,
+        vec![vec![Some("2024-01-15 12:00:00.000000-05".to_string())]]
     );
 
     handle.shutdown().await;

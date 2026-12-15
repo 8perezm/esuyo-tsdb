@@ -13,7 +13,7 @@
 //! * The catalog is durable: persisted to `<root>/.roles` (atomically
 //!   rewritten on every mutation, like `.views/`), shipped in
 //!   snapshots/backups as part of the data tree, and replicated as
-//!   whole-catalog WAL records (kind 31, [`crate::repl::RecordKind::RoleCatalog`])
+//!   whole-catalog WAL records (kind 33, [`crate::repl::RecordKind::RoleCatalog`])
 //!   — the same record rides CREATE TABLE/VIEW/FUNCTION batches to
 //!   carry the new object's owner to every node.
 //! * Enforcement is plan-level and per statement (see
@@ -1157,7 +1157,7 @@ impl crate::Engine {
         Ok(())
     }
 
-    /// Apply a replicated catalog snapshot (WAL kind 31 apply).
+    /// Apply a replicated catalog snapshot (WAL kind 33 apply).
     pub(crate) fn apply_role_catalog_text(&self, text: &str) -> Result<()> {
         let cat = RoleCatalog::parse(text)
             .ok_or_else(|| Error::CorruptLog("malformed RoleCatalog record".into()))?;
