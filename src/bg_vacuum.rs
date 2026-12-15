@@ -1,0 +1,749 @@
+//! Background vacuum worker (DELETE design §9.5), mirroring
+//! [`crate::bg_seal`]: the expensive survivor rewrite runs lock-free
+//! on a single worker; only the short publish takes commit →
+//! seal_publish → publish gate → writers guards. INSERTs keep
+//! flowing during the build; same-partition appends wait out a
+//! pending *vacuuming* publish via [`wait_pending_vacuum`] (the
+//! publish shrinks the physical row count coordinates address).
+//!
+//! Replication: a logged `VacuumPartition` record schedules the same
+//! deterministic build on every node (slot dedup by record seq);
+//! the published descriptor must equal the record's expected desc.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, Result};
+use crate::partition::LayoutDesc;
+use crate::table::Table;
+use crate::types::{ColumnDef, Date};
+use crate::vacuum::{VacuumFence, VacuumOutcome};
+
+struct Job {
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    table: Table,
+    root: PathBuf,
+    date: Date,
+    schema: Vec<ColumnDef>,
+    fence: VacuumFence,
+    expected_desc: Option<LayoutDesc>,
+    attempts: u32,
+    explicit: bool,
+    done: DoneSignal,
+    /// Log seq of the `VacuumPartition` record that scheduled this
+    /// job (0 = standalone/explicit): clamped in the engine's seal
+    /// watermark while unsettled, released by the worker (or just
+    /// before the post-publish checkpoint).
+    record_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BgVacuumStats {
+    pub builds: u64,
+    pub publishes: u64,
+    pub rebuilds: u64,
+    pub retries: u64,
+    pub last_build_ms: u64,
+    pub last_publish_ms: u64,
+}
+
+struct VacDone {
+    done: bool,
+    error: Option<(std::io::ErrorKind, String)>,
+    outcome: Option<VacuumOutcome>,
+}
+
+fn err_tuple(e: &Error) -> (std::io::ErrorKind, String) {
+    match e {
+        Error::Io(io) => (io.kind(), io.to_string()),
+        other => (std::io::ErrorKind::Other, format!("{other}")),
+    }
+}
+
+type DoneSignal = Arc<(Mutex<VacDone>, Condvar)>;
+
+struct Slot {
+    done: DoneSignal,
+    /// Tombstone rows the pending publish will remove (0 = no barrier).
+    vacuum: u64,
+    queued: bool,
+    last_record_seq: u64,
+}
+
+#[derive(Default)]
+struct State {
+    slots: HashMap<(PathBuf, Date), Slot>,
+    stats: BgVacuumStats,
+    engines: Vec<std::sync::Weak<crate::Engine>>,
+}
+
+struct Coordinator {
+    tx: Mutex<Option<Sender<Job>>>,
+    state: Mutex<State>,
+}
+
+static COORD: std::sync::OnceLock<Coordinator> = std::sync::OnceLock::new();
+
+fn sweep_interval() -> Duration {
+    let secs: u64 = std::env::var("ESUYO_VACUUM_SWEEP_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    Duration::from_secs(secs.max(1))
+}
+
+fn coord() -> &'static Coordinator {
+    COORD.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let worker_tx = tx.clone();
+        let c = Coordinator {
+            tx: Mutex::new(Some(tx)),
+            state: Mutex::new(State::default()),
+        };
+        std::thread::Builder::new()
+            .name("bg-vacuum".into())
+            .spawn(move || worker(rx, worker_tx))
+            .expect("spawn bg-vacuum worker");
+        // Periodic auto-vacuum sweep over registered engines.
+        std::thread::Builder::new()
+            .name("bg-vacuum-sweep".into())
+            .spawn(|| loop {
+                std::thread::sleep(sweep_interval());
+                let engines: Vec<Arc<crate::Engine>> = {
+                    let mut st = coord().state.lock().expect("bg-vacuum state");
+                    st.engines.retain(|w| w.upgrade().is_some());
+                    st.engines.iter().filter_map(|w| w.upgrade()).collect()
+                };
+                for e in engines {
+                    crate::sql::exec::run_auto_vacuum_sweep(&e);
+                }
+            })
+            .expect("spawn bg-vacuum sweep");
+        c
+    })
+}
+
+/// Register an engine for the periodic auto-vacuum sweep.
+pub fn register_engine(engine: &Arc<crate::Engine>) {
+    let mut st = coord().state.lock().expect("bg-vacuum state");
+    st.engines.push(Arc::downgrade(engine));
+}
+
+// Fault hooks (mirror bg_seal): 1 = before build, 2 = after build, 3 = before publish.
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_POINT: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_REACHED: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static FAIL_BUILD: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_pause(point: u32) {
+    PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    PAUSE_REACHED.store(0, Ordering::SeqCst);
+    PAUSE_POINT.store(point, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn wait_pause(point: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if PAUSE_REACHED.load(Ordering::SeqCst) == point {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn release_pause() {
+    PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn fail_next_build() {
+    FAIL_BUILD.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn pause(point: u32) {
+    if PAUSE_POINT.load(Ordering::SeqCst) == point {
+        PAUSE_REACHED.store(point, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !PAUSE_RELEASE.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        PAUSE_POINT.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn pause(_point: u32) {}
+
+fn fence_vacuum(fence: &VacuumFence) -> u64 {
+    fence
+        .deleted
+        .as_ref()
+        .map_or(0, |d| d.deleted_below(fence.rows) as u64)
+}
+
+fn new_done() -> DoneSignal {
+    Arc::new((
+        Mutex::new(VacDone {
+            done: false,
+            error: None,
+            outcome: None,
+        }),
+        Condvar::new(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    table: Table,
+    root: PathBuf,
+    date: Date,
+    schema: Vec<ColumnDef>,
+    fence: VacuumFence,
+    expected_desc: Option<LayoutDesc>,
+    explicit: bool,
+    record_seq: u64,
+) {
+    let c = coord();
+    let key = (root.clone(), date);
+    let vacuum = fence_vacuum(&fence);
+    let mut state = c.state.lock().expect("bg-vacuum state");
+    let slot = state.slots.entry(key).or_insert_with(|| Slot {
+        done: new_done(),
+        vacuum: 0,
+        queued: false,
+        last_record_seq: 0,
+    });
+    // Duplicate record delivery/replay: already scheduled for this seq.
+    if record_seq > 0 && record_seq <= slot.last_record_seq {
+        return;
+    }
+    if record_seq > slot.last_record_seq {
+        slot.last_record_seq = record_seq;
+    }
+    let done = new_done();
+    slot.done = Arc::clone(&done);
+    slot.vacuum = vacuum;
+    slot.queued = true;
+    drop(state);
+    let part_root = root.clone();
+    let job = Job {
+        handle,
+        table,
+        root,
+        date,
+        schema,
+        fence,
+        expected_desc,
+        attempts: 0,
+        explicit,
+        done: Arc::clone(&done),
+        record_seq,
+    };
+    // Clamp the seal watermark below this record until the worker
+    // settles the job (shared registry in bg_seal).
+    crate::bg_seal::note_seal_pending_for(&part_root, record_seq);
+    let tx = c.tx.lock().expect("bg-vacuum tx");
+    if let Some(tx) = tx.as_ref() {
+        if tx.send(job).is_err() {
+            crate::bg_seal::note_seal_published_for(&part_root, record_seq);
+            mark_done(
+                &done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "bg-vacuum worker unavailable".into(),
+                )),
+                None,
+            );
+        }
+    }
+}
+
+/// Schedule a handle vacuum. `expected_desc` is set for replicated
+/// jobs (the publish must reproduce it exactly).
+pub(crate) fn schedule_handle_at(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    date: Date,
+    explicit: bool,
+    record_seq: u64,
+    expected_desc: Option<LayoutDesc>,
+) -> Result<()> {
+    if handle.is_in_memory() {
+        return Ok(()); // mem DELETE already reclaims at publish
+    }
+    let Some(table) = handle.disk_table_clone() else {
+        return Ok(());
+    };
+    let root = table.partition_path_bg(date);
+    let fence = crate::vacuum::vacuum_fence_of(&root, handle.schema(), handle.schema_version())?;
+    schedule(
+        Arc::clone(&handle),
+        table,
+        root,
+        date,
+        handle.schema().to_vec(),
+        fence,
+        expected_desc,
+        explicit,
+        record_seq,
+    );
+    Ok(())
+}
+
+pub(crate) fn schedule_handle(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    date: Date,
+    explicit: bool,
+) -> Result<()> {
+    schedule_handle_at(handle, date, explicit, 0, None)
+}
+
+fn signal_for(root: &Path, date: Date) -> Option<DoneSignal> {
+    let state = coord().state.lock().expect("bg-vacuum state");
+    state
+        .slots
+        .get(&(root.to_path_buf(), date))
+        .map(|s| Arc::clone(&s.done))
+}
+
+fn signal_done(signal: &DoneSignal) -> bool {
+    signal.0.lock().expect("bg-vacuum done").done
+}
+
+fn settle_signal(
+    signal: &DoneSignal,
+    slice: Duration,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<(std::io::ErrorKind, String)>> {
+    let (lock, cv) = &**signal;
+    let mut done = lock.lock().expect("bg-vacuum done");
+    loop {
+        if done.done {
+            return Ok(done.error.clone());
+        }
+        let (guard, _) = cv.wait_timeout(done, slice).expect("bg-vacuum cv");
+        done = guard;
+        check()?;
+    }
+}
+
+/// Wait until every in-flight vacuum under `root` settles.
+pub fn wait_all_settled(root: &Path) {
+    loop {
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-vacuum state");
+            state
+                .slots
+                .iter()
+                .filter(|((r, _), _)| r.starts_with(root))
+                .map(|(_, s)| Arc::clone(&s.done))
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return;
+        }
+        for signal in &signals {
+            let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
+        }
+    }
+}
+
+/// Wait out pending vacuums on `targets` that will shrink row counts.
+pub fn wait_pending_vacuum(root: &Path, targets: &[(String, Date)]) {
+    let _ = wait_pending_vacuum_cancellable(root, targets, &|| Ok(()));
+}
+
+pub fn wait_pending_vacuum_cancellable(
+    root: &Path,
+    targets: &[(String, Date)],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    loop {
+        check()?;
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-vacuum state");
+            targets
+                .iter()
+                .filter_map(|(table, date)| {
+                    let part = root.join(date.to_string()).join(table);
+                    let slot = state.slots.get(&(part, *date))?;
+                    (slot.vacuum > 0).then(|| Arc::clone(&slot.done))
+                })
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return Ok(());
+        }
+        for signal in &signals {
+            settle_signal(signal, Duration::from_millis(50), check)?;
+        }
+    }
+}
+
+/// Wait for the newest vacuum of `(root, date)` and report its error.
+pub fn wait_vacuum_result_settled(root: &Path, date: Date) -> Result<()> {
+    let Some(signal) = signal_for(root, date) else {
+        return Ok(());
+    };
+    match settle_signal(&signal, Duration::from_secs(30), &|| Ok(()))? {
+        Some((kind, msg)) => Err(Error::Io(std::io::Error::new(kind, msg))),
+        None => Ok(()),
+    }
+}
+
+/// Wait and also fetch the published outcome (None = no-op/settled without publish).
+pub fn wait_vacuum_outcome_settled(root: &Path, date: Date) -> Result<Option<VacuumOutcome>> {
+    let Some(signal) = signal_for(root, date) else {
+        return Ok(None);
+    };
+    match settle_signal(&signal, Duration::from_secs(30), &|| Ok(()))? {
+        Some((kind, msg)) => Err(Error::Io(std::io::Error::new(kind, msg))),
+        None => Ok(signal.0.lock().expect("bg-vacuum done").outcome.clone()),
+    }
+}
+
+pub fn stats() -> BgVacuumStats {
+    coord().state.lock().expect("bg-vacuum state").stats
+}
+
+fn mark_done(
+    signal: &DoneSignal,
+    error: Option<(std::io::ErrorKind, String)>,
+    outcome: Option<VacuumOutcome>,
+) {
+    let (lock, cv) = &**signal;
+    let mut done = lock.lock().expect("bg-vacuum done");
+    done.done = true;
+    done.error = error;
+    done.outcome = outcome;
+    cv.notify_all();
+}
+
+fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
+    for mut job in rx {
+        let tx_ref = &tx;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_job(&mut job, tx_ref)
+        }))
+        .is_err();
+        if panicked {
+            stats_add(|s| s.retries += 1);
+            mark_done(
+                &job.done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "background vacuum worker panicked; see stderr".into(),
+                )),
+                None,
+            );
+        }
+        // Release the seal-watermark clamp once settled. The
+        // auto-seal-hold requeue path returns WITHOUT marking
+        // done: the requeued job is still in flight and must stay
+        // clamped (its own worker pass releases it).
+        if job.record_seq > 0 && job.done.0.lock().expect("bg-vacuum done").done {
+            crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
+        }
+    }
+}
+
+fn target_retired(job: &Job) -> bool {
+    job.handle.is_retired()
+}
+
+fn refresh_fence(job: &mut Job) -> bool {
+    if target_retired(job) {
+        return false;
+    }
+    let schema_version = job.handle.schema_version();
+    if schema_version != job.fence.schema_version {
+        return false;
+    }
+    match crate::vacuum::vacuum_fence_of(&job.root, &job.schema, schema_version) {
+        Ok(f) => {
+            let vacuum = fence_vacuum(&f);
+            job.fence = f;
+            let mut state = coord().state.lock().expect("bg-vacuum state");
+            if let Some(slot) = state.slots.get_mut(&(job.root.clone(), job.date)) {
+                if Arc::ptr_eq(&slot.done, &job.done) {
+                    slot.vacuum = vacuum;
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn process_job(job: &mut Job, tx: &Sender<Job>) {
+    {
+        let mut state = coord().state.lock().expect("bg-vacuum state");
+        if let Some(slot) = state.slots.get_mut(&(job.root.clone(), job.date)) {
+            if Arc::ptr_eq(&slot.done, &job.done) {
+                slot.queued = false;
+            }
+        }
+    }
+    loop {
+        if target_retired(job) {
+            mark_done(&job.done, None, None);
+            return;
+        }
+        // In-place COPY deferral, race-closing half: the schedule
+        // sites check the tx registry, but a chunk can land after
+        // scheduling (and after the fence). The chunk-land hold is
+        // set before any tail byte lands, so observing it here (and
+        // again under the publish guards) means the invisible
+        // tail's recorded coordinates are still positional — a
+        // vacuum flip would scramble them (commit would publish
+        // against shifted rows; abort truncation would cut wrong
+        // rows). Defer by requeueing behind other jobs; the done
+        // signal stays pending, so explicit statements keep waiting
+        // for the eventual publish exactly as they wait for a build.
+        if job.handle.auto_seal_hold(job.date) {
+            let again = Job {
+                handle: Arc::clone(&job.handle),
+                table: job.table.clone(),
+                root: job.root.clone(),
+                date: job.date,
+                schema: job.schema.clone(),
+                fence: job.fence.clone(),
+                expected_desc: job.expected_desc,
+                attempts: job.attempts,
+                explicit: job.explicit,
+                done: Arc::clone(&job.done),
+                record_seq: job.record_seq,
+            };
+            let txc = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = txc.send(again);
+            });
+            return;
+        }
+        pause(1);
+        #[cfg(any(test, feature = "fault-inject"))]
+        if FAIL_BUILD.swap(false, Ordering::SeqCst) {
+            stats_add(|s| s.retries += 1);
+            job.attempts += 1;
+            if !job.explicit && job.attempts < 5 {
+                std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                continue;
+            }
+            mark_done(
+                &job.done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "injected background vacuum build failure".into(),
+                )),
+                None,
+            );
+            return;
+        }
+        // Nothing to reclaim (standalone sweep races / idempotent replay).
+        // A live UPDATE overlay is work even with zero tombstones: the
+        // rewrite bakes it (UPDATE design §4.5).
+        if fence_vacuum(&job.fence) == 0 && job.fence.updated.is_none() {
+            mark_done(&job.done, None, None);
+            return;
+        }
+        let t0 = Instant::now();
+        let built = crate::vacuum::build_vacuum_generation(
+            &job.root,
+            &job.schema,
+            job.fence.clone(),
+            job.explicit,
+        );
+        stats_add(|s| s.last_build_ms = t0.elapsed().as_millis() as u64);
+        let mut built = match built {
+            Ok(b) => b,
+            Err(e) => {
+                stats_add(|s| s.retries += 1);
+                let msg = err_tuple(&e);
+                job.attempts += 1;
+                if !job.explicit && job.attempts < 5 {
+                    std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                    continue;
+                }
+                mark_done(&job.done, Some(msg), None);
+                return;
+            }
+        };
+        built.expected_desc = job.expected_desc;
+        stats_add(|s| s.builds += 1);
+        pause(2);
+        let tmp_dir = built.tmp_dir.clone();
+        let decoded_dir = built.decoded_dir.clone();
+        match publish(job, built) {
+            Ok(outcome) => {
+                if outcome.deleted_removed > 0 || job.fence.updated.is_some() {
+                    // This publish is durable: release its clamp
+                    // before checkpointing so the seal watermark
+                    // advances past this record.
+                    crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
+                    crate::bg_seal::checkpoint_after_vacuum(&job.root);
+                }
+                stats_add(|s| {
+                    s.publishes += 1;
+                    s.last_publish_ms = outcome.elapsed_ms;
+                });
+                mark_done(&job.done, None, Some(outcome));
+                return;
+            }
+            Err(PublishError::Fence) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                if let Some(d) = &decoded_dir {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                stats_add(|s| s.rebuilds += 1);
+                job.attempts += 1;
+                // Replicated jobs: a persistent expected-desc mismatch
+                // is divergence, not a transient fence — surface it
+                // instead of rebuilding forever.
+                if job.expected_desc.is_some() && job.attempts >= 3 {
+                    mark_done(
+                        &job.done,
+                        Some((
+                            std::io::ErrorKind::Other,
+                            "background vacuum: published descriptor diverges from log expectation"
+                                .into(),
+                        )),
+                        None,
+                    );
+                    return;
+                }
+                if refresh_fence(job)
+                    && (fence_vacuum(&job.fence) > 0 || job.fence.updated.is_some())
+                {
+                    continue;
+                }
+                mark_done(&job.done, None, None);
+                return;
+            }
+            Err(PublishError::Io(kind, msg)) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                if let Some(d) = &decoded_dir {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                stats_add(|s| s.retries += 1);
+                job.attempts += 1;
+                if !job.explicit && job.attempts < 5 && refresh_fence(job) {
+                    std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                    continue;
+                }
+                mark_done(&job.done, Some((kind, msg)), None);
+                return;
+            }
+        }
+    }
+}
+
+enum PublishError {
+    Fence,
+    Io(std::io::ErrorKind, String),
+}
+
+fn publish(
+    job: &Job,
+    mut built: crate::vacuum::BuiltVacuum,
+) -> std::result::Result<VacuumOutcome, PublishError> {
+    pause(3);
+    if target_retired(job) {
+        return Err(PublishError::Fence);
+    }
+    let table = &job.table;
+    // Bulk late-tail merge outside every guard (raw/open only).
+    if !built.compressed {
+        if let Ok(current) =
+            crate::vacuum::vacuum_fence_of(&job.root, &job.schema, job.fence.schema_version)
+        {
+            if crate::vacuum::same_state(&job.fence, &current) && current.rows > job.fence.rows {
+                crate::cluster::merge_tail_into(
+                    &built.read_dir,
+                    &built.tmp_dir,
+                    &job.schema,
+                    job.fence.rows,
+                    current.rows,
+                )
+                .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;
+                built.tail_merged_to = current.rows;
+            }
+        }
+    }
+    let mut outcome = {
+        let _commit = job.handle.commit_guard();
+        let _seal_pub = crate::cluster::seal_publish_guard();
+        let _pub_gate = job.handle.publish_write_guard();
+        let outcome = table.with_writers_for_seal(job.date, || {
+            if target_retired(job) {
+                return Err(PublishError::Fence);
+            }
+            // Publish-time COPY hold recheck (see the pre-build
+            // defer in process_job): a chunk that landed during
+            // the build holds the partition; aborting here drops
+            // the built generation and the fence-refresh loop
+            // rebuilds once the tx resolves — never flip under an
+            // open in-place tail.
+            if job.handle.auto_seal_hold(job.date) {
+                return Err(PublishError::Fence);
+            }
+            let current =
+                crate::vacuum::vacuum_fence_of(&job.root, &job.schema, job.fence.schema_version)
+                    .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;
+            if !crate::vacuum::same_state(&job.fence, &current) {
+                return Err(PublishError::Fence);
+            }
+            if current.rows < built.tail_merged_to {
+                return Err(PublishError::Fence);
+            }
+            crate::vacuum::publish_built_vacuum(&job.root, &job.schema, built, job.explicit)
+                .map_err(|e| match e {
+                    Error::SchemaChanged(_) => PublishError::Fence,
+                    other => PublishError::Io(err_tuple(&other).0, format!("{other}")),
+                })
+        });
+        let outcome = outcome?;
+        {
+            let handle = &job.handle;
+            handle.invalidate_date_bg(job.date);
+            if let Some(deleted) = &job.fence.deleted {
+                let below = deleted.deleted_below(job.fence.rows);
+                if below > 0 {
+                    if let Ok(current_visible) = handle.row_count_for_date_gated(job.date) {
+                        handle.set_visible_count_gated(
+                            job.date,
+                            current_visible.saturating_sub(below),
+                        );
+                    }
+                }
+            }
+        }
+        outcome
+    };
+    // Publish guards released above: the deferred superseded
+    // unlink sweep (old generation + decoded mirror) runs here,
+    // never under the writers guard INSERTs queue behind.
+    crate::vacuum::run_superseded_cleanup(&outcome.superseded_cleanup);
+    outcome.superseded_cleanup.clear();
+    Ok(outcome)
+}
+
+fn stats_add(f: impl FnOnce(&mut BgVacuumStats)) {
+    let mut state = coord().state.lock().expect("bg-vacuum state");
+    f(&mut state.stats);
+}

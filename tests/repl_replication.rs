@@ -639,6 +639,9 @@ async fn seal_replicates_byte_identical() {
             .wait_for_seq(seq, Duration::from_secs(20)),
         "replica did not apply seal seq {seq}"
     );
+    // Applying the seal record only schedules the rewrite (see
+    // docs/BG_SEAL.md): wait for the replica to publish it.
+    esuyo_tsdb::bg_seal::wait_all_settled(pair._rdir.path());
     assert_eq!(count(&pair.replica, "trades"), 4);
     // Seal apply schedules the background build and `applied_seq`
     // advances at schedule time; the leader's explicit SEAL waited

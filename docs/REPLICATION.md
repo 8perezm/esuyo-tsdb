@@ -48,7 +48,11 @@ Manual failover:
 - `promote` — bump the persisted term, write a `TermStart` record and
   become `Leader` (the follower loop pauses while leader). Promotion
   always bumps the term, so records the new leader writes afterwards
-  carry a term no divergent ex-leader record can share.
+  carry a term no divergent ex-leader record can share. If this
+  node's own records show a known replica acked ahead of it, the
+  result carries a `WARNING` (see "Manual failover durability"
+  below) — promotion still proceeds, as the final call is the
+  operator's.
 - `demote <leader-addr>` — become `Replica`, persist the leader
   address, and start following it (the follower loop re-resolves the
   persisted leader address every round, so this also works on a node
@@ -357,6 +361,74 @@ after applying each `Entries` frame. Together these removed the old
   locally applied (at-least-once semantics; retrying is safe because
   apply is positional/idempotent).
 
+### Manual failover durability
+
+Manual mode has no quorum election: `promote` is a purely local
+operator action. What an acknowledged write guarantees depends on the
+ack mode and on which nodes are alive at promotion time:
+
+- `--ack-mode local`: acked = on the old leader only. Killing the
+  leader before any replica streams the record loses it. Nothing can
+  recover it.
+- `--ack-mode replicas=1` on a 3-node cluster: an acked write exists
+  on the leader **and at least one replica** (whichever acked first).
+  It survives any *single* failure, provided the operator promotes a
+  replica that actually holds it — in practice the candidate with the
+  highest *settled* `applied_seq` (wait until a restarted candidate
+  has finished WAL replay and answered status successfully; a node
+  still replaying reports no status, never a stable seq). One trap:
+  the per-replica `acked_seq` values in `admin status` are in-memory
+  and reset at every promotion, so a leader's *current-term* ack
+  watermark can understate the acked suffix from earlier terms
+  (acks this same node gave as a follower before being promoted).
+  `admin status` therefore also reports `client_acked_floor`: the
+  persisted, cross-term, monotonic floor of seqs that may have been
+  acked to clients. Read it from the dead leader *before* killing
+  it — it, not the per-term watermark, bounds what a promotion may
+  truncate.
+- It does **not** survive the leader *and* the acking replica being
+  unavailable at promotion time (two failures). The surviving replica
+  legitimately never received those records; promoting it makes its
+  shorter log authoritative and the acked suffix is truncated away
+  when the other nodes rejoin (snapshot resync / divergence fences
+  above). No software on the surviving nodes can prevent this — the
+  records exist only on the two dead nodes, and the operator (or
+  harness) chose to promote without them.
+
+Operator rules for lossless manual failover with `replicas=1`:
+
+1. Before promoting, bring every replica up and let each finish
+   startup replay and catch up streaming; read `applied_seq` from
+   `admin status` only from nodes that answer successfully.
+2. Promote the candidate with the maximum settled `applied_seq`
+   **among candidates synced to the dead leader's history** —
+   same `term` in `admin status` and `needs_snapshot=false`. A
+   candidate still holding (or resyncing from) a previous
+   leader's diverged history can report a higher `applied_seq`
+   than every synced peer while measuring a different log;
+   promoting it truncates the dead leader's acked writes whose
+   records occupy the same seqs in that history. The candidate
+   must also satisfy `applied_seq >= client_acked_floor` read
+   from the dead leader before it died: a replica still catching
+   up freezes at its replay position when the leader dies, which
+   looks "settled" but is below the acked suffix. If *no*
+   candidate reaches the floor, do not promote any of them —
+   restart the old leader (it still holds the full history and
+   resumes) and let the laggards catch up from it. Promoting
+   below the floor loses acked writes by design (see above).
+3. Treat the promote-time `WARNING` (a known replica's `acked_seq`
+   ahead of this node's `applied_seq`) as data-loss imminent: wait
+   for that replica instead, or accept the loss explicitly.
+4. After promotion, old leaders/replicas with longer logs rejoin by
+   snapshot resync and lose their divergent tail (preserved under
+   `<root>.diverged-<timestamp>`); verify convergence before sending
+   traffic that depends on pre-failover acked writes.
+
+For failover that survives any single-node loss without operator
+timing sensitivity, use Raft mode: committed entries are on a quorum
+and election picks a candidate whose log contains every committed
+entry by construction.
+
 ## Snapshots
 
 `create_snapshot` writes `snapshot.manifest` plus a copy of the data
@@ -384,6 +456,9 @@ file <crc32c as 8 hex digits> <len> <slash-separated relative path>
 ... (one file line per entry)
 visible <table> <YYYY.MM.DD date> <published rows>
 ... (one per disk partition)
+table <name> <table_id> <schema_version> <cluster column or -> <hex of .schema text>
+... (one per live disk table, including tables with no partition
+files yet — file rediscovery alone cannot find those at install)
 open_tx <txid> <table> <schema_version> <first_seq> <next_chunk_seq>
 open_tx_part <txid> <date> <placement tag> <start_row> <rows_so_far>
 ... (one open_tx header per still-open transaction, its parts follow)

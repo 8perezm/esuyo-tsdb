@@ -1,0 +1,166 @@
+//! Concurrency contract for UPDATE (UPDATE design §5): INSERT/COPY flow
+//! during a paused UPDATE scan (rows appended past the snapshot are
+//! untouched and absent from RETURNING), while UPDATE-vs-UPDATE and
+//! UPDATE-vs-DELETE serialise on the per-table delete guard (no lost
+//! updates). Uses the deterministic post-snapshot pause hook.
+
+#![cfg(feature = "fault-inject")]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use esuyo_tsdb::{
+    arm_update_pause_for, release_update_pause, update_pause_reached, Engine, QueryResult,
+    ResultSet,
+};
+
+fn rows(e: &Engine, sql: &str) -> ResultSet {
+    match e.execute(sql).expect(sql) {
+        QueryResult::Rows(rs) => rs,
+        other => panic!("{sql}: expected rows, got {other:?}"),
+    }
+}
+
+fn text(rs: &ResultSet) -> Vec<Vec<String>> {
+    rs.to_text_rows()
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|v| v.unwrap_or_else(|| "NULL".to_string()))
+                .collect()
+        })
+        .collect()
+}
+
+fn text_of(e: &Engine, sql: &str) -> Vec<Vec<String>> {
+    rows(e, sql)
+        .to_text_rows()
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|v| v.unwrap_or_else(|| "NULL".to_string()))
+                .collect()
+        })
+        .collect()
+}
+
+fn wait_paused(what: &str) {
+    let started = Instant::now();
+    while !update_pause_reached() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{what} pause not reached"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn insert_during_update_scan_is_untouched_and_not_returned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let e = Arc::new(Engine::open(dir.path()).expect("open"));
+    e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+        .expect("create");
+    e.execute(
+        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1), \
+         ('2026-12-11 10:01:00', 'A', 2)",
+    )
+    .expect("insert");
+
+    arm_update_pause_for("t");
+    let updater = {
+        let e = Arc::clone(&e);
+        std::thread::spawn(move || {
+            e.execute("UPDATE t SET n = n + 100 WHERE sym = 'A' RETURNING n")
+                .expect("update")
+        })
+    };
+    wait_paused("update");
+
+    // Snapshot taken (n=1,2); this matching row lands beyond it.
+    let t0 = Instant::now();
+    e.execute("INSERT INTO t VALUES ('2026-12-11 10:02:00', 'A', 3)")
+        .expect("insert during scan");
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "INSERT stalled behind the UPDATE scan"
+    );
+    release_update_pause();
+    let result = updater.join().expect("updater thread");
+    let rs = match result {
+        QueryResult::Rows(rs) => rs,
+        other => panic!("expected RETURNING rows, got {other:?}"),
+    };
+    assert_eq!(
+        text(&rs),
+        vec![vec!["101"], vec!["102"]],
+        "RETURNING names only snapshotted rows, with new values"
+    );
+    assert_eq!(
+        text_of(&e, "SELECT n FROM t ORDER BY ts"),
+        vec![vec!["101"], vec!["102"], vec!["3"]],
+        "the concurrent row survives untouched"
+    );
+}
+
+#[test]
+fn concurrent_updates_serialise_no_lost_update() {
+    let e = Arc::new(Engine::in_memory());
+    e.execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+        .expect("create");
+    e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+        .expect("insert");
+
+    // U1 (n = n+1) pauses holding the guard; U2 (n = n*10) queues behind it.
+    arm_update_pause_for("t");
+    let u1 = {
+        let e = Arc::clone(&e);
+        std::thread::spawn(move || e.execute("UPDATE t SET n = n + 1").expect("u1"))
+    };
+    wait_paused("u1");
+    let u2 = {
+        let e = Arc::clone(&e);
+        std::thread::spawn(move || e.execute("UPDATE t SET n = n * 10").expect("u2"))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    release_update_pause();
+    u1.join().expect("u1 thread");
+    u2.join().expect("u2 thread");
+
+    // Serial order U1 then U2: (1+1)*10 = 20. U2-first would give 11.
+    assert_eq!(text_of(&e, "SELECT n FROM t"), vec![vec!["20"]]);
+}
+
+#[test]
+fn concurrent_delete_sees_fully_applied_update() {
+    let e = Arc::new(Engine::in_memory());
+    e.execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+        .expect("create");
+    e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+        .expect("insert");
+
+    arm_update_pause_for("t");
+    let updater = {
+        let e = Arc::clone(&e);
+        std::thread::spawn(move || {
+            e.execute("UPDATE t SET n = 100 WHERE n = 1")
+                .expect("update")
+        })
+    };
+    wait_paused("update");
+    let deleter = {
+        let e = Arc::clone(&e);
+        std::thread::spawn(move || e.execute("DELETE FROM t WHERE n = 100").expect("delete"))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    release_update_pause();
+    updater.join().expect("updater thread");
+    let del = deleter.join().expect("deleter thread");
+    match del {
+        QueryResult::Command { tag, rows_affected } => {
+            assert_eq!((tag.as_str(), rows_affected), ("DELETE", 1))
+        }
+        other => panic!("unexpected delete result {other:?}"),
+    }
+    assert_eq!(text_of(&e, "SELECT n FROM t"), Vec::<Vec<String>>::new());
+}

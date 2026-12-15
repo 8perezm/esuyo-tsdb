@@ -289,6 +289,10 @@ fn kill_restart_replays_create_or_replace_with_stale_persisted_applied() {
 
 #[test]
 fn torn_seal_publish_replay_heals_layout_without_new_generation() {
+    // Serialize with the checkpoint test below: it arms the global
+    // bg-seal pause hooks, and a publish landing in its pause
+    // window would stall this test's seal on the single worker.
+    let _g = tx_lock();
     // A seal publish flips CURRENT to the new generation before
     // writing `.layout`; a kill in between leaves gen-000002 live
     // under epoch 1's descriptor. The epoch fence alone reads that
@@ -372,12 +376,46 @@ fn torn_seal_publish_replay_heals_layout_without_new_generation() {
     assert_eq!(count(&engine, "trades"), 4);
 
     // Simulate the kill landing after the CURRENT flip to gen-000002
-    // but before the `.layout` epoch-2 write.
-    let layout_text = std::fs::read_to_string(part.join(".layout")).expect(".layout");
+    // but before the `.layout` epoch-2 write. The real publish also
+    // invalidates `.attrs` BEFORE the flip (cluster line dropped,
+    // `sorted ts` forced 0 — see `publish_sealed` in cluster.rs), so
+    // the torn state has neither; a heal that re-derives the
+    // descriptor from `.attrs` (as `derive_layout_desc` does) reads
+    // a zero descriptor here and must not persist it.
+    let healthy_layout = std::fs::read_to_string(part.join(".layout")).expect(".layout");
+    let healthy_fields: Vec<&str> = healthy_layout.split_whitespace().collect();
+    assert_eq!(healthy_fields[2], "4", "body_rows in healthy .layout");
+    assert_ne!(healthy_fields[3], "00000000", "parted_crc healthy");
+    assert_ne!(healthy_fields[4], "00000000", "body_crc healthy");
+    let healthy_attrs = std::fs::read_to_string(part.join(".attrs")).expect(".attrs");
+    assert!(
+        healthy_attrs.contains("cluster sym"),
+        "healthy .attrs names the cluster column: {healthy_attrs:?}"
+    );
+    let layout_text = healthy_layout.clone();
     let mut fields: Vec<&str> = layout_text.split_whitespace().collect();
     fields[1] = "1";
     std::fs::write(part.join(".layout"), format!("{}\n", fields.join(" "))).expect("tear layout");
+    let torn_attrs: String = healthy_attrs
+        .lines()
+        .filter(|l| !l.starts_with("cluster "))
+        .map(|l| {
+            if l.starts_with("sorted ts ") {
+                "sorted ts 0".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(part.join(".attrs"), format!("{torn_attrs}\n")).expect("tear attrs");
     assert_eq!(layout_epoch(&part), "1");
+    assert!(
+        !std::fs::read_to_string(part.join(".attrs"))
+            .expect(".attrs torn")
+            .contains("cluster sym"),
+        "torn .attrs must lack the cluster line"
+    );
 
     // Replay/duplicate delivery of the same seal record: heal the
     // layout, do NOT publish a gen-000003.
@@ -395,7 +433,380 @@ fn torn_seal_publish_replay_heals_layout_without_new_generation() {
         "replay must not create a third generation"
     );
     assert_eq!(layout_epoch(&part), "2", "heal completes the .layout write");
+    // The healed descriptor must be the peers' descriptor, not a
+    // zeroed epoch-only line: every field restored from the live
+    // generation, byte-identical to the healthy pre-tear line. And
+    // the interrupted publish's `.attrs` rewrite must be completed
+    // too (cluster line restored).
+    let healed_layout = std::fs::read_to_string(part.join(".layout")).expect(".layout healed");
+    assert_eq!(
+        healed_layout, healthy_layout,
+        "heal must reproduce the healthy descriptor exactly"
+    );
+    let healed_fields: Vec<&str> = healed_layout.split_whitespace().collect();
+    assert_ne!(healed_fields[2], "0", "healed body_rows must be real");
+    assert_ne!(
+        healed_fields[3], "00000000",
+        "healed parted_crc must be real"
+    );
+    assert_ne!(healed_fields[4], "00000000", "healed body_crc must be real");
+    let healed_attrs = std::fs::read_to_string(part.join(".attrs")).expect(".attrs healed");
+    assert!(
+        healed_attrs.contains("cluster sym"),
+        "heal must restore the .attrs cluster line: {healed_attrs:?}"
+    );
     assert_eq!(count(&engine, "trades"), 4);
+}
+
+#[test]
+fn seal_publishes_previous_generation_when_gen_number_is_epoch_plus_one() {
+    // Regression (manual-chaos gen-000001-vs-gen-000002): the torn-
+    // publish heal must never fire on the PREVIOUS complete
+    // generation. When a COPY created the partition, generation
+    // numbering runs one ahead of layout epochs (live gen-000002
+    // at epoch 1), so the bare `gen == epoch + 1` heuristic
+    // mistook the still-unpublished source generation for a torn
+    // new generation whenever this seal's target rows equalled
+    // its body size (nothing appended between seals) — healing
+    // epoch 2 in place on gen-000002 and suppressing the real
+    // publish every peer executed. The hand-copied gen-000002
+    // below reproduces that numbering offset deterministically.
+    let _g = tx_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, _state) = repl_engine(dir.path(), Role::Replica, "r-offset-gen");
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: Some("sym".to_string()),
+        },
+    );
+    engine.apply_log_record(&create).expect("create clustered");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]);
+    let part = dir.path().join("2026.12.11").join("trades");
+    let seal1 = LogRecord::new(
+        3,
+        1,
+        RecordKind::SealPartition {
+            table: "trades".to_string(),
+            date: d11(),
+            target_rows: Some(2),
+            expected_epoch: Some(1),
+        },
+    );
+    engine.apply_log_record(&seal1).expect("seal 1");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_for_seal(
+            part.as_path(),
+            d11(),
+            std::time::Duration::from_secs(10)
+        ),
+        "seal 1 never published"
+    );
+    assert_eq!(
+        std::fs::read_to_string(part.join("CURRENT"))
+            .expect("current")
+            .trim(),
+        "gen-000001"
+    );
+
+    // Hand-flip CURRENT to a byte copy of gen-000001 named
+    // gen-000002 (the COPY-created numbering offset): live
+    // generation 2 at layout epoch 1, descriptor describing it
+    // exactly, body_rows equal to the next seal's target.
+    let gen2 = part.join("gen-000002");
+    std::fs::create_dir_all(&gen2).expect("gen2 dir");
+    for entry in std::fs::read_dir(part.join("gen-000001")).expect("read gen1") {
+        let entry = entry.expect("gen1 entry");
+        std::fs::copy(entry.path(), gen2.join(entry.file_name())).expect("copy gen file");
+    }
+    std::fs::write(part.join("CURRENT"), "gen-000002\n").expect("flip to gen2 copy");
+
+    // Seal again with NO intervening writes: target rows == the
+    // live body's rows. This must PUBLISH gen-000003 at epoch 2,
+    // exactly as a peer without the offset numbering does —
+    // never heal in place on gen-000002.
+    let seal2 = LogRecord::new(
+        4,
+        1,
+        RecordKind::SealPartition {
+            table: "trades".to_string(),
+            date: d11(),
+            target_rows: Some(2),
+            expected_epoch: Some(2),
+        },
+    );
+    engine.apply_log_record(&seal2).expect("seal 2");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_for_seal(
+            part.as_path(),
+            d11(),
+            std::time::Duration::from_secs(10)
+        ),
+        "seal 2 never published"
+    );
+    assert_eq!(
+        std::fs::read_to_string(part.join("CURRENT"))
+            .expect("current")
+            .trim(),
+        "gen-000003",
+        "previous generation must not be healed in place"
+    );
+    assert!(part.join("gen-000003").is_dir(), "seal 2 publish lands");
+    let layout = std::fs::read_to_string(part.join(".layout")).expect(".layout");
+    let fields: Vec<&str> = layout.split_whitespace().collect();
+    assert_eq!(fields[1], "2", "epoch 2 publish: {layout}");
+    assert_eq!(fields[2], "2", "body_rows: {layout}");
+    assert_ne!(fields[3], "00000000", "parted_crc real: {layout}");
+    assert_ne!(fields[4], "00000000", "body_crc real: {layout}");
+    assert_eq!(count(&engine, "trades"), 2);
+}
+
+fn persisted_seqs(dir: &std::path::Path) -> (u64, u64) {
+    // (synced_seq, seal_synced_seq) from `.repl_state`; a missing
+    // seal floor (pre-dual-watermark files) reads as the synced
+    // watermark, matching the loader's legacy fallback.
+    let text = std::fs::read_to_string(dir.join(".repl_state")).expect(".repl_state");
+    let get = |k: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.trim().parse().ok())
+    };
+    let synced = get("synced_seq=").unwrap_or(0);
+    (synced, get("seal_synced_seq=").unwrap_or(synced))
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn replay_end_checkpoint_does_not_synced_past_queued_seal_record() {
+    // A SealPartition apply only SCHEDULES its rewrite. The
+    // startup-replay-end checkpoint (and, likewise,
+    // `checkpoint_after_vacuum` after an unrelated publish) persist
+    // `synced_seq = applied_seq` without waiting for queued seals.
+    // If the process dies after that checkpoint and before the
+    // queued seal publishes, a single-watermark replay floor skips
+    // the seal record forever: this node keeps the partition
+    // unsealed while peers seal it. The data watermark may jump
+    // (pre-vacuum appends must stay covered), but the seal
+    // watermark must never pass an unpublished seal record's seq —
+    // a later restart must re-apply that record.
+    //
+    // The records are WAL-appended (not applied) and replayed by an
+    // engine reopen, with the bg-seal worker frozen just before
+    // publishing: the SQL VACUUM route cannot be used here because
+    // non-insert apply waits for all seals to settle first.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let seal_seq;
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "r-lost-seal");
+        engine
+            .execute("CREATE TABLE tb (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create tb");
+        engine
+            .execute(
+                "INSERT INTO tb VALUES \
+                 ('2026-12-11 10:00:00', 'AAPL', 1.0), ('2026-12-11 10:00:01', 'MSFT', 2.0)",
+            )
+            .expect("insert tb");
+        let wal = state.wal().expect("wal");
+        let seal = wal
+            .append(
+                RecordKind::SealPartition {
+                    table: "tb".to_string(),
+                    date: d11(),
+                    target_rows: Some(2),
+                    expected_epoch: Some(1),
+                },
+                1,
+            )
+            .expect("append seal record");
+        seal_seq = seal.seq;
+        wal.append(
+            RecordKind::Append {
+                table: "tb".to_string(),
+                date: d11(),
+                start_row: 2,
+                columns: vec![
+                    ColumnData::Timestamp(vec![ts(2), ts(3)]),
+                    ColumnData::SymbolStr(vec![Some("NVDA".to_string()), Some("AAPL".to_string())]),
+                    ColumnData::Float(vec![3.0, 4.0]),
+                ],
+            },
+            1,
+        )
+        .expect("append tail record");
+        // Engine + state drop here: the reopen below is the restart.
+    }
+
+    // Freeze the bg-seal worker just before publishing tb's seal,
+    // then reopen: open auto-replays the WAL, applying (scheduling)
+    // the seal and landing the tail appends behind it.
+    let _g = tx_lock();
+    esuyo_tsdb::bg_seal::set_pause(3);
+    let (engine, _state) = repl_engine(&root, Role::Leader, "r-lost-seal");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_pause(3, std::time::Duration::from_secs(10)),
+        "bg-seal worker never reached the pre-publish pause"
+    );
+    let tb_part = root.join("2026.12.11").join("tb");
+    assert!(
+        !tb_part.join("gen-000001").exists(),
+        "tb seal must still be unpublished at the pause"
+    );
+    // The replay-end checkpoint is durable by now (it ran during
+    // open). The DATA watermark may cover the seal record (the
+    // appends before/after it are on disk and must not replay);
+    // the SEAL watermark must not, or a kill here loses the seal.
+    let (synced, seal_synced) = persisted_seqs(&root);
+    assert!(
+        synced >= seal_seq,
+        "data watermark {synced} should cover the replayed log through the tail append"
+    );
+    assert!(
+        seal_synced < seal_seq,
+        "seal watermark {seal_synced} must stay below queued seal seq {seal_seq}"
+    );
+
+    esuyo_tsdb::bg_seal::release_pause();
+    assert!(
+        esuyo_tsdb::bg_seal::wait_for_seal(&tb_part, d11(), std::time::Duration::from_secs(10)),
+        "tb seal never published after release"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tb_part.join("CURRENT"))
+            .expect("current")
+            .trim(),
+        "gen-000001"
+    );
+    assert_eq!(count(&engine, "tb"), 4);
+}
+
+#[test]
+fn lost_seal_then_delete_fences_loudly_not_silently() {
+    // Companion to the checkpoint test: IF a node somehow misses a
+    // seal (its partition stays unsealed under epoch 0 while peers
+    // sealed epoch 1), the next DeleteCommit — whose tombstone
+    // positions were computed against the sealed layout — must
+    // fence loudly (layout mismatch → snapshot resync), never
+    // apply bits against the wrong physical order.
+    // (tx_lock: the leader's SEAL publishes on the global bg-seal
+    // worker the checkpoint test pauses.)
+    let _g = tx_lock();
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-lost-seal");
+    leader
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    leader
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAPL', 1.0), \
+             ('2026-12-11 10:00:01', 'MSFT', 2.0), \
+             ('2026-12-11 10:00:02', 'AAPL', 3.0)",
+        )
+        .expect("insert");
+    leader
+        .execute("SEAL TABLE trades FOR DATE '2026-12-11'")
+        .expect("seal");
+    leader
+        .execute("DELETE FROM trades WHERE sym = 'MSFT'")
+        .expect("delete sealed row");
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 10_000).expect("read leader wal");
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.kind, RecordKind::SealPartition { .. })),
+        "leader WAL must carry the seal record"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.kind, RecordKind::DeleteCommit { .. })),
+        "leader WAL must carry the delete record"
+    );
+
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "replica-lost-seal");
+    for rec in &records {
+        if matches!(rec.kind, RecordKind::SealPartition { .. }) {
+            continue; // simulate the lost seal
+        }
+        let res = replica.apply_log_record(rec);
+        if matches!(rec.kind, RecordKind::DeleteCommit { .. }) {
+            assert!(
+                res.is_err(),
+                "DeleteCommit against an unsealed layout must fence, not silently apply"
+            );
+        } else {
+            res.expect("pre-delete records apply");
+        }
+    }
+    assert!(
+        rstate.needs_snapshot(),
+        "layout fence must durably mark the replica for snapshot resync"
+    );
+}
+
+#[test]
+fn snapshot_install_registers_empty_renamed_table_for_later_alter() {
+    // The chaos DDL pattern: CREATE, RENAME, ALTER, DROP with no
+    // INSERT anywhere. The table lives only in the catalog — no
+    // partition `.schema` exists on any node — so a snapshot's
+    // files alone cannot rediscover it at install. Pre-fix the
+    // installing follower lost the handle, and the next ALTER
+    // record fail-stopped it permanently (`ALTER_TABLE for unknown
+    // table "ddl_1_127_r": no CREATE in this node's log`, Raft
+    // soak node2). The manifest now carries the catalog; install
+    // must register the handle (writing no files) so the ALTER
+    // applies.
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    let lbase = tempfile::tempdir().expect("leader base");
+    let (leader, lstate) = repl_engine(lbase.path(), Role::Leader, "leader-empty-ddl");
+    leader
+        .execute("CREATE TABLE ddl_x (ts TIMESTAMP, v LONG)")
+        .expect("create");
+    leader
+        .execute("ALTER TABLE ddl_x RENAME TO ddl_x_r")
+        .expect("rename");
+    // Deliberately no INSERT: no `.schema` file exists anywhere.
+    let snap_dir = lbase.path().join("snap");
+    let manifest = create_snapshot(&leader, &lstate, &snap_dir).expect("create snapshot");
+    assert!(
+        manifest.tables.iter().any(|t| t.name == "ddl_x_r"),
+        "manifest catalog must carry the empty renamed table: {:?}",
+        manifest.tables
+    );
+    assert_eq!(manifest.seq, lstate.applied_seq());
+
+    // The ALTER lands after the snapshot point.
+    leader
+        .execute("ALTER TABLE ddl_x_r ADD COLUMN extra SYMBOL")
+        .expect("alter");
+    let alter_seq = lstate.applied_seq();
+    let alter_rec = lstate
+        .wal()
+        .expect("wal")
+        .read_at(alter_seq)
+        .expect("read alter")
+        .expect("alter record present");
+    assert!(manifest.seq < alter_rec.seq);
+
+    let rbase = tempfile::tempdir().expect("replica base");
+    let (replica, rstate) = repl_engine(rbase.path(), Role::Replica, "replica-empty-ddl");
+    install_snapshot(&replica, &rstate, &snap_dir, &manifest, false).expect("install snapshot");
+    // The empty table exists in the catalog (count works, no files).
+    assert_eq!(count(&replica, "ddl_x_r"), 0);
+    // And the post-snapshot ALTER applies instead of LogGap.
+    replica.apply_log_record(&alter_rec).expect("apply alter");
+    match replica.execute("SELECT extra FROM ddl_x_r") {
+        Ok(QueryResult::Rows(rs)) => assert_eq!(rs.to_text_rows().len(), 0),
+        other => panic!("expected empty rows with new column, got {other:?}"),
+    }
+    assert_eq!(count(&replica, "ddl_x_r"), 0);
 }
 
 #[test]
@@ -975,6 +1386,82 @@ fn tx_abort_truncates_tail_and_releases() {
         .expect("ts file")
         .len();
     assert_eq!(ts_len, 16, "in-place tail physically truncated on abort");
+}
+
+/// Restart-replay regression (COMPRESS auto-close): a segment COPY
+/// chunk re-landedahead of its abort record — against final on-disk
+/// state where the partition was closed (and possibly compressed)
+/// after the abort — must apply (staging only), the abort must
+/// discard it, and an eventual commit onto the closed partition must
+/// discard the whole tx with a PartitionClosed outcome, never wedge
+/// replay with a PartitionClosed error.
+#[test]
+fn tx_segment_chunk_replay_onto_closed_partition_applies_and_discards() {
+    let _g = tx_lock();
+    let (_dir, engine, _state, _root) = tx_engine("tx-seg-closed-replay");
+    seed_append(&engine, 2, &[(ts(0), "AAPL", 1.0), (ts(1), "MSFT", 2.0)]);
+    assert_eq!(count(&engine, "trades"), 2);
+
+    // Final on-disk state at restart: the partition is closed.
+    engine
+        .apply_log_record(&LogRecord::new(
+            3,
+            1,
+            RecordKind::ClosePartition {
+                table: "trades".to_string(),
+                date: d11(),
+            },
+        ))
+        .expect("close");
+
+    // Replayed segment chunk lands staging only — no error.
+    engine.apply_log_record(&tx_begin(4, 103)).expect("begin");
+    engine
+        .apply_log_record(&tx_chunk(
+            5,
+            103,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::Segment,
+                0,
+                &[
+                    (ts(2), "NVDA", 3.0),
+                    (ts(3), "NVDA", 4.0),
+                    (ts(4), "NVDA", 5.0),
+                ],
+            )],
+        ))
+        .expect("segment chunk onto closed partition must apply");
+    assert_eq!(count(&engine, "trades"), 2, "staging stays invisible");
+
+    engine.apply_log_record(&tx_abort(6, 103)).expect("abort");
+    assert_eq!(count(&engine, "trades"), 2);
+    assert_eq!(engine.take_tx_outcome(103), Some(TxOutcome::Aborted));
+
+    // A commit onto the closed partition applies as a discard.
+    engine.apply_log_record(&tx_begin(7, 104)).expect("begin2");
+    engine
+        .apply_log_record(&tx_chunk(
+            8,
+            104,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::Segment,
+                0,
+                &[(ts(5), "NVDA", 6.0)],
+            )],
+        ))
+        .expect("segment chunk2");
+    engine
+        .apply_log_record(&tx_commit(9, 104, &[(d11(), TxPlacement::Segment, 2, 1)]))
+        .expect("commit onto closed applies as discard");
+    assert_eq!(count(&engine, "trades"), 2, "discarded rows never land");
+    assert_eq!(
+        engine.take_tx_outcome(104),
+        Some(TxOutcome::PartitionClosed(d11()))
+    );
 }
 
 #[test]

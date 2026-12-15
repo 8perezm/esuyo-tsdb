@@ -1,10 +1,11 @@
 //! Harness helper for `scripts/combo_chaos.py`.
 //!
-//! `COMPRESS TABLE` deliberately refuses an open partition: only the
-//! library API `Table::close_partition` writes the durable `.closed`
-//! marker, and there is no `CLOSE PARTITION` SQL statement.  This
-//! example builds a small deterministic, already-closed data directory
-//! for the compression leg of the combined chaos/soak harness.  It is
+//! SQL `COMPRESS TABLE` auto-closes older-than-newest open partitions
+//! but refuses/skips the newest open one (it may still receive rows).
+//! This example builds a small deterministic, already-closed data
+//! directory — every date library-closed via `Table::close_partition`,
+//! including the newest — for the compression leg of the combined
+//! chaos/soak harness, whose compressor picks dates at random.  It is
 //! run with the server stopped (or on a fresh dir before the server
 //! starts), never concurrently with a live engine on the same dir.
 //!

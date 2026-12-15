@@ -31,7 +31,8 @@ use crate::error::{Error, Result};
 use crate::partition::{
     cleanup_partition_generations, cleanup_tx_staging, recover_copy_journals,
     recover_delete_journals, recover_deleted_pointers, recover_partition_dir,
-    recover_partition_dir_deferred_cleanup, RecoveryReport,
+    recover_partition_dir_deferred_cleanup, recover_update_journals, recover_updated_pointers,
+    RecoveryReport,
 };
 use crate::symbol::SymbolDictionary;
 use crate::table::Table;
@@ -935,6 +936,10 @@ impl Database {
         // short committed bitmap is a hard open error, like COPY's);
         // torn/commit-less journals are discarded.
         recover_delete_journals(&self.root)?;
+        // UPDATE design §6: standalone UPDATE journals roll forward
+        // after DELETE journals (patch files were fsynced before the
+        // marker, so a committed journal's flips are idempotent).
+        recover_update_journals(&self.root)?;
         // Now that journal roll-forward has had its chance to flip
         // renamed generations, superseded-generation cleanup runs.
         // The schema (when readable) enables F-10 adoption of a
@@ -956,6 +961,14 @@ impl Database {
         for root in &partition_roots {
             if let Ok(schema) = read_schema_file(&root.join(".schema")) {
                 recover_deleted_pointers(root, &schema)?;
+            }
+        }
+        // UPDATE overlay pointer validation + inert/orphan GC (same
+        // post-cleanup pass; a live-but-corrupt pointer is a hard
+        // open error, exactly like tombstones).
+        for root in &partition_roots {
+            if let Ok(schema) = read_schema_file(&root.join(".schema")) {
+                recover_updated_pointers(root, &schema)?;
             }
         }
         // Design §2.4 step 5 (standalone form): orphan tx staging

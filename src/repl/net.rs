@@ -30,7 +30,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::log::decode_frame_bytes;
+use super::log::{decode_frame_bytes, encode_frame_bytes};
 use super::snapshot::{create_snapshot, SnapshotManifest, SnapshotReceiver};
 use super::state::{ReplState, Role};
 use crate::error::{Error, Result};
@@ -523,12 +523,42 @@ fn parse_snapshot_manifest(body: &[u8]) -> Result<SnapshotManifest> {
             });
         }
     }
+    // Catalog section (absent in older senders: empty then).
+    let mut tables = Vec::new();
+    if r.remaining() > 0 {
+        let tcount = r.u32()? as usize;
+        if tcount > r.remaining() / 16 {
+            return Err(Error::Repl(format!(
+                "snapshot table count {tcount} exceeds frame payload"
+            )));
+        }
+        tables = Vec::with_capacity(tcount);
+        for _ in 0..tcount {
+            let name = r.string()?;
+            let table_id = r.u64()?;
+            let schema_version = r.u64()?;
+            let cluster = r.string()?;
+            let schema_hex = r.string()?;
+            tables.push(super::snapshot::SnapshotTable {
+                name,
+                table_id,
+                schema_version,
+                cluster_by: if cluster.is_empty() {
+                    None
+                } else {
+                    Some(cluster)
+                },
+                schema_hex,
+            });
+        }
+    }
     Ok(SnapshotManifest {
         seq,
         term,
         entries,
         visible,
         open_tx,
+        tables,
     })
 }
 
@@ -971,24 +1001,19 @@ async fn handle_conn(
         // semantics) must never reach a replica. Apply advances wake
         // this loop via the WAL notify (see `apply_log_record_inner`).
         let applied_cap = state.applied_seq();
-        // Ship the stored frame bytes verbatim (one span read per
-        // segment run instead of a per-record open + decode +
-        // re-encode through `read_from`/`encode_frame_bytes`): the
-        // frames on disk are exactly what `append_locked` encoded,
-        // contiguous from `from_seq` while present, and only those
-        // at or below the applied cap may ship (see above).
-        let mut frames = wal
-            .read_range_raw(from_seq, from_seq.saturating_add(127))
-            .unwrap_or_default();
-        let keep = (applied_cap + 1)
-            .saturating_sub(from_seq)
-            .min(frames.len() as u64) as usize;
-        frames.truncate(keep);
-        if !frames.is_empty() {
+        let records: Vec<_> = wal
+            .read_from(from_seq.saturating_sub(1), 128)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.seq <= applied_cap)
+            .collect();
+        if !records.is_empty() {
             let mut payload = Vec::new();
-            w_u32(&mut payload, frames.len() as u32);
-            for bytes in &frames {
-                w_bytes(&mut payload, bytes);
+            w_u32(&mut payload, records.len() as u32);
+            for rec in &records {
+                if let Ok(bytes) = encode_frame_bytes(rec) {
+                    w_bytes(&mut payload, &bytes);
+                }
             }
             if write_secure_frame(&mut write, &mut tx, MSG_ENTRIES, &payload)
                 .await
@@ -996,7 +1021,7 @@ async fn handle_conn(
             {
                 break 'outer;
             }
-            from_seq += frames.len() as u64;
+            from_seq = records.last().map(|r| r.seq + 1).unwrap_or(from_seq);
             // Loop immediately: more records may already be queued, and
             // the follower acks each Entries frame right after applying
             // it (handled in the idle wait below).
@@ -1009,11 +1034,11 @@ async fn handle_conn(
         let notified = notify.notified();
         tokio::pin!(notified);
         let _ = notified.as_mut().enable();
-        if from_seq <= state.applied_seq()
-            && !wal
-                .read_range_raw(from_seq, from_seq)
-                .unwrap_or_default()
-                .is_empty()
+        if wal
+            .read_from(from_seq.saturating_sub(1), 1)
+            .unwrap_or_default()
+            .first()
+            .is_some_and(|r| r.seq <= state.applied_seq())
         {
             continue 'outer;
         }
@@ -1136,6 +1161,16 @@ async fn send_snapshot(
             w_u64(&mut payload, p.rows_so_far);
         }
     }
+    // Catalog section: tables with no partition files (see
+    // `SnapshotManifest::tables`).
+    w_u32(&mut payload, manifest.tables.len() as u32);
+    for t in &manifest.tables {
+        w_str(&mut payload, &t.name);
+        w_u64(&mut payload, t.table_id);
+        w_u64(&mut payload, t.schema_version);
+        w_str(&mut payload, t.cluster_by.as_deref().unwrap_or(""));
+        w_str(&mut payload, &t.schema_hex);
+    }
     if write_secure_frame(write, tx, MSG_SNAPSHOT_MANIFEST, &payload)
         .await
         .is_err()
@@ -1205,10 +1240,42 @@ async fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg:
     }
     match op {
         "status" => state.status_text(),
-        "promote" => match engine.promote() {
-            Ok(term) => format!("promoted term={term}"),
-            Err(e) => format!("error: {e}"),
-        },
+        "promote" => {
+            // Warn (but proceed: manual failover is an operator
+            // decision) when this node's own records prove a peer
+            // is ahead: a replica acked beyond our applied seq
+            // means client-acked writes exist that this node does
+            // not hold, and promoting here truncates them away
+            // when that replica rejoins. See docs/REPLICATION.md
+            // "Manual failover durability".
+            // The cross-term acked floor covers acks this node sent
+            // as a follower in earlier terms (the in-memory replica
+            // map only knows this term as leader).
+            let ahead = Some(
+                state
+                    .max_replica_acked()
+                    .unwrap_or(0)
+                    .max(state.client_acked_floor()),
+            )
+            .filter(|a| *a > 0);
+            let mine = state.applied_seq();
+            match engine.promote() {
+                Ok(term) => {
+                    let mut out = format!("promoted term={term}");
+                    if let Some(ahead) = ahead {
+                        if ahead > mine {
+                            out.push_str(&format!(
+                                " WARNING: known replica acked_seq {ahead} is ahead of this \
+                                 node's applied_seq {mine} at promote time; writes above \
+                                 applied_seq held only by that replica may be lost"
+                            ));
+                        }
+                    }
+                    out
+                }
+                Err(e) => format!("error: {e}"),
+            }
+        }
         "demote" => match engine.demote(if arg.trim().is_empty() {
             None
         } else {
@@ -1509,6 +1576,46 @@ async fn follower_loop(
     }
 }
 
+/// Overlap-divergence check for a leader record at or below our
+/// applied seq (the manual-failover probe record, or a duplicate
+/// delivery): true when the leader's record differs from ours at
+/// the same seq — different term, or (when our WAL record is
+/// readable) a different encoded kind; two branches can share a
+/// term value after independent promotions, so term alone is not
+/// identity. A record at our applied seq that is NOT in our WAL
+/// cannot be verified: snapshot install resets the WAL to the
+/// snapshot base (no record at the base seq) and retention can
+/// compact the applied record away. In manual mode that is
+/// treated as diverged (resync from this leader's snapshot)
+/// rather than streaming its records onto an unverified base —
+/// mixed-history apply corrupts rows silently while ACKs keep
+/// flowing, and acked writes are lost when this node is later
+/// promoted. Raft mode keeps the term-only check when the local
+/// record is unavailable (Raft log matching governs there).
+fn overlap_record_diverged(state: &ReplState, record: &crate::LogRecord) -> bool {
+    let Some(wal) = state.wal() else {
+        return false;
+    };
+    match wal.read_at(record.seq) {
+        Ok(Some(local)) => {
+            let same = local.term == record.term
+                && matches!(
+                    (
+                        crate::repl::record::encode_payload(&local.kind),
+                        crate::repl::record::encode_payload(&record.kind)
+                    ),
+                    (Ok(a), Ok(b)) if a == b
+                );
+            !same
+        }
+        Ok(None) => !state.is_raft_mode() && record.seq == state.applied_seq(),
+        Err(_) => match wal.term_at(record.seq) {
+            Some(t) => t != record.term,
+            None => false,
+        },
+    }
+}
+
 async fn follower_session(
     engine: &Arc<crate::Engine>,
     state: &Arc<ReplState>,
@@ -1628,7 +1735,9 @@ async fn follower_session(
                             return Err(refuse_undecodable_record(state, &e));
                         }
                     };
-                    // Divergence: overlapping seq with a different term.
+                    // Divergence: overlapping seq whose record differs
+                    // from ours at the same seq (see
+                    // `overlap_record_diverged`).
                     if record.seq <= state.applied_seq() {
                         if std::env::var_os("ESUYO_REPL_DEBUG").is_some() {
                             eprintln!(
@@ -1638,13 +1747,9 @@ async fn follower_session(
                                 state.applied_seq()
                             );
                         }
-                        if let Some(wal) = state.wal() {
-                            if let Some(t) = wal.term_at(record.seq) {
-                                if t != record.term {
-                                    diverged = true;
-                                    break;
-                                }
-                            }
+                        if overlap_record_diverged(state, &record) {
+                            diverged = true;
+                            break;
                         }
                         continue;
                     }
@@ -1716,6 +1821,10 @@ async fn follower_session(
                         let _ = state.set_term(record.term);
                     }
                 }
+                // Our ack tells the leader it may client-ack up to
+                // here: raise the cross-term acked floor before
+                // sending (see `ReplState::note_own_ack`).
+                state.note_own_ack(state.applied_seq());
                 let _ = session
                     .send_frame(
                         MSG_ACK,
@@ -1741,6 +1850,7 @@ async fn follower_session(
                 }
             }
             MSG_HEARTBEAT => {
+                state.note_own_ack(state.applied_seq());
                 let _ = session
                     .send_frame(
                         MSG_ACK,
@@ -1849,6 +1959,139 @@ mod tests {
             .await
             .expect_err("oversized handshake frame");
         assert!(err.to_string().contains("frame length"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn promote_warns_when_known_replica_is_ahead() {
+        // Manual promote is an operator decision and still
+        // proceeds, but when this node's own replica records prove
+        // a peer acked past our applied seq, the answer must warn
+        // that acked writes may be truncated away.
+        let mk = || {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = ReplState::new(root.clone(), crate::repl::state::ReplConfig::default())
+                .expect("repl state");
+            let opts = crate::EngineOptions {
+                replication: Some(state.clone()),
+                ..Default::default()
+            };
+            let engine = Arc::new(
+                crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+                    .expect("engine"),
+            );
+            (dir, engine, state)
+        };
+        let (_d1, engine, state) = mk();
+        state.note_replica_ack("peer-ahead", 99, 1);
+        let out = execute_admin(&engine, &state, "promote", "").await;
+        assert!(out.contains("promoted"), "{out}");
+        assert!(
+            out.contains("WARNING") && out.contains("99"),
+            "expected ahead-of-us warning, got {out}"
+        );
+
+        let (_d2, engine, state) = mk();
+        let out = execute_admin(&engine, &state, "promote", "").await;
+        assert!(out.contains("promoted"), "{out}");
+        assert!(
+            !out.contains("WARNING"),
+            "no peer proved ahead: unexpected warning in {out}"
+        );
+
+        // Cross-term floor: acks this node sent as a follower in an
+        // earlier term (no in-memory replica record exists now)
+        // must still warn when they prove acked writes beyond our
+        // applied seq.
+        let (_d3, engine, state) = mk();
+        state.note_own_ack(77);
+        let out = execute_admin(&engine, &state, "promote", "").await;
+        assert!(out.contains("promoted"), "{out}");
+        assert!(
+            out.contains("WARNING") && out.contains("77"),
+            "expected cross-term floor warning, got {out}"
+        );
+    }
+
+    #[test]
+    fn overlap_probe_verifies_record_identity_and_snapshot_base() {
+        // The manual-failover probe resends our last applied record
+        // and compares it against our WAL. Three cases:
+        // (1) identical record -> shared prefix, stream on;
+        // (2) same term, different record (independent branches can
+        //     share a term value) -> diverged;
+        // (3) snapshot base: install reset the WAL to the base seq,
+        //     so the probe record at applied == base is not in the
+        //     WAL at all — unverifiable in manual mode -> diverged
+        //     (resync) instead of streaming onto an unverified base.
+        // Raft mode keeps the old lenient behavior for (3).
+        use crate::repl::state::ReplMode;
+        use crate::{LogRecord, RecordKind};
+
+        let mk_state = |mode: ReplMode| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("data");
+            std::fs::create_dir_all(&root).expect("root");
+            let wal_dir = dir.path().join("wal");
+            let cfg = crate::repl::state::ReplConfig {
+                mode,
+                wal_dir: Some(wal_dir.clone()),
+                ..Default::default()
+            };
+            let state = ReplState::new(root, cfg.clone()).expect("repl state");
+            let wal = crate::repl::log::Wal::open(&wal_dir, cfg.wal_config()).expect("open wal");
+            state.attach_wal(wal.clone());
+            (dir, state, wal)
+        };
+        let noop = |seq: u64, term: u64| LogRecord::new(seq, term, RecordKind::Noop);
+
+        let (_d, state, wal) = mk_state(ReplMode::Manual);
+        wal.append_at(&noop(1, 1)).expect("append 1");
+        wal.append_at(&noop(2, 1)).expect("append 2");
+        state.set_applied_for_test(2).expect("applied 2");
+
+        // (1) Identical probe record: shared prefix.
+        assert!(
+            !overlap_record_diverged(&state, &noop(2, 1)),
+            "identical overlap record must not diverge"
+        );
+        // (2a) Different term at the same seq.
+        assert!(
+            overlap_record_diverged(&state, &noop(2, 9)),
+            "term mismatch at overlap must diverged"
+        );
+        // (2b) Same term, different record bytes.
+        let other = LogRecord::new(
+            2,
+            1,
+            RecordKind::DropTable {
+                name: "other".to_string(),
+            },
+        );
+        assert!(
+            overlap_record_diverged(&state, &other),
+            "same-term different record must diverged"
+        );
+
+        // (3) Snapshot-base state: WAL reset to base 2, applied 2,
+        // no WAL record at seq 2. Even a byte-identical leader
+        // record is unverifiable -> manual mode resyncs.
+        wal.reset_to(2).expect("reset to snapshot base");
+        assert!(
+            overlap_record_diverged(&state, &noop(2, 1)),
+            "unverifiable snapshot-base probe must diverged in manual mode"
+        );
+
+        // Raft mode: unverifiable probe keeps the lenient path.
+        let (_d2, rstate, rwal) = mk_state(ReplMode::Raft);
+        rwal.append_at(&noop(1, 1)).expect("append 1");
+        rwal.append_at(&noop(2, 1)).expect("append 2");
+        rstate.set_applied_for_test(2).expect("applied 2");
+        rwal.reset_to(2).expect("reset to snapshot base");
+        assert!(
+            !overlap_record_diverged(&rstate, &noop(2, 1)),
+            "raft mode must not force resync on unverifiable probe"
+        );
     }
 
     #[tokio::test]

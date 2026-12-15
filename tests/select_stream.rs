@@ -15,9 +15,20 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex as AsyncMutex;
 
 use esuyo_tsdb::pg::{start, AuthMode, PgConfig};
 use esuyo_tsdb::Engine;
+
+// Stream producers are capped process-wide (`STREAM_MAX_PRODUCERS` in
+// `src/pg/select_out.rs`). A test that deliberately stops reading holds a
+// producer slot until its cancel/timeout fires. If several such tests run
+// at once they exhaust the cap, so the SELECT under test takes the
+// materialised fallback instead, finishes before its timeout, and never
+// exercises the stalled-stream behaviour these tests exist to verify.
+// Serialise only the tests that hold slots for a meaningful duration;
+// the fast, fully-read tests may still run concurrently.
+static STREAM_SLOTS: AsyncMutex<()> = AsyncMutex::const_new(());
 
 fn cstr(s: &str) -> Vec<u8> {
     let mut v = s.as_bytes().to_vec();
@@ -449,6 +460,7 @@ async fn result_memory_limit_errors_with_53200_but_streams_still_work() {
 
 #[tokio::test]
 async fn stalled_select_reader_does_not_block_writer_or_change_snapshot() {
+    let _slots = STREAM_SLOTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
     seed(&engine, "s_stall", 40_000);
@@ -567,6 +579,7 @@ async fn streamed_select_respects_session_and_transaction_gates() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stalled_stream_statement_timeout_frees_blocking_thread() {
+    let _slots = STREAM_SLOTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
     seed(&engine, "s_tmo", 100_000);
@@ -620,6 +633,7 @@ async fn stalled_stream_statement_timeout_frees_blocking_thread() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_request_aborts_stalled_stream() {
+    let _slots = STREAM_SLOTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
     seed(&engine, "s_cancel", 100_000);
@@ -666,6 +680,7 @@ async fn cancel_request_aborts_stalled_stream() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn many_stalled_streams_do_not_stall_writers() {
+    let _slots = STREAM_SLOTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
     seed(&engine, "s_pool", 200_000);

@@ -1,9 +1,11 @@
 //! `COMPRESS TABLE` SQL + manual-replication convergence
 //! (COMPRESSION design §6/§8, steps 2 and 4): a closed partition
 //! compresses into an encoded generation, queries answer identically
-//! before/after (and after reopen), open partitions refuse, and a
-//! follower replaying the leader WAL (kind 20) converges to the
-//! same codec_crc descriptor.
+//! before/after (and after reopen), older open partitions auto-close
+//! as part of the statement while the newest open partition is
+//! refused, late rows for a compressed day are refused, and a
+//! follower replaying the leader WAL (ClosePartition + kind 20)
+//! converges to the same codec_crc descriptor.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,6 +73,10 @@ fn live_gen(root: &Path, date: &str, table: &str) -> PathBuf {
 }
 
 fn has_manifest(root: &Path, date: &str) -> bool {
+    let part = root.join(date).join("t");
+    if !part.join("CURRENT").is_file() {
+        return false; // never flipped to a generation dir (uncompressed)
+    }
     live_gen(root, date, "t").join(".compression").is_file()
 }
 
@@ -86,6 +92,10 @@ fn layout_codec_crc(root: &Path, date: &str) -> Option<u32> {
     let _parted = it.next()?;
     let _body_crc = it.next()?;
     u32::from_str_radix(it.next()?, 16).ok()
+}
+
+fn is_closed_marker(root: &Path, date: &str) -> bool {
+    root.join(date).join("t").join(".closed").is_file()
 }
 
 const SELECT_ALL: &str = "SELECT ts, sym, px, n FROM t ORDER BY ts, sym, n";
@@ -141,7 +151,7 @@ fn compress_table_sql_round_trip_and_reopen() {
 }
 
 #[test]
-fn compress_open_partition_refuses_and_unqualified_covers_closed_dates() {
+fn compress_older_open_autocloses_newest_open_refuses_unqualified_covers_rest() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let engine = Engine::open(&root).expect("open");
@@ -151,30 +161,152 @@ fn compress_open_partition_refuses_and_unqualified_covers_closed_dates() {
     );
     seed_day(&engine, 11, 600);
     seed_day(&engine, 12, 600);
+    let expected = text_rows(&engine, SELECT_ALL);
 
-    // Open (unclosed) partitions refuse loudly, nothing published.
-    let err = engine
-        .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
-        .expect_err("open partition must refuse compression");
+    // An explicit older-than-newest open date auto-closes as part of
+    // the statement, then compresses.
+    let (tag, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'"));
+    assert_eq!(tag, "COMPRESS TABLE");
+    assert_eq!(affected, 1);
     assert!(
-        matches!(err, esuyo_tsdb::Error::Unsupported(ref m) if m.contains("closed")),
-        "expected closed-partition refusal, got {err:?}"
+        is_closed_marker(&root, "2026.12.11"),
+        "11 must be auto-closed"
     );
-    assert!(!root.join("2026.12.11").join("t").join("CURRENT").exists());
+    assert!(has_manifest(&root, "2026.12.11"));
+    assert_eq!(text_rows(&engine, SELECT_ALL), expected);
 
-    engine
-        .close_partition("t", Date::new(2026, 12, 11).expect("date"))
-        .expect("close 11");
+    // The newest open date is refused clearly and left untouched.
+    let err = engine
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-12'")
+        .expect_err("newest open partition must refuse");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::Unsupported(ref m) if m.contains("newest")),
+        "expected newest-open refusal, got {err:?}"
+    );
+    assert!(!has_manifest(&root, "2026.12.12"));
+    assert!(!is_closed_marker(&root, "2026.12.12"));
+
+    // Unqualified skips the open newest day; 11 is already compressed.
+    let (_, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t"));
+    assert_eq!(affected, 0, "nothing newly eligible remains");
+
+    // Once the newest day is closed (library close), the unqualified
+    // form covers it; already-compressed 11 stays an idempotent no-op.
     engine
         .close_partition("t", Date::new(2026, 12, 12).expect("date"))
         .expect("close 12");
-    let expected = text_rows(&engine, SELECT_ALL);
-    let (tag, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t"));
-    assert_eq!(tag, "COMPRESS TABLE");
-    assert_eq!(affected, 2);
-    assert!(has_manifest(&root, "2026.12.11"));
+    let (_, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t"));
+    assert_eq!(affected, 1, "only the newly compressed day counts");
     assert!(has_manifest(&root, "2026.12.12"));
     assert_eq!(text_rows(&engine, SELECT_ALL), expected);
+}
+
+#[test]
+fn compress_autoclose_late_rows_refused_newest_inserts_flow() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&engine, 11, 500);
+    seed_day(&engine, 12, 500);
+    seed_day(&engine, 13, 500);
+    let expected = text_rows(&engine, SELECT_ALL);
+
+    let (_, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'"));
+    assert_eq!(affected, 1);
+    assert!(has_manifest(&root, "2026.12.11"));
+
+    // Late rows for the compressed day are refused with guidance.
+    let err = engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 12:00:00', 'S1', 1.5, 42)")
+        .expect_err("late row for compressed day must refuse");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::PartitionClosed(_)),
+        "expected PartitionClosed, got {err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("late rows for a closed/compressed date"),
+        "guidance must explain the refusal, got {err}"
+    );
+
+    // INSERTs to the open newest day keep flowing.
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2026-12-13 12:00:00', 'S1', 1.5, 42)",
+    );
+    let with_late_newest = text_rows(&engine, SELECT_ALL);
+    assert_eq!(with_late_newest.len(), expected.len() + 1);
+
+    // Unqualified compresses the remaining older day (12) only.
+    let (_, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t"));
+    assert_eq!(affected, 1);
+    assert!(has_manifest(&root, "2026.12.12"));
+    assert!(!has_manifest(&root, "2026.12.13"), "newest stays open/raw");
+
+    // Idempotent re-runs report 0 newly compressed.
+    let (_, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t"));
+    assert_eq!(affected, 0);
+    let (_, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-12'"));
+    assert_eq!(affected, 0);
+    assert_eq!(text_rows(&engine, SELECT_ALL), with_late_newest);
+}
+
+#[test]
+fn compress_autoclose_clustered_seal_vacuums_tombstone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)",
+    );
+    seed_day(&engine, 11, 600);
+    seed_day(&engine, 12, 600);
+    // Live tombstone on the older, clustered day: the auto-close
+    // seals first, vacuum-filtering it, so compression proceeds.
+    ok(&engine, "DELETE FROM t WHERE n < -480");
+    let expected = text_rows(&engine, SELECT_ALL);
+    assert!(expected.len() < 1200, "delete must hide rows");
+
+    let (_, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'"));
+    assert_eq!(affected, 1);
+    assert!(is_closed_marker(&root, "2026.12.11"));
+    assert!(has_manifest(&root, "2026.12.11"));
+    assert_eq!(text_rows(&engine, SELECT_ALL), expected);
+}
+
+#[test]
+fn compress_autoclose_unclustered_tombstone_refuses_before_close() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&engine, 11, 600);
+    seed_day(&engine, 12, 600);
+    ok(&engine, "DELETE FROM t WHERE n < -480");
+
+    let err = engine
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
+        .expect_err("unclustered tombstone must refuse");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::Unsupported(ref m) if m.contains("live tombstone")),
+        "expected live-tombstone refusal, got {err:?}"
+    );
+    // Atomic preflight: nothing was closed or compressed.
+    assert!(!is_closed_marker(&root, "2026.12.11"));
+    assert!(!has_manifest(&root, "2026.12.11"));
+    // The partition is still open for appends.
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2026-12-11 12:30:00', 'S2', 2.5, 7)",
+    );
 }
 
 #[test]
@@ -298,6 +430,80 @@ fn compress_replicates_kind20_and_follower_converges() {
     assert!(
         matches!(err, esuyo_tsdb::Error::CorruptLog(_)),
         "expected layout fence CorruptLog, got {err:?}"
+    );
+}
+
+#[test]
+fn compress_replicated_autoclose_logs_close_then_compress_and_converges() {
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&leader, 11, 1500);
+    seed_day(&leader, 12, 1500);
+    let expected = text_rows(&leader, SELECT_ALL);
+
+    // Explicit older open date: the statement logs ClosePartition
+    // then CompressPartition; no library close involved.
+    let (_, affected) = tag_of(&ok(&leader, "COMPRESS TABLE t FOR DATE '2026-12-11'"));
+    assert_eq!(affected, 1);
+    assert!(is_closed_marker(ldir.path(), "2026.12.11"));
+    assert!(has_manifest(ldir.path(), "2026.12.11"));
+    assert_eq!(text_rows(&leader, SELECT_ALL), expected);
+    let leader_crc = layout_codec_crc(ldir.path(), "2026.12.11").expect("leader v2 layout");
+
+    // Late rows are refused on the leader; the newest day still flows.
+    let err = leader
+        .execute("INSERT INTO t VALUES ('2026-12-11 12:00:00', 'S1', 1.5, 42)")
+        .expect_err("late row must refuse on leader");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::PartitionClosed(_)),
+        "got {err:?}"
+    );
+
+    // WAL order: ClosePartition(11) precedes CompressPartition(11).
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 10_000).expect("read leader wal");
+    let close_idx = records.iter().position(|r| {
+        matches!(r.kind, RecordKind::ClosePartition { date, .. } if date.to_string() == "2026.12.11")
+    });
+    let compress_idx = records.iter().position(|r| {
+        matches!(r.kind, RecordKind::CompressPartition { date, .. } if date.to_string() == "2026.12.11")
+    });
+    assert!(close_idx.is_some(), "WAL must carry ClosePartition for 11");
+    assert!(
+        compress_idx.is_some(),
+        "WAL must carry CompressPartition for 11"
+    );
+    assert!(
+        close_idx.unwrap() < compress_idx.unwrap(),
+        "ClosePartition must precede CompressPartition"
+    );
+
+    // Full replay converges: replica closes, compresses, same crc/rows.
+    let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    for rec in &records {
+        replica.apply_log_record(rec).expect("replica replay");
+    }
+    assert!(is_closed_marker(rdir.path(), "2026.12.11"));
+    assert!(has_manifest(rdir.path(), "2026.12.11"));
+    assert_eq!(
+        layout_codec_crc(rdir.path(), "2026.12.11"),
+        Some(leader_crc),
+        "follower codec_crc must converge to the leader's"
+    );
+    assert_eq!(text_rows(&replica, SELECT_ALL), expected);
+
+    // The newest open day is refused on the leader too.
+    let err = leader
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-12'")
+        .expect_err("newest open must refuse on leader");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::Unsupported(ref m) if m.contains("newest")),
+        "got {err:?}"
     );
 }
 

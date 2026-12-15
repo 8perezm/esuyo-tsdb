@@ -1160,6 +1160,10 @@ async fn run() -> ExitCode {
         }
     };
 
+    // Periodic auto-vacuum sweep (DELETE design §9.6): leader-only on
+    // replicated nodes (the sweep logs records; followers never do).
+    esuyo_tsdb::bg_vacuum::register_engine(&engine);
+
     // A second server on a locked data directory must refuse to
     // start (clear message, non-zero exit) instead of quietly
     // serving read-only. (Library/tool opens may still degrade to

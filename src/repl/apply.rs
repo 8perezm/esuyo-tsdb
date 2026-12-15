@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::record::{
     row_count_of, slice_columns_tail, DeletePartitionCommit, LogRecord, RecordKind,
+    UpdatePartitionCommit,
 };
 use super::state::Role;
 use crate::attributes::PartedIndex;
@@ -116,7 +117,9 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::AlterTable { table: name, .. }
         | RecordKind::RepairPartitions { table: name, .. }
         | RecordKind::DeleteCommit { table: name, .. }
+        | RecordKind::UpdateCommit { table: name, .. }
         | RecordKind::CompressPartition { table: name, .. }
+        | RecordKind::VacuumPartition { table: name, .. }
         | RecordKind::TxBegin { table: name, .. }
         | RecordKind::TxCommit { table: name, .. } => out.push(name),
         RecordKind::RenameTable {
@@ -386,8 +389,10 @@ impl crate::Engine {
             let mut targets: Vec<(String, Date)> = Vec::new();
             if collect_insert_targets(&record.kind, &mut targets) {
                 crate::bg_seal::wait_pending_vacuum(root, &targets);
+                crate::bg_vacuum::wait_pending_vacuum(root, &targets);
             } else {
                 crate::bg_seal::wait_all_settled(root);
+                crate::bg_vacuum::wait_all_settled(root);
             }
         }
         // One statement, one log record: entries apply in order
@@ -472,6 +477,7 @@ impl crate::Engine {
                     RecordKind::AlterTable { table, .. }
                     | RecordKind::RepairPartitions { table, .. }
                     | RecordKind::SealPartition { table, .. }
+                    | RecordKind::VacuumPartition { table, .. }
                     | RecordKind::ClosePartition { table, .. } => out.push(table),
                     RecordKind::RenameTable { new_name, .. } => out.push(new_name),
                     RecordKind::Batch { entries } => {
@@ -529,9 +535,17 @@ impl crate::Engine {
         let vacuumed = vacuum_watch
             .iter()
             .any(|(handle, date)| !auto_seal_vacuum_risk(handle, *date));
-        if removes_a_table_name(&record.kind)
-            || matches!(&record.kind, RecordKind::DeleteCommit { .. })
-            || vacuumed
+        // A `VacuumPartition` record never checkpoints at apply time:
+        // its bg publish checkpoints after the flip is durable
+        // (`bg_seal::checkpoint_after_vacuum`, DELETE §9.5) — for a
+        // Batch carrying one, no other trigger here fires either
+        // (vacuum_watch only watches top-level seal/close kinds).
+        let is_vacuum_record = matches!(&record.kind, RecordKind::VacuumPartition { .. });
+        if !is_vacuum_record
+            && (removes_a_table_name(&record.kind)
+                || matches!(&record.kind, RecordKind::DeleteCommit { .. })
+                || matches!(&record.kind, RecordKind::UpdateCommit { .. })
+                || vacuumed)
         {
             self.checkpoint_applied()?;
         }
@@ -606,7 +620,8 @@ impl crate::Engine {
                 }
             }
         }
-        state.set_replay_scope(floor, settled);
+        let seal_floor = state.seal_replay_floor().min(floor);
+        state.set_replay_scope(floor, seal_floor, settled);
         Ok(())
     }
 
@@ -937,7 +952,7 @@ impl crate::Engine {
                     // in-place tx tail is open on this partition
                     // (seal permutation would scramble the tail).
                     if self.tx_must_defer_seal(&handle, *date) {
-                        self.tx_defer_close(table, *date);
+                        self.tx_defer_close(table, *date, record_seq);
                         return Ok(Vec::new());
                     }
                     // Closing a clustered disk partition seals it
@@ -1148,6 +1163,79 @@ impl crate::Engine {
                     }
                 }
             }
+            RecordKind::VacuumPartition {
+                table,
+                date,
+                source_desc,
+                expected_desc,
+            } => {
+                // DELETE §9 fence: verify the source layout, predict
+                // the expected descriptor deterministically from the
+                // local files, and schedule the bg build only when
+                // both match the record — any divergence fences this
+                // replica for snapshot resync, never a silent apply.
+                // Missing table: poison-skip no-op (dropped table).
+                // In-memory: successful no-op (DELETE reclaims there;
+                // the leader never logs a record for mem tables).
+                if let Ok(handle) = self.lookup_table(table) {
+                    if handle.is_in_memory() {
+                        eprintln!(
+                            "[repl] skipping VacuumPartition for in-memory table {table:?} at {date}"
+                        );
+                    } else {
+                        let cur = handle.current_layout_desc_for_date(*date)?;
+                        if cur == *expected_desc {
+                            // Idempotent replay: this vacuum (epoch)
+                            // already published here.
+                        } else if cur != *source_desc {
+                            return Err(self.layout_mismatch(
+                                record_seq,
+                                &format!(
+                                    "VacuumPartition for {table:?} at {date}: source layout {cur:?} != recorded {source_desc:?}"
+                                ),
+                            ));
+                        } else {
+                            // Deterministic expected-desc check at apply
+                            // (the worker re-checks at publish).
+                            match handle.vacuum_descs_for_date(*date) {
+                                Ok(Some((_src, predicted))) if predicted == *expected_desc => {}
+                                Ok(other) => {
+                                    return Err(self.layout_mismatch(
+                                        record_seq,
+                                        &format!(
+                                            "VacuumPartition for {table:?} at {date}: predicted layout {other:?} != expected {expected_desc:?}"
+                                        ),
+                                    ));
+                                }
+                                Err(e) => {
+                                    return Err(self.layout_mismatch(
+                                        record_seq,
+                                        &format!(
+                                            "VacuumPartition for {table:?} at {date} not vacuumable locally: {e}"
+                                        ),
+                                    ));
+                                }
+                            }
+                            if self.tx_must_defer_seal(&handle, *date) {
+                                self.tx_defer_vacuum(
+                                    table,
+                                    *date,
+                                    Some(*expected_desc),
+                                    record_seq,
+                                );
+                            } else {
+                                crate::bg_vacuum::schedule_handle_at(
+                                    Arc::clone(&handle),
+                                    *date,
+                                    false,
+                                    record_seq,
+                                    Some(*expected_desc),
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
             // Schema-change records (design §5.1, kinds 14–16):
             // build+publish in `crate::schema_alter` (task B4),
             // idempotent per §5.2 version/existence rules there.
@@ -1201,6 +1289,15 @@ impl crate::Engine {
                 partitions,
             } => {
                 self.apply_delete_commit(*txid, table, *schema_version, partitions, record_seq)?;
+            }
+            RecordKind::UpdateCommit {
+                txid,
+                table,
+                schema_version,
+                now_ns: _,
+                partitions,
+            } => {
+                self.apply_update_commit(*txid, table, *schema_version, partitions, record_seq)?;
             }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));
@@ -1429,6 +1526,215 @@ impl crate::Engine {
             // Fully-duplicate delete: nothing to publish, but the
             // subscription watermark must still advance past this seq.
             handle.publish_deleted_batch_at(&[], record_seq);
+        }
+        Ok(())
+    }
+
+    /// Apply one `UpdateCommit` (UPDATE design §7). The WAL record is
+    /// the durable marker: successor patch files and `.updated`
+    /// pointers are written here, on leader and followers through this
+    /// one path, and replay is idempotent. EVERY partition is validated
+    /// (layout fence, snapshot bound, schema shape) before ANY file is
+    /// written, so a mismatch applies nothing. Symbol values intern
+    /// into this node's dictionary.
+    fn apply_update_commit(
+        &self,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        partitions: &[UpdatePartitionCommit],
+        record_seq: u64,
+    ) -> Result<()> {
+        use crate::partition::{
+            current_layout_desc, encode_updated_patches, live_generation_name,
+            updated_patch_file_name, write_updated_patch_file, UpdatedColumnPatch, UpdatedPointer,
+            UpdatedState,
+        };
+
+        crate::sql::exec::update_fault_checkpoint(crate::sql::exec::UPDATE_FAULT_AFTER_LOG)?;
+
+        let handle = match self.lookup_table(table) {
+            Ok(h) => h,
+            Err(_) => return Ok(()),
+        };
+        if handle.schema_version() != schema_version {
+            return Ok(());
+        }
+        let schema = handle.schema().to_vec();
+        if handle.is_in_memory() {
+            let mem = handle.mem_table_arc().ok_or_else(|| {
+                Error::CorruptLog("UpdateCommit on a mem handle without a mem table".into())
+            })?;
+            let mut changes: crate::sql::catalog::MemUpdateChanges =
+                Vec::with_capacity(partitions.len());
+            for part in partitions {
+                let physical = handle.row_count_for_date(part.date)?;
+                if part.snapshot_end as usize > physical {
+                    return Err(Error::CorruptLog(format!(
+                        "UpdateCommit on {table:?} date {} snapshot_end {} > physical rows {}",
+                        part.date, part.snapshot_end, physical
+                    )));
+                }
+                let mut patches = Vec::with_capacity(part.patches.len());
+                for patch in &part.patches {
+                    let Some(col_idx) = schema.iter().position(|d| d.name == patch.column) else {
+                        return Err(Error::CorruptLog(format!(
+                            "UpdateCommit on {table:?}: unknown column {:?}",
+                            patch.column
+                        )));
+                    };
+                    patches.push((col_idx, patch.positions.clone(), patch.values.clone()));
+                }
+                changes.push((part.date, part.snapshot_end as usize, patches));
+            }
+            if changes.is_empty() {
+                handle.publish_updated_batch_at(&[], record_seq);
+                return Ok(());
+            }
+            let active = Arc::clone(&handle);
+            let verify = move || {
+                if active.is_retired()
+                    || !self
+                        .lookup_table(table)
+                        .is_ok_and(|h| Arc::ptr_eq(&h, &active))
+                {
+                    return Err(Error::CorruptLog(format!(
+                        "UpdateCommit on {table:?}: table changed before apply"
+                    )));
+                }
+                Ok(())
+            };
+            let symbols = self.mem_symbols();
+            mem.publish_update(&schema, None, txid, symbols.as_deref(), &changes, verify)?;
+            handle.publish_updated_batch_at(&[], record_seq);
+            return Ok(());
+        }
+        let root = self.root().ok_or_else(|| {
+            Error::CorruptLog("UpdateCommit on an engine without a data directory".into())
+        })?;
+
+        type UpdateApplyPlan = (
+            crate::types::Date,
+            std::path::PathBuf,
+            UpdatedPointer,
+            Vec<UpdatedColumnPatch>,
+            Option<UpdatedPointer>,
+        );
+        let mut plans: Vec<UpdateApplyPlan> = Vec::with_capacity(partitions.len());
+        for part in partitions {
+            let part_root = root.join(part.date.to_string()).join(handle.name());
+            let live_layout = current_layout_desc(&part_root)?;
+            if live_layout != part.layout {
+                let reason = format!(
+                    "UpdateCommit layout mismatch on table {table:?} date {}: \
+                     expected {:?}, found {:?}; refusing to apply positions from a \
+                     different layout (snapshot resync required)",
+                    part.date, part.layout, live_layout
+                );
+                return Err(self.layout_mismatch(record_seq, &reason));
+            }
+            let physical = handle.row_count_for_date(part.date)? as u64;
+            if part.snapshot_end > physical {
+                return Err(Error::CorruptLog(format!(
+                    "UpdateCommit on {table:?} date {} snapshot_end {} > physical rows {}",
+                    part.date, part.snapshot_end, physical
+                )));
+            }
+            let previous = UpdatedPointer::read_from(&part_root)?;
+            if previous
+                .as_ref()
+                .is_some_and(|p| p.txid == txid && p.layout == part.layout)
+            {
+                continue;
+            }
+            let gen = live_generation_name(&part_root);
+            let mut patches: Vec<UpdatedColumnPatch> = Vec::with_capacity(part.patches.len());
+            for patch in &part.patches {
+                let Some(def) = schema.iter().find(|d| d.name == patch.column) else {
+                    return Err(Error::CorruptLog(format!(
+                        "UpdateCommit on {table:?}: unknown column {:?}",
+                        patch.column
+                    )));
+                };
+                if patch.values.len() != patch.positions.len() {
+                    return Err(Error::CorruptLog(format!(
+                        "UpdateCommit on {table:?} column {:?}: {} values vs {} positions",
+                        patch.column,
+                        patch.values.len(),
+                        patch.positions.len()
+                    )));
+                }
+                let symbol_ids = match &patch.values {
+                    ColumnData::SymbolStr(strings) => {
+                        let mut ids = Vec::with_capacity(strings.len());
+                        for s in strings {
+                            match s {
+                                Some(text) => ids.push(match self.backend() {
+                                    Backend::Disk { db } => db.intern_symbol(text)?,
+                                    Backend::Mem { symbols } => symbols.intern(text)?,
+                                }),
+                                None => ids.push(SYMBOL_NULL),
+                            }
+                        }
+                        Some(ids)
+                    }
+                    _ => None,
+                };
+                let (width, cells) = crate::partition::patch_cells_from_values(
+                    def,
+                    &patch.values,
+                    symbol_ids.as_deref(),
+                )
+                .map_err(|e| {
+                    Error::CorruptLog(format!("UpdateCommit on {table:?} date {}: {e}", part.date))
+                })?;
+                patches.push(UpdatedColumnPatch::new(
+                    patch.column.clone(),
+                    width,
+                    patch.positions.clone(),
+                    cells,
+                ));
+            }
+            // Pointer is derived from the encoded image (length/CRC).
+            let bytes = encode_updated_patches(&patches);
+            let pointer = UpdatedPointer::from_patches(
+                txid,
+                gen,
+                part.layout,
+                part.snapshot_end,
+                &patches,
+                &bytes,
+            );
+            plans.push((part.date, part_root, pointer, patches, previous));
+        }
+
+        let mut targets: Vec<(crate::types::Date, Arc<UpdatedState>)> =
+            Vec::with_capacity(plans.len());
+        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        for (date, part_root, pointer, patches, previous) in plans {
+            let bytes = encode_updated_patches(&patches);
+            write_updated_patch_file(&part_root, txid, &bytes)?;
+            pointer.write_atomic(&part_root)?;
+            targets.push((
+                date,
+                Arc::new(UpdatedState::from_validated(&pointer, patches)),
+            ));
+            if let Some(prev) = previous {
+                if prev.txid != txid {
+                    superseded.push((part_root, prev.txid));
+                }
+            }
+        }
+        crate::sql::exec::update_fault_checkpoint(
+            crate::sql::exec::UPDATE_FAULT_BEFORE_APPLY_PUBLISH,
+        )?;
+        if !targets.is_empty() {
+            handle.publish_updated_batch_at(&targets, record_seq);
+            for (part_root, prev_txid) in superseded {
+                let _ = std::fs::remove_file(part_root.join(updated_patch_file_name(prev_txid)));
+            }
+        } else if !partitions.is_empty() {
+            handle.publish_updated_batch_at(&[], record_seq);
         }
         Ok(())
     }
@@ -2123,6 +2429,18 @@ impl crate::Engine {
             return Ok(0);
         }
         let mut applied = state.applied_seq();
+        // A seal/vacuum/close record whose background publish had
+        // not landed when the data watermark checkpointed past it
+        // must replay even though `applied_seq` already covers it:
+        // start at the seal floor and let `is_on_disk` skip every
+        // non-seal record up to the data floor positionally. The
+        // already-published case is safe too — the epoch/desc
+        // fences in those records' apply turn a re-applied publish
+        // into a no-op.
+        let seal_floor = state.seal_replay_floor();
+        if seal_floor < applied {
+            applied = seal_floor;
+        }
         // Snapshot base / compacted prefix: if the retained WAL starts
         // beyond the persisted applied seq, adopt the base. This also
         // covers a lazily-persisted applied_seq (see
@@ -2685,6 +3003,7 @@ impl crate::Engine {
                 .map(|(d, _)| (table.to_string(), *d))
                 .collect();
             crate::bg_seal::wait_pending_vacuum(root, &targets);
+            crate::bg_vacuum::wait_pending_vacuum(root, &targets);
         }
         let mut specs: Vec<(String, Date, u64, u64)> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
@@ -2913,10 +3232,23 @@ impl crate::Engine {
         let term = state.bump_term()?;
         state.set_role(crate::repl::Role::Leader)?;
         if state.wal().is_some() {
-            let record = state
+            let wal = state
                 .wal()
-                .ok_or_else(|| Error::Repl("wal missing".into()))?
-                .append(RecordKind::TermStart { term }, term)?;
+                .ok_or_else(|| Error::Repl("wal missing".into()))?;
+            // Drop any appended-but-unapplied tail (a follower frame
+            // racing this promotion): appending TermStart at
+            // wal_last+1 and applying it would jump `applied_seq`
+            // over those records, silently skipping their data
+            // while keeping their seqs — acked-looking history with
+            // holes. Truncating reuses the seqs from applied+1;
+            // this node never acked the tail (ack follows apply),
+            // and peers rejoining under the probe resync if their
+            // history differs at the reused seqs.
+            let applied = state.applied_seq();
+            if wal.last_seq() > applied {
+                wal.truncate_after(applied)?;
+            }
+            let record = wal.append(RecordKind::TermStart { term }, term)?;
             self.apply_log_record_inner(&record, true)?;
             // The old leader's clients are gone.
             self.abort_open_txs()?;

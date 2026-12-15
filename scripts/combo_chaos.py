@@ -377,7 +377,12 @@ class Cluster:
         log(f"  started {n.name} pid={n.proc.pid}")
         self.wait_pg(n, n.proc)
 
-    def wait_pg(self, n=None, proc=None, timeout=30):
+    # 120s, not 30s: a fresh/re-bootstrapped follower replays the
+    # leader's whole WAL (or installs a snapshot) before its PG
+    # startup answers reliably under full chaos load; 30s was
+    # exceeded in manual seed-1 reruns even though the node came
+    # up and converged afterwards.
+    def wait_pg(self, n=None, proc=None, timeout=120):
         targets = [n] if n else list(self.nodes.values())
         for t in targets:
             deadline = time.time() + timeout
@@ -474,6 +479,12 @@ class Cluster:
             out = self.admin(n, "promote")
             if out.returncode:
                 raise RuntimeError(f"promote failed: {out.stderr}")
+            # Surface server-side promote warnings (e.g. a known
+            # replica acked ahead of the promoted node) in the
+            # harness log instead of discarding them.
+            result = (out.stdout or "").strip()
+            if result:
+                log(f"  promote result: {result[:300]}")
             for x in self.nodes.values():
                 x.role = "leader" if x.name == n.name else "replica"
             log(f"  promoted {n.name}")
@@ -950,6 +961,21 @@ class NemesisRunner(threading.Thread):
         lid = cl.leader()
         if lid is None:
             return
+        # Snapshot the leader's term BEFORE killing it: candidate
+        # eligibility below keys on it. A candidate still holding
+        # a previous leader's (diverged) history reports the old
+        # term (and often needs_snapshot=true while it resyncs);
+        # its applied_seq then measures a DIFFERENT log than the
+        # dead leader's, and picking it by seq alone truncates
+        # writes the dead leader acked (with a synced replica)
+        # whose records occupy the same seqs in that history.
+        lid_term = None
+        lid_status = {}
+        try:
+            lid_status = cl.status(lid)
+            lid_term = lid_status.get("term")
+        except Exception:
+            pass
         cl.kill(lid)
         if cl.mode == "manual":
             candidates = [n for n in cl.nodes.values()
@@ -958,6 +984,7 @@ class NemesisRunner(threading.Thread):
                 cl.start_node(lid)
                 return
             seqs = {}
+            statuses = {}
             for n in candidates:
                 # Wait for startup replay to settle before reading
                 # applied_seq: a candidate restarted moments ago by
@@ -970,18 +997,116 @@ class NemesisRunner(threading.Thread):
                 # No operator promotes a node that is still replaying;
                 # poll until the reading is stable (bounded).
                 last = None
+                last_status = {}
                 settle_deadline = time.time() + 30
                 while time.time() < settle_deadline:
+                    # Only SUCCESSFUL readings count toward
+                    # stability: a node still starting (replaying
+                    # its WAL, listener not yet up) answers with an
+                    # empty status, which must never read as a
+                    # stable applied_seq of 0 — that misread once
+                    # promoted a still-replaying candidate whose
+                    # peer held acked writes it had not streamed
+                    # yet, silently discarding the acked suffix.
+                    st = cl.status(n)
+                    raw = st.get("applied_seq")
+                    if raw is None:
+                        last = None
+                        last_status = {}
+                        time.sleep(0.5)
+                        continue
                     try:
-                        cur = int(cl.status(n).get("applied_seq", "0") or 0)
+                        cur = int(raw or 0)
                     except Exception:
-                        cur = 0
+                        last = None
+                        last_status = {}
+                        time.sleep(0.5)
+                        continue
+                    last_status = st
                     if cur == last:
                         break
                     last = cur
                     time.sleep(0.5)
+                if last is None:
+                    log(f"  WARNING: candidate {n.name} never answered "
+                        f"status during promotion settle; treating as seq 0")
                 seqs[n.name] = last or 0
-            new_name = max(seqs, key=seqs.get)
+                statuses[n.name] = last_status
+            # Dead leader's cross-term acked floor: the highest seq
+            # that may have been acked to a client (replicas=1).
+            # The per-term replica ack map alone undercounts: it
+            # resets at every promotion, hiding acks this same node
+            # gave as a follower in an earlier term (the server now
+            # persists that as client_acked_floor; fall back to the
+            # per-term watermark for older binaries). A candidate
+            # settled BELOW the floor cannot hold the acked suffix
+            # — promoting it truncates acked writes even though its
+            # seq looks plausible (seen in seed 1: floor 1723 from
+            # term 6, per-term watermark only 1380 in term 7, and a
+            # lagging candidate at 1508 got promoted).
+            lid_ack = 0
+            for k, v in lid_status.items():
+                if k.startswith("replica:") and k.endswith(":acked_seq"):
+                    try:
+                        lid_ack = max(lid_ack, int(v or 0))
+                    except Exception:
+                        pass
+            try:
+                lid_floor = int(lid_status.get("client_acked_floor") or 0)
+            except Exception:
+                lid_floor = 0
+            required = max(lid_ack, lid_floor)
+
+            # Eligibility first, seq second: only candidates synced
+            # to the DEAD leader's history (same term, no pending
+            # snapshot fence) at/above the acked floor can hold its
+            # acked suffix. A candidate still resyncing from a
+            # diverged history may report a HIGHER applied_seq than
+            # every synced peer while measuring a different log —
+            # promoting it truncates the dead leader's acked writes.
+            # Fall back to all candidates only if none is eligible
+            # AND no acked floor is at stake, so a genuine operator
+            # decision is still taken (and logged) when every
+            # replica is stale but nothing acked can be lost.
+            def eligible(nm):
+                st = statuses.get(nm) or {}
+                if lid_term is not None and st.get("term") not in (None, lid_term):
+                    return False
+                if st.get("needs_snapshot") == "true":
+                    return False
+                if required and seqs.get(nm, 0) < required:
+                    return False
+                return True
+
+            pool = [nm for nm in seqs if eligible(nm)]
+            if not pool and not required:
+                pool = list(seqs)
+            log(f"  promote settle (dead leader {lid.name} term={lid_term} "
+                f"applied={lid_status.get('applied_seq')} "
+                f"acked_watermark={lid_ack} acked_floor={lid_floor} "
+                f"required={required}): " + ", ".join(
+                    f"{nm}=seq{seqs[nm]}"
+                    f"/term{(statuses.get(nm) or {}).get('term')}"
+                    f"/snap{(statuses.get(nm) or {}).get('needs_snapshot')}"
+                    f"/wal{(statuses.get(nm) or {}).get('wal_last_seq')}"
+                    for nm in seqs)
+                + f" -> pool={pool}")
+            if not pool:
+                # No candidate holds the acked suffix (all settled
+                # below the dead leader's cross-term acked floor):
+                # promoting any of them would truncate acked
+                # writes. A real operator brings the old leader
+                # back instead — it still holds the full history
+                # and resumes leadership; the lagging replicas
+                # catch up from it. (Candidates frozen below the
+                # floor cannot catch up on their own: the records
+                # past their applied seq exist only on the dead
+                # leader.)
+                log(f"  no candidate at/above acked floor {required}; "
+                    f"restarting dead leader {lid.name} instead of promoting")
+                cl.start_node(lid)
+                return
+            new_name = max(pool, key=lambda nm: seqs[nm])
             try:
                 cl.promote(cl.nodes[new_name])
             except Exception as e:
@@ -1405,11 +1530,25 @@ def run(args):
         stop.set()
         for t in [comp, nem] + workers:
             t.join(timeout=15)
-        # Keep the subscriber alive through a short drain window so rows
-        # committed by in-flight writes at the deadline are still delivered;
-        # otherwise the table legitimately has rows the feed never saw.
-        sub.deadline = time.time() + 3
-        time.sleep(2.0)
+        # Keep the subscriber alive through a drain window so rows
+        # committed by in-flight writes at the deadline are still
+        # delivered; otherwise the table legitimately has rows the
+        # feed never saw. Poll for quiescence (bounded): under
+        # heavy server load a fixed 2s sleep once left the feed one
+        # batch (50 rows) behind the final table.
+        sub.deadline = time.time() + 25
+        drain_deadline = time.time() + 20
+        last_sub_rows = -1
+        stable_polls = 0
+        while time.time() < drain_deadline and stable_polls < 2:
+            with hist.lock:
+                n_sub_rows = len(hist.sub_ids)
+            if n_sub_rows == last_sub_rows:
+                stable_polls += 1
+            else:
+                stable_polls = 0
+                last_sub_rows = n_sub_rows
+            time.sleep(1.0)
         sub.cancel()
         sub.join(timeout=15)
         for t in [sub, comp, nem] + workers:

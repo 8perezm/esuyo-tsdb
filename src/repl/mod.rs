@@ -14,5 +14,7 @@ pub mod raft;
 pub mod snapshot;
 
 pub use log::{Wal, WalConfig, WalSync};
-pub use record::{DeletePartitionCommit, LogRecord, RecordKind};
+pub use record::{
+    DeletePartitionCommit, LogRecord, RecordKind, UpdateColumnPatch, UpdatePartitionCommit,
+};
 pub use state::{AckMode, RaftStatusInfo, ReplConfig, ReplMode, ReplState, Role};

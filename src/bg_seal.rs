@@ -40,7 +40,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::partition::{DeletedState, LayoutDesc};
+use crate::partition::{DeletedState, LayoutDesc, UpdatedState};
 use crate::table::Table;
 use crate::types::{ColumnDef, Date};
 
@@ -54,6 +54,7 @@ struct Fence {
     rows: usize,
     layout: LayoutDesc,
     deleted: Option<Arc<DeletedState>>,
+    updated: Option<Arc<UpdatedState>>,
     schema_version: u64,
     /// Log-fenced body size from the `SealPartition` record (replicated
     /// jobs only): the build targets exactly this many physical rows
@@ -93,6 +94,11 @@ struct Job {
     /// earlier job, run a layout-sensitive op, and leave a stale job to
     /// fail against the changed state.
     done: DoneSignal,
+    /// Log seq of the `SealPartition` record that scheduled this job
+    /// (0 = standalone/explicit). While the job is unsettled the seq
+    /// stays registered as pending in the engine's replication
+    /// state, clamping the seal watermark below it.
+    record_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -224,7 +230,18 @@ pub fn register_repl_state(root: PathBuf, state: &Arc<crate::repl::state::ReplSt
 /// record can apply past a vacuum publish whose checkpoint is
 /// not yet durable). Standalone engines have no registered
 /// state and skip this.
-fn checkpoint_after_vacuum(part_root: &Path) {
+pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
+    if let Some((engine_root, repl)) = repl_state_for_part_root(part_root) {
+        let _ = crate::repl::apply::sync_filesystem(&engine_root);
+        let _ = repl.mark_synced();
+    }
+}
+
+/// Resolve the replication state registered for the engine owning
+/// `part_root` (longest matching engine root wins).
+fn repl_state_for_part_root(
+    part_root: &Path,
+) -> Option<(PathBuf, Arc<crate::repl::state::ReplState>)> {
     let mut state = coord().state.lock().expect("bg-seal state");
     state.repl_states.retain(|_, w| w.upgrade().is_some());
     let found = state
@@ -234,9 +251,30 @@ fn checkpoint_after_vacuum(part_root: &Path) {
         .filter_map(|(root, weak)| weak.upgrade().map(|s| (root.clone(), s)))
         .max_by_key(|(root, _)| root.as_os_str().len());
     drop(state);
-    if let Some((engine_root, repl)) = found {
-        let _ = crate::repl::apply::sync_filesystem(&engine_root);
-        let _ = repl.mark_synced();
+    found
+}
+
+/// Clamp the owning engine's seal watermark below `seq` until the
+/// publish that `seq` scheduled settles (see
+/// `ReplState::note_seal_pending`). No-op for seq 0 and engines
+/// without replication state.
+pub(crate) fn note_seal_pending_for(part_root: &Path, seq: u64) {
+    if seq == 0 {
+        return;
+    }
+    if let Some((_, repl)) = repl_state_for_part_root(part_root) {
+        repl.note_seal_pending(seq);
+    }
+}
+
+/// Release the seal-watermark clamp for `seq` (its publish landed
+/// or settled as a deterministic no-op).
+pub(crate) fn note_seal_published_for(part_root: &Path, seq: u64) {
+    if seq == 0 {
+        return;
+    }
+    if let Some((_, repl)) = repl_state_for_part_root(part_root) {
+        repl.note_seal_published(seq);
     }
 }
 
@@ -338,11 +376,13 @@ fn fence_of(root: &Path, table: &Table, schema_version: u64) -> Result<Fence> {
         .to_string();
     let layout = crate::partition::current_layout_desc(root)?;
     let deleted = crate::partition::load_deleted_state(root, rows as u64)?;
+    let updated = crate::partition::load_updated_state(root, rows as u64, table.schema())?;
     Ok(Fence {
         generation,
         rows,
         layout,
         deleted,
+        updated,
         schema_version,
         target_rows: None,
         expected_epoch: None,
@@ -417,7 +457,7 @@ fn schedule(
         let expected = fence.expected_epoch;
         drop(state);
         if let Some(expected) = expected {
-            heal_torn_publish_at(&root, &cluster_col, &fence, expected);
+            heal_torn_publish_at(&root, &cluster_col, &schema, &fence, expected);
         }
         return;
     }
@@ -458,6 +498,7 @@ fn schedule(
     slot.vacuum = vacuum;
     slot.queued = true;
     drop(state);
+    let part_root = root.clone();
     let job = Job {
         target,
         root,
@@ -468,7 +509,13 @@ fn schedule(
         attempts: 0,
         fail_fast,
         done: Arc::clone(&done),
+        record_seq,
     };
+    // Clamp the seal watermark below this record until the worker
+    // settles the job: a checkpoint in between (an unrelated
+    // vacuum publish, a DELETE commit) must not certify the
+    // queued publish as durable.
+    note_seal_pending_for(&part_root, record_seq);
     // Bounded resources: a single worker builds at most one generation
     // at a time (one temp dir on disk). Standalone queued jobs
     // coalesce to at most one per `(root, date)` partition; queued
@@ -478,6 +525,7 @@ fn schedule(
     let tx = c.tx.lock().expect("bg-seal tx");
     if let Some(tx) = tx.as_ref() {
         if tx.send(job).is_err() {
+            note_seal_published_for(&part_root, record_seq);
             mark_done(
                 &done,
                 Some((
@@ -851,6 +899,13 @@ fn worker(rx: Receiver<Job>) {
                 )),
             );
         }
+        // The job settled (every process_job exit marks done): its
+        // publish is on disk or it deterministically no-oped, so
+        // the seal watermark may advance past this record at the
+        // next checkpoint.
+        if job.record_seq > 0 && job.done.0.lock().expect("bg-seal done").done {
+            note_seal_published_for(&job.root, job.record_seq);
+        }
     }
 }
 
@@ -870,7 +925,13 @@ fn worker(rx: Receiver<Job>) {
 /// only completes the interrupted `.layout` write (epoch =
 /// `expected`, descriptor derived from the live generation); no new
 /// generation is published. Returns true when healed.
-fn heal_torn_publish_at(root: &Path, cluster_col: &str, fence: &Fence, expected: u64) -> bool {
+fn heal_torn_publish_at(
+    root: &Path,
+    cluster_col: &str,
+    schema: &[ColumnDef],
+    fence: &Fence,
+    expected: u64,
+) -> bool {
     let Ok(live) = crate::partition::current_layout_desc(root) else {
         return false;
     };
@@ -897,17 +958,126 @@ fn heal_torn_publish_at(root: &Path, cluster_col: &str, fence: &Fence, expected:
     if parted.body_rows() != fence.rows - deleted_below {
         return false;
     }
-    let Ok(mut derived) = crate::partition::derive_layout_desc(root) else {
-        return false;
+    // Derive the descriptor from the LIVE generation directly —
+    // never via `derive_layout_desc`, which re-reads the cluster
+    // column from `.attrs`: the torn publish invalidated `.attrs`
+    // (no cluster line) before flipping CURRENT, so derivation
+    // there returns a zero descriptor and persisting it at
+    // `expected` diverges from every peer's real descriptor
+    // (epoch-only `.layout`, the manual-chaos gen-000001-vs-
+    // gen-000002 divergence). The parted index loaded above and
+    // the job's schema carry everything the seal writers used.
+    let plan = match crate::partition::CompressionPlan::load(&storage, schema) {
+        Ok(p) => p,
+        Err(_) => return false,
     };
-    let torn = gen_number == live.epoch + 1
+    let body_crc = match &plan {
+        None => {
+            match crate::partition::body_content_crc(&storage, schema, parted.body_rows() as u64) {
+                Ok(c) => c,
+                Err(_) => return false,
+            }
+        }
+        Some(_) => crate::partition::body_crc(
+            parted.offsets(),
+            &crate::partition::dictionary_strings(root),
+        ),
+    };
+    let codec_crc = match &plan {
+        Some(p) => match p.computed_codec_crc(&storage, schema) {
+            Ok(c) => c,
+            Err(_) => return false,
+        },
+        None => 0,
+    };
+    let mut offset_bytes = Vec::with_capacity(parted.offsets().len() * 8);
+    for &offset in parted.offsets() {
+        offset_bytes.extend_from_slice(&offset.to_le_bytes());
+    }
+    let derived = LayoutDesc {
+        epoch: expected,
+        body_rows: parted.body_rows() as u64,
+        parted_crc: crate::partition::crc32c_fast(&offset_bytes),
+        body_crc,
+        codec_crc,
+    };
+    // Torn detection must not fire on the PREVIOUS complete
+    // generation (the manual-chaos gen-000001-vs-gen-000002
+    // divergence): its body_rows often equals this seal's fence
+    // target (nothing appended between seals), and when a COPY
+    // created the partition its generation number is already
+    // `epoch + 1`, so the bare generation heuristic healed the
+    // old generation in place and suppressed this seal's publish.
+    // Sound evidence of a torn NEW generation, any of:
+    // * the generation's own fsynced descriptor marker names
+    //   `expected` while the root still describes the previous
+    //   generation (the publish's intended descriptor, exact);
+    // * the live generation's derived descriptor differs from
+    //   the root descriptor (root still describes the previous
+    //   body while CURRENT names the new one);
+    // * generation advanced past the fenced source generation
+    //   with the `epoch + 1` numbering a fresh publish produces
+    //   (covers a byte-identical new body, where no descriptor
+    //   differs — the fence generation is the pre-publish live
+    //   generation, so a still-unpublished previous generation
+    //   never satisfies this).
+    let live_gen_name = storage
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let marker = LayoutDesc::read_from(&storage).ok().flatten();
+    let marker_torn = marker.is_some_and(|m| m.epoch == expected && m != live);
+    let mismatch = derived.body_rows != live.body_rows
         || derived.body_crc != live.body_crc
-        || derived.parted_crc != live.parted_crc;
+        || derived.parted_crc != live.parted_crc
+        || derived.codec_crc != live.codec_crc;
+    let torn = marker_torn
+        || mismatch
+        || (gen_number == live.epoch + 1 && live_gen_name != fence.generation);
     if !torn {
         return false;
     }
     let _guard = crate::cluster::seal_publish_guard();
-    derived.epoch = expected;
+    // Revalidate under the guard: a concurrent publish may have
+    // completed (and written the root descriptor itself) while we
+    // waited. Its `.attrs`/`.layout` writes are already correct;
+    // rewriting `.attrs` now could clobber the sorted flag
+    // appends maintained since (the offsets-only rule ignores
+    // any post-seal tail).
+    if let Ok(now) = crate::partition::current_layout_desc(root) {
+        if now.epoch >= expected {
+            return true;
+        }
+    }
+    // Complete the interrupted publish in the publish's own order:
+    // the generation marker first (recovery can then finish the
+    // heal from it after a crash mid-heal), then `.attrs` (cluster
+    // line + sorted flag, slice-triviality rule over the live
+    // parted offsets), then the root `.layout` write.
+    if let Err(e) = derived.write_atomic(&storage) {
+        eprintln!(
+            "[repl] torn seal publish heal failed at {}: {e}",
+            root.display()
+        );
+        return false;
+    }
+    let _ = crate::partition::sync_dir(&storage);
+    let mut flags = crate::attributes::read_attrs(root).unwrap_or_default();
+    if let Some(def) = schema
+        .iter()
+        .find(|c| c.ty == crate::types::ColumnType::Timestamp)
+    {
+        let non_empty_slices = parted.offsets().windows(2).filter(|w| w[1] > w[0]).count();
+        flags.insert(def.name.clone(), non_empty_slices <= 1);
+    }
+    if let Err(e) = crate::attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col)) {
+        eprintln!(
+            "[repl] torn seal publish heal failed at {}: {e}",
+            root.display()
+        );
+        return false;
+    }
     match derived.write_atomic(root) {
         Ok(()) => {
             eprintln!(
@@ -960,7 +1130,13 @@ fn process_job(job: &mut Job) {
             // written when the node was killed): complete the layout
             // write instead of publishing a second generation past
             // every peer. See `heal_torn_publish_at`.
-            if heal_torn_publish_at(&job.root, &job.cluster_col, &job.fence, expected) {
+            if heal_torn_publish_at(
+                &job.root,
+                &job.cluster_col,
+                &job.schema,
+                &job.fence,
+                expected,
+            ) {
                 mark_done(&job.done, None);
                 return;
             }
@@ -1030,6 +1206,11 @@ fn process_job(job: &mut Job) {
         match outcome {
             Ok(o) => {
                 if !o.already_sealed && fence_vacuum(&job.fence) > 0 {
+                    // This publish is durable: release its clamp
+                    // before checkpointing so the seal watermark
+                    // can advance past this record (other queued
+                    // publishes still clamp it).
+                    note_seal_published_for(&job.root, job.record_seq);
                     checkpoint_after_vacuum(&job.root);
                 }
                 stats_add(|s| {
@@ -1307,6 +1488,7 @@ fn same_state(a: &Fence, b: &Fence) -> bool {
     a.generation == b.generation
         && a.layout == b.layout
         && a.deleted == b.deleted
+        && a.updated == b.updated
         && a.schema_version == b.schema_version
 }
 

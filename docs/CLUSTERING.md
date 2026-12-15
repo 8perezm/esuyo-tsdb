@@ -38,7 +38,10 @@ SEAL TABLE trades FOR DATE '2026-01-02';        -- one partition
   - closing a partition via the Rust API (`Table::close_partition`)
     seals it first when the table is clustered, then writes
     `.closed`. (There is no `CLOSE TABLE` SQL statement; `SEAL TABLE`
-    above is the SQL surface.)
+    above is the SQL surface. `COMPRESS TABLE` also closes
+    older-than-newest open partitions itself — a logged
+    `ClosePartition` on a replicated leader — before compressing them;
+    the newest open day is refused/skipped.)
 - Offline converter (server stopped, or any time no writer is active
   on the table; see Limitations):
 
