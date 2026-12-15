@@ -1164,8 +1164,20 @@ async fn catalog_virtual_tables() {
         .await
         .expect("pg_class");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get::<_, String>(0), "trades");
-    assert_eq!(rows[0].get::<_, String>(1), "r");
+    // relname is `name` (19) and decodes as String; relkind is the PG
+    // single-byte `"char"` type (18), which tokio-postgres has no String
+    // decoder for, so read its rendering through the text protocol (D7).
+    let relname: String = rows[0].get(0);
+    assert_eq!(relname, "trades");
+    let msgs = client
+        .simple_query("SELECT relkind FROM pg_class WHERE relname = 'trades'")
+        .await
+        .expect("pg_class relkind");
+    let relkind = msgs.into_iter().find_map(|m| match m {
+        tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+        _ => None,
+    });
+    assert_eq!(relkind.as_deref(), Some("r"));
 
     // pg_catalog-qualified and bare spellings both resolve.
     let rows = client

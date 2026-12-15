@@ -2070,9 +2070,28 @@ ORMs, Grafana, DBeaver, pgAdmin and pgjdbc discover schema and activity
 through a fixed set of `information_schema` and `pg_catalog` queries. These
 are served as live virtual tables: they are rebuilt from engine metadata on
 every catalog query, in both the embedded engine (`:memory:`) and the
-server, and they report the same types through Describe in the simple and
-extended protocols. Nothing is guessed: unavailable values are `NULL`, not
-a plausible zero.
+server, and they report PostgreSQL's type OIDs through Describe in the
+simple and extended protocols: catalog columns carry a per-column wire OID
+override (`oid`=26, `name`=19, `int2vector`=22, `oidvector`=30, `inet`=869,
+`int4` ordinal positions, …) from the view definition through the result
+set to RowDescription. OIDs with a real binary encoder (`oid`=26, `name`=19,
+`int4`=23, `xid`=28, `float4`=700, `"char"`=18, `text`=25) honour the client's
+requested format and emit real PostgreSQL binary bytes, so binary-only clients
+such as asyncpg — which ignore the RowDescription format code and request
+binary for any OID they have a codec for — decode them natively. The remaining
+text-carried OIDs (`int2vector`=22, `oidvector`=30, `inet`=869, `int2[]`=1005,
+`oid[]`=1028) have no binary encoder here and stay text format; clients that
+insist on binary for those read the text representation. `to_regtype()` is
+supported for client type introspection, `generate_subscripts()` is accepted
+in SELECT-list position (first-subscript stub) for SQLAlchemy key reflection,
+and
+PRIMARY KEY columns report `attnotnull=true` / `is_nullable='NO'`, view
+columns appear in `pg_attribute`/`information_schema.columns`, numeric
+precision/scale survives `format_type()`, and `pg_class.relhasindex` is true
+for keyed tables. Nothing is guessed: unavailable values are `NULL`, not
+a plausible zero. Note: `CREATE TABLE`/`ALTER TABLE` accept `NOT NULL` and
+`REFERENCES` column options for client DDL compatibility, but they are not
+enforced and do not create foreign-key metadata.
 
 ```sql
 -- SQLAlchemy inspector / pgjdbc DatabaseMetaData
@@ -2105,9 +2124,15 @@ SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
 
 `pg_stat_activity` lists the **real** pgwire connections: their pid, the
 startup `user` / `application_name`, peer address, `active` / `idle` /
-`idle in transaction` state, current statement text and start timestamps.
+`idle in transaction` / `idle in transaction (aborted)` state, current
+statement text and start timestamps. An error inside an explicit block puts
+that session into the `(aborted)` state until `COMMIT`/`ROLLBACK`.
 `pg_backend_pid()` returns the same synthetic pid the connection registers
-here, so `pg_cancel_backend(pg_backend_pid())` signals self as in PostgreSQL.
+here, so `pg_cancel_backend(pg_backend_pid())` signals self: the current
+statement is interrupted with SQLSTATE `57014` (`QueryCanceled`), as
+documented here for this engine (the re-review's N11 expected the signal to
+be deferred, but the owner's specified behaviour is to cancel the calling
+statement).
 The row is removed when the connection drops. `pg_cancel_backend(pid)` and
 `pg_terminate_backend(pid)`
 accept a backend of the calling user and return `true` when it was
@@ -2131,6 +2156,17 @@ collect (`seq_scan`, `n_dead_tup`, column histogram) are `NULL`, never
 invented.
 `pg_stat_statements` is deliberately keyed by statement *kind* because the
 metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
+
+#### Checking with real clients
+
+`scripts/real_clients/` contains user-space checks that run on the Linux
+benchmark host against a live server (loopback only, one server, always torn
+down): `check_psycopg.py` (psycopg 3 type introspection and Describe OIDs),
+`check_sqlalchemy.py` (Inspector plus Core/ORM round trip),
+`check_asyncpg.py` (connect/prepare/fetch and type OID dispatch),
+`JdbcCheck.java` (pgjdbc `DatabaseMetaData` and a PreparedStatement round
+trip), and `run_checks.sh` (psql meta-commands plus all of the above). See
+`scripts/real_clients/README.md` for the tool paths and invocation.
 
 ### The designated timestamp / partition column
 

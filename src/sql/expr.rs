@@ -2000,9 +2000,136 @@ pub fn format_type_name(oid: i64) -> String {
         26 => "oid".into(),
         2950 => "uuid".into(),
         2205 => "regclass".into(),
+        1700 => "numeric".into(),
+        1082 => "date".into(),
+        114 => "json".into(),
+        3802 => "jsonb".into(),
         0 => "unknown".into(),
         other => format!("oid {other}"),
     }
+}
+
+#[cfg(test)]
+mod catalog_type_name_tests {
+    use super::*;
+
+    #[test]
+    fn type_name_to_oid_common_and_unknown() {
+        assert_eq!(type_name_to_oid("text"), Some(25));
+        assert_eq!(type_name_to_oid("int4"), Some(23));
+        assert_eq!(type_name_to_oid("TIMESTAMP"), Some(1114));
+        assert_eq!(type_name_to_oid("pg_catalog.varchar"), Some(1043));
+        assert_eq!(type_name_to_oid("no_such_type"), None);
+    }
+
+    #[test]
+    fn format_type_with_numeric_typmod() {
+        let tm = crate::types::encode_numeric_typmod(10, 2);
+        assert_eq!(
+            format_type_with_typmod(1700, i64::from(tm)),
+            "numeric(10,2)"
+        );
+        let tm0 = crate::types::encode_numeric_typmod(8, 0);
+        assert_eq!(format_type_with_typmod(1700, i64::from(tm0)), "numeric(8)");
+        assert_eq!(format_type_with_typmod(1700, -1), "numeric");
+    }
+}
+
+/// `format_type(oid, typmod)` with PostgreSQL typmod formatting. Only the
+/// types that carry a meaningful typmod in the catalog are special-cased;
+/// everything else falls back to the plain type name.
+pub fn format_type_with_typmod(oid: i64, typmod: i64) -> String {
+    if typmod < 0 {
+        return format_type_name(oid);
+    }
+    let tm = typmod as i32;
+    match oid {
+        1700 => {
+            let p = crate::types::numeric_precision(tm);
+            let s = crate::types::numeric_scale(tm);
+            match p {
+                None => "numeric".into(),
+                Some(p) if s == 0 => format!("numeric({p})"),
+                Some(p) => format!("numeric({p},{s})"),
+            }
+        }
+        1043 => format!("character varying({})", typmod - 4),
+        1042 => format!("character({})", typmod - 4),
+        _ => format_type_name(oid),
+    }
+}
+
+/// Reverse of [`format_type_name`] for `to_regtype(name)`: resolve a
+/// PostgreSQL type name (as sent by client type-introspection queries such
+/// as psycopg/SQLAlchemy's) to its catalog OID. Names are matched case
+/// insensitively and with surrounding whitespace/quotes trimmed, accepting
+/// both SQL spellings (`integer`, `character varying`) and pg aliases
+/// (`int4`, `varchar`). Unknown names resolve to `NULL`, as PostgreSQL's
+/// `to_regtype` does for a name that does not exist.
+pub fn type_name_to_oid(name: &str) -> Option<i64> {
+    let n = name.trim().trim_matches('"').trim().to_ascii_lowercase();
+    // Normalise simple typmod suffixes (e.g. `varchar(10)`, `numeric(8,2)`).
+    let head = match n.find('(') {
+        Some(p) => n[..p].trim_end(),
+        None => n.as_str(),
+    };
+    let oid = match head {
+        "bool" | "boolean" => 16,
+        "char" | "\"char\"" => 18,
+        "name" => 19,
+        "int2" | "smallint" | "smallserial" => 21,
+        "xid" => 28,
+        "int2vector" => 22,
+        "int4" | "int" | "integer" | "serial" | "serial4" => 23,
+        "oid" => 26,
+        "oidvector" => 30,
+        "text" => 25,
+        "tid" => 27,
+        "cid" => 29,
+        "json" => 114,
+        "point" => 600,
+        "float4" | "real" => 700,
+        "float8" | "double precision" | "double" | "float" => 701,
+        "unknown" => 705,
+        "circle" => 718,
+        "money" => 790,
+        "macaddr" => 829,
+        "inet" => 869,
+        "cidr" => 650,
+        "bpchar" | "character" => 1042,
+        "varchar" | "character varying" => 1043,
+        "date" => 1082,
+        "time" | "time without time zone" => 1083,
+        "timestamp" | "timestamp without time zone" => 1114,
+        "timestamptz" | "timestamp with time zone" => 1184,
+        "interval" => 1186,
+        "numeric" | "decimal" | "dec" => 1700,
+        "uuid" | "guid" => 2950,
+        "jsonb" => 3802,
+        "int8" | "bigint" | "bigserial" => 20,
+        "int2[]" | "smallint[]" => 1005,
+        "int4[]" | "integer[]" => 1007,
+        "oid[]" => 1028,
+        "text[]" => 1009,
+        "bool[]" | "boolean[]" => 1000,
+        "int8[]" | "bigint[]" => 1016,
+        "float4[]" | "real[]" => 1021,
+        "float8[]" | "double precision[]" => 1022,
+        "varchar[]" | "character varying[]" => 1015,
+        "regclass" => 2205,
+        "regtype" => 2206,
+        "regproc" => 24,
+        _ => {
+            // `pg_catalog.<name>` and any remaining alias: try stripping a
+            // schema prefix once more before giving up.
+            let tail = head.rsplit('.').next().unwrap_or(head).trim();
+            if tail != head {
+                return type_name_to_oid(tail);
+            }
+            return None;
+        }
+    };
+    Some(oid)
 }
 
 fn pg_size_pretty(mut v: i64) -> String {
@@ -2639,7 +2766,18 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let oid = scalar_as_i64(oid_arg).unwrap_or(0);
-            Ok(Value::Text(format_type_name(oid)))
+            let typmod = args.get(1).copied().and_then(scalar_as_i64).unwrap_or(-1);
+            Ok(Value::Text(format_type_with_typmod(oid, typmod)))
+        }
+        "to_regtype" => {
+            // PostgreSQL `to_regtype(name)` returns NULL for an unknown name
+            // (unlike the `::regtype` cast, which errors). Client introspection
+            // (psycopg/SQLAlchemy) calls this before issuing its type query.
+            let name_arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_to_text_string(name_arg, dict) {
+                None => Ok(Value::Null),
+                Some(s) => Ok(type_name_to_oid(&s).map(Value::Long).unwrap_or(Value::Null)),
+            }
         }
         "pg_encoding_to_char" => {
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -3033,8 +3171,31 @@ pub fn apply_function_scalar(
                     } else {
                         t
                     };
-                    Ok(Value::Text(first.trim_matches('"').to_string()))
+                    let first = first.trim().trim_matches('"');
+                    // pg_index.indkey / pg_constraint.conkey are integer
+                    // vectors stored as space-separated text; decode numeric
+                    // elements as integers so SQLAlchemy's reflection join on
+                    // pg_attribute.attnum (= unnest(indkey)) type-checks.
+                    if let Ok(n) = first.parse::<i64>() {
+                        return Ok(Value::Long(n));
+                    }
+                    Ok(Value::Text(first.to_string()))
                 }
+            }
+        }
+        "generate_subscripts" => {
+            // Single-value stub: in SELECT-list position this set-returning
+            // function yields its first subscript (1) for a non-NULL array,
+            // mirroring `unnest`'s first-element stub. SQLAlchemy's PK/index
+            // reflection pairs `generate_subscripts(indkey, 1)` with
+            // `unnest(indkey)` in the projection; returning 1 gives a correct
+            // single-column key (a multi-column key is degraded to its first
+            // column, like the existing unnest stub).
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Long(1))
             }
         }
         "pg_get_functiondef" => {
