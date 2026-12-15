@@ -4243,12 +4243,23 @@ fn ship_delete_records_manual(
         .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
     let mut submitted: Vec<crate::repl::LogRecord> = Vec::with_capacity(records.len());
     let mut submit_err: Option<Error> = None;
+    // Hold the submit lock across the WHOLE submit loop (dropped
+    // before the finish loop below). A barrier takes the submit
+    // lock and drains `in_flight` to zero; if it could interleave
+    // between two submissions, this thread would block re-acquiring
+    // the submit lock for the next chunk while already-submitted,
+    // unfinished tickets — finishable only here — keep the drain
+    // waiting: deadlock. Holding the lock throughout means a
+    // barrier either runs before any ticket exists or after all are
+    // submitted (and then finishes off-lock). The loop body never
+    // waits on fsync (`append_no_wait`), so holding it costs
+    // pipelined submissions only the appends' own latency.
+    let _submit = lock_pipeline_submit_cancellable(&state, cancel)?;
     for kind in records {
         if let Err(e) = check_token(cancel) {
             submit_err = Some(e);
             break;
         }
-        let _submit = lock_pipeline_submit_cancellable(&state, cancel)?;
         // Reserve an in-flight slot (empty specs) so barriers drain us
         // and the finish turn-wait sees the usual pipeline accounting.
         state.pipeline_reserve_slot();
@@ -4279,6 +4290,10 @@ fn ship_delete_records_manual(
             }
         }
     }
+    // All tickets submitted: release the submit lock BEFORE finishing
+    // (finishes take no submit lock — see the comment above — and a
+    // barrier may now legitimately drain these tickets).
+    drop(_submit);
     // Finish everything submitted, in order, whatever the submit phase
     // decided: their applies are ahead of any abort/marker in the log.
     let mut finish_err: Option<Error> = None;

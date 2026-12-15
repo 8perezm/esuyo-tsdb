@@ -195,15 +195,18 @@ fn run_under_snapshots(base: &Path) -> LoadResult {
         let st = Arc::clone(&state);
         let history = Arc::clone(&history);
         let done = Arc::clone(&done);
-        thread::spawn(move || {
-            for sql in &stmts {
-                ok(&eng, sql);
-                let seq = st.applied_seq();
-                history.lock().expect("history").push((seq, sql.clone()));
-                thread::sleep(Duration::from_millis(2));
-            }
-            done.store(true, Ordering::Release);
-        })
+        thread::Builder::new()
+            .name("writer".to_string())
+            .spawn(move || {
+                for sql in &stmts {
+                    ok(&eng, sql);
+                    let seq = st.applied_seq();
+                    history.lock().expect("history").push((seq, sql.clone()));
+                    thread::sleep(Duration::from_millis(2));
+                }
+                done.store(true, Ordering::Release);
+            })
+            .expect("spawn writer")
     };
 
     let snapshotter = {
@@ -213,16 +216,19 @@ fn run_under_snapshots(base: &Path) -> LoadResult {
         let done = Arc::clone(&done);
         let counter = Arc::clone(&counter);
         let base = base.to_path_buf();
-        thread::spawn(move || loop {
-            let n = counter.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("snap-{n}"));
-            let manifest = create_snapshot(&eng, &st, &dir).expect("create snapshot");
-            snaps.lock().expect("snaps").push((manifest, dir));
-            if done.load(Ordering::Acquire) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
-        })
+        thread::Builder::new()
+            .name("snapshotter".to_string())
+            .spawn(move || loop {
+                let n = counter.fetch_add(1, Ordering::Relaxed);
+                let dir = base.join(format!("snap-{n}"));
+                let manifest = create_snapshot(&eng, &st, &dir).expect("create snapshot");
+                snaps.lock().expect("snaps").push((manifest, dir));
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            })
+            .expect("spawn snapshotter")
     };
 
     writer.join().expect("writer thread");
