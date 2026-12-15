@@ -23290,7 +23290,7 @@ fn try_distinct_symbol_direct<'a>(
                     Some(SourceSelection::Range(r)) => vec![r.clone()],
                     Some(SourceSelection::Ranges(rs)) => rs.clone(),
                     Some(SourceSelection::Positions(_)) => unreachable!("handled above"),
-                    None => vec![0..source.row_count()],
+                    None => std::iter::once(0..source.row_count()).collect(),
                 };
                 for range in ranges {
                     let mut start = range.start;
@@ -23300,7 +23300,7 @@ fn try_distinct_symbol_direct<'a>(
                         let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
                         let syms: &[u32] = match chunk.slices.get(sym_idx).and_then(|s| s.as_ref())
                         {
-                            Some(ChunkCol::Storage(ColumnSlice::Symbol(v))) => *v,
+                            Some(ChunkCol::Storage(ColumnSlice::Symbol(v))) => v,
                             _ => return Ok(None),
                         };
                         let mask: Option<Vec<bool>> = match &plan.where_expr {
@@ -23758,7 +23758,7 @@ fn try_order_stats_direct<'a>(
                     Some(SourceSelection::Range(r)) => vec![r.clone()],
                     Some(SourceSelection::Ranges(rs)) => rs.clone(),
                     Some(SourceSelection::Positions(_)) => unreachable!("handled above"),
-                    None => vec![0..source.row_count()],
+                    None => std::iter::once(0..source.row_count()).collect(),
                 };
                 for range in ranges {
                     let mut start = range.start;
