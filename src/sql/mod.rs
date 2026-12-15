@@ -33,6 +33,7 @@ pub(crate) mod financial;
 pub(crate) mod mem_budget;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
+pub(crate) mod pg_funcs;
 pub(crate) mod plan;
 pub(crate) mod query_shapes;
 pub(crate) mod scalar_extra;

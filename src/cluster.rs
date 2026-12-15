@@ -716,7 +716,7 @@ pub fn seal_partition_dir(
             found: cluster_def.ty,
         });
     }
-    let ts_def = schema.iter().find(|c| c.ty == ColumnType::Timestamp);
+    let ts_def = schema.iter().find(|c| c.is_timestamp_column());
     let storage = resolve_storage_dir(root);
 
     // Row count (R1): the manifest count for a compressed source
@@ -1077,7 +1077,7 @@ pub(crate) fn build_sealed_generation(
             found: cluster_def.ty,
         });
     }
-    let ts_def = schema.iter().find(|c| c.ty == ColumnType::Timestamp);
+    let ts_def = schema.iter().find(|c| c.is_timestamp_column());
     let storage = resolve_storage_dir(root);
     let physical = match std::fs::metadata(storage.join(&cluster_def.name)) {
         Ok(meta) => (meta.len() / cluster_def.width() as u64) as usize,
@@ -1462,7 +1462,7 @@ pub(crate) fn publish_built_generation(
     tail: Option<(usize, usize)>,
     honor_fault: bool,
 ) -> Result<SealOutcome> {
-    let ts_def = schema.iter().find(|c| c.ty == ColumnType::Timestamp);
+    let ts_def = schema.iter().find(|c| c.is_timestamp_column());
     // Invalidate `.attrs` before the flip (see seal_partition_dir).
     {
         let mut pre_flags = attributes::read_attrs(root).unwrap_or_default();

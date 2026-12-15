@@ -310,6 +310,50 @@ SELECT extract(dow FROM '2026-12-11'::TIMESTAMP),   -- 5 (Friday)
 Time zones (`AT TIME ZONE`) and `TIME`/`INTERVAL` column types are not
 part of this branch; all timestamps remain UTC.
 
+### Timestamp precision and client-introspection helpers
+
+Timestamps are stored as 64-bit nanoseconds in the engine, so all nine
+fractional digits survive `INSERT`, typed parameters and `COPY FROM`.
+Text output defaults to PostgreSQL's six fractional digits. To see all
+nine, enable the per-session setting `esuyo_timestamp_precision`:
+
+```sql
+SHOW esuyo_timestamp_precision;            -- 6
+SET esuyo_timestamp_precision = 9;
+SELECT ts FROM ticks;                      -- 2026-12-11 10:00:00.123456789
+COPY ticks TO STDOUT WITH (FORMAT csv);    -- 2026-12-11 10:00:00.123456789,...
+RESET esuyo_timestamp_precision;           -- back to 6
+```
+
+The setting applies to text query results and to text/CSV `COPY TO`.
+`SELECT ts::text` uses PostgreSQL's standard six-digit text cast and does
+**not** follow the setting. Binary results and binary `COPY` are fixed at
+microseconds by the wire protocol, so the extra digits cannot be carried
+there. Values are never truncated on storage or at ingest — only in these
+output paths when the setting is left at its default.
+
+The following PostgreSQL client helpers are available (on disk and
+`:memory:`, and over both the simple and extended protocols):
+
+- `chr(n)` (`varchar`), `ascii(text)` (`integer`) and `pg_typeof(x)`
+  (`varchar`), which reports the SQL type name of its argument (for
+  example `bigint` for an integer literal).
+- `pg_is_in_recovery()` (`boolean`) — whether the server started as a
+  replica; `false` for standalone/leader.
+- `txid_current()` and `pg_current_xact_id()` (`bigint`) — monotonic,
+  process-local ids useful only for ordering/inequality, not a durable
+  cluster-wide transaction id.
+- `pg_postmaster_start_time()` (`timestamp`, UTC) — the server process
+  start time.
+
+The `information_schema.table_constraints`, `key_column_usage`,
+`constraint_column_usage`, `referential_constraints` and `views`
+relations, and `pg_stat_activity`, are queryable with their canonical
+columns and types but always return **no rows**: this branch does not
+persist constraint or view definitions, so nothing is invented. They
+exist so client tools (SQLAlchemy reflection, JDBC metadata, `psql`
+describe) get a valid result instead of `UndefinedTable`.
+
 ## Integer, numeric and serial types
 
 The SQL spelling chooses the physical width; the old `LONG`/`DOUBLE`
@@ -590,8 +634,18 @@ with cur.copy("COPY cp FROM STDIN WITH (FORMAT csv)") as copy:
 ```
 
 ```text
-42804: type error: invalid double literal: "not-a-number"
+42804: line 2: column "px": type error: invalid double literal: "not-a-number"
 ```
+
+A data error names the 1-based input line (or binary row) and, where it
+can be determined, the offending column — so a single bad row in a large
+file can be found directly. If the `COPY` carries a `HEADER`, that line
+is counted too.
+
+Each CSV option is independent: setting one does not reset the others to
+their PostgreSQL defaults. For example `WITH (FORMAT csv, NULL 'x')`
+still uses the comma delimiter and the double-quote quote character, and
+`WITH (FORMAT csv, DELIMITER '|')` still uses the default `NULL` marker.
 
 ```sql
 SELECT COUNT(*) FROM cp;
@@ -1202,7 +1256,7 @@ rolling value is needed. `DISTINCT` is refused for all of them.
 | `twap(ts, px)` | `double` / `numeric` | time-weighted average price (convention below) |
 | `regr_slope(Y,X)`, `regr_intercept(Y,X)` | `double` | regression slope / intercept |
 | `regr_count`, `regr_avgx`, `regr_avgy`, `regr_sxx`, `regr_syy`, `regr_sxy`, `regr_r2` | `bigint` / `double` | the other regression statistics from the same `(Y,X)` pairs |
-| `skewness(x)`, `kurtosis(x)` | `double` | population skewness `m3/m2^1.5`, excess kurtosis `m4/m2^2 - 3` |
+| `skewness(x)`, `kurtosis(x)` | `double` | bias-corrected **sample** skewness and sample excess kurtosis (PostgreSQL/pandas/Excel convention) |
 
 Aliases: `every` = `bool_and`; `prd` = `product`; `arg_max` = `max_by`;
 `arg_min` = `min_by`; `weighted_avg(weight, value)` = `wavg(weight, value)`
@@ -1245,10 +1299,21 @@ intercept; `regr_r2` returns NULL when X is constant and 1 when only Y is
 constant, as in PostgreSQL. Accumulation is relative to the first sample
 and rebased on merge, preserving precision for values with a large offset.
 
-`skewness` and `kurtosis` use population central moments with the same
-denominator `n` for every order: `skewness = m3 / m2^(3/2)` (NULL for fewer
-than 3 values), `kurtosis = m4 / m2^2 - 3` (excess kurtosis, NULL for fewer
-than 4 values). Both return NULL when the variance is zero.
+`skewness` and `kurtosis` use the bias-corrected **sample** estimators that
+PostgreSQL, pandas and Excel use (PostgreSQL has no population variants).
+Writing `s` for the sample standard deviation `sqrt(m2 * n / (n - 1))` and
+`m2`/`m3`/`m4` for the central moments divided by `n`:
+
+```text
+skewness = [n / ((n-1)(n-2))] * Σ ((x-mean)/s)^3     (NULL for n < 3)
+kurtosis = [n(n+1) / ((n-1)(n-2)(n-3))] * Σ ((x-mean)/s)^4
+           - 3(n-1)^2 / ((n-2)(n-3))                 (NULL for n < 4)
+```
+
+Both return NULL when the variance is zero. For example the asymmetric data
+`1, 2, 3, 4, 10` gives `skewness = 1.697056274847714` and
+`kurtosis = 3.1519999999999992` (the population forms would instead give
+`1.1384…` and `-0.212`).
 
 ```sql
 SELECT sym, bool_and(px > 100), count_if(px > 100), product(qty),
@@ -1818,8 +1883,13 @@ each verified against the code/tests on this branch:
   for fixed-width types — the minimum value of a
   type and float NaN read back as NULL; writing the minimum value is a
   `22003` error. `DATE` columns are stored as `TIMESTAMP` (UTC
-  midnight). Timestamps are nanoseconds in the engine but truncated to
-  microseconds on the wire; `::timestamptz` is treated as UTC.
+  midnight). Timestamps are nanoseconds in the engine and keep all nine
+  fractional digits; text results and text/CSV `COPY TO` render six by
+  default (PostgreSQL-compatible), or nine with
+  `SET esuyo_timestamp_precision = 9`. Binary wire/binary `COPY` remain
+  microsecond-fixed; `ts::text` always uses the six-digit cast. See
+  [Timestamp precision](#timestamp-precision-and-client-introspection-helpers);
+  `::timestamptz` is treated as UTC.
   Timestamp ± interval arithmetic **is** supported, including on a
   column (`SELECT ts + interval '1 day' FROM t`, and literal forms such
   as `'2026-12-11 10:00:00'::timestamp + interval '1 day'`), returning a
@@ -1874,9 +1944,12 @@ each verified against the code/tests on this branch:
 - **Catalogs are virtual stubs.** `pg_class`, `information_schema`,
   `pg_settings` etc. are generated views over the engine catalog;
   `pg_proc`/`pg_index`/`pg_constraint` and friends are empty, and some
-  psql describe shapes are best-effort. See
-  [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before scripting
-  against catalog output.
+  psql describe shapes are best-effort. The client-introspection views
+  `information_schema.table_constraints`, `key_column_usage`,
+  `constraint_column_usage`, `referential_constraints`, `views` and
+  `pg_stat_activity` are queryable with canonical columns but always
+  empty. See [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before
+  scripting against catalog output.
 - **Ordering:** without `ORDER BY`, row order is unspecified (storage
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data

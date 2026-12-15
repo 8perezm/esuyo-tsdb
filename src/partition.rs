@@ -2947,7 +2947,7 @@ fn merged_ts_sorted(
     start_row: u64,
     row_count: u64,
 ) -> Option<bool> {
-    let def = schema.iter().find(|c| c.ty == ColumnType::Timestamp)?;
+    let def = schema.iter().find(|c| c.is_timestamp_column())?;
     if row_count == 0 {
         // Nothing appended: the prefix flag (if any) stands.
         return attributes::read_attrs(partition_root)
@@ -2991,7 +2991,7 @@ fn merged_ts_sorted(
 /// rolls the merge back instead of publishing rows under a stale
 /// flag (a wrong-true flag corrupts ORDER BY/LATEST results).
 fn write_merged_ts_sorted(partition_root: &Path, schema: &[ColumnDef], sorted: bool) -> Result<()> {
-    let Some(def) = schema.iter().find(|c| c.ty == ColumnType::Timestamp) else {
+    let Some(def) = schema.iter().find(|c| c.is_timestamp_column()) else {
         return Ok(());
     };
     let mut flags = attributes::read_attrs(partition_root).unwrap_or_default();
@@ -5430,7 +5430,7 @@ fn recover_partition_dir_inner(
         });
     let live_cluster = live_cluster_pi.as_ref().map(|(name, _)| name.clone());
     if attrs_path.exists() || live_cluster.is_some() {
-        if let Some(def) = schema.iter().find(|c| c.ty == ColumnType::Timestamp) {
+        if let Some(def) = schema.iter().find(|c| c.is_timestamp_column()) {
             let flags = attributes::read_attrs(path).unwrap_or_default();
             let stored = flags.get(&def.name).copied();
             let existing_cluster = attributes::read_cluster(path);
@@ -5926,7 +5926,7 @@ impl Partition {
 
     /// Designated timestamp column: the first `TIMESTAMP` schema column.
     pub fn designated_ts_column(&self) -> Option<&ColumnDef> {
-        self.schema.iter().find(|c| c.ty == ColumnType::Timestamp)
+        self.schema.iter().find(|c| c.is_timestamp_column())
     }
 
     /// Persisted `sorted` attribute for `column` (see module docs).
