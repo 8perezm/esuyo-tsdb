@@ -1308,6 +1308,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::DivisionByZero => "22012",
         EngineError::Overflow(_) => "22003",
         EngineError::Unsupported(_) => "0A000",
+        EngineError::UndefinedFunction(_) => "42883",
         EngineError::TypeError(msg) => {
             if msg.contains("overflow") {
                 "22003"
@@ -1373,6 +1374,7 @@ fn pg_type_of(ty: SqlType) -> Type {
         // Same OID as result rows report for string columns.
         SqlType::Text => Type::VARCHAR,
         SqlType::Timestamp => Type::TIMESTAMP,
+        SqlType::Date => Type::DATE,
         SqlType::Numeric(_) => Type::NUMERIC,
         SqlType::Uuid => Type::UUID,
         SqlType::Null => Type::UNKNOWN,
@@ -1391,6 +1393,7 @@ fn pg_type_size(ty: SqlType) -> i16 {
         SqlType::Float => 8,
         SqlType::Symbol | SqlType::Text | SqlType::Null | SqlType::Numeric(_) => -1,
         SqlType::Timestamp => 8,
+        SqlType::Date => 4,
         SqlType::Uuid => 16,
     }
 }
@@ -1426,6 +1429,7 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 crate::ResultColumn::Text(_) => (Type::VARCHAR, -1),
                 crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
                 crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
+                crate::ResultColumn::Date(_) => (Type::DATE, 4),
                 crate::ResultColumn::Uuid(_) => (Type::UUID, 16),
             };
             let name = rs
@@ -1606,6 +1610,7 @@ fn row_capacity_hint(fields: &[FieldInfo]) -> usize {
                     // BOOL, INT8, FLOAT8, TIMESTAMP (all fixed width)
                     16 => 1,
                     20 | 701 | 1114 => 8,
+                    1082 => 4, // DATE: signed 32-bit days
                     _ => 16,
                 }
             } else {
@@ -1614,6 +1619,7 @@ fn row_capacity_hint(fields: &[FieldInfo]) -> usize {
                     20 => 20,   // INT8: up to 20 digits
                     701 => 24,  // FLOAT8: Display output
                     1114 => 30, // TIMESTAMP: 26 chars
+                    1082 => 12, // DATE: YYYY-MM-DD
                     _ => 16,    // VARCHAR: short-symbol allowance
                 }
             }
@@ -1659,6 +1665,8 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
                 let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                 buf.put_i64(us);
             }
+            // PostgreSQL binary DATE is 4 bytes: days since 2000-01-01.
+            Value::Date(ns) => buf.put_i32(crate::sql::value::date_to_pg_days(*ns)),
             Value::Numeric(d) => buf.put_slice(&d.to_pg_binary()),
             // A stored all-zero UUID is SQL NULL on every output path;
             // binary format must send a -1 length, not 16 zero bytes.
@@ -1676,6 +1684,7 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
             Value::Float(v) => put_f64_text(buf, *v),
             Value::Text(s) => buf.put_slice(s.as_bytes()),
             Value::Timestamp(ns) => put_timestamp_text(buf, *ns),
+            Value::Date(ns) => buf.put_slice(crate::sql::value::format_date_ns(*ns).as_bytes()),
             Value::Numeric(d) => buf.put_slice(d.to_display_string().as_bytes()),
             Value::Uuid(u) if u.is_null() => is_null = true,
             Value::Uuid(u) => buf.put_slice(u.to_string().as_bytes()),
@@ -1848,6 +1857,10 @@ fn encode_field_from_column(
                 }
                 None => is_null = true,
             },
+            crate::ResultColumn::Date(v) => match v.get(row_idx).copied().flatten() {
+                Some(ns) => buf.put_i32(crate::sql::value::date_to_pg_days(ns)),
+                None => is_null = true,
+            },
             crate::ResultColumn::Numeric(v) => match v.get(row_idx) {
                 Some(Some(d)) => buf.put_slice(&d.to_pg_binary()),
                 _ => is_null = true,
@@ -1900,6 +1913,10 @@ fn encode_field_from_column(
             },
             crate::ResultColumn::Timestamp(v) => match v.get(row_idx).copied().flatten() {
                 Some(ns) => put_timestamp_text(buf, ns),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Date(v) => match v.get(row_idx).copied().flatten() {
+                Some(ns) => buf.put_slice(crate::sql::value::format_date_ns(ns).as_bytes()),
                 None => is_null = true,
             },
             crate::ResultColumn::Numeric(v) => match v.get(row_idx) {
@@ -2150,15 +2167,9 @@ fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
             }
             let mut arr = [0u8; 4];
             arr.copy_from_slice(bytes);
-            let days = i32::from_be_bytes(arr) as i64;
-            let secs = days
-                .checked_mul(86_400)
-                .and_then(|d| (PG_EPOCH_US / 1_000_000).checked_add(d))
-                .ok_or_else(|| param_error("date out of range".to_string()))?;
-            let ns = secs
-                .checked_mul(1_000_000_000)
-                .ok_or_else(|| param_error("date out of range".to_string()))?;
-            Ok(Value::Timestamp(ns))
+            let ns = crate::sql::value::pg_days_to_date_ns(i32::from_be_bytes(arr))
+                .map_err(|e| param_error(e.to_string()))?;
+            Ok(Value::Date(ns))
         }
         1700 => Ok(Value::Numeric(
             crate::Decimal::from_pg_binary(bytes).map_err(|e| param_error(e.to_string()))?,
@@ -2218,8 +2229,11 @@ fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
                 .and_then(|u| u.checked())
                 .map_err(|e| uuid_param_error(e, true))?,
         ),
-        Some(1114) | Some(1184) | Some(1082) => Value::Timestamp(
+        Some(1114) | Some(1184) => Value::Timestamp(
             crate::sql::value::parse_timestamp_ns(text).map_err(|_| bad("timestamp"))?,
+        ),
+        Some(1082) => Value::Date(
+            crate::sql::value::parse_date_ns(text).map_err(|e| err_info("22007", e.to_string()))?,
         ),
         Some(_) => Value::Text(text.to_string()),
         None => infer_text_value(text),
@@ -2611,7 +2625,7 @@ fn estimate_result_set_bytes(rs: &ResultSet) -> u64 {
             RC::Long(_) => n * std::mem::size_of::<Option<i64>>() as u64,
             RC::Real(_) => n * std::mem::size_of::<Option<f32>>() as u64,
             RC::Float(_) => n * std::mem::size_of::<Option<f64>>() as u64,
-            RC::Timestamp(_) => n * std::mem::size_of::<Option<i64>>() as u64,
+            RC::Timestamp(_) | RC::Date(_) => n * std::mem::size_of::<Option<i64>>() as u64,
             RC::Numeric(_) => n * (std::mem::size_of::<Option<crate::Decimal>>() as u64 + 16),
             RC::Text(v) => v
                 .iter()
@@ -2648,6 +2662,7 @@ fn fields_from_select_plan(
                 SqlType::Numeric(_) => (Type::NUMERIC, -1),
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (Type::VARCHAR, -1),
                 SqlType::Timestamp => (Type::TIMESTAMP, 8),
+                SqlType::Date => (Type::DATE, 4),
                 SqlType::Uuid => (Type::UUID, 16),
             };
             let typmod = match ty {
@@ -3908,7 +3923,7 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Real => (ColumnType::Real, -1),
                 SqlType::Float => (ColumnType::Float, -1),
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (ColumnType::Symbol, -1),
-                SqlType::Timestamp => (ColumnType::Timestamp, -1),
+                SqlType::Timestamp | SqlType::Date => (ColumnType::Timestamp, -1),
                 SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
                 SqlType::Uuid => (ColumnType::Uuid, -1),
             };
@@ -6384,6 +6399,13 @@ mod tests {
         // Design §6 additions (task B2).
         let code_of = |e: &EngineError| map_engine_error(e).code.clone();
         assert_eq!(
+            code_of(&EngineError::UndefinedFunction(
+                "operator Plus is not defined for timestamp and long".to_string()
+            )),
+            "42883",
+            "no matching operator must be refused like PostgreSQL"
+        );
+        assert_eq!(
             code_of(&EngineError::DuplicateColumn("qty".to_string())),
             "42701"
         );
@@ -6938,6 +6960,10 @@ mod tests {
                     }
                     None => is_null = true,
                 },
+                crate::ResultColumn::Date(v) => match v.get(row_idx).copied().flatten() {
+                    Some(ns) => buf.put_i32(crate::sql::value::date_to_pg_days(ns)),
+                    None => is_null = true,
+                },
                 crate::ResultColumn::Text(_) | crate::ResultColumn::Symbol { .. } => {
                     match col.as_text_at(row_idx) {
                         Some(Some(s)) => buf.put_slice(s.as_bytes()),
@@ -6992,6 +7018,7 @@ mod tests {
                     let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                     buf.put_i64(us);
                 }
+                Value::Date(ns) => buf.put_i32(crate::sql::value::date_to_pg_days(*ns)),
                 Value::Uuid(u) => buf.put_slice(u.as_bytes()),
             }
         } else {
@@ -7273,6 +7300,34 @@ mod tests {
                     "value {i} format={format:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn date_wire_formats_match_postgres() {
+        let ns = crate::sql::value::parse_date_ns("2024-01-01").expect("date");
+        // PostgreSQL binary DATE: signed 32-bit days since 2000-01-01;
+        // 2024-01-01 is day 8766 (independent `datetime.date` calculation).
+        for format in [FieldFormat::Text, FieldFormat::Binary] {
+            let field = FieldInfo::new("d".to_string(), None, None, Type::DATE, format);
+            let mut buf = BytesMut::new();
+            encode_field(&mut buf, &Value::Date(ns), &field);
+            let len = i32::from_be_bytes(buf[0..4].try_into().unwrap());
+            let payload = &buf[4..];
+            if format == FieldFormat::Binary {
+                assert_eq!(payload, &8_766i32.to_be_bytes());
+            } else {
+                assert_eq!(payload, b"2024-01-01");
+            }
+            assert_eq!(len as usize, payload.len());
+        }
+        // Describe (both simple and extended) reports DATE / typlen 4.
+        assert_eq!(pg_type_of(SqlType::Date), Type::DATE);
+        assert_eq!(pg_type_size(SqlType::Date), 4);
+        // Bind decoding of a binary date parameter round-trips to midnight.
+        match decode_binary(1082, &8_766i32.to_be_bytes()) {
+            Ok(Value::Date(v)) => assert_eq!(v, ns),
+            other => panic!("unexpected decode: {other:?}"),
         }
     }
 

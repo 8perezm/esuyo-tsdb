@@ -27,7 +27,7 @@ use crate::types::{
 use super::expr::{AggFunc, BinaryOp, Expr, UnaryOp};
 use super::ext_agg::ExtAggFunc;
 use super::ts_syntax::{AlterSpec, AlterSpecAction, FillSpec, SharedTsCursor, TsCursor};
-use super::value::{parse_timestamp_ns, SqlType, Value};
+use super::value::{parse_date_ns, parse_timestamp_ns, SqlType, Value};
 
 // ---------------------------------------------------------------------------
 // Plan structures
@@ -1028,10 +1028,11 @@ pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
         "UUID" | "GUID" => SqlType::Uuid,
         "REGCLASS" | "OID" | "REGPROC" | "REGPROCEDURE" | "REGTYPE" | "REGOPERATOR" | "REGOPER"
         | "REGROLE" | "REGNAMESPACE" | "REGCOLLATION" | "REGCONFIG" | "REGDICTIONARY" | "DATE" => {
-            // regclass/oid values behave as Long in catalog queries;
-            // DATE (treated as a UTC midnight timestamp) as Timestamp.
+            // regclass/oid values behave as Long in catalog queries.
+            // DATE is stored as a UTC-midnight timestamp but is a distinct
+            // SQL type: day-based arithmetic, `YYYY-MM-DD` output, OID 1082.
             if head == "DATE" {
-                SqlType::Timestamp
+                SqlType::Date
             } else {
                 SqlType::Long
             }
@@ -7377,7 +7378,10 @@ fn is_textish(ty: SqlType) -> bool {
 }
 
 fn is_timestampish(ty: SqlType) -> bool {
-    matches!(ty, SqlType::Timestamp | SqlType::Text | SqlType::Null)
+    matches!(
+        ty,
+        SqlType::Timestamp | SqlType::Date | SqlType::Text | SqlType::Null
+    )
 }
 
 /// Whether two types may be compared (SQL `=`/`<`/... and friends).
@@ -7394,6 +7398,13 @@ fn comparable(a: SqlType, b: SqlType) -> bool {
     (a == SqlType::Timestamp && b == SqlType::Text)
         || (a == SqlType::Text && b == SqlType::Timestamp)
         || (a == SqlType::Timestamp && b == SqlType::Timestamp)
+        // PostgreSQL implicitly casts DATE to TIMESTAMP for mixed
+        // comparisons; an unknown text literal coerces to DATE.
+        || (a == SqlType::Date && b == SqlType::Text)
+        || (a == SqlType::Text && b == SqlType::Date)
+        || (a == SqlType::Date && b == SqlType::Date)
+        || (a == SqlType::Date && b == SqlType::Timestamp)
+        || (a == SqlType::Timestamp && b == SqlType::Date)
         || (a == SqlType::Bool && b == SqlType::Bool)
         || (a == SqlType::Uuid && b == SqlType::Uuid)
         // PostgreSQL coerces an unknown text literal to uuid in
@@ -7454,6 +7465,7 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
         // (the comparison itself is exact; no typmod rounding).
         SqlType::Numeric(_) => Value::Numeric(Decimal::parse(t)?),
         SqlType::Uuid => Value::Uuid(crate::uuid::Uuid::parse(t)?.checked()?),
+        SqlType::Date => Value::Date(parse_date_ns(t)?),
         _ => return Ok(expr),
     };
     Ok(Expr::Literal(v))
@@ -7470,6 +7482,14 @@ fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {
     }
     if right.ty() == SqlType::Uuid && left.ty() == SqlType::Text {
         return Ok((coerce_text_literal(left, SqlType::Uuid)?, right));
+    }
+    // An unknown text literal compared with a DATE is a date literal in
+    // PostgreSQL: `date_col = '2024-01-01 12:00'` truncates to midnight.
+    if left.ty() == SqlType::Date && right.ty() == SqlType::Text {
+        return Ok((left, coerce_text_literal(right, SqlType::Date)?));
+    }
+    if right.ty() == SqlType::Date && left.ty() == SqlType::Text {
+        return Ok((coerce_text_literal(left, SqlType::Date)?, right));
     }
     if comparable(left.ty(), right.ty()) {
         return Ok((left, right));
@@ -7988,6 +8008,11 @@ fn unify_types(tys: &[SqlType]) -> Result<SqlType> {
                 // Int > Short.
                 acc = numeric_widest(acc, ty);
             }
+        } else if (acc == SqlType::Date && ty == SqlType::Timestamp)
+            || (acc == SqlType::Timestamp && ty == SqlType::Date)
+        {
+            // PG promotes DATE + TIMESTAMP in CASE/coalesce to TIMESTAMP.
+            acc = SqlType::Timestamp;
         } else if is_textish(acc) && is_textish(ty) {
             acc = SqlType::Text;
         } else {
@@ -8029,22 +8054,41 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
             return type_error(format!("operator {op:?} is not defined for text operands"));
         }
     }
-    if left == SqlType::Timestamp || right == SqlType::Timestamp {
-        // Integer deltas (any width, nanoseconds as before) may be
-        // added to / subtracted from a timestamp.
-        let delta = |t: SqlType| t.is_integer() || t == SqlType::Null;
+    if left == SqlType::Date || right == SqlType::Date {
+        // PostgreSQL: `date + integer` / `integer + date` / `date - integer`
+        // return date; `date - date` returns integer whole days. There is no
+        // `date *`, `date /`, or `date + timestamp` operator — refuse those
+        // with 42883 rather than answering with a wrong value/type.
+        let whole_days = |t: SqlType| t.is_integer() || t == SqlType::Null;
         return match (op, left, right) {
-            (BinaryOp::Plus, SqlType::Timestamp, r) | (BinaryOp::Minus, SqlType::Timestamp, r)
-                if delta(r) =>
+            (BinaryOp::Plus, SqlType::Date, r) | (BinaryOp::Minus, SqlType::Date, r)
+                if whole_days(r) =>
             {
-                Ok(SqlType::Timestamp)
+                Ok(SqlType::Date)
             }
-            (BinaryOp::Plus, l, SqlType::Timestamp) if delta(l) => Ok(SqlType::Timestamp),
-            (BinaryOp::Minus, SqlType::Null, SqlType::Timestamp) => Ok(SqlType::Timestamp),
-            (BinaryOp::Minus, SqlType::Timestamp, SqlType::Timestamp) => Ok(SqlType::Long),
-            _ => type_error(format!(
+            (BinaryOp::Plus, l, SqlType::Date) if whole_days(l) => Ok(SqlType::Date),
+            (BinaryOp::Minus, SqlType::Date, SqlType::Date) => Ok(SqlType::Int),
+            (BinaryOp::Minus, SqlType::Null, SqlType::Date) => Ok(SqlType::Date),
+            _ => Err(Error::UndefinedFunction(format!(
                 "operator {op:?} is not defined for {left} and {right}"
-            )),
+            ))),
+        };
+    }
+    if left == SqlType::Timestamp || right == SqlType::Timestamp {
+        // PostgreSQL has no `timestamp + integer` / `timestamp - integer`
+        // operator: the old engine silently added integer *nanoseconds*
+        // (invisible at text precision). Refuse with 42883 instead. The
+        // `timestamp +/- interval` case is folded to a nanosecond LONG by
+        // `plan_op` before reaching here and stays supported.
+        return match (op, left, right) {
+            (BinaryOp::Minus, SqlType::Timestamp, SqlType::Timestamp) => Ok(SqlType::Long),
+            (BinaryOp::Plus, SqlType::Timestamp, SqlType::Null)
+            | (BinaryOp::Minus, SqlType::Timestamp, SqlType::Null)
+            | (BinaryOp::Plus, SqlType::Null, SqlType::Timestamp)
+            | (BinaryOp::Minus, SqlType::Null, SqlType::Timestamp) => Ok(SqlType::Timestamp),
+            _ => Err(Error::UndefinedFunction(format!(
+                "operator {op:?} is not defined for {left} and {right}"
+            ))),
         };
     }
     if (left.is_numeric() || left == SqlType::Null)
@@ -8585,6 +8629,10 @@ impl<'a> ExprPlanner<'a> {
         if target == SqlType::Timestamp {
             let ns = parse_timestamp_ns(&text)?;
             return Ok(Expr::Literal(Value::Timestamp(ns)));
+        }
+        if target == SqlType::Date {
+            let ns = parse_date_ns(&text)?;
+            return Ok(Expr::Literal(Value::Date(ns)));
         }
         Ok(Expr::Cast {
             expr: Box::new(Expr::Literal(Value::Text(text))),

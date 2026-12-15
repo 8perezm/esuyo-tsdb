@@ -1101,6 +1101,10 @@ fn cell_str(col: &ResultColumn, i: usize) -> String {
             Some(x) => format!("t{x}"),
             None => "NULL".into(),
         },
+        ResultColumn::Date(v) => match v[i] {
+            Some(x) => format!("d{x}"),
+            None => "NULL".into(),
+        },
         ResultColumn::Numeric(v) => match &v[i] {
             Some(d) => d.to_display_string(),
             None => "NULL".into(),
@@ -1164,7 +1168,7 @@ fn result_summary(rs: &ResultSet) -> String {
                     if nn == 0 { 0 } else { mx }
                 ));
             }
-            ResultColumn::Timestamp(v) => {
+            ResultColumn::Timestamp(v) | ResultColumn::Date(v) => {
                 let mut nn = 0u64;
                 let mut sum: i128 = 0;
                 let mut mn = i64::MAX;

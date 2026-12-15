@@ -42,6 +42,10 @@ pub enum SqlType {
     Text,
     /// `TIMESTAMP` (ns since epoch); NULL is `i64::MIN`
     Timestamp,
+    /// `DATE` (UTC midnight ns since epoch, stored in a TIMESTAMP column).
+    /// A distinct SQL type so date arithmetic and Describe differ from
+    /// timestamp; the underlying bytes are unchanged.
+    Date,
     /// `NUMERIC(p,s)` exact decimal; carries the PostgreSQL typmod
     /// (`-1` = unconstrained, see `crate::types::encode_numeric_typmod`).
     Numeric(i32),
@@ -114,7 +118,7 @@ impl SqlType {
             SqlType::Real => Some(ColumnType::Real),
             SqlType::Float => Some(ColumnType::Float),
             SqlType::Symbol | SqlType::Text => Some(ColumnType::Symbol),
-            SqlType::Timestamp => Some(ColumnType::Timestamp),
+            SqlType::Timestamp | SqlType::Date => Some(ColumnType::Timestamp),
             SqlType::Numeric(_) => Some(ColumnType::Numeric),
             SqlType::Uuid => Some(ColumnType::Uuid),
             SqlType::Null => None,
@@ -133,6 +137,7 @@ impl SqlType {
             SqlType::Symbol => "symbol",
             SqlType::Text => "text",
             SqlType::Timestamp => "timestamp",
+            SqlType::Date => "date",
             SqlType::Numeric(_) => "numeric",
             SqlType::Uuid => "uuid",
             SqlType::Null => "null",
@@ -179,6 +184,11 @@ pub enum Value {
     Text(String),
     /// Timestamp, nanoseconds since the Unix epoch (UTC).
     Timestamp(i64),
+    /// Date, stored as UTC-midnight nanoseconds since the epoch. The
+    /// bytes are exactly those a `TIMESTAMP` at midnight would carry;
+    /// the separate variant keeps SQL `date` semantics (day arithmetic,
+    /// `YYYY-MM-DD` text, OID 1082) distinct from `timestamp`.
+    Date(i64),
     /// Exact decimal value (specials are genuine values here:
     /// `NaN`/`±Infinity` are not NULL for numeric).
     Numeric(Decimal),
@@ -209,6 +219,7 @@ impl Value {
             }
             Value::Text(s) => Some(s.clone()),
             Value::Timestamp(ns) => Some(format_timestamp_ns(*ns)),
+            Value::Date(ns) => Some(format_date_ns(*ns)),
             Value::Numeric(d) => Some(d.to_display_string()),
             Value::Uuid(u) => {
                 if u.is_null() {
@@ -293,6 +304,8 @@ pub enum ResultColumn {
     },
     /// Timestamp column (ns since epoch).
     Timestamp(Vec<Option<i64>>),
+    /// Date column (UTC-midnight ns since epoch; rendered as `YYYY-MM-DD`).
+    Date(Vec<Option<i64>>),
     /// Exact decimal column.
     Numeric(Vec<Option<Decimal>>),
     /// UUID/GUID column (`None` is the all-null sentinel).
@@ -507,6 +520,7 @@ impl ResultColumn {
             SqlType::Numeric(_) => ResultColumn::Numeric(Vec::new()),
             SqlType::Uuid => ResultColumn::Uuid(Vec::new()),
             SqlType::Timestamp => ResultColumn::Timestamp(Vec::new()),
+            SqlType::Date => ResultColumn::Date(Vec::new()),
             SqlType::Symbol | SqlType::Text | SqlType::Null => ResultColumn::Text(Vec::new()),
         }
     }
@@ -562,6 +576,7 @@ impl ResultColumn {
             ResultColumn::Text(v) => v.len(),
             ResultColumn::Symbol { ids, .. } => ids.len(),
             ResultColumn::Timestamp(v) => v.len(),
+            ResultColumn::Date(v) => v.len(),
             ResultColumn::Numeric(v) => v.len(),
             ResultColumn::Uuid(v) => v.len(),
         }
@@ -585,6 +600,7 @@ impl ResultColumn {
             ResultColumn::Text(v) => v.reserve(additional),
             ResultColumn::Symbol { ids, .. } => ids.reserve(additional),
             ResultColumn::Timestamp(v) => v.reserve(additional),
+            ResultColumn::Date(v) => v.reserve(additional),
             ResultColumn::Numeric(v) => v.reserve(additional),
             ResultColumn::Uuid(v) => v.reserve(additional),
         }
@@ -794,6 +810,10 @@ pub(crate) fn column_value(column: &ResultColumn, i: usize) -> Value {
             Some(Some(x)) => Value::Timestamp(*x),
             _ => Value::Null,
         },
+        ResultColumn::Date(v) => match v.get(i) {
+            Some(Some(x)) => Value::Date(*x),
+            _ => Value::Null,
+        },
         ResultColumn::Numeric(v) => match v.get(i) {
             Some(Some(d)) => Value::Numeric(d.clone()),
             _ => Value::Null,
@@ -931,6 +951,24 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
                 )))
             }
         },
+        ResultColumn::Date(v) => match value {
+            Value::Null => v.push(None),
+            Value::Date(x) => v.push(if x == i64::MIN { None } else { Some(x) }),
+            // Sort/group/join paths that carry dates in the type-erased
+            // timestamp vector re-tag here. Truncate to midnight so a
+            // time-of-day can never leak into a DATE result.
+            Value::Timestamp(ns) => v.push(if ns == i64::MIN {
+                None
+            } else {
+                Some(start_of_day_ns(ns))
+            }),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a date result column",
+                    value_kind(&other)
+                )))
+            }
+        },
         ResultColumn::Numeric(v) => match value {
             Value::Null => v.push(None),
             Value::Numeric(d) => v.push(Some(d)),
@@ -985,6 +1023,7 @@ fn value_kind(v: &Value) -> &'static str {
         Value::Float(_) => "double",
         Value::Text(_) => "text",
         Value::Timestamp(_) => "timestamp",
+        Value::Date(_) => "date",
         Value::Numeric(_) => "numeric",
         Value::Uuid(_) => "uuid",
     }
@@ -1518,6 +1557,53 @@ pub(crate) fn format_timestamp_ns(ns: i64) -> String {
     )
 }
 
+/// Format a DATE (UTC-midnight ns) as `YYYY-MM-DD`, PostgreSQL's date
+/// output form (no time-of-day, no fractional seconds).
+pub(crate) fn format_date_ns(ns: i64) -> String {
+    let (year, month, day) = civil_from_days(ns.div_euclid(NS_PER_DAY));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Parse a DATE from text. PostgreSQL accepts a timestamp string in a
+/// date context and takes its calendar day, so reuse the timestamp
+/// parser and truncate to midnight.
+pub(crate) fn parse_date_ns(text: &str) -> Result<i64> {
+    Ok(start_of_day_ns(parse_timestamp_ns(text)?))
+}
+
+/// Add whole days to a DATE. The stored bytes stay UTC-midnight ns; only
+/// the day count changes (no time-of-day is ever introduced).
+pub(crate) fn date_add_days(ns: i64, days: i64) -> Result<i64> {
+    let out = i128::from(ns) + i128::from(days) * i128::from(NS_PER_DAY);
+    let out = i64::try_from(out).map_err(|_| Error::Overflow("date out of range".into()))?;
+    if out == i64::MIN {
+        return Err(Error::Overflow("date out of range".into()));
+    }
+    Ok(out)
+}
+
+/// PostgreSQL `date - date` returns `integer`: the whole-day difference.
+pub(crate) fn date_diff_days(a: i64, b: i64) -> Result<i64> {
+    let days = (i128::from(a) - i128::from(b)) / i128::from(NS_PER_DAY);
+    i64::try_from(days).map_err(|_| Error::Overflow("date difference overflowed".into()))
+}
+
+/// Days offset used by PostgreSQL's binary date format (2000-01-01 is day 0).
+const PG_DATE_EPOCH_DAYS: i64 = 10_957;
+
+/// Encode a DATE as PostgreSQL's 4-byte binary date (days since 2000-01-01).
+pub(crate) fn date_to_pg_days(ns: i64) -> i32 {
+    (ns.div_euclid(NS_PER_DAY) - PG_DATE_EPOCH_DAYS) as i32
+}
+
+/// Decode PostgreSQL's 4-byte binary date into UTC-midnight ns.
+pub(crate) fn pg_days_to_date_ns(days: i32) -> Result<i64> {
+    (i64::from(days) + PG_DATE_EPOCH_DAYS)
+        .checked_mul(NS_PER_DAY)
+        .filter(|ns| *ns != i64::MIN)
+        .ok_or_else(|| Error::TypeError("date out of range".into()))
+}
+
 /// `date_trunc(unit, ts)` (UTC) with PostgreSQL semantics for
 /// `second`/`minute`/`hour`/`day`/`week`/`month`/`quarter`/`year`
 /// (plurals accepted, as in PG).  `week` truncates to Monday of the
@@ -1712,6 +1798,50 @@ pub(crate) fn now_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_helpers_match_independent_calendar_arithmetic() {
+        // Python reference: date(2024,1,1) + timedelta(days=5) == 2024-01-06;
+        // (date(2024,3,1) - date(2024,2,28)).days == 2.
+        let d = parse_date_ns("2024-01-01").expect("date");
+        assert_eq!(format_date_ns(d), "2024-01-01");
+        assert_eq!(
+            format_date_ns(date_add_days(d, 5).expect("+5")),
+            "2024-01-06"
+        );
+        assert_eq!(
+            format_date_ns(date_add_days(d, -1).expect("-1")),
+            "2023-12-31"
+        );
+        assert_eq!(
+            date_diff_days(
+                parse_date_ns("2024-03-01").expect("d1"),
+                parse_date_ns("2024-02-28").expect("d2")
+            )
+            .expect("diff"),
+            2
+        );
+        // A timestamp cast to date drops the time of day, keeping the day.
+        assert_eq!(
+            format_date_ns(start_of_day_ns(
+                parse_timestamp_ns("2024-01-10 23:59:59").expect("ts")
+            )),
+            "2024-01-10"
+        );
+        // Binary date: 4-byte signed days since 2000-01-01 (day 0).
+        assert_eq!(
+            date_to_pg_days(parse_date_ns("2000-01-01").expect("epoch")),
+            0
+        );
+        assert_eq!(date_to_pg_days(d), 8_766);
+        assert_eq!(
+            format_date_ns(pg_days_to_date_ns(8_766).expect("decode")),
+            "2024-01-01"
+        );
+        assert!(pg_days_to_date_ns(i32::MAX).is_err());
+        // Out-of-range day arithmetic is refused, never silently wrapped.
+        assert!(date_add_days(i64::MAX - 1, 1).is_err());
+    }
 
     #[test]
     fn timestamp_parse_format_round_trip() {

@@ -17,7 +17,7 @@
 
 use super::super::expr::{AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
 use super::super::plan::AggregateDef;
-use super::super::value::{SqlType, Value};
+use super::super::value::{date_add_days, date_diff_days, SqlType, Value};
 use super::{
     acc_at, gid_at, internal_err, kept, kern_sum_long, kern_sum_num_cand, num_minmax_push_cand,
     Acc, MaskPred, NumCand,
@@ -448,6 +448,42 @@ fn binary(
     right_ty: SqlType,
     ty: SqlType,
 ) -> Result<Option<Val>> {
+    // Date arithmetic (dates are midnight-nanosecond timestamp scalars).
+    if left_ty == SqlType::Date || right_ty == SqlType::Date || ty == SqlType::Date {
+        if left_ty == SqlType::Date && right_ty == SqlType::Date && op == BinaryOp::Minus {
+            let x = match a {
+                Val::Timestamp(v) => v,
+                _ => return Err(Error::TypeError("expected a date".into())),
+            };
+            let y = match b {
+                Val::Timestamp(v) => v,
+                _ => return Err(Error::TypeError("expected a date".into())),
+            };
+            return date_diff_days(x, y).map(|d| Some(Val::Long(d)));
+        }
+        if matches!(op, BinaryOp::Plus | BinaryOp::Minus) {
+            let date_on_left = left_ty == SqlType::Date;
+            let (base, days) = match (a, b) {
+                (Val::Timestamp(x), Val::Long(y)) if date_on_left => (x, y),
+                (Val::Long(x), Val::Timestamp(y)) if !date_on_left => (y, x),
+                _ => {
+                    return Err(Error::UndefinedFunction(format!(
+                        "operator {op:?} is not defined for {left_ty} and {right_ty}"
+                    )))
+                }
+            };
+            let days = if date_on_left && op == BinaryOp::Minus {
+                days.checked_neg()
+                    .ok_or_else(|| Error::Overflow("date arithmetic overflowed".into()))?
+            } else {
+                days
+            };
+            return date_add_days(base, days).map(|v| Some(Val::Timestamp(v)));
+        }
+        return Err(Error::UndefinedFunction(format!(
+            "operator {op:?} is not defined for {left_ty} and {right_ty}"
+        )));
+    }
     // Timestamp arithmetic (ts +/- integer; ts - ts -> long nanoseconds).
     if ty == SqlType::Timestamp || (left_ty == SqlType::Timestamp && right_ty == SqlType::Timestamp)
     {

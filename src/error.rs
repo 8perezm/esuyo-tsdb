@@ -125,6 +125,12 @@ pub enum Error {
     #[error("type error: {0}")]
     TypeError(String),
 
+    /// No operator/cast exists for the supplied operand types. Mapped to
+    /// PostgreSQL's `42883` (`undefined_function`) on the wire: a query like
+    /// `timestamp + integer` must be *refused*, never silently answered.
+    #[error("operator does not exist: {0}")]
+    UndefinedFunction(String),
+
     /// Integer division (or modulo) by zero. Float division follows IEEE-754.
     #[error("division by zero")]
     DivisionByZero,

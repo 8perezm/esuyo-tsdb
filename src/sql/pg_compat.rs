@@ -449,7 +449,8 @@ fn dummy_value(oid: Option<u32>) -> Value {
         Some(OID_BOOL) => Value::Bool(false),
         Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID) => Value::Long(0),
         Some(OID_FLOAT4) | Some(OID_FLOAT8) => Value::Float(0.0),
-        Some(OID_TIMESTAMP) | Some(OID_TIMESTAMPTZ) | Some(OID_DATE) => Value::Timestamp(0),
+        Some(OID_TIMESTAMP) | Some(OID_TIMESTAMPTZ) => Value::Timestamp(0),
+        Some(OID_DATE) => Value::Date(0),
         Some(OID_TEXT) | Some(OID_VARCHAR) | Some(OID_BPCHAR) | Some(19) => {
             Value::Text(String::new())
         }
@@ -619,6 +620,11 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
                 uses_odbc_syntax: false,
             })
         }
+        Value::Date(ns) => sast::Expr::TypedString(sast::TypedString {
+            data_type: sast::DataType::Date,
+            value: sast::Value::SingleQuotedString(crate::sql::value::format_date_ns(*ns)).into(),
+            uses_odbc_syntax: false,
+        }),
         Value::Uuid(u) => {
             if hint == Some(OID_UUID) {
                 cast_expr(string_value(&u.to_string()), sast::DataType::Uuid)
