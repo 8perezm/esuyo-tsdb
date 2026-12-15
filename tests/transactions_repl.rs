@@ -44,7 +44,11 @@ async fn exec_ok(client: &Client, sql: &str) {
 }
 
 fn engine_count(engine: &Engine) -> i64 {
-    match engine.execute("SELECT COUNT(*) FROM trades") {
+    engine_count_table(engine, "trades")
+}
+
+fn engine_count_table(engine: &Engine, table: &str) -> i64 {
+    match engine.execute(&format!("SELECT COUNT(*) FROM {table}")) {
         Ok(QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
             Some(esuyo_tsdb::Value::Long(n)) => *n,
             other => panic!("unexpected count value {other:?}"),
@@ -189,6 +193,100 @@ async fn manual_replica_sees_block_only_at_commit() {
         "ROLLBACK wrote log records"
     );
     assert_eq!(engine_count(&follower), 2);
+
+    pg.shutdown().await;
+    leader_node.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_replica_multi_table_block_converges_atomically() {
+    // A block staging two tables commits behind one Batch decision
+    // record: the follower sees both tables' rows only at the
+    // commit marker, and a rollback changes nothing anywhere.
+    let secret = b"tx-repl-secret".to_vec();
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    leader.execute(CREATE_TRADES).expect("create trades");
+    leader
+        .execute("CREATE TABLE other (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+        .expect("create other");
+    let leader_node = serve(Arc::clone(&leader), Arc::clone(&lstate), &secret, None).await;
+    let laddr = leader_node.repl_addr().unwrap().to_string();
+
+    let (follower, fstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    assert!(fstate.set_leader_addr(Some(laddr.clone())).is_ok());
+    let _fnode = serve(
+        Arc::clone(&follower),
+        Arc::clone(&fstate),
+        &secret,
+        Some(laddr.clone()),
+    )
+    .await;
+    wait_seq(&fstate, lstate.applied_seq(), "follower (seed)");
+
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&leader), pg_cfg)
+        .await
+        .expect("pg start");
+    let addr = pg.local_addr();
+    let writer = connect(addr).await;
+
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.5, 10)",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "INSERT INTO other VALUES ('2026-12-11 10:00:00', 'BBB', 2.5, 20)",
+    )
+    .await;
+    assert_eq!(
+        engine_count_table(&follower, "trades"),
+        0,
+        "replica trades early"
+    );
+    assert_eq!(
+        engine_count_table(&follower, "other"),
+        0,
+        "replica other early"
+    );
+
+    let seq_before = lstate.applied_seq();
+    exec_ok(&writer, "COMMIT").await;
+    let seq_after = lstate.applied_seq();
+    assert!(seq_after > seq_before, "multi-table COMMIT must log");
+    wait_seq(&fstate, seq_after, "follower (multi-table commit)");
+    assert_eq!(engine_count_table(&leader, "trades"), 1);
+    assert_eq!(engine_count_table(&leader, "other"), 1);
+    assert_eq!(engine_count_table(&follower, "trades"), 1, "replica trades");
+    assert_eq!(engine_count_table(&follower, "other"), 1, "replica other");
+
+    // Rollback: no log records, no changes anywhere.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'CCC', 3.5, 30)",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "INSERT INTO other VALUES ('2026-12-12 10:00:00', 'DDD', 4.5, 40)",
+    )
+    .await;
+    let seq_before_rollback = lstate.applied_seq();
+    exec_ok(&writer, "ROLLBACK").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(lstate.applied_seq(), seq_before_rollback, "rollback logged");
+    assert_eq!(engine_count_table(&follower, "trades"), 1);
+    assert_eq!(engine_count_table(&follower, "other"), 1);
 
     pg.shutdown().await;
     leader_node.shutdown();
@@ -455,6 +553,40 @@ async fn raft_cluster_converges_on_committed_block_only() {
     exec_ok(&writer, "ROLLBACK").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     wait_all_counts(&cluster, 3, "after rollback").await;
+
+    // Multi-table block: one Batch decision in a single Raft entry
+    // publishes both tables on every node together.
+    leader
+        .execute("CREATE TABLE other (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+        .expect("create other on leader");
+    let created_seq = cluster.nodes[leader_idx].st().applied_seq();
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), created_seq, "create other");
+    }
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 12:00:00', 'EEE', 5.5, 50)",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "INSERT INTO other VALUES ('2026-12-11 12:00:00', 'FFF', 6.5, 60)",
+    )
+    .await;
+    wait_all_counts(&cluster, 3, "multi-table staged (pre-commit)").await;
+    exec_ok(&writer, "COMMIT").await;
+    wait_all_counts(&cluster, 4, "multi-table after commit").await;
+    let commit_seq = cluster.nodes[leader_idx].st().applied_seq();
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), commit_seq, "multi-table commit applied");
+        assert_eq!(
+            engine_count_table(&node.eng(), "other"),
+            1,
+            "node {} other after multi-table commit",
+            node.id
+        );
+    }
 
     pg.shutdown().await;
     cluster.stop_all().await;

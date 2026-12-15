@@ -1244,14 +1244,15 @@ async fn transactions_pinning_and_aborted_state() {
     .await
     .expect("tx insert");
     // Real transactions (docs/design/TRANSACTIONS.md): the block's
-    // own session cannot read its staged rows back — the count query
-    // is refused 0A000 (never a silently incomplete answer), and
-    // that error puts the block in the aborted state.
-    let count_err = tx.query("SELECT COUNT(*) FROM trades", &[]).await;
-    assert!(
-        count_err.is_err(),
-        "in-tx count over staged rows must be refused: {count_err:?}"
-    );
+    // own session reads its staged rows back — the count includes
+    // the staged insert (2 seeded + 1 staged) — while the row is
+    // still invisible outside the block until COMMIT.
+    let rows = tx
+        .query("SELECT COUNT(*) FROM trades", &[])
+        .await
+        .expect("in-tx count over staged rows");
+    let in_tx_count: i64 = rows[0].get(0);
+    assert_eq!(in_tx_count, 3, "in-tx count must include the staged row");
 
     // Error inside the transaction: the following statement is
     // rejected (aborted state). ROLLBACK must reach the pinned

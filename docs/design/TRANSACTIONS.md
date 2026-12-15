@@ -1,6 +1,7 @@
 # Real transactions for writes (`BEGIN` … `COMMIT` / `ROLLBACK`)
 
-Status: **IMPLEMENTED** (single-table write blocks; see Limitations).
+Status: **IMPLEMENTED**, including multi-table blocks (see
+Limitations for the one remaining refusal).
 This note is the contract the code follows. It builds on the
 atomic-COPY substrate (`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md`,
 `docs/INGEST.md`): one durable commit marker decides publish-vs-discard,
@@ -8,14 +9,20 @@ then a single in-memory publish makes the change visible everywhere at
 once.
 
 **The one-sentence design:** inside an explicit block, `INSERT` and
-`COPY FROM` rows are *staged in memory* in the owning session's buffer —
-invisible to every other session, unwritten to disk or log — and
-`COMMIT` publishes the whole buffer through the existing COPY
-transaction machinery (`TxBegin`/`TxChunk`/`TxCommit`), so all modes
-(standalone journal, manual WAL replication, Raft) inherit its
-all-or-nothing publish, crash recovery, and follower convergence.
-`ROLLBACK`, a dropped connection, or a crash before `COMMIT` discards
-the buffer; nothing was ever landed, so there is nothing to undo.
+`COPY FROM` rows are *staged in memory* in the owning session's buffer
+(per table, across day partitions) — invisible to every other session,
+unwritten to disk or log — and `COMMIT` publishes the whole buffer
+through the existing COPY transaction machinery
+(`TxBegin`/`TxChunk`/`TxCommit`), so all modes (standalone journal,
+manual WAL replication, Raft) inherit its all-or-nothing publish,
+crash recovery, and follower convergence. For a multi-table block
+there is still exactly one decision: in WAL modes every table's
+`TxCommit` rides in a single `Batch` record; in standalone mode a
+journal group (intent file → per-table journal COMMITs → decided
+marker) is the decision, and recovery rolls grouped journals forward
+only when the decided marker is durable. `ROLLBACK`, a dropped
+connection, or a crash before `COMMIT` discards the buffer; nothing
+was ever landed, so there is nothing to undo.
 
 ---
 
@@ -25,9 +32,12 @@ the buffer; nothing was ever landed, so there is nothing to undo.
 
 - Inside `BEGIN` … `COMMIT`, staged rows are invisible to all other
   sessions until the commit marker applies. At `COMMIT` they appear
-  all at once, across every day partition touched, on every node:
-  the publish is the COPY substrate's single
-  `publish_visible_batch` per table, driven by one `TxCommit` record.
+  all at once, across every day partition and every table touched,
+  on every node: the publish is the COPY substrate's single
+  `publish_visible_batch` per table, driven by one decision (one
+  `Batch` record in WAL modes; the journal-group decided marker in
+  standalone mode). A block may stage several tables (INSERT and
+  COPY FROM mixed); the commit is all-or-nothing across all of them.
 - `ROLLBACK`, client disconnect at any point, and server crash before
   `COMMIT` discard the block. Because staging is memory-only, even a
   hard crash between staging and commit leaves no trace (no WAL
@@ -50,24 +60,21 @@ engine's per-statement visible-watermark snapshots), including data
 committed by other sessions after this block began. There is no
 repeatable-read snapshot for the block as a whole.
 
-One deliberate deviation from PostgreSQL, in the direction of
-loudness rather than wrongness: **a session does not see its own
-staged rows in its queries.** Merging pending rows into an arbitrary
-`SELECT` (aggregates, joins, windows) cannot be done correctly by
-bolting them onto a result set, so while the block holds staged rows
-the following fail with SQLSTATE `0A000` and a clear message,
-*never* a silently-incomplete answer:
-
-- any `SELECT` (simple or extended protocol, including streamed
-  shapes and data-modifying statements that read first), and
-- `COPY … TO STDOUT` by the same session (including `SUBSCRIBE`).
-
-Reads in a block with an empty buffer behave exactly as autocommit
-reads. `INSERT … RETURNING` is unaffected: it returns the statement's
-own rows from the builder capture. `INSERT … SELECT` inside a block
-is refused (`0A000`), since its source would read committed state
-only and could silently omit staged rows when the source is the
-staged table.
+**A session reads its own staged rows.** Staged rows are appended to
+the owning session's scans as an extra in-memory source (the generic
+gather sites re-apply the statement's filters/aggregates/joins over
+committed + staged data), so plain `SELECT`s, aggregates, joins,
+`INSERT … SELECT` sources, and `UPDATE`/`DELETE` targets inside the
+block all see them. Specialised fast paths (sample-by, latest-on,
+streaming joins) decline to the generic engine path while the block
+holds staged rows rather than answer from committed state alone;
+symbols that exist only in staged rows are pre-interned so
+symbol-partition pruning cannot hide them. The one remaining
+refusal: `COPY … TO STDOUT` (and `SUBSCRIBE`) by this session while
+rows are staged fails with SQLSTATE `0A000`, because those streams
+serve committed state and cannot carry the overlay — refused loudly,
+never a silently-incomplete answer. Reads in a block with an empty
+buffer behave exactly as autocommit reads.
 
 Other sessions are unaffected: a subscriber (`COPY … SUBSCRIBE`)
 receives rows only at their commit marker, as with COPY today — a
@@ -75,24 +82,19 @@ staged row produces no tick until `COMMIT` publishes it.
 
 ### 1.3 Failed blocks (25P02)
 
-A statement error inside a block (type error, refused statement,
-staging-bound exceeded, failed COPY, …) puts the block in the
-PostgreSQL failed state: every further statement is rejected with
-SQLSTATE `25P02` (“current transaction is aborted…”) until
-`ROLLBACK`, or `ROLLBACK TO SAVEPOINT` when a savepoint was taken
-before the error. `COMMIT` of a failed block is **not** special-cased
-to PostgreSQL's silent-rollback-and-succeed: the staged rows were
-still publishable only if the failing statement staged nothing —
-by construction a failed statement stages nothing (INSERT builds its
-partitions before merging; COPY merges only at a successful
-CopyDone) — so `COMMIT` after an error publishes the rows staged by
-*successful* earlier statements and reports any failure. Clients
-that follow the usual “any error ⇒ rollback” pattern get exactly
-PostgreSQL's outcome (nothing applied); clients that `COMMIT` after
-an error get the successful prefix — documented here because it
-differs from PostgreSQL, where `COMMIT` of an aborted block rolls
-back. (The aborted state itself, and `ROLLBACK TO` clearing it,
-match PostgreSQL.)
+A statement error inside a block (type error, staging-bound
+exceeded, failed COPY, …) puts the block in the PostgreSQL failed
+state: every further statement is rejected with SQLSTATE `25P02`
+(“current transaction is aborted…”) until `ROLLBACK`, or
+`ROLLBACK TO SAVEPOINT` when a savepoint was taken before the error.
+`COMMIT` of a failed block follows PostgreSQL: the whole buffer is
+**discarded**, the command tag is `ROLLBACK`, and nothing staged by
+the block is published — never a silently-published successful
+prefix. (By construction a failed statement stages nothing anyway:
+INSERT builds its partitions before merging; COPY merges only at a
+successful CopyDone.) If the block also ran an immediate
+(non-transactional, §1.5) statement, the failed `COMMIT` repeats a
+WARNING listing those effects as still applied.
 
 ### 1.4 Savepoints
 
@@ -110,34 +112,49 @@ Correct, implemented against the in-memory buffer:
   state. Reusing a name shadows the earlier savepoint; rollback and
   release address the most recent one. Unquoted names fold to lower
   case; quoted names keep their case.
+- Savepoints cover only staged rows: after a publish-first immediate
+  statement (§1.5) every savepoint snapshot is rebased to the now-empty
+  buffer, so `ROLLBACK TO` discards rows staged after the publish but
+  can never unpublish them.
 
-### 1.5 What is refused inside a block, and why
+### 1.5 Statements that run immediately inside a block
 
-`UPDATE`, `DELETE`, and all DDL (`CREATE`/`DROP`/`ALTER`/`RENAME
-TABLE`, `SEAL`, `COMPRESS`, `VACUUM`, `INSERT … SELECT`) are refused
-inside an explicit block with SQLSTATE `0A000` and a message saying
-the statement would apply immediately and could not be rolled back.
-Making them transactional would require staging tombstone/patch
-state alongside the append buffer and a multi-effect commit marker;
-the previous behaviour — apply now, let `ROLLBACK` lie — is the one
-unacceptable option. These statements keep working unchanged in
-autocommit mode.
+`INSERT … SELECT` is fully transactional (it stages; its sources read
+committed + this session's staged rows, §1.2). `UPDATE`, `DELETE`, and
+DDL (`CREATE`/`DROP`/`ALTER`/`RENAME TABLE`, `SEAL`, `COMPRESS`,
+`VACUUM`, …) cannot stage — they patch or restructure committed state —
+so inside a block they **run immediately, in statement order**, under
+two loudness rules rather than being refused:
+
+1. any staged rows are **published first** (committed through the
+   ordinary path, visible to other sessions from that moment), with a
+   WARNING, so a dependent UPDATE/DELETE sees exactly the rows the
+   block had written; then
+2. the statement itself executes at once, with a WARNING that it is
+   **not covered by this transaction**.
+
+Each such effect is recorded for the block. A later `ROLLBACK` — or a
+`COMMIT` of a failed block (§1.3) — repeats a WARNING listing precisely
+which changes remain applied; a successful `COMMIT` needs no recap.
+The statements are never silently swallowed and `ROLLBACK` never lies:
+what remains is exactly what was warned about. Making UPDATE/DELETE/DDL
+themselves transactional would require staging tombstone/patch state
+alongside the append buffer and a multi-effect commit marker; until
+then this is the contract, and it keeps ordinary autocommit-off driver
+scripts (create, insert, select back, delete, update, commit) working
+end to end.
 
 **Driver experience (autocommit off).** Python drivers (psycopg and
-friends) open a block implicitly on first statement. Consequences,
-all loud rather than wrong:
-
-- `INSERT` / `COPY FROM` batches now genuinely roll back on
-  `rollback()` — the guarantee users always believed they had.
-- Code that issues `UPDATE`/`DELETE`/DDL (or reads the table it just
-  inserted into) inside the implicit block now errors (`0A000`) and
-  the block enters the failed state; callers must `commit()` /
-  `rollback()` and retry in autocommit, or `set autocommit` after
-  opening. This is a behaviour change from the fake-transaction era,
-  where such code “worked” but rollback silently did nothing.
-  Migration note: to keep old code running, either use
-  `autocommit=True` (writes apply per statement, as before) or end
-  the implicit block before `UPDATE`/`DELETE`/DDL/read-back.
+friends) open a block implicitly on first statement. The ordinary
+script — create two tables, insert into both, select them back,
+delete, update, `commit()` — runs unchanged: inserts stage and are
+invisible outside until commit, selects see the session's own rows,
+and the DELETE/UPDATE/DDL apply immediately with WARNINGs (watch the
+connection's notice handler). `rollback()` genuinely discards every
+still-staged row on every table; a failed block's `commit()` discards
+everything staged and answers `ROLLBACK`. `scripts/psycopg_tx_check.py`
+runs the literal psycopg3 form of this script (commit, rollback, and
+error variants) and is part of the test evidence.
 
 ### 1.6 Bounds
 
@@ -184,47 +201,54 @@ including the leader checks at `CopyTxState::new` — a follower's
 published). Followers apply them through the existing TX apply
 path; a diverged follower fences/resyncs exactly as for COPY.
 
+**Multi-table decision.** A block staging several tables lands one
+per-table transaction per table, then commits them behind a single
+decision (`commit_copy_txs` in `src/sql/exec.rs`):
+
+- *Manual WAL / Raft:* every table's `TxCommit` is wrapped in one
+  `Batch` record — one log frame, one Raft entry — so followers
+  apply the decision atomically at a single log position. Schema
+  version, table existence, and closed-partition state for *all*
+  tables are prechecked under the write barrier/gates before the
+  record is written, so a follower never publishes one table and
+  discards another.
+- *Standalone:* a group decision in `.tx/`: an intent file
+  (`txg-<gid>`, listing every txid) is fsynced before any per-table
+  journal COMMIT; after all journal COMMITs are durable a decided
+  file (`txg-<gid>.decided`) is fsynced; only then are tables merged
+  and published. Recovery (`recover_copy_journals`) rolls grouped
+  journals forward only if the decided file exists — a crash before
+  it discards every grouped journal even if some carry COMMIT, and
+  a crash after it redoes all of them. Ungrouped (COPY) journals are
+  unchanged. A post-decision apply failure bans writes and retains
+  the journals + group files for recovery redo.
+
 **Older versions:** a binary older than this change replays a
 transaction commit identically to a COPY commit — the records are
-byte-for-byte the COPY frontend's. Nothing new is introduced that an
-old reader would meet as `CorruptLog`. Conversely this build replays
-old COPY logs unchanged. The behaviour difference is purely
-*when* records are written (at `COMMIT`, not per statement).
+the COPY frontend's (`Batch` already existed). Nothing new is
+introduced that an old reader would meet as `CorruptLog`.
+Conversely this build replays old COPY logs unchanged. The
+behaviour difference is purely *when* records are written (at
+`COMMIT`, not per statement).
 
 Manual replication and Raft blocked-watermark behaviour is
 inherited: staged rows occupy no log positions until `COMMIT`, so a
 long-open block never blocks follower apply progress; long-lived
 followers are not held behind an open block the way an in-flight
 COPY's `TxBegin` anchors `blocked_before`. The commit itself is one
-COPY transaction's worth of records.
+COPY transaction per table, decided together.
 
-## 3. Limitations and the multi-table follow-up
+## 3. Limitations
 
-1. **One table per block.** A block stages writes for a single
-   table — the first one written. Writing a second table (INSERT or
-   COPY) is refused (`0A000`) at the offending statement; the block
-   enters the failed state. Day partitions within the table are
-   fully supported (one `TxCommit` over all partitions).
-   *Why:* the TX substrate's `StagingTx`/`TxBegin`/`TxCommit` are
-   per-table records. True cross-table atomicity needs either a
-   multi-table commit record carrying every table's partition list
-   (new kinds, next free numbers after 26) with apply-side staging
-   keyed by `(txid, table)`, or a decision record plus roll-forward
-   over per-table transactions — both need changes in
-   `repl/apply`, snapshot manifests, and the standalone journal,
-   which were out of scope for landing correct single-table
-   semantics first. The refusal (never a partial cross-table
-   publish) is the safe interim. The engine-side buffer is already
-   shaped for it: `ExplicitTxState.partitions` is per-table by
-   construction today only because `table` is a scalar; widening it
-   to `BTreeMap<String, …>` plus a `TxBegin` per table under one
-   `Batch` decision record is the planned path.
-2. **No read-your-own-writes** for arbitrary queries (§1.2).
-3. **`INSERT … SELECT`, `UPDATE`, `DELETE`, DDL refused** (§1.5).
-4. **`COMMIT` after an error** publishes the successful prefix
-   (§1.3) — differs from PostgreSQL; rollback-to-savepoint or full
-   rollback is the way to discard.
-5. Embedded (non-pgwire) callers have no explicit blocks: `Engine::
+1. **`COPY … TO STDOUT` / `SUBSCRIBE` by the owning session while
+   rows are staged** fails `0A000` (§1.2) — those streams serve
+   committed state only. Commit first, then copy out.
+2. **`UPDATE`/`DELETE`/DDL inside a block are immediate**, not
+   transactional (§1.5): warned at execution and recapped at
+   `ROLLBACK` / failed `COMMIT`. Staged rows published in front of
+   them become visible to other sessions at that point (inherent to
+   preserving statement order).
+3. Embedded (non-pgwire) callers have no explicit blocks: `Engine::
    execute` stays autocommit. Blocks exist per pgwire connection.
 
 ## 4. Crash matrix
@@ -234,26 +258,44 @@ COPY transaction's worth of records.
 | Crash/disconnect while staged, before COMMIT | Block gone; nothing landed; zero rows anywhere |
 | Crash during COMMIT land (pre-marker) | COPY-substrate recovery discards staging; zero rows |
 | Crash after commit marker durable | Recovery redoes publish; all rows, on every node |
+| Crash mid multi-table COMMIT land (pre-decision) | Standalone: grouped journals discarded even if COMMITted; WAL: no `Batch` record, nothing applies; zero rows on every table |
+| Crash after multi-table decision (post-marker / decided file) | Recovery redoes every table; all rows, on every node |
 | Crash after publish, before client reply | Rows present; client cannot know — re-read before retry (same ambiguity as COPY commit) |
-| ROLLBACK / ROLLBACK TO on a live server | Buffer dropped/truncated in memory; no log records |
-| Second table / oversize / refused statement | Statement error + failed state; buffer holds only earlier successful statements |
+| ROLLBACK / ROLLBACK TO on a live server | Buffer dropped/truncated in memory; no log records (immediate §1.5 effects remain, with a WARNING recap) |
+| COMMIT of a failed block | Whole buffer discarded, tag `ROLLBACK` (§1.3) |
+| Oversize / refused statement (e.g. COPY TO while staged) | Statement error + failed state; buffer holds only earlier successful statements |
 
 ## 5. Tests
 
-- `tests/transactions_pg.rs`: two-connection visibility (staged row
-  invisible, atomic appearance at COMMIT across two day partitions),
-  rollback, error → `25P02` → rollback, savepoint rollback/release
-  (incl. unknown savepoint `3B001`), refused UPDATE/DELETE/DDL and
-  INSERT…SELECT in a block, second-table refusal, COPY FROM in a
-  block (commit, rollback, and failed-COPY discards only its rows),
-  read-your-own-blocked error vs empty-block reads, memory bound
-  (`53200`, nothing staged), disconnect-mid-block rollback, server
-  restart between staging and commit (nothing) and after commit
-  (rows), extended-protocol visibility + Describe types.
+- `tests/transactions_pg.rs`: two-connection visibility (staged rows
+  invisible, atomic appearance at COMMIT across two day partitions
+  and across two tables), rollback, error → `25P02` → rollback,
+  failed-block COMMIT discards everything and tags `ROLLBACK`,
+  savepoint rollback/release (incl. unknown savepoint `3B001`),
+  UPDATE/DELETE/DDL inside a block executing in order with WARNINGs
+  and publish-first semantics, `INSERT … SELECT` staging
+  transactionally, ROLLBACK recap of immediate effects, COPY FROM
+  in a block (commit, rollback, failed-COPY discards only its rows,
+  second-table COPY committing atomically with the first),
+  read-your-own-writes (scans, aggregates, joins, staged-only
+  symbols, insert-select sources) vs the one remaining `COPY TO`
+  refusal, memory bound (`53200`, nothing staged),
+  disconnect-mid-block rollback, server restart/crash between
+  staging and commit (nothing, either table) and after commit
+  (rows), extended-protocol visibility + Describe types, and the
+  autocommit-off driver script end to end (create two tables,
+  insert into both, select, delete, update, commit; rollback and
+  error variants).
+- `scripts/psycopg_tx_check.py`: the same autocommit-off script
+  driven by a real psycopg3 connection (notice handler asserts the
+  WARNINGs), commit/rollback/error variants.
 - Engine unit tests in `src/sql/explicit_tx.rs`: staging invisibility,
-  commit publish, savepoint truncation, bound, second-table refusal.
-- Replication: `tests/transactions_repl.rs` (manual WAL leader +
-  replica see the block only at its commit marker, converge after)
-  and a Raft variant when the cluster harness is available;
-  subscriber visibility is covered in `tests/transactions_pg.rs`
+  commit publish, savepoint truncation, bound, multi-table staging.
+- Journal-group recovery unit test in `src/partition.rs`:
+  undecided groups discard even COMMITted journals; decided groups
+  roll every journal forward.
+- Replication: `tests/transactions_repl.rs` (manual WAL and Raft:
+  leader/replica/cluster see single- and multi-table blocks only at
+  the commit marker, converge atomically after); subscriber
+  visibility is covered in `tests/transactions_pg.rs`
   (COPY SUBSCRIBE sees nothing before COMMIT, the tick after).

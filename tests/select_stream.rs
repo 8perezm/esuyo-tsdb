@@ -543,10 +543,11 @@ async fn streamed_select_respects_session_and_transaction_gates() {
     assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
     let _ = raw.simple_query("ROLLBACK").await;
 
-    // (2) Rows staged in the open transaction are NOT readable by
-    // the block's own session (read-your-own-writes refused,
-    // docs/design/TRANSACTIONS.md): streamed and materialised arms
-    // both fail 0A000 rather than one silently omitting the row.
+    // (2) Rows staged in the open transaction ARE readable by the
+    // block's own session (read-your-own-writes,
+    // docs/design/TRANSACTIONS.md): the "streamed" arm falls back to
+    // the materialised overlay path while rows are staged and
+    // returns the staged row rather than silently omitting it.
     let _ = raw.simple_query("BEGIN").await;
     let ins = raw
         .simple_query(
@@ -557,13 +558,20 @@ async fn streamed_select_respects_session_and_transaction_gates() {
     let streamed = raw
         .simple_query("SELECT qty, pad FROM s_gate WHERE pad = 'tx-marker-xyz'")
         .await;
+    assert!(error_code(&streamed).is_none(), "{streamed:?}");
+    let rows = data_rows(&streamed);
     assert_eq!(
-        error_code(&streamed).as_deref(),
-        Some("0A000"),
-        "{streamed:?}"
+        rows.len(),
+        1,
+        "staged row must be visible to its own session"
     );
-    // The refusal failed the block; ROLLBACK discards the staged row
-    // and the marker is then absent in both arms.
+    assert!(
+        rows[0].windows(13).any(|w| w == b"tx-marker-xyz"),
+        "staged row payload must carry the marker: {:?}",
+        String::from_utf8_lossy(rows[0])
+    );
+    // ROLLBACK discards the staged row and the marker is then absent
+    // in both arms.
     let _ = raw.simple_query("ROLLBACK").await;
     let streamed = raw
         .simple_query("SELECT qty, pad FROM s_gate WHERE pad = 'tx-marker-xyz'")

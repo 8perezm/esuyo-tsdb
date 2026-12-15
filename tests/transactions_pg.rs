@@ -1,10 +1,12 @@
 //! Explicit transactions over pgwire (docs/design/TRANSACTIONS.md):
 //! staged INSERT/COPY FROM invisible to other sessions until COMMIT,
-//! atomic publish across day partitions, ROLLBACK / disconnect
-//! discard, failed-block 25P02, savepoints, refused statements,
-//! read-your-own-writes refusal, COPY FROM staging, the staged-bytes
-//! bound, server restart, extended protocol, and SUBSCRIBE seeing
-//! only committed rows.
+//! atomic publish across day partitions and tables, ROLLBACK /
+//! disconnect discard, failed-block 25P02 and failed-COMMIT discard
+//! (tag ROLLBACK), savepoints, UPDATE/DELETE/DDL/INSERT...SELECT
+//! inside a block (publish-first + WARNING), read-your-own-writes,
+//! COPY FROM staging, the staged-bytes bound, server restart,
+//! extended protocol, the ordinary autocommit-off driver script
+//! end to end, and SUBSCRIBE seeing only committed rows.
 
 #![cfg(feature = "server")]
 
@@ -85,6 +87,172 @@ async fn count(client: &Client, table: &str) -> i64 {
         .expect("count col")
         .parse::<i64>()
         .expect("count int")
+}
+
+// ---------------------------------------------------------------------
+// Raw simple-protocol client: captures WARNING notices ('N') and
+// command tags ('C'), which tokio-postgres does not surface.
+// ---------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+fn startup_packet(user: &str, db: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&196608i32.to_be_bytes());
+    for (k, v) in [("user", user), ("database", db)] {
+        body.extend_from_slice(k.as_bytes());
+        body.push(0);
+        body.extend_from_slice(v.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    let mut out = Vec::new();
+    out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn cstr(s: &str) -> Vec<u8> {
+    let mut v = s.as_bytes().to_vec();
+    v.push(0);
+    v
+}
+
+async fn read_backend_msg(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut header = [0u8; 5];
+    match tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut header)).await {
+        Ok(Ok(_)) => {}
+        _ => return None,
+    }
+    let len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    if !(4..=64 * 1024 * 1024).contains(&len) {
+        return None;
+    }
+    let mut payload = vec![0u8; (len - 4) as usize];
+    match tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut payload)).await {
+        Ok(Ok(_)) => Some((header[0], payload)),
+        _ => None,
+    }
+}
+
+async fn read_until_ready(stream: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+    let mut msgs = Vec::new();
+    loop {
+        match read_backend_msg(stream).await {
+            Some((kind, payload)) => {
+                let done = kind == b'Z';
+                msgs.push((kind, payload));
+                if done {
+                    return msgs;
+                }
+            }
+            None => panic!("connection closed before ReadyForQuery; got {msgs:?}"),
+        }
+    }
+}
+
+async fn raw_connect(addr: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("raw connect");
+    stream
+        .write_all(&startup_packet("esuyo", "esuyo"))
+        .await
+        .expect("write startup");
+    let _ = read_until_ready(&mut stream).await;
+    stream
+}
+
+async fn raw_simple(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+    stream
+        .write_all(&frame(b'Q', &cstr(sql)))
+        .await
+        .expect("write query");
+    read_until_ready(stream).await
+}
+
+fn parse_fields(payload: &[u8]) -> HashMap<u8, String> {
+    let mut fields = HashMap::new();
+    let mut i = 0usize;
+    while i < payload.len() && payload[i] != 0 {
+        let tag = payload[i];
+        i += 1;
+        let start = i;
+        while i < payload.len() && payload[i] != 0 {
+            i += 1;
+        }
+        fields.insert(
+            tag,
+            String::from_utf8_lossy(&payload[start..i]).into_owned(),
+        );
+        i += 1;
+    }
+    fields
+}
+
+/// WARNING (and other) notice messages ('M' field) from a raw reply.
+fn notices_of(msgs: &[(u8, Vec<u8>)]) -> Vec<String> {
+    msgs.iter()
+        .filter(|(kind, _)| *kind == b'N')
+        .map(|(_, payload)| {
+            parse_fields(payload)
+                .get(&b'M')
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The CommandComplete tag of a raw reply, if any.
+fn tag_of(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
+    msgs.iter()
+        .find(|(kind, _)| *kind == b'C')
+        .map(|(_, payload)| String::from_utf8_lossy(&payload[..payload.len() - 1]).into_owned())
+}
+
+fn has_error(msgs: &[(u8, Vec<u8>)]) -> bool {
+    msgs.iter().any(|(kind, _)| *kind == b'E')
+}
+
+/// Data rows ('D' messages) as text cells of a raw reply.
+fn data_rows(msgs: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<String>>> {
+    let mut out = Vec::new();
+    for (kind, payload) in msgs {
+        if *kind != b'D' {
+            continue;
+        }
+        let n = i16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let mut pos = 2;
+        let mut row = Vec::new();
+        for _ in 0..n {
+            let len = i32::from_be_bytes([
+                payload[pos],
+                payload[pos + 1],
+                payload[pos + 2],
+                payload[pos + 3],
+            ]);
+            pos += 4;
+            if len < 0 {
+                row.push(None);
+            } else {
+                let len = len as usize;
+                row.push(Some(
+                    String::from_utf8_lossy(&payload[pos..pos + len]).into_owned(),
+                ));
+                pos += len;
+            }
+        }
+        out.push(row);
+    }
+    out
 }
 
 async fn copy_in_payload(
@@ -231,31 +399,94 @@ async fn statement_error_failed_state_25p02_until_rollback() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn commit_after_error_publishes_successful_prefix() {
-    // Documented deviation from PostgreSQL (TRANSACTIONS.md §1.3):
-    // a failed statement stages nothing, so COMMIT publishes the
-    // rows staged by successful earlier statements.
+async fn commit_after_error_discards_everything_and_tags_rollback() {
+    // PostgreSQL semantics (review requirement 1): COMMIT of a
+    // failed block discards ALL staged rows and answers with the
+    // ROLLBACK command tag — never a silent partial publish. A
+    // non-transactional statement inside the block stays applied
+    // and the failed COMMIT lists it in a WARNING.
     let (addr, server) = start_server(in_memory_engine()).await;
-    let client = connect(addr).await;
+    let mut raw = raw_connect(addr).await;
     let observer = connect(addr).await;
 
-    exec_ok(&client, "BEGIN").await;
-    exec_ok(
-        &client,
-        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.5, 10)",
-    )
-    .await;
-    let _ = exec_err_code(
-        &client,
+    // Variant 1: plain failed block — everything is discarded.
+    assert!(!has_error(&raw_simple(&mut raw, "BEGIN").await));
+    assert!(!has_error(
+        &raw_simple(
+            &mut raw,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.5, 10)",
+        )
+        .await
+    ));
+    let msgs = raw_simple(
+        &mut raw,
         "INSERT INTO trades VALUES ('2026-12-11 10:00:01', 'BBB', 'not-a-double', 20)",
     )
     .await;
-    exec_ok(&client, "COMMIT").await;
+    assert!(has_error(&msgs), "failing statement: {msgs:?}");
+    let msgs = raw_simple(&mut raw, "COMMIT").await;
+    assert_eq!(
+        tag_of(&msgs).as_deref(),
+        Some("ROLLBACK"),
+        "failed COMMIT must tag ROLLBACK: {msgs:?}"
+    );
     assert_eq!(
         count(&observer, "trades").await,
-        1,
-        "successful prefix must publish at COMMIT"
+        0,
+        "failed COMMIT published staged rows"
     );
+
+    // Variant 2: an UPDATE ran inside the (later failed) block. The
+    // UPDATE published the staged row first and applied at once;
+    // the failed COMMIT discards rows staged after it and warns
+    // exactly what remains applied.
+    assert!(!has_error(&raw_simple(&mut raw, "BEGIN").await));
+    assert!(!has_error(
+        &raw_simple(
+            &mut raw,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'CCC', 3.5, 30)",
+        )
+        .await
+    ));
+    let msgs = raw_simple(&mut raw, "UPDATE trades SET px = 9.9 WHERE sym = 'CCC'").await;
+    assert!(!has_error(&msgs), "update: {msgs:?}");
+    assert!(
+        notices_of(&msgs).iter().any(|n| n.contains("not covered")),
+        "UPDATE warning expected: {:?}",
+        notices_of(&msgs)
+    );
+    assert!(!has_error(
+        &raw_simple(
+            &mut raw,
+            "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'DDD', 4.5, 40)",
+        )
+        .await
+    ));
+    let msgs = raw_simple(
+        &mut raw,
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:01', 'EEE', 'not-a-double', 50)",
+    )
+    .await;
+    assert!(has_error(&msgs), "failing statement: {msgs:?}");
+    let msgs = raw_simple(&mut raw, "COMMIT").await;
+    assert_eq!(
+        tag_of(&msgs).as_deref(),
+        Some("ROLLBACK"),
+        "failed COMMIT must tag ROLLBACK: {msgs:?}"
+    );
+    let notices = notices_of(&msgs);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("remain applied") && n.contains("UPDATE")),
+        "failed COMMIT must list what remains applied: {notices:?}"
+    );
+    // Only the UPDATE's effects remain: CCC @ 9.9. DDD (staged
+    // after the UPDATE) was discarded with the failed block.
+    let rows = simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(rows.len(), 1, "rows after failed COMMIT: {rows:?}");
+    assert_eq!(rows[0][0].as_deref(), Some("CCC"));
+    assert_eq!(rows[0][1].as_deref(), Some("9.9"));
     server.shutdown().await;
 }
 
@@ -310,43 +541,147 @@ async fn savepoints_rollback_release_and_unknown_names() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn refused_statements_inside_block() {
+async fn dml_and_ddl_inside_block_execute_in_order_with_warnings() {
+    // Review requirement 2: UPDATE/DELETE/DDL/INSERT...SELECT inside
+    // a block keep working. They run immediately (after publishing
+    // staged rows first, preserving statement order) with a WARNING
+    // that they are not covered by the transaction.
     let (addr, server) = start_server(in_memory_engine()).await;
-    let client = connect(addr).await;
+    let mut raw = raw_connect(addr).await;
     let observer = connect(addr).await;
 
-    let refused = [
-        "UPDATE trades SET px = 9.9 WHERE sym = 'AAA'",
-        "DELETE FROM trades WHERE sym = 'AAA'",
-        "INSERT INTO trades SELECT * FROM trades",
-        "CREATE TABLE nope (ts TIMESTAMP)",
-    ];
-    for sql in refused {
-        exec_ok(&client, "BEGIN").await;
-        let code = exec_err_code(&client, sql).await;
-        assert_eq!(code, "0A000", "{sql} inside a block");
-        // Failed state until rollback (PostgreSQL behaviour).
-        let code = exec_err_code(&client, "SELECT 1").await;
-        assert_eq!(code, "25P02", "after refusing: {sql}");
-        exec_ok(&client, "ROLLBACK").await;
-    }
-    assert_eq!(count(&observer, "trades").await, 0);
+    assert!(!has_error(&raw_simple(&mut raw, "BEGIN").await));
+    assert!(!has_error(
+        &raw_simple(
+            &mut raw,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+        )
+        .await
+    ));
+    // UPDATE after a staged INSERT must see the staged row: the row
+    // is published first (visible to the observer from here on),
+    // then updated. A WARNING says UPDATE is not covered.
+    let msgs = raw_simple(&mut raw, "UPDATE trades SET px = 9.9 WHERE sym = 'AAA'").await;
+    assert!(!has_error(&msgs), "update in block: {msgs:?}");
+    let notices = notices_of(&msgs);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("UPDATE") && n.contains("not covered")),
+        "UPDATE warning: {notices:?}"
+    );
+    assert!(
+        notices.iter().any(|n| n.contains("published first")),
+        "publish-first warning: {notices:?}"
+    );
+    assert_eq!(
+        count(&observer, "trades").await,
+        1,
+        "staged row published before dependent UPDATE"
+    );
+    let rows = data_rows(&raw_simple(&mut raw, "SELECT px FROM trades").await);
+    assert_eq!(rows[0][0].as_deref(), Some("9.9"), "own UPDATE visible");
 
-    // None of the refused statements changed anything in autocommit
-    // either; and UPDATE works fine outside a block.
-    exec_ok(
-        &client,
-        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
-    )
-    .await;
-    exec_ok(&client, "UPDATE trades SET px = 9.9 WHERE sym = 'AAA'").await;
-    let rows = simple_rows(&observer, "SELECT px FROM trades").await;
-    assert_eq!(rows[0][0].as_deref(), Some("9.9"));
+    // INSERT ... SELECT stages transactionally: invisible outside.
+    let msgs = raw_simple(&mut raw, "INSERT INTO other SELECT * FROM trades").await;
+    assert!(!has_error(&msgs), "insert-select in block: {msgs:?}");
+    assert_eq!(count(&observer, "other").await, 0, "insert-select leaked");
+    let rows = data_rows(&raw_simple(&mut raw, "SELECT COUNT(*) FROM other").await);
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("1"),
+        "own insert-select visible"
+    );
+
+    // DELETE after staged inserts: pending rows publish first (the
+    // observer sees them), then the DELETE applies immediately.
+    let msgs = raw_simple(&mut raw, "DELETE FROM trades WHERE sym = 'AAA'").await;
+    assert!(!has_error(&msgs), "delete in block: {msgs:?}");
+    assert!(
+        notices_of(&msgs)
+            .iter()
+            .any(|n| n.contains("DELETE") && n.contains("not covered")),
+        "DELETE warning: {:?}",
+        notices_of(&msgs)
+    );
+    assert_eq!(
+        count(&observer, "other").await,
+        1,
+        "staged insert-select published before DELETE"
+    );
+    assert_eq!(count(&observer, "trades").await, 0, "delete applied");
+
+    // DDL runs immediately too, with its own warning.
+    let msgs = raw_simple(&mut raw, "CREATE TABLE nope (ts TIMESTAMP)").await;
+    assert!(!has_error(&msgs), "create in block: {msgs:?}");
+    assert!(
+        notices_of(&msgs)
+            .iter()
+            .any(|n| n.contains("CREATE TABLE") && n.contains("not covered")),
+        "CREATE warning: {:?}",
+        notices_of(&msgs)
+    );
+    assert_eq!(count(&observer, "nope").await, 0, "DDL visible at once");
+
+    let msgs = raw_simple(&mut raw, "COMMIT").await;
+    assert_eq!(tag_of(&msgs).as_deref(), Some("COMMIT"), "commit: {msgs:?}");
+    assert_eq!(count(&observer, "trades").await, 0);
+    assert_eq!(count(&observer, "other").await, 1);
     server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn second_table_in_block_refused() {
+async fn rollback_lists_non_transactional_effects() {
+    // A ROLLBACK after an in-block UPDATE warns exactly which
+    // changes remain applied (and the staged rows after the UPDATE
+    // really are discarded).
+    let (addr, server) = start_server(in_memory_engine()).await;
+    let mut raw = raw_connect(addr).await;
+    let observer = connect(addr).await;
+
+    assert!(!has_error(&raw_simple(&mut raw, "BEGIN").await));
+    assert!(!has_error(
+        &raw_simple(
+            &mut raw,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+        )
+        .await
+    ));
+    assert!(!has_error(
+        &raw_simple(&mut raw, "UPDATE trades SET px = 9.9 WHERE sym = 'AAA'").await
+    ));
+    assert!(!has_error(
+        &raw_simple(
+            &mut raw,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:01', 'BBB', 2.0, 2)",
+        )
+        .await
+    ));
+    let msgs = raw_simple(&mut raw, "ROLLBACK").await;
+    assert_eq!(
+        tag_of(&msgs).as_deref(),
+        Some("ROLLBACK"),
+        "rollback: {msgs:?}"
+    );
+    let notices = notices_of(&msgs);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("remain applied") && n.contains("UPDATE")),
+        "rollback recap warning: {notices:?}"
+    );
+    // AAA @ 9.9 remains (UPDATE was immediate); BBB was discarded.
+    let rows = simple_rows(&observer, "SELECT sym, px FROM trades").await;
+    assert_eq!(rows.len(), 1, "rows after rollback: {rows:?}");
+    assert_eq!(rows[0][0].as_deref(), Some("AAA"));
+    assert_eq!(rows[0][1].as_deref(), Some("9.9"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_table_block_commits_and_rolls_back_atomically() {
+    // Review requirement 3: several tables in one block, atomic
+    // all-or-nothing at COMMIT (and nothing at ROLLBACK).
     let (addr, server) = start_server(in_memory_engine()).await;
     let client = connect(addr).await;
     let observer = connect(addr).await;
@@ -357,20 +692,40 @@ async fn second_table_in_block_refused() {
         "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
     )
     .await;
-    let code = exec_err_code(
+    exec_ok(
         &client,
         "INSERT INTO other VALUES ('2026-12-11 10:00:00', 'BBB', 2.0, 2)",
     )
     .await;
-    assert_eq!(code, "0A000", "second table in one block");
+    assert_eq!(count(&observer, "trades").await, 0, "trades leaked");
+    assert_eq!(count(&observer, "other").await, 0, "other leaked");
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(count(&observer, "trades").await, 1, "trades not committed");
+    assert_eq!(count(&observer, "other").await, 1, "other not committed");
+
+    // Rollback variant: neither table changes.
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'CCC', 3.0, 3)",
+    )
+    .await;
+    exec_ok(
+        &client,
+        "INSERT INTO other VALUES ('2026-12-12 10:00:00', 'DDD', 4.0, 4)",
+    )
+    .await;
     exec_ok(&client, "ROLLBACK").await;
-    assert_eq!(count(&observer, "trades").await, 0);
-    assert_eq!(count(&observer, "other").await, 0);
+    assert_eq!(count(&observer, "trades").await, 1);
+    assert_eq!(count(&observer, "other").await, 1);
     server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn read_own_writes_refused_while_staged_but_empty_block_reads() {
+async fn session_reads_its_own_staged_rows() {
+    // Review requirement 4: plain SELECTs inside the block see the
+    // session's own staged rows (scans, aggregates, joins,
+    // INSERT...SELECT sources); other sessions see nothing.
     let (addr, server) = start_server(in_memory_engine()).await;
     let client = connect(addr).await;
     let observer = connect(addr).await;
@@ -386,20 +741,58 @@ async fn read_own_writes_refused_while_staged_but_empty_block_reads() {
     );
     exec_ok(
         &client,
-        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 10)",
     )
     .await;
-    // Reading back our own staged rows is refused loudly (0A000),
-    // never a silently incomplete answer.
-    let code = exec_err_code(&client, "SELECT * FROM trades").await;
-    assert_eq!(code, "0A000", "read-your-own-writes must be refused");
-    exec_ok(&client, "ROLLBACK").await;
+    exec_ok(
+        &client,
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'BBB', 2.0, 20)",
+    )
+    .await;
+    // Own writes visible: count, filter, aggregate.
+    assert_eq!(count(&client, "trades").await, 2, "own count");
+    let rows = simple_rows(&client, "SELECT sym FROM trades WHERE sym = 'AAA'").await;
+    assert_eq!(rows.len(), 1, "own filtered read: {rows:?}");
+    assert_eq!(rows[0][0].as_deref(), Some("AAA"));
+    let rows = simple_rows(&client, "SELECT SUM(qty) FROM trades").await;
+    assert_eq!(rows[0][0].as_deref(), Some("30"), "own aggregate: {rows:?}");
+    // A symbol that exists only in staged rows resolves (pruning).
+    let rows = simple_rows(&client, "SELECT sym FROM trades WHERE sym = 'BBB'").await;
+    assert_eq!(rows.len(), 1, "staged-only symbol read: {rows:?}");
+    assert_eq!(count(&observer, "trades").await, 0, "observer sees staged");
 
-    // COPY TO by the same session is refused the same way.
+    // Joins see staged rows on both sides.
+    exec_ok(
+        &client,
+        "INSERT INTO other VALUES ('2026-12-11 10:00:00', 'AAA', 5.0, 50)",
+    )
+    .await;
+    let rows = simple_rows(
+        &client,
+        "SELECT COUNT(*) FROM trades JOIN other ON trades.sym = other.sym",
+    )
+    .await;
+    assert_eq!(rows[0][0].as_deref(), Some("1"), "own join: {rows:?}");
+
+    // INSERT ... SELECT can source from the staged table itself.
+    exec_ok(
+        &client,
+        "INSERT INTO other SELECT * FROM trades WHERE sym = 'BBB'",
+    )
+    .await;
+    assert_eq!(count(&client, "other").await, 2, "own insert-select");
+    assert_eq!(count(&observer, "other").await, 0, "observer sees staged");
+
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(count(&observer, "trades").await, 2);
+    assert_eq!(count(&observer, "other").await, 2);
+
+    // COPY TO by the same session while rows are staged is the one
+    // refused shape (documented): it streams committed state only.
     exec_ok(&client, "BEGIN").await;
     exec_ok(
         &client,
-        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'CCC', 3.0, 3)",
     )
     .await;
     let stmt = client
@@ -417,7 +810,7 @@ async fn read_own_writes_refused_while_staged_but_empty_block_reads() {
         Ok(_stream) => panic!("COPY TO with staged rows must be refused"),
     }
     exec_ok(&client, "ROLLBACK").await;
-    assert_eq!(count(&observer, "trades").await, 0);
+    assert_eq!(count(&observer, "trades").await, 2);
     server.shutdown().await;
 }
 
@@ -498,7 +891,9 @@ async fn copy_from_in_block_commit_rollback_and_failed_copy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn copy_from_second_table_refused_at_start() {
+async fn copy_from_second_table_in_block_commits_atomically() {
+    // COPY FROM may stage a second table into the same block; the
+    // INSERT-staged and COPY-staged tables commit together.
     let (addr, server) = start_server(in_memory_engine()).await;
     let client = connect(addr).await;
     let observer = connect(addr).await;
@@ -509,22 +904,19 @@ async fn copy_from_second_table_refused_at_start() {
         "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
     )
     .await;
-    let err = copy_in_payload(
+    let n = copy_in_payload(
         &client,
         "COPY other FROM STDIN",
         b"2026-12-11 10:00:00\tBBB\t2.0\t2\n",
     )
     .await
-    .expect_err("second-table COPY must be refused");
-    let code = err
-        .as_db_error()
-        .map(|d| d.code().code().to_string())
-        .unwrap_or_default();
-    assert_eq!(code, "0A000", "second-table COPY start: {err}");
-    drop(client);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    .expect("second-table COPY in block");
+    assert_eq!(n, 1);
     assert_eq!(count(&observer, "trades").await, 0);
     assert_eq!(count(&observer, "other").await, 0);
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(count(&observer, "trades").await, 1);
+    assert_eq!(count(&observer, "other").await, 1);
     server.shutdown().await;
 }
 
@@ -821,6 +1213,186 @@ async fn server_restart_between_stage_and_commit_and_after_commit() {
         );
         let rows = simple_rows(&client, "SELECT sym FROM trades").await;
         assert_eq!(rows[0][0].as_deref(), Some("BBB"));
+        server.shutdown().await;
+    }
+}
+
+/// The ordinary driver script that review requirement 6 asks for,
+/// driven over the extended protocol the way psycopg (autocommit
+/// OFF) drives it: create two tables, insert into both, select
+/// them back, delete, update, commit — plus rollback and error
+/// variants. The literal Python/psycopg form is
+/// `scripts/psycopg_tx_check.py` (same statements, same asserts).
+#[tokio::test(flavor = "multi_thread")]
+async fn autocommit_off_driver_script_end_to_end() {
+    let (addr, server) = start_server(Arc::new(Engine::in_memory())).await;
+    let observer = connect(addr).await;
+
+    // ---- commit variant -------------------------------------------
+    let mut client = connect(addr).await;
+    let tx = client.transaction().await.expect("begin (autocommit off)");
+    tx.execute(
+        "CREATE TABLE t1 (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+        &[],
+    )
+    .await
+    .expect("create t1 in block");
+    tx.execute(
+        "CREATE TABLE t2 (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+        &[],
+    )
+    .await
+    .expect("create t2 in block");
+    // Parameters ride as text (described unknown) and decode
+    // against the target column types server-side, as with the
+    // existing extended-protocol test.
+    tx.execute(
+        "INSERT INTO t1 VALUES ($1, $2, $3, $4)",
+        &[&"2026-12-11 10:00:00", &"AAA", &"1.5", &"10"],
+    )
+    .await
+    .expect("insert t1");
+    tx.execute(
+        "INSERT INTO t2 VALUES ($1, $2, $3, $4)",
+        &[&"2026-12-11 10:00:00", &"BBB", &"2.5", &"20"],
+    )
+    .await
+    .expect("insert t2");
+    // Select them back inside the block (read-your-own-writes).
+    let rows = tx
+        .query("SELECT sym FROM t1", &[])
+        .await
+        .expect("select own t1");
+    assert_eq!(rows.len(), 1);
+    let sym: String = rows[0].get(0);
+    assert_eq!(sym, "AAA");
+    let rows = tx
+        .query("SELECT COUNT(*) FROM t2", &[])
+        .await
+        .expect("count own t2");
+    let n: i64 = rows[0].get(0);
+    assert_eq!(n, 1);
+    // Delete from one table, update the other; both keep working.
+    tx.execute("DELETE FROM t2 WHERE sym = 'BBB'", &[])
+        .await
+        .expect("delete in block");
+    tx.execute("UPDATE t1 SET px = 7.5 WHERE sym = 'AAA'", &[])
+        .await
+        .expect("update in block");
+    tx.commit().await.expect("commit");
+    let rows = simple_rows(&observer, "SELECT sym, px FROM t1").await;
+    assert_eq!(rows.len(), 1, "t1 after commit: {rows:?}");
+    assert_eq!(rows[0][1].as_deref(), Some("7.5"));
+    assert_eq!(count(&observer, "t2").await, 0, "t2 row deleted in block");
+
+    // ---- rollback variant ------------------------------------------
+    let mut client = connect(addr).await;
+    let tx = client.transaction().await.expect("begin 2");
+    tx.execute(
+        "INSERT INTO t1 VALUES ('2026-12-12 10:00:00', 'CCC', 3.5, 30)",
+        &[],
+    )
+    .await
+    .expect("insert for rollback");
+    tx.execute(
+        "INSERT INTO t2 VALUES ('2026-12-12 10:00:00', 'DDD', 4.5, 40)",
+        &[],
+    )
+    .await
+    .expect("insert t2 for rollback");
+    tx.rollback().await.expect("rollback");
+    assert_eq!(count(&observer, "t1").await, 1, "rollback variant t1");
+    assert_eq!(count(&observer, "t2").await, 0, "rollback variant t2");
+
+    // ---- error variant ---------------------------------------------
+    // A failing statement aborts the block; the driver rolls back;
+    // nothing staged survives, and the connection stays usable.
+    let mut client = connect(addr).await;
+    let tx = client.transaction().await.expect("begin 3");
+    tx.execute(
+        "INSERT INTO t1 VALUES ('2026-12-13 10:00:00', 'EEE', 5.5, 50)",
+        &[],
+    )
+    .await
+    .expect("insert for error variant");
+    let err = tx
+        .execute(
+            "INSERT INTO t1 VALUES ('2026-12-13 10:00:01', 'FFF', 'not-a-double', 60)",
+            &[],
+        )
+        .await
+        .expect_err("bad insert must fail");
+    assert!(!err.to_string().is_empty());
+    // Dropping the transaction rolls back server-side.
+    drop(tx);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(&observer, "t1").await, 1, "error variant leaked rows");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_table_crash_before_commit_publishes_nothing() {
+    // Standalone disk engine: a block staging two tables that dies
+    // before COMMIT (connection drop) leaves neither table written;
+    // after a clean multi-table COMMIT both survive a restart.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    {
+        let engine =
+            Arc::new(Engine::open_with_options(&root, EngineOptions::default()).expect("open 1"));
+        engine.execute(CREATE_TRADES).expect("create trades");
+        engine
+            .execute("CREATE TABLE other (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .expect("create other");
+        let (addr, server) = start_server(engine.clone()).await;
+        let client = connect(addr).await;
+        exec_ok(&client, "BEGIN").await;
+        exec_ok(
+            &client,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.5, 10)",
+        )
+        .await;
+        exec_ok(
+            &client,
+            "INSERT INTO other VALUES ('2026-12-11 10:00:00', 'BBB', 2.5, 20)",
+        )
+        .await;
+        drop(client);
+        server.shutdown().await;
+        drop(engine);
+    }
+    {
+        let engine =
+            Arc::new(Engine::open_with_options(&root, EngineOptions::default()).expect("open 2"));
+        let (addr, server) = start_server(engine.clone()).await;
+        let client = connect(addr).await;
+        assert_eq!(count(&client, "trades").await, 0, "crash left trades rows");
+        assert_eq!(count(&client, "other").await, 0, "crash left other rows");
+        exec_ok(&client, "BEGIN").await;
+        exec_ok(
+            &client,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.5, 10)",
+        )
+        .await;
+        exec_ok(
+            &client,
+            "INSERT INTO other VALUES ('2026-12-11 10:00:00', 'BBB', 2.5, 20)",
+        )
+        .await;
+        exec_ok(&client, "COMMIT").await;
+        drop(client);
+        server.shutdown().await;
+        drop(engine);
+    }
+    {
+        let engine =
+            Arc::new(Engine::open_with_options(&root, EngineOptions::default()).expect("open 3"));
+        let client_engine = engine.clone();
+        let (addr, server) = start_server(engine).await;
+        let client = connect(addr).await;
+        assert_eq!(count(&client, "trades").await, 1, "committed trades lost");
+        assert_eq!(count(&client, "other").await, 1, "committed other lost");
+        drop(client_engine);
         server.shutdown().await;
     }
 }

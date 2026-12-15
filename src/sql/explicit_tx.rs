@@ -17,6 +17,20 @@
 //! commit marker discard the buffer: nothing was ever landed, so
 //! there is nothing to undo.
 //!
+//! A block may stage writes for several tables; COMMIT publishes
+//! them all-or-nothing (one `Batch` decision record in WAL modes, a
+//! journal-group decision in standalone mode — see
+//! [`crate::sql::exec::commit_copy_txs`]). The owning session reads
+//! its own staged rows back through an in-memory overlay appended
+//! to its scans; other sessions see nothing until COMMIT.
+//!
+//! Statements that cannot stage (UPDATE/DELETE/DDL/…) run
+//! immediately instead of being refused: any staged rows are
+//! published first (preserving statement order), a WARNING says the
+//! statement is not covered by the transaction, and the effect is
+//! recorded so a later ROLLBACK — or a COMMIT of a failed block —
+//! can list exactly which changes remain applied.
+//!
 //! The autocommit path never touches this module: every entry point
 //! first checks the `explicit_tx_any_active` atomic, which is false
 //! unless some session is inside an explicit block right now.
@@ -26,18 +40,30 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::sql::catalog::TableHandle;
-use crate::sql::exec::{extend_column_data, truncate_column, CopyTxState};
+use crate::sql::catalog::{Backend, MemColumn, MemSymbols, TableHandle};
+use crate::sql::exec::{commit_copy_txs, extend_column_data, truncate_column, CopyTxState};
 use crate::sql::mem_budget;
-use crate::types::{ColumnData, Date};
+use crate::types::{ColumnData, Date, SYMBOL_NULL};
 use crate::CancelToken;
 
-/// One savepoint's snapshot of the staging buffer: per-partition
-/// column lengths (truncation restores exactly these rows), plus the
-/// row/byte counters at capture time.
+/// Per-partition merged columns handed to
+/// [`CopyTxState::land`] at commit time: `(date, columns)` pairs.
+type StagedPartitions = Vec<(Date, Vec<ColumnData>)>;
+
+/// One table's staged rows inside a block: merged columns per
+/// partition date (schema order) plus the row count.
+#[derive(Clone, Default)]
+pub(crate) struct StagedTable {
+    partitions: BTreeMap<Date, Vec<ColumnData>>,
+    rows: u64,
+}
+
+/// One savepoint's snapshot of the staging buffer: per-(table,
+/// partition) column lengths (truncation restores exactly these
+/// rows), plus the row/byte counters at capture time.
 struct SavepointSnapshot {
     name: String,
-    lens: Vec<(Date, Vec<usize>)>,
+    lens: Vec<(String, Date, Vec<usize>)>,
     rows: u64,
     bytes: u64,
 }
@@ -45,14 +71,19 @@ struct SavepointSnapshot {
 /// Staged state of one session's open explicit transaction.
 #[derive(Default)]
 pub(crate) struct ExplicitTxState {
-    /// The single table this block may write (see the module docs:
-    /// multi-table blocks are refused, never partially applied).
-    table: Option<String>,
-    /// Merged staged columns per partition date, schema order.
-    partitions: BTreeMap<Date, Vec<ColumnData>>,
+    /// Staged writes per table (canonical table name).
+    tables: BTreeMap<String, StagedTable>,
     rows: u64,
     bytes: u64,
     savepoints: Vec<SavepointSnapshot>,
+    /// Descriptions of statements that ran immediately inside this
+    /// block (UPDATE/DELETE/DDL/…, plus any staged rows published
+    /// early in front of them). A ROLLBACK or a COMMIT of a failed
+    /// block reports these as still applied.
+    non_tx_effects: Vec<String>,
+    /// WARNING notices queued for the wire layer to send after the
+    /// current statement (drained by the pg layer).
+    notices: Vec<String>,
 }
 
 /// Normalise a savepoint name the way PostgreSQL folds identifiers:
@@ -120,40 +151,25 @@ pub(crate) fn merge_partitions(
     }
 }
 
-/// The error a read returns while its own session holds staged rows:
-/// the engine cannot merge pending rows into an arbitrary SELECT
-/// correctly, so it refuses loudly instead of omitting them
-/// (TRANSACTIONS.md §“read-your-own-writes”).
+/// The message for the one read shape that still cannot include
+/// staged rows: COPY TO / SUBSCRIBE streams read committed state
+/// only, so while the session holds staged rows they refuse loudly
+/// instead of omitting them (TRANSACTIONS.md). Plain SELECTs read
+/// their own writes through the scan overlay and never see this.
 pub(crate) fn read_own_writes_message(table: Option<&str>) -> String {
     match table {
         Some(t) => format!(
-            "cannot query table {t:?} inside this transaction block: it has \
-             uncommitted staged rows and read-your-own-writes is not supported \
-             for this query; COMMIT or ROLLBACK first \
+            "cannot COPY out of table {t:?} inside this transaction block: it has \
+             uncommitted staged rows and COPY TO/SUBSCRIBE reads committed \
+             state only; COMMIT or ROLLBACK first \
              (see docs/design/TRANSACTIONS.md)"
         ),
-        None => "cannot run this query inside this transaction block: it has \
-             uncommitted staged rows and read-your-own-writes is not supported \
-             for this query; COMMIT or ROLLBACK first \
+        None => "cannot run this COPY inside this transaction block: it has \
+             uncommitted staged rows and COPY TO/SUBSCRIBE reads committed \
+             state only; COMMIT or ROLLBACK first \
              (see docs/design/TRANSACTIONS.md)"
             .to_string(),
     }
-}
-
-pub(crate) fn read_own_writes_error(table: Option<&str>) -> Error {
-    Error::Unsupported(read_own_writes_message(table))
-}
-
-/// The error a non-staging statement (UPDATE/DELETE/DDL/…) returns
-/// inside an explicit block: applying it immediately would make a
-/// later ROLLBACK a silent lie, so it is refused instead.
-pub(crate) fn refused_in_tx_error(what: &str) -> Error {
-    Error::Unsupported(format!(
-        "{what} is not supported inside an explicit transaction block \
-         (BEGIN ... COMMIT): it would apply immediately and could not be \
-         rolled back; run it in autocommit mode instead \
-         (see docs/design/TRANSACTIONS.md)"
-    ))
 }
 
 impl crate::Engine {
@@ -213,14 +229,99 @@ impl crate::Engine {
             .map_or(0, |st| st.bytes)
     }
 
-    /// The table the session's block has staged writes for, if any.
+    /// One table the session's block has staged writes for, if any
+    /// (the first in name order; blocks may stage several tables).
     pub(crate) fn explicit_tx_table(&self, session_id: u64) -> Option<String> {
         if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
             return None;
         }
         self.explicit_txs_lock()
             .get(&session_id)
-            .and_then(|st| st.table.clone())
+            .and_then(|st| st.tables.keys().next().cloned())
+    }
+
+    /// Whether the calling thread's session holds staged rows for
+    /// `table`. Scan fast paths that cannot merge an overlay
+    /// decline (return `None`) on this signal and fall back to the
+    /// generic executors, which append the overlay.
+    pub(crate) fn explicit_tx_has_staged_current(&self, table: &str) -> bool {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return false;
+        }
+        let sid = crate::sql::sequences::current_session_id();
+        self.explicit_txs_lock()
+            .get(&sid)
+            .and_then(|st| st.tables.get(table))
+            .is_some_and(|t| t.rows > 0)
+    }
+
+    /// Whether the calling thread's session holds any staged rows.
+    pub(crate) fn explicit_tx_any_staged_current(&self) -> bool {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return false;
+        }
+        let sid = crate::sql::sequences::current_session_id();
+        self.explicit_tx_buffer_nonempty(sid)
+    }
+
+    /// WARNING notices queued by engine-side transaction handling
+    /// (non-covered statements), drained by the pg layer after the
+    /// statement so it can send them before the response.
+    pub(crate) fn explicit_tx_drain_notices(&self, session_id: u64) -> Vec<String> {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mut map = self.explicit_txs_lock();
+        match map.get_mut(&session_id) {
+            Some(st) => std::mem::take(&mut st.notices),
+            None => Vec::new(),
+        }
+    }
+
+    /// Intern every symbol string held in the session's staged
+    /// rows into the live dictionary, so a dict snapshot taken
+    /// afterwards resolves them (partition pruning must not
+    /// short-circuit a scan whose only matching rows are staged).
+    /// Interning is append-only; symbols of a rolled-back block
+    /// simply stay unused, exactly as for a failed autocommit
+    /// INSERT. No-op outside a block.
+    pub(crate) fn explicit_tx_preintern_staged(&self, session_id: u64) {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return;
+        }
+        // Collect the strings under the lock, intern outside it.
+        let mut pending: Vec<(String, String)> = Vec::new();
+        {
+            let map = self.explicit_txs_lock();
+            let Some(st) = map.get(&session_id) else {
+                return;
+            };
+            for (table, staged) in &st.tables {
+                for cols in staged.partitions.values() {
+                    for col in cols {
+                        if let ColumnData::SymbolStr(values) = col {
+                            for v in values.iter().flatten() {
+                                pending.push((table.clone(), v.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mem_symbols = self.mem_symbols();
+        for (table, symbol) in &pending {
+            match &mem_symbols {
+                Some(ms) => {
+                    let _ = ms.intern(symbol);
+                }
+                None => {
+                    if let Backend::Disk { db } = self.backend() {
+                        let _ = db.intern_symbol(symbol);
+                    }
+                    let _ = table;
+                }
+            }
+        }
     }
 
     /// The effective staged-bytes bound for this engine/thread: the
@@ -237,8 +338,9 @@ impl crate::Engine {
 
     /// Stage already-built `partitions` for `table` into the
     /// session's block. Statement-atomic: on any error nothing is
-    /// added. Refuses a second table and any buffer that would
-    /// exceed the query memory limit.
+    /// added. Several tables may stage into one block (COMMIT
+    /// publishes them all-or-nothing); the buffer is bounded by
+    /// the query memory limit.
     pub(crate) fn explicit_tx_stage(
         &self,
         session_id: u64,
@@ -265,16 +367,6 @@ impl crate::Engine {
                 ))
             }
         };
-        if let Some(existing) = &st.table {
-            if existing != table {
-                return Err(Error::Unsupported(format!(
-                    "explicit transaction blocks currently stage writes for a \
-                     single table ({existing:?}); refusing to also write \
-                     {table:?} — COMMIT or ROLLBACK first, then retry \
-                     (see docs/design/TRANSACTIONS.md)"
-                )));
-            }
-        }
         let limit = self.explicit_tx_limit();
         let new_bytes = st.bytes.saturating_add(added_bytes);
         if limit > 0 && new_bytes > limit {
@@ -285,8 +377,9 @@ impl crate::Engine {
                  esuyo_query_memory_limit"
             )));
         }
-        st.table = Some(table.to_string());
-        merge_partitions(&mut st.partitions, partitions);
+        let entry = st.tables.entry(table.to_string()).or_default();
+        merge_partitions(&mut entry.partitions, partitions);
+        entry.rows += added_rows;
         st.rows += added_rows;
         st.bytes = new_bytes;
         Ok(added_rows)
@@ -299,11 +392,16 @@ impl crate::Engine {
             Some(st) => st,
             None => return Err(Error::InvalidSavepoint(name)),
         };
-        let lens = st
-            .partitions
-            .iter()
-            .map(|(date, cols)| (*date, cols.iter().map(ColumnData::len).collect::<Vec<_>>()))
-            .collect();
+        let mut lens = Vec::new();
+        for (table, staged) in &st.tables {
+            for (date, cols) in &staged.partitions {
+                lens.push((
+                    table.clone(),
+                    *date,
+                    cols.iter().map(ColumnData::len).collect::<Vec<_>>(),
+                ));
+            }
+        }
         st.savepoints.push(SavepointSnapshot {
             name,
             lens,
@@ -356,17 +454,31 @@ impl crate::Engine {
         // Drop partitions first staged after the savepoint, then
         // truncate every surviving partition back to its snapshot
         // column lengths.
-        let keep: std::collections::HashSet<Date> = lens.iter().map(|(d, _)| *d).collect();
-        st.partitions.retain(|date, _| keep.contains(date));
-        for (date, col_lens) in lens {
-            if let Some(cols) = st.partitions.get_mut(date) {
+        let keep: std::collections::HashSet<(String, Date)> =
+            lens.iter().map(|(t, d, _)| (t.clone(), *d)).collect();
+        for (table, staged) in st.tables.iter_mut() {
+            staged
+                .partitions
+                .retain(|date, _| keep.contains(&(table.clone(), *date)));
+        }
+        st.tables.retain(|_, staged| !staged.partitions.is_empty());
+        for (table, date, col_lens) in lens {
+            if let Some(cols) = st
+                .tables
+                .get_mut(table)
+                .and_then(|staged| staged.partitions.get_mut(date))
+            {
                 for (col, len) in cols.iter_mut().zip(col_lens.iter()) {
                     truncate_column(col, *len);
                 }
             }
         }
-        if st.partitions.is_empty() {
-            st.table = None;
+        for staged in st.tables.values_mut() {
+            staged.rows = staged
+                .partitions
+                .values()
+                .map(|cols| cols.first().map_or(0, ColumnData::len) as u64)
+                .sum();
         }
         st.rows = snap_rows;
         st.bytes = snap_bytes;
@@ -377,21 +489,90 @@ impl crate::Engine {
     }
 
     /// Discard the session's block and everything staged in it
-    /// (ROLLBACK, disconnect, session teardown). Nothing was ever
-    /// landed, so this is a pure memory drop.
-    pub(crate) fn explicit_tx_rollback(&self, session_id: u64) {
+    /// (ROLLBACK, disconnect, session teardown). Nothing staged was
+    /// ever landed, so this is a pure memory drop; statements that
+    /// ran immediately inside the block (see
+    /// `explicit_tx_non_tx_statement`) stay applied — their effect
+    /// descriptions are returned so the wire layer can warn exactly
+    /// what a ROLLBACK did not undo.
+    pub(crate) fn explicit_tx_rollback(&self, session_id: u64) -> Vec<String> {
         let mut map = self.explicit_txs_lock();
-        map.remove(&session_id);
+        let removed = map.remove(&session_id);
         if map.is_empty() {
             self.explicit_tx_any_active.store(false, Ordering::Relaxed);
         }
+        removed.map_or_else(Vec::new, |st| st.non_tx_effects)
     }
 
-    /// Publish the session's whole staged buffer atomically through
-    /// the atomic-COPY substrate and end the block. On error the
-    /// block has still ended (nothing is half-published: land
-    /// failures abort, post-marker failures are owned by the
-    /// substrate's recovery, exactly as for COPY).
+    /// Publish every staged table all-or-nothing through the
+    /// atomic-COPY substrate (`commit_copy_txs`): land failures
+    /// abort every transaction (nothing published), a single
+    /// decision marker commits all tables together.
+    fn explicit_tx_commit_tables(
+        &self,
+        tables: BTreeMap<String, StagedTable>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<u64> {
+        let total_rows: u64 = tables.values().map(|t| t.rows).sum();
+        if total_rows == 0 {
+            return Ok(0);
+        }
+        // Resolve every handle before landing anything: a table
+        // dropped mid-block fails the whole COMMIT with nothing
+        // logged or published.
+        let mut per_table: Vec<(String, Arc<TableHandle>, StagedPartitions)> =
+            Vec::with_capacity(tables.len());
+        for (name, staged) in tables {
+            if staged.rows == 0 {
+                continue;
+            }
+            let handle = self.lookup_table(&name)?;
+            per_table.push((name, handle, staged.partitions.into_iter().collect()));
+        }
+        let total_rows: u64 = per_table
+            .iter()
+            .map(|(_, _, parts)| {
+                parts
+                    .iter()
+                    .map(|(_, cols)| cols.first().map_or(0, ColumnData::len) as u64)
+                    .sum::<u64>()
+            })
+            .sum();
+        if total_rows == 0 {
+            return Ok(0);
+        }
+        let mut txs: Vec<(CopyTxState, Arc<TableHandle>)> = Vec::with_capacity(per_table.len());
+        for (_name, handle, _parts) in &per_table {
+            txs.push((CopyTxState::new(self, handle)?, Arc::clone(handle)));
+        }
+        // Land every table invisibly first; any land failure aborts
+        // all of them and publishes nothing.
+        for (idx, (_name, handle, parts)) in per_table.into_iter().enumerate() {
+            let land_result = txs[idx].0.land(self, &handle, parts, cancel);
+            if let Err(e) = land_result {
+                for (tx2, h2) in txs.iter_mut() {
+                    tx2.abort(self, h2);
+                }
+                return Err(e);
+            }
+        }
+        match commit_copy_txs(self, &mut txs, cancel) {
+            Ok(()) => Ok(total_rows),
+            Err(e) => {
+                for (tx, h) in txs.iter_mut() {
+                    if !tx.is_resolved() {
+                        tx.abort(self, h);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Publish the session's whole staged buffer atomically and end
+    /// the block. On error the block has still ended (nothing is
+    /// half-published: land failures abort, post-marker failures
+    /// are owned by the substrate's recovery, exactly as for COPY).
     pub(crate) fn explicit_tx_commit(
         &self,
         session_id: u64,
@@ -413,27 +594,170 @@ impl crate::Engine {
         if st.rows == 0 {
             return Ok(0);
         }
-        let table = st
-            .table
-            .clone()
-            .ok_or_else(|| Error::TypeError("staged rows without a table (internal)".into()))?;
-        let handle: Arc<TableHandle> = self.lookup_table(&table)?;
-        let partitions: Vec<(Date, Vec<ColumnData>)> = st.partitions.into_iter().collect();
+        self.explicit_tx_commit_tables(st.tables, cancel)
+    }
+
+    /// Publish the session's staged rows NOW, keeping the block
+    /// open (used before a statement that must run immediately, so
+    /// statement order is preserved — the published rows are
+    /// visible to it). Savepoint snapshots are reset to the empty
+    /// buffer: a later ROLLBACK TO an older savepoint then discards
+    /// only rows staged after this publish, never un-publishes.
+    /// Returns `(rows_published, table_names)`. On error nothing is
+    /// published and the staged buffer is restored intact.
+    pub(crate) fn explicit_tx_publish_staged(
+        &self,
+        session_id: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(u64, Vec<String>)> {
+        let mut st = {
+            let mut map = self.explicit_txs_lock();
+            let Some(st) = map.remove(&session_id) else {
+                // No block (caller checked); put nothing back.
+                return Ok((0, Vec::new()));
+            };
+            st
+        };
+        if st.rows == 0 {
+            let mut map = self.explicit_txs_lock();
+            map.insert(session_id, st);
+            return Ok((0, Vec::new()));
+        }
         let rows = st.rows;
-        let mut tx = CopyTxState::new(self, &handle)?;
-        tx.land(self, &handle, partitions, cancel)
-            .inspect_err(|_e| {
-                tx.abort(self, &handle);
-            })?;
-        match tx.commit(self, &handle, cancel) {
-            Ok(()) => Ok(rows),
-            Err(e) => {
-                if !tx.is_resolved() {
-                    tx.abort(self, &handle);
+        let names: Vec<String> = st.tables.keys().cloned().collect();
+        let backup: BTreeMap<String, StagedTable> = st.tables.clone();
+        let tables = std::mem::take(&mut st.tables);
+        match self.explicit_tx_commit_tables(tables, cancel) {
+            Ok(_) => {
+                st.rows = 0;
+                st.bytes = 0;
+                for sp in st.savepoints.iter_mut() {
+                    sp.lens.clear();
+                    sp.rows = 0;
+                    sp.bytes = 0;
                 }
+                let mut map = self.explicit_txs_lock();
+                map.insert(session_id, st);
+                Ok((rows, names))
+            }
+            Err(e) => {
+                st.tables = backup;
+                let mut map = self.explicit_txs_lock();
+                map.insert(session_id, st);
                 Err(e)
             }
         }
+    }
+
+    /// Prepare for a statement that cannot stage (UPDATE, DELETE,
+    /// DDL, …) inside a block: publish any staged rows first (so
+    /// the statement sees them, preserving order), queue a WARNING
+    /// that the statement is not covered by the transaction, and
+    /// record the effect so ROLLBACK / a failed COMMIT can list
+    /// what remains applied. The statement then executes normally.
+    pub(crate) fn explicit_tx_non_tx_statement(
+        &self,
+        session_id: u64,
+        what: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        let (published, tables) = self.explicit_tx_publish_staged(session_id, cancel)?;
+        let mut effect =
+            format!("{what} was applied immediately and is not covered by this transaction");
+        if published > 0 {
+            effect.push_str(&format!(
+                "; {published} staged row(s) for {} published first to preserve \
+                 statement order and likewise cannot be rolled back",
+                tables.join(", ")
+            ));
+        }
+        let mut map = self.explicit_txs_lock();
+        if let Some(st) = map.get_mut(&session_id) {
+            st.notices.push(format!("WARNING: {effect}"));
+            st.non_tx_effects.push(effect);
+        }
+        Ok(())
+    }
+
+    /// The calling session's staged rows for `table` as in-memory
+    /// scan sources (read-your-own-writes): partitions whose date
+    /// passes `include`, converted to `MemColumn`s with symbols
+    /// interned into the live dictionary. Empty outside a block or
+    /// when the block staged nothing for this table — the
+    /// autocommit path pays one relaxed atomic load.
+    pub(crate) fn explicit_tx_overlay(
+        &self,
+        handle: &TableHandle,
+        include: &dyn Fn(Date) -> bool,
+    ) -> Result<Vec<(Date, Vec<MemColumn>)>> {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let sid = crate::sql::sequences::current_session_id();
+        let staged: Vec<(Date, Vec<ColumnData>)> = {
+            let map = self.explicit_txs_lock();
+            let Some(st) = map.get(&sid) else {
+                return Ok(Vec::new());
+            };
+            let Some(table) = st.tables.get(handle.name()) else {
+                return Ok(Vec::new());
+            };
+            table
+                .partitions
+                .iter()
+                .filter(|(date, _)| include(**date))
+                .map(|(date, cols)| (*date, cols.clone()))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(staged.len());
+        for (date, cols) in staged {
+            out.push((date, self.staged_columns_to_mem(handle, cols)?));
+        }
+        Ok(out)
+    }
+
+    /// Convert staged `ColumnData` to overlay `MemColumn`s. Symbol
+    /// strings intern into the engine's live dictionary (memory
+    /// backend) or the database dictionary (disk backend), so ids
+    /// match the snapshot the executor resolves against.
+    fn staged_columns_to_mem(
+        &self,
+        handle: &TableHandle,
+        columns: Vec<ColumnData>,
+    ) -> Result<Vec<MemColumn>> {
+        let schema = handle.schema();
+        if let Some(ms) = self.mem_symbols() {
+            return crate::sql::catalog::data_to_mem_columns(schema, columns, &ms);
+        }
+        // Disk backend: resolve SymbolStr cells through the
+        // database dictionary first; the remaining variants carry
+        // ids/values verbatim (the intern step is then unused).
+        let db = match self.backend() {
+            Backend::Disk { db } => db,
+            Backend::Mem { .. } => {
+                return Err(Error::TypeError(
+                    "staged overlay on a memory engine without symbols (internal)".into(),
+                ))
+            }
+        };
+        let mut converted: Vec<ColumnData> = Vec::with_capacity(columns.len());
+        for col in columns {
+            match col {
+                ColumnData::SymbolStr(values) => {
+                    let mut ids = Vec::with_capacity(values.len());
+                    for v in &values {
+                        ids.push(match v {
+                            Some(s) => db.intern_symbol(s)?,
+                            None => SYMBOL_NULL,
+                        });
+                    }
+                    converted.push(ColumnData::Symbol(ids));
+                }
+                other => converted.push(other),
+            }
+        }
+        let dummy = MemSymbols::new();
+        crate::sql::catalog::data_to_mem_columns(schema, converted, &dummy)
     }
 }
 
@@ -524,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn release_unknown_savepoint_and_second_table_refused() {
+    fn release_unknown_savepoint_and_second_table_stages_atomically() {
         let engine = test_engine();
         let sid = 79;
         engine.explicit_tx_begin(sid);
@@ -535,11 +859,49 @@ mod tests {
         engine
             .explicit_tx_stage(sid, "t", two_rows("2026.12.11"))
             .expect("stage t");
-        let err = engine
+        // A second table stages into the same block and commits
+        // together with the first.
+        engine
             .explicit_tx_stage(sid, "u", two_rows("2026.12.11"))
-            .expect_err("second table must be refused");
-        assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
-        engine.explicit_tx_rollback(sid);
+            .expect("stage u");
+        assert_eq!(engine.explicit_tx_commit(sid, None).expect("commit"), 4);
+        assert_eq!(count(&engine, "t"), 2);
+        assert_eq!(count(&engine, "u"), 2);
+
+        // Rollback returns the recorded non-transactional effects.
+        engine.explicit_tx_begin(sid);
+        let effects = engine.explicit_tx_rollback(sid);
+        assert!(effects.is_empty(), "no effects expected: {effects:?}");
+    }
+
+    #[test]
+    fn non_tx_statement_records_effect_and_notice() {
+        let engine = test_engine();
+        let sid = 81;
+        engine.explicit_tx_begin(sid);
+        engine
+            .explicit_tx_stage(sid, "t", two_rows("2026.12.11"))
+            .expect("stage t");
+        // The staged rows publish first (order preserved), the
+        // effect is recorded and a WARNING queued for the wire.
+        engine
+            .explicit_tx_non_tx_statement(sid, "DELETE", None)
+            .expect("non-tx statement prep");
+        assert_eq!(count(&engine, "t"), 2, "staged rows publish first");
+        let notices = engine.explicit_tx_drain_notices(sid);
+        assert_eq!(notices.len(), 1, "one warning queued: {notices:?}");
+        assert!(notices[0].contains("DELETE"), "notice: {notices:?}");
+        assert!(
+            notices[0].contains("published first"),
+            "notice: {notices:?}"
+        );
+        let effects = engine.explicit_tx_rollback(sid);
+        assert_eq!(
+            effects.len(),
+            1,
+            "effect recorded for rollback: {effects:?}"
+        );
+        assert!(effects[0].contains("DELETE"), "effect: {effects:?}");
     }
 
     #[test]

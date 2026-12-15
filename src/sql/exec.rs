@@ -9048,6 +9048,31 @@ impl CopyTxState {
         result
     }
 
+    /// Precheck a group commit before its single decision point:
+    /// every table must still be at the transaction's schema
+    /// version with no closed target partition, so the decision
+    /// (Batch record / journal group) can never publish one table
+    /// and discard another. Runs under the mode's write gates.
+    fn precheck_tx_group(tx: &CopyTxState, handle: &TableHandle) -> Result<()> {
+        if handle.schema_version() != CURRENT_SCHEMA_VERSION {
+            return Err(Error::SchemaChanged(format!(
+                "table {:?} changed schema since the transaction staged \
+                 (version {} -> {}); whole transaction discarded",
+                handle.name(),
+                CURRENT_SCHEMA_VERSION,
+                handle.schema_version()
+            )));
+        }
+        if !handle.is_in_memory() {
+            for date in tx.tracks.keys() {
+                if handle.is_closed(*date) {
+                    return Err(Error::PartitionClosed(*date));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn commit_standalone(
         &mut self,
         engine: &crate::Engine,
@@ -9556,6 +9581,340 @@ fn execute_insert<'a>(
     })
 }
 
+/// Commit a set of already-landed COPY transactions (one explicit
+/// transaction block spanning several tables) behind ONE decision
+/// point, so the tables publish all-or-nothing: a single-table set
+/// takes the ordinary `commit` path; a multi-table set takes the
+/// group paths below (`Batch` decision record in WAL modes, a
+/// journal group with intent/decided files in standalone mode).
+/// On a pre-decision error every transaction is left unresolved
+/// and the caller aborts them (nothing was published).
+pub(crate) fn commit_copy_txs(
+    engine: &crate::Engine,
+    txs: &mut [(CopyTxState, Arc<TableHandle>)],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    if txs.len() == 1 {
+        let handle = Arc::clone(&txs[0].1);
+        return txs[0].0.commit(engine, &handle, cancel);
+    }
+    match txs[0].0.mode {
+        CopyTxMode::Standalone => commit_txs_group_standalone(engine, txs, cancel),
+        CopyTxMode::Manual => commit_txs_group_manual(engine, txs, cancel),
+        CopyTxMode::Raft => commit_txs_group_raft(engine, txs, cancel),
+    }
+}
+
+/// Standalone multi-table commit: fsync segments, take every
+/// table's commit guard (name order), allocate segment starts,
+/// write the group INTENT, COMMIT every journal, write the group
+/// DECIDED marker, then merge+publish each table. A crash before
+/// DECIDED discards every journal at recovery (even COMMITted
+/// ones); after DECIDED recovery rolls all of them forward.
+fn commit_txs_group_standalone(
+    engine: &crate::Engine,
+    txs: &mut [(CopyTxState, Arc<TableHandle>)],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    for (tx, handle) in txs.iter_mut() {
+        check_token(cancel)?;
+        handle.flush_disk()?;
+        tx.fsync_segment_files(engine, &Arc::clone(handle))?;
+    }
+    check_token(cancel)?;
+    // Commit guards for all tables, acquired in table-name order
+    // (concurrent group commits take the same order — no deadlock).
+    let handles: Vec<Arc<TableHandle>> = txs.iter().map(|(_, h)| Arc::clone(h)).collect();
+    let mut order: Vec<usize> = (0..txs.len()).collect();
+    order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
+    let mut _guards = Vec::with_capacity(handles.len());
+    for &idx in &order {
+        _guards.push(handles[idx].commit_guard());
+    }
+    for (tx, handle) in txs.iter() {
+        CopyTxState::precheck_tx_group(tx, handle)?;
+    }
+    // Allocate segment starts (persisted before journal COMMITs).
+    let mut all_parts: Vec<Vec<TxPartitionCommit>> = Vec::with_capacity(txs.len());
+    for (idx, (tx, handle)) in txs.iter().enumerate() {
+        let _ = idx;
+        let mut parts = Vec::with_capacity(tx.tracks.len());
+        for (date, track) in &tx.tracks {
+            let start_row = if track.placement == TxPlacement::Segment {
+                engine.tx_allocate_segment_start(handle, tx.txid, *date)?
+            } else {
+                track.start_row
+            };
+            parts.push(TxPartitionCommit {
+                date: *date,
+                placement: track.placement,
+                start_row,
+                row_count: track.rows,
+            });
+        }
+        parts.sort_by_key(|p| p.date);
+        all_parts.push(parts);
+    }
+    let root = engine.root();
+    let gid = txs.iter().map(|(tx, _)| tx.txid).min().unwrap_or(0);
+    let txids: Vec<u64> = txs.iter().map(|(tx, _)| tx.txid).collect();
+    if let Some(root) = root {
+        crate::sql::tx::write_tx_group(root, gid, &txids, false)?;
+    }
+    for (idx, (tx, _handle)) in txs.iter_mut().enumerate() {
+        let table_name = tx.table.clone();
+        let commit_result = match &mut tx.journal {
+            Some(journal) => journal.commit(&table_name, CURRENT_SCHEMA_VERSION, &all_parts[idx]),
+            None => Ok(()),
+        };
+        // Undecided on error: recovery discards every grouped
+        // journal. The intent file is left for recovery to clean up.
+        commit_result?;
+    }
+    if let Some(root) = root {
+        crate::sql::tx::write_tx_group(root, gid, &txids, true)?;
+    }
+    // DECIDED: point of no return. Post-decision failures keep the
+    // journals + group files for recovery roll-forward.
+    for (tx, _) in txs.iter_mut() {
+        tx.resolved = true;
+    }
+    let mut batches: Vec<Vec<(Date, usize)>> = Vec::with_capacity(txs.len());
+    for (idx, (tx, handle)) in txs.iter_mut().enumerate() {
+        let targets = match engine.tx_commit_local(
+            tx.txid,
+            &tx.table.clone(),
+            CURRENT_SCHEMA_VERSION,
+            &all_parts[idx],
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                engine.ban_writes(format!(
+                    "multi-table tx group apply failed for tx {}: {e}",
+                    tx.txid
+                ));
+                for (tx2, _) in txs.iter_mut() {
+                    engine.tx_frontend_unregister(tx2.txid);
+                }
+                return Err(e);
+            }
+        };
+        match engine.take_tx_outcome(tx.txid) {
+            Some(TxOutcome::Committed) | None => {}
+            Some(discard) => {
+                // Prechecks under the commit guards make this
+                // unreachable in practice; keep the single-tx
+                // discipline (delete this journal COMMIT, abort
+                // the rest) rather than leave a redoable record.
+                if let Some(journal) = tx.journal.take() {
+                    let _ = journal.discard();
+                }
+                let _ = engine.tx_abort_local(tx.txid);
+                for (tx2, _) in txs.iter_mut().skip(idx + 1) {
+                    if let Some(journal) = tx2.journal.take() {
+                        let _ = journal.discard();
+                    }
+                    let _ = engine.tx_abort_local(tx2.txid);
+                }
+                for (tx2, _) in txs.iter_mut() {
+                    engine.tx_frontend_unregister(tx2.txid);
+                }
+                if let Some(root) = root {
+                    crate::sql::tx::remove_tx_group_files(root, gid);
+                }
+                return CopyTxState::map_outcome(Some(discard));
+            }
+        }
+        let _ = handle;
+        batches.push(targets.iter().map(|(_, d, r)| (*d, *r)).collect());
+    }
+    // Publish each table (still under every commit guard).
+    for (idx, (tx, _handle)) in txs.iter_mut().enumerate() {
+        let batch = &batches[idx];
+        #[cfg(not(feature = "server"))]
+        if !batch.is_empty() {
+            handles[idx].publish_visible_batch(batch);
+        }
+        #[cfg(feature = "server")]
+        if !batch.is_empty() {
+            let seq = handles[idx].publish_visible_batch_live(batch);
+            let hub = &handles[idx].subscription_hub;
+            if tx.live_retention.gap {
+                hub.publish(seq);
+            } else if tx.live_retention.overflow {
+                hub.publish_kind(
+                    seq,
+                    crate::sql::subscription::TickKind::Overflow,
+                    Vec::new(),
+                );
+            } else {
+                match tx.live_retention.rows.take() {
+                    Some(rows) if !rows.is_empty() => {
+                        hub.publish_kind(seq, crate::sql::subscription::TickKind::Rows, rows)
+                    }
+                    _ => hub.publish(seq),
+                }
+            }
+        }
+    }
+    drop(_guards);
+    // Deferred live fsyncs after unlock; journals + group files
+    // stay on disk until every sync completes (crash redo).
+    for (idx, (tx, handle)) in txs.iter_mut().enumerate() {
+        if let Err(e) = engine.tx_finish_deferred_sync(handle, tx.txid, &all_parts[idx]) {
+            engine.ban_writes(format!(
+                "deferred live fsync for tx {} failed: {e}",
+                tx.txid
+            ));
+            for (tx2, _) in txs.iter_mut() {
+                engine.tx_frontend_unregister(tx2.txid);
+            }
+            return Err(e);
+        }
+    }
+    for (tx, _) in txs.iter_mut() {
+        if let Some(journal) = tx.journal.take() {
+            let _ = journal.discard();
+        }
+    }
+    if let Some(root) = root {
+        crate::sql::tx::remove_tx_group_files(root, gid);
+    }
+    for (tx, handle) in txs.iter() {
+        if tx.tracks.len() > 1 {
+            if let Some(newest) = tx.tracks.keys().max() {
+                if let Ok(h) = engine.lookup_table(handle.name()) {
+                    h.auto_seal_older_bg(*newest);
+                }
+            }
+        }
+    }
+    for (tx, _) in txs.iter_mut() {
+        engine.tx_frontend_unregister(tx.txid);
+    }
+    Ok(())
+}
+
+/// Manual-WAL multi-table commit: one `Batch` record carrying every
+/// table's `TxCommit` is the single decision (log_and_apply_batch
+/// wraps it in one frame); prechecks under the repl write lock keep
+/// a follower from publishing one table and discarding another.
+fn commit_txs_group_manual(
+    engine: &crate::Engine,
+    txs: &mut [(CopyTxState, Arc<TableHandle>)],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    check_token(cancel)?;
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    check_token(cancel)?;
+    if !state.is_write_allowed() {
+        return Err(state.read_only_error());
+    }
+    for (tx, handle) in txs.iter() {
+        CopyTxState::precheck_tx_group(tx, handle)?;
+    }
+    let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
+    for (tx, handle) in txs.iter() {
+        entries.push(RecordKind::TxCommit {
+            txid: tx.txid,
+            table: tx.table.clone(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            partitions: tx.commit_parts(handle)?,
+        });
+    }
+    let rec = engine.log_and_apply_batch_locked(entries)?;
+    let ack = engine.wait_ack_mode(rec.seq);
+    let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
+    for (tx, _) in txs.iter_mut() {
+        tx.resolved = true;
+        outcomes.push(engine.take_tx_outcome(tx.txid));
+        engine.tx_frontend_unregister(tx.txid);
+    }
+    ack?;
+    for outcome in outcomes {
+        CopyTxState::map_outcome(outcome)?;
+    }
+    for (tx, _) in txs.iter() {
+        let touched: Vec<Date> = tx.tracks.keys().copied().collect();
+        manual_post_append_auto_seal_locked(engine, &tx.table, &touched, cancel).map_err(|e| {
+            Error::OutcomeUnknown(format!(
+                "COPY tx {} committed but the multi-date auto-seal of older \
+                 partitions failed: {e}",
+                tx.txid
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Raft multi-table commit: every table's `TxCommit` rides in ONE
+/// log entry (one `Batch` behind `raft_propose_one`), so followers
+/// apply the decision atomically at a single log position.
+fn commit_txs_group_raft(
+    engine: &crate::Engine,
+    txs: &mut [(CopyTxState, Arc<TableHandle>)],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    #[cfg(feature = "server")]
+    {
+        check_token(cancel)?;
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let rt = engine
+            .raft_runtime()
+            .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
+        rt.ensure_leader_for_write()?;
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        for (tx, handle) in txs.iter() {
+            CopyTxState::precheck_tx_group(tx, handle)?;
+        }
+        let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
+        for (tx, handle) in txs.iter() {
+            entries.push(RecordKind::TxCommit {
+                txid: tx.txid,
+                table: tx.table.clone(),
+                schema_version: CURRENT_SCHEMA_VERSION,
+                partitions: tx.commit_parts(handle)?,
+            });
+        }
+        raft_propose_one(&rt, &state, entries)?;
+        let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
+        for (tx, _) in txs.iter_mut() {
+            tx.resolved = true;
+            outcomes.push(engine.take_tx_outcome(tx.txid));
+            engine.tx_frontend_unregister(tx.txid);
+        }
+        for outcome in outcomes {
+            CopyTxState::map_outcome(outcome)?;
+        }
+        for (tx, handle) in txs.iter() {
+            let touched: Vec<Date> = tx.tracks.keys().copied().collect();
+            if spans_multiple_dates(&touched) {
+                let newest = *touched.iter().max().expect("non-empty touched");
+                raft_seal_targets_now(engine, handle, newest, &[], cancel).map_err(|e| {
+                    Error::OutcomeUnknown(format!(
+                        "COPY tx {} committed but the multi-date auto-seal of \
+                         older partitions failed: {e}",
+                        tx.txid
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = (engine, txs, cancel);
+        Err(Error::Repl("raft mode unavailable".into()))
+    }
+}
+
 pub(crate) fn build_insert_partitions(
     engine: &crate::Engine,
     insert: &InsertPlan,
@@ -9625,19 +9984,11 @@ pub(crate) fn build_insert_partitions(
             }
         }
         InsertSource::Query(select) => {
-            if staged {
-                // The SELECT would read committed state only and
-                // silently omit this block's staged rows when the
-                // source is the staged table — refuse instead
-                // (TRANSACTIONS.md: never a silent omission).
-                return Err(Error::Unsupported(
-                    "INSERT ... SELECT is not supported inside an explicit \
-                     transaction block; run it in autocommit mode, or use \
-                     INSERT ... VALUES / COPY FROM inside the block \
-                     (see docs/design/TRANSACTIONS.md)"
-                        .to_string(),
-                ));
-            }
+            // Inside an explicit block (`staged`) the source SELECT
+            // reads through the scan overlay, so staged rows of the
+            // source table are visible here exactly as committed
+            // ones are (TRANSACTIONS.md read-your-own-writes); the
+            // result then stages invisibly like any other INSERT.
             // Full SELECT first so INSERT INTO t SELECT ... FROM t reads
             // a consistent snapshot. The SELECT runs under the same
             // token; the append below is the point of no return.
@@ -19852,7 +20203,7 @@ pub fn execute_select<'a>(
                     }
                 }
                 let conjuncts = where_conjuncts(plan);
-                let (mut sels, sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
+                let (mut sels, mut sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
                     .iter()
                     .zip(src_dates.iter())
                     .map(|(source, date)| {
@@ -19897,6 +20248,21 @@ pub fn execute_select<'a>(
                             };
                         }
                     }
+                }
+                // Read-your-own-writes overlay: this session's staged
+                // rows ride as extra full-range Mem sources (never
+                // attribute-selected — the indexes describe committed
+                // data; the WHERE filter re-applies generically).
+                let overlay_owned =
+                    engine.explicit_tx_overlay(&handle, &|d| date_in_pruning(d, &pruning))?;
+                for (_date, cols) in &overlay_owned {
+                    let row_count = cols.first().map_or(0, super::catalog::MemColumn::len);
+                    sources.push(PartitionSource::Mem {
+                        columns: cols,
+                        row_count,
+                    });
+                    sels.push(SourceSelection::Range(0..row_count));
+                    sel_masks.push(vec![false; conjuncts.len()]);
                 }
                 stats.rows_scanned = sels.iter().map(|s| s.len() as u64).sum();
                 for (source, sel) in sources.iter().zip(sels.iter()) {
@@ -20023,6 +20389,20 @@ pub fn execute_select<'a>(
                             *m = false;
                         }
                     }
+                }
+                // Read-your-own-writes overlay (see the mem branch):
+                // staged rows as full-range Mem sources appended
+                // after attribute selection, WHERE re-applied.
+                let overlay_owned =
+                    engine.explicit_tx_overlay(&handle, &|d| date_in_pruning(d, &pruning))?;
+                for (_date, cols) in &overlay_owned {
+                    let row_count = cols.first().map_or(0, super::catalog::MemColumn::len);
+                    sources.push(PartitionSource::Mem {
+                        columns: cols,
+                        row_count,
+                    });
+                    sels.push(SourceSelection::Range(0..row_count));
+                    sel_masks.push(vec![false; conjuncts.len()]);
                 }
                 stats.rows_scanned = sels.iter().map(|s| s.len() as u64).sum();
                 for (source, sel) in sources.iter().zip(sels.iter()) {
@@ -25484,6 +25864,11 @@ fn try_sample_by_parted(
     if schema.get(sample.ts_idx).map(|c| c.ty) != Some(ColumnType::Timestamp) {
         return None;
     }
+    // Staged rows have no parted index: decline to the generic
+    // SAMPLE BY path, which includes the read-your-own overlay.
+    if engine.explicit_tx_has_staged_current(handle.name()) {
+        return None;
+    }
     if schema.get(key_idx).map(|c| c.ty) != Some(ColumnType::Symbol) {
         return None;
     }
@@ -25868,6 +26253,11 @@ fn try_sample_by_streaming(
         return None;
     }
     if schema.get(sample.ts_idx).map(|c| c.ty) != Some(ColumnType::Timestamp) {
+        return None;
+    }
+    // Staged rows are not in the sorted committed partitions this
+    // kernel streams: decline to the generic SAMPLE BY path.
+    if engine.explicit_tx_has_staged_current(handle.name()) {
         return None;
     }
     let key_idx: Option<usize> = match sample.key_cols.len() {
@@ -26845,6 +27235,11 @@ fn try_latest_on_fast(
         Ok(h) => h,
         Err(_) => return Ok(None),
     };
+    // Staged rows have no candidate indexes: decline to the
+    // generic LATEST ON scan, which includes the overlay.
+    if engine.explicit_tx_has_staged_current(handle.name()) {
+        return Ok(None);
+    }
     if handle.designated_ts_index() != Some(latest.ts_idx) {
         return Ok(None);
     }
@@ -28067,7 +28462,7 @@ fn materialize_table(
     }
     let prof = exec_profile_enabled();
     let t_sel = prof.then(std::time::Instant::now);
-    let sel_pairs: Vec<(SourceSelection, Vec<bool>)> = sources
+    let mut sel_pairs: Vec<(SourceSelection, Vec<bool>)> = sources
         .iter()
         .zip(src_dates.iter())
         .map(|(source, date)| {
@@ -28085,6 +28480,21 @@ fn materialize_table(
             )
         })
         .collect();
+    // Read-your-own-writes overlay: staged rows as full-range Mem
+    // sources with no predicate enforced by selection (predicates
+    // re-evaluate per row below, exactly as for unselected tails).
+    let overlay_owned = engine.explicit_tx_overlay(&handle, &|d| date_in_pruning(d, &pruning))?;
+    for (_date, cols) in &overlay_owned {
+        let row_count = cols.first().map_or(0, super::catalog::MemColumn::len);
+        sources.push(PartitionSource::Mem {
+            columns: cols,
+            row_count,
+        });
+        sel_pairs.push((
+            SourceSelection::Range(0..row_count),
+            vec![false; preds.len()],
+        ));
+    }
     stats.rows_scanned += sel_pairs.iter().map(|(s, _)| s.len() as u64).sum::<u64>();
     for (source, (sel, _)) in sources.iter().zip(sel_pairs.iter()) {
         attr_stats_add(stats, source.row_count(), sel);
@@ -34878,6 +35288,12 @@ fn try_execute_join_streaming(
     };
 
     let handle = engine.lookup_table(&probe_name).ok()?;
+    // The streaming probe reads committed partitions only: with
+    // staged rows anywhere in this session, decline to the
+    // materialised join executor (which overlays both sides).
+    if engine.explicit_tx_any_staged_current() {
+        return None;
+    }
     let schema: Vec<ColumnDef> = handle.schema().to_vec();
 
     // Combined (output) and temp (`left ++ right`) position → side maps.

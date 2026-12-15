@@ -1112,6 +1112,14 @@ impl Engine {
                 return Ok((r, ExecStats::default()));
             }
         }
+        // Read-your-own-writes: intern this session's staged symbol
+        // strings BEFORE the dict snapshot so partition pruning and
+        // attribute selection resolve symbols that exist only in
+        // staged rows (append-only interning; see explicit_tx.rs).
+        if self.explicit_tx_is_active_current() {
+            let sid = sequences::current_session_id();
+            self.explicit_tx_preintern_staged(sid);
+        }
         // A catalog-refreshing caller passes its merged snapshot
         // (database + virtual-catalog overlay) so literals and
         // virtual-table ids resolve in one id space; everyone else
@@ -1119,25 +1127,33 @@ impl Engine {
         let dict = dict_override.unwrap_or_else(|| self.symbol_snapshot());
         let now_ns = value::now_ns();
         let mut stats = ExecStats {
-            cancel_token: token,
+            cancel_token: token.clone(),
             ..ExecStats::default()
         };
         stats.check_cancel()?;
         let mut extras = extras;
         // Explicit transaction blocks (TRANSACTIONS.md): the
         // pre-parser extras below (SEAL/COMPRESS/VACUUM/ALTER) are
-        // DDL/layout statements that would apply immediately and
-        // could not be rolled back — refuse them outright here,
-        // before any of them is taken or executed.
-        if self.explicit_tx_is_active_current()
-            && (extras.seal.is_some()
-                || extras.compress.is_some()
-                || extras.vacuum.is_some()
-                || extras.alter.is_some())
-        {
-            return Err(explicit_tx::refused_in_tx_error(
-                "SEAL/COMPRESS/VACUUM/ALTER",
-            ));
+        // DDL/layout statements that cannot stage — they run
+        // immediately as in autocommit, after publishing any staged
+        // rows first (order preserved), with a WARNING queued and
+        // the effect recorded for a later ROLLBACK recap.
+        if self.explicit_tx_is_active_current() {
+            let extras_what = if extras.seal.is_some() {
+                Some("SEAL TABLE")
+            } else if extras.compress.is_some() {
+                Some("COMPRESS")
+            } else if extras.vacuum.is_some() {
+                Some("VACUUM")
+            } else if extras.alter.is_some() {
+                Some("ALTER TABLE")
+            } else {
+                None
+            };
+            if let Some(what) = extras_what {
+                let sid = sequences::current_session_id();
+                self.explicit_tx_non_tx_statement(sid, what, token.as_deref())?;
+            }
         }
         // Phase 7a: SEAL TABLE was rewritten to a dummy SELECT by the
         // pre-parser; dispatch it as its own plan kind here.
@@ -1180,21 +1196,17 @@ impl Engine {
         ts_syntax::lock_cursor(&ts_cursor).finish()?;
         // Explicit transaction blocks (docs/design/TRANSACTIONS.md):
         // when the calling session is inside BEGIN, INSERT stages
-        // invisibly instead of appending, SELECT refuses while rows
-        // are staged (never a silent omission), and every other
-        // statement kind is refused rather than applied immediately
-        // past the reach of ROLLBACK. Autocommit never enters here:
-        // the atomic is false and this block is skipped.
+        // invisibly instead of appending (INSERT ... SELECT stages
+        // its result too, sourcing through the read-your-own
+        // overlay), SELECTs read staged rows back through the scan
+        // overlay, and every other statement kind runs immediately
+        // after a publish-first + WARNING (never silently out of
+        // order, never refused). Autocommit never enters here: the
+        // atomic is false and this block is skipped.
         if self.explicit_tx_is_active_current() {
             let sid = sequences::current_session_id();
             match &plan {
-                plan::LogicalPlan::Select(_) => {
-                    if self.explicit_tx_buffer_nonempty(sid) {
-                        return Err(explicit_tx::read_own_writes_error(
-                            self.explicit_tx_table(sid).as_deref(),
-                        ));
-                    }
-                }
+                plan::LogicalPlan::Select(_) => {}
                 plan::LogicalPlan::Insert(insert) => {
                     let built = exec::build_insert_partitions(
                         self, insert, &dict, now_ns, &mut stats, true,
@@ -1231,7 +1243,7 @@ impl Engine {
                         plan::LogicalPlan::RenameTable { .. } => "RENAME TABLE",
                         _ => "this statement",
                     };
-                    return Err(explicit_tx::refused_in_tx_error(what));
+                    self.explicit_tx_non_tx_statement(sid, what, token.as_deref())?;
                 }
             }
         }

@@ -3944,15 +3944,43 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
     let Ok(entries) = fs::read_dir(&tx_dir) else {
         return Ok(());
     };
+    let entries: Vec<_> = entries.flatten().collect();
     let mut journals: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
+    // Multi-table commit groups (explicit transactions): a journal
+    // listed in a group INTENT without its DECIDED marker is
+    // discarded even if its journal COMMIT reached disk — only the
+    // decided marker publishes the group, all-or-nothing. Ungrouped
+    // (COPY) journals decide by their own COMMIT record as before.
+    let mut undecided_txids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut decided_txids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut group_files: Vec<PathBuf> = Vec::new();
+    for entry in &entries {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some(rest) = name.strip_prefix("copy-") else {
-            continue;
-        };
-        if let Ok(txid) = rest.parse::<u64>() {
-            journals.push((txid, entry.path()));
+        if let Some(rest) = name.strip_prefix("copy-") {
+            if let Ok(txid) = rest.parse::<u64>() {
+                journals.push((txid, entry.path()));
+            }
+        } else if let Some(rest) = name.strip_prefix("txg-") {
+            let (decided, gid_text) = match rest.strip_suffix(".decided") {
+                Some(gid) => (true, gid),
+                None => (false, rest),
+            };
+            if gid_text.parse::<u64>().is_err() {
+                continue;
+            }
+            group_files.push(entry.path());
+            if let Ok(content) = fs::read_to_string(entry.path()) {
+                for line in content.lines() {
+                    if let Ok(txid) = line.trim().parse::<u64>() {
+                        if decided {
+                            decided_txids.insert(txid);
+                        } else {
+                            undecided_txids.insert(txid);
+                        }
+                    }
+                }
+            }
         }
     }
     journals.sort_by_key(|(txid, _)| *txid);
@@ -3975,10 +4003,18 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
             } => Some((table.clone(), *schema_version)),
             _ => None,
         });
-        let commit = mine.iter().find_map(|r| match r {
-            CopyJournalRecord::Commit { partitions, .. } => Some(partitions.clone()),
-            _ => None,
-        });
+        // A grouped journal whose group never decided is discarded
+        // (BEGIN-only path below) even if its COMMIT landed; a
+        // decided group's journals roll forward on their COMMITs.
+        let grouped_undecided = undecided_txids.contains(&txid) && !decided_txids.contains(&txid);
+        let commit = if grouped_undecided {
+            None
+        } else {
+            mine.iter().find_map(|r| match r {
+                CopyJournalRecord::Commit { partitions, .. } => Some(partitions.clone()),
+                _ => None,
+            })
+        };
         if let (Some((table, _ver)), Some(parts)) = (begin.clone(), commit.clone()) {
             // Roll forward (design §2.4 step 3, COMMIT).
             for (date, placement, start_row, row_count) in &parts {
@@ -4088,6 +4124,15 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
         // Journal deleted last (after its roll-forward/truncation),
         // so a crash mid-recovery replays the same steps idempotently.
         let _ = fs::remove_file(&path);
+    }
+    // Group decision files are spent once every grouped journal is
+    // resolved above (a crash before this point replays the same
+    // roll-forward/discard idempotently).
+    for path in &group_files {
+        let _ = fs::remove_file(path);
+    }
+    if !group_files.is_empty() {
+        sync_dir_best_effort(&tx_dir);
     }
     Ok(())
 }
@@ -7679,6 +7724,91 @@ mod tests {
         assert!(
             fs::metadata(part_seg.join(seg_file_name(12, "ts"))).is_err(),
             "segment files deleted after merge"
+        );
+    }
+
+    /// Fixture for multi-table commit-group recovery: tx 11 commits
+    /// a NewPartition (3 staged rows, no live files), tx 12 commits
+    /// a Segment merge (2 live + 2 segment rows) — both journals
+    /// carry COMMIT records, grouped under gid 11.
+    fn group_fixture(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        let date = Date::new(2026, 12, 11).expect("date");
+        let date2 = Date::new(2026, 12, 12).expect("date2");
+        let part_new = dir.join(date2.to_string()).join("trades");
+        let staging = part_new.join(copy_tmp_dir_name(11));
+        fs::create_dir_all(&staging).expect("staging");
+        crate::types::write_schema_file(&part_new.join(".schema"), &schema()).expect("schema");
+        for def in schema() {
+            write_file(&staging, &def.name, 3 * def.width());
+        }
+        let part_seg = journal_root(dir, date, 2);
+        for def in schema() {
+            fs::write(
+                part_seg.join(seg_file_name(12, &def.name)),
+                vec![0u8; 2 * def.width()],
+            )
+            .expect("segment file");
+        }
+        write_journal(
+            dir,
+            11,
+            &[
+                journal_encode_begin(11, "trades", 1),
+                journal_encode_commit(11, "trades", 1, &[(date2, 1, 0, 3)]),
+            ],
+        );
+        write_journal(
+            dir,
+            12,
+            &[
+                journal_encode_begin(12, "trades", 1),
+                journal_encode_commit(12, "trades", 1, &[(date, 2, 2, 2)]),
+            ],
+        );
+        (part_new, part_seg)
+    }
+
+    #[test]
+    fn journal_group_undecided_discards_decided_rolls_forward() {
+        // Crash after both journal COMMITs but before the group
+        // DECIDED marker: NEITHER table publishes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (part_new, part_seg) = group_fixture(dir.path());
+        crate::sql::tx::write_tx_group(dir.path(), 11, &[11, 12], false).expect("intent");
+        recover_copy_journals(dir.path()).expect("recovery");
+        assert!(
+            !part_new.join("ts").exists(),
+            "undecided group must not flip the new partition"
+        );
+        assert_eq!(
+            col_rows(&part_seg, "ts", 8),
+            2,
+            "undecided group must not merge the segment"
+        );
+        assert!(
+            !crate::sql::tx::tx_group_intent_path(dir.path(), 11).exists(),
+            "group files cleaned by recovery"
+        );
+
+        // Same fixture WITH the decided marker: BOTH roll forward.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (part_new, part_seg) = group_fixture(dir.path());
+        crate::sql::tx::write_tx_group(dir.path(), 11, &[11, 12], false).expect("intent");
+        crate::sql::tx::write_tx_group(dir.path(), 11, &[11, 12], true).expect("decided");
+        recover_copy_journals(dir.path()).expect("recovery");
+        assert_eq!(
+            live_partition_rows(&part_new, &schema()),
+            3,
+            "decided group flips the new partition"
+        );
+        assert_eq!(
+            col_rows(&part_seg, "ts", 8),
+            4,
+            "decided group merges the segment"
+        );
+        assert!(
+            !crate::sql::tx::tx_group_decided_path(dir.path(), 11).exists(),
+            "group files cleaned by recovery"
         );
     }
 

@@ -903,7 +903,7 @@ impl Drop for SessionState {
         // discards everything staged (TRANSACTIONS.md): the rows
         // were never landed, so nothing else is owed.
         if let Some(engine) = &self.engine {
-            engine.explicit_tx_rollback(self.seq_session_id);
+            let _ = engine.explicit_tx_rollback(self.seq_session_id);
         }
     }
 }
@@ -3396,6 +3396,18 @@ where
         SessionCmd::CopyIn(_) | SessionCmd::CopyOut(_) | SessionCmd::Other => None,
     };
     let resp = handle_sql_inner(inner, client, sql, params, result_format, started).await;
+    // Drain WARNINGs queued engine-side during the statement
+    // (non-transactional statements inside a block) and send them
+    // before the caller feeds the response, so clients see the
+    // notice ahead of the command-complete for the statement that
+    // caused it.
+    {
+        let session = session_state(client, &inner.engine);
+        let sid = lock_session(&session).seq_session_id;
+        for notice in inner.engine.explicit_tx_drain_notices(sid) {
+            send_notice(client, "01000", &notice).await;
+        }
+    }
     if let Some(kind) = session_kind {
         let is_error = matches!(resp, Response::Error(_));
         inner
@@ -3616,6 +3628,29 @@ where
                 lock_session(&session).wrote_in_tx = false;
                 return Response::TransactionEnd(Tag::new("COMMIT"));
             }
+            if tx_status == TransactionStatus::Error {
+                // COMMIT of a failed block: discard EVERYTHING
+                // staged (PostgreSQL semantics — never a silent
+                // partial publish), warn about any non-transactional
+                // statements that remain applied, and answer with
+                // the ROLLBACK command tag.
+                let effects = inner.engine.explicit_tx_rollback(sid);
+                lock_session(&session).wrote_in_tx = false;
+                if !effects.is_empty() {
+                    send_notice(
+                        client,
+                        "01000",
+                        &format!(
+                            "COMMIT of a failed transaction rolled back all staged \
+                             changes. The following changes remain applied and were \
+                             NOT rolled back: {}",
+                            effects.join("; ")
+                        ),
+                    )
+                    .await;
+                }
+                return Response::TransactionEnd(Tag::new("ROLLBACK"));
+            }
             // Publish the whole staged buffer atomically through
             // the atomic-COPY substrate (one durable commit
             // marker). Runs on the blocking pool like any engine
@@ -3650,13 +3685,26 @@ where
             };
         }
         SessionCmd::Rollback => {
-            // Discard every staged row. Nothing was ever landed,
-            // so this cannot fail and needs no log record.
+            // Discard every staged row. Nothing staged was ever
+            // landed, so this cannot fail and needs no log record;
+            // statements that ran immediately inside the block stay
+            // applied and are listed in a WARNING.
             let sid = lock_session(&session).seq_session_id;
-            inner.engine.explicit_tx_rollback(sid);
+            let effects = inner.engine.explicit_tx_rollback(sid);
             lock_session(&session).wrote_in_tx = false;
             if tx_status == TransactionStatus::Idle {
                 send_notice(client, "25001", "there is no transaction in progress").await;
+            } else if !effects.is_empty() {
+                send_notice(
+                    client,
+                    "01000",
+                    &format!(
+                        "ROLLBACK discarded all staged changes. The following \
+                         changes remain applied and were NOT rolled back: {}",
+                        effects.join("; ")
+                    ),
+                )
+                .await;
             }
             return Response::TransactionEnd(Tag::new("ROLLBACK"));
         }
@@ -3796,8 +3844,8 @@ where
     // While this session holds staged rows, never stream: the
     // streaming scanner reads committed state only and would
     // silently omit the pending rows. Falling through to the engine
-    // path makes SELECT refuse with the read-your-own-writes error
-    // and INSERT stage, both correctly (TRANSACTIONS.md).
+    // path makes SELECT read its own writes through the scan
+    // overlay and INSERT stage, both correctly (TRANSACTIONS.md).
     let tx_sid = lock_session(&session).seq_session_id;
     if !inner.engine.explicit_tx_buffer_nonempty(tx_sid) {
         if let Some(resp) = try_stream_select_response(
@@ -3974,26 +4022,11 @@ fn start_copy_in(
     let ncols = target_defs.len();
     let format_code = spec.format.wire_code();
     // Inside an explicit transaction block the COPY stages into the
-    // session buffer and publishes at COMMIT (TRANSACTIONS.md);
-    // a second table in the same block is refused before
-    // CopyInResponse, never partially applied.
+    // session buffer and publishes at COMMIT, all-or-nothing with
+    // any other tables staged in the same block (TRANSACTIONS.md).
     let mut spec = spec;
     let sid = lock_session(session).seq_session_id;
     let stage_session = if inner.engine.explicit_tx_is_active(sid) {
-        if let Some(existing) = inner.engine.explicit_tx_table(sid) {
-            if existing != handle.name() {
-                return Response::Error(Box::new(err_info(
-                    "0A000",
-                    format!(
-                        "explicit transaction blocks currently stage writes \
-                         for a single table ({existing:?}); refusing COPY \
-                         into {:?} — COMMIT or ROLLBACK first, then retry \
-                         (see docs/design/TRANSACTIONS.md)",
-                        handle.name()
-                    ),
-                )));
-            }
-        }
         // Canonical catalog name, so the staged merge matches the
         // name INSERT staging recorded regardless of COPY spelling.
         spec.table = handle.name().to_string();
