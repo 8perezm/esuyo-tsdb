@@ -326,6 +326,14 @@ SELECT extract(dow FROM '2026-12-11'::TIMESTAMP),   -- 5 (Friday)
 Time zones (`AT TIME ZONE`) and `TIME`/`INTERVAL` column types are not
 part of this branch; all timestamps remain UTC.
 
+`LIKE`/`ILIKE` on a `SYMBOL` column follows PostgreSQL NULL semantics:
+`NULL LIKE ...` is NULL, so a NULL symbol matches neither the positive nor
+the negated (`NOT LIKE`) form. The pattern is evaluated once per distinct
+dictionary entry rather than once per row, so a filter such as
+`WHERE sym LIKE 'SYM0%'` costs the same on a 100-symbol, 50M-row table as on
+a small one apart from the symbol-id scan itself. `ESCAPE` is not supported;
+the usual `%` and `_` wildcards are.
+
 ### Timestamp precision and client-introspection helpers
 
 Timestamps are stored as 64-bit nanoseconds in the engine, so all nine

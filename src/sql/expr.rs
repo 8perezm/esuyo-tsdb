@@ -5196,22 +5196,32 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
             // Fast path: symbol/text column against a constant pattern
             // (dictionary strings are looked up in place, no copies).
             let fast = match (&xv, &pv) {
-                (Vector::SymbolSlice(s), Vector::Const(Value::Text(pat))) => Some(
-                    s.iter()
-                        .map(|&idx| {
-                            if idx == SYMBOL_NULL {
-                                -1
-                            } else {
-                                match chunk.dict.get_str(idx) {
-                                    Some(t) => {
-                                        tri_hit(like_match(t, pat, *case_insensitive) != *negated)
-                                    }
-                                    None => -1,
+                (Vector::SymbolSlice(s), Vector::Const(Value::Text(pat))) => {
+                    // A symbol column has at most a few thousand distinct
+                    // strings but can span tens of millions of rows. Evaluate
+                    // LIKE once per dictionary entry (including NULL/invalid
+                    // slots) instead of resolving a string and running the
+                    // pattern matcher on every row. The id -> tri-state array
+                    // is tiny and built once per chunk.
+                    let dict_len = chunk.dict.len();
+                    let mut by_id = vec![-1i8; dict_len];
+                    for (idx, cell) in by_id.iter_mut().enumerate() {
+                        if let Some(t) = chunk.dict.get_str(idx as u32) {
+                            *cell = tri_hit(like_match(t, pat, *case_insensitive) != *negated);
+                        }
+                    }
+                    Some(
+                        s.iter()
+                            .map(|&idx| {
+                                if idx == SYMBOL_NULL || idx as usize >= dict_len {
+                                    -1
+                                } else {
+                                    by_id[idx as usize]
                                 }
-                            }
-                        })
-                        .collect::<Vec<i8>>(),
-                ),
+                            })
+                            .collect::<Vec<i8>>(),
+                    )
+                }
                 (Vector::TextVec(s), Vector::Const(Value::Text(pat))) => Some(
                     s.iter()
                         .map(|o| match o {
