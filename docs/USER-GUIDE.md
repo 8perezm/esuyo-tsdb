@@ -2155,6 +2155,76 @@ by the transaction — a `WARNING` notice says so, and a later
 failed block discards all staged rows and reports `ROLLBACK`, as in
 PostgreSQL. See [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
 
+## LISTEN/NOTIFY and SELECT locking clauses
+
+`LISTEN`, `UNLISTEN`, `NOTIFY` and the functions `pg_notify()`,
+`pg_listening_channels()` and `pg_notification_queue_usage()` follow
+PostgreSQL semantics over both the simple and extended protocols:
+
+```sql
+LISTEN trades;
+NOTIFY trades, 'tick-1';                    -- payload optional (empty)
+SELECT pg_notify('trades', 'tick-2');       -- function form, same rules
+SELECT * FROM pg_listening_channels();      -- channels this session hears
+SELECT pg_notification_queue_usage();       -- 0.0..=1.0 queue pressure
+UNLISTEN trades;                            -- or UNLISTEN * for all
+```
+
+Delivery rules (all as in PostgreSQL):
+
+- A notification is delivered only when the notifying transaction
+  **commits** — never before; `ROLLBACK` drops it. In autocommit it
+  goes out immediately.
+- Within one transaction, duplicate (`channel`, payload) pairs
+  collapse into a single delivery.
+- Payloads are limited to **8000 bytes**; longer is SQLSTATE `54000`.
+  A `NULL` payload is the empty string; a `NULL` or empty channel is
+  an error. Channel names from statements fold like identifiers
+  (unquoted → lower case, `"Quoted"` keeps its case) and truncate at
+  63 bytes.
+- Listeners receive notifications while idle, and after each query
+  completes — always at a protocol sync point, never in the middle
+  of an extended-protocol exchange. Disconnecting drops the
+  session's subscriptions (as does `DISCARD ALL`).
+- Notifications are **node-local**: they reach sessions connected to
+  the same server node only. They are not written to the WAL and are
+  not replayed to replicas or followers — in a replicated cluster a
+  `NOTIFY` issued on the leader is not delivered to listeners on a
+  replica. (The durable live feed is the
+  `COPY … WITH (SUBSCRIBE)` mechanism, covered separately.)
+
+`SELECT … FOR UPDATE / FOR NO KEY UPDATE / FOR SHARE / FOR KEY SHARE
+[OF table] [NOWAIT | SKIP LOCKED]` takes real locks in this engine —
+a locking clause is never silently ignored:
+
+- Locks are held until the end of the explicit transaction block
+  (or the end of the statement in autocommit, where the clause is
+  effectively a plain read). `ROLLBACK`, disconnect and rolling back
+  to a savepoint release them (savepoint rollback releases only
+  locks taken after the savepoint).
+- **Granularity is the table, not the row.** The lock covers every
+  table the query reads, so conflicts are broader than PostgreSQL
+  row locks: another session's `UPDATE`/`DELETE` waits behind your
+  `FOR UPDATE`/`FOR SHARE`, and vice-versa. Plain reads and
+  `INSERT`s are never blocked by these locks. Documented conflict
+  matrix (tracked per holder): `Update` conflicts with every mode,
+  `NoKeyUpdate` with `Share`/`NoKeyUpdate`/`Update`, `Share` only
+  with `NoKeyUpdate`/`Update`, `KeyShare` only with `Update`.
+- `NOWAIT` fails immediately with SQLSTATE `55P03` when a conflicting
+  lock is held. `SKIP LOCKED` skips at table granularity: a locked
+  table contributes no rows to the result. Plain waits are bounded
+  by the statement timeout/cancellation (SQLSTATE `57014`); a lock
+  cycle between sessions fails with `40P01` (deadlock detected).
+- Two parser caveats (documented, deliberately conservative):
+  `FOR NO KEY UPDATE` is taken as `FOR UPDATE` and `FOR KEY SHARE`
+  as `FOR SHARE` (the strengths are collapsed, never weakened), and
+  locking clauses on set operations (`UNION`/`INTERSECT`/`EXCEPT`)
+  are refused with `0A000`.
+- Held locks are visible in `pg_locks` (`locktype = 'tuple'`,
+  `mode` one of `UpdateLock`/`NoKeyUpdateLock`/`ShareLock`/
+  `KeyShareLock`, `granted = true`; `relation` is the table's oid —
+  tuple/page columns are `NULL` because locks are table-granular).
+
 ## Catalog and monitoring views for clients
 
 ORMs, Grafana, DBeaver, pgAdmin and pgjdbc discover schema and activity
@@ -2210,7 +2280,7 @@ SELECT pid, usename, application_name, client_addr, state, query,
 SELECT * FROM pg_stat_database;
 SELECT * FROM pg_stat_user_tables;
 SELECT * FROM pg_stat_statements;   -- statement *kinds*, never raw SQL text
-SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
+SELECT * FROM pg_locks;             -- held locking-clause locks (see LISTEN/NOTIFY and locking clauses)
 ```
 
 `pg_stat_activity` lists the **real** pgwire connections: their pid, the
@@ -2271,9 +2341,11 @@ SELECT table_name, designated_timestamp, cluster_by, row_count,
 
 `designated_timestamp` is the ordinary `TIMESTAMP` column that keys the
 daily partitions (`DATE` columns never do); it is `NULL` for an unpartitioned
-table. (`routines`, `parameters`, `statistics` and `pg_locks` are truthfully
-empty: this branch has no user-defined routines, no ANALYZE data and no
-user-visible lock manager.) User views created with `CREATE VIEW` are queryable
+table. (`routines`, `parameters` and `statistics` are truthfully
+empty: this branch has no user-defined routines and no ANALYZE data;
+`pg_locks` lists held locking-clause locks — see
+[LISTEN/NOTIFY and SELECT locking clauses](#listennotify-and-select-locking-clauses).)
+User views created with `CREATE VIEW` are queryable
 and are reported in `information_schema.views`, `information_schema.tables`
 (as `VIEW`) and `pg_class` (`relkind = 'v'`).
 
@@ -2957,8 +3029,7 @@ each verified against the code/tests on this branch:
   recursive CTEs, temporary tables, table constraints other than
   `PRIMARY KEY` and column options other than `PRIMARY KEY`
   (`NOT NULL`, `DEFAULT`, … in `CREATE TABLE`; use `ALTER` for
-  defaults), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`,
-  server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  defaults), server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
   `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
   `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see

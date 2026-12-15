@@ -38,7 +38,9 @@ pub(crate) mod financial;
 pub(crate) mod json_agg;
 pub(crate) mod json_value;
 pub(crate) mod keyed;
+pub(crate) mod locks;
 pub(crate) mod mem_budget;
+pub(crate) mod notify;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod pg_funcs;
@@ -298,6 +300,12 @@ pub struct Engine {
     pub(crate) explicit_txs:
         std::sync::Mutex<std::collections::HashMap<u64, explicit_tx::ExplicitTxState>>,
     pub(crate) explicit_tx_any_active: std::sync::atomic::AtomicBool,
+    /// `LISTEN`/`NOTIFY` subscription hub (`sql::notify`): node-local,
+    /// never logged or replicated.
+    pub(crate) notify_hub: Arc<notify::NotifyHub>,
+    /// Table-granularity row locks (`sql::locks`) behind
+    /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses.
+    pub(crate) row_locks: Arc<locks::LockManager>,
 }
 
 impl Engine {
@@ -333,6 +341,8 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
+            notify_hub: Arc::new(notify::NotifyHub::default()),
+            row_locks: Arc::new(locks::LockManager::default()),
         }
     }
 
@@ -377,6 +387,8 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
+            notify_hub: Arc::new(notify::NotifyHub::default()),
+            row_locks: Arc::new(locks::LockManager::default()),
         };
         // Load durable sequence high-water before WAL replay: replay's
         // max-set observations can only advance it, never reuse a value.
@@ -1515,7 +1527,11 @@ impl Engine {
         pg_compat::validate_sql_text_shape(sql)?;
         let preparsed = ts_syntax::preparse(sql)?;
         pg_compat::validate_sql_text_shape(&preparsed.sql)?;
-        let statements = Parser::parse_sql(&GenericDialect {}, &preparsed.sql)
+        // Widen `FOR NO KEY UPDATE` / `FOR KEY SHARE` to the
+        // UPDATE/SHARE spellings sqlparser carries (the strength
+        // distinction is documented as collapsed in USER-GUIDE).
+        let lock_sql = pg_compat::rewrite_lock_clause_strengths(&preparsed.sql);
+        let statements = Parser::parse_sql(&GenericDialect {}, &lock_sql)
             .map_err(|e| Error::Parse(e.to_string()))?;
         if statements.len() != 1 {
             return Err(Error::Parse(format!(
@@ -1523,10 +1539,11 @@ impl Engine {
                 statements.len()
             )));
         }
-        let stmt = statements
+        let mut stmt = statements
             .into_iter()
             .next()
             .ok_or_else(|| Error::Parse("expected exactly one SQL statement".into()))?;
+        pg_compat::rewrite_listening_channels(self, &mut stmt);
         pg_compat::validate_expr_depth(&stmt)?;
         Ok((stmt, preparsed.extras))
     }
@@ -1582,6 +1599,10 @@ impl Engine {
         dict_override: Option<Arc<SymSnapshot>>,
     ) -> Result<(QueryResult, ExecStats)> {
         let _budget = mem_budget::QueryGuard::enter(self.options.query_memory_limit_bytes);
+        // Scalar evaluation (`pg_notify(...)`) has no engine
+        // handle; install this engine's notify hub for the
+        // statement (see `notify::enter_hub`).
+        let _hub = notify::enter_hub(&self.notify_hub);
         self.execute_parsed_inner(stmt, extras, token, dict_override)
     }
 
@@ -1762,7 +1783,26 @@ impl Engine {
                         rt.ensure_leader_read_blocking()?;
                     }
                 }
-                let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
+                // Locking clauses (`SELECT ... FOR UPDATE/SHARE/
+                // ...`): acquire before reading (NOWAIT fails
+                // here with 55P03, SKIP LOCKED yields an empty
+                // result at table granularity — see
+                // `sql::locks`). Inside an explicit block the
+                // locks are held to block end; in autocommit they
+                // release with the statement.
+                let lock_guard = self.acquire_select_locks(select, token.as_deref())?;
+                let rs = match lock_guard {
+                    locks::SelectLockOutcome::SkipLocked => {
+                        let names = select.output_names();
+                        let types = select.output_types();
+                        ResultSet::from_rows(names, &types, Vec::new())?
+                    }
+                    locks::SelectLockOutcome::Proceed(guard) => {
+                        let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
+                        self.release_select_locks(*guard);
+                        rs
+                    }
+                };
                 // Contract backstop for every SELECT family: never
                 // report success after the deadline/cancel fired,
                 // even if some internal exit (typed-aggregate merge,

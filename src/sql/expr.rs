@@ -3612,6 +3612,63 @@ pub fn apply_function_scalar(
         "version" => Ok(Value::Text("PostgreSQL 16.0 on esuyo-tsdb 0.1".into())),
         "current_database" => Ok(Value::Text("esuyo".into())),
         "current_schema" => Ok(Value::Text("public".into())),
+        "pg_notify" => {
+            // NOTIFY (channel, payload): delivered at COMMIT when
+            // inside an explicit block, immediately otherwise;
+            // duplicates collapse within the block. A NULL payload
+            // is the empty string (PostgreSQL); a NULL channel is
+            // an error. Returns empty text (PostgreSQL `void`).
+            let ch_arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            let pl_arg = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if ch_arg.is_null() {
+                return Err(Error::TypeError(
+                    "channel name must not be null".to_string(),
+                ));
+            }
+            let channel = scalar_to_text_string(ch_arg, dict)
+                .ok_or_else(|| Error::TypeError("pg_notify channel must be text".to_string()))?;
+            let payload = if pl_arg.is_null() {
+                String::new()
+            } else {
+                scalar_to_text_string(pl_arg, dict)
+                    .ok_or_else(|| Error::TypeError("pg_notify payload must be text".to_string()))?
+            };
+            super::notify::validate_payload(&payload)?;
+            if super::notify::normalize_channel(&channel).is_empty() {
+                return Err(Error::TypeError(
+                    "channel name must not be empty".to_string(),
+                ));
+            }
+            if let Some(hub) = super::notify::current_hub() {
+                let sid = super::sequences::current_session_id();
+                if hub.tx_is_active(sid) {
+                    hub.tx_stage(sid, &channel, &payload);
+                } else {
+                    let pid = super::sessions::current_pid();
+                    hub.publish(pid, &channel, &payload);
+                }
+            }
+            Ok(Value::Text(String::new()))
+        }
+        "pg_notification_queue_usage" => {
+            // Fraction of the notification queue in use (0..=1).
+            let usage = super::notify::current_hub().map_or(0.0, |h| h.queue_usage());
+            Ok(float_value(usage))
+        }
+        "pg_listening_channels" => {
+            // Set-returning in PostgreSQL; in scalar position
+            // yield the first channel (or NULL when listening to
+            // none), mirroring the `unnest` stub. The FROM form
+            // is rewritten to a derived table in pg_compat.
+            let sid = super::sequences::current_session_id();
+            match super::notify::current_hub() {
+                Some(hub) => match hub.listening_channels(sid).into_iter().next() {
+                    Some(c) => Ok(Value::Text(c)),
+                    None => Ok(Value::Null),
+                },
+                None => Ok(Value::Null),
+            }
+        }
         "pg_backend_pid" => {
             // Over the wire this is the same synthetic pid the startup
             // handler registered in `pg_stat_activity`, so the standard

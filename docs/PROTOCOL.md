@@ -79,7 +79,9 @@ answered `N` (no TLS — see deviations).
   (unknown parameter → `42704`), `SHOW ALL`, `DISCARD ALL`,
   `DEALLOCATE [ALL]`, `version()`, `current_database()`,
   `current_schema()`, `current_user`/`session_user`, `pg_backend_pid()`,
-  `SELECT 1`. `LISTEN`/`NOTIFY` and psycopg server-side cursors
+  `SELECT 1`, `LISTEN`/`UNLISTEN`/`NOTIFY` (async `NotificationResponse`
+  delivery at protocol sync points and while idle; commit-time
+  semantics in `docs/USER-GUIDE.md`). psycopg server-side cursors
   (`DECLARE`) are rejected with `0A000`.
 - `COPY t [(cols)] FROM STDIN|TO STDOUT` (Phase 7b): text, CSV and
   binary formats, both `WITH (FORMAT …, DELIMITER, NULL, QUOTE,
@@ -104,8 +106,9 @@ answered `N` (no TLS — see deviations).
   client to rebaseline after a DELETE. Leader-bound; `SUBSCRIBE` on `COPY FROM
   STDIN` is rejected (`42601`). Config knobs: `subscription_lag_seq` (default
   100000), `subscription_lag_secs` (30), `subscription_max_producers` (16).
-  Out-of-band `NoticeResponse` and `LISTEN`/`NOTIFY` are **not** used for the
-  feed (pgwire 0.43 limitation); see `docs/design/PUBSUB.md` §17.
+  The feed itself does not use out-of-band `NoticeResponse` or
+  `LISTEN`/`NOTIFY` delivery (those exist as a separate feature);
+  see `docs/design/PUBSUB.md` §17.
 - Pipelined `executemany` (Phase 7b): consecutive Bind/Execute pairs
   for one fast INSERT on the unnamed portal are deferred and
   coalesced into a single append at Flush/Sync, then answered in
@@ -382,7 +385,8 @@ the fixture set.
 - A zero-row `COPY … TO STDOUT` with header/binary framing can
   report a tag count off by one (pgwire counts the CopyData
   framing messages).
-- **No LISTEN/NOTIFY, DECLARE/cursors**: `0A000`. Sequence calls
+- **No DECLARE/cursors**: `0A000` (`LISTEN`/`NOTIFY` are supported —
+  see above). Sequence calls
   (`nextval`/`setval`) in a `FROM`-producing query are also `0A000`;
   `INSERT ... RETURNING` and `DELETE ... RETURNING` are both supported
   (column lists, `*`, expressions and aliases) over the simple and
