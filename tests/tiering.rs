@@ -1051,8 +1051,27 @@ fn h1_move_waits_for_in_flight_append() {
     let hot = tmp.path().join("hot");
     let warm = tmp.path().join("warm");
     let engine = Arc::new(tiered_engine(&hot, &[("warm".to_string(), warm.clone())]));
-    ok(&engine, CREATE);
-    seed(&engine, "2026-12-11", 0, 200, 0);
+    // A table name unique to this test: the append-pause hook is
+    // process-global and keyed by table name, so another test inserting into
+    // `trades` in parallel could otherwise consume the armed pause.
+    ok(
+        &engine,
+        "CREATE TABLE pausetbl (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+    );
+    let mut vals = String::new();
+    for i in 0..200 {
+        if i > 0 {
+            vals.push_str(", ");
+        }
+        vals.push_str(&format!(
+            "('2026-12-11 10:{:02}:{:02}', 'S{}', 1.0, {})",
+            i / 60,
+            i % 60,
+            i % 7,
+            i
+        ));
+    }
+    ok(&engine, &format!("INSERT INTO pausetbl VALUES {vals}"));
 
     struct ReleaseOnDrop;
     impl Drop for ReleaseOnDrop {
@@ -1061,12 +1080,12 @@ fn h1_move_waits_for_in_flight_append() {
         }
     }
     let _release = ReleaseOnDrop;
-    arm_append_pause_for("trades");
+    arm_append_pause_for("pausetbl");
 
     let inserter = {
         let engine = Arc::clone(&engine);
         std::thread::spawn(move || {
-            engine.execute("INSERT INTO trades VALUES ('2026-12-11 12:00:00', 'ZZ', 1.0, 99999)")
+            engine.execute("INSERT INTO pausetbl VALUES ('2026-12-11 12:00:00', 'ZZ', 1.0, 99999)")
         })
     };
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1108,10 +1127,11 @@ fn h1_move_waits_for_in_flight_append() {
         .expect("mover thread")
         .expect("move must succeed after insert completes");
 
-    assert_eq!(count_of(&engine), 201);
+    let c = text_rows(&engine, "SELECT COUNT(*) FROM pausetbl");
+    assert_eq!(c[0][0].as_deref(), Some("201"));
     assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
     // Model checksum: every acknowledged row present exactly once.
-    let mut got: Vec<i64> = text_rows(&engine, "SELECT qty FROM trades ORDER BY qty")
+    let mut got: Vec<i64> = text_rows(&engine, "SELECT qty FROM pausetbl ORDER BY qty")
         .into_iter()
         .map(|r| r[0].as_deref().expect("qty").parse().expect("numeric"))
         .collect();
@@ -1122,7 +1142,7 @@ fn h1_move_waits_for_in_flight_append() {
     // All column files agree on row count (no torn append mid-move).
     let n = text_rows(
         &engine,
-        "SELECT COUNT(*), COUNT(qty), COUNT(px), COUNT(sym) FROM trades",
+        "SELECT COUNT(*), COUNT(qty), COUNT(px), COUNT(sym) FROM pausetbl",
     );
     assert_eq!(n[0], vec![Some("201".to_string()); 4]);
 }
