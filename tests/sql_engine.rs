@@ -561,12 +561,11 @@ fn errors_are_reported_not_panicked() {
     ));
     assert!(matches!(engine.execute(""), Err(Error::Parse(_))));
 
-    // Unsupported constructs. (Joins, UNIONs and uncorrelated
-    // subqueries are supported since Phase 2b; correlated subqueries
-    // and RIGHT/FULL joins remain Unsupported.)
+    // Unsupported constructs. (Joins — including RIGHT/FULL — UNIONs
+    // and uncorrelated subqueries are supported; correlated
+    // subqueries remain Unsupported.)
     for sql in [
         "SELECT * FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.qty = x.qty)",
-        "SELECT * FROM t RIGHT JOIN t AS u ON t.qty = u.qty",
         "SELECT * FROM t WHERE ROW_NUMBER() OVER (ORDER BY ts) > 1",
         "SELECT SUM(DISTINCT qty) FROM t",
         // UPDATE and DELETE are supported on both backends now (design

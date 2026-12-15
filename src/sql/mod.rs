@@ -33,6 +33,7 @@ pub(crate) mod mem_budget;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod plan;
+pub(crate) mod query_shapes;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
 #[cfg(feature = "server")]
@@ -1162,6 +1163,17 @@ impl Engine {
                 // complete despite a later cancel by design.
                 stats.check_cancel()?;
                 QueryResult::Rows(rs)
+            }
+            plan::LogicalPlan::Explain { inner, analyze }
+                if *analyze && matches!(**inner, plan::LogicalPlan::Select(_)) =>
+            {
+                // EXPLAIN ANALYZE of a SELECT reads data: apply the
+                // same raft leader-read gate as a plain SELECT.
+                #[cfg(feature = "server")]
+                if let Some(rt) = self.raft_runtime() {
+                    rt.ensure_leader_read_blocking()?;
+                }
+                exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?
             }
             _ => exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?,
         };

@@ -22,9 +22,6 @@ statement error
 SELECT * FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.qty = x.qty)
 
 statement error
-SELECT * FROM t RIGHT JOIN t AS u ON t.qty = u.qty
-
-statement error
 SELECT * FROM t AS a JOIN t AS b ON a.qty = b.qty WHERE qty = 2
 
 statement error

@@ -162,11 +162,20 @@ MSFT	L50
 statement error
 SELECT qty FROM trades t JOIN levels l ON t.qty = l.qty
 
-statement error
-SELECT * FROM trades t RIGHT JOIN quotes q ON t.sym = q.sym
+query TR rowsort
+SELECT t.sym, q.bid FROM trades t RIGHT JOIN quotes q ON t.sym = q.sym
+----
+AAPL	9
+AAPL	9
+MSFT	29
+NULL	99
 
-statement error
-SELECT * FROM trades t NATURAL JOIN quotes q
+query TR rowsort
+SELECT sym, bid FROM trades t NATURAL JOIN quotes q
+----
+AAPL	9
+AAPL	9
+MSFT	29
 
 query I
 SELECT COUNT(*) FROM trades t LEFT JOIN quotes q ON t.sym = q.sym WHERE q.bid > 20
