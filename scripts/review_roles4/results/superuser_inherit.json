@@ -1,0 +1,198 @@
+{
+ "PG": {
+  "setup": [
+   [
+    "DROP ROLE IF EXISTS su4",
+    "ok"
+   ],
+   [
+    "DROP ROLE IF EXISTS m_inh",
+    "ok"
+   ],
+   [
+    "DROP ROLE IF EXISTS m_noinh",
+    "ok"
+   ],
+   [
+    "CREATE ROLE su4 LOGIN SUPERUSER PASSWORD 'pw'",
+    "ok"
+   ],
+   [
+    "CREATE ROLE m_inh LOGIN PASSWORD 'pw'",
+    "ok"
+   ],
+   [
+    "CREATE ROLE m_noinh LOGIN NOINHERIT PASSWORD 'pw'",
+    "ok"
+   ],
+   [
+    "GRANT su4 TO m_inh",
+    "ok"
+   ],
+   [
+    "GRANT su4 TO m_noinh",
+    "ok"
+   ]
+  ],
+  "users": {
+   "m_inh": {
+    "direct_pg_authid": [
+     "err",
+     "42501 permission denied for table pg_authid"
+    ],
+    "direct_create_role": [
+     "err",
+     "42501 permission denied to create role"
+    ],
+    "set_role_su": [
+     "err",
+     "? the last operation didn't produce records (command status: SET)"
+    ],
+    "authid_after_set": [
+     "ok",
+     "[(None,)]"
+    ],
+    "reset_role": [
+     "err",
+     "? the last operation didn't produce records (command status: RESET)"
+    ],
+    "authid_after_reset": [
+     "err",
+     "42501 permission denied for table pg_authid"
+    ],
+    "create_after_reset": [
+     "err",
+     "42501 permission denied to create role"
+    ]
+   },
+   "m_noinh": {
+    "direct_pg_authid": [
+     "err",
+     "42501 permission denied for table pg_authid"
+    ],
+    "direct_create_role": [
+     "err",
+     "42501 permission denied to create role"
+    ],
+    "set_role_su": [
+     "err",
+     "? the last operation didn't produce records (command status: SET)"
+    ],
+    "authid_after_set": [
+     "ok",
+     "[(None,)]"
+    ],
+    "reset_role": [
+     "err",
+     "? the last operation didn't produce records (command status: RESET)"
+    ],
+    "authid_after_reset": [
+     "err",
+     "42501 permission denied for table pg_authid"
+    ],
+    "create_after_reset": [
+     "err",
+     "42501 permission denied to create role"
+    ]
+   }
+  }
+ },
+ "ES": {
+  "setup": [
+   [
+    "DROP ROLE IF EXISTS su4",
+    "ok"
+   ],
+   [
+    "DROP ROLE IF EXISTS m_inh",
+    "ok"
+   ],
+   [
+    "DROP ROLE IF EXISTS m_noinh",
+    "ok"
+   ],
+   [
+    "CREATE ROLE su4 LOGIN SUPERUSER PASSWORD 'pw'",
+    "ok"
+   ],
+   [
+    "CREATE ROLE m_inh LOGIN PASSWORD 'pw'",
+    "ok"
+   ],
+   [
+    "CREATE ROLE m_noinh LOGIN NOINHERIT PASSWORD 'pw'",
+    "ok"
+   ],
+   [
+    "GRANT su4 TO m_inh",
+    "ok"
+   ],
+   [
+    "GRANT su4 TO m_noinh",
+    "ok"
+   ]
+  ],
+  "users": {
+   "m_inh": {
+    "direct_pg_authid": [
+     "ok",
+     "[(None,)]"
+    ],
+    "direct_create_role": [
+     "err",
+     "? the last operation didn't produce records (command status: CREATE ROLE)"
+    ],
+    "set_role_su": [
+     "err",
+     "? the last operation didn't produce records (command status: SET)"
+    ],
+    "authid_after_set": [
+     "ok",
+     "[(None,)]"
+    ],
+    "reset_role": [
+     "err",
+     "? the last operation didn't produce records (command status: RESET)"
+    ],
+    "authid_after_reset": [
+     "ok",
+     "[(None,)]"
+    ],
+    "create_after_reset": [
+     "err",
+     "? the last operation didn't produce records (command status: CREATE ROLE)"
+    ]
+   },
+   "m_noinh": {
+    "direct_pg_authid": [
+     "err",
+     "42501 must be superuser to select from pg_authid"
+    ],
+    "direct_create_role": [
+     "err",
+     "42501 must be superuser to create a new role"
+    ],
+    "set_role_su": [
+     "err",
+     "? the last operation didn't produce records (command status: SET)"
+    ],
+    "authid_after_set": [
+     "ok",
+     "[(None,)]"
+    ],
+    "reset_role": [
+     "err",
+     "? the last operation didn't produce records (command status: RESET)"
+    ],
+    "authid_after_reset": [
+     "err",
+     "42501 must be superuser to select from pg_authid"
+    ],
+    "create_after_reset": [
+     "err",
+     "42501 must be superuser to create a new role"
+    ]
+   }
+  }
+ }
+}
