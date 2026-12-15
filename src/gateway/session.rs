@@ -95,9 +95,68 @@ enum RouteDecision {
     Other,
 }
 
+/// LISTEN/UNLISTEN effect of a batch, for session pinning (see
+/// [`Session::listen_pin`]). Only `UNLISTEN *` unpins: a partial
+/// `UNLISTEN <channel>` may still leave channels registered on
+/// the backend, so the pin is kept (conservative; pinning only
+/// costs replica read-spread for this session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenCmd {
+    Listen,
+    UnlistenAll,
+}
+
+/// The last LISTEN / UNLISTEN * effect in one SQL statement, if any.
+fn listen_cmd_of(sql: &str) -> Option<ListenCmd> {
+    let s = strip_leading_comments(sql);
+    let mut words = s.split_whitespace();
+    match words.next()?.to_ascii_uppercase().as_str() {
+        "LISTEN" => Some(ListenCmd::Listen),
+        "UNLISTEN" => {
+            let second = words.next().unwrap_or("").trim_end_matches(';');
+            if second == "*" {
+                Some(ListenCmd::UnlistenAll)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The last LISTEN / UNLISTEN * effect across a batch's simple
+/// Query texts and Parse queries, in order.
+fn batch_listen_cmd(msgs: &[FrontendMsg]) -> Option<ListenCmd> {
+    let mut found = None;
+    for msg in msgs {
+        match msg.tag {
+            b'Q' => {
+                if let Some(text) = parse_query(&msg.payload) {
+                    for piece in split_statements(&text) {
+                        if let Some(cmd) = listen_cmd_of(&piece) {
+                            found = Some(cmd);
+                        }
+                    }
+                }
+            }
+            b'P' => {
+                if let Some((_, query)) = parse_parse(&msg.payload) {
+                    if let Some(cmd) = listen_cmd_of(&query) {
+                        found = Some(cmd);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 #[derive(Debug, Default)]
 struct BatchPlan {
     decision: RouteDecision,
+    /// LISTEN / UNLISTEN * effect of this batch, if any.
+    listen_cmd: Option<ListenCmd>,
     hint: Option<Hint>,
     /// Execute/Describe of a portal bound by an earlier batch (in
     /// particular a suspended one) pins the batch to the node that
@@ -257,6 +316,17 @@ struct Session {
     portals: HashMap<String, PortalInfo>,
     tx_status: u8,
     tx_pin: Option<usize>,
+    /// Node this session is pinned to because it issued LISTEN
+    /// there (notifications are node-local to the backend session
+    /// that registered the LISTEN, and the gateway only relays
+    /// backend frames while executing a client batch, so a
+    /// listener session must keep returning to that backend to
+    /// receive its notifications at its next sync points).
+    /// Cleared by `UNLISTEN *`, backend transport failure, or a
+    /// not-leader refusal outside a transaction. The pin does
+    /// not survive a leader failover onto a different node: the
+    /// registration lived on the old leader's backend session.
+    listen_pin: Option<usize>,
     consistency: Consistency,
     last_write_seq: u64,
     /// Raw SQL of session SETs to replay onto backend connections.
@@ -898,6 +968,7 @@ pub async fn handle_connection(
         portals: HashMap::new(),
         tx_status: b'I',
         tx_pin: None,
+        listen_pin: None,
         consistency,
         last_write_seq: 0,
         session_sets: Vec::new(),
@@ -1317,6 +1388,7 @@ impl Session {
         if !plan.virtual_batch && any_virtual_ref && !(any_exec && any_nonvirtual_exec) {
             plan.virtual_batch = true;
         }
+        plan.listen_cmd = batch_listen_cmd(msgs);
         plan
     }
 
@@ -2330,10 +2402,11 @@ impl Session {
         let infos = self.cluster.snapshot().await;
         let leader = self.leader(&infos);
         let consistency = self.effective_consistency(&plan);
-        let pinned =
-            self.tx_pin
-                .or(plan.portal_pin)
-                .or(if sync_only { self.awaiting_sync } else { None });
+        let pinned = self
+            .tx_pin
+            .or(plan.portal_pin)
+            .or(self.listen_pin)
+            .or(if sync_only { self.awaiting_sync } else { None });
         let retryable = plan.decision == RouteDecision::ReadRoute && pinned.is_none();
         // Phase 7f Bug #23: an unpinned leader-bound (write) batch is
         // retried across a leader change — on a transport failure
@@ -2393,6 +2466,13 @@ impl Session {
                     } else if self.tx_pin.is_none() {
                         self.tx_pin = Some(node);
                     }
+                    // LISTEN pins this session to the backend that
+                    // registered it; UNLISTEN * releases the pin.
+                    match plan.listen_cmd {
+                        Some(ListenCmd::Listen) => self.listen_pin = Some(node),
+                        Some(ListenCmd::UnlistenAll) => self.listen_pin = None,
+                        None => {}
+                    }
                     // Track extended-protocol error-skip state for
                     // Flush-terminated batches: an errored one
                     // leaves its backend waiting for a Sync; a
@@ -2451,6 +2531,14 @@ impl Session {
                             continue;
                         }
                     }
+                    // A listen pin to a node that is no longer the
+                    // leader is dead (its backend session holds the
+                    // registration): drop it so later batches can
+                    // re-route. Inside a transaction the tx pin
+                    // dominates and is left alone.
+                    if self.tx_pin.is_none() && self.listen_pin == Some(node) {
+                        self.listen_pin = None;
+                    }
                     let _ = self
                         .respond_error(write, "57P03", "ERROR", "no leader available")
                         .await;
@@ -2484,6 +2572,9 @@ impl Session {
                     // Terminal failure for this batch.
                     if self.tx_pin == Some(node) {
                         self.tx_pin = None;
+                    }
+                    if self.listen_pin == Some(node) {
+                        self.listen_pin = None;
                     }
                     if self.tx_status == b'T' {
                         self.tx_status = b'E';
@@ -2690,6 +2781,61 @@ mod tests {
         assert_eq!(proto::parse_error_sqlstate(&[]), None);
         assert_eq!(proto::parse_error_sqlstate(b"C2"), None);
         assert_eq!(proto::parse_error_sqlstate(&[0]), None);
+    }
+
+    #[test]
+    fn batch_listen_cmd_detection() {
+        // LISTEN pinning keys off the last LISTEN / UNLISTEN *
+        // in a batch (simple Query pieces and Parse queries).
+        let q = |sql: &str| {
+            let mut payload = sql.as_bytes().to_vec();
+            payload.push(0);
+            FrontendMsg {
+                tag: b'Q',
+                payload,
+                raw: vec![],
+            }
+        };
+        let p = |sql: &str| {
+            let mut payload = vec![0u8]; // empty statement name
+            payload.extend_from_slice(sql.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&0i16.to_be_bytes());
+            FrontendMsg {
+                tag: b'P',
+                payload,
+                raw: vec![],
+            }
+        };
+        assert_eq!(
+            batch_listen_cmd(&[q("LISTEN trades")]),
+            Some(ListenCmd::Listen)
+        );
+        assert_eq!(
+            batch_listen_cmd(&[q("  -- note\nlisten Trades; SELECT 1")]),
+            Some(ListenCmd::Listen)
+        );
+        assert_eq!(
+            batch_listen_cmd(&[q("UNLISTEN *")]),
+            Some(ListenCmd::UnlistenAll)
+        );
+        // Partial UNLISTEN keeps the pin (conservative).
+        assert_eq!(batch_listen_cmd(&[q("UNLISTEN trades")]), None);
+        // Extended-protocol Parse carries the LISTEN.
+        assert_eq!(batch_listen_cmd(&[p("LISTEN x")]), Some(ListenCmd::Listen));
+        // Last effect in the batch wins.
+        assert_eq!(
+            batch_listen_cmd(&[q("LISTEN a; UNLISTEN *")]),
+            Some(ListenCmd::UnlistenAll)
+        );
+        assert_eq!(
+            batch_listen_cmd(&[q("UNLISTEN *; LISTEN b")]),
+            Some(ListenCmd::Listen)
+        );
+        // NOTIFY and unrelated statements do not pin.
+        assert_eq!(batch_listen_cmd(&[q("NOTIFY trades, 'x'")]), None);
+        assert_eq!(batch_listen_cmd(&[q("SELECT listen FROM t")]), None);
+        assert_eq!(batch_listen_cmd(&[]), None);
     }
 
     #[test]

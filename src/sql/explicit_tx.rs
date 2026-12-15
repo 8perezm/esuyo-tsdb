@@ -42,6 +42,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::sql::catalog::{Backend, MemColumn, MemSymbols, TableHandle};
 use crate::sql::exec::{commit_copy_txs, extend_column_data, truncate_column, CopyTxState};
+use crate::sql::locks::LockMode;
 use crate::sql::mem_budget;
 use crate::types::{ColumnData, Date, SYMBOL_NULL};
 use crate::CancelToken;
@@ -80,9 +81,12 @@ struct SavepointSnapshot {
     notify_len: usize,
     /// Staged LISTEN/UNLISTEN op count at capture time.
     listen_len: usize,
-    /// Row-lock count at capture time: ROLLBACK TO releases locks
-    /// taken after the savepoint.
-    lock_count: usize,
+    /// Full row-lock snapshot (`(table, mode)` per held lock) at
+    /// capture time: ROLLBACK TO — and the immediate subtransaction
+    /// abort on a statement error — restores exactly this set and
+    /// these strengths (review N3). A bare entry count cannot
+    /// express a mode upgraded after the savepoint.
+    locks: Vec<(String, LockMode)>,
 }
 
 /// Staged state of one session's open explicit transaction.
@@ -218,16 +222,46 @@ impl crate::Engine {
         self.explicit_txs_lock().contains_key(&session_id)
     }
 
-    /// Mark the session's block aborted after a statement error. The
-    /// wire layer reports `idle in transaction (aborted)` until the
-    /// block ends (N12).
+    /// Mark the session's block aborted after a statement error
+    /// (review N1). The wire layer reports `idle in transaction
+    /// (aborted)` until the block ends (N12), and — as in
+    /// PostgreSQL — the failed statement's subtransaction ends
+    /// *now*, not at ROLLBACK: locks taken after the innermost
+    /// savepoint are released (modes restored to the savepoint
+    /// snapshot) and notifications staged after it are discarded,
+    /// immediately. Locks/notifications from before the savepoint
+    /// survive untouched. With no savepoint, everything is
+    /// released/discarded at once. This covers every error path
+    /// the wire layer funnels through here: statement/constraint
+    /// errors, cancel/timeout (57014), and the deadlock victim
+    /// (40P01, marked by the lock layer before the error is
+    /// returned so the sessions it blocked wake immediately).
+    /// Idempotent: statements rejected with 25P02 while aborted
+    /// re-mark without further effect.
     pub(crate) fn explicit_tx_mark_aborted(&self, session_id: u64) {
         if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(tx) = self.explicit_txs_lock().get_mut(&session_id) {
+        let (notify_len, listen_len, keep) = {
+            let mut map = self.explicit_txs_lock();
+            let Some(tx) = map.get_mut(&session_id) else {
+                return;
+            };
             tx.aborted = true;
-        }
+            match tx.savepoints.last() {
+                Some(sp) => (sp.notify_len, sp.listen_len, sp.locks.clone()),
+                None => (0, 0, Vec::new()),
+            }
+        };
+        // A snapshot entry whose table was dropped meanwhile must
+        // not resurrect as an orphan `pg_locks` row.
+        let keep: Vec<(String, LockMode)> = keep
+            .into_iter()
+            .filter(|(t, _)| self.lookup_table(t).is_ok())
+            .collect();
+        self.notify_hub
+            .tx_truncate(session_id, notify_len, listen_len);
+        self.row_locks.restore_snapshot(session_id, &keep);
     }
 
     /// Whether the session's block is in PostgreSQL's aborted state.
@@ -497,7 +531,7 @@ impl crate::Engine {
         }
         let notify_len = self.notify_hub.tx_len(session_id);
         let listen_len = self.notify_hub.tx_listen_len(session_id);
-        let lock_count = self.row_locks.lock_count(session_id);
+        let locks = self.row_locks.locks_snapshot(session_id);
         st.savepoints.push(SavepointSnapshot {
             name,
             lens,
@@ -505,7 +539,7 @@ impl crate::Engine {
             bytes: st.bytes,
             notify_len,
             listen_len,
-            lock_count,
+            locks,
         });
         Ok(())
     }
@@ -581,19 +615,28 @@ impl crate::Engine {
         }
         st.rows = snap_rows;
         st.bytes = snap_bytes;
+        // Rolling back to a savepoint clears the aborted state
+        // (PostgreSQL semantics) — the wire layer mirrors this on
+        // its transaction status.
+        st.aborted = false;
         // Notifications staged and locks taken after the savepoint
-        // are discarded/released (PostgreSQL semantics).
-        let (notify_len, listen_len, lock_count) = {
+        // are discarded/released, and modes upgraded after it are
+        // restored to the snapshot (PostgreSQL semantics, N3).
+        let (notify_len, listen_len, keep) = {
             let sp = &st.savepoints[pos];
-            (sp.notify_len, sp.listen_len, sp.lock_count)
+            (sp.notify_len, sp.listen_len, sp.locks.clone())
         };
         // Savepoints established after the target are destroyed;
         // the target itself survives (PostgreSQL semantics).
         st.savepoints.truncate(pos + 1);
         drop(map);
+        let keep: Vec<(String, LockMode)> = keep
+            .into_iter()
+            .filter(|(t, _)| self.lookup_table(t).is_ok())
+            .collect();
         self.notify_hub
             .tx_truncate(session_id, notify_len, listen_len);
-        self.row_locks.release_after(session_id, lock_count);
+        self.row_locks.restore_snapshot(session_id, &keep);
         Ok(())
     }
 
@@ -797,11 +840,11 @@ impl crate::Engine {
                 // un-stage them, only discard what came after.
                 let notify_len = self.notify_hub.tx_len(session_id);
                 let listen_len = self.notify_hub.tx_listen_len(session_id);
-                let lock_count = self.row_locks.lock_count(session_id);
+                let locks = self.row_locks.locks_snapshot(session_id);
                 for sp in st.savepoints.iter_mut() {
                     sp.notify_len = notify_len;
                     sp.listen_len = listen_len;
-                    sp.lock_count = lock_count;
+                    sp.locks.clone_from(&locks);
                 }
                 let mut map = self.explicit_txs_lock();
                 map.insert(session_id, st);
@@ -1085,6 +1128,58 @@ mod tests {
         assert!(!engine.explicit_tx_buffer_nonempty(sid));
         engine.explicit_tx_rollback(sid);
         let _ = ColumnType::Long;
+    }
+
+    #[test]
+    fn mark_aborted_releases_only_post_savepoint_locks() {
+        // Review N1/N3 (engine level): a statement error inside a
+        // savepoint immediately releases locks taken after it and
+        // restores pre-savepoint strengths; without a savepoint
+        // everything goes at once. ROLLBACK TO then clears the
+        // aborted flag and keeps the pre-savepoint lock.
+        use crate::sql::locks::{LockMode, LockWait};
+        let engine = test_engine();
+        let sid = 91;
+        engine.explicit_tx_begin(sid);
+        engine
+            .row_locks
+            .acquire(sid, 91, "t", LockMode::Share, LockWait::Wait, None)
+            .expect("pre-savepoint share");
+        engine.explicit_tx_savepoint(sid, "s1").expect("savepoint");
+        engine
+            .row_locks
+            .acquire(sid, 91, "t", LockMode::Update, LockWait::Wait, None)
+            .expect("post-savepoint upgrade");
+        engine
+            .row_locks
+            .acquire(sid, 91, "u", LockMode::Update, LockWait::Wait, None)
+            .expect("post-savepoint u");
+        engine.explicit_tx_mark_aborted(sid);
+        assert!(engine.explicit_tx_is_aborted(sid));
+        assert_eq!(
+            engine.row_locks.locks_snapshot(sid),
+            vec![("t".to_string(), LockMode::Share)],
+            "only the pre-savepoint lock at its original strength survives"
+        );
+        engine
+            .explicit_tx_rollback_to_savepoint(sid, "s1")
+            .expect("rollback to");
+        assert!(!engine.explicit_tx_is_aborted(sid), "aborted clears");
+        assert_eq!(engine.row_locks.locks_snapshot(sid).len(), 1);
+        engine.explicit_tx_rollback(sid);
+
+        // No savepoint: everything released at the error.
+        engine.explicit_tx_begin(sid);
+        engine
+            .row_locks
+            .acquire(sid, 91, "t", LockMode::Update, LockWait::Wait, None)
+            .expect("lock");
+        engine.explicit_tx_mark_aborted(sid);
+        assert!(
+            engine.row_locks.locks_snapshot(sid).is_empty(),
+            "no-savepoint abort releases all locks immediately"
+        );
+        engine.explicit_tx_rollback(sid);
     }
 
     #[test]

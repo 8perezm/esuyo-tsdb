@@ -6465,10 +6465,16 @@ impl CopyHandler for EsuyoCopyHandler {
                 // block in the aborted state (25P02 until ROLLBACK
                 // or ROLLBACK TO a savepoint), as in PostgreSQL.
                 // Its staged rows were discarded; rows staged by
-                // earlier statements remain for ROLLBACK TO.
+                // earlier statements remain for ROLLBACK TO. The
+                // engine-side mark (review N1) applies the
+                // subtransaction abort too: locks taken and
+                // notifications staged after the innermost
+                // savepoint are released/discarded at once.
                 if client.transaction_status() == TransactionStatus::Transaction {
                     client.set_transaction_status(TransactionStatus::Error);
                 }
+                let sid = lock_session(&session).seq_session_id;
+                self.inner.engine.explicit_tx_mark_aborted(sid);
                 Err(PgWireError::UserError(Box::new(info)))
             }
             None => {
@@ -6509,6 +6515,13 @@ impl CopyHandler for EsuyoCopyHandler {
             s.clear();
         }
         cancel_cycle_end(client);
+        // A COPY aborted by the client inside a block aborts the
+        // block's subtransaction too (review N1), releasing
+        // post-savepoint locks/notifications at once.
+        {
+            let sid = lock_session(&session).seq_session_id;
+            self.inner.engine.explicit_tx_mark_aborted(sid);
+        }
         self.inner.engine.metrics_registry().record_statement(
             crate::ops::StatementKind::Copy,
             true,
@@ -6524,16 +6537,26 @@ impl CopyHandler for EsuyoCopyHandler {
 
 #[async_trait]
 impl SimpleQueryHandler for Backend {
-    /// Wrap pgwire's `_on_query` (which runs `do_query` and sends
-    /// ReadyForQuery) with cancel-cycle bookkeeping: the cycle is
-    /// in flight from here until `_on_query` returns, so a cancel
-    /// in the gap before `do_query` arms its token latches for this
-    /// query, while a cancel after ReadyForQuery is idle-time and
+    /// Replicate pgwire's `_on_query` (which runs `do_query` and
+    /// sends ReadyForQuery) with cancel-cycle bookkeeping and —
+    /// review N4 — delivery of pending `LISTEN` notifications
+    /// between the statement's responses and ReadyForQuery, so
+    /// the wire order is CommandComplete, NotificationResponse,
+    /// ReadyForQuery (`C, A, Z`) exactly as in PostgreSQL.
+    /// pgwire's `_on_query` offers no hook between the responses
+    /// and its ReadyForQuery, hence the replication; every other
+    /// behaviour (empty-query handling, the dummy-handle cancel
+    /// race from [`install_cancel_routing`], transaction-status
+    /// transitions, COPY IN suppressing ReadyForQuery) mirrors
+    /// pgwire 0.43 exactly. The cycle is in flight from here
+    /// until ReadyForQuery is sent, so a cancel in the gap
+    /// before `do_query` arms its token latches for this query,
+    /// while a cancel after ReadyForQuery is idle-time and
     /// ignored. The end marker runs on every path, including
     /// errors (pgwire then sends ReadyForQuery itself). For
-    /// COPY IN, `_on_query` returns before CopyData arrives; the
-    /// token stays registered as `current` and CopyDone/CopyFail
-    /// end the cycle there.
+    /// COPY IN, we return before CopyData arrives; the token
+    /// stays registered as `current` and CopyDone/CopyFail end
+    /// the cycle there.
     async fn on_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -6543,7 +6566,111 @@ impl SimpleQueryHandler for Backend {
     {
         cancel_cycle_start(client);
         clear_aborted_for_rollback_to(client, &query.query);
-        let result = self._on_query(client, query).await;
+        let result = async {
+            if !matches!(
+                client.state(),
+                pgwire::api::PgWireConnectionState::ReadyForQuery
+            ) {
+                return Err(PgWireError::NotReadyForQuery);
+            }
+            let mut transaction_status = client.transaction_status();
+            client.set_state(pgwire::api::PgWireConnectionState::QueryInProgress);
+            let query_string = query.query;
+            let is_empty = query_string.chars().all(|c| c == ';' || c.is_whitespace());
+            if is_empty {
+                client
+                    .feed(PgWireBackendMessage::EmptyQueryResponse(
+                        pgwire::messages::response::EmptyQueryResponse::new(),
+                    ))
+                    .await?;
+            } else {
+                // pgwire's `get_cancel_receiver`: the session
+                // extension holds our never-registered dummy
+                // handle (see `install_cancel_routing`), so this
+                // receiver can never fire Ok — replication keeps
+                // the race shape identical to `_on_query`.
+                let cancel_rx = match client.session_extensions().get::<Arc<ConnectionHandle>>() {
+                    Some(handle) => Some(handle.start_query().await),
+                    None => None,
+                };
+                let resp = if let Some(cancel_rx) = cancel_rx {
+                    use futures::future::{select, Either};
+                    match select(
+                        SimpleQueryHandler::do_query(self, client, &query_string),
+                        cancel_rx,
+                    )
+                    .await
+                    {
+                        Either::Left((result, _)) => result,
+                        Either::Right(_) => Err(PgWireError::QueryCanceled),
+                    }
+                } else {
+                    SimpleQueryHandler::do_query(self, client, &query_string).await
+                }?;
+                for r in resp {
+                    match r {
+                        Response::EmptyQuery => {
+                            client
+                                .feed(PgWireBackendMessage::EmptyQueryResponse(
+                                    pgwire::messages::response::EmptyQueryResponse::new(),
+                                ))
+                                .await?;
+                        }
+                        Response::Query(results) => {
+                            pgwire::api::query::send_query_response(client, results, true).await?;
+                        }
+                        Response::Execution(tag) => {
+                            pgwire::api::query::send_execution_response(client, tag).await?;
+                        }
+                        Response::TransactionStart(tag) => {
+                            pgwire::api::query::send_execution_response(client, tag).await?;
+                            transaction_status = transaction_status.to_in_transaction_state();
+                        }
+                        Response::TransactionEnd(tag) => {
+                            pgwire::api::query::send_execution_response(client, tag).await?;
+                            transaction_status = transaction_status.to_idle_state();
+                        }
+                        Response::Error(e) => {
+                            client
+                                .feed(PgWireBackendMessage::ErrorResponse((*e).into()))
+                                .await?;
+                            transaction_status = transaction_status.to_error_state();
+                        }
+                        Response::CopyIn(result) => {
+                            pgwire::api::copy::send_copy_in_response(client, result).await?;
+                            client.set_state(pgwire::api::PgWireConnectionState::CopyInProgress(
+                                false,
+                            ));
+                        }
+                        Response::CopyOut(result) => {
+                            pgwire::api::copy::send_copy_out_response(client, result).await?;
+                        }
+                        Response::CopyBoth(result) => {
+                            pgwire::api::copy::send_copy_both_response(client, result).await?;
+                            client.set_state(pgwire::api::PgWireConnectionState::CopyInProgress(
+                                false,
+                            ));
+                        }
+                    }
+                }
+            }
+            if !matches!(
+                client.state(),
+                pgwire::api::PgWireConnectionState::CopyInProgress(_)
+            ) {
+                // Review N4: notifications queued for this
+                // session (its own NOTIFYs included) go out
+                // after CommandComplete and before
+                // ReadyForQuery, as in PostgreSQL. COPY IN
+                // (above) never reaches here.
+                pump_notifications_for_client(client, &self.inner).await?;
+                client.set_state(pgwire::api::PgWireConnectionState::ReadyForQuery);
+                client.set_transaction_status(transaction_status);
+                pgwire::api::query::send_ready_for_query(client, transaction_status).await?;
+            }
+            Ok::<(), PgWireError>(())
+        }
+        .await;
         cancel_cycle_end(client);
         result
     }
@@ -7540,6 +7667,11 @@ impl ExtendedQueryHandler for Backend {
             g.deferred_parse_complete_after.clear();
         }
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        // Review N4: notifications queued during this extended
+        // cycle (the deferred executes just flushed included)
+        // are delivered at the sync point, after CommandComplete
+        // and before ReadyForQuery, as in PostgreSQL.
+        pump_notifications_for_client(client, &self.inner).await?;
         client
             .send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(
                 client.transaction_status(),
@@ -7861,6 +7993,33 @@ impl AsyncWrite for LimitedFrameStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(cx)
     }
+}
+
+/// Drain this client's pending `LISTEN` notifications onto its
+/// sink as `NotificationResponse` (`'A'`) messages (review N4).
+/// Called inside the message handlers at the exact points
+/// PostgreSQL delivers them: after the statement's responses
+/// (CommandComplete) and *before* ReadyForQuery, in both the
+/// simple-query and extended (Sync) paths — so the wire order is
+/// `C, A, Z`. The idle/off-cycle pump
+/// ([`pump_pending_notifications`]) keeps working between
+/// messages for clients that send nothing.
+async fn pump_notifications_for_client<C>(client: &mut C, inner: &ServerInner) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let session = session_state(client, &inner.engine);
+    let sid = lock_session(&session).seq_session_id;
+    for n in inner.engine.notify_drain(sid) {
+        client
+            .send(PgWireBackendMessage::NotificationResponse(
+                NotificationResponse::new(n.pid, n.channel, n.payload),
+            ))
+            .await?;
+    }
+    Ok(())
 }
 
 /// Send every pending `LISTEN` notification for this connection's

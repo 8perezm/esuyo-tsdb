@@ -878,11 +878,16 @@ pub fn execute_plan<'a>(
     }
     // Row-lock writer side (`SELECT ... FOR UPDATE/SHARE/...`,
     // see `super::locks`): UPDATE/DELETE take a table-granularity
-    // Update lock on their target, held to the end of the
+    // writer lock on their target, held to the end of the
     // explicit block when inside one, else to the end of the
     // statement. It blocks (bounded by the statement token)
     // against a conflicting FOR-lock holder instead of writing
-    // through — never a silent no-op.
+    // through — never a silent no-op. The mode is the internal
+    // `WriterUpdate`: it conflicts with every tuple lock like
+    // `FOR UPDATE` does, but ACCESS EXCLUSIVE DDL does not wait
+    // behind it — DDL racing a writer statement is reconciled
+    // by the storage layer's optimistic publish checks (schema
+    // generation), not by lock blocking (see `LockMode`).
     let writer_table: Option<&str> = match plan {
         LogicalPlan::Update { table, .. }
         | LogicalPlan::Delete { table, .. }
@@ -896,11 +901,55 @@ pub fn execute_plan<'a>(
     if let Some(table) = writer_table {
         if let super::locks::AcquireOutcome::Granted { preexisting } = engine.acquire_current_lock(
             table,
-            super::locks::LockMode::Update,
+            super::locks::LockMode::WriterUpdate,
             super::locks::LockWait::Wait,
             stats.cancel_token(),
         )? {
             writer_new = !preexisting;
+        }
+    }
+    // DDL side (review N6): `DROP TABLE` / `TRUNCATE` / `ALTER
+    // TABLE` / `RENAME` / `VACUUM FULL` / `DROP INDEX` take an
+    // ACCESS EXCLUSIVE lock on each target table, exactly as
+    // PostgreSQL's relation locks do: they wait (bounded by the
+    // statement cancel token, deadlock-detected) behind another
+    // session's `FOR UPDATE`/`FOR SHARE` tuple locks instead of
+    // writing through. Acquired here — the single choke point
+    // every DDL plan (standalone, WAL-replicated, Raft) funnels
+    // through — targeting only tables that currently exist, so a
+    // missing-name error from the executor itself never leaves
+    // an orphan lock row. Autocommit releases at statement end
+    // (below); inside a block the lock is held to block end,
+    // except that a same-session DROP/RENAME clears the dropped
+    // name's rows at once (the table is gone; PostgreSQL keeps
+    // no lock row for it either).
+    let ddl_tables = ddl_lock_tables(engine, plan);
+    let mut ddl_new: Vec<String> = Vec::new();
+    for table in &ddl_tables {
+        match engine.acquire_current_lock(
+            table,
+            super::locks::LockMode::AccessExclusive,
+            super::locks::LockWait::Wait,
+            stats.cancel_token(),
+        ) {
+            Ok(super::locks::AcquireOutcome::Granted { preexisting }) => {
+                if !preexisting {
+                    ddl_new.push(table.clone());
+                }
+            }
+            Ok(super::locks::AcquireOutcome::Skipped) => {
+                unreachable!("LockWait::Wait never skips")
+            }
+            Err(e) => {
+                if !writer_in_tx {
+                    for t in &ddl_new {
+                        engine
+                            .lock_manager()
+                            .release(super::locks::current_lock_key(), t);
+                    }
+                }
+                return Err(e);
+            }
         }
     }
     let result = match plan {
@@ -1047,7 +1096,7 @@ pub fn execute_plan<'a>(
                 execute_compress(engine, table, *date)
             }
         }
-        LogicalPlan::Vacuum { tables, date } => {
+        LogicalPlan::Vacuum { tables, date, .. } => {
             let result = if repl_wal_ready(engine)? {
                 repl_vacuum(engine, tables, *date, stats.cancel_token())
             } else {
@@ -1203,7 +1252,85 @@ pub fn execute_plan<'a>(
                 .release(super::locks::current_lock_key(), table);
         }
     }
+    // DDL locks (review N6): a same-session DROP TABLE / RENAME
+    // clears the target's lock rows outright once it succeeds —
+    // including a lock row this session held from before the
+    // statement — so `pg_locks` never shows orphans for a table
+    // that no longer exists under that name. Every other DDL
+    // lock taken here releases at statement end in autocommit
+    // and is held to block end inside an explicit block.
+    if result.is_ok()
+        && matches!(
+            plan,
+            LogicalPlan::Drop { .. } | LogicalPlan::RenameTable { .. }
+        )
+    {
+        for t in &ddl_tables {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), t);
+            ddl_new.retain(|x| x != t);
+        }
+    }
+    if !writer_in_tx {
+        for t in &ddl_new {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), t);
+        }
+    }
     result
+}
+
+/// Tables a DDL plan must ACCESS EXCLUSIVE-lock before executing
+/// (review N6), deduplicated, restricted to tables that exist
+/// right now (missing targets keep the executor's own error and
+/// never gain a lock row).
+fn ddl_lock_tables(engine: &crate::Engine, plan: &LogicalPlan) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push_existing = |name: &str, out: &mut Vec<String>| {
+        if engine.lookup_table(name).is_ok() && !out.iter().any(|t| t == name) {
+            out.push(name.to_string());
+        }
+    };
+    match plan {
+        LogicalPlan::Drop { names, .. } => {
+            for n in names {
+                push_existing(n, &mut out);
+            }
+        }
+        LogicalPlan::Truncate { tables, .. } => {
+            for t in tables {
+                push_existing(t, &mut out);
+            }
+        }
+        LogicalPlan::Alter(ap) => push_existing(&ap.table, &mut out),
+        LogicalPlan::RenameTable { old, .. } => push_existing(old, &mut out),
+        LogicalPlan::Vacuum { tables, full, .. } if *full => {
+            if tables.is_empty() {
+                for t in super::pg_compat::user_table_names(engine) {
+                    push_existing(&t, &mut out);
+                }
+            } else {
+                for t in tables {
+                    push_existing(t, &mut out);
+                }
+            }
+        }
+        LogicalPlan::DropIndex { names, .. } => {
+            let targets: Vec<String> = engine
+                .all_indexes()
+                .iter()
+                .filter(|idx| names.iter().any(|n| n == &idx.def.name))
+                .map(|idx| idx.def.table.clone())
+                .collect();
+            for t in &targets {
+                push_existing(t, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Whether this engine logs writes to a WAL (repl configured + WAL open).

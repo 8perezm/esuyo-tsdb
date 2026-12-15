@@ -47,17 +47,40 @@ pub enum LockMode {
     KeyShare,
     NoKeyUpdate,
     Share,
+    /// Internal statement writer lock (`UPDATE`/`DELETE` target),
+    /// held for the statement (or the block, inside one). Displayed
+    /// as `UpdateLock` in `pg_locks`, like the explicit tuple lock
+    /// it replaced, but kept distinct so that ACCESS EXCLUSIVE
+    /// DDL does not wait behind an in-flight writer statement:
+    /// the storage layer's optimistic publish check (schema
+    /// generation) already aborts a scan-stage `DELETE` when DDL
+    /// races it (40001), and blocking ALTER behind a paused scan
+    /// would defeat that protocol. Explicit `FOR UPDATE` locks
+    /// (`Update`) still block DDL, and writer locks still block
+    /// every tuple mode.
+    WriterUpdate,
     Update,
+    /// Relation-granularity ACCESS EXCLUSIVE lock (review N6):
+    /// taken by `DROP TABLE`/`TRUNCATE`/`ALTER TABLE`/`RENAME`/
+    /// `VACUUM FULL`/`DROP INDEX` on the target table. In
+    /// PostgreSQL it conflicts with every other relation lock,
+    /// including the RowShareLock every locking clause takes on
+    /// the relation — modelled here as conflicting with every
+    /// tuple-lock mode (and itself), and every tuple mode
+    /// conflicting with it.
+    AccessExclusive,
 }
 
 impl LockMode {
     /// PostgreSQL `pg_locks.mode` spelling for tuple locks.
+    /// `WriterUpdate` displays as `UpdateLock` (see the variant).
     pub fn pg_name(self) -> &'static str {
         match self {
             LockMode::KeyShare => "KeyShareLock",
             LockMode::NoKeyUpdate => "NoKeyUpdateLock",
             LockMode::Share => "ShareLock",
-            LockMode::Update => "UpdateLock",
+            LockMode::WriterUpdate | LockMode::Update => "UpdateLock",
+            LockMode::AccessExclusive => "AccessExclusiveLock",
         }
     }
 
@@ -66,15 +89,30 @@ impl LockMode {
     /// KeyShare conflicts only with Update; Share conflicts with
     /// NoKeyUpdate and Update; NoKeyUpdate conflicts with Share,
     /// NoKeyUpdate and Update; Update conflicts with everything.
+    /// `AccessExclusive` conflicts with every tuple/DDL mode, and
+    /// every such mode conflicts with it (relation vs tuple
+    /// granularity) — except the internal `WriterUpdate`, which
+    /// DDL intentionally does not wait behind (see the variant).
     pub fn conflicts(self, other: LockMode) -> bool {
-        use LockMode::{NoKeyUpdate, Share, Update};
-        // Update conflicts with every mode (including itself);
-        // NoKeyUpdate conflicts with Share and itself. KeyShare
-        // and Share-vs-Share / Share-vs-KeyShare are compatible.
+        use LockMode::{AccessExclusive, NoKeyUpdate, Share, Update, WriterUpdate};
+        if matches!(
+            (self, other),
+            (AccessExclusive, WriterUpdate) | (WriterUpdate, AccessExclusive)
+        ) {
+            return false;
+        }
+        // Update/WriterUpdate conflict with every tuple mode
+        // (including themselves); NoKeyUpdate conflicts with
+        // Share and itself. KeyShare and Share-vs-Share /
+        // Share-vs-KeyShare are compatible.
         matches!(
             (self, other),
-            (Update, _)
+            (AccessExclusive, _)
+                | (_, AccessExclusive)
+                | (Update, _)
                 | (_, Update)
+                | (WriterUpdate, _)
+                | (_, WriterUpdate)
                 | (NoKeyUpdate, NoKeyUpdate)
                 | (NoKeyUpdate, Share)
                 | (Share, NoKeyUpdate)
@@ -130,8 +168,9 @@ struct LockState {
     by_session: HashMap<u64, Vec<(String, LockMode)>>,
     /// pid per session key, for `pg_locks`.
     pids: HashMap<u64, i32>,
-    /// Sessions currently waiting, keyed by session: the table.
-    waiters: HashMap<u64, String>,
+    /// Sessions currently waiting, keyed by session: the table
+    /// and the mode being waited for.
+    waiters: HashMap<u64, (String, LockMode)>,
 }
 
 /// The lock manager. One per [`Engine`](crate::Engine).
@@ -163,8 +202,9 @@ impl LockManager {
     }
 
     /// Whether `sid` waiting on `table` would close a wait cycle
-    /// (following waiter -> conflicting-holder edges). `state`'s
-    /// waiter entry for `sid` must already be registered.
+    /// (following waiter -> conflicting-holder edges, using each
+    /// waiter's actually-requested mode). `state`'s waiter entry
+    /// for `sid` must already be registered.
     fn closes_cycle(state: &LockState, sid: u64) -> bool {
         // DFS from sid's conflicting holders back to sid.
         let mut stack: Vec<u64> = Vec::new();
@@ -174,14 +214,10 @@ impl LockManager {
             if !seen.insert(cur) {
                 continue;
             }
-            let Some(table) = state.waiters.get(&cur).cloned() else {
+            let Some((table, mode)) = state.waiters.get(&cur).cloned() else {
                 continue;
             };
-            // cur's wanted mode: the strongest mode it already
-            // holds elsewhere doesn't matter; use Update (the
-            // widest conflict set) unless cur holds a lock on
-            // this table — it cannot (it is waiting for it).
-            for holder in Self::conflicts_in(state, cur, &table, LockMode::Update) {
+            for holder in Self::conflicts_in(state, cur, &table, mode) {
                 if holder == sid {
                     return true;
                 }
@@ -208,7 +244,16 @@ impl LockManager {
         state.pids.insert(sid, pid);
         loop {
             if let Some(token) = cancel {
-                token.check()?;
+                if let Err(e) = token.check() {
+                    // Never leave a stale waiter entry behind: it
+                    // would appear in `pg_locks` forever and could
+                    // fabricate deadlock cycles for other sessions
+                    // (review N2).
+                    state.waiters.remove(&sid);
+                    drop(state);
+                    self.changed.notify_all();
+                    return Err(e);
+                }
             }
             let holders = Self::conflicts_in(&state, sid, table, mode);
             if holders.is_empty() {
@@ -244,9 +289,22 @@ impl LockManager {
                 }
                 LockWait::Wait => {}
             }
-            state.waiters.insert(sid, table.to_string());
+            state.waiters.insert(sid, (table.to_string(), mode));
             if Self::closes_cycle(&state, sid) {
+                // `sid` is the victim: the session whose request
+                // closed the cycle. PostgreSQL aborts it at once
+                // (40P01, aborted transaction) and releases its
+                // locks so the sessions it was blocking complete
+                // immediately (review N2). The lock release itself
+                // is savepoint-aware and owned by the engine layer
+                // (`explicit_tx_mark_aborted` /
+                // `acquire_select_locks` error cleanup), which
+                // runs before the error reaches the wire; here we
+                // only drop the waiter entry and wake the others
+                // so they re-evaluate promptly.
                 state.waiters.remove(&sid);
+                drop(state);
+                self.changed.notify_all();
                 return Err(Error::DeadlockDetected(format!(
                     "Process {pid} waits for {table:?}"
                 )));
@@ -286,20 +344,29 @@ impl LockManager {
         self.changed.notify_all();
     }
 
-    /// Number of locks `sid` holds (savepoint snapshots).
-    pub fn lock_count(&self, sid: u64) -> usize {
+    /// Snapshot of every lock `sid` holds, in acquisition order
+    /// (savepoint snapshots, review N3).
+    pub fn locks_snapshot(&self, sid: u64) -> Vec<(String, LockMode)> {
         self.lock_state()
             .by_session
             .get(&sid)
-            .map_or(0, |v| v.len())
+            .cloned()
+            .unwrap_or_default()
     }
 
-    /// Release locks `sid` took after its first `keep` locks
-    /// (ROLLBACK TO SAVEPOINT).
-    pub fn release_after(&self, sid: u64, keep: usize) {
+    /// Restore `sid`'s held locks to exactly `keep` (ROLLBACK TO
+    /// SAVEPOINT and subtransaction abort, review N1/N3):
+    /// entries not in `keep` are released, modes upgraded after
+    /// the savepoint are downgraded back, and entries in `keep`
+    /// that are currently missing are reinstated. Unlike the old
+    /// count-based truncation this restores the mode held at
+    /// savepoint time, not merely the entry count.
+    pub fn restore_snapshot(&self, sid: u64, keep: &[(String, LockMode)]) {
         let mut state = self.lock_state();
-        if let Some(locks) = state.by_session.get_mut(&sid) {
-            locks.truncate(keep);
+        if keep.is_empty() {
+            state.by_session.remove(&sid);
+        } else {
+            state.by_session.insert(sid, keep.to_vec());
         }
         drop(state);
         self.changed.notify_all();
@@ -327,10 +394,11 @@ impl LockManager {
         waiting.sort_unstable();
         for sid in waiting {
             let pid = state.pids.get(&sid).copied().unwrap_or(sid as i32);
+            let (table, mode) = &state.waiters[&sid];
             rows.push(LockRow {
                 pid,
-                table: state.waiters[&sid].clone(),
-                mode: LockMode::Update,
+                table: table.clone(),
+                mode: *mode,
                 granted: false,
             });
         }
@@ -389,6 +457,67 @@ fn innermost_select(qp: &crate::sql::plan::QueryPlan) -> Option<&crate::sql::pla
     }
 }
 
+/// PostgreSQL's refusal message when a locking clause sits on a
+/// `SELECT` shape that is not allowed to lock rows (review N5),
+/// or `None` when the shape is lockable. Walks the derived-table
+/// chain from `qp` (the locking clause may have been attached to
+/// the innermost select under rewrites); the clause spelling
+/// (`FOR UPDATE`/`FOR SHARE`) comes from the first lock spec
+/// found, as in PostgreSQL's messages.
+fn locking_shape_refusal(qp: &crate::sql::plan::QueryPlan) -> Option<String> {
+    use crate::sql::plan::{QueryPlan, SourcePlan};
+    let mut chain: Vec<&crate::sql::plan::SelectPlan> = Vec::new();
+    let mut cur = qp;
+    while let QueryPlan::Select(sel) = cur {
+        chain.push(sel);
+        match &sel.source {
+            Some(source) => match &**source {
+                SourcePlan::Derived { query, .. } => cur = query,
+                _ => break,
+            },
+            None => break,
+        }
+    }
+    let clause = chain
+        .iter()
+        .flat_map(|s| s.locks.iter())
+        .next()
+        .map(|spec| match spec.mode {
+            LockMode::Share | LockMode::KeyShare => "FOR SHARE",
+            _ => "FOR UPDATE",
+        })
+        .unwrap_or("FOR UPDATE");
+    // Check order mirrors PostgreSQL's parse analysis closely
+    // enough that single-shape queries get its exact message.
+    // The aggregate-functions refusal is only for actual
+    // aggregate calls: a grouped query with no aggregate
+    // functions (`SELECT sym FROM t GROUP BY sym`) has
+    // `is_aggregate` set by the planner but must get the
+    // GROUP BY message, as PostgreSQL does.
+    if chain.iter().any(|s| !s.aggregates.is_empty()) {
+        return Some(format!("{clause} is not allowed with aggregate functions"));
+    }
+    if chain.iter().any(|s| !s.windows.is_empty()) {
+        return Some(format!("{clause} is not allowed with window functions"));
+    }
+    if chain
+        .iter()
+        .any(|s| s.distinct || !s.distinct_on.is_empty())
+    {
+        return Some(format!("{clause} is not allowed with DISTINCT clause"));
+    }
+    if chain
+        .iter()
+        .any(|s| s.is_aggregate || !s.group_by.is_empty() || !s.grouping_sets.is_empty())
+    {
+        return Some(format!("{clause} is not allowed with GROUP BY clause"));
+    }
+    if chain.iter().any(|s| s.having.is_some()) {
+        return Some(format!("{clause} is not allowed with HAVING clause"));
+    }
+    None
+}
+
 impl crate::Engine {
     /// The row-lock manager owned by this engine.
     pub(crate) fn lock_manager(&self) -> &Arc<LockManager> {
@@ -419,6 +548,15 @@ impl crate::Engine {
                 tables: Vec::new(),
                 in_tx: false,
             })));
+        }
+        // PostgreSQL refuses locking clauses on shapes whose rows
+        // are not base-table rows (review N5, SQLSTATE 0A000):
+        // aggregates, DISTINCT, GROUP BY, HAVING, window
+        // functions (set operations are refused at plan time in
+        // `attach_lock_specs`). A FROM-less `SELECT 1 FOR UPDATE`
+        // has none of these shapes and stays accepted.
+        if let Some(msg) = locking_shape_refusal(qp) {
+            return Err(Error::Unsupported(msg));
         }
         // Distinct sources: (qualifier, underlying table).
         let mut sources: Vec<(String, String)> = Vec::new();
@@ -485,19 +623,39 @@ impl crate::Engine {
             in_tx,
         };
         for (table, mode, wait) in &plan {
-            match self.acquire_current_lock(table, *mode, *wait, cancel)? {
-                AcquireOutcome::Granted { preexisting } => {
+            match self.acquire_current_lock(table, *mode, *wait, cancel) {
+                Ok(AcquireOutcome::Granted { preexisting }) => {
                     if !preexisting && !guard.tables.contains(table) {
                         guard.tables.push(table.clone());
                     }
                 }
-                AcquireOutcome::Skipped => {
+                Ok(AcquireOutcome::Skipped) => {
                     if !in_tx {
                         for t in &guard.tables {
                             self.row_locks.release(key, t);
                         }
                     }
                     return Ok(SelectLockOutcome::SkipLocked);
+                }
+                Err(e) => {
+                    // Partial acquisition must never leak (review
+                    // N1): outside a block, release what this
+                    // statement took at once; inside one, the
+                    // statement error aborts the block here
+                    // (deadlock victim, cancel/timeout, NOWAIT),
+                    // releasing every lock taken after the
+                    // innermost savepoint — including these —
+                    // immediately, so blocked waiters complete.
+                    if in_tx {
+                        if sid != 0 {
+                            self.explicit_tx_mark_aborted(sid);
+                        }
+                    } else {
+                        for t in &guard.tables {
+                            self.row_locks.release(key, t);
+                        }
+                    }
+                    return Err(e);
                 }
             }
         }
@@ -552,7 +710,7 @@ mod tests {
 
     #[test]
     fn conflict_matrix_matches_postgresql_tuple_locks() {
-        use LockMode::{KeyShare, NoKeyUpdate, Share, Update};
+        use LockMode::{AccessExclusive, KeyShare, NoKeyUpdate, Share, Update, WriterUpdate};
         // KeyShare conflicts only with Update.
         assert!(KeyShare.conflicts(Update) && Update.conflicts(KeyShare));
         assert!(!KeyShare.conflicts(NoKeyUpdate));
@@ -571,6 +729,19 @@ mod tests {
         for m in [KeyShare, NoKeyUpdate, Share, Update] {
             assert!(Update.conflicts(m), "Update vs {m:?}");
         }
+        // The internal writer lock conflicts with every tuple
+        // mode like Update does and displays as UpdateLock, but
+        // ACCESS EXCLUSIVE deliberately does not conflict with
+        // it in either direction (DDL racing an in-flight writer
+        // statement is handled by optimistic publish checks).
+        assert_eq!(WriterUpdate.pg_name(), "UpdateLock");
+        for m in [KeyShare, NoKeyUpdate, Share, Update, WriterUpdate] {
+            assert!(WriterUpdate.conflicts(m), "WriterUpdate vs {m:?}");
+            assert!(m.conflicts(WriterUpdate), "{m:?} vs WriterUpdate");
+        }
+        assert!(!WriterUpdate.conflicts(AccessExclusive));
+        assert!(!AccessExclusive.conflicts(WriterUpdate));
+        assert!(WriterUpdate < Update, "explicit FOR UPDATE wins merges");
     }
 
     #[test]
@@ -603,9 +774,9 @@ mod tests {
         assert!(m
             .acquire(3, 13, "t", LockMode::Share, LockWait::NoWait, None)
             .is_ok());
-        assert_eq!(m.lock_count(2), 1);
-        m.release_after(2, 0);
-        assert_eq!(m.lock_count(2), 0);
+        assert_eq!(m.locks_snapshot(2).len(), 1);
+        m.restore_snapshot(2, &[]);
+        assert!(m.locks_snapshot(2).is_empty());
     }
 
     #[test]
@@ -664,5 +835,100 @@ mod tests {
             matches!(err, Err(Error::Cancelled(_))),
             "expected cancelled, got {err:?}"
         );
+        // Review N2: the cancelled waiter must not linger in
+        // `pg_locks` as a phantom (not-granted) row.
+        let rows = m.snapshot();
+        assert!(
+            rows.iter().all(|r| r.pid != 12),
+            "cancelled waiter left a pg_locks row: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn access_exclusive_conflicts_with_every_tuple_mode() {
+        use LockMode::{AccessExclusive, KeyShare, NoKeyUpdate, Share, Update};
+        assert_eq!(AccessExclusive.pg_name(), "AccessExclusiveLock");
+        // Strongest in the strength order (upgrade merge target).
+        assert!(AccessExclusive > Update);
+        for m in [KeyShare, NoKeyUpdate, Share, Update, AccessExclusive] {
+            assert!(AccessExclusive.conflicts(m), "AE vs {m:?}");
+            assert!(m.conflicts(AccessExclusive), "{m:?} vs AE");
+        }
+        // Behavioural: a FOR UPDATE holder blocks an ACCESS
+        // EXCLUSIVE requester (NOWAIT proves the conflict), and
+        // vice versa.
+        let m = LockManager::default();
+        m.acquire(1, 11, "t", LockMode::Update, LockWait::Wait, None)
+            .expect("tuple hold");
+        assert!(matches!(
+            m.acquire(2, 12, "t", AccessExclusive, LockWait::NoWait, None),
+            Err(Error::LockNotAvailable(_))
+        ));
+        m.release_all(1);
+        m.acquire(1, 11, "t", AccessExclusive, LockWait::Wait, None)
+            .expect("AE hold");
+        assert!(matches!(
+            m.acquire(2, 12, "t", LockMode::Share, LockWait::NoWait, None),
+            Err(Error::LockNotAvailable(_))
+        ));
+        assert!(matches!(
+            m.acquire(2, 12, "t", AccessExclusive, LockWait::SkipLocked, None),
+            Ok(AcquireOutcome::Skipped)
+        ));
+        // Behavioural (regression): an ACCESS EXCLUSIVE request
+        // must NOT wait behind an in-flight internal writer lock
+        // — DDL racing a DELETE scan proceeds so the publish-time
+        // schema-generation check can abort the scan (40001),
+        // instead of ALTER blocking behind the paused writer.
+        let m = LockManager::default();
+        m.acquire(1, 11, "t", LockMode::WriterUpdate, LockWait::Wait, None)
+            .expect("writer hold");
+        assert!(matches!(
+            m.acquire(2, 12, "t", AccessExclusive, LockWait::NoWait, None),
+            Ok(AcquireOutcome::Granted { .. })
+        ));
+        // ...while a tuple lock still blocks behind the writer.
+        m.release_all(2);
+        assert!(matches!(
+            m.acquire(3, 13, "t", LockMode::Share, LockWait::NoWait, None),
+            Err(Error::LockNotAvailable(_))
+        ));
+    }
+
+    #[test]
+    fn restore_snapshot_downgrades_upgrades_and_drops_new_entries() {
+        // Review N3: rollback-to must restore the MODE held at
+        // the savepoint, not merely truncate by entry count.
+        let m = LockManager::default();
+        m.acquire(1, 11, "t", LockMode::Share, LockWait::Wait, None)
+            .expect("share t");
+        let snap = m.locks_snapshot(1);
+        m.acquire(1, 11, "t", LockMode::Update, LockWait::Wait, None)
+            .expect("upgrade t");
+        m.acquire(1, 11, "u", LockMode::Update, LockWait::Wait, None)
+            .expect("new lock u");
+        // While upgraded, another session's FOR SHARE NOWAIT fails.
+        assert!(matches!(
+            m.acquire(2, 12, "t", LockMode::Share, LockWait::NoWait, None),
+            Err(Error::LockNotAvailable(_))
+        ));
+        m.restore_snapshot(1, &snap);
+        let rows = m.snapshot();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.pid == 11)
+                .map(|r| (r.table.clone(), r.mode, r.granted))
+                .collect::<Vec<_>>(),
+            vec![("t".to_string(), LockMode::Share, true)],
+            "restore must leave exactly the snapshot: {rows:?}"
+        );
+        // Downgraded back to SHARE: a second FOR SHARE is admitted.
+        assert!(m
+            .acquire(2, 12, "t", LockMode::Share, LockWait::NoWait, None)
+            .is_ok());
+        // Post-savepoint table u is fully released.
+        assert!(m
+            .acquire(2, 12, "u", LockMode::Update, LockWait::NoWait, None)
+            .is_ok());
     }
 }
