@@ -717,10 +717,357 @@ fn natural_join_matches_using() {
 fn refused_shapes_still_error_clearly() {
     let e = Engine::in_memory();
     setup(&e);
-    // Non-aggregate scalar without LIMIT: cardinality cannot be
-    // reproduced by a join decorrelation; stays a clear refusal.
+    // Non-aggregate scalar without LIMIT over a mixed (non-equality)
+    // correlation: not decorrelatable exactly, stays a clear refusal.
     let err = e
-        .execute("SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym) FROM trades t")
-        .expect_err("non-limit non-aggregate scalar");
+        .execute("SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.bid > t.px) FROM trades t")
+        .expect_err("mixed non-limit non-aggregate scalar");
     assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+    // Hand-written ASOF JOIN with a following time comparison:
+    // preceding-only semantics (the following executor mode is
+    // reserved for decorrelated reverse-as-of scalars).
+    let err = e
+        .execute(
+            "SELECT t.sym, q.bid FROM trades t ASOF JOIN quotes q \
+             ON (t.sym = q.sym AND t.ts <= q.ts)",
+        )
+        .expect_err("hand-written following ASOF JOIN");
+    assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+    // Correlated subquery in an outer-join ON: stays refused.
+    let err = e
+        .execute(
+            "SELECT t.id FROM trades t LEFT JOIN quotes q \
+             ON q.sym = t.sym AND q.bid > (SELECT max(q2.bid) FROM quotes q2 WHERE q2.sym = t.sym)",
+        )
+        .expect_err("outer-join ON correlated scalar");
+    assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+}
+
+/// Non-aggregate correlated scalar without LIMIT: zero rows -> NULL,
+/// one row -> its value, more -> PostgreSQL cardinality error 21000.
+#[test]
+fn scalar_no_limit_cardinality() {
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE o2 (id LONG, k SYMBOL)");
+    ok(&e, "CREATE TABLE i2 (k SYMBOL, v DOUBLE)");
+    ok(&e, "INSERT INTO o2 VALUES (1, 'A'), (2, 'B'), (3, 'C')");
+    ok(
+        &e,
+        "INSERT INTO i2 VALUES ('A', 10), ('C', 20), ('C', 30), (NULL, 40)",
+    );
+    // A: one row; B: none. (Full scan would hit C's two rows.)
+    let rows = value_rows(
+        &e,
+        "SELECT o.id, (SELECT i.v FROM i2 i WHERE i.k = o.k) FROM o2 o \
+         WHERE o.k IN ('A', 'B') ORDER BY o.id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Long(1), Value::Float(10.0)],
+            vec![Value::Long(2), Value::Null],
+        ]
+    );
+    // C matches two rows -> cardinality error.
+    let err = e
+        .execute("SELECT o.id, (SELECT i.v FROM i2 i WHERE i.k = o.k) FROM o2 o WHERE o.id = 3")
+        .expect_err("two-row scalar must error");
+    assert!(
+        matches!(&err, Error::TypeError(m) if m.contains("more than one row returned by a subquery")),
+        "got {err:?}"
+    );
+    // Same in WHERE position; inner-only filter can reduce to one row.
+    let rows = value_rows(
+        &e,
+        "SELECT o.id FROM o2 o \
+         WHERE (SELECT i.v FROM i2 i WHERE i.k = o.k AND i.v > 25) = 30 ORDER BY o.id",
+    );
+    assert_eq!(rows, vec![vec![Value::Long(3)]]);
+}
+
+/// EXISTS with a `<>` mixed conjunct (decided by per-key MIN/MAX),
+/// with and without an equality key.
+#[test]
+fn exists_mixed_not_eq() {
+    let e = Engine::in_memory();
+    setup(&e);
+    let rows = value_rows(
+        &e,
+        "SELECT t.id FROM trades t WHERE EXISTS \
+         (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.bid <> t.px) ORDER BY t.id",
+    );
+    let exp: Vec<i64> = TRADES
+        .iter()
+        .filter(|t| {
+            t.sym.is_some()
+                && t.px.is_some()
+                && QUOTES
+                    .iter()
+                    .any(|q| q.sym == t.sym && q.bid != t.px.unwrap())
+        })
+        .map(|t| t.id)
+        .collect();
+    let got: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+    assert_eq!(got, exp);
+
+    // No equality key: per-key aggregates are global min/max.
+    let rows = value_rows(
+        &e,
+        "SELECT t.id FROM trades t WHERE EXISTS \
+         (SELECT 1 FROM quotes q WHERE q.bid <> t.px) ORDER BY t.id",
+    );
+    let exp: Vec<i64> = TRADES
+        .iter()
+        .filter(|t| t.px.is_some() && QUOTES.iter().any(|q| q.bid != t.px.unwrap()))
+        .map(|t| t.id)
+        .collect();
+    let got: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+    assert_eq!(got, exp);
+
+    // NOT EXISTS <> in the projection (three-valued position).
+    let rows = value_rows(
+        &e,
+        "SELECT t.id, NOT EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.bid <> t.px) \
+         FROM trades t ORDER BY t.id",
+    );
+    for (row, t) in rows.iter().zip(TRADES.iter()) {
+        let ex = t.sym.is_some()
+            && t.px.is_some()
+            && QUOTES
+                .iter()
+                .any(|q| q.sym == t.sym && q.bid != t.px.unwrap());
+        assert_eq!(row[1], Value::Bool(!ex), "not-exists-ne {}", t.id);
+    }
+}
+
+/// Reverse as-of: earliest row at/after (or strictly after) the bound.
+#[test]
+fn reverse_asof_limit1() {
+    let e = Engine::in_memory();
+    setup(&e);
+    let rows = value_rows(
+        &e,
+        "SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym AND q.ts >= t.ts \
+         ORDER BY q.ts ASC LIMIT 1) FROM trades t ORDER BY t.id",
+    );
+    for (row, t) in rows.iter().zip(TRADES.iter()) {
+        let exp = t.sym.and_then(|sym| {
+            QUOTES
+                .iter()
+                .filter(|q| q.sym == Some(sym) && q.ts >= t.ts)
+                .min_by(|a, b| a.ts.cmp(b.ts))
+                .map(|q| q.bid)
+        });
+        assert_eq!(fval(&row[1]), exp, "rev-asof {}", t.id);
+    }
+    // Strict bound excludes the quote exactly at trade time.
+    let rows = value_rows(
+        &e,
+        "SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym AND q.ts > t.ts \
+         ORDER BY q.ts ASC LIMIT 1) FROM trades t ORDER BY t.id",
+    );
+    for (row, t) in rows.iter().zip(TRADES.iter()) {
+        let exp = t.sym.and_then(|sym| {
+            QUOTES
+                .iter()
+                .filter(|q| q.sym == Some(sym) && q.ts > t.ts)
+                .min_by(|a, b| a.ts.cmp(b.ts))
+                .map(|q| q.bid)
+        });
+        assert_eq!(fval(&row[1]), exp, "rev-asof-strict {}", t.id);
+    }
+}
+
+/// `LIMIT n > 1` with ORDER BY takes the first row in that order.
+#[test]
+fn limit_n_with_order_by() {
+    let e = Engine::in_memory();
+    setup(&e);
+    let rows = value_rows(
+        &e,
+        "SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym \
+         ORDER BY q.ts DESC LIMIT 2) FROM trades t ORDER BY t.id",
+    );
+    for (row, t) in rows.iter().zip(TRADES.iter()) {
+        let exp = t.sym.and_then(|sym| {
+            QUOTES
+                .iter()
+                .filter(|q| q.sym == Some(sym))
+                .max_by(|a, b| a.ts.cmp(b.ts))
+                .map(|q| q.bid)
+        });
+        assert_eq!(fval(&row[1]), exp, "limit2 {}", t.id);
+    }
+}
+
+/// Interaction: DISTINCT / aggregates over subquery results, correlated
+/// NOT IN three-valued logic with NULLs, UPDATE/DELETE overlay
+/// visibility, keyed inner tables, TIMESTAMPTZ as-of correlation.
+#[test]
+fn correlated_interactions() {
+    let e = Engine::in_memory();
+    setup(&e);
+
+    // DISTINCT over a correlated scalar (NULL collapses to one row).
+    let rows = value_rows(
+        &e,
+        "SELECT DISTINCT (SELECT max(q.bid) FROM quotes q WHERE q.sym = t.sym) FROM trades t",
+    );
+    let mut exp: Vec<Option<f64>> = TRADES
+        .iter()
+        .map(|t| {
+            t.sym.and_then(|sym| {
+                QUOTES
+                    .iter()
+                    .filter(|q| q.sym == Some(sym))
+                    .map(|q| q.bid)
+                    .fold(None::<f64>, |a, b| Some(a.map_or(b, |x| x.max(b))))
+            })
+        })
+        .collect();
+    exp.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    exp.dedup();
+    let mut got: Vec<Option<f64>> = rows.iter().map(|r| fval(&r[0])).collect();
+    got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(got, exp, "distinct scalar");
+
+    // Aggregate over a derived level of correlated scalars.
+    let rows = value_rows(
+        &e,
+        "SELECT sum(v) FROM (SELECT (SELECT q.bid FROM quotes q WHERE q.sym = t.sym \
+         AND q.ts <= t.ts ORDER BY q.ts DESC LIMIT 1) AS v FROM trades t) s",
+    );
+    let exp_sum: f64 = TRADES.iter().filter_map(model_asof).sum();
+    assert_eq!(fval(&rows[0][0]), Some(exp_sum), "sum over asof");
+
+    // Correlated NOT IN with NULLs on both sides (three-valued model).
+    ok(&e, "CREATE TABLE o3 (id LONG, k SYMBOL, x LONG)");
+    ok(&e, "CREATE TABLE i3 (k SYMBOL, y LONG)");
+    let outer3: [(i64, Option<&str>, Option<i64>); 5] = [
+        (1, Some("A"), Some(10)),
+        (2, Some("A"), Some(99)),
+        (3, Some("A"), None),
+        (4, Some("B"), Some(10)),
+        (5, None, Some(10)),
+    ];
+    let inner3: [(Option<&str>, Option<i64>); 5] = [
+        (Some("A"), Some(10)),
+        (Some("A"), Some(20)),
+        (Some("A"), None),
+        (Some("B"), None),
+        (Some("B"), Some(30)),
+    ];
+    for (id, k, x) in outer3 {
+        let ks = k.map_or_else(|| "NULL".to_string(), |s| format!("'{s}'"));
+        let xs = x.map_or_else(|| "NULL".to_string(), |v| v.to_string());
+        ok(&e, &format!("INSERT INTO o3 VALUES ({id}, {ks}, {xs})"));
+    }
+    for (k, y) in inner3 {
+        let ks = k.map_or_else(|| "NULL".to_string(), |s| format!("'{s}'"));
+        let ys = y.map_or_else(|| "NULL".to_string(), |v| v.to_string());
+        ok(&e, &format!("INSERT INTO i3 VALUES ({ks}, {ys})"));
+    }
+    let rows = value_rows(
+        &e,
+        "SELECT o.id, o.x NOT IN (SELECT i.y FROM i3 i WHERE i.k = o.k) FROM o3 o ORDER BY o.id",
+    );
+    for (row, (id, k, x)) in rows.iter().zip(outer3.iter()) {
+        // NOT IN is TRUE only when every comparison is TRUE; NULL if
+        // any comparison is NULL without a TRUE; FALSE on a match.
+        let mut res = Tri::T;
+        if let (Some(kk), Some(xx)) = (*k, *x) {
+            for (ik, iy) in inner3.iter() {
+                if *ik == Some(kk) {
+                    match iy {
+                        Some(y) if *y == xx => res = Tri::F,
+                        Some(_) => {}
+                        None => {
+                            if res == Tri::T {
+                                res = Tri::N;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // x NULL (or k NULL -> empty set): comparisons are all
+            // NULL (x NULL) -> NULL, except empty-set NOT IN is TRUE.
+            let set_empty = match k {
+                None => true,
+                Some(kk) => !inner3.iter().any(|(ik, _)| *ik == Some(*kk)),
+            };
+            res = if set_empty { Tri::T } else { Tri::N };
+        }
+        assert_eq!(row[1], tri_value(res), "not-in row {id}");
+    }
+
+    // UPDATE/DELETE overlays are visible to decorrelated reads.
+    let q1 = "SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym \
+              AND q.ts <= t.ts ORDER BY q.ts DESC LIMIT 1) FROM trades t ORDER BY t.id";
+    let before = value_rows(&e, q1);
+    ok(&e, "UPDATE quotes SET bid = bid + 1000 WHERE sym = 'AAPL'");
+    let after = value_rows(&e, q1);
+    for (b, a) in before.iter().zip(after.iter()) {
+        match (fval(&b[1]), fval(&a[1])) {
+            (Some(x), Some(y)) => {
+                let tid = id_of(&b[0]);
+                let t = TRADES.iter().find(|t| t.id == tid).unwrap();
+                let shifted = t.sym == Some("AAPL");
+                assert_eq!(
+                    y,
+                    if shifted { x + 1000.0 } else { x },
+                    "overlay trade {tid}"
+                );
+            }
+            (None, None) => {}
+            other => panic!("overlay shape changed: {other:?}"),
+        }
+    }
+    ok(
+        &e,
+        "DELETE FROM quotes WHERE sym = 'AAPL' AND ts = '2024-01-01 09:30:00'",
+    );
+    let rows = value_rows(
+        &e,
+        "SELECT (SELECT q.bid FROM quotes q WHERE q.sym = 'AAPL' AND q.ts <= '2024-01-01 10:00:00' \
+         ORDER BY q.ts DESC LIMIT 1)",
+    );
+    // Earliest AAPL quote (08:30, bid 99+1000) is now the latest <= 10:00.
+    assert_eq!(fval(&rows[0][0]), Some(1099.0), "delete overlay");
+
+    // Keyed inner table (PRIMARY KEY) as the decorrelated side.
+    ok(
+        &e,
+        "CREATE TABLE kq (id LONG PRIMARY KEY, sym SYMBOL, bid DOUBLE)",
+    );
+    ok(&e, "INSERT INTO kq VALUES (1, 'AAPL', 42), (2, 'MSFT', 7)");
+    let rows = value_rows(
+        &e,
+        "SELECT t.id, (SELECT k.bid FROM kq k WHERE k.sym = t.sym) FROM trades t \
+         WHERE t.id IN (1, 3) ORDER BY t.id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Long(1), Value::Float(42.0)],
+            vec![Value::Long(3), Value::Float(7.0)],
+        ]
+    );
+
+    // TIMESTAMPTZ correlation keys/bounds.
+    ok(
+        &e,
+        "CREATE TABLE tzq (sym SYMBOL, at TIMESTAMPTZ, bid DOUBLE)",
+    );
+    ok(
+        &e,
+        "INSERT INTO tzq VALUES ('AAPL', TIMESTAMPTZ '2024-01-01 09:30:00+00', 11), \
+           ('AAPL', TIMESTAMPTZ '2024-01-01 10:30:00+00', 22)",
+    );
+    let rows = value_rows(
+        &e,
+        "SELECT (SELECT q.bid FROM tzq q WHERE q.sym = 'AAPL' \
+         AND q.at <= TIMESTAMPTZ '2024-01-01 10:00:00+00' ORDER BY q.at DESC LIMIT 1)",
+    );
+    assert_eq!(fval(&rows[0][0]), Some(11.0), "timestamptz asof");
 }

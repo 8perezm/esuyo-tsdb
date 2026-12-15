@@ -2620,13 +2620,15 @@ rows:
 
   Supported: `EXISTS`/`NOT EXISTS` (any position in an ungrouped
   outer select, including mixed comparisons like
-  `EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.bid > t.px)`);
+  `EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.bid > t.px)`
+  and `q.bid <> t.px`, decided by per-key `MIN`/`MAX` summaries);
   scalar subqueries whose projection is an aggregate
   (`max`, `count`, … — a bare `count(...)` coalesces to `0` on the
   empty set, as in PostgreSQL); non-aggregate scalar subqueries
-  with `LIMIT 1` — the latest-row-per-key shape is a hash join over
-  a `row_number()` window partitioned by the correlation keys, and
-  the as-of shape
+  with `LIMIT` — `LIMIT 1` (any `OFFSET`), or `LIMIT n > 1` only
+  with an ORDER BY pinning the first row — the latest-row-per-key
+  shape is a hash join over a `row_number()` window partitioned by
+  the correlation keys, and the as-of shapes
 
   ```sql
   SELECT t.ts, (SELECT q.bid FROM quotes q
@@ -2635,8 +2637,15 @@ rows:
   FROM trades t;
   ```
 
-  runs as a genuine ASOF join (sorted per-key lookup, not a nested
-  loop of scans); correlated `IN`/`NOT IN` and the
+  (preceding as-of, and the reverse/following as-of
+  `q.ts >= t.ts ORDER BY q.ts ASC LIMIT 1`) run as genuine ASOF
+  joins (sorted per-key lookup, not a nested loop of scans).
+  Non-aggregate scalar subqueries *without* `LIMIT` over equality
+  correlation keys are also rewritten, with a per-key row-count
+  guard that reproduces PostgreSQL exactly: zero rows yield `NULL`,
+  one row its value, and more than one row raises the cardinality
+  error (`21000`, "more than one row returned by a subquery
+  used as an expression"). Correlated `IN`/`NOT IN` and the
   equivalent `= ANY`/`<> ALL` in `WHERE`, the SELECT list and other
   general expression positions (including under `NOT (…)` and inside
   `CASE`) of an ungrouped outer select; correlated subqueries in
@@ -2657,10 +2666,13 @@ rows:
   subqueries with non-equality outer references beyond the shapes
   above, inner
   `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate and
-  `LIMIT 1` shapes, and `LIMIT` inside `LATERAL`),
-  non-aggregate scalar subqueries without `LIMIT 1` (PostgreSQL
-  raises a cardinality error there, which a join cannot reproduce),
-  correlated subqueries in `UPDATE`/`DELETE` (still refused), and
+  `LIMIT` shapes above, and `LIMIT` inside `LATERAL`),
+  non-aggregate scalar subqueries without `LIMIT` over
+  non-equality correlation, `LIMIT n > 1` scalar subqueries
+  without ORDER BY, correlated subqueries in outer-join `ON`
+  conditions, correlated subqueries in `UPDATE`/`DELETE`
+  (still refused), row-dependent `LATERAL` table functions such as
+  `generate_series(t.lo, t.hi)` (still refused), and
   wildcards in the outer projection. A scalar subquery nested two levels deep may
   correlate directly to the outermost alias when it is an aggregate
   over equality conjuncts that do not reference the middle query

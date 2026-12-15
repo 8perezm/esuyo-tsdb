@@ -1535,6 +1535,10 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             "42P20"
         }
+        // Scalar subquery cardinality violation (PostgreSQL 21000).
+        EngineError::TypeError(msg) if msg.contains("more than one row returned by a subquery") => {
+            "21000"
+        }
         EngineError::TypeError(msg) if msg.starts_with("invalid input syntax for type json") => {
             // PostgreSQL reports malformed json/jsonb input as 22P02
             // (invalid_text_representation), not a generic type error.

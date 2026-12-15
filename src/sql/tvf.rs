@@ -59,9 +59,10 @@
 //!   derived table groups by the equality keys, so there is exactly
 //!   one row per key. A bare `count(...)` projection is coalesced to
 //!   `0` when no group matches (PostgreSQL's empty-set aggregate).
-//!   Non-aggregate scalar subqueries without `LIMIT 1` are *not*
-//!   rewritten: PostgreSQL raises a cardinality error on multiple
-//!   rows, which a join cannot reproduce.
+//!   Non-aggregate scalar subqueries without `LIMIT` are rewritten
+//!   with a per-key `count(*)` guard (see `plan_scalar_cardinality`):
+//!   zero rows -> NULL, one row -> its value, more -> PostgreSQL's
+//!   cardinality error (21000) raised by a `CASE` arm.
 //! * `x [NOT] IN (SELECT ...)` and the equivalent `= ANY` /
 //!   `<> ALL` forms in a top-level `WHERE` conjunct: `IN` becomes an
 //!   existence join whose `ON` also equates the value column (at most
@@ -74,14 +75,16 @@
 //!   becomes an exactly-equivalent `CASE` (see `any_all_case`).
 //!   `= ANY` / `<> ALL` in general positions are refused when
 //!   correlated (min/max summaries cannot decide equality membership).
-//! * Non-aggregate scalar subqueries with `LIMIT 1`: a
-//!   `row_number()` window partitioned by the correlation keys
-//!   (hash-join decorrelation). The as-of shape
-//!   `q.ts <= t.ts ORDER BY q.ts DESC LIMIT 1` becomes a genuine
-//!   ASOF join against a derived table (see `plan_scalar_limit1`).
+//! * Non-aggregate scalar subqueries with `LIMIT` (`LIMIT 1`, or
+//!   `LIMIT n` with an ORDER BY): a `row_number()` window
+//!   partitioned by the correlation keys (hash-join
+//!   decorrelation). The as-of shapes become genuine ASOF joins
+//!   against a derived table (see `plan_scalar_limit1`): preceding
+//!   `q.ts <= t.ts ORDER BY q.ts DESC LIMIT 1` and following
+//!   (reverse as-of) `q.ts >= t.ts ORDER BY q.ts ASC LIMIT 1`.
 //! * `EXISTS` also accepts mixed comparison conjuncts
-//!   (`q.bid > t.px`): the inner side is projected as a helper
-//!   column and the comparison moves to the join `ON`.
+//!   (`q.bid > t.px`, `q.bid <> t.px`): the inner side is aggregated
+//!   extremally per key and the comparison moves to the join `ON`.
 //! * Correlated subqueries in `HAVING`, `ORDER BY` and inner
 //!   `JOIN ... ON` decorrelate like the SELECT-list/WHERE positions
 //!   (grouped outer selects require the correlation keys in
@@ -1996,11 +1999,101 @@ fn row_number_call(
     None
 }
 
+/// Wrap a derived table carrying a `__rn` row_number column in
+/// `SELECT * FROM (...) __rnw WHERE __rnw.__rn = <rank>`, so the
+/// *derived side itself* materialises only the ranked row(s)
+/// (one per partition). Without the wrapper the outer join's
+/// `__rn = <rank>` conjunct is a residual filter evaluated for
+/// every same-key candidate pair — O(outer × group-size) probes
+/// (measured quadratic at 1M×1M). Same pattern as the LATERAL
+/// decorrelation below. `None` declines so callers can fall back
+/// to the unfiltered derived + ON-conjunct form.
+fn wrap_rank_filter(derived: sast::Query, rank: i64) -> Option<sast::Query> {
+    let wrap_alias = "__rnw";
+    let mut outer_sel: sast::Select = match Parser::parse_sql(
+        &GenericDialect {},
+        &format!(
+            "SELECT * FROM (SELECT 1 AS __rn) {wrap_alias} \
+             WHERE {wrap_alias}.__rn > 0 AND {wrap_alias}.__rn <= 1"
+        ),
+    )
+    .ok()?
+    .into_iter()
+    .next()?
+    {
+        sast::Statement::Query(qq) => match *qq.body {
+            sast::SetExpr::Select(s) => *s,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    outer_sel.from = vec![sast::TableWithJoins {
+        relation: sast::TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(derived),
+            alias: Some(sast::TableAlias {
+                explicit: false,
+                name: ident(wrap_alias),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
+    }];
+    outer_sel.selection = Some(binop(
+        compound(wrap_alias, "__rn"),
+        sast::BinaryOperator::Eq,
+        long_lit(rank),
+    ));
+    Some(sast::Query {
+        with: None,
+        body: Box::new(sast::SetExpr::Select(Box::new(outer_sel))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    })
+}
+
 /// Build a `<NAME>(<arg>)` aggregate call node by parsing a
 /// generated fragment (same robust-across-shapes trick as
 /// `row_number_call`).
 fn agg_call(name: &str, arg: &sast::Expr) -> Option<sast::Expr> {
     let sql = format!("SELECT {name}({arg}) AS __a");
+    let dialect = GenericDialect {};
+    let parsed = Parser::parse_sql(&dialect, &sql).ok()?;
+    if let Some(sast::Statement::Query(q)) = parsed.into_iter().next() {
+        if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+            if let Some(sast::SelectItem::ExprWithAlias { expr, .. }) = sel.projection.first() {
+                return Some(expr.clone());
+            }
+        }
+    }
+    None
+}
+
+/// `count(*)` call node (parse-helper like `agg_call`).
+fn count_star_call() -> Option<sast::Expr> {
+    let dialect = GenericDialect {};
+    let parsed = Parser::parse_sql(&dialect, "SELECT count(*) AS __a").ok()?;
+    if let Some(sast::Statement::Query(q)) = parsed.into_iter().next() {
+        if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+            if let Some(sast::SelectItem::ExprWithAlias { expr, .. }) = sel.projection.first() {
+                return Some(expr.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Zero-argument call node `<name>()` (parse-helper like `agg_call`).
+fn zero_arg_call(name: &str) -> Option<sast::Expr> {
+    let sql = format!("SELECT {name}() AS __a");
     let dialect = GenericDialect {};
     let parsed = Parser::parse_sql(&dialect, &sql).ok()?;
     if let Some(sast::Statement::Query(q)) = parsed.into_iter().next() {
@@ -2263,38 +2356,90 @@ fn plan_exists(
     // comparison is aggregated extremally (MAX for `inner >|>= outer`,
     // MIN for `inner <|<= outer`); `exists i: i > o` iff `MAX(i) > o`.
     // Projecting the raw inner values instead would let several
-    // inner rows match and duplicate the outer row. `=`/`<>` mixed
-    // conjuncts cannot be decided extremally and stay refused.
+    // inner rows match and duplicate the outer row. `inner <> outer`
+    // is decided by both extrema (`MIN(i) <> o OR MAX(i) <> o` iff
+    // some row differs). Equality mixed conjuncts do not arise here
+    // (`analyze_corr` routes equalities to key pairs); declined
+    // defensively if one ever appears.
+    use sast::BinaryOperator as B;
+    let eff_of = |m: &MixedCond| -> B {
+        if m.inner_is_left {
+            m.op.clone()
+        } else {
+            match m.op {
+                B::Gt => B::Lt,
+                B::GtEq => B::LtEq,
+                B::Lt => B::Gt,
+                B::LtEq => B::GtEq,
+                ref o => o.clone(),
+            }
+        }
+    };
+    let mut mixed_noteq = false;
     let derived = if info.mixed.is_empty() {
         let mut proj = key_projection(&info);
         proj.push(proj_as(long_lit(1), "__m"));
         build_derived(subquery, &info, proj, true, false, false)
     } else {
-        use sast::BinaryOperator as B;
         let mut proj = key_projection(&info);
         for (k, m) in info.mixed.iter().enumerate() {
-            let eff = if m.inner_is_left {
-                m.op.clone()
-            } else {
-                match m.op {
-                    B::Gt => B::Lt,
-                    B::GtEq => B::LtEq,
-                    B::Lt => B::Gt,
-                    B::LtEq => B::GtEq,
-                    ref o => o.clone(),
+            match eff_of(m) {
+                B::Gt | B::GtEq => {
+                    proj.push(proj_as(agg_call("MAX", &m.inner)?, &format!("__m{k}")));
                 }
-            };
-            let agg = match eff {
-                B::Gt | B::GtEq => "MAX",
-                B::Lt | B::LtEq => "MIN",
+                B::Lt | B::LtEq => {
+                    proj.push(proj_as(agg_call("MIN", &m.inner)?, &format!("__m{k}")));
+                }
+                B::NotEq => {
+                    mixed_noteq = true;
+                    proj.push(proj_as(agg_call("MIN", &m.inner)?, &format!("__m{k}")));
+                    proj.push(proj_as(agg_call("MAX", &m.inner)?, &format!("__m{k}x")));
+                }
                 _ => return None,
-            };
-            proj.push(proj_as(agg_call(agg, &m.inner)?, &format!("__m{k}")));
+            }
         }
         proj.push(proj_as(long_lit(1), "__m"));
         build_derived(subquery, &info, proj, false, true, false)
     };
-    let on = on_for_pairs(&alias, &info);
+    let on = if mixed_noteq {
+        // `on_for_pairs` cannot express the two-column `<>` test, so
+        // the ON is built here; other mixed conjuncts keep the
+        // single-column form.
+        let mut parts: Vec<sast::Expr> = Vec::new();
+        for (k, (_, outer_e)) in info.pairs.iter().enumerate() {
+            parts.push(binop(
+                compound(&alias, &format!("__k{k}")),
+                B::Eq,
+                outer_e.clone(),
+            ));
+        }
+        for (k, m) in info.mixed.iter().enumerate() {
+            if eff_of(m) == B::NotEq {
+                let lo = binop(
+                    compound(&alias, &format!("__m{k}")),
+                    B::NotEq,
+                    m.outer.clone(),
+                );
+                let hi = binop(
+                    compound(&alias, &format!("__m{k}x")),
+                    B::NotEq,
+                    m.outer.clone(),
+                );
+                parts.push(binop(lo, B::Or, hi));
+            } else {
+                let col = compound(&alias, &format!("__m{k}"));
+                parts.push(if m.inner_is_left {
+                    binop(col, m.op.clone(), m.outer.clone())
+                } else {
+                    binop(m.outer.clone(), m.op.clone(), col)
+                });
+            }
+        }
+        parts.extend(info.outer_only.iter().cloned());
+        corr_and_of(parts).unwrap_or_else(|| bool_lit(true))
+    } else {
+        on_for_pairs(&alias, &info)
+    };
     let marker = compound(&alias, "__m");
     let replacement = if *negated {
         is_null(marker)
@@ -2405,6 +2550,87 @@ fn plan_scalar(
 /// group row for keys with no inner rows). Anything else is declined
 /// here and refused with a clear message by the post-pass in
 /// `rewrite` (never a misleading unknown-column error).
+/// Non-aggregate correlated scalar subquery without LIMIT:
+/// PostgreSQL returns the single row's projected value, NULL on
+/// zero rows, and raises 21000 ("more than one row returned by a
+/// subquery used as an expression") on more than one. Decorrelated
+/// exactly as a per-key grouped derived carrying `count(*)` and
+/// the value (via `max`, exact when the count is one) with the
+/// replacement `CASE WHEN __cnt > 1 THEN pg_cardinality_error()
+/// ELSE __o END` — the error helper only fires for rows whose
+/// count exceeds one (CASE per-row fallback gives the short-circuit
+/// semantics). Shapes with mixed (non-equality) correlation, inner
+/// GROUP BY, aggregates/windows in the projection, or any LIMIT
+/// (owned by `plan_scalar_limit1`) are declined.
+fn plan_scalar_cardinality(
+    cand: &sast::Expr,
+    sel: &sast::Select,
+    outer: &HashSet<String>,
+    pos: Pos,
+) -> Option<CorrOut> {
+    let sast::Expr::Subquery(q) = cand else {
+        return None;
+    };
+    if !pos.allowed(sel) {
+        return None;
+    }
+    if q.limit_clause.is_some() || q.fetch.is_some() {
+        return None;
+    }
+    let mut q_wo = q.clone();
+    q_wo.order_by = None;
+    let info = analyze_corr(&q_wo, outer, true)?;
+    if !grouped_ok(sel, &info) {
+        return None;
+    }
+    if info.inner_grouped || !info.mixed.is_empty() {
+        return None;
+    }
+    let inner_sel = inner_select(&q_wo)?;
+    if let Some(having) = &inner_sel.having {
+        if has_outer_qualified(having, outer) || contains_subquery(having) {
+            return None;
+        }
+    }
+    let projection = single_proj_expr(inner_sel)?;
+    if has_outer_qualified(&projection, outer) || contains_subquery(&projection) {
+        return None;
+    }
+    let (agg, win) = agg_window_flags(&projection);
+    if agg || win {
+        return None;
+    }
+    let inner_aliases = inner_aliases_of(&q_wo);
+    let alias = fresh_alias(outer, &inner_aliases);
+    let mut proj = key_projection(&info);
+    proj.push(proj_as(count_star_call()?, "__cnt"));
+    proj.push(proj_as(agg_call("max", &projection)?, "__o"));
+    let derived = build_derived(&q_wo, &info, proj, false, true, true);
+    let on = on_for_pairs(&alias, &info);
+    let cnt_col = compound(&alias, "__cnt");
+    let out_col = compound(&alias, "__o");
+    let replacement = case_expr(
+        vec![(
+            binop(cnt_col, sast::BinaryOperator::Gt, long_lit(1)),
+            zero_arg_call("pg_cardinality_error")?,
+        )],
+        out_col,
+    );
+    let mut out = CorrOut::new(
+        vec![JoinSpec {
+            derived,
+            alias: alias.clone(),
+            on,
+            asof: false,
+        }],
+        replacement,
+    );
+    if matches!(pos, Pos::Having | Pos::OrderBy) && grouped(sel) {
+        out.group_by_extra = CorrOut::derived_refs(&out.replacement, &[alias]);
+    }
+    Some(out)
+}
+
 fn plan_scalar_skip_level(
     cand: &sast::Expr,
     sel: &sast::Select,
@@ -2682,7 +2908,7 @@ fn const_int_expr(e: &sast::Expr) -> Option<i64> {
 
 /// `(limit, offset)` when the query has `LIMIT 1` (or FETCH FIRST 1)
 /// with a constant offset; `None` otherwise.
-fn limit_one_info(q: &sast::Query) -> Option<(i64, i64)> {
+fn limit_offset_info(q: &sast::Query) -> Option<(i64, i64)> {
     let mut limit: Option<i64> = None;
     let mut offset: i64 = 0;
     if let Some(fetch) = &q.fetch {
@@ -2718,7 +2944,7 @@ fn limit_one_info(q: &sast::Query) -> Option<(i64, i64)> {
         None => {}
     }
     match limit {
-        Some(1) if offset >= 0 => Some((1, offset)),
+        Some(v) if v >= 1 && offset >= 0 => Some((v, offset)),
         _ => None,
     }
 }
@@ -2766,7 +2992,15 @@ fn plan_scalar_limit1(
     if !pos.allowed(sel) {
         return None;
     }
-    let (_limit, offset) = limit_one_info(q)?;
+    let (limit, offset) = limit_offset_info(q)?;
+    // `LIMIT 1` (any offset) is the classic shape; `LIMIT n > 1`
+    // decorrelates to the same first-row lookup only with an
+    // ORDER BY pinning which row is first (without one the choice
+    // is unspecified in PostgreSQL too, but we stay refused rather
+    // than pick a possibly different arbitrary row).
+    if limit > 1 && q.order_by.is_none() {
+        return None;
+    }
     let inner_sel = inner_select(q)?;
     if grouped(inner_sel) || inner_sel.having.is_some() {
         return None;
@@ -2818,15 +3052,25 @@ fn plan_scalar_limit1(
         let mut proj = key_projection(&info);
         proj.push(proj_as(projection.clone(), "__o"));
         proj.push(proj_as(rn, "__rn"));
-        let derived = build_derived(&q_wo, &info, proj, false, false, false);
-        let on = and2(
-            on_for_pairs(&alias, &info),
-            binop(
-                compound(&alias, "__rn"),
-                sast::BinaryOperator::Eq,
-                long_lit(offset + 1),
+        let inner_derived = build_derived(&q_wo, &info, proj, false, false, false);
+        // Filter `__rn = offset+1` inside the derived wrapper so
+        // the join probes one row per key (see `wrap_rank_filter`);
+        // fall back to the ON-conjunct form if wrapping fails.
+        let on_keys = on_for_pairs(&alias, &info);
+        let (derived, on) = match wrap_rank_filter(inner_derived.clone(), offset + 1) {
+            Some(d) => (d, on_keys),
+            None => (
+                inner_derived,
+                and2(
+                    on_keys,
+                    binop(
+                        compound(&alias, "__rn"),
+                        sast::BinaryOperator::Eq,
+                        long_lit(offset + 1),
+                    ),
+                ),
             ),
-        );
+        };
         let repl = compound(&alias, "__o");
         return finish(CorrOut::new(
             vec![JoinSpec {
@@ -2839,25 +3083,35 @@ fn plan_scalar_limit1(
         ));
     }
 
-    // As-of shape: single mixed bound, latest row at/before (or strictly
-    // before) the outer bound, ordered by the bound column descending.
+    // As-of shapes: single mixed bound. Preceding = latest row
+    // at/before (or strictly before) the outer bound, ORDER BY the
+    // bound column DESC; following (reverse as-of) = earliest row
+    // at/after (or strictly after), ORDER BY the bound column ASC,
+    // served by the executor's following-ASOF search.
     if info.mixed.len() != 1 || offset != 0 {
         return None;
     }
     let m = &info.mixed[0];
     use sast::BinaryOperator as B;
-    let strict = match (m.inner_is_left, &m.op) {
-        (true, B::LtEq) => false,
-        (true, B::Lt) => true,
-        (false, B::GtEq) => false,
-        (false, B::Gt) => true,
+    let (following, strict) = match (m.inner_is_left, &m.op) {
+        (true, B::LtEq) => (false, false),
+        (true, B::Lt) => (false, true),
+        (false, B::GtEq) => (false, false),
+        (false, B::Gt) => (false, true),
+        (true, B::GtEq) => (true, false),
+        (true, B::Gt) => (true, true),
+        (false, B::LtEq) => (true, false),
+        (false, B::Lt) => (true, true),
         _ => return None,
     };
     if orders.len() > 1 {
         return None;
     }
     if let Some((ord_e, desc, _)) = orders.first() {
-        if !desc || strip_nested(ord_e).to_string() != strip_nested(&m.inner).to_string() {
+        // Preceding needs DESC, following needs ASC.
+        if *desc == following
+            || strip_nested(ord_e).to_string() != strip_nested(&m.inner).to_string()
+        {
             return None;
         }
     }
@@ -2881,11 +3135,14 @@ fn plan_scalar_limit1(
             outer_e.clone(),
         ));
     }
-    parts.push(binop(
-        m.outer.clone(),
-        if strict { B::Gt } else { B::GtEq },
-        compound(&alias, "__b"),
-    ));
+    let cmp = if strict { B::Gt } else { B::GtEq };
+    parts.push(if following {
+        // `right_ts >= left_ts` — executor following-ASOF form.
+        binop(compound(&alias, "__b"), cmp, m.outer.clone())
+    } else {
+        // `left_ts >= right_ts` — executor preceding-ASOF form.
+        binop(m.outer.clone(), cmp, compound(&alias, "__b"))
+    });
     parts.extend(info.outer_only.iter().cloned());
     let on = corr_and_of(parts).unwrap_or_else(|| bool_lit(true));
     let repl = compound(&alias, "__o");
@@ -4736,6 +4993,11 @@ fn try_field_planners(
             return Some((cand, out));
         }
         if let Some(out) = plan_scalar(&cand, sel, outer, pos) {
+            return Some((cand, out));
+        }
+        // Non-aggregate scalar without LIMIT: exactly one value or
+        // the PostgreSQL cardinality error (21000).
+        if let Some(out) = plan_scalar_cardinality(&cand, sel, outer, pos) {
             return Some((cand, out));
         }
     }

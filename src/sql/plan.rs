@@ -631,6 +631,14 @@ pub enum SourcePlan {
         window: Option<WindowJoinPlan>,
         /// `true` for `LT JOIN` (strictly earlier match).
         strict: bool,
+        /// `true` only for ASOF joins synthesized by correlated-
+        /// subquery decorrelation (they reach the planner with no
+        /// ts_syntax spec): only these may use a following
+        /// (`right_ts >= left_ts`) time comparison. Hand-written
+        /// `ASOF JOIN` keeps the documented preceding-only
+        /// semantics, so a following comparison there stays an
+        /// error exactly as before decorrelation existed.
+        allow_following_asof: bool,
     },
 }
 
@@ -8407,6 +8415,7 @@ fn plan_table_with_joins(
         }
         let mut tolerance_ns: Option<i64> = None;
         let mut strict = false;
+        let mut allow_following_asof = false;
         let mut window_spec: Option<super::ts_syntax::WindowJoinSpec> = None;
         let (join_type, constraint, match_ast) = match &join.join_operator {
             sast::JoinOperator::Join(c) | sast::JoinOperator::Inner(c) => {
@@ -8439,7 +8448,13 @@ fn plan_table_with_joins(
                     join_type = JoinType::Window;
                     window_spec = Some(spec);
                 }
-                None => {}
+                // No ts_syntax spec: this ASOF join was synthesized
+                // by decorrelation (hand-written ASOF/LT/WINDOW
+                // joins always register one), so it may use the
+                // executor's following lookup.
+                None => {
+                    allow_following_asof = true;
+                }
             }
         }
         if join_type == JoinType::Window
@@ -8584,6 +8599,7 @@ fn plan_table_with_joins(
             output: output.clone(),
             tolerance_ns,
             strict,
+            allow_following_asof,
             window: window_plan,
         };
         cols = output;
@@ -8673,6 +8689,7 @@ fn plan_from_clause(
             output: output.clone(),
             tolerance_ns: None,
             strict: false,
+            allow_following_asof: false,
             window: None,
         };
         cols = output;
@@ -14284,6 +14301,12 @@ impl<'a> ExprPlanner<'a> {
             "pg_is_in_recovery" => {
                 arity((0, 0))?;
                 SqlType::Bool
+            }
+            // Internal decorrelation helper (see tvf scalar
+            // cardinality planner); never user-called.
+            "pg_cardinality_error" => {
+                arity((0, 0))?;
+                SqlType::Null
             }
             "txid_current" | "pg_current_xact_id" => {
                 arity((0, 0))?;
