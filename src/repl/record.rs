@@ -111,6 +111,15 @@ pub const KIND_CREATE_VIEW: u8 = 27;
 /// Drop a view by name. Payload `[name]`. Same older-binary behaviour
 /// as `KIND_CREATE_VIEW`.
 pub const KIND_DROP_VIEW: u8 = 28;
+/// CREATE FUNCTION (kind 29, sql-udf): payload
+/// `[name][definition]` where `definition` is the canonical
+/// `CREATE OR REPLACE FUNCTION ...` statement text. Older
+/// binaries reject this kind as `CorruptLog` and fence cleanly.
+pub const KIND_CREATE_FUNCTION: u8 = 29;
+/// DROP FUNCTION (kind 30, sql-udf): payload `[name][signature]`
+/// where `signature` is the comma-joined declared argument type
+/// names of the one overload to remove.
+pub const KIND_DROP_FUNCTION: u8 = 30;
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -549,6 +558,23 @@ pub enum RecordKind {
     DropView {
         name: String,
     },
+    /// CREATE FUNCTION (kind 29, sql-udf): `definition` is the
+    /// canonical CREATE FUNCTION statement text. Applied by
+    /// storing it in the node's function registry and (disk)
+    /// `<root>/.functions/<name>__<signature>.sql`; calls inline
+    /// it at plan time. Older binaries reject kind 29 as
+    /// `CorruptLog` (fence).
+    CreateFunction {
+        name: String,
+        definition: String,
+    },
+    /// DROP FUNCTION (kind 30, sql-udf): remove the overload of
+    /// `name` whose argument types render as `signature`
+    /// (comma-joined type names, empty for zero arguments).
+    DropFunction {
+        name: String,
+        signature: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -597,6 +623,8 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::VacuumPartition { .. } => KIND_VACUUM_PARTITION,
         RecordKind::CreateView { .. } => KIND_CREATE_VIEW,
         RecordKind::DropView { .. } => KIND_DROP_VIEW,
+        RecordKind::CreateFunction { .. } => KIND_CREATE_FUNCTION,
+        RecordKind::DropFunction { .. } => KIND_DROP_FUNCTION,
     }
 }
 
@@ -1631,6 +1659,28 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             check_name(name)?;
             w_str(&mut out, name);
         }
+        RecordKind::CreateFunction { name, definition } => {
+            check_name(name)?;
+            if definition.is_empty() || definition.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "CreateFunction definition length {} out of range",
+                    definition.len()
+                )));
+            }
+            w_str(&mut out, name);
+            w_str(&mut out, definition);
+        }
+        RecordKind::DropFunction { name, signature } => {
+            check_name(name)?;
+            if signature.len() > 1024 {
+                return Err(corrupt(format!(
+                    "DropFunction signature length {} out of range",
+                    signature.len()
+                )));
+            }
+            w_str(&mut out, name);
+            w_str(&mut out, signature);
+        }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
@@ -2606,6 +2656,30 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             let name = r.string()?;
             check_name(&name)?;
             RecordKind::DropView { name }
+        }
+        KIND_CREATE_FUNCTION => {
+            let name = r.string()?;
+            check_name(&name)?;
+            let definition = r.string()?;
+            if definition.is_empty() || definition.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "CreateFunction definition length {} out of range",
+                    definition.len()
+                )));
+            }
+            RecordKind::CreateFunction { name, definition }
+        }
+        KIND_DROP_FUNCTION => {
+            let name = r.string()?;
+            check_name(&name)?;
+            let signature = r.string()?;
+            if signature.len() > 1024 {
+                return Err(corrupt(format!(
+                    "DropFunction signature length {} out of range",
+                    signature.len()
+                )));
+            }
+            RecordKind::DropFunction { name, signature }
         }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,

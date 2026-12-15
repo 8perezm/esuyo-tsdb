@@ -45,6 +45,7 @@ pub(crate) mod sequences;
 pub(crate) mod subscription;
 pub(crate) mod ts_syntax;
 pub(crate) mod tx;
+pub(crate) mod udf;
 pub mod value;
 
 pub use cancel::CancelToken;
@@ -221,6 +222,12 @@ pub struct Engine {
     /// persisted to `<root>/.views/<name>.sql` on disk engines and
     /// replicated via WAL kinds 27/28 (`repl::record`).
     views: RwLock<BTreeMap<String, String>>,
+    /// User-defined SQL functions (`CREATE FUNCTION`): normalized
+    /// name -> overloads (by argument types). Persisted to
+    /// `<root>/.functions/<name>__<signature>.sql` on disk engines
+    /// and replicated via WAL kinds 29/30 (`repl::record`); see
+    /// `super::udf`.
+    functions: RwLock<BTreeMap<String, Vec<udf::UserFunction>>>,
     backend: Backend,
     options: EngineOptions,
     /// Serializes leader log+apply per statement (and follower apply).
@@ -284,6 +291,7 @@ impl Engine {
         Engine {
             catalog: RwLock::new(BTreeMap::new()),
             views: RwLock::new(BTreeMap::new()),
+            functions: RwLock::new(BTreeMap::new()),
             backend: Backend::Mem {
                 symbols: Arc::new(MemSymbols::new()),
             },
@@ -329,6 +337,7 @@ impl Engine {
         let engine = Engine {
             catalog: RwLock::new(BTreeMap::new()),
             views: RwLock::new(BTreeMap::new()),
+            functions: RwLock::new(BTreeMap::new()),
             backend: Backend::Disk { db },
             options,
             repl_write_lock: parking_lot::Mutex::new(()),
@@ -351,6 +360,7 @@ impl Engine {
         engine.sequences.load()?;
         engine.discover_disk_tables()?;
         engine.load_views();
+        engine.load_functions();
         if let Some(state) = engine.replication() {
             // Register before replay: seal jobs scheduled during
             // replay must be able to checkpoint after a vacuum
@@ -763,6 +773,8 @@ impl Engine {
         // The root was replaced wholesale: views reload from the
         // incoming tree's `.views/` (registry cleared first).
         self.load_views();
+        // Same for user-defined functions (`.functions/`).
+        self.load_functions();
         Ok(())
     }
 

@@ -145,6 +145,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::DeleteChunk { .. }
         | RecordKind::DeleteAbort { .. }
         | RecordKind::DropView { .. }
+        | RecordKind::CreateFunction { .. }
+        | RecordKind::DropFunction { .. }
         | RecordKind::RaftMembership { .. } => {}
     }
 }
@@ -1086,6 +1088,24 @@ impl crate::Engine {
             }
             RecordKind::DropView { name } => {
                 self.remove_view(name);
+            }
+            RecordKind::CreateFunction { name, definition } => {
+                // Functions replicate as definition text (kind 29;
+                // older binaries refuse it as CorruptLog — see
+                // USER-GUIDE). Apply parses and stores it in the
+                // same registry + `.functions/` file a standalone
+                // CREATE FUNCTION writes.
+                let func = crate::sql::udf::UserFunction::parse_definition(definition)?;
+                if func.name != *name {
+                    return Err(Error::CorruptLog(format!(
+                        "CreateFunction name {name:?} does not match definition for {:?}",
+                        func.name
+                    )));
+                }
+                self.store_user_function(&func)?;
+            }
+            RecordKind::DropFunction { name, signature } => {
+                self.remove_user_function_by_signature_str(name, signature);
             }
             RecordKind::Append {
                 table,

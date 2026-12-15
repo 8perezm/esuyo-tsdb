@@ -752,6 +752,50 @@ view leaves the view defined but its queries failing until the
 table exists again. `DROP VIEW [IF EXISTS] name[, …]` removes
 definitions.
 
+**User-defined functions.** `CREATE [OR REPLACE] FUNCTION name(args)
+RETURNS type LANGUAGE sql [STRICT] AS $$ body $$` defines a
+PostgreSQL-style SQL function. Scalar bodies are a single
+expression or `SELECT <expr>` (no `FROM`, no subqueries, no DML)
+and are **inlined at plan time**: arguments may be named
+(`f(x := 1)`, `f(x => 1)`), positional (`$1`), or omitted when a
+`DEFAULT` exists; calls work in `WHERE`, `GROUP BY`, `ORDER BY`,
+aggregate/window arguments, `INSERT`/`UPDATE`/`DELETE`, and the
+extended protocol (`prepare` reports the declared return type).
+Functions are **not** `STRICT` by default (PostgreSQL's
+called-on-null-input default); `STRICT` (or `RETURNS NULL ON NULL
+INPUT`) returns `NULL` without evaluating the body when any
+argument is `NULL`. Arguments and results are cast to the declared
+types. Overloading by argument types is supported; a call that
+matches several overloads equally well (e.g. an untyped `NULL`) is
+refused as ambiguous rather than guessed. Expansion is
+depth-capped (16), so recursive definitions fail with a clear
+error; defining a function whose name collides with a built-in
+aggregate is refused.
+
+Table functions — `RETURNS TABLE(col type, …)` or `RETURNS SETOF
+type` with a `SELECT` body — are called in `FROM`
+(`FROM big_deals(25)`) and expanded like views. Their arguments
+must be constants (named notation and defaults work); parameters
+are substituted into the body query by name or `$n`.
+
+Definitions persist per overload in
+`<root>/.functions/{name}__{signature}.sql`, travel with
+snapshots, and replicate as WAL kinds 29/30 (manual and Raft) —
+**older binaries refuse them as `CorruptLog`**, same upgrade rule
+as views. `DROP FUNCTION [IF EXISTS] name[(types)]` removes one
+overload (the bare name works only when the overload is unique);
+dropping a function that a view — or another function body —
+mentions is refused (`2BP01`), with or without `CASCADE`: drop the
+dependent first. `CREATE (OR REPLACE) FUNCTION` validates the
+body at CREATE (PostgreSQL `check_function_bodies` behaviour),
+including the return-type cast; `OR REPLACE` cannot change an
+existing overload's return type — drop and re-create instead.
+User functions appear in the `pg_proc` virtual catalog (so psql
+`\df` lists them); there are no `information_schema.routines`
+rows and no per-function privileges beyond the server's existing
+access model yet. Subqueries, aggregates and window functions
+inside scalar bodies, and any DML inside any body, are refused.
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over

@@ -811,6 +811,8 @@ pub fn execute_plan<'a>(
                 | LogicalPlan::Truncate { .. }
                 | LogicalPlan::CreateView { .. }
                 | LogicalPlan::DropView { .. }
+                | LogicalPlan::CreateFunction { .. }
+                | LogicalPlan::DropFunction { .. }
                 | LogicalPlan::UpdateFrom { .. }
                 | LogicalPlan::DeleteUsing { .. }
                 | LogicalPlan::Drop { .. }
@@ -909,6 +911,14 @@ pub fn execute_plan<'a>(
         LogicalPlan::DropView { names, if_exists } => {
             execute_drop_view(engine, names, *if_exists, stats.cancel_token())
         }
+        LogicalPlan::CreateFunction { func, or_replace } => {
+            execute_create_function(engine, func, *or_replace, stats.cancel_token())
+        }
+        LogicalPlan::DropFunction {
+            targets,
+            if_exists,
+            cascade,
+        } => execute_drop_function(engine, targets, *if_exists, *cascade, stats.cancel_token()),
         LogicalPlan::UpdateFrom {
             table,
             source_table,
@@ -7645,6 +7655,172 @@ fn execute_drop_view(
     }
     Ok(QueryResult::Command {
         tag: "DROP VIEW".to_string(),
+        rows_affected: 0,
+    })
+}
+
+/// CREATE FUNCTION execution: standalone stores the definition
+/// locally; replicated nodes propose one `CreateFunction` record
+/// (kind 29 — older binaries refuse it as `CorruptLog`, see
+/// USER-GUIDE) and apply stores it on every node. Mirrors
+/// [`execute_create_view`].
+fn execute_create_function(
+    engine: &crate::Engine,
+    func: &super::udf::UserFunction,
+    or_replace: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    if let Some(existing) = engine.user_function_by_signature(&func.name, &func.arg_types()) {
+        if !or_replace {
+            return Err(Error::TableExists(format!(
+                "function {} already exists",
+                func.signature()
+            )));
+        }
+        if existing.ret != func.ret {
+            return Err(Error::TypeError(format!(
+                "cannot change return type of existing function {}",
+                existing.signature()
+            )));
+        }
+    }
+    if repl_wal_ready(engine)? {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let record = crate::repl::RecordKind::CreateFunction {
+            name: func.name.clone(),
+            definition: func.definition_sql.clone(),
+        };
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_token(cancel)?;
+            rt.propose_blocking(vec![record])?;
+            return Ok(QueryResult::Command {
+                tag: "CREATE FUNCTION".to_string(),
+                rows_affected: 0,
+            });
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        engine.wait_ack_mode(rec.seq)?;
+    } else {
+        engine.store_user_function(func)?;
+    }
+    Ok(QueryResult::Command {
+        tag: "CREATE FUNCTION".to_string(),
+        rows_affected: 0,
+    })
+}
+
+/// DROP FUNCTION execution (see [`execute_create_function`] for
+/// the replication shape). Targets are resolved to concrete
+/// overloads first (a signature-less target resolves only when
+/// the overload is unique, as in PostgreSQL) and *all*
+/// existence/dependency checks run before anything is dropped:
+/// dropping a function a view (or another function body)
+/// mentions is refused, with or without CASCADE.
+fn execute_drop_function(
+    engine: &crate::Engine,
+    targets: &[(String, Option<Vec<SqlType>>)],
+    if_exists: bool,
+    cascade: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let mut resolved: Vec<super::udf::UserFunction> = Vec::new();
+    for (name, arg_types) in targets {
+        match arg_types {
+            Some(tys) => match engine.user_function_by_signature(name, tys) {
+                Some(f) => resolved.push(f),
+                None => {
+                    if !if_exists {
+                        let sig_types: Vec<String> =
+                            tys.iter().map(|t| super::udf::sql_type_name(*t)).collect();
+                        return Err(Error::UndefinedFunction(format!(
+                            "function {name}({}) does not exist",
+                            sig_types.join(", ")
+                        )));
+                    }
+                }
+            },
+            None => {
+                let overloads = engine.user_functions_named(name);
+                match overloads.len() {
+                    0 => {
+                        if !if_exists {
+                            return Err(Error::UndefinedFunction(format!(
+                                "function {name} does not exist"
+                            )));
+                        }
+                    }
+                    1 => resolved.push(overloads.into_iter().next().expect("len 1")),
+                    _ => {
+                        return Err(Error::TypeError(format!(
+                            "function {name} is not unique (specify the argument types to drop \
+                             one overload, or drop each overload by signature)"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    for func in &resolved {
+        if let Some(dep) = engine.function_dependent(&func.name, &func.signature()) {
+            let cascade_note = if cascade {
+                " (CASCADE cannot drop dependents automatically; drop the dependent first)"
+            } else {
+                " (hint: drop the dependent object first)"
+            };
+            return Err(Error::DependentColumn(format!(
+                "cannot drop function {} because {dep} depends on it{cascade_note}",
+                func.signature()
+            )));
+        }
+    }
+    if repl_wal_ready(engine)? && !resolved.is_empty() {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let records: Vec<crate::repl::RecordKind> = resolved
+            .iter()
+            .map(|f| crate::repl::RecordKind::DropFunction {
+                name: f.name.clone(),
+                signature: f.signature_types(),
+            })
+            .collect();
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_token(cancel)?;
+            rt.propose_blocking(records)?;
+            return Ok(QueryResult::Command {
+                tag: "DROP FUNCTION".to_string(),
+                rows_affected: 0,
+            });
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
+        engine.wait_ack_mode(rec.seq)?;
+    } else {
+        for func in &resolved {
+            engine.remove_user_function(&func.name, &func.arg_types());
+        }
+    }
+    Ok(QueryResult::Command {
+        tag: "DROP FUNCTION".to_string(),
         rows_affected: 0,
     })
 }

@@ -5889,7 +5889,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("proconfig", ColumnType::Symbol),
             col("proacl", ColumnType::Symbol),
         ],
-        Vec::new(),
+        // sql-udf hook: user-defined functions appear as pg_proc
+        // rows (builtins stay unenumerated, as before) so psql
+        // `\df` lists them.
+        super::udf::pg_proc_rows(engine),
     ));
     defs.push((
         "pg_index".into(),
