@@ -1774,7 +1774,7 @@ fn interval_unit_ns(unit: &str) -> Option<i128> {
 /// Accepts the forms clients actually send (`'60 seconds'`, `'1 day'`,
 /// `'10m'`, `'1h30m'`, `'01:30:00'`, fractional values, per-field signs).
 /// Month/year units return `None` (left unsupported).
-fn parse_interval_ns(text: &str) -> Option<i64> {
+pub(crate) fn parse_interval_ns(text: &str) -> Option<i64> {
     let lowered = text.trim().to_ascii_lowercase();
     if lowered.is_empty() {
         return None;

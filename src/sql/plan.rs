@@ -591,6 +591,24 @@ pub enum WindowFunc {
     /// `ema(x, n)` — span-`n` exponential moving average over the whole
     /// partition prefix. `offset` carries `n`; alpha is `2/(n+1)`.
     Ema,
+    /// `percent_rank()` — `(rank-1)/(partition_rows-1)` (0 for a
+    /// single-row partition), peer-aware. Result type `double`.
+    PercentRank,
+    /// `cume_dist()` — rows preceding or peer / partition rows. Result
+    /// type `double`.
+    CumeDist,
+    /// `ntile(n)` — bucket number 1..=n, as equal as possible. `offset`
+    /// carries `n`. Result type `integer` (PostgreSQL).
+    Ntile,
+    /// `nth_value(x, n)` — the `n`-th (1-based) value in the frame
+    /// counting from the frame's first row. `offset` carries `n`.
+    NthValue,
+    /// `prds(x)` — running (cumulative) product within the partition.
+    Prds,
+    /// `differ(x)` — `true` where `x` differs from the previous row in
+    /// the partition (`IS DISTINCT FROM` semantics), `true` for the
+    /// first row. Result type `boolean`.
+    Differ,
 }
 
 /// One frame bound (`ROWS` offsets or default `RANGE` peers).
@@ -606,6 +624,15 @@ pub enum FrameBound {
     Following(u64),
     /// `UNBOUNDED FOLLOWING`
     UnboundedFollowing,
+    /// RANGE `<offset> PRECEDING` (only with a frame whose units are
+    /// RANGE). The stored `i64` is the offset in the ORDER BY key's
+    /// units: nanoseconds for a timestamp key (an `INTERVAL` bound),
+    /// the integer value itself for an integer key, and — for a
+    /// float key — the `f64` offset's bits (`f64::to_bits` as `i64`),
+    /// decoded by the executor; the planner encodes per key type.
+    RangePreceding(i64),
+    /// RANGE `<offset> FOLLOWING`; encoding as [`FrameBound::RangePreceding`].
+    RangeFollowing(i64),
 }
 
 /// An explicit window frame (only `ROWS` offsets and the
@@ -2951,6 +2978,7 @@ fn validate_alter_using(
         aggregates: &mut aggregates,
         windows: &mut windows,
         allow_window: false,
+        named_windows: &[],
     };
     let planned = planner.plan(ast, false)?;
     reject_nonconstant_expr(&planned, true, "USING")?;
@@ -3258,6 +3286,7 @@ fn plan_returning_items(
                     aggregates: &mut aggregates,
                     windows: &mut windows,
                     allow_window: false,
+                    named_windows: &[],
                 };
                 let planned = planner.plan(ast, false)?;
                 let name = default_output_name(ast, &planned);
@@ -3277,6 +3306,7 @@ fn plan_returning_items(
                     aggregates: &mut aggregates,
                     windows: &mut windows,
                     allow_window: false,
+                    named_windows: &[],
                 };
                 let planned = planner.plan(expr, false)?;
                 projection.push(ProjectionItem {
@@ -3501,6 +3531,7 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                named_windows: &[],
             };
             let planned = planner.plan(ast, false)?;
             match planned.ty() {
@@ -3703,6 +3734,7 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                named_windows: &[],
             };
             let planned = planner.plan(&assignment.value, false)?;
             if !aggregates.is_empty() || !windows.is_empty() {
@@ -3732,6 +3764,7 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                named_windows: &[],
             };
             let planned = planner.plan(ast, false)?;
             if !aggregates.is_empty() || !windows.is_empty() {
@@ -3814,6 +3847,7 @@ fn plan_value_expr(engine: &crate::Engine, ast: &AstExpr, ctx: &PlanCtx) -> Resu
         aggregates: &mut aggregates,
         windows: &mut windows,
         allow_window: false,
+        named_windows: &[],
     };
     planner.plan(ast, false)
 }
@@ -4081,6 +4115,7 @@ fn apply_outer_order_limit(
                     &mut plan.windows,
                     true,
                     order_by,
+                    &[],
                 )?;
                 plan.is_aggregate = plan.is_aggregate
                     || plan
@@ -4145,6 +4180,7 @@ fn apply_outer_order_limit(
                     &mut dummy_windows,
                     false,
                     order_by,
+                    &[],
                 )?;
                 if !dummy_aggs.is_empty() || !dummy_windows.is_empty() {
                     return unsupported("aggregate/window functions in UNION ORDER BY");
@@ -4485,6 +4521,7 @@ fn plan_window_time(
             aggregates: &mut dummy_aggs,
             windows: &mut dummy_windows,
             allow_window: false,
+            named_windows: &[],
         };
         let planned = planner.plan(&ast, false)?;
         match planned.ty() {
@@ -4824,6 +4861,7 @@ fn plan_table_with_joins(
                     aggregates: &mut dummy_aggs,
                     windows: &mut dummy_windows,
                     allow_window: false,
+                    named_windows: &[],
                 };
                 let planned = planner.plan(expr_ast, false)?;
                 match planned.ty() {
@@ -5041,8 +5079,17 @@ fn plan_select_inner(
     if select.qualify.is_some() {
         return unsupported("QUALIFY");
     }
-    if !select.named_window.is_empty() {
-        return unsupported("named WINDOW definitions");
+    {
+        let mut seen: Vec<String> = Vec::with_capacity(select.named_window.len());
+        for def in &select.named_window {
+            let name = norm_ident(&def.0);
+            if seen.contains(&name) {
+                return type_error(format!(
+                    "multiple definitions of window name {name:?} (WINDOW clause)"
+                ));
+            }
+            seen.push(name);
+        }
     }
     if select.select_modifiers.is_some() {
         return unsupported("SELECT modifiers");
@@ -5127,6 +5174,7 @@ fn plan_select_inner(
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                named_windows: &[],
             };
             let planned = planner.plan(ast, false)?;
             match planned.ty() {
@@ -5174,6 +5222,7 @@ fn plan_select_inner(
                     aggregates: &mut aggregates,
                     windows: &mut windows,
                     allow_window: true,
+                    named_windows: &select.named_window,
                 };
                 let planned = planner.plan(ast, true)?;
                 let name = default_output_name(ast, &planned);
@@ -5193,6 +5242,7 @@ fn plan_select_inner(
                     aggregates: &mut aggregates,
                     windows: &mut windows,
                     allow_window: true,
+                    named_windows: &select.named_window,
                 };
                 let planned = planner.plan(expr, true)?;
                 projection.push(ProjectionItem {
@@ -5246,6 +5296,7 @@ fn plan_select_inner(
                     &mut windows,
                     false,
                     false,
+                    &select.named_window,
                 )?);
             }
             planned_group
@@ -5266,6 +5317,7 @@ fn plan_select_inner(
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                named_windows: &[],
             };
             let planned = planner.plan(ast, true)?;
             match planned.ty() {
@@ -5344,6 +5396,7 @@ fn plan_select_inner(
             &mut windows,
             true,
             order_by,
+            &select.named_window,
         )?,
         None => Vec::new(),
     };
@@ -5675,18 +5728,251 @@ fn parse_frame_bound_ast(bound: &sast::WindowFrameBound) -> Result<FrameBound> {
     })
 }
 
-/// Parse an explicit `OVER` frame. Only `ROWS` offsets and the
-/// UNBOUNDED/CURRENT ROW `RANGE` forms are supported.
-fn parse_window_frame(f: &sast::WindowFrame) -> Result<WindowFrame> {
+/// A constant numeric literal (through `Nested` layers and a unary
+/// sign), if any, as `f64`.
+fn const_f64_literal(ast: &AstExpr) -> Option<f64> {
+    match ast {
+        AstExpr::Nested(inner) => const_f64_literal(inner),
+        AstExpr::UnaryOp {
+            op: sast::UnaryOperator::Minus,
+            expr,
+        } => const_f64_literal(expr).map(|v| -v),
+        AstExpr::UnaryOp {
+            op: sast::UnaryOperator::Plus,
+            expr,
+        } => const_f64_literal(expr),
+        AstExpr::Value(v) => match &**v {
+            sast::Value::Number(text, _) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Nanoseconds for an `INTERVAL '<n>' <unit>` frame bound (through
+/// `Nested` layers). `Ok(None)` = not an interval literal at all;
+/// calendar units (year/month/...) and `TO` ranges are refused rather
+/// than approximated, because their length depends on the current
+/// row's timestamp.
+fn window_range_interval_ns(ast: &AstExpr) -> Result<Option<i64>> {
+    match ast {
+        AstExpr::Nested(inner) => window_range_interval_ns(inner),
+        AstExpr::Interval(iv) => {
+            if iv.last_field.is_some() {
+                return unsupported(
+                    "RANGE frame interval with a TO field (e.g. INTERVAL '1:30' MINUTE TO SECOND)",
+                );
+            }
+            let lead = match &iv.leading_field {
+                None => {
+                    // A bare string literal inside INTERVAL '' that the
+                    // shared parser rejects (month/year units) yields
+                    // None here and is refused by the caller.
+                    return Ok(super::pg_compat::interval_literal_ns(ast));
+                }
+                Some(lead) => lead.clone(),
+            };
+            let unit_ns: i128 = match lead {
+                sast::DateTimeField::Week(_) | sast::DateTimeField::Weeks => {
+                    7 * 86_400 * 1_000_000_000i128
+                }
+                sast::DateTimeField::Day | sast::DateTimeField::Days => 86_400 * 1_000_000_000i128,
+                sast::DateTimeField::Hour | sast::DateTimeField::Hours => 3_600 * 1_000_000_000i128,
+                sast::DateTimeField::Minute | sast::DateTimeField::Minutes => {
+                    60 * 1_000_000_000i128
+                }
+                sast::DateTimeField::Second | sast::DateTimeField::Seconds => 1_000_000_000i128,
+                sast::DateTimeField::Millisecond | sast::DateTimeField::Milliseconds => {
+                    1_000_000i128
+                }
+                sast::DateTimeField::Microsecond | sast::DateTimeField::Microseconds => 1_000i128,
+                sast::DateTimeField::Nanosecond | sast::DateTimeField::Nanoseconds => 1i128,
+                sast::DateTimeField::Year
+                | sast::DateTimeField::Years
+                | sast::DateTimeField::Month
+                | sast::DateTimeField::Months
+                | sast::DateTimeField::Quarter
+                | sast::DateTimeField::Century
+                | sast::DateTimeField::Decade
+                | sast::DateTimeField::Millenium
+                | sast::DateTimeField::Millennium => {
+                    return unsupported(
+                        "RANGE frame interval with a calendar unit (year/month); its length varies by row (use days or smaller)",
+                    );
+                }
+                other => {
+                    return unsupported(format!(
+                        "RANGE frame interval unit {other} (supported: week/day/hour/minute/second/ms/us/ns)"
+                    ));
+                }
+            };
+            let text = match iv.value.as_ref() {
+                AstExpr::Value(v) => match &**v {
+                    sast::Value::SingleQuotedString(s) => s.clone(),
+                    sast::Value::Number(s, _) => s.clone(),
+                    _ => {
+                        return Ok(None);
+                    }
+                },
+                AstExpr::Nested(inner) => match inner.as_ref() {
+                    AstExpr::Value(v) => match &**v {
+                        sast::Value::SingleQuotedString(s) => s.clone(),
+                        sast::Value::Number(s, _) => s.clone(),
+                        _ => return Ok(None),
+                    },
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            };
+            let n: f64 = match text.trim().parse() {
+                Ok(n) => n,
+                Err(_) => return Ok(None),
+            };
+            let total = (n * unit_ns as f64).round();
+            if !total.is_finite() || total.abs() > i64::MAX as f64 {
+                return type_error("RANGE frame interval is too large");
+            }
+            Ok(Some(total as i64))
+        }
+        AstExpr::Value(v) => match &**v {
+            // An untyped string literal coerces to `interval` in
+            // PostgreSQL frame bounds (`RANGE BETWEEN '1 minute' ...`
+            // is not valid PG, but `'1 minute'::interval` reaches the
+            // interval arm below; a plain literal is accepted here
+            // only when it parses as a fixed-length interval).
+            sast::Value::SingleQuotedString(s) => Ok(super::pg_compat::parse_interval_ns(s)),
+            _ => Ok(None),
+        },
+        _ => Ok(super::pg_compat::interval_literal_ns(ast)),
+    }
+}
+
+/// The stored offset for one RANGE `<offset> PRECEDING/FOLLOWING`
+/// bound expression, encoded per ORDER BY key type (the planner is
+/// the only place that knows the key type; see [`FrameBound`]).
+fn range_offset_value(ast: &AstExpr, order_ty: SqlType) -> Result<i64> {
+    match order_ty {
+        SqlType::Timestamp => {
+            let ns = match window_range_interval_ns(ast)? {
+                Some(ns) => ns,
+                None => {
+                    let shown = ast.to_string().to_ascii_lowercase();
+                    if shown.contains("month")
+                        || shown.contains("year")
+                        || shown.contains("quarter")
+                        || shown.contains("century")
+                        || shown.contains("decade")
+                        || shown.contains("millenn")
+                    {
+                        return unsupported(
+                            "RANGE frame interval with a calendar unit (year/month); its length varies by row (use days or smaller)",
+                        );
+                    }
+                    return type_error(
+                        "RANGE over a timestamp ORDER BY requires an interval offset \
+                         (e.g. RANGE BETWEEN INTERVAL '1 minute' PRECEDING AND CURRENT ROW)",
+                    );
+                }
+            };
+            if ns < 0 {
+                return type_error("window frame RANGE offset must not be negative");
+            }
+            Ok(ns)
+        }
+        SqlType::Short | SqlType::Int | SqlType::Long => {
+            if super::pg_compat::interval_literal_ns(ast).is_some()
+                || matches!(ast, AstExpr::Interval(_))
+            {
+                return type_error(
+                    "RANGE over an integer ORDER BY requires an integer offset, not an interval",
+                );
+            }
+            let v = const_u64_literal(ast).ok_or_else(|| {
+                Error::TypeError(
+                    "RANGE over an integer ORDER BY requires a non-negative integer constant offset"
+                        .to_string(),
+                )
+            })?;
+            Ok(v.min(1 << 62) as i64)
+        }
+        SqlType::Float | SqlType::Real => {
+            if super::pg_compat::interval_literal_ns(ast).is_some()
+                || matches!(ast, AstExpr::Interval(_))
+            {
+                return type_error(
+                    "RANGE over a float ORDER BY requires a numeric offset, not an interval",
+                );
+            }
+            let v = const_f64_literal(ast).ok_or_else(|| {
+                Error::TypeError(
+                    "RANGE over a float ORDER BY requires a numeric constant offset".to_string(),
+                )
+            })?;
+            if !v.is_finite() || v < 0.0 {
+                return type_error("window frame RANGE offset must be finite and non-negative");
+            }
+            Ok(v.to_bits() as i64)
+        }
+        other => unsupported(format!(
+            "RANGE frames with offsets over a {other} ORDER BY \
+             (only timestamp (interval), integer and float ORDER BY keys are supported)"
+        )),
+    }
+}
+
+fn parse_range_bound_ast(bound: &sast::WindowFrameBound, order_ty: SqlType) -> Result<FrameBound> {
+    Ok(match bound {
+        sast::WindowFrameBound::CurrentRow => FrameBound::CurrentRow,
+        sast::WindowFrameBound::Preceding(None) => FrameBound::UnboundedPreceding,
+        sast::WindowFrameBound::Preceding(Some(e)) => {
+            FrameBound::RangePreceding(range_offset_value(e, order_ty)?)
+        }
+        sast::WindowFrameBound::Following(None) => FrameBound::UnboundedFollowing,
+        sast::WindowFrameBound::Following(Some(e)) => {
+            FrameBound::RangeFollowing(range_offset_value(e, order_ty)?)
+        }
+    })
+}
+
+/// Parse an explicit `OVER` frame. `ROWS` offsets, the
+/// UNBOUNDED/CURRENT ROW `RANGE` forms, and `RANGE` offset bounds
+/// (PostgreSQL rules: exactly one ORDER BY key; an interval offset
+/// for a timestamp key, a matching numeric offset for an
+/// integer/float key) are supported.
+fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<WindowFrame> {
     let rows = match f.units {
         sast::WindowFrameUnits::Rows => true,
         sast::WindowFrameUnits::Range => false,
         other => return unsupported(format!("window frame units {other} (only ROWS/RANGE)")),
     };
-    let start = parse_frame_bound_ast(&f.start_bound)?;
-    let end = match &f.end_bound {
-        None => FrameBound::CurrentRow,
-        Some(b) => parse_frame_bound_ast(b)?,
+    let has_range_offset = |b: &sast::WindowFrameBound| {
+        matches!(
+            b,
+            sast::WindowFrameBound::Preceding(Some(_)) | sast::WindowFrameBound::Following(Some(_))
+        )
+    };
+    let (start, end) = if !rows
+        && (has_range_offset(&f.start_bound) || f.end_bound.as_ref().is_some_and(has_range_offset))
+    {
+        if order_tys.len() != 1 {
+            return type_error(
+                "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression",
+            );
+        }
+        let order_ty = order_tys[0];
+        let start = parse_range_bound_ast(&f.start_bound, order_ty)?;
+        let end = match &f.end_bound {
+            None => FrameBound::CurrentRow,
+            Some(b) => parse_range_bound_ast(b, order_ty)?,
+        };
+        (start, end)
+    } else {
+        let start = parse_frame_bound_ast(&f.start_bound)?;
+        let end = match &f.end_bound {
+            None => FrameBound::CurrentRow,
+            Some(b) => parse_frame_bound_ast(b)?,
+        };
+        (start, end)
     };
     if matches!(start, FrameBound::UnboundedFollowing) {
         return type_error("window frame cannot start with UNBOUNDED FOLLOWING");
@@ -5698,7 +5984,7 @@ fn parse_window_frame(f: &sast::WindowFrame) -> Result<WindowFrame> {
         for b in [start, end] {
             if matches!(b, FrameBound::Preceding(_) | FrameBound::Following(_)) {
                 return unsupported(
-                    "RANGE frames with PRECEDING/FOLLOWING offsets (only UNBOUNDED/CURRENT ROW RANGE frames are supported)",
+                    "RANGE frames with row-count offsets (use ROWS for row offsets, or an interval/numeric offset for RANGE)",
                 );
             }
         }
@@ -5742,6 +6028,7 @@ fn plan_group_or_order_expr(
     windows: &mut Vec<WindowDef>,
     allow_window: bool,
     allow_agg: bool,
+    named_windows: &[sast::NamedWindowDefinition],
 ) -> Result<Expr> {
     if let Some(ordinal) = ordinal_of(ast) {
         return match projection.get(ordinal - 1) {
@@ -5762,6 +6049,7 @@ fn plan_group_or_order_expr(
         aggregates,
         windows,
         allow_window,
+        named_windows,
     };
     planner.plan(ast, allow_agg)
 }
@@ -5777,6 +6065,7 @@ fn plan_order_by_with(
     windows: &mut Vec<WindowDef>,
     allow_window: bool,
     order_by: &sast::OrderBy,
+    named_windows: &[sast::NamedWindowDefinition],
 ) -> Result<Vec<OrderItem>> {
     if order_by.interpolate.is_some() {
         return unsupported("ORDER BY ... INTERPOLATE");
@@ -5806,6 +6095,7 @@ fn plan_order_by_with(
             windows,
             allow_window,
             true,
+            named_windows,
         )?;
         planned.push(OrderItem {
             expr,
@@ -5987,6 +6277,10 @@ struct ExprPlanner<'a> {
     /// Whether `OVER (...)` functions may be planned here (SELECT list
     /// and ORDER BY only; never WHERE/GROUP BY/HAVING/ON).
     allow_window: bool,
+    /// `WINDOW name AS (...)` definitions of the owning SELECT (empty
+    /// outside a SELECT projection/ORDER BY). Named-window references
+    /// (`OVER name`, `OVER (name ...)`) resolve against this list.
+    named_windows: &'a [sast::NamedWindowDefinition],
     /// Current expression nesting depth (Finding 8); flat AND/OR
     /// chains do not accumulate depth (see `plan_and_or`).
     depth: usize,
@@ -7784,6 +8078,89 @@ impl<'a> ExprPlanner<'a> {
         Expr::Window { id, ty }
     }
 
+    /// Resolve `OVER name` / `OVER (name ...)` / chained named windows
+    /// against the owning SELECT's `WINDOW` definitions, following
+    /// PostgreSQL's merge rules: a referencing window may add a
+    /// PARTITION BY / ORDER BY / frame only when the referenced window
+    /// does not already specify that clause (overriding one is an
+    /// error, never a silent replacement). Circular definitions and
+    /// unknown names are errors.
+    fn resolve_window_spec(&self, spec: &sast::WindowSpec) -> Result<sast::WindowSpec> {
+        self.resolve_window_spec_inner(spec, &mut Vec::new())
+    }
+
+    fn resolve_window_spec_inner(
+        &self,
+        spec: &sast::WindowSpec,
+        seen: &mut Vec<String>,
+    ) -> Result<sast::WindowSpec> {
+        let Some(name_ident) = &spec.window_name else {
+            return Ok(spec.clone());
+        };
+        let name = norm_ident(name_ident);
+        if seen.contains(&name) {
+            return type_error(format!(
+                "circular window definition involving window {name:?} (WINDOW clause)"
+            ));
+        }
+        let def = self
+            .named_windows
+            .iter()
+            .find(|d| norm_ident(&d.0) == name)
+            .ok_or_else(|| {
+                Error::TypeError(format!(
+                    "window {name:?} does not exist (no WINDOW definition with that name)"
+                ))
+            })?;
+        seen.push(name.clone());
+        let base_raw = match &def.1 {
+            sast::NamedWindowExpr::NamedWindow(id) => sast::WindowSpec {
+                window_name: Some(id.clone()),
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                window_frame: None,
+            },
+            sast::NamedWindowExpr::WindowSpec(s) => s.clone(),
+        };
+        let base = self.resolve_window_spec_inner(&base_raw, seen)?;
+        let partition_by = if !spec.partition_by.is_empty() {
+            if !base.partition_by.is_empty() {
+                return type_error(format!(
+                    "cannot override PARTITION BY clause of window {name:?} (WINDOW clause)"
+                ));
+            }
+            spec.partition_by.clone()
+        } else {
+            base.partition_by
+        };
+        let order_by = if !spec.order_by.is_empty() {
+            if !base.order_by.is_empty() {
+                return type_error(format!(
+                    "cannot override ORDER BY clause of window {name:?} (WINDOW clause)"
+                ));
+            }
+            spec.order_by.clone()
+        } else {
+            base.order_by
+        };
+        let window_frame = if spec.window_frame.is_some() {
+            if base.window_frame.is_some() {
+                return type_error(format!(
+                    "cannot override frame clause of window {name:?} (WINDOW clause)"
+                ));
+            }
+            spec.window_frame.clone()
+        } else {
+            base.window_frame
+        };
+        Ok(sast::WindowSpec {
+            window_name: None,
+            partition_by,
+            order_by,
+            window_frame,
+        })
+    }
+
     fn plan_window(
         &mut self,
         name: &str,
@@ -7791,18 +8168,21 @@ impl<'a> ExprPlanner<'a> {
         distinct: bool,
         over: &sast::WindowType,
     ) -> Result<Expr> {
-        let spec = match over {
-            sast::WindowType::WindowSpec(spec) => spec,
-            other => return unsupported(format!("window specification {other}")),
+        let raw_spec = match over {
+            sast::WindowType::WindowSpec(spec) => spec.clone(),
+            sast::WindowType::NamedWindow(id) => sast::WindowSpec {
+                window_name: Some(id.clone()),
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                window_frame: None,
+            },
         };
-        if spec.window_name.is_some() {
-            return unsupported("named windows (OVER name / WINDOW clause)");
-        }
+        let spec = self.resolve_window_spec(&raw_spec)?;
         // Arguments, partition/order keys and defaults may not contain
         // aggregates or nested windows.
         let saved_allow_window = self.allow_window;
         self.allow_window = false;
-        let planned = self.plan_window_inner(name, arg_asts, distinct, spec);
+        let planned = self.plan_window_inner(name, arg_asts, distinct, &spec);
         self.allow_window = saved_allow_window;
         planned
     }
@@ -7838,7 +8218,10 @@ impl<'a> ExprPlanner<'a> {
         }
         let frame = match &spec.window_frame {
             None => None,
-            Some(f) => Some(parse_window_frame(f)?),
+            Some(f) => {
+                let order_tys: Vec<SqlType> = order_by.iter().map(|o| o.expr.ty()).collect();
+                Some(parse_window_frame(f, &order_tys)?)
+            }
         };
 
         let arg_expr = |planner: &mut Self, idx: usize| -> Result<Expr> {
@@ -7877,6 +8260,84 @@ impl<'a> ExprPlanner<'a> {
                     return type_error("dense_rank() takes no arguments");
                 }
                 (WindowFunc::DenseRank, None, false, 0, None, SqlType::Long)
+            }
+            "percent_rank" => {
+                if !arg_asts.is_empty() {
+                    return type_error("percent_rank() takes no arguments");
+                }
+                if distinct {
+                    return unsupported("DISTINCT in percent_rank");
+                }
+                (
+                    WindowFunc::PercentRank,
+                    None,
+                    false,
+                    0,
+                    None,
+                    SqlType::Float,
+                )
+            }
+            "cume_dist" => {
+                if !arg_asts.is_empty() {
+                    return type_error("cume_dist() takes no arguments");
+                }
+                if distinct {
+                    return unsupported("DISTINCT in cume_dist");
+                }
+                (WindowFunc::CumeDist, None, false, 0, None, SqlType::Float)
+            }
+            "ntile" => {
+                if distinct {
+                    return unsupported("DISTINCT in ntile");
+                }
+                if arg_asts.len() != 1 {
+                    return type_error("ntile expects exactly one argument");
+                }
+                let n = match arg_asts.first() {
+                    Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))) => {
+                        const_u64_literal(e).ok_or_else(|| {
+                            Error::TypeError(
+                                "ntile argument must be a positive integer constant".into(),
+                            )
+                        })?
+                    }
+                    _ => {
+                        return type_error("ntile argument must be a positive integer constant");
+                    }
+                };
+                if n == 0 {
+                    return type_error("ntile argument must be greater than zero");
+                }
+                // PostgreSQL `ntile` returns `integer`.
+                (WindowFunc::Ntile, None, false, n, None, SqlType::Int)
+            }
+            "nth_value" => {
+                if distinct {
+                    return unsupported("DISTINCT in nth_value");
+                }
+                if arg_asts.len() != 2 {
+                    return type_error("nth_value expects exactly two arguments");
+                }
+                let a = arg_expr(self, 0)?;
+                let n = match arg_asts.get(1) {
+                    Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))) => {
+                        const_u64_literal(e).ok_or_else(|| {
+                            Error::TypeError(
+                                "nth_value argument must be a positive integer constant".into(),
+                            )
+                        })?
+                    }
+                    _ => {
+                        return type_error(
+                            "nth_value argument must be a positive integer constant",
+                        );
+                    }
+                };
+                if n == 0 {
+                    return type_error("nth_value argument must be greater than zero");
+                }
+                let ty = a.ty();
+                (WindowFunc::NthValue, Some(a), false, n, None, ty)
             }
             "lag" | "lead" => {
                 if arg_asts.is_empty() || arg_asts.len() > 3 {
@@ -7932,7 +8393,7 @@ impl<'a> ExprPlanner<'a> {
                 let ty = a.ty();
                 (WindowFunc::LastValue, Some(a), false, 0, None, ty)
             }
-            "mavg" | "msum" | "mmin" | "mmax" | "mcount" | "mdev" => {
+            "mavg" | "msum" | "mmin" | "mmax" | "mcount" | "mdev" | "mmed" => {
                 if distinct {
                     return unsupported(format!("DISTINCT in {name}"));
                 }
@@ -7988,11 +8449,23 @@ impl<'a> ExprPlanner<'a> {
                     "mmin" => WindowFunc::Moving(AggFunc::Min),
                     "mmax" => WindowFunc::Moving(AggFunc::Max),
                     "mcount" => WindowFunc::Moving(AggFunc::Count),
+                    "mmed" => WindowFunc::Moving(AggFunc::Median),
                     _ => WindowFunc::Moving(AggFunc::StddevSamp), // mdev
                 };
                 let ty = match name {
                     "mcount" => SqlType::Long,
                     "mavg" | "mdev" => SqlType::Float,
+                    "mmed" => {
+                        // Same result-type rule as the `median`
+                        // aggregate: integer inputs report as float
+                        // (the even-n average need not be integral).
+                        let aty = arg.as_ref().map(|a| a.ty()).unwrap_or(SqlType::Null);
+                        if aty.is_integer() || aty == SqlType::Null {
+                            SqlType::Float
+                        } else {
+                            aty
+                        }
+                    }
                     "msum" => {
                         numeric_result_ty(arg.as_ref().map(|a| a.ty()).unwrap_or(SqlType::Long))
                     }
@@ -8062,15 +8535,63 @@ impl<'a> ExprPlanner<'a> {
                 let ty = a.ty();
                 (WindowFunc::Fills, Some(a), false, 0, None, ty)
             }
+            "prds" => {
+                if distinct {
+                    return unsupported("DISTINCT in prds");
+                }
+                if arg_asts.len() != 1 {
+                    return type_error("prds expects exactly one argument");
+                }
+                if frame.is_some() {
+                    return unsupported(
+                        "prds OVER (...) with a frame (prds always uses the whole partition prefix)",
+                    );
+                }
+                let a = arg_expr(self, 0)?;
+                require_numeric(a.ty(), "prds")?;
+                // Exact decimal product for numeric input; integer
+                // products accumulate in i128 and overflow is an error
+                // (never a silent clamp); float/real stay float.
+                let ty = match a.ty() {
+                    SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
+                    SqlType::Float | SqlType::Real => SqlType::Float,
+                    _ => SqlType::Long,
+                };
+                (WindowFunc::Prds, Some(a), false, 0, None, ty)
+            }
+            "differ" => {
+                if distinct {
+                    return unsupported("DISTINCT in differ");
+                }
+                if arg_asts.len() != 1 {
+                    return type_error("differ expects exactly one argument");
+                }
+                if frame.is_some() {
+                    return unsupported(
+                        "differ OVER (...) with a frame (differ always uses the whole partition prefix)",
+                    );
+                }
+                let a = arg_expr(self, 0)?;
+                (WindowFunc::Differ, Some(a), false, 0, None, SqlType::Bool)
+            }
             _ => {
                 let agg = AggFunc::from_name(name)
                     .ok_or_else(|| Error::Unsupported(format!("window function {name}")))?;
                 if !matches!(
                     agg,
-                    AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+                    AggFunc::Sum
+                        | AggFunc::Avg
+                        | AggFunc::Min
+                        | AggFunc::Max
+                        | AggFunc::Count
+                        | AggFunc::StddevSamp
+                        | AggFunc::StddevPop
+                        | AggFunc::VarSamp
+                        | AggFunc::VarPop
+                        | AggFunc::Median
                 ) {
                     return unsupported(format!(
-                        "window aggregate {} (only sum/avg/min/max/count are supported)",
+                        "window aggregate {} (only sum/avg/min/max/count/stddev/variance/median are supported)",
                         agg.as_str()
                     ));
                 }
@@ -8110,6 +8631,20 @@ impl<'a> ExprPlanner<'a> {
                         AggFunc::Avg => {
                             require_numeric(a.ty(), "avg")?;
                             avg_result_ty(a.ty())
+                        }
+                        AggFunc::StddevSamp
+                        | AggFunc::StddevPop
+                        | AggFunc::VarSamp
+                        | AggFunc::VarPop => {
+                            require_numeric(a.ty(), agg.as_str())?;
+                            SqlType::Float
+                        }
+                        AggFunc::Median => {
+                            if a.ty().is_integer() || a.ty() == SqlType::Null {
+                                SqlType::Float
+                            } else {
+                                a.ty()
+                            }
                         }
                         AggFunc::Min | AggFunc::Max => a.ty(),
                         _ => a.ty(),

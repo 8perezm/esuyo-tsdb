@@ -45,7 +45,7 @@ use super::financial::{compute_window_generic, FinAggState};
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
     LogicalPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SourcePlan,
-    UnionPlan, WindowDef, WindowFunc, WindowJoinPlan,
+    UnionPlan, WindowDef, WindowFrame, WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -12827,7 +12827,7 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
 /// middle value, even n averages the two middles for numeric/timestamp
 /// inputs and takes the lower middle otherwise. Long middles report as
 /// float (matching the planned `median` result type).
-fn median_value(values: &[Value], dict: &SymSnapshot) -> Result<Value> {
+pub(crate) fn median_value(values: &[Value], dict: &SymSnapshot) -> Result<Value> {
     if values.is_empty() {
         return Ok(Value::Null);
     }
@@ -22314,6 +22314,20 @@ fn compute_window_column_fast(
     if matches!(def.ty, SqlType::Numeric(_)) {
         return None;
     }
+    // RANGE frames with an offset bound are evaluated only by the
+    // generic Value path (which computes their value-based bounds per
+    // partition); never let a typed kernel approximate them.
+    if def.frame.as_ref().is_some_and(|fr| {
+        matches!(
+            fr.start,
+            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_)
+        ) || matches!(
+            fr.end,
+            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_)
+        )
+    }) {
+        return None;
+    }
     // Function-specific coverage.
     match &def.func {
         WindowFunc::Agg(AggFunc::Min | AggFunc::Max) => match &arg_col {
@@ -22344,7 +22358,16 @@ fn compute_window_column_fast(
         },
         // EMA is recursive over the whole prefix; the generic Value
         // kernel handles it (the typed per-frame kernels do not).
-        WindowFunc::Ema => return None,
+        // The newer ranking/value functions (percent_rank, cume_dist,
+        // ntile, nth_value, prds, differ, moving median) likewise
+        // decline to the generic path.
+        WindowFunc::Ema
+        | WindowFunc::PercentRank
+        | WindowFunc::CumeDist
+        | WindowFunc::Ntile
+        | WindowFunc::NthValue
+        | WindowFunc::Prds
+        | WindowFunc::Differ => return None,
         WindowFunc::Moving(_) => return None,
         WindowFunc::Lag | WindowFunc::Lead | WindowFunc::FirstValue | WindowFunc::LastValue => {}
         WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {}
@@ -22593,6 +22616,9 @@ fn compute_window_column_fast(
                                         FrameBound::CurrentRow => ii,
                                         FrameBound::Following(k) => ii + *k as i64,
                                         FrameBound::UnboundedFollowing => mi,
+                                        // RANGE-offset frames decline above.
+                                        FrameBound::RangePreceding(_)
+                                        | FrameBound::RangeFollowing(_) => 0,
                                     };
                                     let r_raw = match &fr.end {
                                         FrameBound::UnboundedPreceding => -1,
@@ -22600,6 +22626,8 @@ fn compute_window_column_fast(
                                         FrameBound::CurrentRow => ii,
                                         FrameBound::Following(k) => ii + *k as i64,
                                         FrameBound::UnboundedFollowing => mi - 1,
+                                        FrameBound::RangePreceding(_)
+                                        | FrameBound::RangeFollowing(_) => -1,
                                     };
                                     if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
                                         let l = l_raw.max(0) as usize;
@@ -22882,6 +22910,7 @@ fn compute_window_column_fast(
                         FrameBound::CurrentRow => ii,
                         FrameBound::Following(k) => ii + k as i64,
                         FrameBound::UnboundedFollowing => mi,
+                        FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_) => 0,
                     };
                     let end = match fr.end {
                         FrameBound::UnboundedPreceding => -1,
@@ -22889,6 +22918,7 @@ fn compute_window_column_fast(
                         FrameBound::CurrentRow => ii,
                         FrameBound::Following(k) => ii + k as i64,
                         FrameBound::UnboundedFollowing => mi - 1,
+                        FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_) => -1,
                     };
                     (start, end)
                 }
@@ -23315,6 +23345,218 @@ fn window_num_sum_avg(
     Ok(())
 }
 
+/// One ORDER BY key in transformed (ascending) RANGE-frame space:
+/// `DESC` keys are negated, NULL keys become the infinity sentinel at
+/// the end the window ORDER BY places them, and PRECEDING/FOLLOWING
+/// offsets are then simply `-`/`+` (PostgreSQL semantics, including
+/// duplicate keys — peers fall inside the same value interval).
+#[derive(Clone, Copy)]
+enum RangeKey {
+    NegInf,
+    I(i128),
+    F(f64),
+    PosInf,
+}
+
+impl RangeKey {
+    fn cmp_key(self, other: RangeKey) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let rank = |k: RangeKey| match k {
+            RangeKey::NegInf => 0u8,
+            RangeKey::I(_) | RangeKey::F(_) => 1,
+            RangeKey::PosInf => 2,
+        };
+        let (ra, rb) = (rank(self), rank(other));
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        match (self, other) {
+            (RangeKey::I(a), RangeKey::I(b)) => a.cmp(&b),
+            (RangeKey::F(a), RangeKey::F(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+            // Mixed int/float keys in one ORDER BY expression: compare
+            // through f64 (the planner's type unification makes this
+            // unreachable for typed columns).
+            (RangeKey::I(a), RangeKey::F(b)) => {
+                (a as f64).partial_cmp(&b).unwrap_or(Ordering::Equal)
+            }
+            (RangeKey::F(a), RangeKey::I(b)) => {
+                a.partial_cmp(&(b as f64)).unwrap_or(Ordering::Equal)
+            }
+            _ => Ordering::Equal,
+        }
+    }
+
+    fn add_i(self, d: i128) -> RangeKey {
+        match self {
+            RangeKey::I(v) => RangeKey::I(v.saturating_add(d)),
+            RangeKey::F(v) => RangeKey::F(v + d as f64),
+            other => other,
+        }
+    }
+
+    fn sub_i(self, d: i128) -> RangeKey {
+        match self {
+            RangeKey::I(v) => RangeKey::I(v.saturating_sub(d)),
+            RangeKey::F(v) => RangeKey::F(v - d as f64),
+            other => other,
+        }
+    }
+
+    fn add_f(self, d: f64) -> RangeKey {
+        match self {
+            RangeKey::F(v) => RangeKey::F(v + d),
+            RangeKey::I(v) => RangeKey::F(v as f64 + d),
+            other => other,
+        }
+    }
+
+    fn sub_f(self, d: f64) -> RangeKey {
+        match self {
+            RangeKey::F(v) => RangeKey::F(v - d),
+            RangeKey::I(v) => RangeKey::F(v as f64 - d),
+            other => other,
+        }
+    }
+}
+
+/// PostgreSQL `ntile` bucket (1-based) for 0-based `pos` in a
+/// partition of `m` rows split into `n` buckets as equally as
+/// possible: the first `m % n` buckets get one extra row. `n > m`
+/// gives every row its own bucket.
+fn ntile_bucket(pos: usize, m: usize, n: usize) -> usize {
+    if n == 0 || m == 0 {
+        return 1;
+    }
+    if n >= m {
+        return pos + 1;
+    }
+    let (base, rem) = (m / n, m % n);
+    let big_span = rem * (base + 1);
+    if pos < big_span {
+        pos / (base + 1) + 1
+    } else {
+        rem + (pos - big_span) / base + 1
+    }
+}
+
+/// Value-based frame bounds for one partition segment under a RANGE
+/// frame with offset bound(s): for every sorted position, the
+/// inclusive `(first, last)` row positions whose ORDER BY key lies in
+/// the frame's value interval (`None` = empty frame). Two monotone
+/// pointers make this O(m); correct with duplicate keys (peers share
+/// an interval) and with PRECEDING/FOLLOWING bounds on either side.
+fn window_range_frames(
+    fr: &WindowFrame,
+    order_vals: &[Value],
+    sorted: &[usize],
+    desc: bool,
+    nulls_first: Option<bool>,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<Option<(usize, usize)>>> {
+    let m = sorted.len();
+    let nulls_first_eff = nulls_first.unwrap_or(desc);
+    let null_key = if nulls_first_eff {
+        RangeKey::NegInf
+    } else {
+        RangeKey::PosInf
+    };
+    let float_mode = sorted
+        .iter()
+        .any(|&r| matches!(order_vals[r], Value::Float(_)));
+    let mut keys: Vec<RangeKey> = Vec::with_capacity(m);
+    for (pos, &row) in sorted.iter().enumerate() {
+        if pos & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
+        let v = &order_vals[row];
+        keys.push(match v {
+            Value::Null => null_key,
+            Value::Float(f) if f.is_nan() => null_key,
+            Value::Float(f) => {
+                RangeKey::F(if desc { -*f } else { *f })
+            }
+            Value::Long(x) => {
+                if float_mode {
+                    let xf = *x as f64;
+                    RangeKey::F(if desc { -xf } else { xf })
+                } else {
+                    RangeKey::I(if desc {
+                        -i128::from(*x)
+                    } else {
+                        i128::from(*x)
+                    })
+                }
+            }
+            Value::Timestamp(ns) => {
+                if float_mode {
+                    let xf = *ns as f64;
+                    RangeKey::F(if desc { -xf } else { xf })
+                } else {
+                    RangeKey::I(if desc {
+                        -i128::from(*ns)
+                    } else {
+                        i128::from(*ns)
+                    })
+                }
+            }
+            other => {
+                return Err(Error::TypeError(format!(
+                    "RANGE frame with offsets over {other:?} ORDER BY values (only timestamp/integer/float keys are supported)"
+                )));
+            }
+        });
+    }
+    let shifted = |cur: RangeKey, bound: FrameBound| -> Result<RangeKey> {
+        Ok(match bound {
+            FrameBound::UnboundedPreceding => RangeKey::NegInf,
+            FrameBound::UnboundedFollowing => RangeKey::PosInf,
+            FrameBound::CurrentRow => cur,
+            FrameBound::RangePreceding(d) => {
+                if float_mode {
+                    cur.sub_f(f64::from_bits(d as u64))
+                } else {
+                    cur.sub_i(i128::from(d))
+                }
+            }
+            FrameBound::RangeFollowing(d) => {
+                if float_mode {
+                    cur.add_f(f64::from_bits(d as u64))
+                } else {
+                    cur.add_i(i128::from(d))
+                }
+            }
+            FrameBound::Preceding(_) | FrameBound::Following(_) => {
+                return Err(Error::Unsupported(
+                    "row-count offset in a RANGE frame (use ROWS, or an interval/numeric RANGE offset)"
+                        .to_string(),
+                ));
+            }
+        })
+    };
+    let mut frames: Vec<Option<(usize, usize)>> = Vec::with_capacity(m);
+    let (mut l_ptr, mut r_excl) = (0usize, 0usize);
+    for pos in 0..m {
+        if pos & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
+        let cur = keys[pos];
+        let lo = shifted(cur, fr.start)?;
+        let hi = shifted(cur, fr.end)?;
+        while r_excl < m && keys[r_excl].cmp_key(hi) != std::cmp::Ordering::Greater {
+            r_excl += 1;
+        }
+        while l_ptr < m && keys[l_ptr].cmp_key(lo) == std::cmp::Ordering::Less {
+            l_ptr += 1;
+        }
+        frames.push(if l_ptr < r_excl {
+            Some((l_ptr, r_excl - 1))
+        } else {
+            None
+        });
+    }
+    Ok(frames)
+}
+
 fn compute_window_columns_generic(
     plan: &SelectPlan,
     rel: &Relation,
@@ -23438,8 +23680,48 @@ fn compute_window_columns_generic(
                     s = e;
                 }
             }
+            // RANGE frames with offset bounds: value-based bounds for
+            // this segment (see `window_range_frames`). The planner
+            // guarantees exactly one ORDER BY key for such frames.
+            let range_frames: Option<Vec<Option<(usize, usize)>>> = match &def.frame {
+                Some(fr)
+                    if !fr.rows
+                        && (matches!(
+                            fr.start,
+                            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_)
+                        ) || matches!(
+                            fr.end,
+                            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_)
+                        )) =>
+                {
+                    if def.order_by.len() != 1 || order_vals.len() != 1 {
+                        return Err(Error::TypeError(
+                            "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression"
+                                .to_string(),
+                        ));
+                    }
+                    Some(window_range_frames(
+                        fr,
+                        &order_vals[0],
+                        &sorted,
+                        def.order_by[0].desc,
+                        def.order_by[0].nulls_first,
+                        cancel,
+                    )?)
+                }
+                _ => None,
+            };
             // Raw (possibly out-of-range) frame bounds per sorted position.
             let frame_raw = |i: usize| -> (i64, i64) {
+                if let Some(frames) = &range_frames {
+                    return match frames.get(i).copied().flatten() {
+                        Some((l, r)) => (l as i64, r as i64),
+                        // Empty frame: any (l > r) pair reads as empty
+                        // through `frame_range`; the min/max deque only
+                        // needs a non-advancing right edge here.
+                        None => (1, 0),
+                    };
+                }
                 let mi = m as i64;
                 let ii = i as i64;
                 match &def.frame {
@@ -23457,6 +23739,7 @@ fn compute_window_columns_generic(
                             FrameBound::CurrentRow => ii,
                             FrameBound::Following(k) => ii + k as i64,
                             FrameBound::UnboundedFollowing => mi,
+                            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_) => 0,
                         };
                         let end = match fr.end {
                             FrameBound::UnboundedPreceding => -1,
@@ -23464,6 +23747,7 @@ fn compute_window_columns_generic(
                             FrameBound::CurrentRow => ii,
                             FrameBound::Following(k) => ii + k as i64,
                             FrameBound::UnboundedFollowing => mi - 1,
+                            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_) => -1,
                         };
                         (start, end)
                     }
@@ -23499,6 +23783,8 @@ fn compute_window_columns_generic(
                 | WindowFunc::Deltas
                 | WindowFunc::Ratios
                 | WindowFunc::Fills
+                | WindowFunc::Prds
+                | WindowFunc::Differ
                 | WindowFunc::Ema => {
                     compute_window_generic(def, &arg_vals, &sorted, &mut result, dict, cancel, 0)?;
                 }
@@ -23528,6 +23814,61 @@ fn compute_window_columns_generic(
                             result[sorted[k]] = v.clone();
                         }
                         s = e + 1;
+                    }
+                }
+                WindowFunc::PercentRank => {
+                    for (pos, &row) in sorted.iter().enumerate() {
+                        if pos & (CHUNK_ROWS - 1) == 0 {
+                            check_token(cancel)?;
+                        }
+                        // (rank - 1) / (rows - 1); rank is the peer
+                        // group's first position + 1. A single-row
+                        // partition is defined as 0 by PostgreSQL.
+                        result[row] = Value::Float(if m <= 1 {
+                            0.0
+                        } else {
+                            peer_start.get(pos).copied().unwrap_or(pos) as f64 / (m - 1) as f64
+                        });
+                    }
+                }
+                WindowFunc::CumeDist => {
+                    for (pos, &row) in sorted.iter().enumerate() {
+                        if pos & (CHUNK_ROWS - 1) == 0 {
+                            check_token(cancel)?;
+                        }
+                        // (rows preceding or peer) / partition rows.
+                        let upto = peer_end.get(pos).copied().unwrap_or(pos);
+                        result[row] = Value::Float((upto + 1) as f64 / m as f64);
+                    }
+                }
+                WindowFunc::Ntile => {
+                    let buckets = def.offset.max(1) as usize;
+                    for (pos, &row) in sorted.iter().enumerate() {
+                        if pos & (CHUNK_ROWS - 1) == 0 {
+                            check_token(cancel)?;
+                        }
+                        result[row] = Value::Long(ntile_bucket(pos, m, buckets) as i64);
+                    }
+                }
+                WindowFunc::NthValue => {
+                    for (pos, &row) in sorted.iter().enumerate() {
+                        if pos & (CHUNK_ROWS - 1) == 0 {
+                            check_token(cancel)?;
+                        }
+                        result[row] = match frame_range(pos) {
+                            Some((l, r)) => {
+                                // `offset` is the 1-based n from the
+                                // frame's first row; compare in i128 so
+                                // a huge literal cannot wrap.
+                                let target = l as i128 + def.offset as i128 - 1;
+                                if target >= l as i128 && target <= r as i128 {
+                                    arg_vals[sorted[target as usize]].clone()
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            None => Value::Null,
+                        };
                     }
                 }
                 WindowFunc::Lag | WindowFunc::Lead => {
@@ -23764,6 +24105,83 @@ fn compute_window_columns_generic(
                                         Some(&f) if f >= l => arg_vals[sorted[f]].clone(),
                                         _ => Value::Null,
                                     }
+                                }
+                                None => Value::Null,
+                            };
+                        }
+                    }
+                    AggFunc::StddevSamp
+                    | AggFunc::StddevPop
+                    | AggFunc::VarSamp
+                    | AggFunc::VarPop => {
+                        // Shifted prefix sums (shift = first non-NULL
+                        // value in the partition) over the frame, the
+                        // same kernel shape as `mdev`; denominator is
+                        // n-1 (sample) or n (population) per PostgreSQL,
+                        // NULL below 2 (sample) / 1 (population) values.
+                        let sample = matches!(func, AggFunc::StddevSamp | AggFunc::VarSamp);
+                        let is_stddev = matches!(func, AggFunc::StddevSamp | AggFunc::StddevPop);
+                        let num_at = |v: &Value| -> Option<f64> {
+                            match v {
+                                Value::Float(f) if !f.is_nan() => Some(*f),
+                                Value::Long(x) => Some(*x as f64),
+                                Value::Numeric(d) if !d.is_special() => Some(d.to_f64()),
+                                _ => None,
+                            }
+                        };
+                        let shift = sorted
+                            .iter()
+                            .find_map(|&row| num_at(&arg_vals[row]))
+                            .unwrap_or(0.0);
+                        let mut s1 = vec![0f64; m + 1];
+                        let mut s2 = vec![0f64; m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for (i, &row) in sorted.iter().enumerate() {
+                            if i & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            let (v, c) =
+                                num_at(&arg_vals[row]).map_or((0.0, 0), |x| (x - shift, 1));
+                            s1[i + 1] = s1[i] + v;
+                            s2[i + 1] = s2[i] + v * v;
+                            cnt[i + 1] = cnt[i] + c;
+                        }
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = match frame_range(pos) {
+                                Some((l, r)) => {
+                                    let c = cnt[r + 1] - cnt[l];
+                                    if c == 0 || (sample && c < 2) {
+                                        Value::Null
+                                    } else {
+                                        let a = s1[r + 1] - s1[l];
+                                        let b = s2[r + 1] - s2[l];
+                                        let denom = if sample { c - 1 } else { c } as f64;
+                                        let var = ((b - a * a / c as f64) / denom).max(0.0);
+                                        Value::Float(if is_stddev { var.sqrt() } else { var })
+                                    }
+                                }
+                                None => Value::Null,
+                            };
+                        }
+                    }
+                    AggFunc::Median => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = match frame_range(pos) {
+                                Some((l, r)) => {
+                                    let vals: Vec<Value> = (l..=r)
+                                        .map(|p| arg_vals[sorted[p]].clone())
+                                        .filter(|v| {
+                                            !v.is_null()
+                                                && !matches!(v, Value::Float(f) if f.is_nan())
+                                        })
+                                        .collect();
+                                    median_value(&vals, dict)?
                                 }
                                 None => Value::Null,
                             };

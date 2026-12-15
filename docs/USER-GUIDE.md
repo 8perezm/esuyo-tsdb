@@ -931,13 +931,58 @@ Rules worth knowing:
 ### Window functions
 
 Standard `OVER (PARTITION BY ... ORDER BY ...)` with `row_number()`,
-`rank()`, `dense_rank()`, `lag(x[, offset[, default]])`,
-`lead(...)`, `first_value(x)`, `last_value(x)`, and `sum`/`avg`/`min`/
-`max`/`count` over a frame. Frames: `ROWS BETWEEN ...` with offsets
-works fully; `RANGE` supports only the `UNBOUNDED`/`CURRENT ROW`
-bounds (no `RANGE n PRECEDING`, no `GROUPS`). Window functions cannot
-be combined with `GROUP BY`/aggregates in the same SELECT — compute the
-aggregate first (e.g. in a derived table) and window over that.
+`rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`, `ntile(n)`,
+`lag(x[, offset[, default]])`, `lead(...)`, `first_value(x)`,
+`last_value(x)`, `nth_value(x, n)`, and `sum`/`avg`/`min`/`max`/
+`count`/`stddev_samp`/`stddev_pop`/`var_samp`/`var_pop`/`median` over a
+frame (`stddev` and `variance` are aliases of the sample forms).
+`percent_rank` is `(rank-1)/(partition_rows-1)` (0 for a one-row
+partition), `cume_dist` is `(rows preceding or peer)/partition_rows`,
+`ntile(n)` splits the partition into `n` buckets as equal as possible
+(the first buckets get the extra row when the split is uneven), and
+`nth_value(x, n)` is the `n`-th row (1-based, NULL out of frame) from
+the frame's first row — `FROM LAST` is not supported. `n` in
+`ntile`/`nth_value` must be a positive integer constant. Frames are
+ignored by the ranking functions and `ntile`, as in PostgreSQL.
+
+Frames: `ROWS BETWEEN ...` with offsets works fully. `RANGE` supports
+the `UNBOUNDED`/`CURRENT ROW` bounds and offset bounds
+(`RANGE BETWEEN <offset> PRECEDING AND ...`); `GROUPS` is not
+supported. An offset `RANGE` frame requires exactly one `ORDER BY`
+expression, and the offset must match its key type: an interval for a
+`TIMESTAMP` key (fixed-length units only — week/day/hour/minute/
+second/ms/us/ns; calendar units such as month/year are refused
+because their length varies by row), an integer constant for an
+integer key, or a numeric constant for a `FLOAT`/`REAL` key. Other
+key types are refused with a clear error. Rows are peers when their
+keys differ by no more than the offset; NULL keys sort to the end
+implied by the `ORDER BY` direction and `NULLS FIRST/LAST` and frame
+one another as a single peer group. Sample `stddev`/`variance` need
+at least two non-NULL frame values and `*_pop` at least one (otherwise
+NULL); window `median` skips NULLs and averages the middle two values
+on an even count.
+
+A `WINDOW` clause names reusable window specifications, referenced as
+`OVER name` or `OVER (name ...)`, and definitions may reference
+earlier ones (chains resolve transitively). Following PostgreSQL, a
+referencing window may add a `PARTITION BY`, `ORDER BY`, or frame
+only when the referenced window does not already specify that clause;
+overriding one, unknown names, duplicate definitions, and circular
+definitions are errors, never silent replacements:
+
+```sql
+SELECT sym, ts, px,
+       sum(px) OVER w AS cum_px,
+       avg(px) OVER trail AS px_ma2
+FROM trades
+WINDOW w AS (PARTITION BY sym ORDER BY ts),
+       trail AS (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+ORDER BY sym, ts;
+```
+
+Window functions cannot be combined with `GROUP BY`/aggregates in the
+same SELECT — compute the aggregate first (e.g. in a derived table)
+and window over that.
 
 ```sql
 SELECT sym, ts, px,
@@ -1064,9 +1109,12 @@ CURRENT ROW`; `mcount(*)` counts all rows in that frame.
 | `mmin(x, n)` / `mmax(x, n)` | min / max of non-NULL `x` |
 | `mcount(x, n)` | count of non-NULL `x` |
 | `mdev(x, n)` | sample standard deviation of non-NULL `x` |
+| `mmed(x, n)` | median of non-NULL `x` over the trailing `n` rows |
 | `deltas(x)` | `x - lag(x)` within the partition |
 | `ratios(x)` | `x / lag(x)` within the partition |
 | `fills(x)` | forward-filled `x` within the partition |
+| `prds(x)` | running (cumulative) product over the partition prefix |
+| `differ(x)` | `true` where `x` differs from the previous row |
 | `ema(x, n)` | span-`n` exponential moving average over the prefix |
 
 `ema(x, n)` is recursive over all rows preceding the current row in the
@@ -1078,6 +1126,26 @@ previous average is carried forward), so leading NULLs produce NULL and
 later NULLs leave the average unchanged. The result is `double precision`.
 EMA uses the generic window kernel, so it is available for any numeric
 argument shape and gives byte-identical results at any rayon thread count.
+
+`mmed(x, n)` is the trailing-`n` median with the same rule as the
+`median` aggregate: NULLs are skipped, an even count averages the
+middle two values, and a window with no non-NULL values gives NULL.
+Without the second argument it reads the size from an agreeing
+`ROWS BETWEEN (n-1) PRECEDING AND CURRENT ROW` frame, like the other
+moving aggregates.
+
+`prds(x)` is the running product over the whole partition prefix (an
+`OVER` frame is rejected). `NUMERIC` inputs multiply exactly as
+unconstrained `numeric`; integer inputs accumulate in `bigint` and
+overflow is an error rather than a clamped value; `FLOAT`/`REAL`
+inputs give `double precision`. A NULL (or NaN/special) input poisons
+the product: that row and every later row in the partition are NULL.
+
+`differ(x)` returns `boolean`: `true` for the first row of the
+partition and wherever `x` is distinct from the previous row
+(`IS DISTINCT FROM` semantics — NULL versus a value differs, NULL
+versus NULL does not). An `OVER` frame is rejected; `differ` always
+uses the whole partition prefix.
 
 ```sql
 SELECT sym, ts, px,
