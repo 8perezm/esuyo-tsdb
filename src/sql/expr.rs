@@ -1902,6 +1902,24 @@ pub fn apply_binary_scalar(
                 SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date | SqlType::Time
             )
         };
+        // interval / interval -> double ratio (PostgreSQL 16 has
+        // this operator; review tz3/T13).
+        if op == BinaryOp::Divide {
+            if let (Some(a), Some(b)) = (iv(l), iv(r)) {
+                let total_us = |v: PgInterval| -> f64 {
+                    let days = (v.months as i128)
+                        .checked_mul(30)
+                        .and_then(|m| m.checked_add(v.days as i128))
+                        .unwrap_or(0);
+                    (days as f64) * 86_400_000_000.0 + (v.ns as f64) / 1_000.0
+                };
+                let (ta, tb) = (total_us(a), total_us(b));
+                if tb == 0.0 {
+                    return Err(Error::DivisionByZero);
+                }
+                return Ok(Value::Float(ta / tb));
+            }
+        }
         // interval op interval / interval * number / number * interval.
         if result_ty == SqlType::Interval {
             if let (Some(a), Some(b)) = (iv(l), iv(r)) {
@@ -2024,7 +2042,9 @@ pub fn apply_binary_scalar(
                     tz::add_interval_to_instant(base, iv, zone).map(Value::TimestampTz)
                 }
                 SqlType::Date => {
-                    tz::add_interval_to_wall(base, iv).map(|ns| Value::Date(start_of_day_ns(ns)))
+                    // PostgreSQL date +/- interval yields a timestamp
+                    // (time part kept), not a DATE (review tz3/T5).
+                    tz::add_interval_to_wall(base, iv).map(Value::Timestamp)
                 }
                 SqlType::Time => Ok(Value::Time(tz::add_interval_to_time(base, iv))),
                 _ => Err(Error::TypeError("internal: calendar operand".into())),
@@ -2467,7 +2487,8 @@ fn session_setting_value(key: &str) -> String {
     match key.to_ascii_lowercase().trim() {
         "server_version" => "16.0 (esuyo-tsdb 0.1)".into(),
         "server_encoding" | "client_encoding" => "UTF8".into(),
-        "datestyle" => "ISO, MDY".into(),
+        "datestyle" => tz::current_datestyle(),
+        "intervalstyle" => tz::current_interval_style().canonical().to_string(),
         "timezone" => tz::current_zone_name(),
         "integer_datetimes" => "on".into(),
         "standard_conforming_strings" => "on".into(),
@@ -3094,7 +3115,8 @@ pub fn apply_function_scalar(
                 // functions in scalar_extra; the numeric epoch form below
                 // keeps its original behaviour.
                 return Ok(
-                    apply_extra("to_timestamp", args, ty, dict, now_ns)?.unwrap_or(Value::Null)
+                    apply_extra("to_timestamp", args, arg_tys, ty, dict, now_ns)?
+                        .unwrap_or(Value::Null),
                 );
             }
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -4001,7 +4023,7 @@ pub fn apply_function_scalar(
                 Some(v) => Value::Text(v.to_json_text()),
             })
         }
-        other => match apply_extra(other, args, ty, dict, now_ns)? {
+        other => match apply_extra(other, args, arg_tys, ty, dict, now_ns)? {
             Some(value) => Ok(value),
             None => Err(Error::Unsupported(format!("function {other}"))),
         },

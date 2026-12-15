@@ -654,12 +654,31 @@ impl ServerParameterProvider for EsuyoParamProvider {
         C: ClientInfo,
     {
         install_cancel_routing(client);
+        // Effective startup timezone/styles (review tz3/T8), so the
+        // reported ParameterStatus matches the seeded session.
+        let mut seeded: HashMap<String, String> = HashMap::new();
+        seed_params_from_startup(client.metadata(), &mut seeded);
+        let eff_zone = seeded
+            .get("timezone")
+            .cloned()
+            .unwrap_or_else(|| "UTC".to_string());
+        let eff_iv = seeded
+            .get("intervalstyle")
+            .cloned()
+            .unwrap_or_else(|| "postgres".to_string());
+        let eff_ds = seeded
+            .get("datestyle")
+            .cloned()
+            .unwrap_or_else(|| "ISO, MDY".to_string());
         let mut provider = DefaultServerParameterProvider::default();
         provider.server_version = SERVER_VERSION.to_string();
-        provider.date_style = "ISO, MDY".to_string();
-        provider.time_zone = "UTC".to_string();
+        provider.date_style = eff_ds.clone();
+        provider.time_zone = eff_zone.clone();
         provider.scram_iterations = SCRAM_ITERATIONS;
         let mut params = provider.server_parameters(client)?;
+        params.insert("timezone".to_string(), eff_zone);
+        params.insert("intervalstyle".to_string(), eff_iv);
+        params.insert("datestyle".to_string(), eff_ds);
         params.insert("port".to_string(), self.listen_port.to_string());
         if let Some(state) = &self.replication {
             params.insert("esuyo_role".to_string(), state.role().as_str().to_string());
@@ -885,9 +904,15 @@ struct SessionState {
     /// SAVEPOINT order; ROLLBACK TO restores the named one.
     savepoint_params: Vec<(String, HashMap<String, String>)>,
     /// Parameter names set with `SET LOCAL` in the current
-    /// transaction block: reverted to their BEGIN values at COMMIT
-    /// and ROLLBACK alike (review N21).
+    /// transaction block: reverted at COMMIT and ROLLBACK alike
+    /// (review N21).
     tx_local_params: Vec<String>,
+    /// Value each SET LOCAL name reverts to at COMMIT: the value in
+    /// effect just before the first SET LOCAL, retargeted by any
+    /// later plain SET in the same block (review tz3/T11). Kept
+    /// separate from the BEGIN snapshot so ROLLBACK still restores
+    /// the untouched BEGIN values wholesale.
+    tx_local_saved: Vec<(String, Option<String>)>,
     wrote_in_tx: bool,
     copy_in: Option<CopyInState>,
     /// Deferred executemany INSERT parameter sets (Phase 7b
@@ -989,26 +1014,15 @@ fn lock_session(state: &std::sync::Mutex<SessionState>) -> std::sync::MutexGuard
 fn end_tx_params(session: &std::sync::Mutex<SessionState>, restore: bool) {
     let mut guard = lock_session(session);
     // SET LOCAL values revert at COMMIT too (not only ROLLBACK):
-    // restore every locally-set name from the BEGIN snapshot.
-    if !guard.tx_local_params.is_empty() {
-        let names: Vec<String> = std::mem::take(&mut guard.tx_local_params);
-        if let Some(snap) = &guard.tx_params_snapshot {
-            let saved: Vec<(String, Option<String>)> = names
-                .into_iter()
-                .map(|n| {
-                    let v = snap.get(&n).cloned();
-                    (n, v)
-                })
-                .collect();
-            for (name, value) in saved {
-                match value {
-                    Some(v) => {
-                        guard.params.insert(name, v);
-                    }
-                    None => {
-                        guard.params.remove(&name);
-                    }
-                }
+    // restore every locally-set name to its tx_local_saved value.
+    guard.tx_local_params.clear();
+    for (name, value) in std::mem::take(&mut guard.tx_local_saved) {
+        match value {
+            Some(v) => {
+                guard.params.insert(name, v);
+            }
+            None => {
+                guard.params.remove(&name);
             }
         }
     }
@@ -1041,6 +1055,10 @@ where
         let mut state = SessionState::default();
         state.seq_session_id = NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed);
         state.engine = Some(Arc::clone(engine));
+        // Startup timezone/styles (review tz3/T8): seed from the
+        // startup packet metadata saved at connect time.
+        let metadata = client.metadata().clone();
+        seed_params_from_startup(&metadata, &mut state.params);
         std::sync::Mutex::new(state)
     })
 }
@@ -3169,6 +3187,213 @@ fn resolve_session_zone_name(session: &Arc<std::sync::Mutex<SessionState>>) -> S
         .unwrap_or_else(|| "UTC".to_string())
 }
 
+/// Session `intervalstyle` value (default postgres).
+fn resolve_session_interval_style(
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> crate::sql::tz::IntervalStyle {
+    let raw = lock_session(session).params.get("intervalstyle").cloned();
+    raw.as_deref()
+        .and_then(crate::sql::tz::IntervalStyle::parse)
+        .unwrap_or(crate::sql::tz::IntervalStyle::Postgres)
+}
+
+/// Session `intervalstyle` entered around blocking engine calls
+/// alongside the zone (review tz3/T4).
+fn enter_session_interval_style(
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> crate::sql::tz::IntervalStyleGuard {
+    crate::sql::tz::enter_interval_style(resolve_session_interval_style(session))
+}
+
+/// Parse a libpq-style startup `options` string (`-c name=value`
+/// repeated; review tz3/T8).
+fn parse_options_param(s: &str) -> Vec<(String, String)> {
+    // Tokenise on whitespace outside single quotes.
+    let mut toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in s.chars() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    toks.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if (t == "-c" || t == "--") && i + 1 < toks.len() {
+            let pair = &toks[i + 1];
+            if let Some(eq) = pair.find('=') {
+                out.push((
+                    pair[..eq].trim().to_ascii_lowercase(),
+                    pair[eq + 1..].trim().trim_matches('"').to_string(),
+                ));
+            }
+            i += 2;
+        } else if let Some(rest) = t.strip_prefix("-c") {
+            if let Some(eq) = rest.find('=') {
+                out.push((
+                    rest[..eq].trim().to_ascii_lowercase(),
+                    rest[eq + 1..].trim().trim_matches('"').to_string(),
+                ));
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Apply one startup parameter (validated/canonicalised where the
+/// engine has opinions) into a params map (review tz3/T8).
+fn apply_startup_param(params: &mut HashMap<String, String>, name: &str, value: &str) {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "timezone" => {
+            if let Ok(z) = crate::sql::tz::parse_zone(value) {
+                params.insert(
+                    "timezone".to_string(),
+                    crate::sql::tz::canonical_zone_name(z),
+                );
+            }
+        }
+        "intervalstyle" => {
+            if let Some(c) = crate::sql::tz::canonical_intervalstyle(value) {
+                params.insert("intervalstyle".to_string(), c);
+            }
+        }
+        "datestyle" => {
+            if let Some(c) = crate::sql::tz::canonical_datestyle(value) {
+                params.insert("datestyle".to_string(), c);
+            }
+        }
+        "" => {}
+        other => {
+            params.insert(other.to_string(), value.to_string());
+        }
+    }
+}
+
+/// Seed session params from startup-packet parameters: direct
+/// `timezone`/`TimeZone`/`intervalstyle`/`datestyle` entries and
+/// `-c name=value` pairs inside `options` (review tz3/T8).
+fn seed_params_from_startup(
+    metadata: &std::collections::HashMap<String, String>,
+    params: &mut HashMap<String, String>,
+) {
+    for (k, v) in metadata {
+        let lower = k.to_ascii_lowercase();
+        if lower == "options" {
+            for (n, val) in parse_options_param(v) {
+                apply_startup_param(params, &n, &val);
+            }
+        } else if matches!(lower.as_str(), "timezone" | "intervalstyle" | "datestyle") {
+            apply_startup_param(params, &lower, v);
+        }
+    }
+}
+
+/// Report timezone/style SETs to the client via ParameterStatus
+/// (PostgreSQL reports these GUCs; review tz3/T8).
+async fn feed_reported_params<C>(client: &mut C, pairs: &[(String, String)])
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    for (name, value) in pairs {
+        let is_default = value.eq_ignore_ascii_case("DEFAULT");
+        let report: Option<(&str, String)> = match name.as_str() {
+            "timezone" => Some((
+                "timezone",
+                if is_default {
+                    "UTC".to_string()
+                } else {
+                    value.clone()
+                },
+            )),
+            "intervalstyle" => Some((
+                "intervalstyle",
+                if is_default {
+                    "postgres".to_string()
+                } else {
+                    value.clone()
+                },
+            )),
+            "datestyle" => Some((
+                "datestyle",
+                if is_default {
+                    "ISO, MDY".to_string()
+                } else {
+                    value.clone()
+                },
+            )),
+            _ => None,
+        };
+        if let Some((rname, rvalue)) = report {
+            let _ = client
+                .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                    rname.to_string(),
+                    rvalue.clone(),
+                )))
+                .await;
+            if rname == "timezone" {
+                let _ = client
+                    .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                        "TimeZone".to_string(),
+                        rvalue,
+                    )))
+                    .await;
+            }
+        }
+    }
+}
+
+/// Validate `intervalstyle`/`datestyle` SET values (22023 on bogus
+/// values, review tz3/T4); canonicalises in place.
+#[allow(clippy::result_large_err)]
+fn validate_style_params(pairs: &mut [(String, String)]) -> std::result::Result<(), ErrorInfo> {
+    for (name, value) in pairs.iter_mut() {
+        if value.eq_ignore_ascii_case("DEFAULT") {
+            continue;
+        }
+        if name == "intervalstyle" {
+            match crate::sql::tz::canonical_intervalstyle(value) {
+                Some(c) => *value = c,
+                None => {
+                    return Err(err_info(
+                        "22023",
+                        format!("invalid value for parameter \"intervalstyle\": \"{value}\""),
+                    ))
+                }
+            }
+        } else if name == "datestyle" {
+            match crate::sql::tz::canonical_datestyle(value) {
+                Some(c) => *value = c,
+                None => {
+                    return Err(err_info(
+                        "22023",
+                        format!("invalid value for parameter \"datestyle\": \"{value}\""),
+                    ))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decode parameters with the session zone entered, so text-format
 /// `TIMESTAMPTZ` parameters without an explicit offset parse in the
 /// session zone (PostgreSQL semantics).
@@ -3178,6 +3403,7 @@ fn decode_params_in_session_zone(
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> Result<(Vec<Value>, Vec<Option<u32>>), ErrorInfo> {
     let _guard = crate::sql::tz::enter_zone(&resolve_session_zone_name(session));
+    let _style_guard = enter_session_interval_style(session);
     decode_params(portal)
 }
 
@@ -4229,14 +4455,34 @@ where
                     }
                 }
             }
-            let mut guard = lock_session(&session);
-            for (name, value) in pairs {
-                if value.eq_ignore_ascii_case("DEFAULT") {
-                    guard.params.remove(&name);
-                } else {
-                    guard.params.insert(name, value);
+            if let Err(e) = validate_style_params(&mut pairs) {
+                return Response::Error(Box::new(e));
+            }
+            let report_pairs = pairs.clone();
+            {
+                let mut guard = lock_session(&session);
+                for (name, value) in pairs {
+                    let is_default = value.eq_ignore_ascii_case("DEFAULT");
+                    if is_default {
+                        guard.params.remove(&name);
+                    } else {
+                        guard.params.insert(name.clone(), value.clone());
+                    }
+                    // A plain SET inside the transaction becomes the
+                    // session value at COMMIT even if SET LOCAL also ran
+                    // (review tz3/T11): retarget the saved restore value.
+                    for entry in guard.tx_local_saved.iter_mut() {
+                        if entry.0 == name {
+                            entry.1 = if is_default {
+                                None
+                            } else {
+                                Some(value.clone())
+                            };
+                        }
+                    }
                 }
             }
+            feed_reported_params(client, &report_pairs).await;
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::SetLocal(mut pairs) => {
@@ -4272,17 +4518,32 @@ where
                     }
                 }
             }
-            let mut guard = lock_session(&session);
-            for (name, value) in pairs {
-                if value.eq_ignore_ascii_case("DEFAULT") {
-                    guard.params.remove(&name);
-                } else {
-                    guard.params.insert(name.clone(), value);
-                }
-                if !guard.tx_local_params.contains(&name) {
-                    guard.tx_local_params.push(name);
+            if let Err(e) = validate_style_params(&mut pairs) {
+                return Response::Error(Box::new(e));
+            }
+            let report_pairs = pairs.clone();
+            {
+                let mut guard = lock_session(&session);
+                for (name, value) in pairs {
+                    // First SET LOCAL on this name: the restore target
+                    // is the value in effect right now (which includes
+                    // any earlier plain SET in this transaction), not
+                    // necessarily the BEGIN value (review tz3/T11).
+                    if !guard.tx_local_params.contains(&name) {
+                        let cur = guard.params.get(&name).cloned();
+                        guard.tx_local_saved.push((name.clone(), cur));
+                    }
+                    if value.eq_ignore_ascii_case("DEFAULT") {
+                        guard.params.remove(&name);
+                    } else {
+                        guard.params.insert(name.clone(), value);
+                    }
+                    if !guard.tx_local_params.contains(&name) {
+                        guard.tx_local_params.push(name);
+                    }
                 }
             }
+            feed_reported_params(client, &report_pairs).await;
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::Reset(name) => {
@@ -4361,6 +4622,7 @@ where
                 guard.tx_params_snapshot = Some(guard.params.clone());
                 guard.savepoint_params.clear();
                 guard.tx_local_params.clear();
+                guard.tx_local_saved.clear();
                 drop(guard);
                 inner.engine.explicit_tx_begin(sid);
             }
@@ -4570,6 +4832,7 @@ where
                 guard.tx_params_snapshot = None;
                 guard.savepoint_params.clear();
                 guard.tx_local_params.clear();
+                guard.tx_local_saved.clear();
                 guard.wrote_in_tx = false;
             }
             if let Some(mem) = client
@@ -4633,6 +4896,7 @@ where
     // (`AT TIME ZONE` without an argument, `date_trunc` on tstz,
     // casts) evaluate against it.
     let session_zone_name = resolve_session_zone_name(&session);
+    let session_iv_style = resolve_session_interval_style(&session);
     let session_zone = match crate::sql::tz::parse_zone(&session_zone_name) {
         Ok(z) => z,
         Err(e) => {
@@ -4655,6 +4919,7 @@ where
     // overlay and INSERT stage, both correctly (TRANSACTIONS.md).
     let tx_sid = lock_session(&session).seq_session_id;
     if session_zone == crate::sql::tz::Zone::utc()
+        && session_iv_style == crate::sql::tz::IntervalStyle::Postgres
         && !inner.engine.explicit_tx_buffer_nonempty(tx_sid)
     {
         if let Some(resp) = try_stream_select_response(
@@ -4705,8 +4970,10 @@ where
                 let hints = hints.clone();
                 let tok = token.clone();
                 let zone_name = session_zone_name.clone();
+                let iv_style = session_iv_style;
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                    let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
@@ -4721,8 +4988,10 @@ where
             None => {
                 let tok = token.clone();
                 let zone_name = session_zone_name.clone();
+                let iv_style = session_iv_style;
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                    let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
                 })
@@ -4761,6 +5030,7 @@ where
             // SELECT's. Both the simple and extended protocol reach this
             // arm through `handle_sql_inner`.
             let digits = resolve_timestamp_precision(&session);
+            let _style_guard = enter_session_interval_style(&session);
             let Some(tag) = returning_command_tag(sql) else {
                 return query_response(rs, result_format, digits, session_zone);
             };
@@ -5313,8 +5583,10 @@ where
         let tok2 = token.clone();
         let zone_name = resolve_session_zone_name(session);
         let zn2 = zone_name.clone();
+        let iv_style = resolve_session_interval_style(session);
         let result = run_engine_blocking(engine, token.clone(), move |e| {
             let _zone_guard = crate::sql::tz::enter_zone(&zn2);
+            let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
             e.execute_with_cancel(&sql, tok2)
         })
         .await;
@@ -5329,6 +5601,7 @@ where
                 });
                 let encoded = {
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                    let _style_guard = enter_session_interval_style(session);
                     copy::encode_copy_out_rs_precision(&spec, &defs, &rs, Some(&token), digits)
                 };
                 match encoded {
@@ -5785,6 +6058,7 @@ where
             // another worker thread, stranding the thread-local).
             let encoded = {
                 let _zone_guard = crate::sql::tz::enter_zone(&resolve_session_zone_name(&session));
+                let _style_guard = enter_session_interval_style(&session);
                 copy::encode_copy_out_rs_precision(
                     &spec,
                     &defs,

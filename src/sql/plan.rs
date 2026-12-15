@@ -1235,7 +1235,14 @@ fn sql_type_from_printed(printed_up: &str, dt: &str) -> Result<SqlType> {
         "JSONB" => SqlType::Jsonb,
         // UUID/GUID is a first-class 16-byte type (KDB-PARITY item 5).
         "UUID" | "GUID" => SqlType::Uuid,
-        "TIME" | "TIMETZ" => SqlType::Time,
+        // TIMETZ is refused rather than silently degraded to TIME
+        // with the UTC offset discarded (review tz3/T6).
+        "TIMETZ" | "TIME WITH TIME ZONE" => {
+            return Err(Error::Unsupported(
+                "type timetz is not supported (it carries a UTC offset this engine cannot store; use TIME or TIMESTAMPTZ instead)".to_string(),
+            ))
+        }
+        "TIME" => SqlType::Time,
         "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => SqlType::TimestampTz,
         _ if head.starts_with("INTERVAL") => SqlType::Interval,
         "REGCLASS" | "OID" | "REGPROC" | "REGPROCEDURE" | "REGTYPE" | "REGOPERATOR" | "REGOPER"
@@ -11009,6 +11016,7 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
             (BinaryOp::Plus | BinaryOp::Minus, SqlType::Interval, SqlType::Interval) => {
                 Ok(SqlType::Interval)
             }
+            (BinaryOp::Divide, SqlType::Interval, SqlType::Interval) => Ok(SqlType::Float),
             (BinaryOp::Multiply | BinaryOp::Divide, SqlType::Interval, r)
                 if r.is_numeric() || r == SqlType::Null =>
             {
@@ -11018,13 +11026,21 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
                 Ok(SqlType::Interval)
             }
             (BinaryOp::Plus, SqlType::Interval, r) if cal(r) || r == SqlType::Null => {
-                Ok(if r == SqlType::Null {
+                // PostgreSQL: date + interval -> timestamp (the time
+                // part is kept, not truncated to DATE; review tz3/T5).
+                Ok(if r == SqlType::Null || r == SqlType::Date {
                     SqlType::Timestamp
                 } else {
                     r
                 })
             }
-            (BinaryOp::Plus | BinaryOp::Minus, l, SqlType::Interval) if cal(l) => Ok(l),
+            (BinaryOp::Plus | BinaryOp::Minus, l, SqlType::Interval) if cal(l) => {
+                Ok(if l == SqlType::Date {
+                    SqlType::Timestamp
+                } else {
+                    l
+                })
+            }
             (BinaryOp::Plus, SqlType::Null, SqlType::Interval) => Ok(SqlType::Interval),
             (BinaryOp::Minus, SqlType::Interval, SqlType::Null) => Ok(SqlType::Interval),
             _ => Err(Error::UndefinedFunction(format!(
@@ -13819,10 +13835,19 @@ impl<'a> ExprPlanner<'a> {
             let value = wrap_filter_arg(&filter, value);
             let ty = match func {
                 AggFunc::PercentileCont => {
-                    if matches!(value.ty(), SqlType::Numeric(_)) {
-                        SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
-                    } else {
-                        SqlType::Float
+                    // PostgreSQL interpolates temporal/interval inputs
+                    // in their own type (date promotes to timestamp);
+                    // review tz3/T7.
+                    match value.ty() {
+                        SqlType::Numeric(_) => {
+                            SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
+                        }
+                        SqlType::TimestampTz
+                        | SqlType::Timestamp
+                        | SqlType::Interval
+                        | SqlType::Time => value.ty(),
+                        SqlType::Date => SqlType::Timestamp,
+                        _ => SqlType::Float,
                     }
                 }
                 _ => value.ty(),

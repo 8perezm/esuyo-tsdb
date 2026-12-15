@@ -5903,6 +5903,12 @@ fn pg_type_name(col: &crate::ColumnDef) -> &'static str {
     if col.is_date() {
         return "date";
     }
+    if col.is_timestamptz() {
+        return "timestamptz";
+    }
+    if col.is_time() {
+        return "time";
+    }
     match col.ty {
         ColumnType::Bool => "bool",
         ColumnType::Short => "int2",
@@ -5920,6 +5926,12 @@ fn pg_type_name(col: &crate::ColumnDef) -> &'static str {
 fn pg_data_type(col: &crate::ColumnDef) -> &'static str {
     if col.is_date() {
         return "date";
+    }
+    if col.is_timestamptz() {
+        return "timestamp with time zone";
+    }
+    if col.is_time() {
+        return "time without time zone";
     }
     match col.ty {
         ColumnType::Bool => "boolean",
