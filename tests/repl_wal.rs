@@ -487,3 +487,27 @@ fn wal_retention_bounds_growth_with_dead_follower() {
         "WAL not bounded with dead follower: {bytes} bytes across {segments} segments"
     );
 }
+
+/// Review N3: a background standby prefill must be joined and its temp
+/// file removed on close. Repeated open/append/close cycles must not
+/// accumulate detached threads or `.wal-new-standby-*.tmp` orphans.
+#[test]
+fn standby_worker_leaves_no_temp_file_across_open_close_loops() {
+    for _ in 0..1000 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = dir.path().join("wal");
+        let wal = Wal::open(&wal_dir, cfg(1024, WalSync::Batch)).expect("open wal");
+        // Cross the half-full mark so a standby prefill is staged.
+        for i in 0..8u64 {
+            wal.append(append_kind(i), 1).expect("append");
+        }
+        wal.close().expect("close");
+        let strays: Vec<String> = std::fs::read_dir(&wal_dir)
+            .expect("read wal dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".wal-new-standby-"))
+            .collect();
+        assert!(strays.is_empty(), "stray standby temp files: {strays:?}");
+    }
+}
