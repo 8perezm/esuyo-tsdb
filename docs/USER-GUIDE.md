@@ -1437,6 +1437,20 @@ states merge in deterministic task order, so results are byte-identical
 at any rayon thread count. Ordered-set percentiles likewise use
 introselect on large groups instead of a full sort.
 
+**Floating-point sums depend on evaluation order.** IEEE-754 addition is
+not associative, so the low bits of a `double`/`real` `sum`/`avg` (and of
+`sum(x*y)`, VWAP and the financial aggregates above) can change with the
+order in which rows are accumulated — physical row order, partition seal
+state, where chunk boundaries fall, or whether a parallel/parted plan is
+used. The daily-bars/VWAP fast kernels use compensated (Neumaier)
+summation, so their result is the correctly-rounded-or-near sum — within
+one ULP of the exact arithmetic sum — and is stable across runs, rayon
+thread counts, seal state and restarts. Other float paths accumulate in
+a deterministic task order. PostgreSQL behaves the same way: `sum` and
+`avg` can differ in the last bit between serial and parallel plans, so
+the low bits of a float aggregate are not a stable value to rely on. Use
+`NUMERIC` when an order-independent, exact decimal sum is required.
+
 ### Covariance and correlation
 
 `covar_samp(x, y)`, `covar_pop(x, y)` and `corr(x, y)` compute the sample
