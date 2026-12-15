@@ -120,6 +120,16 @@ pub const KIND_CREATE_FUNCTION: u8 = 29;
 /// where `signature` is the comma-joined declared argument type
 /// names of the one overload to remove.
 pub const KIND_DROP_FUNCTION: u8 = 30;
+/// Role catalog snapshot (kind 31, multi-user access control): the
+/// whole serialized role/grant catalog (`sql::roles` text format),
+/// replaced atomically on apply. One record per role/grant mutation
+/// (and piggybacked on CREATE TABLE/VIEW/FUNCTION batches to carry
+/// the new object's owner) keeps every node — leader, streaming
+/// replica, Raft follower, restart replay — byte-identical without a
+/// per-operation record family. Payload `[text]`. Older binaries
+/// reject this kind as `CorruptLog` and fence cleanly — see
+/// docs/USER-GUIDE.md ("Upgrading a replicated cluster").
+pub const KIND_ROLE_CATALOG: u8 = 31;
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -575,6 +585,12 @@ pub enum RecordKind {
         name: String,
         signature: String,
     },
+    /// Whole role-catalog snapshot (kind 31, `sql::roles`): apply
+    /// replaces the node's catalog with `text` (and persists it to
+    /// `<root>/.roles`). Text is never interpreted as SQL.
+    RoleCatalog {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -625,6 +641,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::DropView { .. } => KIND_DROP_VIEW,
         RecordKind::CreateFunction { .. } => KIND_CREATE_FUNCTION,
         RecordKind::DropFunction { .. } => KIND_DROP_FUNCTION,
+        RecordKind::RoleCatalog { .. } => KIND_ROLE_CATALOG,
     }
 }
 
@@ -1684,6 +1701,18 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_str(&mut out, name);
             w_str(&mut out, signature);
         }
+        RecordKind::RoleCatalog { text } => {
+            // A catalog is small (roles/grants), but bound it anyway:
+            // a forged record must not force a huge allocation. The
+            // cap (16 MiB) is far above any plausible catalog.
+            if text.len() > 16 * 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "RoleCatalog text length {} out of range",
+                    text.len()
+                )));
+            }
+            w_str(&mut out, text);
+        }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
@@ -2683,6 +2712,16 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 )));
             }
             RecordKind::DropFunction { name, signature }
+        }
+        KIND_ROLE_CATALOG => {
+            let text = r.string()?;
+            if text.len() > 16 * 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "RoleCatalog text length {} out of range",
+                    text.len()
+                )));
+            }
+            RecordKind::RoleCatalog { text }
         }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,

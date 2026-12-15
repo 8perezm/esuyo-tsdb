@@ -46,6 +46,7 @@ pub(crate) mod pivot;
 pub(crate) mod plan;
 pub(crate) mod query_shapes;
 pub(crate) mod report_funcs;
+pub mod roles;
 pub(crate) mod scalar_extra;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
@@ -298,6 +299,14 @@ pub struct Engine {
     pub(crate) explicit_txs:
         std::sync::Mutex<std::collections::HashMap<u64, explicit_tx::ExplicitTxState>>,
     pub(crate) explicit_tx_any_active: std::sync::atomic::AtomicBool,
+    /// Multi-user role catalog (`.roles`, WAL kind 31); see `roles`.
+    pub(crate) roles: std::sync::RwLock<roles::RoleCatalog>,
+    /// Registered wire-session identities keyed by pgwire session id.
+    pub(crate) role_sessions: std::sync::Mutex<std::collections::HashMap<u64, roles::SessionRole>>,
+    /// Sessions terminated because their role was dropped.
+    pub(crate) terminated_role_sessions: std::sync::Mutex<std::collections::HashSet<u64>>,
+    /// Bootstrap single `--user` identity (virtual superuser, oid 10).
+    pub(crate) bootstrap_user: std::sync::RwLock<Option<String>>,
 }
 
 impl Engine {
@@ -333,6 +342,10 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
+            roles: std::sync::RwLock::new(roles::RoleCatalog::default()),
+            role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
+            bootstrap_user: std::sync::RwLock::new(None),
         }
     }
 
@@ -377,7 +390,12 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
+            roles: std::sync::RwLock::new(roles::RoleCatalog::default()),
+            role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
+            bootstrap_user: std::sync::RwLock::new(None),
         };
+        engine.load_roles();
         // Load durable sequence high-water before WAL replay: replay's
         // max-set observations can only advance it, never reuse a value.
         engine.sequences.load()?;
@@ -841,6 +859,7 @@ impl Engine {
         self.load_views();
         // Same for user-defined functions (`.functions/`).
         self.load_functions();
+        self.load_roles();
         Ok(())
     }
 
@@ -930,6 +949,21 @@ impl Engine {
     /// then share one currval namespace, which is documented in the user
     /// guide). The guard is restored even when the statement fails.
     pub fn execute_in_session(&self, sql: &str, session_id: u64) -> Result<QueryResult> {
+        let _session = sequences::enter_session(session_id);
+        self.execute(sql)
+    }
+
+    /// Execute `sql` as a registered role session (`user` becomes the
+    /// session identity for `session_id`); used by the wire frontend,
+    /// the gateway tests, and embedded multi-user callers. Privilege
+    /// enforcement applies exactly as for a wire login as `user`.
+    /// Re-registering with the *same* user preserves a prior
+    /// `SET ROLE` on this session (as a real connection would);
+    /// a different `user` starts a fresh session identity.
+    pub fn execute_as_user(&self, sql: &str, session_id: u64, user: &str) -> Result<QueryResult> {
+        if self.role_session_user(session_id).as_deref() != Some(user) {
+            self.register_role_session(session_id, user);
+        }
         let _session = sequences::enter_session(session_id);
         self.execute(sql)
     }
@@ -1031,6 +1065,17 @@ impl Engine {
         sql: &str,
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
+        let prev_identity = self.begin_statement_identity()?;
+        let outcome = self.execute_with_stats_inner_impl(sql, token);
+        roles::clear_identity_snapshot(prev_identity);
+        outcome
+    }
+
+    fn execute_with_stats_inner_impl(
+        &self,
+        sql: &str,
+        token: Option<Arc<CancelToken>>,
+    ) -> Result<(QueryResult, ExecStats)> {
         cancel::check_token(token.as_deref())?;
         #[cfg(any(test, feature = "fault-inject"))]
         if STALE_HANDLE_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1052,6 +1097,9 @@ impl Engine {
         }
         if let Some(r) = self.try_pg_get_serial_sequence(sql)? {
             return Ok((r, ExecStats::default()));
+        }
+        if let Some(r) = self.try_role_statement(sql, token.as_deref()) {
+            return Ok((r?, ExecStats::default()));
         }
         // Phase 7b fast INSERT: literal VALUES templates bypass
         // sqlparser/planner and append straight into typed columns.
@@ -1521,7 +1569,10 @@ impl Engine {
         dict_override: Option<Arc<SymSnapshot>>,
     ) -> Result<(QueryResult, ExecStats)> {
         let _budget = mem_budget::QueryGuard::enter(self.options.query_memory_limit_bytes);
-        self.execute_parsed_inner(stmt, extras, token, dict_override)
+        let prev_identity = self.begin_statement_identity()?;
+        let outcome = self.execute_parsed_inner(stmt, extras, token, dict_override);
+        roles::clear_identity_snapshot(prev_identity);
+        outcome
     }
 
     fn execute_parsed_inner(
@@ -1593,6 +1644,7 @@ impl Engine {
                 table: seal.table,
                 date: seal.date,
             };
+            self.check_plan_privileges(&plan)?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
@@ -1601,6 +1653,7 @@ impl Engine {
                 table: compress.table,
                 date: compress.date,
             };
+            self.check_plan_privileges(&plan)?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
@@ -1609,6 +1662,7 @@ impl Engine {
                 tables: vacuum.tables,
                 date: vacuum.date,
             };
+            self.check_plan_privileges(&plan)?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
@@ -1618,6 +1672,7 @@ impl Engine {
         // ALTER execution lands in task B5).
         if let Some(alter) = extras.alter.take() {
             let plan = plan::plan_alter_spec(self, alter)?;
+            self.check_plan_privileges(&plan)?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
@@ -1625,6 +1680,7 @@ impl Engine {
             std::sync::Arc::new(std::sync::Mutex::new(ts_syntax::TsCursor::new(extras)));
         let plan = plan::plan_statement(self, stmt, std::sync::Arc::clone(&ts_cursor))?;
         ts_syntax::lock_cursor(&ts_cursor).finish()?;
+        self.check_plan_privileges(&plan)?;
         // Explicit transaction blocks (docs/design/TRANSACTIONS.md):
         // when the calling session is inside BEGIN, INSERT stages
         // invisibly instead of appending (INSERT ... SELECT stages

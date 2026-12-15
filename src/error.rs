@@ -264,6 +264,25 @@ pub enum Error {
     /// PostgreSQL as SQLSTATE `3B001` (invalid_savepoint_specification).
     #[error("savepoint {0:?} does not exist")]
     InvalidSavepoint(String),
+
+    /// Permission denied for the effective role (multi-user access
+    /// control, see `sql::roles`). The payload is the full
+    /// PostgreSQL-worded message (e.g. `permission denied for table
+    /// "t"`). Surfaced over the wire as SQLSTATE `42501`
+    /// (`insufficient_privilege`).
+    #[error("{0}")]
+    PermissionDenied(String),
+
+    /// A named role does not exist. Surfaced over the wire as
+    /// SQLSTATE `42704` (`undefined_object`), PostgreSQL's code for
+    /// `role "x" does not exist`.
+    #[error("role {0:?} does not exist")]
+    UndefinedRole(String),
+
+    /// A role/object being created already exists. Surfaced over the
+    /// wire as SQLSTATE `42710` (`duplicate_object`).
+    #[error("{0}")]
+    DuplicateObject(String),
 }
 
 /// Convenience alias used throughout the crate.

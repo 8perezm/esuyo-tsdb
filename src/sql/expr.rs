@@ -3402,12 +3402,112 @@ pub fn apply_function_scalar(
             if x.is_null() {
                 return Ok(Value::Null);
             }
-            Ok(Value::Text("esuyo".into()))
+            let ident = super::roles::current_identity();
+            let oid = scalar_as_i64(x);
+            let name = oid.and_then(|o| {
+                ident
+                    .catalog
+                    .roles
+                    .values()
+                    .find(|d| d.oid as i64 == o)
+                    .map(|d| d.name.clone())
+                    .or_else(|| {
+                        if o == 10 {
+                            Some(ident.bootstrap_user.clone())
+                        } else {
+                            None
+                        }
+                    })
+            });
+            Ok(match name {
+                Some(n) => Value::Text(n),
+                None => Value::Null,
+            })
         }
-        "has_table_privilege"
-        | "has_any_column_privilege"
-        | "has_column_privilege"
-        | "has_database_privilege"
+        "has_table_privilege" | "has_any_column_privilege" | "has_column_privilege" => {
+            // Forms: (table, priv), (table, column, priv),
+            // (user, table, priv), (user, table, column, priv).
+            let text_of = |i: usize| -> Option<String> {
+                args.get(i).and_then(|a| scalar_to_text_string(*a, dict))
+            };
+            let priv_bit_of = |s: &str| -> Option<u8> {
+                use super::roles::*;
+                Some(match s.trim().to_ascii_uppercase().as_str() {
+                    "SELECT" => PRIV_SELECT,
+                    "INSERT" => PRIV_INSERT,
+                    "UPDATE" => PRIV_UPDATE,
+                    "DELETE" => PRIV_DELETE,
+                    "TRUNCATE" => PRIV_TRUNCATE,
+                    "REFERENCES" => PRIV_REFERENCES,
+                    "TRIGGER" => PRIV_TRIGGER,
+                    "ALL" | "ALL PRIVILEGES" => PRIV_ALL,
+                    _ => return None,
+                })
+            };
+            let ident = super::roles::current_identity();
+            let cur = ident.current_user.clone();
+            let unpacked: Option<(String, String, Option<String>, String)> = match args.len() {
+                2 => text_of(0)
+                    .zip(text_of(1))
+                    .map(|(t, p)| (cur.clone(), t, None, p)),
+                3 if name == "has_table_privilege" => {
+                    // (user, table, priv): PG overloads are typed;
+                    // text forms here treat 3-arg as (user, table, priv).
+                    text_of(1)
+                        .zip(text_of(2))
+                        .map(|(t, p)| (text_of(0).unwrap_or_else(|| cur.clone()), t, None, p))
+                }
+                3 => text_of(0)
+                    .zip(text_of(2))
+                    .map(|(t, p)| (cur.clone(), t, text_of(1), p)),
+                4 => text_of(1)
+                    .zip(text_of(3))
+                    .map(|(t, p)| (text_of(0).unwrap_or_else(|| cur.clone()), t, text_of(2), p)),
+                _ => None,
+            };
+            let Some((user, table, column, priv_text)) = unpacked else {
+                return Ok(Value::Null);
+            };
+            let Some(bit) = priv_bit_of(&priv_text) else {
+                return Ok(Value::Null);
+            };
+            let table = table
+                .trim_matches('"')
+                .rsplit('.')
+                .next()
+                .unwrap_or(&table)
+                .to_string();
+            let snap = if user == ident.current_user {
+                (*ident).clone()
+            } else {
+                let (effective, superuser) = ident.catalog.effective_set(&user);
+                super::roles::IdentitySnapshot {
+                    session_user: user.clone(),
+                    current_user: user.clone(),
+                    effective,
+                    superuser,
+                    catalog: ident.catalog.clone(),
+                    bootstrap_user: ident.bootstrap_user.clone(),
+                    registered: ident.registered,
+                }
+            };
+            let cols: Option<Vec<String>> = column.map(|c| vec![c]);
+            let ok = if name == "has_any_column_privilege" && cols.is_none() {
+                // Table-level or any column grant of the privilege.
+                crate::Engine::snapshot_has_table_priv(&snap, &table, bit, None)
+                    || snap
+                        .catalog
+                        .column_grants
+                        .iter()
+                        .any(|((t, _, g), (bits, _))| {
+                            t == &table && snap.effective.contains(g) && bits & bit != 0
+                        })
+            } else {
+                crate::Engine::snapshot_has_table_priv(&snap, &table, bit, cols.as_deref())
+            };
+            Ok(Value::Bool(ok))
+        }
+        "has_database_privilege"
         | "has_schema_privilege"
         | "has_type_privilege"
         | "has_sequence_privilege"
@@ -3466,10 +3566,48 @@ pub fn apply_function_scalar(
         }
         "pg_has_role" => {
             if args.iter().any(|a| a.is_null()) {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Bool(true))
+                return Ok(Value::Null);
             }
+            let ident = super::roles::current_identity();
+            let text_of = |i: usize| -> Option<String> {
+                args.get(i).and_then(|a| scalar_to_text_string(*a, dict))
+            };
+            let resolve_user = |s: &str| -> String {
+                if let Ok(oid) = s.trim().parse::<i64>() {
+                    if let Some(d) = ident.catalog.roles.values().find(|d| d.oid as i64 == oid) {
+                        return d.name.clone();
+                    }
+                    if oid == 10 {
+                        return ident.bootstrap_user.clone();
+                    }
+                }
+                s.trim_matches('"').to_string()
+            };
+            let (user, role) = match args.len() {
+                1 => (
+                    ident.current_user.clone(),
+                    text_of(0).map(|s| resolve_user(&s)).unwrap_or_default(),
+                ),
+                _ => (
+                    text_of(0)
+                        .map(|s| resolve_user(&s))
+                        .unwrap_or_else(|| ident.current_user.clone()),
+                    text_of(1).map(|s| resolve_user(&s)).unwrap_or_default(),
+                ),
+            };
+            let user_super = ident
+                .catalog
+                .roles
+                .get(&user)
+                .map(|d| d.superuser)
+                .unwrap_or(
+                    user == ident.bootstrap_user && !ident.catalog.roles.contains_key(&user),
+                );
+            let ok = user_super
+                || user == role
+                || (user == ident.current_user && ident.effective.contains(&role))
+                || ident.catalog.is_member_of(&user, &role);
+            Ok(Value::Bool(ok))
         }
         "pg_any_array_eq" => {
             // `left = ANY(array-as-text)`: parse the PG array literal
@@ -3613,14 +3751,20 @@ pub fn apply_function_scalar(
                 None => return Ok(Value::Null),
             };
             let reg = super::sessions::registry();
+            let who = super::roles::current_identity().session_user.clone();
             let ok = if name == "pg_cancel_backend" {
-                reg.cancel_as(pid as i32, "esuyo")
+                reg.cancel_as(pid as i32, &who)
             } else {
-                reg.terminate_as(pid as i32, "esuyo")
+                reg.terminate_as(pid as i32, &who)
             };
             Ok(Value::Bool(ok))
         }
-        "current_user" | "session_user" | "user" => Ok(Value::Text("esuyo".into())),
+        "current_user" | "current_role" => Ok(Value::Text(
+            super::roles::current_identity().current_user.clone(),
+        )),
+        "session_user" | "user" => Ok(Value::Text(
+            super::roles::current_identity().session_user.clone(),
+        )),
         "greatest" | "least" => {
             // Postgres semantics: NULL arguments are ignored; the result
             // is NULL only when every argument is NULL.
