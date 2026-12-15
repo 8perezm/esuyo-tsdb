@@ -5017,6 +5017,172 @@ fn eval_bool_chain_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector
     Ok(acc)
 }
 
+/// One-row sub-view of `chunk` at row `i` (for the CASE per-row
+/// fallback; tombstone addressing shifts by `i`).
+fn row_chunk<'a>(chunk: &ChunkView<'a>, i: usize) -> ChunkView<'a> {
+    let slices = chunk
+        .slices
+        .iter()
+        .map(|s| {
+            s.as_ref().map(|c| match c {
+                ChunkCol::Storage(slice) => ChunkCol::Storage(sub_slice(*slice, i..i + 1)),
+                ChunkCol::BoolOpt(v) => ChunkCol::BoolOpt(&v[i..i + 1]),
+                ChunkCol::Text(v) => ChunkCol::Text(&v[i..i + 1]),
+                ChunkCol::Numeric(v) => ChunkCol::Numeric(&v[i..i + 1]),
+                ChunkCol::Uuid(v) => ChunkCol::Uuid(&v[i..i + 1]),
+            })
+        })
+        .collect();
+    ChunkView {
+        slices,
+        len: 1,
+        deleted: chunk.deleted.clone(),
+        base_row: chunk.base_row + i,
+        dict: chunk.dict,
+        now_ns: chunk.now_ns,
+    }
+}
+
+/// Vectorised CASE evaluation (all branches evaluated eagerly).
+/// See the `Expr::Case` arm in `eval_expr` for the per-row
+/// short-circuit fallback used when this errors.
+fn eval_case_vector<'a>(
+    operand: &Option<Box<Expr>>,
+    whens: &[(Expr, Expr)],
+    else_result: &Option<Box<Expr>>,
+    ty: SqlType,
+    chunk: &ChunkView<'a>,
+) -> Result<Vector<'a>> {
+    let operand_vec = match operand {
+        Some(o) => Some(eval_expr(o, chunk)?),
+        None => None,
+    };
+    let mut cond_vecs = Vec::with_capacity(whens.len());
+    let mut result_vecs = Vec::with_capacity(whens.len());
+    for (cond, res) in whens {
+        cond_vecs.push(eval_expr(cond, chunk)?);
+        result_vecs.push(eval_expr(res, chunk)?);
+    }
+    let else_vec = match else_result {
+        Some(e) => Some(eval_expr(e, chunk)?),
+        None => None,
+    };
+    let mut values = Vec::with_capacity(chunk.len);
+    for i in 0..chunk.len {
+        let mut chosen: Option<ScalarRef<'_>> = None;
+        match &operand_vec {
+            Some(ov) => {
+                let op_scalar = ov.get_scalar(i, chunk.dict);
+                if !op_scalar.is_null() {
+                    for (idx, cv) in cond_vecs.iter().enumerate() {
+                        let cs = cv.get_scalar(i, chunk.dict);
+                        if cs.is_null() {
+                            continue;
+                        }
+                        if let Ok(Some(Ordering::Equal)) =
+                            compare_scalars(op_scalar, cs, chunk.dict)
+                        {
+                            chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
+                            break;
+                        }
+                    }
+                }
+            }
+            None => {
+                for (idx, cv) in cond_vecs.iter().enumerate() {
+                    if matches!(cv.get_scalar(i, chunk.dict), ScalarRef::Bool(true)) {
+                        chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
+                        break;
+                    }
+                }
+            }
+        }
+        let scalar = match chosen {
+            Some(s) => s,
+            None => match &else_vec {
+                Some(ev) => ev.get_scalar(i, chunk.dict),
+                None => ScalarRef::Null,
+            },
+        };
+        values.push(cast_scalar(scalar, ty, chunk.dict)?);
+    }
+    build_typed_vector(values, ty)
+}
+
+/// Per-row CASE evaluation with PostgreSQL short-circuit
+/// semantics (review F3 fallback): each row evaluates its operand
+/// and WHENs in order, stopping at the first match, then only
+/// the selected result (or ELSE). Errors from branches a row
+/// selects propagate; errors in unselected branches never occur
+/// because those branches are not evaluated for that row.
+fn eval_case_per_row<'a>(
+    operand: &Option<Box<Expr>>,
+    whens: &[(Expr, Expr)],
+    else_result: &Option<Box<Expr>>,
+    ty: SqlType,
+    chunk: &ChunkView<'a>,
+) -> Result<Vector<'a>> {
+    let mut values = Vec::with_capacity(chunk.len);
+    for i in 0..chunk.len {
+        let row = row_chunk(chunk, i);
+        // Values borrow from vectors produced by evaluating on the
+        // one-row chunk; keep the owning vectors alive until the
+        // scalar is consumed below by scoping the whole row body.
+        let scalar = {
+            let operand_vec = match operand {
+                Some(o) => Some(eval_expr(o, &row)?),
+                None => None,
+            };
+            let mut chosen_expr: Option<&Expr> = None;
+            match &operand_vec {
+                Some(ov) => {
+                    let op_scalar = ov.get_scalar(0, row.dict);
+                    if !op_scalar.is_null() {
+                        for (cond, res) in whens {
+                            let cv = eval_expr(cond, &row)?;
+                            let cs = cv.get_scalar(0, row.dict);
+                            if cs.is_null() {
+                                continue;
+                            }
+                            if let Ok(Some(Ordering::Equal)) =
+                                compare_scalars(op_scalar, cs, row.dict)
+                            {
+                                chosen_expr = Some(res);
+                                break;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (cond, res) in whens {
+                        let cv = eval_expr(cond, &row)?;
+                        if matches!(cv.get_scalar(0, row.dict), ScalarRef::Bool(true)) {
+                            chosen_expr = Some(res);
+                            break;
+                        }
+                    }
+                }
+            }
+            let selected = match chosen_expr {
+                Some(e) => Some(e),
+                None => else_result.as_deref(),
+            };
+            // Materialise into an owned Value via a one-shot
+            // evaluation; cast_scalar below needs a ScalarRef, so
+            // evaluate eagerly into a Value and wrap it.
+            match selected {
+                Some(e) => {
+                    let v = eval_expr(e, &row)?;
+                    v.get_scalar(0, row.dict).to_value(row.dict)
+                }
+                None => Value::Null,
+            }
+        };
+        values.push(cast_scalar(value_scalar(&scalar), ty, chunk.dict)?);
+    }
+    build_typed_vector(values, ty)
+}
+
 pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
     match expr {
         Expr::Literal(v) => Ok(Vector::Const(v.clone())),
@@ -5141,60 +5307,18 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             else_result,
             ty,
         } => {
-            let operand_vec = match operand {
-                Some(o) => Some(eval_expr(o, chunk)?),
-                None => None,
-            };
-            let mut cond_vecs = Vec::with_capacity(whens.len());
-            let mut result_vecs = Vec::with_capacity(whens.len());
-            for (cond, res) in whens {
-                cond_vecs.push(eval_expr(cond, chunk)?);
-                result_vecs.push(eval_expr(res, chunk)?);
+            // Fast path evaluates every branch vectorised. If any
+            // branch (including one no row selects) errors — the
+            // classic `CASE WHEN x <> 0 THEN 100 / x ELSE 0 END`
+            // guard, review F3 — fall back to per-row evaluation
+            // with PostgreSQL short-circuit semantics: each row
+            // evaluates only its operand, WHENs in order up to the
+            // first match, and the selected result. Errors in
+            // branches a row actually selects still propagate.
+            match eval_case_vector(operand, whens, else_result, *ty, chunk) {
+                Ok(v) => Ok(v),
+                Err(_) => eval_case_per_row(operand, whens, else_result, *ty, chunk),
             }
-            let else_vec = match else_result {
-                Some(e) => Some(eval_expr(e, chunk)?),
-                None => None,
-            };
-            let mut values = Vec::with_capacity(chunk.len);
-            for i in 0..chunk.len {
-                let mut chosen: Option<ScalarRef<'_>> = None;
-                match &operand_vec {
-                    Some(ov) => {
-                        let op_scalar = ov.get_scalar(i, chunk.dict);
-                        if !op_scalar.is_null() {
-                            for (idx, cv) in cond_vecs.iter().enumerate() {
-                                let cs = cv.get_scalar(i, chunk.dict);
-                                if cs.is_null() {
-                                    continue;
-                                }
-                                if let Ok(Some(Ordering::Equal)) =
-                                    compare_scalars(op_scalar, cs, chunk.dict)
-                                {
-                                    chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        for (idx, cv) in cond_vecs.iter().enumerate() {
-                            if matches!(cv.get_scalar(i, chunk.dict), ScalarRef::Bool(true)) {
-                                chosen = Some(result_vecs[idx].get_scalar(i, chunk.dict));
-                                break;
-                            }
-                        }
-                    }
-                }
-                let scalar = match chosen {
-                    Some(s) => s,
-                    None => match &else_vec {
-                        Some(ev) => ev.get_scalar(i, chunk.dict),
-                        None => ScalarRef::Null,
-                    },
-                };
-                values.push(cast_scalar(scalar, *ty, chunk.dict)?);
-            }
-            build_typed_vector(values, *ty)
         }
         Expr::Cast { expr, target } => {
             let arg = eval_expr(expr, chunk)?;

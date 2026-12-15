@@ -154,7 +154,7 @@ impl UserFunction {
             .iter()
             .map(|p| {
                 let mut s = match &p.name {
-                    Some(n) => format!("{n} "),
+                    Some(n) => format!("{} ", quote_ident(n)),
                     None => String::new(),
                 };
                 s.push_str(&sql_type_name(p.ty));
@@ -171,7 +171,7 @@ impl UserFunction {
             UdfReturn::Table(cols) => {
                 let cols_sql: Vec<String> = cols
                     .iter()
-                    .map(|(n, t)| format!("{n} {}", sql_type_name(*t)))
+                    .map(|(n, t)| format!("{} {}", quote_ident(n), sql_type_name(*t)))
                     .collect();
                 format!("TABLE({})", cols_sql.join(", "))
             }
@@ -179,8 +179,9 @@ impl UserFunction {
         let tag = pick_dollar_tag(body_sql);
         let strict_sql = if strict { " STRICT" } else { "" };
         format!(
-            "CREATE OR REPLACE FUNCTION {name}({}) RETURNS {ret_sql} LANGUAGE sql{strict_sql} \
+            "CREATE OR REPLACE FUNCTION {}({}) RETURNS {ret_sql} LANGUAGE sql{strict_sql} \
              AS {tag}{body}{tag}",
+            quote_ident(name),
             params_sql.join(", "),
             body = body_sql,
             tag = tag,
@@ -188,8 +189,49 @@ impl UserFunction {
     }
 
     /// Build a definition from a parsed `CREATE FUNCTION`
-    /// statement, returning `(function, or_replace)`.
+    /// statement, returning `(function, or_replace)`. The
+    /// rendered canonical definition is verified to round-trip
+    /// (re-parse to an identical function) before returning:
+    /// a definition that cannot be replayed must never reach a
+    /// persistence file or a replication log (review F1 — the
+    /// pre-fix behaviour bricked disk-backed nodes at open).
     pub fn from_ast(cf: &sast::CreateFunction) -> Result<(Self, bool)> {
+        let (func, or_replace) = Self::from_ast_unchecked(cf)?;
+        func.check_roundtrip()?;
+        Ok((func, or_replace))
+    }
+
+    /// Verify that `self.definition_sql` re-parses to a function
+    /// identical to `self` and that the persistence file name is
+    /// a legal length. Called at CREATE (plan time, before
+    /// anything is logged or written) so an un-round-trippable
+    /// definition is refused cleanly instead of poisoning the
+    /// node when the WAL record is applied/replayed.
+    pub fn check_roundtrip(&self) -> Result<()> {
+        let back = Self::parse_definition(&self.definition_sql).map_err(|e| {
+            Error::TypeError(format!(
+                "function {} definition does not round-trip (rendered definition fails to re-parse: {e})",
+                self.signature()
+            ))
+        })?;
+        if back != *self {
+            return Err(Error::TypeError(format!(
+                "function {} definition does not round-trip (re-parsed definition differs: {:?})",
+                self.signature(),
+                back.signature()
+            )));
+        }
+        let fname = crate::Engine::function_file_name(self);
+        if fname.len() > 200 {
+            return Err(Error::TypeError(format!(
+                "function {} name/signature too long for persistence file naming",
+                self.signature()
+            )));
+        }
+        Ok(())
+    }
+
+    fn from_ast_unchecked(cf: &sast::CreateFunction) -> Result<(Self, bool)> {
         if cf.or_alter {
             return Err(unsupported("CREATE OR ALTER FUNCTION"));
         }
@@ -226,9 +268,23 @@ impl UserFunction {
                     | sast::FunctionCalledOnNull::ReturnsNullOnNullInput
             )
         );
+        // Single user schema (review F4): CREATE in any schema
+        // other than `public` is refused instead of silently
+        // landing in `public` (a different name in PostgreSQL).
+        super::plan::check_function_schema(&super::plan::object_name_qualifier(&cf.name)?)?;
         let name = super::plan::object_name_last(&cf.name)?;
         validate_name(&name)
             .map_err(|e| Error::InvalidName(format!("function name {name:?}: {e}")))?;
+        // PostgreSQL truncates identifiers at NAMEDATALEN (63
+        // usable bytes); refuse longer names cleanly instead of
+        // risking over-long persistence file names (review F1).
+        // The charset check above already limits names to ASCII,
+        // so byte length == char count here.
+        if name.len() > 63 {
+            return Err(Error::InvalidName(format!(
+                "function name {name:?} is too long (maximum 63 bytes, as in PostgreSQL)"
+            )));
+        }
 
         let mut params: Vec<UdfParam> = Vec::new();
         if let Some(args) = &cf.args {
@@ -318,25 +374,43 @@ impl UserFunction {
             }
         };
 
-        let body_expr: Option<&sast::Expr> = match &cf.function_body {
-            None => None,
-            Some(sast::CreateFunctionBody::AsBeforeOptions { body, .. }) => Some(body),
-            Some(sast::CreateFunctionBody::AsAfterOptions(e)) => Some(e),
-            Some(sast::CreateFunctionBody::Return(e)) => Some(e),
-            Some(sast::CreateFunctionBody::AsReturnExpr(e)) => Some(e),
-            Some(_) => None,
-        };
-        let body_sql = match body_expr {
+        // Body forms (review F14): `AS $$...$$` / `AS '...'` string
+        // literals (the classic form), plus the PostgreSQL 16
+        // `RETURN <expr>` / `AS RETURN <expr>` /
+        // `AS RETURN SELECT …` forms whose expression text becomes
+        // the stored body verbatim (re-rendered as a dollar-quoted
+        // string literal in the canonical definition).
+        let body_sql = match &cf.function_body {
             None => {
                 return Err(type_error(format!(
                     "function {name} requires an AS $$...$$ body"
                 )));
             }
-            Some(e) => extract_body_text(e).ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "function {name} body must be a string literal (AS $$...$$)"
-                ))
-            })?,
+            Some(
+                sast::CreateFunctionBody::Return(e) | sast::CreateFunctionBody::AsReturnExpr(e),
+            ) => match e {
+                sast::Expr::Subquery(q) => q.to_string(),
+                other => other.to_string(),
+            },
+            Some(sast::CreateFunctionBody::AsReturnSelect(sel)) => sel.to_string(),
+            Some(sast::CreateFunctionBody::AsBeforeOptions { body, .. }) => extract_body_text(body)
+                .ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "function {name} body must be a string literal (AS $$...$$)"
+                    ))
+                })?,
+            Some(sast::CreateFunctionBody::AsAfterOptions(e)) => {
+                extract_body_text(e).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "function {name} body must be a string literal (AS $$...$$)"
+                    ))
+                })?
+            }
+            Some(_) => {
+                return Err(unsupported(format!(
+                    "function {name} body form (BEGIN…END bodies are not supported)"
+                )));
+            }
         };
         let body_sql = body_sql.trim().to_string();
         if body_sql.is_empty() {
@@ -372,7 +446,10 @@ impl UserFunction {
             Parser::parse_sql(&GenericDialect {}, sql).map_err(|e| Error::Parse(e.to_string()))?;
         let first = stmts.drain(..).next();
         match first {
-            Some(sast::Statement::CreateFunction(cf)) => Ok(Self::from_ast(&cf)?.0),
+            // Unchecked: `from_ast` itself round-trip-verifies via
+            // `parse_definition`; going through the checked entry
+            // point here would recurse forever.
+            Some(sast::Statement::CreateFunction(cf)) => Ok(Self::from_ast_unchecked(&cf)?.0),
             _ => Err(Error::Parse(
                 "stored function definition is not a CREATE FUNCTION statement".to_string(),
             )),
@@ -380,17 +457,31 @@ impl UserFunction {
     }
 }
 
+/// Quote an identifier for SQL rendering (`"` doubled inside).
+/// Always quoting (even plain lowercase names) is what makes the
+/// rendered definition round-trip: an unquoted rendering would
+/// fold mixed-case quoted names to lowercase and turn dotted
+/// names into schema-qualified ones on re-parse (review F1).
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 fn pick_dollar_tag(body: &str) -> String {
-    for tag in ["$$", "$udf$", "$udf_body$", "$function$"] {
-        if !body.contains(tag) {
-            return tag.to_string();
-        }
+    // Unbounded supply: `$$`, then `$udf0$`, `$udf1$`, ... until a
+    // tag that does not occur in the body is found. Any finite
+    // candidate list can be defeated by a body containing all of
+    // them (review F1); the body's finite length bounds this loop.
+    if !body.contains("$$") {
+        return "$$".to_string();
     }
-    // No usable tag: the caller (body size/content validation at
-    // CREATE) still accepts the text, but re-parsing would break;
-    // refuse by falling back to $$ (parse of the rendered form
-    // will fail loudly instead of silently truncating).
-    "$$".to_string()
+    let mut n = 0u64;
+    loop {
+        let tag = format!("$udf{n}$");
+        if !body.contains(&tag) {
+            return tag;
+        }
+        n += 1;
+    }
 }
 
 /// Extract the SQL text from a `CREATE FUNCTION` body expression
@@ -431,6 +522,30 @@ pub fn sql_type_name(ty: SqlType) -> String {
         }
         SqlType::Uuid => "uuid".to_string(),
         SqlType::Null => "text".to_string(),
+    }
+}
+
+/// A typed dummy literal for CREATE-time table-body validation
+/// (review F6): unlike `NULL::<type>`, an integer dummy (`0`)
+/// satisfies the planner's `LIMIT`/`OFFSET` integer-constant
+/// requirement, so `… LIMIT n` / `LIMIT $1` table bodies can be
+/// created. Values are neutral (0 / '' / false / epoch).
+pub fn dummy_literal_sql(ty: SqlType) -> String {
+    match ty {
+        SqlType::Bool => "false".to_string(),
+        SqlType::Short | SqlType::Int | SqlType::Long => "0".to_string(),
+        SqlType::Real | SqlType::Float => "0.0".to_string(),
+        SqlType::Symbol | SqlType::Text | SqlType::Null => "''".to_string(),
+        SqlType::Timestamp => "'1970-01-01'::timestamp".to_string(),
+        SqlType::Date => "'1970-01-01'::date".to_string(),
+        SqlType::Numeric(tm) => {
+            if tm == crate::types::NUMERIC_UNCONSTRAINED {
+                "0".to_string()
+            } else {
+                format!("0::{}", sql_type_name(ty))
+            }
+        }
+        SqlType::Uuid => "'00000000-0000-0000-0000-000000000000'::uuid".to_string(),
     }
 }
 
@@ -496,6 +611,93 @@ pub fn castable(from: SqlType, to: SqlType) -> bool {
     to == SqlType::Text
 }
 
+/// Implicit-cast widening distance for overload resolution
+/// (review F7): PostgreSQL function resolution considers only
+/// *implicit* casts — assignment casts (e.g. bigint→text,
+/// numeric→integer, anything→text) do not make an overload
+/// viable. Returns the widening distance when `from` implicitly
+/// casts to `to`, else `None`. Exact matches are handled by
+/// [`match_score`], not here.
+pub fn implicit_widening(from: SqlType, to: SqlType) -> Option<usize> {
+    let int_rank = |t: SqlType| match t {
+        SqlType::Short => Some(0usize),
+        SqlType::Int => Some(1),
+        SqlType::Long => Some(2),
+        _ => None,
+    };
+    let both_numeric_typmods = matches!((from, to), (SqlType::Numeric(_), SqlType::Numeric(_)));
+    if both_numeric_typmods {
+        return None; // exact-equivalent, handled by match_score
+    }
+    if let (Some(fr), Some(tr)) = (int_rank(from), int_rank(to)) {
+        if tr > fr {
+            return Some(tr - fr);
+        }
+        return None;
+    }
+    if from.is_integer() {
+        return Some(match to {
+            // int8→double is the shortest path; the preferred
+            // type (double) also wins the tie-break in match_score.
+            SqlType::Float => 3 - int_rank(from).unwrap(),
+            SqlType::Real => 4 - int_rank(from).unwrap(),
+            SqlType::Numeric(_) => 4 - int_rank(from).unwrap(),
+            _ => return None,
+        });
+    }
+    match (from, to) {
+        (SqlType::Real, SqlType::Float) => Some(1),
+        (SqlType::Real, SqlType::Numeric(_)) => Some(2),
+        (SqlType::Float, SqlType::Numeric(_)) => Some(1),
+        (SqlType::Numeric(_), SqlType::Float) => Some(1),
+        (SqlType::Numeric(_), SqlType::Real) => Some(2),
+        (SqlType::Date, SqlType::Timestamp) => Some(1),
+        _ => None,
+    }
+}
+
+/// Overload-match score for one argument (review F7), as a
+/// lexicographic `(tier, distance, preferred_penalty)` triple
+/// summed component-wise over arguments:
+/// exact (incl. text/symbol and numeric-typmod equivalence) = 0;
+/// NULL literal = 1; implicit widening = 2 (distance = widening
+/// steps; penalty 0 when the target is the numeric category's
+/// preferred type, `double`, else 1 — PostgreSQL's tie-break);
+/// a text *literal* coercible to the parameter = 3 (unknown-type
+/// literal resolution). `None` = overload not viable.
+pub type MatchScore = (usize, usize, usize);
+
+pub fn match_score(from: SqlType, to: SqlType, text_literal: bool) -> Option<MatchScore> {
+    let textish = |t: SqlType| matches!(t, SqlType::Text | SqlType::Symbol);
+    if from == to
+        || (textish(from) && textish(to))
+        || matches!((from, to), (SqlType::Numeric(_), SqlType::Numeric(_)))
+    {
+        return Some((0, 0, 0));
+    }
+    if from == SqlType::Null {
+        return Some((1, 0, 0));
+    }
+    if let Some(distance) = implicit_widening(from, to) {
+        let preferred_penalty = if to == SqlType::Float && from.is_numeric() {
+            0
+        } else {
+            1
+        };
+        return Some((2, distance, preferred_penalty));
+    }
+    if text_literal && textish(from) && castable(from, to) {
+        return Some((3, 0, 0));
+    }
+    None
+}
+
+/// Whether a planned expression is a text literal (unknown-type
+/// literal resolution in [`match_score`]).
+pub fn is_text_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal(Value::Text(_)))
+}
+
 fn unsupported(what: impl std::fmt::Display) -> Error {
     Error::Unsupported(what.to_string())
 }
@@ -511,6 +713,14 @@ fn type_error(what: impl std::fmt::Display) -> Error {
 /// Parse SQL text that must be a single expression.
 pub fn parse_expr_text(text: &str) -> Result<sast::Expr> {
     let wrapped = format!("SELECT {text}");
+    // Depth-guard the raw text before building a deep AST: the
+    // recursive walks over the parsed body (placeholder
+    // substitution, dependency collection) can overflow the
+    // stack on a several-hundred-term flat chain before the
+    // planner's own depth guard ever runs (the outer CREATE
+    // statement hides the body inside a dollar-quoted string,
+    // so its text guard never sees the chain).
+    super::pg_compat::validate_sql_text_shape(&wrapped)?;
     let stmts =
         Parser::parse_sql(&GenericDialect {}, &wrapped).map_err(|e| Error::Parse(e.to_string()))?;
     extract_single_projection(&stmts)
@@ -520,12 +730,59 @@ pub fn parse_expr_text(text: &str) -> Result<sast::Expr> {
 /// `SELECT <expr>` with no `FROM`/clauses. Returns the expression.
 pub fn parse_scalar_body(body: &str) -> Result<sast::Expr> {
     let trimmed = body.trim();
-    if starts_with_select(trimmed) {
+    // See `parse_expr_text`: refuse over-deep bodies from the
+    // raw text, before any recursive AST walk.
+    super::pg_compat::validate_sql_text_shape(trimmed)?;
+    // Leading `--`/`/* … */` comments must not disguise a SELECT
+    // body (review F13): detect on the comment-stripped prefix,
+    // but parse the original text (the parser skips comments).
+    if starts_with_select(strip_leading_comments(trimmed)) {
         let stmts = Parser::parse_sql(&GenericDialect {}, trimmed)
             .map_err(|e| Error::Parse(e.to_string()))?;
         extract_single_projection(&stmts)
     } else {
         parse_expr_text(trimmed)
+    }
+}
+
+/// Strip leading whitespace and `--`/`/* … */` comments
+/// (block comments nest, as in PostgreSQL). Returns the first
+/// non-comment token start.
+fn strip_leading_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(i) => text = &rest[i + 1..],
+                None => return "",
+            }
+        } else if text.starts_with("/*") {
+            let bytes = text.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return "";
+            }
+            text = &text[i..];
+        } else {
+            return text;
+        }
     }
 }
 
@@ -597,23 +854,95 @@ fn extract_single_projection(stmts: &[sast::Statement]) -> Result<sast::Expr> {
                 .to_string(),
         ));
     }
-    match select.projection.as_slice() {
-        [sast::SelectItem::UnnamedExpr(e)] => Ok(e.clone()),
-        [sast::SelectItem::ExprWithAlias { expr, .. }] => Ok(expr.clone()),
-        [sast::SelectItem::ExprWithAliases { expr, .. }] => Ok(expr.clone()),
-        _ => Err(Error::Unsupported(
-            "scalar function body must return exactly one expression".to_string(),
-        )),
+    let expr = match select.projection.as_slice() {
+        [sast::SelectItem::UnnamedExpr(e)] => e,
+        [sast::SelectItem::ExprWithAlias { expr, .. }] => expr,
+        [sast::SelectItem::ExprWithAliases { expr, .. }] => expr,
+        _ => {
+            return Err(Error::Unsupported(
+                "scalar function body must return exactly one expression".to_string(),
+            ));
+        }
+    };
+    // Refuse over-deep bodies from the *parsed* AST (iterative
+    // walk) before any recursive substituter/planner walk sees
+    // them: a flat several-hundred-term chain has AST depth in
+    // the hundreds while its text-guard simulation stays shallow.
+    super::pg_compat::walk_expr_read(expr, &mut |_| Ok(()))?;
+    Ok(expr.clone())
+}
+
+/// Collect the (unqualified, normalized) names of every base
+/// table named in a parsed query's FROM clauses, recursing into
+/// CTEs, derived tables, nested joins and set-operation arms.
+/// Used at CREATE to refuse table-function parameters whose name
+/// collides with a body column (review F5): the substituter
+/// rewrites bare identifiers by name, so such a parameter would
+/// silently replace the column everywhere.
+pub fn collect_from_table_names(q: &sast::Query) -> Vec<String> {
+    fn factor(f: &sast::TableFactor, out: &mut Vec<String>) {
+        match f {
+            sast::TableFactor::Table { name, .. } => {
+                if let Ok(n) = super::plan::object_name_last(name) {
+                    out.push(n);
+                }
+            }
+            sast::TableFactor::Derived { subquery, .. } => query(subquery, out),
+            sast::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => with_joins(table_with_joins, out),
+            _ => {}
+        }
     }
+    fn with_joins(twj: &sast::TableWithJoins, out: &mut Vec<String>) {
+        factor(&twj.relation, out);
+        for j in &twj.joins {
+            factor(&j.relation, out);
+        }
+    }
+    fn set_expr(body: &sast::SetExpr, out: &mut Vec<String>) {
+        match body {
+            sast::SetExpr::Select(select) => {
+                for twj in &select.from {
+                    with_joins(twj, out);
+                }
+            }
+            sast::SetExpr::Query(q) => query(q, out),
+            sast::SetExpr::SetOperation { left, right, .. } => {
+                set_expr(left, out);
+                set_expr(right, out);
+            }
+            _ => {}
+        }
+    }
+    fn query(q: &sast::Query, out: &mut Vec<String>) {
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                query(&cte.query, out);
+            }
+        }
+        set_expr(&q.body, out);
+    }
+    let mut out = Vec::new();
+    query(q, &mut out);
+    out
 }
 
 /// Parse a table-function body: exactly one `SELECT` query.
 /// DML bodies are refused with a clear error.
 pub fn parse_query_body(body: &str) -> Result<sast::Query> {
+    // See `parse_expr_text`: refuse over-deep bodies from the
+    // raw text, before any recursive AST walk.
+    super::pg_compat::validate_sql_text_shape(body)?;
     let stmts =
         Parser::parse_sql(&GenericDialect {}, body).map_err(|e| Error::Parse(e.to_string()))?;
     match stmts.as_slice() {
-        [sast::Statement::Query(q)] => Ok((**q).clone()),
+        [sast::Statement::Query(q)] => {
+            // Iterative depth validation before the recursive
+            // substituter/planner walks (see extract_single_projection).
+            super::pg_compat::validate_query_depth(q)?;
+            Ok((**q).clone())
+        }
         [other] => Err(Error::Unsupported(format!(
             "table function body must be a SELECT query, not a {other} statement (no DML inside functions)"
         ))),
@@ -657,17 +986,23 @@ pub struct ParamSubstituter {
     pub bad_placeholder: Option<String>,
     /// Number of substitutions performed.
     pub replacements: usize,
+    /// Per-parameter substitution counts (review F2: a volatile
+    /// table-function argument bound to a parameter substituted
+    /// more than once would be evaluated that many times).
+    pub refs: Vec<usize>,
 }
 
 impl ParamSubstituter {
     pub fn new(names: Vec<Option<String>>, args: Vec<sast::Expr>, by_name: bool) -> Self {
         debug_assert_eq!(names.len(), args.len());
+        let refs = vec![0usize; args.len()];
         ParamSubstituter {
             names,
             args,
             by_name,
             bad_placeholder: None,
             replacements: 0,
+            refs,
         }
     }
 
@@ -946,6 +1281,7 @@ impl ParamSubstituter {
                 if let Some(idx) = self.name_index(ident) {
                     *e = self.args[idx].clone();
                     self.replacements += 1;
+                    self.refs[idx] += 1;
                 }
                 return;
             }
@@ -954,6 +1290,7 @@ impl ParamSubstituter {
                     if let Some(idx) = self.placeholder_index(text) {
                         *e = self.args[idx].clone();
                         self.replacements += 1;
+                        self.refs[idx] += 1;
                     }
                 }
                 return;
@@ -1235,6 +1572,164 @@ fn check_planned_inner(expr: &Expr, allow_columns: bool, count: &mut usize) -> R
     }
 }
 
+/// Child expressions of a planned expression (for read-only
+/// walks: volatility detection, parameter-reference counting).
+fn planned_children<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Literal(_) | Expr::Default | Expr::Column { .. } => {}
+        Expr::Unary { expr, .. } => out.push(expr),
+        Expr::Binary { left, right, .. } => {
+            out.push(left);
+            out.push(right);
+        }
+        Expr::IsNull { expr, .. } => out.push(expr),
+        Expr::InList { expr, list, .. } => {
+            out.push(expr);
+            out.extend(list.iter());
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            out.push(expr);
+            out.push(low);
+            out.push(high);
+        }
+        Expr::Like { expr, pattern, .. } => {
+            out.push(expr);
+            out.push(pattern);
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                out.push(op);
+            }
+            for (cond, res) in whens {
+                out.push(cond);
+                out.push(res);
+            }
+            if let Some(els) = else_result {
+                out.push(els);
+            }
+        }
+        Expr::Cast { expr, .. } => out.push(expr),
+        Expr::Function { args, .. } => out.extend(args.iter()),
+        Expr::Extract { expr, .. } => out.push(expr),
+        Expr::Aggregate { .. } | Expr::Window { .. } => {}
+        Expr::IsDistinctFrom { left, right, .. } => {
+            out.push(left);
+            out.push(right);
+        }
+        Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {}
+    }
+}
+
+/// Whether a planned expression is volatile *for duplication
+/// purposes* (review F2): it contains a call whose result differs
+/// per evaluation (`random()`, `gen_random_uuid()`, ...), so
+/// evaluating it once per parameter *reference* (inlining clones
+/// the argument) would change semantics vs PostgreSQL's once-per
+/// -call evaluation. `now()`/`statement_timestamp` are
+/// statement-constant in this engine and `nextval` is
+/// pre-resolved to a literal before planning, so they are safe to
+/// duplicate; `currval`/`txid_current` are likewise stable within
+/// a statement/transaction. Everything else `is_volatile_function`
+/// (plan.rs) flags counts here.
+pub fn expr_is_volatile_for_duplication(expr: &Expr) -> bool {
+    let mut stack = vec![expr];
+    let mut children = Vec::new();
+    while let Some(e) = stack.pop() {
+        if let Expr::Function { name, .. } = e {
+            let lower = name.to_ascii_lowercase();
+            if (super::plan::is_volatile_function(&lower) || lower == "gen_random_guid")
+                && !matches!(
+                    lower.as_str(),
+                    "now"
+                        | "statement_timestamp"
+                        | "txid_current"
+                        | "pg_current_xact_id"
+                        | "currval"
+                        | "lastval"
+                )
+            {
+                return true;
+            }
+        }
+        children.clear();
+        planned_children(e, &mut children);
+        stack.append(&mut children);
+    }
+    false
+}
+
+/// Per-parameter reference counts in a planned scalar body:
+/// `refs[i]` = number of times parameter column `i` occurs.
+/// Inlining clones the argument at every occurrence, so a
+/// volatile argument may only be bound to a parameter with
+/// `refs[i] + (strict guard ? 1 : 0) <= 1` (review F2).
+pub fn count_param_refs(expr: &Expr, nparams: usize) -> Vec<usize> {
+    let mut refs = vec![0usize; nparams];
+    let mut stack = vec![expr];
+    let mut children = Vec::new();
+    while let Some(e) = stack.pop() {
+        if let Expr::Column { idx, .. } = e {
+            if *idx < nparams {
+                refs[*idx] += 1;
+            }
+        }
+        children.clear();
+        planned_children(e, &mut children);
+        stack.append(&mut children);
+    }
+    refs
+}
+
+/// Number of nodes in a planned expression tree (iterative,
+/// saturating at `MAX_UDF_EXPANSION_NODES + 1`). Aggregate/window
+/// registry references and scalar subqueries count as one node
+/// (their payloads are not expression subtrees).
+pub fn count_planned_nodes(expr: &Expr) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![expr];
+    let mut children = Vec::new();
+    while let Some(e) = stack.pop() {
+        count += 1;
+        if count > MAX_UDF_EXPANSION_NODES {
+            return count;
+        }
+        children.clear();
+        planned_children(e, &mut children);
+        stack.append(&mut children);
+    }
+    count
+}
+
+/// Check one bound argument for the F2 duplication hazard and
+/// return a clear refusal if evaluating it more than once would
+/// change semantics. `evals` is the total number of times the
+/// argument expression will be evaluated after inlining
+/// (body references + STRICT guard).
+pub fn check_volatile_argument(
+    func_name: &str,
+    param_index: usize,
+    arg: &Expr,
+    evals: usize,
+) -> Result<()> {
+    if evals > 1 && expr_is_volatile_for_duplication(arg) {
+        return Err(Error::TypeError(format!(
+            "function {func_name}: volatile argument for parameter ${} would be evaluated \
+             {evals} times after inlining (PostgreSQL evaluates each argument once per call); \
+             bind it to a single-use parameter, materialise it in a CTE/subquery, or pass a \
+             non-volatile expression",
+            param_index + 1
+        )));
+    }
+    Ok(())
+}
+
 /// Substitute parameter columns (`0..args.len()`) in a planned
 /// scalar body with the planned argument expressions, counting
 /// nodes against [`MAX_UDF_EXPANSION_NODES`] and refusing the
@@ -1495,6 +1990,56 @@ impl crate::Engine {
     }
 
     fn function_file_name(func: &UserFunction) -> String {
+        // Injective byte escaping (the pre-fix `-`/`_` substitution
+        // collided e.g. `a.b` with `a_b`): [A-Za-z0-9-] pass
+        // through, `_` becomes `__`, every other byte becomes
+        // `_XX` (two lowercase hex digits). Decoding is then
+        // unambiguous, so distinct (name, signature) identities
+        // never share a file name. If the escaped identity would
+        // exceed filesystem limits (many-parameter signatures),
+        // truncate the escaped form and append a 64-bit FNV-1a
+        // hash of the full identity (same algorithm on every
+        // node, so leader/follower file names agree).
+        fn escape(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for &b in s.as_bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => out.push(b as char),
+                    b'_' => out.push_str("__"),
+                    _ => {
+                        out.push('_');
+                        out.push_str(&format!("{b:02x}"));
+                    }
+                }
+            }
+            out
+        }
+        let identity = format!("{}\u{0}{}", func.name, func.signature_types());
+        let escaped = format!(
+            "{}__{}",
+            escape(&func.name),
+            escape(&func.signature_types())
+        );
+        let base = if escaped.len() > 120 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in identity.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            // Escaped output is pure ASCII, so byte-truncation is
+            // also char-boundary-safe.
+            format!("{}__h{:016x}", &escaped[..120], h)
+        } else {
+            escaped
+        };
+        format!("{base}.sql")
+    }
+
+    /// Pre-fix file name for `func` (lossy `-`/`_` substitution).
+    /// Used only to clean up orphaned files written by older
+    /// binaries when a function is dropped/replaced after an
+    /// upgrade; never used for new writes.
+    fn legacy_function_file_name(func: &UserFunction) -> String {
         let slug: String = func
             .signature_types()
             .chars()
@@ -1541,6 +2086,13 @@ impl crate::Engine {
                 f.sync_all()?;
             }
             std::fs::rename(&tmp, &path)?;
+            // Remove any pre-fix (lossy-slug) file for the same
+            // overload so a later reload cannot resurrect a stale
+            // definition next to the canonical one.
+            let legacy = dir.join(Self::legacy_function_file_name(func));
+            if legacy != path {
+                let _ = std::fs::remove_file(&legacy);
+            }
             crate::partition::sync_dir_best_effort(&dir);
         }
         let mut functions = self.functions.write().unwrap_or_else(|p| p.into_inner());
@@ -1583,6 +2135,18 @@ impl crate::Engine {
                     let mut tmp_os = path.as_os_str().to_owned();
                     tmp_os.push(".tmp");
                     let _ = std::fs::remove_file(std::path::PathBuf::from(tmp_os));
+                    // Pre-fix file name for the same overload (see
+                    // `legacy_function_file_name`): without this, an
+                    // upgraded node's DROP would leave the old file
+                    // behind and the function would resurrect on
+                    // the next open.
+                    let legacy = dir.join(Self::legacy_function_file_name(&f));
+                    if legacy != path {
+                        let _ = std::fs::remove_file(&legacy);
+                        let mut ltmp = legacy.as_os_str().to_owned();
+                        ltmp.push(".tmp");
+                        let _ = std::fs::remove_file(std::path::PathBuf::from(ltmp));
+                    }
                     crate::partition::sync_dir_best_effort(&dir);
                 }
                 true
@@ -1607,25 +2171,57 @@ impl crate::Engine {
         }
     }
 
-    /// First object that depends on a function called `name`:
-    /// a view whose defining query mentions `name(`, or another
-    /// function body that mentions it. Returns a description for
-    /// the error message (`view "v"` / `function g(bigint)`).
-    /// The function identified by `self_signature` is excluded
-    /// (a body mentioning its own name is recursion, handled by
-    /// the depth guard, not a drop dependency).
-    pub(crate) fn function_dependent(&self, name: &str, self_signature: &str) -> Option<String> {
+    /// First object that depends on `target`: a view whose
+    /// defining query contains a call that resolves to `target`,
+    /// or another function body containing such a call (review
+    /// F8 — AST-based, signature-aware; the previous plain-text
+    /// scan was bypassable via quoted calls, false-positive on
+    /// string literals, and ignored overloads). Functions also
+    /// being dropped in the same statement are excluded, so a
+    /// mutually-recursive pair created via OR REPLACE can be
+    /// dropped together (self-recursion is likewise excluded —
+    /// the depth guard handles it).
+    pub(crate) fn function_dependent(
+        &self,
+        target: &UserFunction,
+        also_dropping: &[UserFunction],
+    ) -> Option<String> {
+        let dropping: Vec<String> = also_dropping.iter().map(|f| f.signature()).collect();
         let views = self.views.read().unwrap_or_else(|p| p.into_inner()).clone();
         for (view_name, sql) in &views {
-            if mentions_call(sql, name) {
+            let mut coll = DepCollector {
+                engine: self,
+                param_tys: Vec::new(),
+                calls: Vec::new(),
+            };
+            if let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, sql) {
+                for stmt in &stmts {
+                    if let sast::Statement::Query(q) = stmt {
+                        coll.query(q, &DepScope::new());
+                    }
+                }
+            }
+            if coll.calls.iter().any(|c| c.matches(target)) {
                 return Some(format!("view {view_name:?}"));
             }
         }
         for func in self.all_user_functions() {
-            if func.signature() == self_signature {
+            if func.signature() == target.signature() || dropping.contains(&func.signature()) {
                 continue;
             }
-            if mentions_call(&func.body_sql, name) {
+            let mut coll = DepCollector {
+                engine: self,
+                param_tys: func.params.iter().map(|p| (p.name.clone(), p.ty)).collect(),
+                calls: Vec::new(),
+            };
+            if func.is_scalar() {
+                if let Ok(ast) = parse_scalar_body(&func.body_sql) {
+                    coll.expr(&ast, &DepScope::new());
+                }
+            } else if let Ok(q) = parse_query_body(&func.body_sql) {
+                coll.query(&q, &DepScope::new());
+            }
+            if coll.calls.iter().any(|c| c.matches(target)) {
                 return Some(format!("function {}", func.signature()));
             }
         }
@@ -1633,29 +2229,607 @@ impl crate::Engine {
     }
 }
 
-/// Whether SQL text mentions a call `name(` (word-boundary,
-/// case-insensitive, whitespace allowed before the parenthesis).
-fn mentions_call(sql: &str, name: &str) -> bool {
-    let lower = sql.to_ascii_lowercase();
-    let needle = name.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut start = 0usize;
-    while let Some(pos) = lower[start..].find(&needle) {
-        let at = start + pos;
-        let before_ok = at == 0
-            || !(bytes[at - 1].is_ascii_alphanumeric()
-                || bytes[at - 1] == b'_'
-                || bytes[at - 1] == b'$');
-        let mut i = at + needle.len();
-        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\n') {
-            i += 1;
+/// One function-call site found by [`DepCollector`]: the
+/// normalized qualifier/name plus, per argument, the parameter
+/// name (for named notation) and the statically classified
+/// argument type when known (`None` = unknown, assumed to match).
+struct CallSite {
+    qualifier: Vec<String>,
+    name: String,
+    args: Vec<(Option<String>, Option<SqlType>, bool)>,
+}
+
+impl CallSite {
+    /// Whether this call could resolve to `target` under the
+    /// same binding + implicit-cast rules as call planning
+    /// (review F7/F8): schema qualifier must be absent/`public`,
+    /// named arguments must name target parameters, supplied
+    /// arity must fill every non-default parameter, and every
+    /// statically-known argument type must be matchable.
+    fn matches(&self, target: &UserFunction) -> bool {
+        if self.name != target.name {
+            return false;
         }
-        if before_ok && i < bytes.len() && bytes[i] == b'(' {
-            return true;
+        if !self.qualifier.is_empty() && !self.qualifier.iter().map(|s| s.as_str()).eq(["public"]) {
+            return false;
         }
-        start = at + needle.len();
+        let mut filled: Vec<Option<(Option<SqlType>, bool)>> = vec![None; target.params.len()];
+        let mut positional = 0usize;
+        for (aname, aty, is_lit) in &self.args {
+            let slot = match aname {
+                Some(n) => match target
+                    .params
+                    .iter()
+                    .position(|p| p.name.as_deref() == Some(n.as_str()))
+                {
+                    Some(s) => s,
+                    None => return false,
+                },
+                None => {
+                    let s = positional;
+                    positional += 1;
+                    s
+                }
+            };
+            if slot >= filled.len() || filled[slot].is_some() {
+                return false;
+            }
+            filled[slot] = Some((*aty, *is_lit));
+        }
+        for (i, p) in target.params.iter().enumerate() {
+            match &filled[i] {
+                None => {
+                    if p.default_sql.is_none() {
+                        return false;
+                    }
+                }
+                Some((Some(aty), is_lit)) => {
+                    if match_score(*aty, p.ty, *is_lit).is_none() {
+                        return false;
+                    }
+                }
+                Some((None, _)) => {}
+            }
+        }
+        true
     }
-    false
+}
+
+/// Read-only AST walker collecting function-call sites from a
+/// view definition or function body (review F8), tracking the
+/// FROM scope (base-table columns) and the enclosing function's
+/// parameter types so argument types can be classified for
+/// signature-aware matching. Mirrors the `ParamSubstituter`
+/// walk shapes; exotic expression forms not listed contribute
+/// no call sites (a dependent missed there fails soft at call
+/// time with an undefined-function error, never silently).
+struct DepCollector<'e> {
+    engine: &'e crate::Engine,
+    param_tys: Vec<(Option<String>, SqlType)>,
+    calls: Vec<CallSite>,
+}
+
+/// `(qualifier key, [(column name, type)])` per FROM source.
+type DepScope = Vec<(String, Vec<(String, SqlType)>)>;
+
+fn dep_ident_parts(name: &sast::ObjectName) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(name.0.len());
+    for part in &name.0 {
+        out.push(super::plan::norm_ident(part.as_ident()?));
+    }
+    Some(out)
+}
+
+impl<'e> DepCollector<'e> {
+    fn classify(&self, e: &sast::Expr, scope: &DepScope) -> (Option<SqlType>, bool) {
+        match e {
+            sast::Expr::Value(v) => match &v.value {
+                sast::Value::Number(text, _) => {
+                    let t = text.trim();
+                    let ty = if t.contains('.') || t.contains('e') || t.contains('E') {
+                        SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
+                    } else {
+                        SqlType::Long
+                    };
+                    (Some(ty), false)
+                }
+                sast::Value::SingleQuotedString(_) | sast::Value::DoubleQuotedString(_) => {
+                    (Some(SqlType::Text), true)
+                }
+                sast::Value::Boolean(_) => (Some(SqlType::Bool), false),
+                sast::Value::Null => (Some(SqlType::Null), false),
+                sast::Value::Placeholder(text) => {
+                    let ty = text
+                        .trim()
+                        .strip_prefix('$')
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|n| {
+                            if n >= 1 {
+                                self.param_tys.get(n - 1)
+                            } else {
+                                None
+                            }
+                        })
+                        .map(|(_, t)| *t);
+                    (ty, false)
+                }
+                _ => (None, false),
+            },
+            sast::Expr::Cast { data_type, .. } => {
+                (super::plan::sql_type_from_data_type(data_type).ok(), false)
+            }
+            sast::Expr::Nested(inner) => self.classify(inner, scope),
+            sast::Expr::UnaryOp { expr, .. } => self.classify(expr, scope),
+            sast::Expr::Identifier(ident) => {
+                if ident.quote_style.is_none() {
+                    let wanted = ident.value.to_ascii_lowercase();
+                    if let Some((_, t)) = self
+                        .param_tys
+                        .iter()
+                        .find(|(n, _)| n.as_deref() == Some(wanted.as_str()))
+                    {
+                        return (Some(*t), false);
+                    }
+                }
+                (
+                    self.scope_lookup(scope, None, &ident.value, ident.quote_style.is_some()),
+                    false,
+                )
+            }
+            sast::Expr::CompoundIdentifier(parts) => {
+                let (ty, _) = if parts.len() >= 2 {
+                    let col = &parts[parts.len() - 1];
+                    let qual = &parts[parts.len() - 2];
+                    (
+                        self.scope_lookup(scope, Some(qual), &col.value, col.quote_style.is_some()),
+                        false,
+                    )
+                } else {
+                    (None, false)
+                };
+                (ty, false)
+            }
+            _ => (None, false),
+        }
+    }
+
+    fn scope_lookup(
+        &self,
+        scope: &DepScope,
+        qualifier: Option<&sast::Ident>,
+        column: &str,
+        quoted: bool,
+    ) -> Option<SqlType> {
+        let col_matches = |stored: &str| {
+            if quoted {
+                stored == column
+            } else {
+                stored.eq_ignore_ascii_case(column)
+            }
+        };
+        match qualifier {
+            Some(q) => {
+                let qname = super::plan::norm_ident(q);
+                for (key, cols) in scope {
+                    if *key == qname {
+                        for (cname, ty) in cols {
+                            if col_matches(cname) {
+                                return Some(*ty);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            None => {
+                for (_, cols) in scope {
+                    for (cname, ty) in cols {
+                        if col_matches(cname) {
+                            return Some(*ty);
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn record(&mut self, name: &sast::ObjectName, args: &[sast::FunctionArg], scope: &DepScope) {
+        let Some(parts) = dep_ident_parts(name) else {
+            return;
+        };
+        let Some((last, qual)) = parts.split_last() else {
+            return;
+        };
+        let classified: Vec<(Option<String>, Option<SqlType>, bool)> = args
+            .iter()
+            .map(|a| match a {
+                sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                    let (t, lit) = self.classify(e, scope);
+                    (None, t, lit)
+                }
+                sast::FunctionArg::Named {
+                    name,
+                    arg: sast::FunctionArgExpr::Expr(e),
+                    ..
+                } => {
+                    let (t, lit) = self.classify(e, scope);
+                    (Some(super::plan::norm_ident(name)), t, lit)
+                }
+                _ => (None, None, false),
+            })
+            .collect();
+        self.calls.push(CallSite {
+            qualifier: qual.to_vec(),
+            name: last.clone(),
+            args: classified,
+        });
+    }
+
+    fn function_arg(&mut self, arg: &sast::FunctionArg, scope: &DepScope) {
+        match arg {
+            sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))
+            | sast::FunctionArg::Named {
+                arg: sast::FunctionArgExpr::Expr(e),
+                ..
+            } => self.expr(e, scope),
+            _ => {}
+        }
+    }
+
+    fn query(&mut self, q: &sast::Query, outer: &DepScope) {
+        let mut scope: DepScope = outer.clone();
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                self.query(&cte.query, outer);
+            }
+        }
+        self.set_expr(&q.body, &mut scope);
+        if let Some(order_by) = &q.order_by {
+            if let sast::OrderByKind::Expressions(exprs) = &order_by.kind {
+                for ob in exprs {
+                    self.expr(&ob.expr, &scope);
+                }
+            }
+        }
+        if let Some(limit) = &q.limit_clause {
+            match limit {
+                sast::LimitClause::LimitOffset { limit, offset, .. } => {
+                    if let Some(l) = limit {
+                        self.expr(l, &scope);
+                    }
+                    if let Some(o) = offset {
+                        self.expr(&o.value, &scope);
+                    }
+                }
+                sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                    self.expr(offset, &scope);
+                    self.expr(limit, &scope);
+                }
+            }
+        }
+    }
+
+    fn set_expr(&mut self, body: &sast::SetExpr, scope: &mut DepScope) {
+        match body {
+            sast::SetExpr::Select(select) => self.select(select, scope),
+            sast::SetExpr::Query(q) => self.query(q, scope),
+            sast::SetExpr::SetOperation { left, right, .. } => {
+                self.set_expr(left, scope);
+                self.set_expr(right, scope);
+            }
+            sast::SetExpr::Values(values) => {
+                for row in &values.rows {
+                    for e in row.iter() {
+                        self.expr(e, scope);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn select(&mut self, select: &sast::Select, scope: &mut DepScope) {
+        // FROM first (calls recorded against the outer scope),
+        // building this query's scope for the remaining clauses.
+        let base_len = scope.len();
+        for twj in &select.from {
+            self.table_with_joins(twj, scope);
+        }
+        for item in &select.projection {
+            match item {
+                sast::SelectItem::UnnamedExpr(e) => self.expr(e, scope),
+                sast::SelectItem::ExprWithAlias { expr, .. } => self.expr(expr, scope),
+                sast::SelectItem::ExprWithAliases { expr, .. } => self.expr(expr, scope),
+                _ => {}
+            }
+        }
+        for lv in &select.lateral_views {
+            self.expr(&lv.lateral_view, scope);
+        }
+        if let Some(p) = &select.prewhere {
+            self.expr(p, scope);
+        }
+        if let Some(s) = &select.selection {
+            self.expr(s, scope);
+        }
+        if let sast::GroupByExpr::Expressions(exprs, _) = &select.group_by {
+            for e in exprs {
+                self.expr(e, scope);
+            }
+        }
+        for e in &select.cluster_by {
+            self.expr(e, scope);
+        }
+        for e in &select.distribute_by {
+            self.expr(e, scope);
+        }
+        for ob in &select.sort_by {
+            self.expr(&ob.expr, scope);
+        }
+        if let Some(h) = &select.having {
+            self.expr(h, scope);
+        }
+        for def in &select.named_window {
+            if let sast::NamedWindowExpr::WindowSpec(spec) = &def.1 {
+                self.window_spec(spec, scope);
+            }
+        }
+        if let Some(qualify) = &select.qualify {
+            self.expr(qualify, scope);
+        }
+        scope.truncate(base_len);
+    }
+
+    fn table_with_joins(&mut self, twj: &sast::TableWithJoins, scope: &mut DepScope) {
+        self.table_factor(&twj.relation, scope);
+        for join in &twj.joins {
+            self.table_factor(&join.relation, scope);
+            if let sast::JoinOperator::AsOf {
+                match_condition, ..
+            } = &join.join_operator
+            {
+                self.expr(match_condition, scope);
+            }
+        }
+    }
+
+    fn table_factor(&mut self, f: &sast::TableFactor, scope: &mut DepScope) {
+        match f {
+            sast::TableFactor::Table {
+                name, args, alias, ..
+            } => {
+                if let Some(args) = args {
+                    self.record(name, &args.args, scope);
+                    for a in &args.args {
+                        self.function_arg(a, scope);
+                    }
+                }
+                // Scope entry from the base table (if resolvable).
+                let key = match alias {
+                    Some(a) => super::plan::norm_ident(&a.name),
+                    None => super::plan::object_name_last(name).unwrap_or_default(),
+                };
+                let cols = match super::plan::object_name_last(name) {
+                    Ok(tname) => match self.engine.lookup_table(&tname) {
+                        Ok(h) => h
+                            .schema()
+                            .iter()
+                            .map(|c| (c.name.clone(), SqlType::from_column_def(c)))
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    },
+                    Err(_) => Vec::new(),
+                };
+                scope.push((key, cols));
+            }
+            sast::TableFactor::Derived { subquery, .. } => self.query(subquery, scope),
+            sast::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => self.table_with_joins(table_with_joins, scope),
+            sast::TableFactor::Function { name, args, .. } => {
+                self.record(name, args, scope);
+                for a in args {
+                    self.function_arg(a, scope);
+                }
+            }
+            sast::TableFactor::TableFunction { expr, .. } => self.expr(expr, scope),
+            sast::TableFactor::UNNEST { array_exprs, .. } => {
+                for e in array_exprs {
+                    self.expr(e, scope);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn window_spec(&mut self, spec: &sast::WindowSpec, scope: &DepScope) {
+        for e in &spec.partition_by {
+            self.expr(e, scope);
+        }
+        for ob in &spec.order_by {
+            self.expr(&ob.expr, scope);
+        }
+    }
+
+    fn function_arguments(
+        &mut self,
+        args: &sast::FunctionArguments,
+        name: &sast::ObjectName,
+        scope: &DepScope,
+    ) {
+        match args {
+            sast::FunctionArguments::List(list) => {
+                self.record(name, &list.args, scope);
+                for arg in &list.args {
+                    self.function_arg(arg, scope);
+                }
+            }
+            sast::FunctionArguments::Subquery(q) => self.query(q, scope),
+            sast::FunctionArguments::None => {
+                self.record(name, &[], scope);
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &sast::Expr, scope: &DepScope) {
+        match e {
+            sast::Expr::Nested(inner) => self.expr(inner, scope),
+            sast::Expr::UnaryOp { expr, .. } => self.expr(expr, scope),
+            sast::Expr::BinaryOp { left, right, .. } => {
+                self.expr(left, scope);
+                self.expr(right, scope);
+            }
+            sast::Expr::IsNull(inner)
+            | sast::Expr::IsNotNull(inner)
+            | sast::Expr::IsTrue(inner)
+            | sast::Expr::IsNotTrue(inner)
+            | sast::Expr::IsFalse(inner)
+            | sast::Expr::IsNotFalse(inner)
+            | sast::Expr::IsUnknown(inner)
+            | sast::Expr::IsNotUnknown(inner) => self.expr(inner, scope),
+            sast::Expr::IsDistinctFrom(left, right)
+            | sast::Expr::IsNotDistinctFrom(left, right) => {
+                self.expr(left, scope);
+                self.expr(right, scope);
+            }
+            sast::Expr::Between {
+                expr, low, high, ..
+            } => {
+                self.expr(expr, scope);
+                self.expr(low, scope);
+                self.expr(high, scope);
+            }
+            sast::Expr::In { expr, target, .. } => {
+                self.expr(expr, scope);
+                match target {
+                    sast::InTarget::List(elems) => {
+                        for el in elems {
+                            self.expr(el, scope);
+                        }
+                    }
+                    sast::InTarget::Subquery(q) => self.query(q, scope),
+                    _ => {}
+                }
+            }
+            sast::Expr::Like { expr, pattern, .. }
+            | sast::Expr::ILike { expr, pattern, .. }
+            | sast::Expr::SimilarTo { expr, pattern, .. } => {
+                self.expr(expr, scope);
+                self.expr(pattern, scope);
+            }
+            sast::Expr::AnyOp { left, right, .. } => {
+                self.expr(left, scope);
+                self.expr(right, scope);
+            }
+            sast::Expr::AllOp { left, right, .. } => {
+                self.expr(left, scope);
+                self.expr(right, scope);
+            }
+            sast::Expr::AtTimeZone {
+                timestamp,
+                time_zone,
+            } => {
+                self.expr(timestamp, scope);
+                self.expr(time_zone, scope);
+            }
+            sast::Expr::Collate { expr, .. } => self.expr(expr, scope),
+            sast::Expr::Cast { expr, .. } => self.expr(expr, scope),
+            sast::Expr::Extract { expr, .. } => self.expr(expr, scope),
+            sast::Expr::Ceil { expr, .. } | sast::Expr::Floor { expr, .. } => {
+                self.expr(expr, scope)
+            }
+            sast::Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    self.expr(op, scope);
+                }
+                for when in conditions {
+                    self.expr(&when.condition, scope);
+                    self.expr(&when.result, scope);
+                }
+                if let Some(els) = else_result {
+                    self.expr(els, scope);
+                }
+            }
+            sast::Expr::Function(f) => {
+                self.function_arguments(&f.args, &f.name, scope);
+                for within in &f.within_group {
+                    self.expr(&within.expr, scope);
+                }
+                if let Some(filter) = &f.filter {
+                    self.expr(filter, scope);
+                }
+                if let Some(sast::WindowType::WindowSpec(spec)) = &f.over {
+                    self.window_spec(spec, scope);
+                }
+            }
+            sast::Expr::Subquery(q) => self.query(q, scope),
+            sast::Expr::Exists { subquery, .. } => self.query(subquery, scope),
+            sast::Expr::Array(elems) => {
+                for el in &elems.elem {
+                    self.expr(el, scope);
+                }
+            }
+            sast::Expr::Tuple(elems) => {
+                for el in elems {
+                    self.expr(el, scope);
+                }
+            }
+            sast::Expr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                self.expr(expr, scope);
+                if let Some(from) = substring_from {
+                    self.expr(from, scope);
+                }
+                if let Some(for_e) = substring_for {
+                    self.expr(for_e, scope);
+                }
+            }
+            sast::Expr::Trim {
+                expr,
+                trim_what,
+                trim_characters,
+                ..
+            } => {
+                self.expr(expr, scope);
+                if let Some(what) = trim_what {
+                    self.expr(what, scope);
+                }
+                if let Some(chars) = trim_characters {
+                    for c in chars {
+                        self.expr(c, scope);
+                    }
+                }
+            }
+            sast::Expr::Position { expr, r#in } => {
+                self.expr(expr, scope);
+                self.expr(r#in, scope);
+            }
+            sast::Expr::Overlay {
+                expr,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                self.expr(expr, scope);
+                self.expr(overlay_what, scope);
+                self.expr(overlay_from, scope);
+                if let Some(for_e) = overlay_for {
+                    self.expr(for_e, scope);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1753,27 +2927,42 @@ pub fn pg_proc_rows(engine: &crate::Engine) -> Vec<Vec<Value>> {
                 Value::Float(100.0),                            // procost
                 Value::Float(if retset { 100.0 } else { 0.0 }), // prorows
                 Value::Text("u".to_string()),                   // proparallel
-                Value::Long(typed as i64),                      // pronargs
-                Value::Text(space_oids(&f.params[..typed])),    // pronargtypes
-                Value::Text(space_oids(&f.params)),             // proargtypes
-                allargtypes,                                    // proallargtypes
-                argmodes,                                       // proargmodes
-                argnames,                                       // proargnames
-                argdefaults,                                    // proargdefaults
-                protrftypes,                                    // protrftypes
-                prorettype,                                     // prorettype
-                Value::Null,                                    // prosupport
-                Value::Text("f".to_string()),                   // prokind
-                Value::Bool(false),                             // prosecdef
-                Value::Bool(false),                             // proleakproof
-                Value::Bool(f.strict),                          // proisstrict
-                Value::Bool(retset),                            // proretset
-                Value::Text("v".to_string()),                   // provolatile
-                Value::Text(f.body_sql.clone()),                // prosrc
-                Value::Null,                                    // probin
-                Value::Null,                                    // proconfig
-                Value::Null,                                    // proacl
+                Value::Long(nargs as i64), // pronargs (review F15: all parameters)
+                Value::Text(space_oids(&f.params[..typed])), // pronargtypes
+                Value::Text(space_oids(&f.params)), // proargtypes
+                allargtypes,               // proallargtypes
+                argmodes,                  // proargmodes
+                argnames,                  // proargnames
+                argdefaults,               // proargdefaults
+                protrftypes,               // protrftypes
+                prorettype,                // prorettype
+                Value::Null,               // prosupport
+                Value::Text("f".to_string()), // prokind
+                Value::Bool(false),        // prosecdef
+                Value::Bool(false),        // proleakproof
+                Value::Bool(f.strict),     // proisstrict
+                Value::Bool(retset),       // proretset
+                Value::Text("v".to_string()), // provolatile
+                Value::Text(f.body_sql.clone()), // prosrc
+                Value::Null,               // probin
+                Value::Null,               // proconfig
+                Value::Null,               // proacl
             ]
+            .into_iter()
+            .map(|v| match v {
+                // Catalog text columns are dictionary symbols,
+                // which reject line breaks; a body (or default)
+                // containing `\n` (e.g. a leading `--` comment,
+                // review F13) would otherwise fail the whole
+                // pg_proc scan. Flatten line breaks in the
+                // *display* row only — the persisted definition
+                // keeps the exact body text.
+                Value::Text(s) if s.contains(['\n', '\r']) => {
+                    Value::Text(s.replace(['\n', '\r'], " "))
+                }
+                other => other,
+            })
+            .collect()
         })
         .collect()
 }
@@ -1845,11 +3034,41 @@ mod tests {
     }
 
     #[test]
-    fn mentions_call_word_boundary() {
-        assert!(mentions_call("SELECT myfunc (px)", "myfunc"));
-        assert!(mentions_call("select MYFUNC(px)", "myfunc"));
-        assert!(!mentions_call("SELECT myfuncx(px)", "myfunc"));
-        assert!(!mentions_call("SELECT xmyfunc(px)", "myfunc"));
-        assert!(!mentions_call("SELECT myfunc FROM t", "myfunc"));
+    fn match_score_implicit_only() {
+        // F7: exact / NULL / widening / text-literal tiers.
+        assert_eq!(
+            match_score(SqlType::Long, SqlType::Long, false),
+            Some((0, 0, 0))
+        );
+        assert_eq!(
+            match_score(SqlType::Null, SqlType::Text, false),
+            Some((1, 0, 0))
+        );
+        // SMALLINT widens to int (dist 1) before bigint (dist 2).
+        assert_eq!(
+            match_score(SqlType::Short, SqlType::Int, false),
+            Some((2, 1, 1))
+        );
+        assert_eq!(
+            match_score(SqlType::Short, SqlType::Long, false),
+            Some((2, 2, 1))
+        );
+        // Numeric literal prefers double (preferred type).
+        let num = SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED);
+        assert_eq!(match_score(num, SqlType::Float, false), Some((2, 1, 0)));
+        assert_eq!(
+            match_score(SqlType::Long, SqlType::Float, false),
+            Some((2, 1, 0))
+        );
+        assert!(match_score(num, SqlType::Long, false).is_none());
+        // No assignment-to-text hijack.
+        assert!(match_score(SqlType::Long, SqlType::Text, false).is_none());
+        assert!(match_score(SqlType::Bool, SqlType::Text, false).is_none());
+        // Unknown-type text literal still resolves.
+        assert_eq!(
+            match_score(SqlType::Text, SqlType::Long, true),
+            Some((3, 0, 0))
+        );
+        assert!(match_score(SqlType::Text, SqlType::Long, false).is_none());
     }
 }

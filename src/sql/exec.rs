@@ -7689,6 +7689,13 @@ fn execute_create_function(
             )));
         }
     }
+    // Never log (or persist) a definition that does not
+    // round-trip: apply re-parses the rendered text on every
+    // node, and an un-replayable kind-29 record poisons the
+    // leader and bricks the data directory at open (review F1).
+    // `plan_create_function` already checks via `from_ast`; this
+    // is the defence-in-depth gate immediately before logging.
+    func.check_roundtrip()?;
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
@@ -7777,7 +7784,7 @@ fn execute_drop_function(
         }
     }
     for func in &resolved {
-        if let Some(dep) = engine.function_dependent(&func.name, &func.signature()) {
+        if let Some(dep) = engine.function_dependent(func, &resolved) {
             let cascade_note = if cascade {
                 " (CASCADE cannot drop dependents automatically; drop the dependent first)"
             } else {

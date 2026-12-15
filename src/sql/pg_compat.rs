@@ -1523,7 +1523,7 @@ fn generate_series_values(expr: &sast::Expr) -> Option<sast::Query> {
     generate_series_values_from_nums(&nums)
 }
 
-fn rewrite_generate_series(stmt: &mut sast::Statement) {
+pub(crate) fn rewrite_generate_series(stmt: &mut sast::Statement) {
     match stmt {
         sast::Statement::Query(q) => tf_walk_query(q),
         sast::Statement::Insert(ins) => {
@@ -3248,6 +3248,14 @@ where
         walk_limit_read(lc, f)?;
     }
     Ok(())
+}
+
+/// Depth-validate a parsed query body (used for UDF table-function
+/// bodies, whose text arrives inside a dollar-quoted string where
+/// the statement-level text guard cannot see it). Iterative over
+/// expressions via `walk_query_read`.
+pub(crate) fn validate_query_depth(q: &sast::Query) -> Result<()> {
+    walk_query_read(q, &mut |_| Ok(()))
 }
 
 fn walk_limit_read<F>(lc: &sast::LimitClause, f: &mut F) -> Result<()>

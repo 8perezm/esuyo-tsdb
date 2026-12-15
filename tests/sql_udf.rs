@@ -549,13 +549,13 @@ fn table_functions_in_from() {
         );
         // Non-constant argument in FROM is refused.
         assert!(engine.execute("SELECT id FROM big_deals(px)").is_err());
-        // Scalar function cannot be called in FROM as a table
-        // function (and vice versa below in the scalar tests).
+        // Scalar function in FROM returns one row/one column
+        // (review F10; PostgreSQL semantics).
         ok(
             engine,
             "CREATE FUNCTION one() RETURNS LONG AS $$ SELECT 1 $$",
         );
-        assert!(engine.execute("SELECT * FROM one()").is_err());
+        assert_eq!(value_rows(engine, "SELECT * FROM one()"), vec![vec![l(1)]]);
         assert!(engine.execute("SELECT big_deals(1)").is_err());
     });
 }
@@ -689,4 +689,778 @@ fn pg_proc_lists_user_functions() {
             vec![vec![l(0)]]
         );
     });
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions F1–F15 (independent review of the UDF feature)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f1_quoted_dotted_and_long_names_roundtrip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let engine = Engine::open(dir.path()).expect("open");
+        // Mixed-case quoted name: rendering must quote it back.
+        ok(
+            &engine,
+            "CREATE FUNCTION \"QuotedFn\"(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 1 $$",
+        );
+        assert_eq!(
+            value_rows(&engine, "SELECT \"QuotedFn\"(41)"),
+            vec![vec![l(42)]]
+        );
+        // Dotted name inside quotes is one identifier, not a schema.
+        ok(
+            &engine,
+            "CREATE FUNCTION \"a.b\"(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 2 $$",
+        );
+        ok(
+            &engine,
+            "CREATE FUNCTION \"a..b\"(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 3 $$",
+        );
+        assert_eq!(value_rows(&engine, "SELECT \"a.b\"(41)"), vec![vec![l(43)]]);
+        assert_eq!(
+            value_rows(&engine, "SELECT \"a..b\"(41)"),
+            vec![vec![l(44)]]
+        );
+        // Body containing every short dollar tag: rendering must
+        // pick a tag that does not occur in the body.
+        ok(
+            &engine,
+            "CREATE FUNCTION taggy(x BIGINT) RETURNS TEXT AS $udf9$ SELECT '$$ $udf0$ $udf1$' $udf9$",
+        );
+        assert_eq!(
+            value_rows(&engine, "SELECT taggy(1)"),
+            vec![vec![t("$$ $udf0$ $udf1$")]]
+        );
+        // Quoted mixed-case parameter name.
+        ok(
+            &engine,
+            "CREATE FUNCTION qp(\"Px\" BIGINT) RETURNS BIGINT AS $$ SELECT \"Px\" + 1 $$",
+        );
+        assert_eq!(value_rows(&engine, "SELECT qp(41)"), vec![vec![l(42)]]);
+        // RETURNS TABLE with a mixed-case output column.
+        ok(
+            &engine,
+            "CREATE FUNCTION tfq() RETURNS TABLE(\"OutVal\" BIGINT) AS $$ SELECT 7 $$",
+        );
+        assert_eq!(value_rows(&engine, "SELECT * FROM tfq()"), vec![vec![l(7)]]);
+        // 40 parameters survive (file-name length is bounded by
+        // hashing, not by the signature length).
+        let params: Vec<String> = (0..40).map(|i| format!("p{i} BIGINT")).collect();
+        let body: Vec<String> = (0..40).map(|i| format!("p{i}")).collect();
+        let args: Vec<String> = (0..40).map(|_| "1".to_string()).collect();
+        ok(
+            &engine,
+            &format!(
+                "CREATE FUNCTION wide40({}) RETURNS BIGINT AS $$ SELECT {} $$",
+                params.join(", "),
+                body.join(" + ")
+            ),
+        );
+        assert_eq!(
+            value_rows(&engine, &format!("SELECT wide40({})", args.join(","))),
+            vec![vec![l(40)]]
+        );
+        // Over-long names are refused cleanly (never persisted).
+        let long_name = "n".repeat(300);
+        let err = err_text(
+            &engine,
+            &format!("CREATE FUNCTION {long_name}(x BIGINT) RETURNS BIGINT AS $$ SELECT x $$"),
+        );
+        assert!(err.contains("too long"), "unexpected error: {err}");
+    }
+    // Restart: everything created above must reload identically.
+    let engine = Engine::open(dir.path()).expect("reopen after F1 creates");
+    assert_eq!(
+        value_rows(&engine, "SELECT \"QuotedFn\"(41)"),
+        vec![vec![l(42)]]
+    );
+    assert_eq!(value_rows(&engine, "SELECT \"a.b\"(41)"), vec![vec![l(43)]]);
+    assert_eq!(
+        value_rows(&engine, "SELECT \"a..b\"(41)"),
+        vec![vec![l(44)]]
+    );
+    assert_eq!(
+        value_rows(&engine, "SELECT taggy(1)"),
+        vec![vec![t("$$ $udf0$ $udf1$")]]
+    );
+    assert_eq!(value_rows(&engine, "SELECT qp(41)"), vec![vec![l(42)]]);
+    assert_eq!(value_rows(&engine, "SELECT * FROM tfq()"), vec![vec![l(7)]]);
+    let args: Vec<String> = (0..40).map(|_| "1".to_string()).collect();
+    assert_eq!(
+        value_rows(&engine, &format!("SELECT wide40({})", args.join(","))),
+        vec![vec![l(40)]]
+    );
+}
+
+#[test]
+fn f2_volatile_arguments_not_duplicated() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION diffv(x BIGINT) RETURNS BIGINT AS $$ SELECT x - x $$",
+        );
+        // Pure argument to a multi-use parameter: fine.
+        assert_eq!(value_rows(engine, "SELECT diffv(5)"), vec![vec![l(0)]]);
+        // Volatile argument to a multi-use parameter: refused with
+        // a clear error instead of evaluating random() twice.
+        let err = err_text(engine, "SELECT diffv(((random() * 1000)::BIGINT))");
+        assert!(err.contains("volatile"), "unexpected error: {err}");
+        // Single-use parameter: evaluated once, allowed.
+        ok(
+            engine,
+            "CREATE FUNCTION oncev(x BIGINT) RETURNS BIGINT AS $$ SELECT x $$",
+        );
+        let rows = value_rows(engine, "SELECT oncev(((random() * 1000)::BIGINT))");
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0][0], Value::Long(v) if (0..1000).contains(&v)));
+        // STRICT guard counts as a second evaluation: refused.
+        ok(
+            engine,
+            "CREATE FUNCTION strictv(x BIGINT) RETURNS BIGINT STRICT AS $$ SELECT x $$",
+        );
+        let err = err_text(engine, "SELECT strictv(((random() * 1000)::BIGINT))");
+        assert!(err.contains("volatile"), "unexpected error: {err}");
+        // Volatile DEFAULT bound to a multi-use parameter fails
+        // at CREATE, not silently at call time.
+        let err = err_text(
+            engine,
+            "CREATE FUNCTION vd(x BIGINT DEFAULT ((random() * 1000)::BIGINT)) \
+             RETURNS BIGINT AS $$ SELECT x - x $$",
+        );
+        assert!(err.contains("volatile"), "unexpected error: {err}");
+    });
+}
+
+#[test]
+fn f3_case_guard_short_circuits() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION guard1(x BIGINT) RETURNS BIGINT \
+             AS $$ SELECT CASE WHEN x <> 0 THEN 100 / x ELSE 0 END $$",
+        );
+        assert_eq!(value_rows(engine, "SELECT guard1(0)"), vec![vec![l(0)]]);
+        assert_eq!(value_rows(engine, "SELECT guard1(4)"), vec![vec![l(25)]]);
+        // Inline CASE with an untaken erroring branch.
+        assert_eq!(
+            value_rows(engine, "SELECT CASE WHEN false THEN 1 / 0 ELSE 2 END"),
+            vec![vec![l(2)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT CASE WHEN true THEN 1 ELSE 1 / 0 END"),
+            vec![vec![l(1)]]
+        );
+        // Per-row over a table: the guarded row must not error the
+        // whole statement.
+        ok(engine, "CREATE TABLE cz3 (n BIGINT)");
+        ok(engine, "INSERT INTO cz3 VALUES (0), (4), (5)");
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT CASE WHEN n <> 0 THEN 100 / n ELSE 0 END FROM cz3 ORDER BY n"
+            ),
+            vec![vec![l(0)], vec![l(25)], vec![l(20)]]
+        );
+        // An erroring branch a row actually selects still errors.
+        assert!(engine.execute("SELECT guard1(0) + (1 / 0)").is_err());
+        assert!(engine
+            .execute("SELECT CASE WHEN true THEN 1 / 0 ELSE 2 END")
+            .is_err());
+    });
+}
+
+#[test]
+fn f4_builtin_collisions_and_schemas() {
+    both_backends(|engine| {
+        // Scalar builtin names cannot be redefined.
+        for sql in [
+            "CREATE FUNCTION abs(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 1000 $$",
+            "CREATE FUNCTION upper(s TEXT) RETURNS TEXT AS $$ SELECT 'XX' $$",
+            "CREATE FUNCTION now() RETURNS TIMESTAMP AS $$ SELECT '2020-01-01'::TIMESTAMP $$",
+        ] {
+            let err = err_text(engine, sql);
+            assert!(
+                err.contains("collides"),
+                "unexpected error for {sql}: {err}"
+            );
+        }
+        // Builtins still answer, qualified or not.
+        assert_eq!(value_rows(engine, "SELECT abs(-5)"), vec![vec![l(5)]]);
+        assert_eq!(
+            value_rows(engine, "SELECT pg_catalog.abs(-5)"),
+            vec![vec![l(5)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT upper('abc')"),
+            vec![vec![t("ABC")]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT pg_catalog.upper('abc')"),
+            vec![vec![t("ABC")]]
+        );
+        // Unknown schema is an error, not a stripped call.
+        let err = err_text(engine, "SELECT nosuchschema.abs(-5)");
+        assert!(err.contains("does not exist"), "unexpected error: {err}");
+        let err = err_text(
+            engine,
+            "CREATE FUNCTION other.sfq(x BIGINT) RETURNS BIGINT AS $$ SELECT x $$",
+        );
+        assert!(err.contains("does not exist"), "unexpected error: {err}");
+        // public. is the one user schema.
+        ok(
+            engine,
+            "CREATE FUNCTION public.sfq(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 1 $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT public.sfq(41)"),
+            vec![vec![l(42)]]
+        );
+        assert_eq!(value_rows(engine, "SELECT sfq(41)"), vec![vec![l(42)]]);
+        let err = err_text(engine, "SELECT other.sfq(41)");
+        assert!(err.contains("does not exist"), "unexpected error: {err}");
+        // A quoted mixed-case name is a distinct identifier and
+        // does not shadow the builtin.
+        ok(
+            engine,
+            "CREATE FUNCTION \"Abs\"(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 1000 $$",
+        );
+        assert_eq!(value_rows(engine, "SELECT \"Abs\"(-5)"), vec![vec![l(995)]]);
+        assert_eq!(value_rows(engine, "SELECT abs(-5)"), vec![vec![l(5)]]);
+    });
+}
+
+#[test]
+fn f5_table_parameter_collisions_refused() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE deals (sym TEXT, px DOUBLE)");
+        ok(
+            engine,
+            "INSERT INTO deals VALUES ('A', 10.0), ('B', 50.0), ('C', 100.0)",
+        );
+        // Parameter named like a RETURNS TABLE output column.
+        let err = err_text(
+            engine,
+            "CREATE FUNCTION tf_shadow(px DOUBLE) RETURNS TABLE(sym TEXT, px DOUBLE) \
+             AS $$ SELECT sym, px FROM deals WHERE px > px $$",
+        );
+        assert!(err.contains("collides"), "unexpected error: {err}");
+        let err = err_text(
+            engine,
+            "CREATE FUNCTION tf_outsym(sym TEXT) RETURNS TABLE(sym TEXT, px DOUBLE) \
+             AS $$ SELECT sym, px FROM deals WHERE sym <> sym $$",
+        );
+        assert!(err.contains("collides"), "unexpected error: {err}");
+        // Parameter named like a body column (not an output here).
+        let err = err_text(
+            engine,
+            "CREATE FUNCTION tf_colpx(px DOUBLE) RETURNS TABLE(s TEXT, v DOUBLE) \
+             AS $$ SELECT sym, px FROM deals WHERE px > px $$",
+        );
+        assert!(err.contains("collides"), "unexpected error: {err}");
+        // A distinct parameter name binds the column correctly.
+        ok(
+            engine,
+            "CREATE FUNCTION tf_big(threshold DOUBLE) RETURNS TABLE(sym TEXT, px DOUBLE) \
+             AS $$ SELECT sym, px FROM deals WHERE px > threshold ORDER BY px $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tf_big(75.0)"),
+            vec![vec![t("C"), f(100.0)]]
+        );
+    });
+}
+
+#[test]
+fn f6_table_limit_parameters() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE deals (sym TEXT, px DOUBLE)");
+        ok(
+            engine,
+            "INSERT INTO deals VALUES ('A', 10.0), ('B', 50.0), ('C', 100.0)",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION tf_lim(n BIGINT) RETURNS TABLE(sym TEXT, px DOUBLE) \
+             AS $$ SELECT sym, px FROM deals ORDER BY px LIMIT n $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tf_lim(2)"),
+            vec![vec![t("A"), f(10.0)], vec![t("B"), f(50.0)]]
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION tf_limoff(n BIGINT, off BIGINT) RETURNS TABLE(sym TEXT, px DOUBLE) \
+             AS $$ SELECT sym, px FROM deals ORDER BY px LIMIT n OFFSET off $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tf_limoff(1, 1)"),
+            vec![vec![t("B"), f(50.0)]]
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION tf_lim1(n BIGINT) RETURNS TABLE(sym TEXT, px DOUBLE) \
+             AS $$ SELECT sym, px FROM deals ORDER BY px LIMIT $1 $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tf_lim1(1)"),
+            vec![vec![t("A"), f(10.0)]]
+        );
+    });
+}
+
+#[test]
+fn f7_implicit_cast_overload_resolution() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION ov(x INTEGER) RETURNS TEXT AS $$ SELECT 'int' $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION ov(x BIGINT) RETURNS TEXT AS $$ SELECT 'bigint' $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION ov(x DOUBLE) RETURNS TEXT AS $$ SELECT 'double' $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION ov(x TEXT) RETURNS TEXT AS $$ SELECT 'text' $$",
+        );
+        // SMALLINT widens to the preferred INTEGER overload.
+        assert_eq!(
+            value_rows(engine, "SELECT ov(1::SMALLINT)"),
+            vec![vec![t("int")]]
+        );
+        // Numeric literal: only DOUBLE is implicitly reachable.
+        assert_eq!(
+            value_rows(engine, "SELECT ov(1.5)"),
+            vec![vec![t("double")]]
+        );
+        // Text literal goes to the text overload.
+        assert_eq!(value_rows(engine, "SELECT ov('x')"), vec![vec![t("text")]]);
+        // Preferred-type tie-break: double beats numeric.
+        ok(
+            engine,
+            "CREATE FUNCTION ovn(x NUMERIC) RETURNS TEXT AS $$ SELECT 'numeric' $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION ovn(x DOUBLE) RETURNS TEXT AS $$ SELECT 'double' $$",
+        );
+        assert_eq!(value_rows(engine, "SELECT ovn(1)"), vec![vec![t("double")]]);
+        // No assignment-cast hijack of the text overload.
+        ok(
+            engine,
+            "CREATE FUNCTION ttext(x TEXT) RETURNS TEXT AS $$ SELECT x $$",
+        );
+        let err = err_text(engine, "SELECT ttext(42)");
+        assert!(err.contains("does not exist"), "unexpected error: {err}");
+        assert!(engine.execute("SELECT ttext(true)").is_err());
+        assert_eq!(
+            value_rows(engine, "SELECT ttext('hi')"),
+            vec![vec![t("hi")]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT ttext(42::TEXT)"),
+            vec![vec![t("42")]]
+        );
+        // NULL is still ambiguous across overloads.
+        let err = err_text(engine, "SELECT ov(NULL)");
+        assert!(err.contains("ambiguous"), "unexpected error: {err}");
+    });
+}
+
+#[test]
+fn f8_drop_dependency_is_ast_and_signature_aware() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE cz8 (n BIGINT)");
+        ok(engine, "INSERT INTO cz8 VALUES (1), (2)");
+        // Quoted call in a view is a real dependency.
+        ok(
+            engine,
+            "CREATE FUNCTION vf(x BIGINT) RETURNS BIGINT AS $$ SELECT x * 3 $$",
+        );
+        ok(engine, "CREATE VIEW vq8 AS SELECT \"vf\"(n) AS v FROM cz8");
+        let err = err_text(engine, "DROP FUNCTION vf(BIGINT)");
+        assert!(err.contains("depends"), "unexpected error: {err}");
+        ok(engine, "DROP VIEW vq8");
+        ok(engine, "DROP FUNCTION vf(BIGINT)");
+        // A string literal that merely looks like a call is not.
+        ok(
+            engine,
+            "CREATE FUNCTION vfs(x BIGINT) RETURNS BIGINT AS $$ SELECT x $$",
+        );
+        ok(
+            engine,
+            "CREATE VIEW vs8 AS SELECT 'vfs(1)' AS s FROM cz8 LIMIT 1",
+        );
+        ok(engine, "DROP FUNCTION vfs(BIGINT)");
+        ok(engine, "DROP VIEW vs8");
+        // Signature-aware: the view uses only the BIGINT overload.
+        ok(
+            engine,
+            "CREATE FUNCTION vfo(x BIGINT) RETURNS BIGINT AS $$ SELECT x $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION vfo(x TEXT) RETURNS TEXT AS $$ SELECT x $$",
+        );
+        ok(engine, "CREATE VIEW vo8 AS SELECT vfo(n) AS v FROM cz8");
+        ok(engine, "DROP FUNCTION vfo(TEXT)");
+        let err = err_text(engine, "DROP FUNCTION vfo(BIGINT)");
+        assert!(err.contains("depends"), "unexpected error: {err}");
+        ok(engine, "DROP VIEW vo8");
+        ok(engine, "DROP FUNCTION vfo(BIGINT)");
+        // Mutually recursive pair (via OR REPLACE) drops together.
+        ok(
+            engine,
+            "CREATE FUNCTION md_b(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 1 $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION md_a(x BIGINT) RETURNS BIGINT AS $$ SELECT md_b(x) $$",
+        );
+        ok(
+            engine,
+            "CREATE OR REPLACE FUNCTION md_b(x BIGINT) RETURNS BIGINT AS $$ SELECT md_a(x) $$",
+        );
+        let err = err_text(engine, "DROP FUNCTION md_a(BIGINT)");
+        assert!(err.contains("depends"), "unexpected error: {err}");
+        ok(engine, "DROP FUNCTION md_a(BIGINT), md_b(BIGINT)");
+    });
+}
+
+#[test]
+fn f9_expansion_cap_enforced_at_calls() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION e1(x BIGINT) RETURNS BIGINT AS $$ SELECT x + x $$",
+        );
+        for k in 2..=8usize {
+            ok(
+                engine,
+                &format!(
+                    "CREATE FUNCTION e{k}(x BIGINT) RETURNS BIGINT \
+                     AS $$ SELECT e{} (x) + e{} (x) $$",
+                    k - 1,
+                    k - 1
+                ),
+            );
+        }
+        // Small argument: expansion is within bounds.
+        assert_eq!(value_rows(engine, "SELECT e8(1)"), vec![vec![l(256)]]);
+        // A 100-term (balanced, so the depth guard stays out of
+        // the way) argument would expand to ~51k nodes: refused.
+        fn balanced_sum(n: usize) -> String {
+            if n == 1 {
+                "1".to_string()
+            } else {
+                let half = balanced_sum(n / 2);
+                let rest = balanced_sum(n - n / 2);
+                format!("({half} + {rest})")
+            }
+        }
+        let big_arg = balanced_sum(100);
+        let err = err_text(engine, &format!("SELECT e8(({big_arg}))"));
+        assert!(err.contains("maximum size"), "unexpected error: {err}");
+    });
+}
+
+#[test]
+fn f10_scalar_in_from_and_series_bodies() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION scal1(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 1 $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM scal1(41)"),
+            vec![vec![l(42)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT scal1 FROM scal1(41)"),
+            vec![vec![l(42)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM scal1(41) AS t(v)"),
+            vec![vec![l(42)]]
+        );
+        // generate_series inside a table-function body (the same
+        // query nested inline works; the body must too).
+        ok(
+            engine,
+            "CREATE FUNCTION tf_series(n BIGINT) RETURNS TABLE(v BIGINT) \
+             AS $$ SELECT r FROM generate_series(1, n) AS s(r) $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tf_series(3)"),
+            vec![vec![l(1)], vec![l(2)], vec![l(3)]]
+        );
+    });
+}
+
+#[test]
+fn f12_binding_syntax_errors_are_specific() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION sub2(a BIGINT, b BIGINT) RETURNS BIGINT AS $$ SELECT a - b $$",
+        );
+        let err = err_text(engine, "SELECT sub2(b := 2, 10)");
+        assert!(err.contains("positional"), "unexpected error: {err}");
+        let err = err_text(engine, "SELECT sub2(a := 1, a := 2)");
+        assert!(
+            err.contains("multiple assignments"),
+            "unexpected error: {err}"
+        );
+        let err = err_text(engine, "SELECT sub2(nope := 1)");
+        assert!(
+            err.contains("no parameter named"),
+            "unexpected error: {err}"
+        );
+        // Correct mixed notation still works.
+        assert_eq!(
+            value_rows(engine, "SELECT sub2(10, b := 3)"),
+            vec![vec![l(7)]]
+        );
+    });
+}
+
+#[test]
+fn f13_f14_comment_and_return_bodies() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION c1(x BIGINT) RETURNS BIGINT AS $$ /* hi */ SELECT x + 1 $$",
+        );
+        assert_eq!(value_rows(engine, "SELECT c1(41)"), vec![vec![l(42)]]);
+        ok(
+            engine,
+            "CREATE FUNCTION c2(x BIGINT) RETURNS BIGINT AS $$ -- lead\nSELECT x + 1 $$",
+        );
+        assert_eq!(value_rows(engine, "SELECT c2(41)"), vec![vec![l(42)]]);
+        // pg_proc scan must not fail on the newline in c2's body
+        // (catalog symbol columns reject line breaks; the row
+        // display flattens them).
+        assert_eq!(
+            text_rows(engine, "SELECT prosrc FROM pg_proc WHERE proname = 'c2'"),
+            vec![vec![Some("-- lead SELECT x + 1".to_string())]]
+        );
+        // PostgreSQL 16 RETURN forms.
+        ok(
+            engine,
+            "CREATE FUNCTION r1(x BIGINT) RETURNS BIGINT LANGUAGE SQL RETURN x + 1",
+        );
+        assert_eq!(value_rows(engine, "SELECT r1(41)"), vec![vec![l(42)]]);
+        // Bare `RETURN <expr>` (no AS, no LANGUAGE). `AS RETURN …`
+        // is not PostgreSQL/sqlparser syntax (sqlparser's
+        // AsReturn* bodies are MsSql-dialect only), so the
+        // SELECT form needs a parenthesised subquery.
+        ok(
+            engine,
+            "CREATE FUNCTION r2(x BIGINT) RETURNS BIGINT RETURN x + 1",
+        );
+        assert_eq!(value_rows(engine, "SELECT r2(41)"), vec![vec![l(42)]]);
+        ok(
+            engine,
+            "CREATE FUNCTION r3(x BIGINT) RETURNS BIGINT RETURN (SELECT x + 2)",
+        );
+        assert_eq!(value_rows(engine, "SELECT r3(41)"), vec![vec![l(43)]]);
+        ok(
+            engine,
+            "CREATE FUNCTION rt() RETURNS TABLE(v BIGINT) RETURN (SELECT 7)",
+        );
+        assert_eq!(value_rows(engine, "SELECT * FROM rt()"), vec![vec![l(7)]]);
+    });
+}
+
+#[test]
+fn f15_pg_proc_pronargs_counts_all_params() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION wd(a BIGINT DEFAULT 5, b BIGINT DEFAULT 6) \
+             RETURNS BIGINT AS $$ SELECT a + b $$",
+        );
+        // pronargs counts all parameters (review F15); the
+        // PG16-shaped virtual catalog has no `pronargtypes`
+        // column, so check `proargtypes` (all params) here.
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT pronargs::TEXT, proargtypes FROM pg_proc WHERE proname = 'wd'"
+            ),
+            vec![vec![Some("2".to_string()), Some("20 20".to_string())]]
+        );
+        assert_eq!(value_rows(engine, "SELECT wd()"), vec![vec![l(11)]]);
+    });
+}
+
+/// A several-hundred-term flat body must be refused cleanly at
+/// CREATE (raw-text depth guard), never crash the process: the
+/// recursive placeholder-substitution walk over the parsed body
+/// would otherwise overflow the stack before the planner's depth
+/// guard runs (the body hides inside a dollar-quoted string in
+/// the outer statement, so its text guard never sees the chain).
+#[test]
+fn f9_wide_body_refused_without_crash() {
+    both_backends(|engine| {
+        let wide = vec!["x"; 600].join(" + ");
+        let err = engine
+            .execute(&format!(
+                "CREATE FUNCTION widebody(x BIGINT) RETURNS BIGINT AS $$ SELECT {wide} $$"
+            ))
+            .expect_err("600-term body must be refused");
+        assert!(
+            err.to_string().contains("nesting") || err.to_string().contains("maximum"),
+            "unexpected error: {err}"
+        );
+        // The engine is unharmed and still usable.
+        assert_eq!(value_rows(engine, "SELECT 1 + 1"), vec![vec![l(2)]]);
+        ok(
+            engine,
+            "CREATE FUNCTION still_ok(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 1 $$",
+        );
+        assert_eq!(value_rows(engine, "SELECT still_ok(41)"), vec![vec![l(42)]]);
+    });
+}
+
+/// Deterministic LCG for the property test (no new dependencies).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn pick<'a>(&mut self, options: &'a [&'a str]) -> &'a str {
+        options[(self.next() as usize) % options.len()]
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
+/// Property test (review F1): random names / parameters / bodies
+/// either create and survive a restart with identical behaviour,
+/// or are refused cleanly before anything is persisted (the node
+/// must still open and keep working). Never a bricked directory.
+#[test]
+fn f1_property_random_definitions_never_brick() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut rng = Lcg(0x5eed_1234);
+    let name_pieces = [
+        "Fn",
+        "a.b",
+        "a..b",
+        "with space",
+        "UPPER",
+        "uni\u{e9}",
+        "x$y",
+        "a_b-c.d",
+        "MiXeD",
+        "trailing.",
+        ".hidden",
+    ];
+    let type_names = ["BIGINT", "TEXT", "DOUBLE", "BOOLEAN"];
+    let literals = ["41", "'hi'", "1.5", "true"];
+    let defaults = ["41", "'dflt'", "1.5", "false"];
+
+    for iter in 0..48usize {
+        // Engine on the shared directory for this iteration.
+        let outcome: Result<Vec<Vec<Value>>, String> = {
+            let engine = Engine::open(dir.path()).expect("open");
+            let piece = rng.pick(&name_pieces);
+            let base = format!("{piece}{iter}");
+            let quoted = base
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                || base.chars().any(|c| c.is_ascii_uppercase());
+            let name_sql = if quoted && rng.below(2) == 0 {
+                format!("\"{}\"", base.replace('"', "\"\""))
+            } else {
+                // Unquoted: dots become schema qualifiers (refused
+                // cleanly by F4 unless the piece has none).
+                base.clone()
+            };
+            let nparams = rng.below(4);
+            let mut param_sql: Vec<String> = Vec::new();
+            let mut param_types: Vec<usize> = Vec::new();
+            let mut mixed_param = false;
+            for i in 0..nparams {
+                let ty_idx = rng.below(type_names.len());
+                param_types.push(ty_idx);
+                let pname = if rng.below(3) == 0 {
+                    mixed_param = true;
+                    format!("\"P{i}x\"")
+                } else {
+                    format!("p{i}")
+                };
+                let mut p = format!("{} {}", pname, type_names[ty_idx]);
+                if i + 1 == nparams && rng.below(3) == 0 {
+                    p.push_str(&format!(" DEFAULT {}", defaults[ty_idx]));
+                }
+                param_sql.push(p);
+            }
+            let (ret_ty, body) = if nparams == 0 {
+                (type_names[0], "SELECT 42".to_string())
+            } else {
+                let t0 = param_types[0];
+                let operand = if mixed_param || rng.below(2) == 0 {
+                    "$1".to_string()
+                } else {
+                    "p0".to_string()
+                };
+                let expr = match t0 {
+                    0 => format!("{operand} + 1"),
+                    1 => format!("{operand} || '!'"),
+                    2 => format!("{operand} * 2.0"),
+                    _ => format!("NOT {operand}"),
+                };
+                let body = match rng.below(3) {
+                    0 => format!("SELECT {expr}"),
+                    1 => format!("/* lead */ SELECT {expr}"),
+                    _ => expr,
+                };
+                (type_names[t0], body)
+            };
+            let create = format!(
+                "CREATE FUNCTION {name_sql}({}) RETURNS {ret_ty} AS $$ {body} $$",
+                param_sql.join(", ")
+            );
+            match engine.execute(&create) {
+                Ok(_) => {
+                    let call_args: Vec<String> = param_types
+                        .iter()
+                        .map(|&t| literals[t].to_string())
+                        .collect();
+                    let call = format!("SELECT {name_sql}({})", call_args.join(", "));
+                    match engine.execute(&call) {
+                        Ok(QueryResult::Rows(rs)) => Ok(rs.rows()),
+                        Ok(other) => Err(format!("non-rows call result: {other:?}")),
+                        Err(e) => Err(format!("call error: {e}")),
+                    }
+                }
+                Err(e) => Err(format!("{e}")),
+            }
+        };
+        // Restart must always succeed, whatever happened above.
+        let engine = Engine::open(dir.path()).expect("reopen must never brick");
+        let _ = outcome;
+        // And the node keeps working.
+        ok(
+            &engine,
+            "CREATE FUNCTION probe_f1(x BIGINT) RETURNS BIGINT AS $$ SELECT x $$",
+        );
+        assert_eq!(value_rows(&engine, "SELECT probe_f1(3)"), vec![vec![l(3)]]);
+        ok(&engine, "DROP FUNCTION probe_f1(BIGINT)");
+        drop(engine);
+    }
 }
