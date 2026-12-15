@@ -230,11 +230,11 @@ impl Default for PgConfig {
             query_memory_limit_bytes: crate::sql::mem_budget::env_limit(
                 crate::sql::mem_budget::QUERY_LIMIT_ENV,
             )
-            .unwrap_or(crate::sql::mem_budget::DEFAULT_QUERY_MEMORY_LIMIT_BYTES),
+            .unwrap_or_else(crate::sql::mem_budget::default_query_limit),
             total_memory_limit_bytes: crate::sql::mem_budget::env_limit(
                 crate::sql::mem_budget::TOTAL_LIMIT_ENV,
             )
-            .unwrap_or(crate::sql::mem_budget::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES),
+            .unwrap_or_else(crate::sql::mem_budget::default_total_limit),
             subscription_lag_seq: 100_000,
             subscription_lag_secs: 30,
             subscription_max_producers: 16,

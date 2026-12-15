@@ -48,8 +48,8 @@ Server defaults: listen `127.0.0.1:5432`, user `esuyo`, auth `scram`
 `--idle-timeout-secs 0` (off), `--statement-timeout-ms 0` (off),
 `--max-message-bytes 16777216`, `--copy-chunk-rows 100000`,
 `--result-memory-limit-bytes 0` (off), plus the materialisation budgets
-`--query-memory-limit-bytes 1073741824` (1 GiB per query) and
-`--total-memory-limit-bytes 4294967296` (4 GiB process-wide). Run
+`--query-memory-limit-bytes` (default half of physical memory) and
+`--total-memory-limit-bytes` (default three quarters of it, process-wide). Run
 `esuyo-server --help` for the full flag list;
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) documents the wire protocol,
 type mapping and catalog stubs.
@@ -254,9 +254,9 @@ the engine; over the wire they are truncated to microseconds.
 - **Big queries are bounded.** Materialising shapes — a whole-table
    `ORDER BY`, a `GROUP BY` with many keys, a window function, a
    materialised join — charge retained bytes to a per-statement budget
-   (default 1 GiB, `--query-memory-limit-bytes`, env
+   (default half of physical memory, `--query-memory-limit-bytes`, env
    `ESUYO_QUERY_MEMORY_LIMIT_BYTES`) and to a process-wide budget
-   (default 4 GiB, `--total-memory-limit-bytes`, env
+   (default three quarters of physical memory, `--total-memory-limit-bytes`, env
    `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`). Exceeding either aborts only that
    statement with SQLSTATE `53200` and a message naming the limit; the
    connection stays usable, other queries and `INSERT`s keep running.

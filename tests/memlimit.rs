@@ -66,10 +66,6 @@ fn defaults_are_enabled_and_sensible() {
         opts.total_memory_limit_bytes >= opts.query_memory_limit_bytes,
         "total budget should not be smaller than one query's budget"
     );
-    assert!(
-        opts.total_memory_limit_bytes <= 8 * 1024 * 1024 * 1024,
-        "default total budget should stay within the test host cap"
-    );
 }
 
 #[test]

@@ -25,12 +25,40 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 
-/// Default per-query materialisation budget: 1 GiB. Large enough for
-/// ordinary reporting queries; far below the point where one query can
-/// take down a typical server.
-pub const DEFAULT_QUERY_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
-/// Default process-wide budget across all active queries: 4 GiB.
-pub const DEFAULT_TOTAL_MEMORY_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Per-query budget when the machine's memory size cannot be read.
+const FALLBACK_QUERY_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Process-wide budget when the machine's memory size cannot be read.
+const FALLBACK_TOTAL_MEMORY_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default per-query budget: half of the memory available to this process.
+pub fn default_query_limit() -> u64 {
+    available_memory().map_or(FALLBACK_QUERY_MEMORY_LIMIT_BYTES, |m| m / 2)
+}
+
+/// Default budget across all active queries: three quarters of the memory
+/// available to this process.
+pub fn default_total_limit() -> u64 {
+    available_memory().map_or(FALLBACK_TOTAL_MEMORY_LIMIT_BYTES, |m| m / 4 * 3)
+}
+
+/// Physical memory, or the container's cgroup v2 limit when that is lower.
+fn available_memory() -> Option<u64> {
+    static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let physical = parse_mem_total(&meminfo)?;
+        let cgroup = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        Some(cgroup.map_or(physical, |c| c.min(physical)))
+    })
+}
+
+fn parse_mem_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    kib.checked_mul(1024)
+}
 
 /// Environment overrides for the two defaults (also exposed as server
 /// flags). A bare integer is bytes; `kb`/`mb`/`gb` suffixes are accepted.
@@ -295,6 +323,13 @@ mod tests {
         TEST_GLOBAL.used.store(0, Ordering::Relaxed);
         TEST_GLOBAL.limit.store(0, Ordering::Relaxed);
         guard
+    }
+
+    #[test]
+    fn mem_total_is_read_from_meminfo() {
+        let text = "MemTotal:       64000000 kB\nMemFree:        1 kB\n";
+        assert_eq!(parse_mem_total(text), Some(64_000_000 * 1024));
+        assert_eq!(parse_mem_total("MemFree: 1 kB\n"), None);
     }
 
     #[test]

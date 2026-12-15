@@ -160,9 +160,9 @@ impl Default for EngineOptions {
             vacuum_min_waste_ratio: ratio,
             vacuum_min_waste_bytes: bytes,
             query_memory_limit_bytes: mem_budget::env_limit(mem_budget::QUERY_LIMIT_ENV)
-                .unwrap_or(mem_budget::DEFAULT_QUERY_MEMORY_LIMIT_BYTES),
+                .unwrap_or_else(mem_budget::default_query_limit),
             total_memory_limit_bytes: mem_budget::env_limit(mem_budget::TOTAL_LIMIT_ENV)
-                .unwrap_or(mem_budget::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES),
+                .unwrap_or_else(mem_budget::default_total_limit),
         }
     }
 }

@@ -66,7 +66,7 @@ statement cancellation:
   retained projected/order cell, 512 bytes per aggregate group, split
   across typed metas/accumulators). They are calibrated against the
   baseline above: the 30M-row `ORDER BY` that peaked at 3.4 GB is refused
-  under the 1 GiB default *before* it builds its relation, and a
+  under a 1 GiB limit *before* it builds its relation, and a
   1M-group aggregate over 4M rows (1.4 GB peak) is refused, while the
   same 1M groups over 1M rows (~745 MB peak) still succeeds.
 
@@ -80,8 +80,8 @@ latency is unchanged.
 
 | Knob | Default | Where |
 |---|---|---|
-| Per-statement budget | 1 GiB | `--query-memory-limit-bytes`, `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, `EngineOptions::query_memory_limit_bytes`, `SET esuyo_query_memory_limit` |
-| Process-wide total | 4 GiB | `--total-memory-limit-bytes`, `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`, `EngineOptions::total_memory_limit_bytes` |
+| Per-statement budget | half of physical memory | `--query-memory-limit-bytes`, `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, `EngineOptions::query_memory_limit_bytes`, `SET esuyo_query_memory_limit` |
+| Process-wide total | three quarters of physical memory | `--total-memory-limit-bytes`, `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`, `EngineOptions::total_memory_limit_bytes` |
 
 Values are bytes; `SET` and environment values also accept `kb`, `mb`
 and `gb` suffixes (e.g. `'256mb'`, `2gb`). `0` disables the respective
