@@ -1151,6 +1151,15 @@ fn find_column(schema: &[ColumnDef], ident: &sast::Ident) -> Option<usize> {
 /// `LONG` or `SYMBOL`, which arrive as user type names).
 pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
     let printed = dt.to_string().to_ascii_uppercase();
+    // Review N5: an array suffix after a typmod (`VARCHAR(10)[]`,
+    // `NUMERIC(10,2)[]`) must not silently collapse to the scalar
+    // head type. Array types are refused here, as plain `TEXT[]`
+    // already was.
+    if printed.trim().ends_with("[]") {
+        return Err(Error::Unsupported(format!(
+            "array type {dt} is not supported as a column/parameter type"
+        )));
+    }
     // Extract a trailing "(...)" parameter list, e.g. VARCHAR(10) or
     // FLOAT(24): `float(p)` selects real for p in 1..=24 and double
     // precision for p in 25..=53 (PostgreSQL); anything else errors.
@@ -2658,9 +2667,277 @@ fn rewrite_scalar_placeholders(
 /// such as `"Abs"` is a distinct identifier in PostgreSQL and does
 /// not shadow the builtin, so only the exact (folded) spelling is
 /// refused.
+/// The engine's scalar/window builtin function registry (review
+/// N3): every name dispatched by `plan_scalar_function`, the
+/// window planner, and the scalar evaluators in `expr.rs` /
+/// `scalar_extra.rs`, plus the `*_is_visible` wildcard family
+/// handled in [`is_builtin_function_name`]. Aggregate names come
+/// from `AggFunc::all_names`. Kept beside the dispatch so a new
+/// builtin arm lands here too; the registry-enumeration test in
+/// this module's tests refuses CREATE for every name.
+pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
+    "__json_get",
+    "__json_get_text",
+    "abs",
+    "acos",
+    "array_append",
+    "array_cat",
+    "array_length",
+    "array_position",
+    "array_prepend",
+    "array_to_string",
+    "array_upper",
+    "ascii",
+    "asin",
+    "atan",
+    "atan2",
+    "bar",
+    "btrim",
+    "cardinality",
+    "cbrt",
+    "ceil",
+    "ceiling",
+    "chr",
+    "clock_timestamp",
+    "coalesce",
+    "col_description",
+    "concat",
+    "concat_ws",
+    "cos",
+    "cume_dist",
+    "currval",
+    "current_database",
+    "current_date",
+    "current_schema",
+    "current_setting",
+    "current_timestamp",
+    "current_user",
+    "date",
+    "date_bin",
+    "date_part",
+    "date_trunc",
+    "datediff",
+    "day",
+    "decode",
+    "deltas",
+    "dense_rank",
+    "differ",
+    "div",
+    "ema",
+    "encode",
+    "exp",
+    "extract",
+    "fills",
+    "first_value",
+    "floor",
+    "format",
+    "format_type",
+    "generate_series",
+    "gen_random_guid",
+    "gen_random_text",
+    "gen_random_uuid",
+    "getdatabaseencoding",
+    "greatest",
+    "grouping",
+    "grouping_id",
+    "has_any_column_privilege",
+    "has_column_privilege",
+    "has_database_privilege",
+    "has_schema_privilege",
+    "has_sequence_privilege",
+    "has_table_privilege",
+    "has_type_privilege",
+    "hour",
+    "ifnull",
+    "iif",
+    "ilike_escape",
+    "justify_days",
+    "justify_hours",
+    "justify_interval",
+    "justify_minutes",
+    "json_build_object",
+    "json_extract_path",
+    "json_extract_path_text",
+    "jsonb_build_object",
+    "jsonb_extract_path",
+    "jsonb_extract_path_text",
+    "lag",
+    "last_value",
+    "lastval",
+    "lead",
+    "least",
+    "left",
+    "length",
+    "like_escape",
+    "ln",
+    "log",
+    "log10",
+    "lower",
+    "lpad",
+    "ltrim",
+    "make_date",
+    "make_timestamp",
+    "mavg",
+    "mcount",
+    "md5",
+    "mdev",
+    "mmax",
+    "mmed",
+    "mmin",
+    "msum",
+    "minute",
+    "mod",
+    "month",
+    "nextval",
+    "not_similar_to",
+    "now",
+    "nth_value",
+    "ntile",
+    "nullif",
+    "obj_description",
+    "overlay",
+    "percent_rank",
+    "pg_any_array_eq",
+    "pg_backend_pid",
+    "pg_cancel_backend",
+    "pg_char_to_encoding",
+    "pg_collation_is_visible",
+    "pg_conversion_is_visible",
+    "pg_current_xact_id",
+    "pg_database_size",
+    "pg_database_size_pretty",
+    "pg_describe_object",
+    "pg_encoding_to_char",
+    "pg_function_is_visible",
+    "pg_get_constraintdef",
+    "pg_get_expr",
+    "pg_get_function_arguments",
+    "pg_get_function_identity_arguments",
+    "pg_get_function_result",
+    "pg_get_functiondef",
+    "pg_get_indexdef",
+    "pg_get_keywords",
+    "pg_get_partition_constraintdef",
+    "pg_get_partkeydef",
+    "pg_get_publicationdef",
+    "pg_get_ruledef",
+    "pg_get_serial_sequence",
+    "pg_get_statisticsobjdef",
+    "pg_get_statisticsobjdef_columns",
+    "pg_get_triggerdef",
+    "pg_get_userbyid",
+    "pg_get_viewdef",
+    "pg_has_role",
+    "pg_is_in_recovery",
+    "pg_opclass_is_visible",
+    "pg_operator_is_visible",
+    "pg_opfamily_is_visible",
+    "pg_options_to_table",
+    "pg_partition_ancestors",
+    "pg_partition_tree",
+    "pg_postmaster_start_time",
+    "pg_relation_is_publishable",
+    "pg_relation_size",
+    "pg_size_pretty",
+    "pg_sleep",
+    "pg_statistics_obj_is_visible",
+    "pg_table_is_visible",
+    "pg_table_size",
+    "pg_tablespace_location",
+    "pg_tablespace_size",
+    "pg_terminate_backend",
+    "pg_total_relation_size",
+    "pg_ts_config_is_visible",
+    "pg_ts_dict_is_visible",
+    "pg_ts_parser_is_visible",
+    "pg_ts_template_is_visible",
+    "pg_type_is_visible",
+    "pg_typeof",
+    "pi",
+    "power",
+    "prds",
+    "quote_ident",
+    "quote_literal",
+    "random",
+    "rank",
+    "ratios",
+    "regex_match",
+    "regex_match_ci",
+    "regex_not_match",
+    "regex_not_match_ci",
+    "regexp_match",
+    "regexp_replace",
+    "repeat",
+    "replace",
+    "reverse",
+    "right",
+    "round",
+    "row_number",
+    "rpad",
+    "rtrim",
+    "second",
+    "seconds",
+    "session_user",
+    "setval",
+    "shobj_description",
+    "sign",
+    "signum",
+    "similar_to",
+    "sin",
+    "split_part",
+    "sqrt",
+    "starts_with",
+    "statement_timestamp",
+    "string_to_array",
+    "strpos",
+    "substr",
+    "substring",
+    "tan",
+    "time_bucket",
+    "timeofday",
+    "timezone",
+    "to_char",
+    "to_date",
+    "to_hex",
+    "to_json",
+    "to_jsonb",
+    "to_timestamp",
+    "translate",
+    "trim",
+    "trunc",
+    "ts_token_type",
+    "txid_current",
+    "unnest",
+    "upper",
+    "user",
+    "uuid",
+    "version",
+    "width_bucket",
+    "xbar",
+    "year",
+];
+
+/// Every builtin function name a user function may not take:
+/// the scalar/window registry above plus every aggregate name
+/// (canonical and alias spellings) from `AggFunc::all_names`.
+#[allow(dead_code)] // registry enumeration (review N3); exercised by tests
+pub(crate) fn builtin_function_names() -> Vec<String> {
+    let mut out: Vec<String> = BUILTIN_FUNCTION_NAMES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    out.extend(AggFunc::all_names().into_iter().map(|s| s.to_string()));
+    out
+}
+
 fn is_builtin_function_name(name: &str) -> bool {
     if name != name.to_ascii_lowercase() {
         return false;
+    }
+    // The planner's `*_is_visible` wildcard arm dispatches any
+    // such name to a builtin stub, so the whole family is refused.
+    if BUILTIN_FUNCTION_NAMES.contains(&name) || name.ends_with("_is_visible") {
+        return true;
     }
     matches!(
         name,
@@ -2870,6 +3147,42 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "width_bucket"
             | "xbar"
             | "year"
+            // Review N3 additions: names dispatched by
+            // `plan_scalar_function` / the scalar evaluators that
+            // the original hand-written list missed.
+            | "__json_get"
+            | "__json_get_text"
+            | "array_append"
+            | "array_cat"
+            | "array_position"
+            | "array_prepend"
+            | "cardinality"
+            | "decode"
+            | "encode"
+            | "ilike_escape"
+            | "justify_days"
+            | "justify_hours"
+            | "justify_interval"
+            | "justify_minutes"
+            | "json_build_object"
+            | "json_extract_path"
+            | "json_extract_path_text"
+            | "jsonb_build_object"
+            | "jsonb_extract_path"
+            | "jsonb_extract_path_text"
+            | "lastval"
+            | "like_escape"
+            | "md5"
+            | "not_similar_to"
+            | "overlay"
+            | "pg_any_array_eq"
+            | "similar_to"
+            | "string_to_array"
+            | "timezone"
+            | "to_hex"
+            | "to_json"
+            | "to_jsonb"
+            | "translate"
     )
 }
 
@@ -2943,6 +3256,20 @@ fn validate_user_function(
                     planned.ty(),
                     ret_ty
                 )));
+            }
+            // Review N14: an unknown text literal body (e.g.
+            // `RETURNS BIGINT AS $$ SELECT 'hi' $$`) is castable in
+            // the abstract but unparseable in fact; PostgreSQL
+            // (check_function_bodies) refuses it at CREATE.
+            if matches!(planned, Expr::Literal(Value::Text(_))) {
+                coerce_text_literal(planned.clone(), *ret_ty).map_err(|e| {
+                    Error::TypeError(format!(
+                        "function {} body returns {} which cannot be cast to {}: {e}",
+                        func.signature(),
+                        planned.ty(),
+                        ret_ty
+                    ))
+                })?;
             }
             // F2: a volatile DEFAULT bound to a parameter the body
             // references more than once (plus the STRICT guard)
@@ -3170,7 +3497,7 @@ fn plan_create_function(
                 func.signature()
             )));
         }
-        if existing.ret != func.ret {
+        if !existing.ret.same_identity(&func.ret) {
             return Err(Error::TypeError(format!(
                 "cannot change return type of existing function {} (PostgreSQL: \
                  hint: DROP FUNCTION {} first)",
@@ -4363,6 +4690,12 @@ fn reject_nonconstant_expr(expr: &Expr, allow_columns: bool, context: &str) -> R
                     stack.push(els);
                 }
             }
+            Expr::StrictNull { args, body, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(body);
+            }
         }
     }
     Ok(())
@@ -5055,6 +5388,12 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
             Expr::IsDistinctFrom { left, right, .. } => {
                 stack.push(left);
                 stack.push(right);
+            }
+            Expr::StrictNull { args, body, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(body);
             }
         }
     }
@@ -6540,6 +6879,12 @@ fn replace_grouping_calls(expr: &mut Expr, present: &[Expr], flat: &[Expr]) -> R
             replace_grouping_calls(right, present, flat)
         }
         Expr::InSubquery { expr, .. } => replace_grouping_calls(expr, present, flat),
+        Expr::StrictNull { args, body, .. } => {
+            for a in args {
+                replace_grouping_calls(a, present, flat)?;
+            }
+            replace_grouping_calls(body, present, flat)
+        }
         _ => Ok(()),
     }
 }
@@ -6609,6 +6954,12 @@ fn replace_omitted_keys(expr: &mut Expr, omitted: &[Expr]) {
             replace_omitted_keys(right, omitted);
         }
         Expr::InSubquery { expr, .. } => replace_omitted_keys(expr, omitted),
+        Expr::StrictNull { args, body, .. } => {
+            for a in args {
+                replace_omitted_keys(a, omitted);
+            }
+            replace_omitted_keys(body, omitted);
+        }
         _ => {}
     }
 }
@@ -7023,6 +7374,14 @@ fn plan_udf_table_factor(
     let table = object_name_last(name_obj)?;
     let overloads = engine.user_functions_named(&table);
     let has_scalar = overloads.iter().any(|f| f.is_scalar());
+    // Review N12: scalar overloads of the same name are fallback
+    // candidates in FROM, so their parameter names are "known" to
+    // the named-argument pre-check below.
+    let scalar_param_names: Vec<String> = overloads
+        .iter()
+        .filter(|f| f.is_scalar())
+        .flat_map(|f| f.params.iter().filter_map(|p| p.name.clone()))
+        .collect();
     let candidates: Vec<super::udf::UserFunction> =
         overloads.into_iter().filter(|f| !f.is_scalar()).collect();
     if candidates.is_empty() {
@@ -7070,7 +7429,7 @@ fn plan_udf_table_factor(
                 c.params
                     .iter()
                     .any(|p| p.name.as_deref() == Some(n.as_str()))
-            });
+            }) || scalar_param_names.iter().any(|p| p == n);
             if !known {
                 return Err(Error::TypeError(format!(
                     "function {table} has no parameter named {n:?}"
@@ -7080,12 +7439,9 @@ fn plan_udf_table_factor(
     }
     // Bind + score candidates exactly like the scalar path, but
     // arguments must be constants (planned over an empty scope).
-    let mut best: Option<(
-        super::udf::MatchScore,
-        super::udf::UserFunction,
-        Vec<AstExpr>,
-        Vec<Expr>,
-    )> = None;
+    // (score, defaults_used, candidate, bound AST args, planned
+    // args) — type inferred from the assignments below.
+    let mut best = None;
     let mut best_tie = false;
     for cand in &candidates {
         let mut slots: Vec<Option<AstExpr>> = vec![None; cand.params.len()];
@@ -7126,6 +7482,7 @@ fn plan_udf_table_factor(
         {
             continue;
         }
+        let defaults_used = slots.iter().filter(|s| s.is_none()).count();
         let mut bound: Vec<AstExpr> = Vec::with_capacity(slots.len());
         let mut planned_bound: Vec<Expr> = Vec::with_capacity(slots.len());
         // F7: same implicit-cast scoring as the scalar path.
@@ -7175,20 +7532,20 @@ fn plan_udf_table_factor(
         }
         match &best {
             None => {
-                best = Some((score, cand.clone(), bound, planned_bound));
+                best = Some((score, defaults_used, cand.clone(), bound, planned_bound));
                 best_tie = false;
             }
-            Some((bs, _, _, _)) if score < *bs => {
-                best = Some((score, cand.clone(), bound, planned_bound));
+            Some((bs, bd, _, _, _)) if (score, defaults_used) < (*bs, *bd) => {
+                best = Some((score, defaults_used, cand.clone(), bound, planned_bound));
                 best_tie = false;
             }
-            Some((bs, _, _, _)) if score == *bs => {
+            Some((bs, bd, _, _, _)) if score == *bs && defaults_used == *bd => {
                 best_tie = true;
             }
             _ => {}
         }
     }
-    let (_, cand, bound, planned_bound) = match best {
+    let (_, _, cand, bound, planned_bound) = match best {
         Some(b) if !best_tie => b,
         Some(_) => {
             return Err(Error::TypeError(format!(
@@ -7196,6 +7553,12 @@ fn plan_udf_table_factor(
             )));
         }
         None => {
+            // Review N12: no table overload is viable for these
+            // arguments — fall back to a scalar overload in FROM
+            // (`SELECT * FROM scal1(41)` shape) when one exists.
+            if has_scalar {
+                return plan_scalar_udf_factor(engine, &table, args, alias, ctx);
+            }
             return Err(Error::UndefinedFunction(format!(
                 "function {table} does not exist for the supplied argument types"
             )));
@@ -7878,6 +8241,11 @@ fn shift_expr_columns(expr: &Expr, offset: usize) -> Expr {
             plan: plan.clone(),
             negated: *negated,
         },
+        Expr::StrictNull { args, body, ty } => Expr::StrictNull {
+            args: args.iter().map(&shift).collect(),
+            body: Box::new(shift(body)),
+            ty: *ty,
+        },
         other => other.clone(),
     }
 }
@@ -7984,6 +8352,12 @@ fn check_no_bare_right_columns(expr: &Expr, lwidth: usize) -> Result<()> {
             }
             Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
             Expr::InSubquery { expr, .. } => stack.push(expr),
+            Expr::StrictNull { args, body, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(body);
+            }
         }
     }
     Ok(())
@@ -9628,14 +10002,18 @@ fn plan_order_by_with(
 }
 
 /// A constant non-negative integer `LIMIT`/`OFFSET` value.
-fn const_limit_value(ast: &AstExpr) -> Result<usize> {
+/// `Ok(None)` is the SQL `NULL` literal (review N10): PostgreSQL
+/// treats `LIMIT NULL` as no limit and `OFFSET NULL` as 0.
+fn const_limit_value(ast: &AstExpr) -> Result<Option<usize>> {
     match ast {
         AstExpr::Nested(inner) => const_limit_value(inner),
         AstExpr::Value(v) => match &**v {
             sast::Value::Number(text, _) => text
                 .trim()
                 .parse::<usize>()
+                .map(Some)
                 .map_err(|_| Error::TypeError(format!("invalid LIMIT/OFFSET value: {text}"))),
+            sast::Value::Null => Ok(None),
             _ => type_error("LIMIT/OFFSET must be an integer constant"),
         },
         AstExpr::UnaryOp {
@@ -9657,18 +10035,19 @@ fn parse_limit_clause(clause: &sast::LimitClause) -> Result<(Option<usize>, usiz
                 return unsupported("LIMIT ... BY");
             }
             let limit = match limit {
-                Some(ast) => Some(const_limit_value(ast)?),
+                Some(ast) => const_limit_value(ast)?,
                 None => None,
             };
             let offset = match offset {
-                Some(offset) => const_limit_value(&offset.value)?,
+                Some(offset) => const_limit_value(&offset.value)?.unwrap_or(0),
                 None => 0,
             };
             Ok((limit, offset))
         }
-        sast::LimitClause::OffsetCommaLimit { offset, limit } => {
-            Ok((Some(const_limit_value(limit)?), const_limit_value(offset)?))
-        }
+        sast::LimitClause::OffsetCommaLimit { offset, limit } => Ok((
+            const_limit_value(limit)?,
+            const_limit_value(offset)?.unwrap_or(0),
+        )),
     }
 }
 
@@ -9770,6 +10149,12 @@ fn validate_grouped(expr: &Expr, group_by: &[Expr]) -> Result<()> {
         Expr::IsDistinctFrom { left, right, .. } => {
             validate_grouped(left, group_by)?;
             validate_grouped(right, group_by)
+        }
+        Expr::StrictNull { args, body, .. } => {
+            for a in args {
+                validate_grouped(a, group_by)?;
+            }
+            validate_grouped(body, group_by)
         }
         // Subqueries are uncorrelated constants after rewriting.
         Expr::ScalarSubquery { .. } | Expr::Exists { .. } => Ok(()),
@@ -9939,6 +10324,7 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
         // (the comparison itself is exact; no typmod rounding).
         SqlType::Numeric(_) => Value::Numeric(Decimal::parse(t)?),
         SqlType::Uuid => Value::Uuid(crate::uuid::Uuid::parse(t)?.checked()?),
+        SqlType::Timestamp => Value::Timestamp(parse_timestamp_ns(t)?),
         SqlType::Date => Value::Date(parse_date_ns(t)?),
         SqlType::Time => Value::Time(parse_time_ns(t)?),
         SqlType::TimestampTz => {
@@ -12175,6 +12561,22 @@ impl<'a> ExprPlanner<'a> {
             }
         }
         if name == "current_timestamp" {
+            if !arg_asts.is_empty() {
+                return type_error(format!(
+                    "function current_timestamp() takes no arguments ({n} given)",
+                    n = arg_asts.len()
+                ));
+            }
+            return Ok(Expr::Function {
+                name: "now".to_string(),
+                args: Vec::new(),
+                ty: SqlType::Timestamp,
+            });
+        }
+        // Review N14: clock_timestamp()/statement_timestamp() are
+        // statement-time aliases of now() in this engine (there is
+        // no per-row clock), instead of being unsupported.
+        if (name == "clock_timestamp" || name == "statement_timestamp") && arg_asts.is_empty() {
             return Ok(Expr::Function {
                 name: "now".to_string(),
                 args: Vec::new(),
@@ -12249,7 +12651,16 @@ impl<'a> ExprPlanner<'a> {
                 }
             }
         }
-        let mut best: Option<(super::udf::MatchScore, super::udf::UserFunction, Vec<Expr>)> = None;
+        // Review N13: after the match score, prefer the candidate
+        // filling fewer parameters from DEFAULTs (exact-arity beats
+        // default-filled, as in PostgreSQL); only a further tie of
+        // both keys is ambiguous.
+        let mut best: Option<(
+            super::udf::MatchScore,
+            usize,
+            super::udf::UserFunction,
+            Vec<Expr>,
+        )> = None;
         let mut best_tie = false;
         for cand in &candidates {
             let mut slots: Vec<Option<AstExpr>> = vec![None; cand.params.len()];
@@ -12290,6 +12701,7 @@ impl<'a> ExprPlanner<'a> {
             {
                 continue;
             }
+            let defaults_used = slots.iter().filter(|s| s.is_none()).count();
             let mut planned_args: Vec<Expr> = Vec::with_capacity(slots.len());
             // F7: implicit-cast-only resolution with widening
             // distance + preferred-type tie-break (see
@@ -12341,20 +12753,20 @@ impl<'a> ExprPlanner<'a> {
             }
             match &best {
                 None => {
-                    best = Some((score, cand.clone(), planned_args));
+                    best = Some((score, defaults_used, cand.clone(), planned_args));
                     best_tie = false;
                 }
-                Some((bs, _, _)) if score < *bs => {
-                    best = Some((score, cand.clone(), planned_args));
+                Some((bs, bd, _, _)) if (score, defaults_used) < (*bs, *bd) => {
+                    best = Some((score, defaults_used, cand.clone(), planned_args));
                     best_tie = false;
                 }
-                Some((bs, _, _)) if score == *bs => {
+                Some((bs, bd, _, _)) if score == *bs && defaults_used == *bd => {
                     best_tie = true;
                 }
                 _ => {}
             }
         }
-        let (_, cand, mut planned_args) = match best {
+        let (_, _, cand, mut planned_args) = match best {
             Some(b) if !best_tie => b,
             Some(_) => {
                 return Err(Error::TypeError(format!(
@@ -12457,32 +12869,15 @@ impl<'a> ExprPlanner<'a> {
             }
         };
         if cand.strict && !planned_args.is_empty() {
-            // STRICT: NULL on any argument yields NULL without
-            // evaluating the body (arguments are pure expressions,
-            // so duplicating them in the guard is semantics-equal).
-            let mut cond: Option<Expr> = None;
-            for arg in &planned_args {
-                let not_null = Expr::IsNull {
-                    expr: Box::new(arg.clone()),
-                    negated: true,
-                };
-                cond = Some(match cond {
-                    None => not_null,
-                    Some(prev) => Expr::Binary {
-                        op: BinaryOp::And,
-                        left: Box::new(prev),
-                        right: Box::new(not_null),
-                        ty: SqlType::Bool,
-                    },
-                });
-            }
-            return Ok(Some(Expr::Case {
-                operand: None,
-                whens: vec![(cond.expect("non-empty args"), result)],
-                else_result: Some(Box::new(Expr::Cast {
-                    expr: Box::new(Expr::Literal(Value::Null)),
-                    target: ret_ty,
-                })),
+            // STRICT (review F11): a CASE-free null-propagation
+            // node. The argument expressions are *moved* (not
+            // cloned) into the guard; the evaluator checks them
+            // per row and only evaluates the body where every
+            // argument is non-NULL, keeping plain column/constant
+            // arguments on the vectorised path at inline parity.
+            return Ok(Some(Expr::StrictNull {
+                args: planned_args,
+                body: Box::new(result),
                 ty: ret_ty,
             }));
         }
@@ -14536,6 +14931,35 @@ mod tests {
             Err(err) => err,
             Ok(p) => panic!("expected plan error for {sql:?}, got {p:?}"),
         }
+    }
+
+    #[test]
+    fn builtin_registry_names_refused_at_create() {
+        // Review N3: enumerate the engine's builtin registry
+        // (scalar/window dispatch names + every aggregate name)
+        // and require CREATE to refuse each one as a collision.
+        let e = crate::Engine::in_memory();
+        for name in builtin_function_names() {
+            let sql =
+                format!("CREATE FUNCTION \"{name}\"(x BIGINT) RETURNS BIGINT AS $$ SELECT x $$");
+            let err = e
+                .execute(&sql)
+                .expect_err(&format!("builtin name {name:?} must be refused"));
+            assert!(
+                err.to_string().contains("collides"),
+                "builtin name {name:?}: unexpected error: {err}"
+            );
+        }
+        // The `*_is_visible` wildcard family is refused too.
+        let err = e
+            .execute(
+                "CREATE FUNCTION pg_custom_is_visible(x BIGINT) RETURNS BIGINT AS $$ SELECT x $$",
+            )
+            .expect_err("_is_visible names must be refused");
+        assert!(
+            err.to_string().contains("collides"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

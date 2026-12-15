@@ -1464,3 +1464,535 @@ fn f1_property_random_definitions_never_brick() {
         drop(engine);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Second-review regressions (N1-N7, N10, N12-N14, F11)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn n1_dependency_scan_covers_every_clause() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE cz1 (n BIGINT)");
+        ok(engine, "INSERT INTO cz1 VALUES (1), (2), (3)");
+        ok(
+            engine,
+            "CREATE FUNCTION depf(x BIGINT) RETURNS BIGINT AS $$ SELECT x * 10 $$",
+        );
+        // (case name, view SQL, view name) — a use of depf in each
+        // clause position must block the DROP. Exotic shapes the
+        // engine refuses for unrelated reasons are attempted and
+        // reported (skipped loudly) rather than asserted.
+        let cases: &[(&str, &str, &str)] = &[
+            ("select list", "CREATE VIEW vd_sel AS SELECT depf(n) AS v FROM cz1", "vd_sel"),
+            ("where", "CREATE VIEW vd_where AS SELECT n FROM cz1 WHERE depf(n) > 0", "vd_where"),
+            ("group by", "CREATE VIEW vd_gb AS SELECT depf(n) AS v, count(*) AS c FROM cz1 GROUP BY depf(n)", "vd_gb"),
+            ("having", "CREATE VIEW vd_hav AS SELECT n FROM cz1 GROUP BY n HAVING depf(n) > 0", "vd_hav"),
+            ("order by", "CREATE VIEW vd_ob AS SELECT n FROM cz1 ORDER BY depf(n)", "vd_ob"),
+            ("join on", "CREATE VIEW vd_join AS SELECT a.n AS n FROM cz1 a JOIN cz1 b ON depf(a.n) = b.n", "vd_join"),
+            ("case", "CREATE VIEW vd_case AS SELECT CASE WHEN depf(n) > 0 THEN 1 ELSE 0 END AS v FROM cz1", "vd_case"),
+            ("subquery", "CREATE VIEW vd_sub AS SELECT s.v AS v FROM (SELECT depf(n) AS v FROM cz1) s", "vd_sub"),
+            ("cte", "CREATE VIEW vd_cte AS WITH c AS (SELECT depf(n) AS v FROM cz1) SELECT v FROM c", "vd_cte"),
+            ("window order", "CREATE VIEW vd_win AS SELECT sum(n) OVER (ORDER BY depf(n)) AS s FROM cz1", "vd_win"),
+            ("window partition", "CREATE VIEW vd_winp AS SELECT sum(n) OVER (PARTITION BY depf(n)) AS s FROM cz1", "vd_winp"),
+            ("distinct on", "CREATE VIEW vd_dist AS SELECT DISTINCT ON (depf(n)) n FROM cz1 ORDER BY depf(n), n", "vd_dist"),
+            ("agg filter", "CREATE VIEW vd_filter AS SELECT count(*) FILTER (WHERE depf(n) > 0) AS c FROM cz1", "vd_filter"),
+            ("agg order by", "CREATE VIEW vd_aggord AS SELECT array_agg(n ORDER BY depf(n)) AS a FROM cz1", "vd_aggord"),
+            ("lateral", "CREATE VIEW vd_lat AS SELECT s.n AS n, t.v AS v FROM cz1 s JOIN LATERAL (SELECT depf(s.n) AS v) t ON true", "vd_lat"),
+            ("limit expr", "CREATE VIEW vd_lim AS SELECT n FROM cz1 LIMIT depf(1)", "vd_lim"),
+        ];
+        let mut created = 0usize;
+        for (label, sql, view) in cases {
+            match engine.execute(sql) {
+                Ok(_) => {
+                    created += 1;
+                    match engine.execute("DROP FUNCTION depf(BIGINT)") {
+                        Ok(_) => {
+                            panic!("N1 {label}: DROP succeeded but dependent view {view} exists")
+                        }
+                        Err(e) => assert!(
+                            e.to_string().contains("depends"),
+                            "N1 {label}: DROP must be refused (view {view} exists), got: {e}"
+                        ),
+                    }
+                    ok(engine, &format!("DROP VIEW {view}"));
+                }
+                Err(e) => {
+                    eprintln!("N1 clause {label:?}: view shape refused by engine, skipped: {e}");
+                }
+            }
+        }
+        assert!(
+            created >= 12,
+            "expected at least 12 clause shapes to be exercisable, got {created}"
+        );
+        // With every dependent gone the DROP succeeds.
+        ok(engine, "DROP FUNCTION depf(BIGINT)");
+    });
+}
+
+#[test]
+fn n2_param_cap_and_legacy_oversized_drop() {
+    both_backends(|engine| {
+        let params101: Vec<String> = (0..101).map(|i| format!("p{i} BIGINT")).collect();
+        let err = err_text(
+            engine,
+            &format!(
+                "CREATE FUNCTION many101({}) RETURNS BIGINT AS $$ SELECT p0 $$",
+                params101.join(", ")
+            ),
+        );
+        assert!(err.contains("maximum of 100"), "unexpected error: {err}");
+        // Exactly 100 parameters is fine and droppable.
+        let params100: Vec<String> = (0..100).map(|i| format!("p{i} BIGINT")).collect();
+        ok(
+            engine,
+            &format!(
+                "CREATE FUNCTION many100({}) RETURNS BIGINT AS $$ SELECT p99 $$",
+                params100.join(", ")
+            ),
+        );
+        ok(engine, "DROP FUNCTION many100");
+    });
+    // A legacy oversized (200-parameter) definition loaded from
+    // disk must stay droppable (the replication-record cap that
+    // bricked it is raised; the unit test in record.rs covers the
+    // encode/decode round-trip).
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let engine = Engine::open(dir.path()).expect("open");
+        drop(engine);
+    }
+    let fdir = dir.path().join(".functions");
+    std::fs::create_dir_all(&fdir).expect("mkdir .functions");
+    let params200: Vec<String> = (0..200).map(|i| format!("p{i} BIGINT")).collect();
+    let types200: Vec<String> = (0..200).map(|_| "BIGINT".to_string()).collect();
+    std::fs::write(
+        fdir.join("many200.sql"),
+        format!(
+            "CREATE OR REPLACE FUNCTION \"many200\"({}) RETURNS bigint LANGUAGE sql AS $$ SELECT p199 $$",
+            params200.join(", ")
+        ),
+    )
+    .expect("write legacy definition");
+    let engine = Engine::open(dir.path()).expect("reopen with legacy function");
+    let args200: Vec<String> = (0..200).map(|i| i.to_string()).collect();
+    assert_eq!(
+        value_rows(&engine, &format!("SELECT many200({})", args200.join(","))),
+        vec![vec![l(199)]]
+    );
+    ok(
+        &engine,
+        &format!("DROP FUNCTION many200({})", types200.join(",")),
+    );
+    assert!(engine
+        .execute(&format!("SELECT many200({})", args200.join(",")))
+        .is_err());
+}
+
+#[test]
+fn n3_builtin_collision_spot_checks() {
+    both_backends(|engine| {
+        for name in [
+            "md5",
+            "to_hex",
+            "translate",
+            "timezone",
+            "justify_days",
+            "justify_hours",
+            "justify_minutes",
+            "justify_interval",
+            "json_extract_path_text",
+            "jsonb_extract_path_text",
+            "overlay",
+            "to_json",
+            "to_jsonb",
+            "cardinality",
+            "string_to_array",
+        ] {
+            let err = err_text(
+                engine,
+                &format!("CREATE FUNCTION {name}(x TEXT) RETURNS TEXT AS $$ SELECT 'USER' $$"),
+            );
+            assert!(
+                err.contains("collides"),
+                "builtin {name}: unexpected error: {err}"
+            );
+        }
+        // Builtins still answer after the refused CREATEs.
+        assert_eq!(
+            text_rows(engine, "SELECT md5('abc')"),
+            vec![vec![Some("900150983cd24fb0d6963f7d28e17f72".to_string())]]
+        );
+    });
+}
+
+#[test]
+fn n4_temporal_json_arguments_and_returns() {
+    both_backends(|engine| {
+        // TIMESTAMPTZ param: text literal, TIMESTAMP and DATE args.
+        ok(
+            engine,
+            "CREATE FUNCTION tstz1(x TIMESTAMPTZ) RETURNS TIMESTAMPTZ AS $$ SELECT x $$",
+        );
+        for arg in [
+            "'2026-01-02 03:04:05'",
+            "'2026-01-02 03:04:05'::TIMESTAMP",
+            "'2026-01-02'::DATE",
+        ] {
+            let rows = text_rows(engine, &format!("SELECT tstz1({arg})::TEXT"));
+            assert_eq!(rows.len(), 1, "arg {arg}");
+            let got = rows[0][0].as_deref().unwrap_or_default();
+            assert!(
+                got.starts_with("2026-01-02"),
+                "arg {arg}: unexpected timestamptz text {got:?}"
+            );
+        }
+        // Signature/OID round-trip in pg_proc.
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT proargtypes, prorettype FROM pg_proc WHERE proname = 'tstz1'"
+            ),
+            vec![vec![Some("1184".to_string()), Some("1184".to_string())]]
+        );
+        // TIME / INTERVAL / JSON / JSONB text-literal arguments.
+        ok(
+            engine,
+            "CREATE FUNCTION time1(x TIME) RETURNS TIME AS $$ SELECT x $$",
+        );
+        let rows = text_rows(engine, "SELECT time1('03:04:05')::TEXT");
+        assert!(
+            rows[0][0]
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("03:04:05"),
+            "time1 text: {rows:?}"
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION int1(x INTERVAL) RETURNS INTERVAL AS $$ SELECT x $$",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT int1('1 day')::TEXT"),
+            vec![vec![Some("1 day".to_string())]]
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION js1(x JSON) RETURNS JSON AS $$ SELECT x $$",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT js1('{\"a\":1}')::TEXT"),
+            vec![vec![Some("{\"a\":1}".to_string())]]
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION jsb1(x JSONB) RETURNS JSONB AS $$ SELECT x $$",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT jsb1('{\"a\":1}')::TEXT"),
+            vec![vec![Some("{\"a\": 1}".to_string())]]
+        );
+        // DATE param accepts a TIMESTAMP argument.
+        ok(
+            engine,
+            "CREATE FUNCTION dt1(x DATE) RETURNS DATE AS $$ SELECT x $$",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT dt1('2026-01-02 15:00:00'::TIMESTAMP)::TEXT"),
+            vec![vec![Some("2026-01-02".to_string())]]
+        );
+        // Implicit return casts both ways between TIMESTAMP and
+        // TIMESTAMPTZ are accepted at CREATE (review N4).
+        ok(
+            engine,
+            "CREATE FUNCTION rt1(x TIMESTAMP) RETURNS TIMESTAMPTZ AS $$ SELECT x $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION rt2(x TIMESTAMPTZ) RETURNS TIMESTAMP AS $$ SELECT x $$",
+        );
+        // A genuinely uncastable return is still refused at CREATE.
+        let err = err_text(
+            engine,
+            "CREATE FUNCTION rtbad(x BIGINT) RETURNS TIMESTAMPTZ AS $$ SELECT x $$",
+        );
+        assert!(err.contains("body returns"), "unexpected error: {err}");
+    });
+}
+
+#[test]
+fn n5_typmod_array_types_refused() {
+    both_backends(|engine| {
+        for sql in [
+            "CREATE FUNCTION varr(x VARCHAR(10)[]) RETURNS BIGINT AS $$ SELECT 1 $$",
+            "CREATE FUNCTION varr2(x BIGINT) RETURNS VARCHAR(10)[] AS $$ SELECT 'hi' $$",
+            "CREATE FUNCTION varr3(x NUMERIC(10,2)[]) RETURNS BIGINT AS $$ SELECT 1 $$",
+            "CREATE FUNCTION varr4(x TEXT[]) RETURNS BIGINT AS $$ SELECT 1 $$",
+        ] {
+            assert!(
+                engine.execute(sql).is_err(),
+                "array type must be refused: {sql}"
+            );
+        }
+        // Plain VARCHAR(10) (no []) still works.
+        ok(
+            engine,
+            "CREATE FUNCTION varrok(x VARCHAR(10)) RETURNS TEXT AS $$ SELECT x $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT varrok('hi')"),
+            vec![vec![t("hi")]]
+        );
+    });
+}
+
+#[test]
+fn n6_numeric_typmod_identity() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION n2_num(x NUMERIC(10,2)) RETURNS NUMERIC(10,2) AS $$ SELECT x $$",
+        );
+        // NUMERIC is the same identity: bare CREATE duplicates.
+        let err = err_text(
+            engine,
+            "CREATE FUNCTION n2_num(x NUMERIC) RETURNS NUMERIC AS $$ SELECT x $$",
+        );
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        // OR REPLACE replaces the twin; calls are unambiguous.
+        ok(
+            engine,
+            "CREATE OR REPLACE FUNCTION n2_num(x NUMERIC) RETURNS NUMERIC AS $$ SELECT x $$",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT n2_num(1.005)::TEXT"),
+            vec![vec![Some("1.005".to_string())]]
+        );
+        // Exactly one pg_proc row remains.
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT count(*)::TEXT FROM pg_proc WHERE proname = 'n2_num'"
+            ),
+            vec![vec![Some("1".to_string())]]
+        );
+        // DROP by the typmod spelling resolves the same identity.
+        ok(engine, "DROP FUNCTION n2_num(NUMERIC(10,2))");
+        assert!(engine.execute("SELECT n2_num(1)").is_err());
+    });
+}
+
+#[test]
+fn n7_quoted_table_function_params() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE deals7 (sym TEXT, px DOUBLE)");
+        ok(
+            engine,
+            "INSERT INTO deals7 VALUES ('A', 10.0), ('B', 50.0), ('C', 100.0)",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION tfq(\"Thr\" DOUBLE) RETURNS TABLE(sym TEXT, px DOUBLE) \
+             AS $$ SELECT sym, px FROM deals7 WHERE px > \"Thr\" ORDER BY px $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tfq(75.0)"),
+            vec![vec![t("C"), f(100.0)]]
+        );
+        // Quoted parameter in LIMIT.
+        ok(
+            engine,
+            "CREATE FUNCTION tfq2(\"Lim\" BIGINT) RETURNS TABLE(sym TEXT) \
+             AS $$ SELECT sym FROM deals7 ORDER BY sym LIMIT \"Lim\" $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tfq2(2)"),
+            vec![vec![t("A")], vec![t("B")]]
+        );
+        // A parameter name with a space, quoted.
+        ok(
+            engine,
+            "CREATE FUNCTION tfq3(\"my thr\" DOUBLE) RETURNS TABLE(sym TEXT) \
+             AS $$ SELECT sym FROM deals7 WHERE px > \"my thr\" $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tfq3(75.0)"),
+            vec![vec![t("C")]]
+        );
+    });
+}
+
+#[test]
+fn n10_limit_offset_null() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE lt10 (n BIGINT)");
+        ok(engine, "INSERT INTO lt10 VALUES (1), (2), (3)");
+        assert_eq!(
+            value_rows(engine, "SELECT n FROM lt10 ORDER BY n LIMIT NULL"),
+            vec![vec![l(1)], vec![l(2)], vec![l(3)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT n FROM lt10 ORDER BY n OFFSET NULL"),
+            vec![vec![l(1)], vec![l(2)], vec![l(3)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT n FROM lt10 ORDER BY n LIMIT NULL OFFSET 1"),
+            vec![vec![l(2)], vec![l(3)]]
+        );
+        // Inside a table-function body too.
+        ok(
+            engine,
+            "CREATE FUNCTION tflim() RETURNS TABLE(n BIGINT) \
+             AS $$ SELECT n FROM lt10 ORDER BY n LIMIT NULL $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tflim()"),
+            vec![vec![l(1)], vec![l(2)], vec![l(3)]]
+        );
+        // Negative limits stay refused.
+        assert!(engine.execute("SELECT n FROM lt10 LIMIT -1").is_err());
+    });
+}
+
+#[test]
+fn n12_mixed_scalar_table_overloads_in_from() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION mix1(x BIGINT) RETURNS BIGINT AS $$ SELECT x + 1 $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION mix1() RETURNS TABLE(n BIGINT) AS $$ SELECT 7 $$",
+        );
+        // Table overload serves the no-arg FROM call…
+        assert_eq!(value_rows(engine, "SELECT * FROM mix1()"), vec![vec![l(7)]]);
+        // …and the scalar overload serves FROM with an argument.
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM mix1(41)"),
+            vec![vec![l(42)]]
+        );
+        // Scalar contexts still resolve too.
+        assert_eq!(value_rows(engine, "SELECT mix1(1)"), vec![vec![l(2)]]);
+        // Neither overload accepts two arguments.
+        assert!(engine.execute("SELECT * FROM mix1(1, 2)").is_err());
+    });
+}
+
+#[test]
+fn n13_exact_arity_beats_default_filled() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE FUNCTION n2_defov(x BIGINT) RETURNS TEXT AS $$ SELECT 'one' $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION n2_defov(x BIGINT, y BIGINT DEFAULT 9) RETURNS TEXT AS $$ SELECT 'two' $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT n2_defov(1)"),
+            vec![vec![t("one")]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT n2_defov(1, 2)"),
+            vec![vec![t("two")]]
+        );
+        // Table-function resolution follows the same rule.
+        ok(
+            engine,
+            "CREATE FUNCTION tfdef(x BIGINT) RETURNS TABLE(n BIGINT) AS $$ SELECT x $$",
+        );
+        ok(
+            engine,
+            "CREATE FUNCTION tfdef(x BIGINT, y BIGINT DEFAULT 9) RETURNS TABLE(n BIGINT) AS $$ SELECT x + y $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tfdef(1)"),
+            vec![vec![l(1)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT * FROM tfdef(1, 2)"),
+            vec![vec![l(3)]]
+        );
+    });
+}
+
+#[test]
+fn n14_pronargtypes_bad_literal_return_clock_alias() {
+    both_backends(|engine| {
+        // pronargtypes lists only the non-default parameter types.
+        ok(
+            engine,
+            "CREATE FUNCTION pp1(a BIGINT, b TEXT DEFAULT 'x') RETURNS BIGINT AS $$ SELECT a $$",
+        );
+        assert_eq!(
+            text_rows(
+                engine,
+                "SELECT pronargtypes, proargtypes FROM pg_proc WHERE proname = 'pp1'"
+            ),
+            vec![vec![Some("20".to_string()), Some("20 25".to_string())]]
+        );
+        // Unparseable text-literal return refused at CREATE…
+        let err = err_text(
+            engine,
+            "CREATE FUNCTION badret() RETURNS BIGINT AS $$ SELECT 'hi' $$",
+        );
+        assert!(err.contains("cannot be cast"), "unexpected error: {err}");
+        // …while a parseable one creates and calls.
+        ok(
+            engine,
+            "CREATE FUNCTION goodret() RETURNS BIGINT AS $$ SELECT '42' $$",
+        );
+        assert_eq!(value_rows(engine, "SELECT goodret()"), vec![vec![l(42)]]);
+        // clock_timestamp()/statement_timestamp() alias now()…
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT clock_timestamp() IS NOT NULL, statement_timestamp() IS NOT NULL"
+            ),
+            vec![vec![Value::Bool(true), Value::Bool(true)]]
+        );
+        // …and current_timestamp(1) is an arity error, not ignored.
+        assert!(engine.execute("SELECT current_timestamp(1)").is_err());
+    });
+}
+
+#[test]
+fn f11_strict_null_guard_semantics() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE st11 (n BIGINT)");
+        ok(engine, "INSERT INTO st11 VALUES (2), (NULL), (5)");
+        ok(
+            engine,
+            "CREATE FUNCTION sf11(x BIGINT) RETURNS BIGINT STRICT AS $$ SELECT 100 / x $$",
+        );
+        // NULL propagates without evaluating the body (no div by
+        // the NULL being treated as 0, no error).
+        assert_eq!(
+            value_rows(engine, "SELECT sf11(n) FROM st11 ORDER BY n NULLS LAST"),
+            vec![vec![l(50)], vec![l(20)], vec![Value::Null]]
+        );
+        // All-NULL input: body never evaluated (100/0 would error
+        // if the substitution fed it a default 0 somewhere).
+        ok(
+            engine,
+            "CREATE FUNCTION sf11z(x BIGINT) RETURNS BIGINT STRICT AS $$ SELECT 100 / (x - x) $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT sf11z(NULL::BIGINT)"),
+            vec![vec![Value::Null]]
+        );
+        assert!(engine.execute("SELECT sf11z(3)").is_err());
+        // Non-STRICT twin evaluates the body on NULL input the
+        // usual way (NULL here, because division by NULL is NULL).
+        ok(
+            engine,
+            "CREATE FUNCTION sf11ns(x BIGINT) RETURNS BIGINT AS $$ SELECT 100 / x $$",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT sf11ns(NULL::BIGINT)"),
+            vec![vec![Value::Null]]
+        );
+    });
+}
