@@ -118,7 +118,7 @@
 //! refusal (a per-group version would need alias-renaming
 //! correlation and is deliberately not guessed at).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use sqlparser::ast as sast;
 use sqlparser::dialect::GenericDialect;
@@ -132,8 +132,8 @@ use super::pg_compat::{
     text_refs_alias, walk_expr_mut, walk_expr_read,
 };
 use super::value::{
-    civil_from_days, days_from_civil, format_date_ns, format_timestamp_ns, parse_date_ns,
-    parse_timestamp_ns, NS_PER_DAY,
+    civil_from_days, days_from_civil, format_date_ns, format_timestamp_ns, format_timestamptz_ns,
+    parse_date_ns, parse_timestamp_ns, parse_timestamptz_ns, NS_PER_DAY,
 };
 
 /// Hard cap on rows a single TVF/SRF expansion may materialise, on top
@@ -303,6 +303,10 @@ fn dt_timestamp() -> sast::DataType {
     sast::DataType::Timestamp(None, sast::TimezoneInfo::None)
 }
 
+fn dt_timestamptz() -> sast::DataType {
+    sast::DataType::Timestamp(None, sast::TimezoneInfo::WithTimeZone)
+}
+
 /// A projection item `expr AS alias`.
 fn proj_as(expr: sast::Expr, alias: &str) -> sast::SelectItem {
     sast::SelectItem::ExprWithAlias {
@@ -369,6 +373,10 @@ fn table_fn_args(args: &[sast::FunctionArg]) -> Option<Vec<sast::Expr>> {
 #[derive(Debug, Clone, PartialEq)]
 struct IntervalVal {
     months: i64,
+    /// Whole days (calendar part for TIMESTAMPTZ series steps:
+    /// PostgreSQL adds an interval's day field on the zone wall
+    /// clock, while its time part is absolute).
+    days: i64,
     ns: i64,
 }
 
@@ -383,6 +391,7 @@ enum ConstVal {
     Text(String),
     Bool(bool),
     Timestamp(i64),
+    TimestampTz(i64),
     Date(i64),
     Interval(IntervalVal),
     Array(Vec<ConstVal>),
@@ -400,7 +409,7 @@ impl ConstVal {
     }
     fn as_ts_ns(&self) -> Option<i64> {
         match self {
-            ConstVal::Timestamp(ns) | ConstVal::Date(ns) => Some(*ns),
+            ConstVal::Timestamp(ns) | ConstVal::TimestampTz(ns) | ConstVal::Date(ns) => Some(*ns),
             _ => None,
         }
     }
@@ -435,7 +444,17 @@ fn parse_interval_full(text: &str) -> Option<IntervalVal> {
         )
     });
     if !has_month_word || lowered.contains(':') {
-        return parse_interval_ns(text).map(|ns| IntervalVal { months: 0, ns });
+        return parse_interval_ns(text).map(|ns| {
+            // Split whole days out so TIMESTAMPTZ series steps add
+            // them on the zone wall clock (a '25 hours' step becomes
+            // 1 day + 1 hour here — indistinguishable in this path).
+            let days = ns / NS_PER_DAY;
+            IntervalVal {
+                months: 0,
+                days,
+                ns: ns - days * NS_PER_DAY,
+            }
+        });
     }
     const SEC: i128 = 1_000_000_000;
     let unit_ns = |unit: &str| -> Option<i128> {
@@ -452,6 +471,7 @@ fn parse_interval_full(text: &str) -> Option<IntervalVal> {
     };
     let bytes = lowered.as_bytes();
     let mut months: i128 = 0;
+    let mut days_acc: i128 = 0;
     let mut fixed: i128 = 0;
     let mut saw_any = false;
     let mut i = 0usize;
@@ -514,6 +534,15 @@ fn parse_interval_full(text: &str) -> Option<IntervalVal> {
                 let n: f64 = num_text.parse().ok()?;
                 fixed += sign * (n * SEC as f64) as i128;
             }
+            "d" | "day" | "days" | "w" | "week" | "weeks" if !seen_dot => {
+                let n: i128 = num_text.parse().ok()?;
+                let mult: i128 = if unit == "w" || unit.starts_with("week") {
+                    7
+                } else {
+                    1
+                };
+                days_acc += sign * n * mult;
+            }
             _ => {
                 let n: f64 = num_text.parse().ok()?;
                 fixed += sign * (n * unit_ns(unit)? as f64) as i128;
@@ -526,6 +555,7 @@ fn parse_interval_full(text: &str) -> Option<IntervalVal> {
     }
     Some(IntervalVal {
         months: i64::try_from(months).ok()?,
+        days: i64::try_from(days_acc).ok()?,
         ns: i64::try_from(fixed).ok()?,
     })
 }
@@ -580,6 +610,7 @@ fn eval_const(expr: &sast::Expr) -> Option<ConstVal> {
                 (sast::UnaryOperator::Minus, ConstVal::Interval(iv)) => {
                     Some(ConstVal::Interval(IntervalVal {
                         months: iv.months.checked_neg()?,
+                        days: iv.days.checked_neg()?,
                         ns: iv.ns.checked_neg()?,
                     }))
                 }
@@ -612,7 +643,12 @@ fn eval_const(expr: &sast::Expr) -> Option<ConstVal> {
 fn eval_typed_text(data_type: &str, text: &str) -> Option<ConstVal> {
     let head = data_type.to_ascii_uppercase();
     let head = head.rsplit('.').next().unwrap_or(&head).trim();
-    if head.starts_with("TIMESTAMP") || head.starts_with("TIMESTAMPTZ") {
+    if head.starts_with("TIMESTAMPTZ") || head.contains("WITH TIME ZONE") {
+        // Offset-less text reads in the session zone.
+        parse_timestamptz_ns(text, super::tz::current_zone())
+            .ok()
+            .map(ConstVal::TimestampTz)
+    } else if head.starts_with("TIMESTAMP") {
         parse_timestamp_ns(text).ok().map(ConstVal::Timestamp)
     } else if head.starts_with("DATE") {
         parse_date_ns(text).ok().map(ConstVal::Date)
@@ -698,9 +734,25 @@ fn eval_cast(
             _ => None,
         };
     }
+    if head.contains("TIMESTAMPTZ") || head.contains("WITH TIME ZONE") {
+        let zone = super::tz::current_zone();
+        return match &inner {
+            ConstVal::TimestampTz(ns) => Some(ConstVal::TimestampTz(*ns)),
+            // Plain timestamp/date -> timestamptz reads the wall
+            // time in the session zone.
+            ConstVal::Timestamp(ns) | ConstVal::Date(ns) => {
+                Some(ConstVal::TimestampTz(zone.wall_to_utc(*ns)))
+            }
+            ConstVal::Text(t) => parse_timestamptz_ns(t, zone)
+                .ok()
+                .map(ConstVal::TimestampTz),
+            _ => None,
+        };
+    }
     if head.contains("TIMESTAMP") {
         return match &inner {
             ConstVal::Timestamp(ns) => Some(ConstVal::Timestamp(*ns)),
+            ConstVal::TimestampTz(ns) => Some(ConstVal::Timestamp(*ns)),
             ConstVal::Date(ns) => Some(ConstVal::Timestamp(*ns)),
             ConstVal::Text(t) => parse_timestamp_ns(t).ok().map(ConstVal::Timestamp),
             _ => None,
@@ -709,6 +761,10 @@ fn eval_cast(
     if head == "DATE" || head.starts_with("DATE(") {
         return match &inner {
             ConstVal::Date(ns) => Some(ConstVal::Date(*ns)),
+            ConstVal::TimestampTz(ns) => {
+                let wall = super::tz::current_zone().utc_to_wall(*ns);
+                Some(ConstVal::Date(wall - wall.rem_euclid(NS_PER_DAY)))
+            }
             ConstVal::Timestamp(ns) => Some(ConstVal::Date(ns - ns.rem_euclid(NS_PER_DAY))),
             ConstVal::Text(t) => parse_date_ns(t).ok().map(ConstVal::Date),
             _ => None,
@@ -858,25 +914,32 @@ fn eval_binary(l: ConstVal, op: sast::BinaryOperator, r: ConstVal) -> Option<Con
         (B::Minus, ConstVal::Timestamp(ns), ConstVal::Interval(iv)) => {
             let neg = IntervalVal {
                 months: iv.months.checked_neg()?,
+                days: iv.days.checked_neg()?,
                 ns: iv.ns.checked_neg()?,
             };
             add_interval(*ns, &neg).map(ConstVal::Timestamp)
         }
-        (B::Minus, ConstVal::Timestamp(a), ConstVal::Timestamp(b)) => a
-            .checked_sub(*b)
-            .map(|ns| ConstVal::Interval(IntervalVal { months: 0, ns })),
+        (B::Minus, ConstVal::Timestamp(a), ConstVal::Timestamp(b)) => a.checked_sub(*b).map(|ns| {
+            ConstVal::Interval(IntervalVal {
+                months: 0,
+                days: 0,
+                ns,
+            })
+        }),
         (B::Minus, ConstVal::Date(a), ConstVal::Date(b)) => a
             .checked_sub(*b)
             .map(|ns| ConstVal::Long(ns / NS_PER_DAY, true)),
         (B::Plus, ConstVal::Interval(a), ConstVal::Interval(b)) => {
             Some(ConstVal::Interval(IntervalVal {
                 months: a.months.checked_add(b.months)?,
+                days: a.days.checked_add(b.days)?,
                 ns: a.ns.checked_add(b.ns)?,
             }))
         }
         (B::Minus, ConstVal::Interval(a), ConstVal::Interval(b)) => {
             Some(ConstVal::Interval(IntervalVal {
                 months: a.months.checked_sub(b.months)?,
+                days: a.days.checked_sub(b.days)?,
                 ns: a.ns.checked_sub(b.ns)?,
             }))
         }
@@ -887,8 +950,9 @@ fn eval_binary(l: ConstVal, op: sast::BinaryOperator, r: ConstVal) -> Option<Con
 /// PostgreSQL timestamp + interval: calendar months first (day
 /// clamped to the target month's length), then the fixed remainder.
 fn add_interval(ns: i64, step: &IntervalVal) -> Option<i64> {
+    let fixed = step.days.checked_mul(NS_PER_DAY)?.checked_add(step.ns)?;
     if step.months == 0 {
-        return ns.checked_add(step.ns);
+        return ns.checked_add(fixed);
     }
     let days = ns.div_euclid(NS_PER_DAY);
     let tod = ns.rem_euclid(NS_PER_DAY);
@@ -902,7 +966,7 @@ fn add_interval(ns: i64, step: &IntervalVal) -> Option<i64> {
     let base = days_from_civil(ny, nm, nd)
         .checked_mul(NS_PER_DAY)?
         .checked_add(tod)?;
-    base.checked_add(step.ns)
+    base.checked_add(fixed)
 }
 
 /// Format `ns` preserving sub-microsecond digits (the engine's own
@@ -941,6 +1005,15 @@ fn const_to_expr(v: &ConstVal) -> Option<sast::Expr> {
         ConstVal::Timestamp(ns) => sast::Expr::TypedString(sast::TypedString {
             data_type: dt_timestamp(),
             value: sast::Value::SingleQuotedString(format_ts_full(*ns)).into(),
+            uses_odbc_syntax: false,
+        }),
+        ConstVal::TimestampTz(ns) => sast::Expr::TypedString(sast::TypedString {
+            data_type: dt_timestamptz(),
+            value: sast::Value::SingleQuotedString(format_timestamptz_ns(
+                *ns,
+                super::tz::current_zone(),
+            ))
+            .into(),
             uses_odbc_syntax: false,
         }),
         ConstVal::Date(ns) => sast::Expr::TypedString(sast::TypedString {
@@ -1104,35 +1177,63 @@ fn gen_series(
         return Ok(Some((GenOut::Rows(rows), "generate_series".into())));
     }
     // Timestamp overload (dates cast to timestamp, as in PostgreSQL).
-    // PostgreSQL requires the step argument for timestamps.
+    // PostgreSQL requires the step argument for timestamps. A
+    // TIMESTAMPTZ bound selects the timestamptz overload: plain
+    // timestamp/date bounds read in the session zone, month/day
+    // steps advance the zone wall clock, time-only steps are
+    // absolute (so an hourly series includes the repeated fall-back
+    // hour), and rows are typed timestamptz.
     if args.len() != 3 {
         return Ok(None);
     }
+    let is_tz =
+        matches!(args[0], ConstVal::TimestampTz(_)) || matches!(args[1], ConstVal::TimestampTz(_));
     let ts_args_ok = matches!(
         args[0],
-        ConstVal::Timestamp(_) | ConstVal::Date(_) | ConstVal::Null
+        ConstVal::Timestamp(_) | ConstVal::TimestampTz(_) | ConstVal::Date(_) | ConstVal::Null
     ) && matches!(
         args[1],
-        ConstVal::Timestamp(_) | ConstVal::Date(_) | ConstVal::Null
+        ConstVal::Timestamp(_) | ConstVal::TimestampTz(_) | ConstVal::Date(_) | ConstVal::Null
     ) && matches!(args[2], ConstVal::Interval(_) | ConstVal::Null);
     if !ts_args_ok {
         return Ok(None);
     }
+    let template = if is_tz {
+        dt_timestamptz()
+    } else {
+        dt_timestamp()
+    };
+    let mk = |ns: i64| -> ConstVal {
+        if is_tz {
+            ConstVal::TimestampTz(ns)
+        } else {
+            ConstVal::Timestamp(ns)
+        }
+    };
     if any_null {
         return Ok(Some((
-            GenOut::Empty(vec![cast_null(dt_timestamp())]),
+            GenOut::Empty(vec![cast_null(template)]),
             "generate_series".into(),
         )));
     }
-    let lo = args[0].as_ts_ns().expect("checked");
-    let hi = args[1].as_ts_ns().expect("checked");
+    let zone = super::tz::current_zone();
+    let bound_ns = |a: &ConstVal| -> i64 {
+        let ns = a.as_ts_ns().expect("checked");
+        if is_tz && !matches!(a, ConstVal::TimestampTz(_)) {
+            zone.wall_to_utc(ns)
+        } else {
+            ns
+        }
+    };
+    let lo = bound_ns(&args[0]);
+    let hi = bound_ns(&args[1]);
     let ConstVal::Interval(step) = &args[2] else {
         return Ok(None);
     };
-    if step.months == 0 && step.ns == 0 {
+    if step.months == 0 && step.days == 0 && step.ns == 0 {
         return Err(Error::TypeError("step size must not be zero".to_string()));
     }
-    if step.months == 0 {
+    if step.months == 0 && step.days == 0 {
         let count: u128 = if step.ns > 0 && lo <= hi {
             ((i128::from(hi) - i128::from(lo)) / i128::from(step.ns) + 1) as u128
         } else if step.ns < 0 && lo >= hi {
@@ -1143,19 +1244,33 @@ fn gen_series(
         check_points(count, limit, "generate_series")?;
         if count == 0 {
             return Ok(Some((
-                GenOut::Empty(vec![cast_null(dt_timestamp())]),
+                GenOut::Empty(vec![cast_null(template)]),
                 "generate_series".into(),
             )));
         }
         let mut rows = Vec::with_capacity(count as usize);
         for i in 0..count {
             let ns = (i128::from(lo) + i128::from(step.ns) * i as i128) as i64;
-            rows.push(vec![const_to_expr(&ConstVal::Timestamp(ns)).expect("ts")]);
+            rows.push(vec![const_to_expr(&mk(ns)).expect("ts")]);
         }
         return Ok(Some((GenOut::Rows(rows), "generate_series".into())));
     }
     // Calendar step: iterate, capped (the count is not known ahead).
-    let first = add_interval(lo, step);
+    // TIMESTAMPTZ steps go through the zone-aware addition (months
+    // and days on the wall clock, time absolute).
+    let step_pg = super::tz::PgInterval {
+        months: step.months,
+        days: step.days,
+        ns: step.ns,
+    };
+    let advance = |cur: i64| -> Option<i64> {
+        if is_tz {
+            super::tz::add_interval_to_instant(cur, step_pg, zone).ok()
+        } else {
+            add_interval(cur, step)
+        }
+    };
+    let first = advance(lo);
     let Some(first) = first else { return Ok(None) };
     if first == lo {
         return Err(Error::TypeError("step size must not be zero".to_string()));
@@ -1177,8 +1292,8 @@ fn gen_series(
                  exceeding the per-query memory limit"
             )));
         }
-        rows.push(vec![const_to_expr(&ConstVal::Timestamp(cur)).expect("ts")]);
-        let Some(next) = add_interval(cur, step) else {
+        rows.push(vec![const_to_expr(&mk(cur)).expect("ts")]);
+        let Some(next) = advance(cur) else {
             return Ok(None);
         };
         if next == cur || (positive && next < cur) || (!positive && next > cur) {
@@ -1193,7 +1308,7 @@ fn gen_series(
     check_points(rows.len() as u128, limit, "generate_series")?;
     if rows.is_empty() {
         return Ok(Some((
-            GenOut::Empty(vec![cast_null(dt_timestamp())]),
+            GenOut::Empty(vec![cast_null(template)]),
             "generate_series".into(),
         )));
     }
@@ -1352,9 +1467,9 @@ fn build_union_query(gen: &GenOut, col_names: &[String]) -> Option<sast::Query> 
         _ => return None,
     };
     let template_body = template_q.body.clone();
-    let mut bodies: VecDeque<Box<sast::SetExpr>> = VecDeque::new();
+    let mut bodies: Vec<sast::SetExpr> = Vec::new();
     if rows.is_empty() {
-        bodies.push_back(template_body);
+        bodies.push(*template_body);
     } else {
         for row in rows {
             let mut body = template_body.clone();
@@ -1365,22 +1480,35 @@ fn build_union_query(gen: &GenOut, col_names: &[String]) -> Option<sast::Query> 
                     }
                 }
             }
-            bodies.push_back(body);
+            bodies.push(*body);
         }
     }
-    while bodies.len() > 1 {
-        let left = bodies.pop_front()?;
-        let right = bodies.pop_front()?;
-        bodies.push_back(Box::new(sast::SetExpr::SetOperation {
-            left,
-            right,
-            op: sast::SetOperator::Union,
-            set_quantifier: sast::SetQuantifier::All,
-        }));
-    }
     let mut outer = template_q;
-    outer.body = bodies.pop_front()?;
+    outer.body = combine_union_halving(bodies)?;
     Some(outer)
+}
+
+/// Combine row bodies into one `UNION ALL` tree by recursive
+/// halving. The tree shape is balanced (depth log2 n) *and*
+/// order-preserving: a FIFO queue combine rotates the output
+/// (`pop_front` twice, `push_back` the combined node) and scrambles
+/// row order for `generate_series` (5..10,1..4 instead of 1..10).
+fn combine_union_halving(mut bodies: Vec<sast::SetExpr>) -> Option<Box<sast::SetExpr>> {
+    match bodies.len() {
+        0 => None,
+        1 => bodies.into_iter().next().map(Box::new),
+        n => {
+            let right = bodies.split_off(n / 2);
+            let left = combine_union_halving(bodies)?;
+            let right = combine_union_halving(right)?;
+            Some(Box::new(sast::SetExpr::SetOperation {
+                left,
+                right,
+                op: sast::SetOperator::Union,
+                set_quantifier: sast::SetQuantifier::All,
+            }))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5227,19 +5355,39 @@ mod tests {
     #[test]
     fn interval_months_parse_and_add() {
         let iv = parse_interval_full("1 month").expect("month");
-        assert_eq!(iv, IntervalVal { months: 1, ns: 0 });
+        assert_eq!(
+            iv,
+            IntervalVal {
+                months: 1,
+                days: 0,
+                ns: 0
+            }
+        );
         let iv = parse_interval_full("1 year 2 days").expect("year");
         assert_eq!(iv.months, 12);
         let iv = parse_interval_full("-1 month 3 days").expect("neg month");
         assert_eq!(iv.months, -1);
-        assert_eq!(iv.ns, 3 * NS_PER_DAY);
+        // Day units are tracked in the separate `days` field (N12:
+        // timestamptz series steps need calendar days distinct from
+        // the absolute time part).
+        assert_eq!(iv.days, 3);
+        assert_eq!(iv.ns, 0);
         // 2024-01-31 + 1 month = 2024-02-29 (leap, clamped).
         let start = parse_timestamp_ns("2024-01-31 00:00:00").expect("ts");
-        let got = add_interval(start, &IntervalVal { months: 1, ns: 0 }).expect("add");
+        let got = add_interval(
+            start,
+            &IntervalVal {
+                months: 1,
+                days: 0,
+                ns: 0,
+            },
+        )
+        .expect("add");
         assert_eq!(format_timestamp_ns(got), "2024-02-29 00:00:00.000000");
         let iv = parse_interval_full("1 day 2 hours").expect("fixed");
         assert_eq!(iv.months, 0);
-        assert_eq!(iv.ns, NS_PER_DAY + 7_200_000_000_000);
+        assert_eq!(iv.days, 1);
+        assert_eq!(iv.ns, 7_200_000_000_000);
     }
 
     #[test]
