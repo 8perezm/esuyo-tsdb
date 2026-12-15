@@ -111,6 +111,13 @@ regression tests; leave timestamp±interval untouched. Otherwise NO.**
 
 ### 0.3 `SELECT ... FOR UPDATE` / locking clauses rejected (silently inconsistent with transactional claims)
 
+> **Status: implemented** — table-granularity locks with
+> `NOWAIT` (55P03) / `SKIP LOCKED` / deadlock (40P01) semantics and
+> `pg_locks` rows; `FOR NO KEY UPDATE`/`FOR KEY SHARE` collapse to
+> the stronger modes (documented). See `docs/USER-GUIDE.md`
+> ("LISTEN/NOTIFY and SELECT locking clauses") and
+> `tests/notify_lock_wire.rs`. The rejection below is historical.
+
 ```sql
 SELECT * FROM trades FOR UPDATE;
 -- FeatureNotSupported: unsupported SQL: locking clauses (FOR UPDATE/SHARE/XML/JSON)
@@ -204,7 +211,8 @@ SELECT pg_typeof(1);                 -- function pg_typeof not supported
 Whole `information_schema` view family absent: `table_constraints`,
 `key_column_usage`, `constraint_column_usage`, `referential_constraints`,
 `statistics`, `views`, `sequences`, `domains`, `routines`, `parameters`,
-`element_types`. `pg_locks` also absent. `pg_catalog.pg_get_expr`,
+`element_types`. (`pg_locks` now lists held locking-clause locks —
+see §0.3 status note.) `pg_catalog.pg_get_expr`,
 `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_userbyid`,
 `pg_get_serial_sequence`, `obj_description`, `has_table_privilege`,
 `pg_size_pretty`/`pg_relation_size`/`pg_total_relation_size` all work.

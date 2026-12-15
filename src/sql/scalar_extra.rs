@@ -150,6 +150,22 @@ fn interval_unit_ns(unit: &str) -> Option<i128> {
     }
 }
 
+/// Session-zone day/week bucket for timestamptz inputs (review
+/// tz3/T9): `date_trunc` boundaries in the session zone.
+fn bucket_day_week(ns: i64, stride: i128, is_tstz: bool) -> Option<i64> {
+    if !is_tstz {
+        return None;
+    }
+    let unit = if stride == NS_PER_DAY as i128 {
+        "day"
+    } else if stride == 7 * NS_PER_DAY as i128 {
+        "week"
+    } else {
+        return None;
+    };
+    crate::sql::tz::date_trunc_in_zone(unit, ns, crate::sql::tz::current_zone()).ok()
+}
+
 /// Parse a text interval such as `'5 minutes'`, `'1 day'`, `'250ms'` is
 /// *not* accepted (no silent guesses).  Unknown units are refused.
 fn parse_interval(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<i128> {
@@ -282,39 +298,187 @@ fn make_timestamp_value(
 }
 
 /// A tiny `to_char` / `to_date` / `to_timestamp` format interpreter.
-/// Only documented tokens are accepted; anything else is refused.
+/// Pattern matching is case-insensitive (review tz3/T3); the output
+/// case of textual patterns follows the pattern's case. Only
+/// documented tokens are accepted; anything else uppercase is refused.
 fn format_token_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
-    const TOKENS: [&str; 12] = [
-        "YYYY",
+    const TOKENS: &[&str] = &[
+        "MILLISECONDS",
+        "MONTH",
         "HH24",
         "HH12",
-        "MILLISECONDS",
-        "US",
-        "MS",
+        "YYYY",
+        "IYYY",
+        "SSSS",
+        "DAY",
+        "MON",
+        "TZH",
+        "TZM",
+        "YY",
         "MM",
+        "DDD",
         "DD",
         "HH",
         "MI",
         "SS",
-        "YY",
+        "MS",
+        "US",
+        "AM",
+        "PM",
+        "TZ",
+        "OF",
+        "DY",
+        "RM",
+        "IW",
+        "WW",
+        "D",
+        "Q",
+        "W",
     ];
     for tok in TOKENS {
         let t = tok.as_bytes();
-        if bytes.len() >= i + t.len() && &bytes[i..i + t.len()] == t {
+        if bytes.len() >= i + t.len() && bytes[i..i + t.len()].eq_ignore_ascii_case(t) {
             return Some((tok, t.len()));
         }
     }
     None
 }
 
-fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
-    let (year, month, day, hour, minute, second, sub) = split_ns(ns);
+const MONTH_FULL: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const MONTH_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAY_FULL: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+const WEEKDAY_ABBR: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum PatCase {
+    Upper,
+    Lower,
+    Title,
+}
+
+fn pat_case(matched: &str) -> PatCase {
+    if matched.bytes().all(|b| !b.is_ascii_lowercase()) {
+        PatCase::Upper
+    } else if matched.bytes().all(|b| !b.is_ascii_uppercase()) {
+        PatCase::Lower
+    } else {
+        PatCase::Title
+    }
+}
+
+fn apply_case(s: &str, case: PatCase) -> String {
+    match case {
+        PatCase::Upper => s.to_ascii_uppercase(),
+        PatCase::Lower => s.to_ascii_lowercase(),
+        PatCase::Title => {
+            let lower = s.to_ascii_lowercase();
+            let mut out = String::with_capacity(lower.len());
+            let mut first = true;
+            for c in lower.chars() {
+                if first && c.is_ascii_alphabetic() {
+                    out.extend(c.to_uppercase());
+                    first = false;
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+    }
+}
+
+fn pad_num(v: i64, width: usize, fm: bool) -> String {
+    if fm {
+        v.to_string()
+    } else {
+        format!("{v:0width$}")
+    }
+}
+
+fn ordinal_suffix(v: i64) -> &'static str {
+    let a = v.abs() % 100;
+    if (11..=13).contains(&a) {
+        return "TH";
+    }
+    match v.abs() % 10 {
+        1 => "ST",
+        2 => "ND",
+        3 => "RD",
+        _ => "TH",
+    }
+}
+
+fn roman(v: i64) -> &'static str {
+    match v {
+        1 => "I",
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        5 => "V",
+        6 => "VI",
+        7 => "VII",
+        8 => "VIII",
+        9 => "IX",
+        10 => "X",
+        11 => "XI",
+        12 => "XII",
+        _ => "",
+    }
+}
+
+/// ISO-8601 week-date of a civil day count: (iso_year, week).
+fn iso_week(days: i64) -> (i64, i64) {
+    let dow_mon1 = (days + 3).rem_euclid(7) + 1; // Mon=1..Sun=7; epoch Thu
+    let thursday = days + (4 - dow_mon1);
+    let (iso_year, _, _) = civil_from_days(thursday);
+    let jan4 = days_from_civil(iso_year, 1, 4);
+    let jan4_dow = (jan4 + 3).rem_euclid(7) + 1;
+    let week1_monday = jan4 - (jan4_dow - 1);
+    (iso_year, (days - week1_monday).div_euclid(7) + 1)
+}
+
+/// Render a timestamp with `to_char` semantics. `zone_off`/`zone_abbrev`
+/// are `Some` only for timestamptz inputs (rendered in the session
+/// zone, review tz3/T3); `wall_ns` is the wall-clock reading to format.
+fn to_char_wall(
+    wall_ns: i64,
+    fmt: &str,
+    zone_off: Option<i32>,
+    zone_abbrev: Option<&str>,
+) -> Result<Value> {
+    let (year, month, day, hour, minute, second, sub) = split_ns(wall_ns);
+    let days = days_from_civil(year, i64::from(month), i64::from(day));
+    let doy = days - days_from_civil(year, 1, 1) + 1;
+    let dow0 = (days + 4).rem_euclid(7); // 0=Sunday; epoch was Thursday
+    let (iso_year, iso_wk) = iso_week(days);
     let bytes = fmt.as_bytes();
     let mut i = 0usize;
     let mut out = String::with_capacity(fmt.len() + 8);
     while i < bytes.len() {
         if bytes[i] == b'"' {
-            // Quoted literal: copy until the closing quote.
             i += 1;
             let start = i;
             while i < bytes.len() && bytes[i] != b'"' {
@@ -329,25 +493,119 @@ fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
             i += 1;
             continue;
         }
-        if let Some((tok, len)) = format_token_at(bytes, i) {
+        // FM modifier (fill mode: suppress zero padding).
+        let mut fm = false;
+        let mut tok_at = i;
+        if bytes.len() >= i + 2
+            && bytes[i..i + 2].eq_ignore_ascii_case(b"FM")
+            && format_token_at(bytes, i + 2).is_some()
+        {
+            fm = true;
+            tok_at = i + 2;
+        }
+        if let Some((tok, len)) = format_token_at(bytes, tok_at) {
+            let matched = &fmt[tok_at..tok_at + len];
+            let case = pat_case(matched);
+            let num = |v: i64, width: usize| pad_num(v, width, fm);
+            let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
             match tok {
-                "YYYY" => out.push_str(&format!("{year:04}")),
-                "YY" => out.push_str(&format!("{:02}", year.rem_euclid(100))),
-                "MM" => out.push_str(&format!("{month:02}")),
-                "DD" => out.push_str(&format!("{day:02}")),
-                "HH24" => out.push_str(&format!("{hour:02}")),
-                "HH12" | "HH" => {
-                    let h = if hour % 12 == 0 { 12 } else { hour % 12 };
-                    out.push_str(&format!("{h:02}"));
+                "YYYY" => out.push_str(&num(year, 4)),
+                "IYYY" => out.push_str(&num(iso_year, 4)),
+                "YY" => out.push_str(&num(year.rem_euclid(100), 2)),
+                "MM" => out.push_str(&num(i64::from(month), 2)),
+                "MONTH" => {
+                    let name = MONTH_FULL[(month - 1) as usize % 12];
+                    if fm {
+                        out.push_str(&apply_case(name, case));
+                    } else {
+                        let s = apply_case(name, case);
+                        out.push_str(&format!("{s:<9}"));
+                    }
                 }
-                "MI" => out.push_str(&format!("{minute:02}")),
-                "SS" => out.push_str(&format!("{second:02}")),
-                "MS" => out.push_str(&format!("{:03}", sub / 1_000_000)),
-                "US" => out.push_str(&format!("{:06}", sub / 1_000)),
-                "MILLISECONDS" => out.push_str(&format!("{:03}", sub / 1_000_000)),
+                "MON" => out.push_str(&apply_case(MONTH_ABBR[(month - 1) as usize % 12], case)),
+                "DD" => out.push_str(&num(i64::from(day), 2)),
+                "DDD" => out.push_str(&num(doy, 3)),
+                "D" => out.push_str(&num(dow0 + 1, 1)),
+                "DY" => out.push_str(&apply_case(WEEKDAY_ABBR[dow0 as usize % 7], case)),
+                "DAY" => {
+                    let name = WEEKDAY_FULL[dow0 as usize % 7];
+                    if fm {
+                        out.push_str(&apply_case(name, case));
+                    } else {
+                        let s = apply_case(name, case);
+                        out.push_str(&format!("{s:<9}"));
+                    }
+                }
+                "HH24" => out.push_str(&num(hour, 2)),
+                "HH12" | "HH" => out.push_str(&num(h12, 2)),
+                "MI" => out.push_str(&num(minute, 2)),
+                "SS" => out.push_str(&num(second, 2)),
+                "SSSS" => out.push_str(&num(hour * 3600 + minute * 60 + second, 5)),
+                "MS" | "MILLISECONDS" => out.push_str(&num(sub / 1_000_000, 3)),
+                "US" => out.push_str(&num(sub / 1_000, 6)),
+                "AM" | "PM" => {
+                    let ab = if hour < 12 { "AM" } else { "PM" };
+                    out.push_str(&apply_case(ab, case));
+                }
+                "Q" => out.push_str(&num((i64::from(month) - 1) / 3 + 1, 1)),
+                "W" => out.push_str(&num((i64::from(day) - 1) / 7 + 1, 1)),
+                "WW" => out.push_str(&num((doy - 1) / 7 + 1, 2)),
+                "IW" => out.push_str(&num(iso_wk, 2)),
+                "RM" => out.push_str(&apply_case(roman(i64::from(month)), case)),
+                "TZ" => {
+                    if let Some(ab) = zone_abbrev {
+                        out.push_str(&apply_case(ab, case));
+                    }
+                }
+                "OF" => {
+                    if let Some(off) = zone_off {
+                        // ISO-8601 offset: ±HH:MM[:SS] (review tz3/T3).
+                        let sign = if off < 0 { '-' } else { '+' };
+                        let a = off.unsigned_abs();
+                        let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
+                        if s == 0 {
+                            out.push_str(&format!("{sign}{h:02}:{m:02}"));
+                        } else {
+                            out.push_str(&format!("{sign}{h:02}:{m:02}:{s:02}"));
+                        }
+                    }
+                }
+                "TZH" => {
+                    if let Some(off) = zone_off {
+                        let sign = if off < 0 { '-' } else { '+' };
+                        out.push_str(&format!("{sign}{:02}", off.unsigned_abs() / 3600));
+                    }
+                }
+                "TZM" => {
+                    if let Some(off) = zone_off {
+                        out.push_str(&format!("{:02}", (off.unsigned_abs() % 3600) / 60));
+                    }
+                }
                 _ => unreachable!(),
             }
-            i += len;
+            i = tok_at + len;
+            // TH ordinal suffix.
+            if i + 2 <= bytes.len() && bytes[i..i + 2].eq_ignore_ascii_case(b"TH") {
+                let tok_num = match tok {
+                    "DD" => i64::from(day),
+                    "DDD" => doy,
+                    "MM" => i64::from(month),
+                    "Q" => (i64::from(month) - 1) / 3 + 1,
+                    "W" => (i64::from(day) - 1) / 7 + 1,
+                    "WW" => (doy - 1) / 7 + 1,
+                    "IW" => iso_wk,
+                    "D" => dow0 + 1,
+                    _ => i64::from(day),
+                };
+                let suf = ordinal_suffix(tok_num);
+                let s = if bytes[i..i + 2].iter().all(|b| b.is_ascii_lowercase()) {
+                    suf.to_ascii_lowercase()
+                } else {
+                    suf.to_string()
+                };
+                out.push_str(&s);
+                i += 2;
+            }
             continue;
         }
         if bytes[i].is_ascii_uppercase() {
@@ -1014,6 +1272,24 @@ fn roman_numeral(mut v: i64) -> String {
     out
 }
 
+fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
+    to_char_wall(ns, fmt, None, None)
+}
+
+/// `to_char` entry point: timestamptz inputs render in the session
+/// zone with its offset/abbrev (review tz3/T3).
+fn to_char_typed(ns: i64, fmt: &str, is_tstz: bool) -> Result<Value> {
+    if is_tstz {
+        let zone = crate::sql::tz::current_zone();
+        let wall = zone.utc_to_wall(ns);
+        let off = zone.offset_at(ns);
+        let ab = zone.abbrev_at(ns);
+        to_char_wall(wall, fmt, Some(off), Some(&ab))
+    } else {
+        to_char_ts(ns, fmt)
+    }
+}
+
 fn parse_digits(input: &str, pos: &mut usize, count: usize) -> Result<i64> {
     let bytes = input.as_bytes();
     if *pos + count > bytes.len() {
@@ -1079,7 +1355,11 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
                 "MS" => second += parse_digits(text, &mut ipos, 3)? as f64 / 1_000.0,
                 "US" => second += parse_digits(text, &mut ipos, 6)? as f64 / 1_000_000.0,
                 "MILLISECONDS" => second += parse_digits(text, &mut ipos, 3)? as f64 / 1_000.0,
-                _ => unreachable!(),
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "to_date/to_timestamp format code {other:?} is not supported"
+                    )))
+                }
             }
             fpos += len;
             continue;
@@ -1307,6 +1587,7 @@ fn datediff(unit: &str, start: i64, end: i64) -> Result<Value> {
 pub(crate) fn apply_extra(
     name: &str,
     args: &[ScalarRef<'_>],
+    arg_tys: &[SqlType],
     ty: SqlType,
     dict: &SymSnapshot,
     now_ns: i64,
@@ -1477,8 +1758,14 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else if ty == SqlType::Timestamp {
                 let stride = parse_interval(arg(args, 0), dict)?;
-                let ts = ts_arg(arg(args, 1))? as i128;
-                checked_timestamp(ts.div_euclid(stride) * stride, name)?
+                let ts_ns = ts_arg(arg(args, 1))?;
+                let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
+                if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
+                    checked_timestamp(b as i128, name)?
+                } else {
+                    let ts = ts_ns as i128;
+                    checked_timestamp(ts.div_euclid(stride) * stride, name)?
+                }
             } else if ty == SqlType::Long {
                 let width = int_arg(arg(args, 0), name)?;
                 let x = int_arg(arg(args, 1), name)?;
@@ -1681,8 +1968,16 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else {
                 let stride = parse_interval(arg(args, 0), dict)?;
-                let ts = ts_arg(arg(args, 1))? as i128;
-                checked_timestamp(ts.div_euclid(stride) * stride, name)?
+                let ts_ns = ts_arg(arg(args, 1))?;
+                let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
+                // Day/week buckets on timestamptz anchor to the
+                // session zone, like date_trunc (review tz3/T9).
+                if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
+                    checked_timestamp(b as i128, name)?
+                } else {
+                    let ts = ts_ns as i128;
+                    checked_timestamp(ts.div_euclid(stride) * stride, name)?
+                }
             }
         }
         "date_bin" => {
@@ -1717,7 +2012,8 @@ pub(crate) fn apply_extra(
                     Some(d) => to_char_num(&d, &fmt)?,
                     None => {
                         let ns = ts_arg(arg(args, 0))?;
-                        to_char_ts(ns, &fmt)?
+                        let is_tstz = matches!(arg_tys.first(), Some(SqlType::TimestampTz));
+                        to_char_typed(ns, &fmt, is_tstz)?
                     }
                 }
             }
@@ -1913,7 +2209,12 @@ mod tests {
             to_char_ts(ns, "YYYY-MM-DD HH24:MI:SS").unwrap(),
             Value::Text("2026-12-11 10:20:30".into())
         );
-        assert!(to_char_ts(0, "Q").is_err());
+        assert_eq!(
+            to_char_ts(0, "Q").unwrap(),
+            Value::Text("1".into()),
+            "Q is a supported quarter code (review tz3/T3)"
+        );
+        assert!(to_char_ts(0, "ZX").is_err());
         assert!(parse_timestamp_fmt("2026-12-11", "YYYY-MM-Q", true).is_err());
     }
 }

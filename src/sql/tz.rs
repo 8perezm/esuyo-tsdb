@@ -59,6 +59,37 @@ impl Zone {
         }
     }
 
+    /// Timezone abbreviation (e.g. `EST`, `-05`) in effect at `ns`.
+    /// Used by `to_char` TZ patterns (review tz3/T3).
+    pub fn abbrev_at(&self, ns: i64) -> String {
+        match *self {
+            Zone::Fixed(off) => format_offset_abbrev(off),
+            Zone::Named(tz) => {
+                let sec = ns.div_euclid(1_000_000_000);
+                if let Some(zone) = blob_zone(&tz.to_string()) {
+                    let i = zone.transitions.partition_point(|(e, _)| *e <= sec);
+                    if sec < zone.transitions.last().map(|t| t.0).unwrap_or(i64::MIN) {
+                        let ti = if i == 0 {
+                            zone.init
+                        } else {
+                            zone.transitions[i - 1].1
+                        };
+                        if let Some(t) = zone.types.get(ti) {
+                            return t.2.clone();
+                        }
+                    } else if let Some(off) = footer_offset(&zone.footer, sec) {
+                        if let Some(ab) = footer_abbrev(&zone.footer, off) {
+                            return ab;
+                        }
+                    }
+                }
+                let dt =
+                    DateTime::<Utc>::from_timestamp_nanos(mapped_instant_ns(ns)).with_timezone(&tz);
+                dt.format("%Z").to_string()
+            }
+        }
+    }
+
     /// Wall-clock reading (naive ns) of instant `ns` in this zone.
     pub fn utc_to_wall(&self, ns: i64) -> i64 {
         match *self {
@@ -180,8 +211,392 @@ fn mapped_instant_ns(ns: i64) -> i64 {
     secs.saturating_mul(1_000_000_000).saturating_add(sub)
 }
 
-/// `chrono-tz` offset at `ns`, with the ≥2100 recurring-rule mapping.
+/// Embedded IANA transition tables (tzdata **2026f**; regenerate
+/// with `scripts/gen_tzdata.py`). chrono-tz 0.10.4's prebuilt tables
+/// diverge from IANA in LMT-era and some post-2026 rules (review
+/// tz3/T1: matches neither tzdata 2025b nor 2026f), so named-zone
+/// offsets come from these tables — explicit transitions to ~2038
+/// plus the TZif POSIX footer evaluated for later instants. Zones
+/// absent from the blob fall back to chrono-tz.
+static TZDATA: &[u8] = include_bytes!("tzdata.bin");
+
+struct BlobZone {
+    footer: String,
+    types: Vec<(i32, bool, String)>,
+    init: usize,
+    transitions: Vec<(i64, usize)>,
+}
+
+fn blob_index() -> &'static [(String, u32, u32)] {
+    static INDEX: std::sync::OnceLock<Vec<(String, u32, u32)>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut v = Vec::new();
+        if TZDATA.len() < 8 {
+            return v;
+        }
+        let count = u32::from_le_bytes(TZDATA[4..8].try_into().unwrap()) as usize;
+        let mut p = 8usize;
+        for _ in 0..count {
+            if p + 2 > TZDATA.len() {
+                break;
+            }
+            let nl = u16::from_le_bytes(TZDATA[p..p + 2].try_into().unwrap()) as usize;
+            p += 2;
+            let name = String::from_utf8_lossy(&TZDATA[p..p + nl]).into_owned();
+            p += nl;
+            let off = u32::from_le_bytes(TZDATA[p..p + 4].try_into().unwrap());
+            let len = u32::from_le_bytes(TZDATA[p + 4..p + 8].try_into().unwrap());
+            p += 8;
+            v.push((name, off, len));
+        }
+        v.sort();
+        v
+    })
+}
+
+fn blob_zone(name: &str) -> Option<std::sync::Arc<BlobZone>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<BlobZone>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(z) = cache.lock().ok().and_then(|m| m.get(name).cloned()) {
+        return Some(z);
+    }
+    let idx = blob_index();
+    let pos = idx
+        .binary_search_by(|(n, _, _)| n.as_str().cmp(name))
+        .ok()?;
+    let (_, off, len) = idx[pos];
+    let data = &TZDATA[off as usize..(off + len) as usize];
+    let parse = |data: &[u8]| -> Option<BlobZone> {
+        let mut p = 0usize;
+        let rd8 = |d: &[u8], p: &mut usize| -> u8 {
+            let v = d[*p];
+            *p += 1;
+            v
+        };
+        let fl = rd8(data, &mut p) as usize;
+        let footer = String::from_utf8_lossy(&data[p..p + fl]).into_owned();
+        p += fl;
+        let nt = rd8(data, &mut p) as usize;
+        let mut types = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            let o = i32::from_le_bytes(data[p..p + 4].try_into().ok()?);
+            p += 4;
+            let d = rd8(data, &mut p) != 0;
+            let al = u16::from_le_bytes(data[p..p + 2].try_into().ok()?) as usize;
+            p += 2;
+            let ab = String::from_utf8_lossy(&data[p..p + al]).into_owned();
+            p += al;
+            types.push((o, d, ab));
+        }
+        let init = rd8(data, &mut p) as usize;
+        let ntr = u32::from_le_bytes(data[p..p + 4].try_into().ok()?) as usize;
+        p += 4;
+        let mut transitions = Vec::with_capacity(ntr);
+        for _ in 0..ntr {
+            let e = i64::from_le_bytes(data[p..p + 8].try_into().ok()?);
+            p += 8;
+            let ti = rd8(data, &mut p) as usize;
+            transitions.push((e, ti));
+        }
+        Some(BlobZone {
+            footer,
+            types,
+            init,
+            transitions,
+        })
+    };
+    let zone = std::sync::Arc::new(parse(data)?);
+    if let Ok(mut m) = cache.lock() {
+        m.insert(name.to_string(), zone.clone());
+    }
+    Some(zone)
+}
+
+/// Parse a POSIX TZ offset (`5`, `-5:30`, `+05:30:15`) into signed
+/// seconds *as written*; POSIX offsets are inverted vs UTC offsets.
+fn parse_posix_offset(s: &str) -> Option<(i64, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut sign = 1i64;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        if b[i] == b'-' {
+            sign = -1;
+        }
+        i += 1;
+    }
+    let start = i;
+    let mut secs = 0i64;
+    let mut parts = 0;
+    while i < b.len() && parts < 3 {
+        let hstart = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if hstart == i {
+            break;
+        }
+        let v: i64 = s[hstart..i].parse().ok()?;
+        secs = secs * 60 + v;
+        parts += 1;
+        if i < b.len() && b[i] == b':' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if parts == 0 || i == start {
+        return None;
+    }
+    // secs accumulated base-60 across parts: h -> hours value,
+    // h:mm -> minutes, h:mm:ss -> seconds. Scale to seconds.
+    let secs = match parts {
+        1 => secs * 3600,
+        2 => secs * 60,
+        _ => secs,
+    };
+    Some((sign * secs, i))
+}
+
+fn parse_posix_abbrev(s: &str) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if b.first() == Some(&b'<') {
+        let end = s.find('>')?;
+        return Some((s[1..end].to_string(), end + 1));
+    }
+    let mut i = 0;
+    while i < b.len() && !(b[i].is_ascii_digit() || b[i] == b'-' || b[i] == b'+' || b[i] == b',') {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    Some((s[..i].to_string(), i))
+}
+
+#[derive(Clone, Copy)]
+enum TzRule {
+    MonthWeekDay { month: i64, week: i64, weekday: i64 },
+    JulianDay { day: i64 }, // Jn: 1..365, Feb 29 ignored
+    DayOfYear { day: i64 }, // n: 0-based, leap counted
+}
+
+fn parse_tz_rule(s: &str) -> Option<(TzRule, i64, usize)> {
+    // returns (rule, time_sec_signed, bytes consumed incl. /time)
+    let (rule, mut i) = if let Some(rest) = s.strip_prefix('M') {
+        let parts: Vec<&str> = rest.splitn(3, '.').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let month: i64 = parts[0].parse().ok()?;
+        let week: i64 = parts[1].parse().ok()?;
+        let mut wd_end = 0;
+        for (k, c) in parts[2].char_indices() {
+            if c.is_ascii_digit() {
+                wd_end = k + 1;
+            } else {
+                break;
+            }
+        }
+        let weekday: i64 = parts[2][..wd_end].parse().ok()?;
+        (
+            TzRule::MonthWeekDay {
+                month,
+                week,
+                weekday,
+            },
+            1 + (rest.len() - parts[2].len() + wd_end),
+        )
+    } else if let Some(rest) = s.strip_prefix('J') {
+        let mut e = 0;
+        for (k, c) in rest.char_indices() {
+            if c.is_ascii_digit() {
+                e = k + 1;
+            } else {
+                break;
+            }
+        }
+        (
+            TzRule::JulianDay {
+                day: rest[..e].parse().ok()?,
+            },
+            1 + e,
+        )
+    } else {
+        let mut e = 0;
+        for (k, c) in s.char_indices() {
+            if c.is_ascii_digit() {
+                e = k + 1;
+            } else {
+                break;
+            }
+        }
+        (
+            TzRule::DayOfYear {
+                day: s[..e].parse().ok()?,
+            },
+            e,
+        )
+    };
+    let mut time = 2 * 3600i64; // POSIX default transition time 02:00
+    if s[i..].starts_with('/') {
+        let (v, used) = parse_posix_offset(&s[i + 1..])?;
+        // rule times are signed local times (not inverted)
+        time = v;
+        i += 1 + used;
+    }
+    Some((rule, time, i))
+}
+
+fn tz_rule_epoch(rule: TzRule, time_sec: i64, year: i64, utc_off_before: i32) -> i64 {
+    let days = match rule {
+        TzRule::MonthWeekDay {
+            month,
+            week,
+            weekday,
+        } => {
+            let first = crate::sql::value::days_from_civil(year, month, 1);
+            let wd1 = (first + 4).rem_euclid(7); // Sunday = 0
+            let mut dom = 1 + (weekday - wd1).rem_euclid(7) + (week - 1) * 7;
+            if dom > days_in_month(year, month) {
+                dom -= 7;
+            }
+            crate::sql::value::days_from_civil(year, month, dom)
+        }
+        TzRule::JulianDay { day } => {
+            let jan1 = crate::sql::value::days_from_civil(year, 1, 1);
+            let mut d = jan1 + (day - 1);
+            if is_leap_year(year) && day >= 60 {
+                d += 1;
+            }
+            d
+        }
+        TzRule::DayOfYear { day } => crate::sql::value::days_from_civil(year, 1, 1) + day,
+    };
+    days.saturating_mul(86_400)
+        .saturating_add(time_sec)
+        .saturating_sub(i64::from(utc_off_before))
+}
+
+/// Fixed-offset abbreviation like `-05`/`+05:30` (PostgreSQL style).
+pub fn format_offset_abbrev(off_sec: i32) -> String {
+    let sign = if off_sec < 0 { '-' } else { '+' };
+    let a = off_sec.unsigned_abs();
+    let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
+    if m == 0 && s == 0 {
+        format!("{sign}{h:02}")
+    } else if s == 0 {
+        format!("{sign}{h:02}:{m:02}")
+    } else {
+        format!("{sign}{h:02}:{m:02}:{s:02}")
+    }
+}
+
+/// Abbreviation from a POSIX footer for the given UTC offset.
+fn footer_abbrev(footer: &str, off: i32) -> Option<String> {
+    let s = footer.trim();
+    let (std_ab, i) = parse_posix_abbrev(s)?;
+    let (std_val, used) = parse_posix_offset(&s[i..])?;
+    let std_off = -(std_val as i32);
+    let rest = &s[i + used..];
+    if rest.is_empty() {
+        return Some(std_ab);
+    }
+    let (dst_ab, i2) = parse_posix_abbrev(rest)?;
+    let rest2 = &rest[i2..];
+    let dst_val = if rest2.starts_with(',') || rest2.is_empty() {
+        std_val - 3600
+    } else {
+        parse_posix_offset(rest2)?.0
+    };
+    let dst_off = -(dst_val as i32);
+    Some(if off == dst_off && off != std_off {
+        dst_ab
+    } else {
+        std_ab
+    })
+}
+
+/// UTC offset from a TZif POSIX footer at `epoch_sec`.
+fn footer_offset(footer: &str, epoch_sec: i64) -> Option<i32> {
+    let s = footer.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (_, i) = parse_posix_abbrev(s)?;
+    let (std_val, used) = parse_posix_offset(&s[i..])?;
+    let std_off = -(std_val as i32);
+    let rest = &s[i + used..];
+    if rest.is_empty() {
+        return Some(std_off);
+    }
+    let (_, i2) = parse_posix_abbrev(rest)?;
+    let rest2 = &rest[i2..];
+    let (dst_val, used2) = if rest2.starts_with(',') || rest2.is_empty() {
+        (std_val - 3600, 0)
+    } else {
+        parse_posix_offset(rest2)?
+    };
+    let dst_off = -(dst_val as i32);
+    let rules = &rest2[used2..];
+    if rules.is_empty() {
+        // DST abbrev but no rules: tzfiles written by zic always
+        // carry rules; fall back to the US default rule.
+        return footer_offset(&format!("{s},M3.2.0/2,M11.1.0/2"), epoch_sec);
+    }
+    let rules = rules.strip_prefix(',')?;
+    let (start_rule, start_time, n1) = parse_tz_rule(rules)?;
+    let rem = rules[n1..].strip_prefix(',')?;
+    let (end_rule, end_time, _) = parse_tz_rule(rem)?;
+    let ns = epoch_sec.saturating_mul(1_000_000_000);
+    let year = crate::sql::value::split_ns_pub(ns).0;
+    let mut events: Vec<(i64, bool)> = Vec::new(); // (epoch, is_start)
+    for y in year - 1..=year + 1 {
+        // The start time is written in the pre-transition (std)
+        // offset, the end time in DST.
+        events.push((tz_rule_epoch(start_rule, start_time, y, std_off), true));
+        events.push((tz_rule_epoch(end_rule, end_time, y, dst_off), false));
+    }
+    events.sort();
+    let mut dst = false;
+    for (e, is_start) in &events {
+        if epoch_sec >= *e {
+            dst = *is_start;
+        } else {
+            break;
+        }
+    }
+    Some(if dst { dst_off } else { std_off })
+}
+
+/// Offset at `epoch_sec` from the embedded tables, if the zone is
+/// present. Explicit transitions, then the POSIX footer.
+fn blob_offset_at(name: &str, epoch_sec: i64) -> Option<i32> {
+    let zone = blob_zone(name)?;
+    let i = zone.transitions.partition_point(|(e, _)| *e <= epoch_sec);
+    if i == 0 {
+        return zone.types.get(zone.init).map(|t| t.0);
+    }
+    if i < zone.transitions.len() {
+        return zone.types.get(zone.transitions[i - 1].1).map(|t| t.0);
+    }
+    // at/after the last explicit transition: footer governs
+    if let Some(off) = footer_offset(&zone.footer, epoch_sec) {
+        return Some(off);
+    }
+    zone.types.get(zone.transitions[i - 1].1).map(|t| t.0)
+}
+
+/// Named-zone offset at `ns`: embedded 2026f tables first, chrono-tz
+/// (with the ≥2100 recurring-rule mapping) as fallback.
 fn tz_offset_at(tz: chrono_tz::Tz, ns: i64) -> i32 {
+    if tz == chrono_tz::Tz::UTC {
+        return 0;
+    }
+    if let Some(off) = blob_offset_at(tz.name(), ns.div_euclid(1_000_000_000)) {
+        return off;
+    }
     let dt = DateTime::<Utc>::from_timestamp_nanos(mapped_instant_ns(ns)).with_timezone(&tz);
     dt.offset().fix().local_minus_utc()
 }
@@ -463,7 +878,7 @@ pub fn canonical_zone_name(zone: Zone) -> String {
 /// (`America/New_York`, `Europe/London`, `Etc/GMT+5`), `UTC`/`GMT`,
 /// POSIX-style names present in the IANA database (`EST5EDT`), a
 /// fixed offset (`+05:30`, `-0500`, `+05`), a timezone abbreviation
-/// (fixed offset, checked before IANA names, as in PG), or an IANA
+/// (fixed offset, checked after IANA zone names, as in PG), or an IANA
 /// link name `chrono-tz` spells differently. Names with surrounding
 /// whitespace are refused, as in PG. One pair of surrounding quotes
 /// (from callers that pass SQL-literal text) is stripped.
@@ -490,13 +905,10 @@ pub fn parse_zone(name: &str) -> Result<Zone> {
     if upper == "FACTORY" {
         return Ok(Zone::Fixed(0));
     }
-    // Abbreviations (fixed offsets) take precedence over IANA names,
-    // as in PostgreSQL.
-    if raw.bytes().all(|b| b.is_ascii_alphabetic()) {
-        if let Some(&(_, off)) = ZONE_ABBREVIATIONS.iter().find(|(a, _)| *a == upper) {
-            return Ok(Zone::Fixed(off));
-        }
-    }
+    // IANA zone names are tried before the abbreviation table
+    // (PostgreSQL loads a tzdata zone file named e.g. `CET` — with
+    // DST rules — and only falls back to fixed-offset abbreviations
+    // like `EDT` when no zone file matches; review tz3/T1 grid).
     for &(alias, tz) in ZONE_ALIASES {
         if alias.eq_ignore_ascii_case(raw) {
             return Ok(Zone::Named(tz));
@@ -510,6 +922,13 @@ pub fn parse_zone(name: &str) -> Result<Zone> {
     for tz in chrono_tz::TZ_VARIANTS {
         if tz.to_string().eq_ignore_ascii_case(raw) {
             return Ok(Zone::Named(tz));
+        }
+    }
+    // Abbreviation fallback (fixed offsets) for names with no IANA
+    // zone file (`EDT`, `BST`, `IST`, ...).
+    if raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        if let Some(&(_, off)) = ZONE_ABBREVIATIONS.iter().find(|(a, _)| *a == upper) {
+            return Ok(Zone::Fixed(off));
         }
     }
     if let Some(off) = parse_fixed_offset(raw) {
@@ -706,6 +1125,14 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: Zone) -> Result<i64
 /// plain-timestamp speed (a couple of offset lookups instead of the
 /// sampled probes of a full wall resolution).
 pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: Zone) -> Result<Option<i64>> {
+    // UTC is Named (for abbreviation/canonical-name fidelity) but its
+    // offset is identically zero, so it takes the Fixed euclid path.
+    // (Round-3 perf recheck: the Named arm's per-row blob lookups made
+    // zoned GROUP BY truncation ~30x slower than the tz2 baseline.)
+    let zone = match zone {
+        Zone::Named(chrono_tz::Tz::UTC) => Zone::Fixed(0),
+        z => z,
+    };
     match zone {
         Zone::Fixed(off) => {
             let off_ns = i64::from(off) * 1_000_000_000;
@@ -1087,16 +1514,11 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
         }));
     }
     let lowered = stripped;
-    // Clock form `[days ]HH:MM:SS[.fff]` (optionally signed whole).
+    // Clock form `[days ]HH:MM:SS[.fff]`. Signs are per-component
+    // (SQL-standard input): `-3 -04:05:06` is -3 days and -04:05:06
+    // (review tz3/T10; a whole-string sign must not be re-applied).
     if lowered.contains(':') && !lowered.contains(|c: char| c.is_ascii_alphabetic()) {
-        let (sign, s) = if let Some(rest) = lowered.strip_prefix('-') {
-            (-1i64, rest.trim())
-        } else if let Some(rest) = lowered.strip_prefix('+') {
-            (1i64, rest.trim())
-        } else {
-            (1i64, lowered)
-        };
-        let mut parts = s.split_whitespace();
+        let mut parts = lowered.split_whitespace();
         let first = parts.next()?;
         let (days, clock) = match parts.next() {
             Some(second) => {
@@ -1107,22 +1529,25 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             }
             None => (0, first),
         };
-        let mut it = clock.split(':');
+        let clock_sign: i64 = if clock.starts_with('-') { -1 } else { 1 };
+        let clock_body = clock.trim_start_matches(['-', '+']);
+        let mut it = clock_body.split(':');
         let h: i64 = it.next()?.parse().ok()?;
         let m: i64 = it.next()?.parse().ok()?;
-        let sec_s = it.next()?;
-        if it.next().is_some() || !(0..60).contains(&m) {
+        // Seconds are optional (`12:34` is HH:MM, review tz3/T13).
+        let sec_s = it.next().unwrap_or("0");
+        if it.next().is_some() || !(0..60).contains(&m) || h < 0 {
             return None;
         }
         let (sec_i, frac_ns) = parse_sec_frac(sec_s)?;
-        let ns = h
+        let ns_mag = h
             .checked_mul(3_600_000_000_000)?
             .checked_add(m.checked_mul(60_000_000_000)?)?
             .checked_add(sec_i.checked_mul(1_000_000_000)?.checked_add(frac_ns)?)?;
         return Some(finish(PgInterval {
             months: 0,
-            days: sign.checked_mul(days)?,
-            ns: sign.checked_mul(ns)?,
+            days,
+            ns: clock_sign.checked_mul(ns_mag)?,
         }));
     }
     let bytes = lowered.as_bytes();
@@ -1184,7 +1609,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             let mut it = clock.split(':');
             let h: i64 = it.next()?.parse().ok()?;
             let m: i64 = it.next()?.parse().ok()?;
-            let (sec_i, frac_ns) = parse_sec_frac(it.next()?)?;
+            let (sec_i, frac_ns) = parse_sec_frac(it.next().unwrap_or("0"))?;
             if it.next().is_some() || !(0..60).contains(&m) || sec_i >= 60 {
                 return None;
             }
@@ -1435,10 +1860,279 @@ pub fn zone_name_from_interval_text(text: &str) -> Option<String> {
     Some(format_offset(secs as i32))
 }
 
+/// PostgreSQL `intervalstyle` values (review tz3/T4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntervalStyle {
+    Postgres,
+    PostgresVerbose,
+    SqlStandard,
+    Iso8601,
+}
+
+impl IntervalStyle {
+    pub fn parse(s: &str) -> Option<IntervalStyle> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "postgres" => Some(IntervalStyle::Postgres),
+            "postgres_verbose" => Some(IntervalStyle::PostgresVerbose),
+            "sql_standard" => Some(IntervalStyle::SqlStandard),
+            "iso_8601" => Some(IntervalStyle::Iso8601),
+            _ => None,
+        }
+    }
+    pub fn canonical(self) -> &'static str {
+        match self {
+            IntervalStyle::Postgres => "postgres",
+            IntervalStyle::PostgresVerbose => "postgres_verbose",
+            IntervalStyle::SqlStandard => "sql_standard",
+            IntervalStyle::Iso8601 => "iso_8601",
+        }
+    }
+}
+
+thread_local! {
+    static SESSION_INTERVAL_STYLE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+pub fn current_interval_style() -> IntervalStyle {
+    match SESSION_INTERVAL_STYLE.with(|c| c.get()) {
+        1 => IntervalStyle::PostgresVerbose,
+        2 => IntervalStyle::SqlStandard,
+        3 => IntervalStyle::Iso8601,
+        _ => IntervalStyle::Postgres,
+    }
+}
+
+pub struct IntervalStyleGuard {
+    prev: IntervalStyle,
+}
+
+impl Drop for IntervalStyleGuard {
+    fn drop(&mut self) {
+        set_current_interval_style(self.prev);
+    }
+}
+
+/// Enter an intervalstyle on this thread until drop (pgwire dispatch).
+pub fn enter_interval_style(style: IntervalStyle) -> IntervalStyleGuard {
+    let prev = current_interval_style();
+    set_current_interval_style(style);
+    IntervalStyleGuard { prev }
+}
+
+pub fn set_current_interval_style(style: IntervalStyle) {
+    SESSION_INTERVAL_STYLE.with(|c| {
+        c.set(match style {
+            IntervalStyle::Postgres => 0,
+            IntervalStyle::PostgresVerbose => 1,
+            IntervalStyle::SqlStandard => 2,
+            IntervalStyle::Iso8601 => 3,
+        })
+    });
+}
+
+/// Validate + canonicalise a `datestyle` value (`ISO, MDY`, `SQL`,
+/// `German, DMY`, ...). Returns the canonical SHOW spelling.
+pub fn canonical_datestyle(s: &str) -> Option<String> {
+    let mut style: Option<&str> = None;
+    let mut order = "MDY";
+    for part in s.split(',') {
+        for tok in part.split_whitespace() {
+            match tok.to_ascii_lowercase().as_str() {
+                t @ ("iso" | "sql" | "postgres" | "german") => {
+                    if style.is_some() {
+                        return None;
+                    }
+                    style = Some(match t {
+                        "iso" => "ISO",
+                        "sql" => "SQL",
+                        "postgres" => "Postgres",
+                        _ => "German",
+                    });
+                }
+                t @ ("mdy" | "dmy" | "ydm") => {
+                    order = match t {
+                        "mdy" => "MDY",
+                        "dmy" => "DMY",
+                        _ => "YMD",
+                    };
+                    if t == "ydm" {
+                        order = "YMD";
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    style.map(|st| format!("{st}, {order}"))
+}
+
+thread_local! {
+    static SESSION_DATESTYLE: RefCell<String> = RefCell::new("ISO, MDY".to_string());
+}
+
+pub fn current_datestyle() -> String {
+    SESSION_DATESTYLE.with(|s| s.borrow().clone())
+}
+
+pub fn set_current_datestyle(s: &str) {
+    SESSION_DATESTYLE.with(|v| *v.borrow_mut() = s.to_string());
+}
+
+/// Validate an `intervalstyle` value; returns its canonical name.
+pub fn canonical_intervalstyle(s: &str) -> Option<String> {
+    IntervalStyle::parse(s).map(|st| st.canonical().to_string())
+}
+
+/// Render an interval in the session intervalstyle (review tz3/T4).
+pub fn format_interval_pg(iv: PgInterval) -> String {
+    match current_interval_style() {
+        IntervalStyle::Postgres => format_interval_postgres(iv),
+        IntervalStyle::PostgresVerbose => format_interval_verbose(iv),
+        IntervalStyle::SqlStandard => format_interval_sql_standard(iv),
+        IntervalStyle::Iso8601 => format_interval_iso8601(iv),
+    }
+}
+
+fn frac_str(sub: u64) -> String {
+    if sub == 0 {
+        return String::new();
+    }
+    let mut f = format!("{sub:09}");
+    while f.ends_with('0') {
+        f.pop();
+    }
+    format!(".{f}")
+}
+
+fn format_interval_sql_standard(iv: PgInterval) -> String {
+    let years = iv.months / 12;
+    let mons = iv.months % 12;
+    let ym = if iv.months < 0 {
+        format!("{}-{}", years, mons.unsigned_abs())
+    } else {
+        format!("{years}-{mons}")
+    };
+    let t = iv.ns;
+    let neg = t < 0;
+    let a = (t as i128).unsigned_abs();
+    let secs = a / 1_000_000_000;
+    let (h, mi, se) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let frac = frac_str((a % 1_000_000_000) as u64);
+    format!(
+        "{ym} {} {}{}:{:02}:{:02}{frac}",
+        iv.days,
+        if neg { "-" } else { "" },
+        h,
+        mi,
+        se
+    )
+}
+
+fn format_interval_iso8601(iv: PgInterval) -> String {
+    let all_neg =
+        iv.months <= 0 && iv.days <= 0 && iv.ns <= 0 && (iv.months < 0 || iv.days < 0 || iv.ns < 0);
+    let mut out = String::from(if all_neg { "-P" } else { "P" });
+    let sgn = |neg: bool| if neg && !all_neg { "-" } else { "" };
+    let years = iv.months / 12;
+    let mons = iv.months % 12;
+    if years != 0 {
+        out.push_str(&format!("{}{}Y", sgn(years < 0), years.unsigned_abs()));
+    }
+    if mons != 0 {
+        out.push_str(&format!("{}{}M", sgn(mons < 0), mons.unsigned_abs()));
+    }
+    if iv.days != 0 {
+        out.push_str(&format!("{}{}D", sgn(iv.days < 0), iv.days.unsigned_abs()));
+    }
+    let t = iv.ns;
+    let a = (t as i128).unsigned_abs();
+    let secs = a / 1_000_000_000;
+    let (h, mi, se) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let sub = (a % 1_000_000_000) as u64;
+    if iv.ns != 0 || out == "P" || out == "-P" {
+        out.push('T');
+        if h != 0 {
+            out.push_str(&format!("{}{}H", sgn(t < 0), h));
+        }
+        if mi != 0 {
+            out.push_str(&format!("{}M", mi));
+        }
+        if se != 0 || sub != 0 || (h == 0 && mi == 0) {
+            out.push_str(&format!("{se}{}S", frac_str(sub)));
+        }
+    }
+    out
+}
+
+fn format_interval_verbose(iv: PgInterval) -> String {
+    let all_neg =
+        iv.months <= 0 && iv.days <= 0 && iv.ns <= 0 && (iv.months < 0 || iv.days < 0 || iv.ns < 0);
+    let abs = if all_neg {
+        PgInterval {
+            months: -iv.months,
+            days: -iv.days,
+            ns: -iv.ns,
+        }
+    } else {
+        iv
+    };
+    let mut parts: Vec<String> = vec!["@".to_string()];
+    let years = abs.months / 12;
+    let mons = abs.months % 12;
+    if years != 0 {
+        parts.push(format!(
+            "{years} {}",
+            if years.abs() == 1 { "year" } else { "years" }
+        ));
+    }
+    if mons != 0 {
+        parts.push(format!(
+            "{mons} {}",
+            if mons.abs() == 1 { "mon" } else { "mons" }
+        ));
+    }
+    if abs.days != 0 {
+        parts.push(format!(
+            "{} {}",
+            abs.days,
+            if abs.days.abs() == 1 { "day" } else { "days" }
+        ));
+    }
+    let t = abs.ns;
+    let a = (t as i128).unsigned_abs();
+    let secs = a / 1_000_000_000;
+    let (h, mi, se) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let sub = (a % 1_000_000_000) as u64;
+    let tsign = if t < 0 { "-" } else { "" };
+    if h != 0 {
+        parts.push(format!(
+            "{tsign}{h} {}",
+            if h == 1 { "hour" } else { "hours" }
+        ));
+    }
+    if mi != 0 {
+        parts.push(format!("{mi} {}", if mi == 1 { "min" } else { "mins" }));
+    }
+    if se != 0 || sub != 0 {
+        parts.push(format!(
+            "{se}{} {}",
+            frac_str(sub),
+            if se == 1 && sub == 0 { "sec" } else { "secs" }
+        ));
+    }
+    if parts.len() == 1 {
+        parts.push("0 secs".to_string());
+    }
+    if all_neg {
+        parts.push("ago".to_string());
+    }
+    parts.join(" ")
+}
+
 /// Render an interval the PostgreSQL way (`1 year 2 mons 3 days
 /// 04:05:06.789`, postgres intervalstyle). Zero renders as
 /// `00:00:00`.
-pub fn format_interval_pg(iv: PgInterval) -> String {
+pub fn format_interval_postgres(iv: PgInterval) -> String {
     let mut parts: Vec<String> = Vec::new();
     let years = iv.months / 12;
     let mons = iv.months % 12;
@@ -1957,7 +2651,12 @@ mod tests {
         // Abbreviations are fixed offsets with precedence over the
         // IANA zones of the same name (PG, defect #15); `Factory` is
         // fixed zero, and surrounding whitespace is refused (#21).
-        assert_eq!(parse_zone("CET").expect("cet"), Zone::Fixed(3600));
+        // `CET` is also an IANA zone (DST-aware); IANA names win over
+        // the fixed-offset abbreviation table (PG zone lookup order).
+        assert_eq!(
+            parse_zone("CET").expect("cet"),
+            Zone::Named(chrono_tz::Tz::CET)
+        );
         assert_eq!(parse_zone("EDT").expect("edt"), Zone::Fixed(-14_400));
         assert_eq!(parse_zone("Factory").expect("factory"), Zone::Fixed(0));
         assert!(parse_zone(" America/New_York").is_err());
