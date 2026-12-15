@@ -324,6 +324,15 @@ fn top_node(engine: &crate::Engine, plan: &LogicalPlan) -> Node {
             node_type: "Drop Table".to_string(),
             ..Node::default()
         },
+        LogicalPlan::CreateIndex { def, .. } => Node {
+            node_type: "Create Index".to_string(),
+            relation: Some(def.table.clone()),
+            ..Node::default()
+        },
+        LogicalPlan::DropIndex { .. } => Node {
+            node_type: "Drop Index".to_string(),
+            ..Node::default()
+        },
         _ => Node {
             node_type: "Result".to_string(),
             ..Node::default()

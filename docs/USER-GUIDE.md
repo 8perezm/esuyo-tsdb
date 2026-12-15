@@ -958,6 +958,88 @@ expression inline (the null-guard `CASE` leaves the typed-kernel
 path, as an inline `CASE` guard would); non-`STRICT` functions
 run at inline speed.
 
+## Indexes: CREATE INDEX, UNIQUE, DROP INDEX
+
+`CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (col [, …])`
+registers a secondary index; an omitted name gets the PostgreSQL
+default (`{table}_{cols}_idx`). `DROP INDEX [IF EXISTS] name`
+removes it. Definitions persist in `<root>/.indexes/{name}.sql`,
+travel with snapshots, and replicate as WAL kinds 31/32 — **older
+binaries refuse them as `CorruptLog`**, same upgrade rule as
+keyed tables and views. Dropping a table drops its indexes;
+renaming a table retargets them.
+
+What an index accelerates (the planner still falls back to a scan
+whenever an index does not look selective enough — results are
+always identical either way, and text `EXPLAIN` shows an
+`Index Scan using …` line when an index bounds the query;
+`FORMAT JSON` plans do not carry the line yet):
+
+- **SYMBOL columns** reuse the grouped per-partition slices
+  (`WHERE sym = 'AAA'`, `sym IN (…)`, per-symbol `GROUP BY` /
+  `LATEST ON … PARTITION BY` candidates) — on clustered tables
+  these already existed without `CREATE INDEX`; the statement
+  builds the group slices eagerly for sealed disk partitions.
+- **Other single columns** (integer, timestamp, float, boolean,
+  UUID, text): equality/`IN` point lookups and range filters
+  (`col >= a AND col < b`) on unclustered tables, via a sorted
+  in-memory entry cache per partition.
+- **Composite indexes**: equality/`IN` on a leading prefix of the
+  columns, plus a range on the next column after an equality
+  prefix.
+
+Indexes are maintained incrementally on `INSERT`/`COPY`/`UPDATE`/
+`DELETE` — the caches are fingerprint-validated against partition
+state (never trusted across writes), rebuilt from the live rows
+whenever anything is in doubt, and rebuilt lazily on followers
+and after restart. `CREATE INDEX` over existing data validates
+and makes the definition durable before returning; the table
+stays readable throughout (validation briefly fences writers on
+the leader — see the race note below).
+
+**`CREATE UNIQUE INDEX`** enforces uniqueness on every write
+path — `INSERT` (including multi-row batches, which are atomic:
+nothing lands on violation), `COPY`, and `UPDATE` — with
+violations reported as SQLSTATE `23505` naming the index.
+Semantics are PostgreSQL's: **NULLS DISTINCT** (a row with any
+NULL indexed component is exempt), key swaps within one
+`UPDATE` statement are legal, and creating the index over data
+that already contains duplicates fails with `23505` without
+registering anything. Inside an explicit transaction the error
+surfaces at `COMMIT` (staged rows cannot be checked before
+landing). A unique index is *not* a constraint: no
+`pg_constraint` row appears, and `ON CONFLICT` does not target it.
+
+Limitations (v1):
+
+- Uniqueness checks are scan-based: each write statement scans
+  the table's live keys once per unique index. Correct at any
+  size, but a per-statement O(n) cost on large tables; maintain
+  the index entry caches incrementally only in the sense above.
+- Only plain `btree` indexes on named columns: `USING` other
+  methods, expressions, `INCLUDE`, predicates (`WHERE`), index
+  parameters, `NULLS NOT DISTINCT`, and `CONCURRENTLY` are
+  refused rather than approximated.
+- `ALTER TABLE … DROP COLUMN` does not rewrite definitions: an
+  index whose column was dropped becomes inert (enforcement and
+  acceleration stop; queries stay correct). Drop and re-create
+  the index to restore it.
+- On a Raft leader there is a tiny unordered window between a
+  concurrent `CREATE UNIQUE INDEX` and `INSERT`: each statement
+  is internally consistent, but their relative order is not
+  defined until both are logged. Run them sequentially if that
+  matters.
+- Replication fixed point: a follower applies index definitions
+  from the WAL before the rows they cover, so enforcement on the
+  follower follows the leader's ordering.
+
+Secondary indexes appear in the catalogs like PostgreSQL's:
+a `pg_class` row with `relkind = 'i'`, a `pg_index` row
+(`indisunique` from the definition; `pg_get_indexdef` resolves),
+and rows in `pg_indexes` (which also lists PRIMARY KEY / UNIQUE
+constraint backing indexes). psql `\di` and `\d <table>` see
+them through those catalogs.
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over

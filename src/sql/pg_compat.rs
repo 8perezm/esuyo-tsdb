@@ -6769,6 +6769,14 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 .map_or(0, |p| p as i64)
     };
 
+    // Secondary indexes (CREATE INDEX): synthetic oids
+    // 600_000 + registry position (sorted by name), disjoint from
+    // constraint-index oids (500_000+) and constraint oids
+    // (400_000+). Shared by pg_class / pg_index / pg_indexes below
+    // so every reflection join agrees.
+    let sec_indexes = engine.all_indexes();
+    let sec_oid_of = |pos: usize| -> i64 { 600_000 + pos as i64 };
+
     // --- pg_namespace ---
     defs.push((
         "pg_namespace".into(),
@@ -6804,8 +6812,11 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         .collect();
     // Tables with a backing index (PK / UNIQUE): used by
     // pg_class.relhasindex (N15), which psql `\d+` relies on.
-    let indexed_tables: HashSet<String> =
+    let mut indexed_tables: HashSet<String> =
         index_constraints.iter().map(|c| c.table.clone()).collect();
+    for index in &sec_indexes {
+        indexed_tables.insert(index.def.table.clone());
+    }
 
     // All relations (users + virtuals) for pg_class / pg_attribute.
     #[derive(Clone)]
@@ -6855,6 +6866,23 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         rels.push(RelInfo {
             name: c.name.clone(),
             oid: index_oid_of(c),
+            namespace: NS_PUBLIC,
+            kind: "i",
+            schema,
+            rows: 0,
+        });
+    }
+    // Secondary indexes (CREATE INDEX, relkind 'i'): psql `\di`,
+    // `\d <table>` and pg_get_indexdef resolve through
+    // pg_index.indexrelid, which is exactly `sec_oid_of(pos)`.
+    for (pos, index) in sec_indexes.iter().enumerate() {
+        let schema = users
+            .iter()
+            .find(|u| u.name.eq_ignore_ascii_case(&index.def.table))
+            .map_or_else(Vec::new, |u| u.schema.clone());
+        rels.push(RelInfo {
+            name: index.def.name.clone(),
+            oid: sec_oid_of(pos),
             namespace: NS_PUBLIC,
             kind: "i",
             schema,
@@ -7458,6 +7486,60 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             })
             .collect(),
     ));
+    // Secondary-index pg_index rows (appended to the def above):
+    // indisunique from the definition; PRIMARY KEY bit always
+    // false (a unique index is not a constraint — pg_constraint
+    // gains no row). pg_get_indexdef resolves via the side-channel
+    // definition registry keyed by the same synthetic oid.
+    if let Some(def) = defs.iter_mut().find(|(n, _, _)| n == "pg_index") {
+        for (pos, index) in sec_indexes.iter().enumerate() {
+            let table = &index.def.table;
+            let owner = users.iter().find(|u| u.name.eq_ignore_ascii_case(table));
+            let relid = owner.map_or(0, |u| u.oid);
+            let col_positions: Vec<i64> = owner
+                .map(|u| {
+                    index
+                        .def
+                        .columns
+                        .iter()
+                        .map(|name| {
+                            u.schema
+                                .iter()
+                                .position(|d| d.name.eq_ignore_ascii_case(name))
+                                .map_or(0, |p| p as i64 + 1)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let indkey = col_positions
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            super::catalog_meta::set_definition(sec_oid_of(pos), index.def.definition_sql());
+            def.2.push(vec![
+                lng(sec_oid_of(pos)),
+                lng(relid),
+                lng(col_positions.len() as i64),
+                lng(col_positions.len() as i64),
+                boolean(index.def.unique),
+                boolean(false),
+                boolean(false),
+                boolean(true),
+                boolean(false),
+                boolean(true),
+                boolean(false),
+                boolean(true),
+                boolean(true),
+                boolean(false),
+                txt(&indkey),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+            ]);
+        }
+    }
     defs.push((
         "pg_constraint".into(),
         vec![
@@ -8089,6 +8171,48 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             ]],
         };
         defs.push(("esuyo_replication".into(), schema, rows));
+    }
+
+    // --- pg_indexes ---------------------------------------------------
+    // One row per index: constraint backing indexes (PK/UNIQUE)
+    // plus every secondary CREATE INDEX definition. Pushed before
+    // the empty-stub sweep below so the view carries real rows.
+    {
+        let mut pg_indexes_rows: Vec<Vec<Value>> = Vec::new();
+        for c in &index_constraints {
+            pg_indexes_rows.push(vec![
+                txt("public"),
+                txt(&c.table),
+                txt(&c.name),
+                nul(),
+                txt(&format!(
+                    "CREATE UNIQUE INDEX {} ON public.{} USING btree ({})",
+                    c.name,
+                    c.table,
+                    c.columns.join(", ")
+                )),
+            ]);
+        }
+        for index in &sec_indexes {
+            pg_indexes_rows.push(vec![
+                txt("public"),
+                txt(&index.def.table),
+                txt(&index.def.name),
+                nul(),
+                txt(&index.def.definition_sql()),
+            ]);
+        }
+        defs.push((
+            "pg_indexes".into(),
+            vec![
+                col("schemaname", ColumnType::Symbol),
+                col("tablename", ColumnType::Symbol),
+                col("indexname", ColumnType::Symbol),
+                col("tablespace", ColumnType::Symbol),
+                col("indexdef", ColumnType::Symbol),
+            ],
+            pg_indexes_rows,
+        ));
     }
 
     // --- empty catalog/view stubs -------------------------------------
