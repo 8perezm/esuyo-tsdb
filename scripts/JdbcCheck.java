@@ -232,7 +232,7 @@ public final class JdbcCheck {
             }
             check("getTypeInfo float8", hasFloat8, "");
 
-            // --- Transactions: commit persists; rollback is a no-op -------
+            // --- Transactions: commit persists; rollback discards ---------
             conn.setAutoCommit(false);
             try (Statement st = conn.createStatement()) {
                 st.executeUpdate("INSERT INTO trades VALUES "
@@ -256,8 +256,7 @@ public final class JdbcCheck {
                  ResultSet rs = st.executeQuery(
                          "SELECT count(*) FROM trades WHERE sym = 'INTC'")) {
                 rs.next();
-                // Documented deviation: rollback does not undo writes.
-                check("tx rollback deviation (write remains)", rs.getLong(1) == 1L,
+                check("tx rollback discards the write", rs.getLong(1) == 0L,
                         "got " + rs.getLong(1));
             }
 
