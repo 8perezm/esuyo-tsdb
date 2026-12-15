@@ -25,6 +25,7 @@ use crate::types::{
 };
 
 use super::catalog::SymSnapshot;
+use super::ext_agg::ExtAggFunc;
 use super::scalar_extra::{apply_extra, extract_float_field, extract_int_field};
 use super::value::{
     date_trunc_ns, decimal_to_i64_round, float_to_i64_round, float_to_i64_trunc,
@@ -125,6 +126,10 @@ pub enum AggFunc {
     CovarPop,
     /// `corr(x, y)` — Pearson correlation coefficient.
     Corr,
+    /// Extension aggregates implemented in `sql::ext_agg` (bool_and/or,
+    /// max_by/min_by, mode, product, twap, regr_*, skewness/kurtosis,
+    /// bit_and/or, count_if).
+    Ext(ExtAggFunc),
 }
 
 impl AggFunc {
@@ -153,6 +158,7 @@ impl AggFunc {
             AggFunc::CovarSamp => "covar_samp",
             AggFunc::CovarPop => "covar_pop",
             AggFunc::Corr => "corr",
+            AggFunc::Ext(ext) => ext.as_str(),
         }
     }
 
@@ -182,8 +188,17 @@ impl AggFunc {
             "covar_samp" | "covariance" | "cov" => Some(AggFunc::CovarSamp),
             "covar_pop" => Some(AggFunc::CovarPop),
             "corr" | "cor" => Some(AggFunc::Corr),
-            _ => None,
+            // Extension aliases: `weighted_avg` is argument-order
+            // compatible with `wavg` (weight, value); `every` is the
+            // SQL alias of `bool_and`, `prd` the kdb alias of `product`.
+            "weighted_avg" => Some(AggFunc::WAvg),
+            name => ExtAggFunc::from_name(name).map(AggFunc::Ext),
         }
+    }
+
+    /// Extension aggregate (implemented in `sql::ext_agg`).
+    pub fn is_ext(self) -> bool {
+        matches!(self, AggFunc::Ext(_))
     }
 
     /// Ordered-set aggregate (`percentile_* ... WITHIN GROUP`): the

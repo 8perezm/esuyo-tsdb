@@ -41,6 +41,7 @@ use super::expr::{
     AggFunc, BinaryOp, BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp,
     Vector,
 };
+use super::ext_agg::{ExtAggFunc, ExtAggState};
 use super::financial::{compute_window_generic, FinAggState};
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
@@ -12362,6 +12363,8 @@ enum AggKind {
     StrList(Vec<Value>, Option<String>),
     /// Ordered-set / weighted aggregates (see `sql::financial`).
     Financial(FinAggState),
+    /// Extension aggregates (see `sql::ext_agg`).
+    Ext(ExtAggState),
 }
 
 /// Numerically stable Welford update of `(n, mean, m2)` with one
@@ -12472,6 +12475,7 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
         | AggFunc::CovarSamp
         | AggFunc::CovarPop
         | AggFunc::Corr => AggKind::Financial(FinAggState::new(def)),
+        AggFunc::Ext(ext) => AggKind::Ext(ExtAggState::new(ext, def)),
     };
     AggState {
         kind,
@@ -12499,6 +12503,12 @@ fn update_agg(
 ) -> Result<()> {
     let arg = args.first().copied().flatten();
     match def.func {
+        AggFunc::Ext(_) => {
+            if let AggKind::Ext(st) = &mut state.kind {
+                st.update(args, dict)?;
+            }
+            Ok(())
+        }
         _ if def.func.is_financial() => {
             if let AggKind::Financial(st) = &mut state.kind {
                 st.update(args)?;
@@ -12764,6 +12774,9 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
         (AggKind::Financial(dst), AggKind::Financial(src)) => {
             dst.merge(src)?;
         }
+        (AggKind::Ext(dst), AggKind::Ext(src)) => {
+            dst.merge(src, dict)?;
+        }
         _ => {
             return Err(Error::TypeError(
                 "aggregate state kind mismatch while merging (internal)".into(),
@@ -12847,6 +12860,12 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
         }
         AggKind::Median(values) => median_value(values, dict)?,
         AggKind::Financial(st) => st.finalize(dict)?,
+        AggKind::Ext(st) => {
+            let AggFunc::Ext(ext) = def.func else {
+                return Err(internal_err("extension aggregate state kind mismatch"));
+            };
+            st.finalize(ext, def, dict)?
+        }
         AggKind::List(values) => {
             if values.is_empty() {
                 Value::Null
@@ -13732,6 +13751,11 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 }
             }
         }
+        // Extension aggregates are routed to the generic path by
+        // `agg_mode`; these arms are only used by the empty-group fallback,
+        // where regr_count (like count) must report 0.
+        AggFunc::Ext(ExtAggFunc::RegrCount) => Acc::Count(0),
+        AggFunc::Ext(_) => Acc::Val(None),
         // Median/array_agg/percentiles/covariance are routed to the
         // generic path by `agg_mode`; this arm is unreachable in practice.
         AggFunc::Median
@@ -16736,6 +16760,7 @@ fn apply_kernel(
         AggFunc::CovarSamp | AggFunc::CovarPop | AggFunc::Corr => {
             Err(internal_err("covariance reached the typed kernel"))
         }
+        AggFunc::Ext(_) => Err(internal_err("extension aggregate reached the typed kernel")),
     }
 }
 
@@ -17212,17 +17237,19 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     // columns (`weighted_typed_ok`); otherwise they fall back to the
     // generic collecting state.
     if plan.aggregates.iter().any(|d| {
-        matches!(
-            d.func,
-            AggFunc::Median
-                | AggFunc::ArrayAgg
-                | AggFunc::StringAgg
-                | AggFunc::PercentileCont
-                | AggFunc::PercentileDisc
-                | AggFunc::CovarSamp
-                | AggFunc::CovarPop
-                | AggFunc::Corr
-        ) || (d.func.is_weighted() && !weighted_typed_ok(d))
+        d.func.is_ext()
+            || matches!(
+                d.func,
+                AggFunc::Median
+                    | AggFunc::ArrayAgg
+                    | AggFunc::StringAgg
+                    | AggFunc::PercentileCont
+                    | AggFunc::PercentileDisc
+                    | AggFunc::CovarSamp
+                    | AggFunc::CovarPop
+                    | AggFunc::Corr
+            )
+            || (d.func.is_weighted() && !weighted_typed_ok(d))
     }) {
         return AggMode::Generic;
     }

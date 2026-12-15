@@ -1178,6 +1178,85 @@ collecting kernel and are not offered as `OVER (...)` windows (bucket the
 rows with `SAMPLE BY`/`GROUP BY` in a derived table if you need a rolling
 value).
 
+### Additional aggregates: boolean, keyed, distribution and regression
+
+The following aggregates complement the financial kernels above. They are
+implemented in `sql::ext_agg` and use the generic collecting executor: each
+works in plain selects, `GROUP BY`, `HAVING`, `SAMPLE BY` (including
+`FILL`), with `WHERE` filters, in memory and on disk (all day partitions,
+sealed/unsealed, and across DELETE/UPDATE tombstones), and partial states
+merge associatively so results are identical whatever the partitioning or
+rayon thread count. All skip NULL inputs. None is offered as an
+`OVER (...)` window; bucket rows with `SAMPLE BY`/`GROUP BY` first if a
+rolling value is needed. `DISTINCT` is refused for all of them.
+
+| Function | Result type | Meaning |
+| --- | --- | --- |
+| `bool_and(x)`, `every(x)` | `boolean` | TRUE iff every non-NULL `x` is TRUE |
+| `bool_or(x)` | `boolean` | TRUE iff at least one non-NULL `x` is TRUE |
+| `count_if(cond)` | `bigint` | number of rows where `cond` is TRUE (NULL/ FALSE not counted); 0 on empty input |
+| `product(x)`, `prd(x)` | numeric | product of non-NULL values; widens like `sum` (integer → numeric, `NUMERIC(p,s)` keeps its typmod), exact with NUMERIC inputs |
+| `bit_and(x)`, `bit_or(x)` | integer | bitwise AND / OR of non-NULL integer values |
+| `max_by(v,k)`, `min_by(v,k)` | type of `v` | `v` from the row with the greatest / smallest key `k` |
+| `mode(x)` | type of `x` | most frequent non-NULL value |
+| `twap(ts, px)` | `double` / `numeric` | time-weighted average price (convention below) |
+| `regr_slope(Y,X)`, `regr_intercept(Y,X)` | `double` | regression slope / intercept |
+| `regr_count`, `regr_avgx`, `regr_avgy`, `regr_sxx`, `regr_syy`, `regr_sxy`, `regr_r2` | `bigint` / `double` | the other regression statistics from the same `(Y,X)` pairs |
+| `skewness(x)`, `kurtosis(x)` | `double` | population skewness `m3/m2^1.5`, excess kurtosis `m4/m2^2 - 3` |
+
+Aliases: `every` = `bool_and`; `prd` = `product`; `arg_max` = `max_by`;
+`arg_min` = `min_by`; `weighted_avg(weight, value)` = `wavg(weight, value)`
+(**weight first**, identical argument order and NULL handling — the
+existing `vwap(price, size)` instead takes the *size* as its second,
+weighting operand). On an empty group every aggregate returns NULL except
+`count_if` and `regr_count`, which return 0. With no qualifying values the
+same holds. NaN/infinite float results are rendered as NULL. Ties in
+`max_by`/`min_by` and `mode` are broken by choosing the smallest value
+(using the engine's normal ordering), never by arrival order, so parallel
+execution cannot change the answer.
+
+`twap(ts, px)` uses the **piecewise-constant, previous-observation**
+convention. After sorting the non-NULL `(ts, px)` pairs by `ts`, each price
+`p_i` is held from its timestamp until the next one, so its weight is
+`t_i - t_{i-1}` (the first timestamp has weight zero):
+
+```text
+twap = Σ (t_i - t_{i-1}) * p_i / Σ (t_i - t_{i-1}),  i = 1 .. n-1
+```
+
+Duplicate timestamps therefore carry zero weight; if all timestamps are
+equal the value at the greatest timestamp (smallest value on a tie) is
+returned. Timestamp deltas are exact integer nanoseconds and NUMERIC prices
+are multiplied/divided with the exact `Decimal` accumulator, so no float
+rounding enters a NUMERIC twap. For example, prices 100, 200 and 400 at
+00:00, 01:00 and 02:00 give `(100*1h + 200*1h)/(2h) = 150` (400 has no
+following interval). NULL prices are skipped without forward-filling across
+them.
+
+The `regr_*` family follows PostgreSQL's argument order **`regr_*(Y, X)`**:
+the first argument is the dependent variable Y and the second the
+independent variable X (this is the reverse of the internal storage used by
+`covar_*`, so read the signature carefully). `regr_slope = cov(X,Y) /
+var_pop(X)`, `regr_intercept = avg(Y) - slope*avg(X)`, and
+`regr_avgx`/`regr_avgy` are means of X/Y. `regr_sxx`, `regr_syy` and
+`regr_sxy` are centered sums of squares/cross-products; `regr_r2` is the
+squared correlation. Two complete `(Y,X)` pairs are needed for slope and
+intercept; `regr_r2` returns NULL when X is constant and 1 when only Y is
+constant, as in PostgreSQL. Accumulation is relative to the first sample
+and rebased on merge, preserving precision for values with a large offset.
+
+`skewness` and `kurtosis` use population central moments with the same
+denominator `n` for every order: `skewness = m3 / m2^(3/2)` (NULL for fewer
+than 3 values), `kurtosis = m4 / m2^2 - 3` (excess kurtosis, NULL for fewer
+than 4 values). Both return NULL when the variance is zero.
+
+```sql
+SELECT sym, bool_and(px > 100), count_if(px > 100), product(qty),
+       max_by(px, qty), mode(sym), twap(ts, px),
+       regr_slope(px, qty), regr_intercept(px, qty), skewness(px)
+FROM trades GROUP BY sym ORDER BY sym;
+```
+
 ### Moving and row-to-row window functions
 
 In addition to the standard window functions above, kdb-style moving
