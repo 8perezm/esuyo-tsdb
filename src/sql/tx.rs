@@ -169,14 +169,29 @@ pub(crate) struct StagingTx {
     partitions: BTreeMap<Date, TxPartitionState>,
 }
 
+/// A `SealPartition` record deferred while an in-place tx is open,
+/// carrying the record's fence: the drained build must reproduce
+/// the log-position build, not seal whatever rows are live when
+/// the tx resolves.
+struct PendingSeal {
+    table: String,
+    date: Date,
+    target_rows: Option<u64>,
+    expected_epoch: Option<u64>,
+    record_seq: u64,
+}
+
 /// Open-transaction registry plus seals/closes deferred while an
 /// in-place tx is open on their partition (see
 /// `Engine::tx_drain_pending`).
 #[derive(Default)]
 pub(crate) struct TxRegistry {
     txs: HashMap<u64, StagingTx>,
-    pending_seals: Vec<(String, Date)>,
-    pending_closes: Vec<(String, Date)>,
+    pending_seals: Vec<PendingSeal>,
+    /// `(table, date, record_seq)` — the seq rides along so the
+    /// seal watermark stays clamped below this close until it has
+    /// actually run (see `ReplState::note_seal_pending`).
+    pending_closes: Vec<(String, Date, u64)>,
     /// Deferred vacuums: `(table, date, expected_desc, record_seq)`
     /// held while an in-place COPY tx is open on the partition
     /// (a vacuum rewrite would scramble the invisible tail).
@@ -2117,16 +2132,35 @@ impl crate::Engine {
         !handle.is_in_memory() && self.tx_registry_lock().inplace_open_on(handle.name(), date)
     }
 
-    pub(crate) fn tx_defer_seal(&self, table: &str, date: Date) {
-        self.tx_registry_lock()
-            .pending_seals
-            .push((table.to_string(), date));
+    pub(crate) fn tx_defer_seal(
+        &self,
+        table: &str,
+        date: Date,
+        target_rows: Option<u64>,
+        expected_epoch: Option<u64>,
+        record_seq: u64,
+    ) {
+        self.tx_registry_lock().pending_seals.push(PendingSeal {
+            table: table.to_string(),
+            date,
+            target_rows,
+            expected_epoch,
+            record_seq,
+        });
+        // Hold the seal watermark below this record until the
+        // drained publish lands (or settles as a no-op).
+        if let Some(state) = self.replication() {
+            state.note_seal_pending(record_seq);
+        }
     }
 
-    pub(crate) fn tx_defer_close(&self, table: &str, date: Date) {
+    pub(crate) fn tx_defer_close(&self, table: &str, date: Date, record_seq: u64) {
         self.tx_registry_lock()
             .pending_closes
-            .push((table.to_string(), date));
+            .push((table.to_string(), date, record_seq));
+        if let Some(state) = self.replication() {
+            state.note_seal_pending(record_seq);
+        }
     }
 
     pub(crate) fn tx_defer_vacuum(
@@ -2142,37 +2176,66 @@ impl crate::Engine {
             expected_desc,
             record_seq,
         ));
+        if let Some(state) = self.replication() {
+            state.note_seal_pending(record_seq);
+        }
     }
 
     /// Execute deferred seals/closes whose partition no longer has
     /// an open in-place tx. Seals run first (a close may itself
     /// seal), then closes, repeating until no progress. Errors
     /// propagate (fail-stop: a seal IO error mid-drain is damage,
-    /// and the records are durable in the log for redo).
+    /// and the records are durable in the log for redo). Deferred
+    /// seals drain through the background-seal path carrying the
+    /// record's fence — never an inline seal over whatever rows
+    /// are live now, which would sort a later tail into the body
+    /// on this node only.
     pub(crate) fn tx_drain_pending(&self) -> Result<()> {
+        // Release the seal-watermark clamp for entries that settle
+        // here (close ran, or a deterministic no-op). Seal/vacuum
+        // entries stay clamped until their bg publish lands — the
+        // schedule re-registers the same seq and the worker
+        // releases it.
+        let unpend = |seq: u64| {
+            if let Some(state) = self.replication() {
+                state.note_seal_published(seq);
+            }
+        };
         loop {
+            // (kind, table, date, target_rows, expected_epoch, seq,
+            //  vacuum_expected_desc, vacuum_seq); seal entries carry
+            //  the record fence, vacuum entries the layout fence.
             let next = {
                 let mut reg = self.tx_registry_lock();
-                let seal = reg.pending_seals.iter().position(|(t, d)| {
+                let seal = reg.pending_seals.iter().position(|s| {
                     !reg.txs.values().any(|tx| {
-                        tx.table == *t
+                        tx.table == s.table
                             && tx
                                 .partitions
-                                .get(d)
+                                .get(&s.date)
                                 .is_some_and(|p| p.placement == TxPlacement::InPlace)
                     })
                 });
                 // kind: 2 = seal, 1 = close, 0 = vacuum.
                 match seal {
                     Some(i) => {
-                        let (t, d) = reg.pending_seals.remove(i);
-                        Some((2u8, t, d, None, 0u64))
+                        let s = reg.pending_seals.remove(i);
+                        Some((
+                            2u8,
+                            s.table,
+                            s.date,
+                            s.target_rows,
+                            s.expected_epoch,
+                            s.record_seq,
+                            None,
+                            0,
+                        ))
                     }
                     None => {
                         let close =
                             reg.pending_closes
                                 .iter()
-                                .position(|(t, d)| {
+                                .position(|(t, d, _)| {
                                     !reg.txs.values().any(|tx| {
                                         tx.table == *t
                                             && tx.partitions.get(d).is_some_and(|p| {
@@ -2181,8 +2244,8 @@ impl crate::Engine {
                                     })
                                 })
                                 .map(|i| {
-                                    let (t, d) = reg.pending_closes.remove(i);
-                                    (1u8, t, d, None, 0u64)
+                                    let (t, d, s) = reg.pending_closes.remove(i);
+                                    (1u8, t, d, None, None, s, None, 0)
                                 });
                         match close {
                             Some(c) => Some(c),
@@ -2199,16 +2262,27 @@ impl crate::Engine {
                                 })
                                 .map(|i| {
                                     let (t, d, e, s) = reg.pending_vacuums.remove(i);
-                                    (0u8, t, d, e, s)
+                                    (0u8, t, d, None, None, 0, e, s)
                                 }),
                         }
                     }
                 }
             };
-            let Some((kind, table, date, expected_desc, vac_seq)) = next else {
+            let Some((
+                kind,
+                table,
+                date,
+                target_rows,
+                expected_epoch,
+                record_seq,
+                expected_desc,
+                vac_seq,
+            )) = next
+            else {
                 return Ok(());
             };
             let Ok(handle) = self.lookup_table(&table) else {
+                unpend(if kind == 0 { vac_seq } else { record_seq });
                 continue; // table dropped meanwhile: seal/close is moot
             };
             if kind == 0 {
@@ -2224,11 +2298,21 @@ impl crate::Engine {
             if kind == 2 {
                 match handle.validate_sealable(date) {
                     Ok(()) => {
-                        handle.seal_partition_date(date)?;
+                        crate::bg_seal::schedule_handle_at(
+                            std::sync::Arc::clone(&handle),
+                            date,
+                            false,
+                            record_seq,
+                            target_rows,
+                            expected_epoch,
+                        )?;
                     }
-                    Err(e) => eprintln!(
-                        "[repl] skipping deferred SealPartition for {table:?} at {date}: {e}"
-                    ),
+                    Err(e) => {
+                        eprintln!(
+                            "[repl] skipping deferred SealPartition for {table:?} at {date}: {e}"
+                        );
+                        unpend(record_seq);
+                    }
                 }
             } else {
                 let invalid_seal = !handle.is_in_memory()
@@ -2240,8 +2324,10 @@ impl crate::Engine {
                         "[repl] skipping deferred ClosePartition for {table:?} at {date}: \
                          invalid cluster column"
                     );
+                    unpend(record_seq);
                 } else {
                     handle.close_partition_date(date)?;
+                    unpend(record_seq);
                 }
             }
         }

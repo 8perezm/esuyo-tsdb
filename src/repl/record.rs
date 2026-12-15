@@ -343,6 +343,19 @@ pub enum RecordKind {
     SealPartition {
         table: String,
         date: Date,
+        /// Physical row count the leader fenced at log time ( trailing
+        /// optional wire field; `None` on legacy logs). Every node
+        /// builds its sealed body over exactly this many rows, so a
+        /// restart replay after late tail rows landed cannot sort
+        /// the tail into the body on one node only.
+        target_rows: Option<u64>,
+        /// Layout epoch this seal must publish (`live epoch + 1` at
+        /// log time; trailing optional wire field, paired with
+        /// `target_rows`). Apply skips the record when the live
+        /// epoch already reaches it (the publish landed before a
+        /// crash whose checkpoint lagged) and fences when the live
+        /// epoch is neither it nor its predecessor.
+        expected_epoch: Option<u64>,
     },
     /// COMPRESSION §8: compress one closed partition. `source_desc`
     /// is the layout the leader observed; `expected_desc` is the
@@ -1199,10 +1212,31 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_str(&mut out, table);
             w_str(&mut out, &date.to_string());
         }
-        RecordKind::SealPartition { table, date } => {
+        RecordKind::SealPartition {
+            table,
+            date,
+            target_rows,
+            expected_epoch,
+        } => {
             check_name(table)?;
             w_str(&mut out, table);
             w_str(&mut out, &date.to_string());
+            // Trailing optional seal fence: 0 = legacy record, 1 =
+            // target_rows + expected_epoch follow. The pair must be
+            // specified together or not at all.
+            match (target_rows, expected_epoch) {
+                (Some(rows), Some(epoch)) => {
+                    out.push(1u8);
+                    w_u64(&mut out, *rows);
+                    w_u64(&mut out, *epoch);
+                }
+                (None, None) => out.push(0u8),
+                _ => {
+                    return Err(corrupt(
+                        "SealPartition target_rows/expected_epoch must be paired",
+                    ))
+                }
+            }
         }
         RecordKind::CompressPartition {
             table,
@@ -1916,7 +1950,22 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             let date_s = r.string()?;
             let date = Date::parse(&date_s)
                 .map_err(|_| corrupt(format!("bad date in SealPartition: {date_s:?}")))?;
-            RecordKind::SealPartition { table, date }
+            // Trailing optional seal fence (absent on legacy logs).
+            let (target_rows, expected_epoch) = if r.remaining() == 0 {
+                (None, None)
+            } else {
+                match r.u8()? {
+                    0 => (None, None),
+                    1 => (Some(r.u64()?), Some(r.u64()?)),
+                    flag => return Err(corrupt(format!("bad SealPartition fence flag {flag}"))),
+                }
+            };
+            RecordKind::SealPartition {
+                table,
+                date,
+                target_rows,
+                expected_epoch,
+            }
         }
         KIND_COMPRESS_PARTITION => {
             let table = r.string()?;
@@ -2540,6 +2589,50 @@ mod tests {
             let back = decode_payload(byte, &payload).expect("decode");
             assert_eq!(format!("{back:?}"), format!("{kind:?}"), "kind {byte}");
         }
+    }
+
+    #[test]
+    fn seal_partition_fence_roundtrip_and_legacy_decode() {
+        let date = Date::parse("2026.12.10").expect("date");
+        // Fenced record round-trips the pair.
+        let fenced = RecordKind::SealPartition {
+            table: "trades".to_string(),
+            date,
+            target_rows: Some(42),
+            expected_epoch: Some(3),
+        };
+        let payload = encode_payload(&fenced).expect("encode fenced");
+        let back = decode_payload(KIND_SEAL_PARTITION, &payload).expect("decode fenced");
+        assert_eq!(format!("{back:?}"), format!("{fenced:?}"));
+        // Legacy payload (table + date only, no trailing flag)
+        // decodes as an unfenced record.
+        let mut legacy = Vec::new();
+        w_str(&mut legacy, "trades");
+        w_str(&mut legacy, "2026.12.10");
+        match decode_payload(KIND_SEAL_PARTITION, &legacy).expect("legacy decode") {
+            RecordKind::SealPartition {
+                target_rows,
+                expected_epoch,
+                ..
+            } => {
+                assert_eq!(target_rows, None);
+                assert_eq!(expected_epoch, None);
+            }
+            other => panic!("expected SealPartition, got {other:?}"),
+        }
+        // Half-specified fences are rejected at encode; unknown
+        // flags and truncated fences at decode.
+        let half = RecordKind::SealPartition {
+            table: "trades".to_string(),
+            date,
+            target_rows: Some(42),
+            expected_epoch: None,
+        };
+        assert!(encode_payload(&half).is_err());
+        let mut bad_flag = legacy.clone();
+        bad_flag.push(7u8);
+        assert!(decode_payload(KIND_SEAL_PARTITION, &bad_flag).is_err());
+        assert!(decode_payload(KIND_SEAL_PARTITION, &payload[..payload.len() - 3]).is_err());
     }
 
     #[test]

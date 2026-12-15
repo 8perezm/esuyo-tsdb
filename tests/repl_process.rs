@@ -107,7 +107,12 @@ fn spawn_node_opts(
     if let Some(n) = copy_chunk_rows {
         cmd.args(["--copy-chunk-rows", &n.to_string()]);
     }
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdout(Stdio::null());
+    if std::env::var_os("ESUYO_TEST_CHILD_STDERR").is_some() {
+        cmd.stderr(Stdio::inherit());
+    } else {
+        cmd.stderr(Stdio::null());
+    }
     let child = cmd.spawn().expect("spawn esuyo-server");
     let proc = ChildProc {
         child,
@@ -652,4 +657,421 @@ async fn process_manual_copy_kill_midstream_then_commit_converges() {
     // Settle: no duplicate redelivery of the committed COPY.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(pg_count(replica.pg_port, "trades").await, Some(8));
+}
+
+// ---------------------------------------------------------------------
+// Node-order determinism: a kill/restart around a background seal must
+// not change the replica's physical layout (generation number,
+// `.parted` body_rows, `.layout` epoch, column bytes), and a manual
+// failover whose ex-leader holds divergent local writes must resync
+// by snapshot instead of wedging on the divergent record forever.
+// ---------------------------------------------------------------------
+
+fn tree_files(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn visit(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(base, &path, out);
+            } else if path.is_file() {
+                // `.gidx` is a lazily-built derived cache, not layout.
+                if path.to_string_lossy().ends_with(".gidx") {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("rel")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, std::fs::read(&path).expect("read file"));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    visit(root, root, &mut out);
+    out
+}
+
+fn partition_tree(
+    data: &Path,
+    date: &str,
+    table: &str,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    tree_files(&data.join(date).join(table))
+}
+
+async fn wait_tree_stable(
+    data: &Path,
+    date: &str,
+    table: &str,
+    timeout: Duration,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut prev = partition_tree(data, date, table);
+    loop {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let cur = partition_tree(data, date, table);
+        if cur == prev {
+            return cur;
+        }
+        prev = cur;
+        assert!(
+            std::time::Instant::now() < deadline,
+            "partition tree under {} never stabilised",
+            data.display()
+        );
+    }
+}
+
+async fn wait_current_exists(data: &Path, date: &str, table: &str, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if data.join(date).join(table).join("CURRENT").exists() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn pg_sym_px(port: u16, table: &str) -> Option<Vec<(String, f64)>> {
+    let client = pg_connect(port).await;
+    let rows = client
+        .query(
+            &format!("SELECT sym, px FROM {table} ORDER BY px, sym"),
+            &[],
+        )
+        .await
+        .ok()?;
+    Some(
+        rows.iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, f64>(1)))
+            .collect(),
+    )
+}
+
+async fn wait_content_eq(a: u16, b: u16, table: &str, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let (Some(av), Some(bv)) = (pg_sym_px(a, table).await, pg_sym_px(b, table).await) {
+            if av == bv {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn admin_op(repl_port: u16, secret: &Path, op: &str, arg: &str) -> std::process::Output {
+    let mut args = vec![
+        "admin".to_string(),
+        "--addr".to_string(),
+        format!("127.0.0.1:{repl_port}"),
+        "--cluster-secret-file".to_string(),
+        secret.to_str().expect("secret path").to_string(),
+        op.to_string(),
+    ];
+    if !arg.is_empty() {
+        args.push(arg.to_string());
+    }
+    Command::new(env!("CARGO_BIN_EXE_esuyo-server"))
+        .args(&args)
+        .output()
+        .expect("admin command")
+}
+
+/// Kill the replica after it published a seal AND applied late tail
+/// rows, then restart it. Restart replay must not re-publish the seal
+/// (that would sort the tail into the body on this node only, bump
+/// the layout epoch/generation, and make a later positional DELETE
+/// fence). The partition trees and the post-DELETE answers must be
+/// byte-identical between leader and replica.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_seal_restart_replay_keeps_physical_layout_identical() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let leader_dir = base.path().join("leader");
+    let replica_dir = base.path().join("replica");
+    let secret_file = base.path().join("secret.txt");
+    std::fs::write(&secret_file, "seal-restart-secret\n").expect("secret");
+    let seg = 1 << 20;
+    let mut leader = spawn_node(&leader_dir, "leader", None, seg, &secret_file, "leader1");
+    let leader_repl = leader.repl_port;
+    let mut replica = spawn_node(
+        &replica_dir,
+        "replica",
+        Some(leader_repl),
+        seg,
+        &secret_file,
+        "replica1",
+    );
+    let replica_repl = replica.repl_port;
+
+    let lc = pg_connect(leader.pg_port).await;
+    lc.execute(
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+        &[],
+    )
+    .await
+    .expect("create clustered");
+    lc.execute(
+        "INSERT INTO t VALUES \
+         ('2026-12-10 10:00:02', 'BBB', 2.0), \
+         ('2026-12-10 10:00:01', 'AAA', 1.0), \
+         ('2026-12-10 10:00:03', 'BBB', 3.0), \
+         ('2026-12-10 10:00:04', 'CCC', 4.0)",
+        &[],
+    )
+    .await
+    .expect("seed day10");
+    drop(lc);
+    assert!(
+        wait_pg_count(replica.pg_port, "t", 4, Duration::from_secs(30)).await,
+        "replica seed catch-up"
+    );
+
+    // Explicit seal: the leader waits for its own publish; the
+    // replica publishes asynchronously from the log record.
+    let lc = pg_connect(leader.pg_port).await;
+    lc.execute("SEAL TABLE t FOR DATE '2026-12-10'", &[])
+        .await
+        .expect("seal");
+    drop(lc);
+    assert!(
+        wait_current_exists(&replica_dir, "2026.12.10", "t", Duration::from_secs(30)).await,
+        "replica must publish the seal"
+    );
+
+    // Late rows for the sealed day land as post-seal tail on both nodes.
+    let lc = pg_connect(leader.pg_port).await;
+    lc.execute(
+        "INSERT INTO t VALUES \
+         ('2026-12-10 12:00:00', 'AAA', 99.0), \
+         ('2026-12-10 12:00:01', 'DDD', 100.0)",
+        &[],
+    )
+    .await
+    .expect("late tail rows");
+    drop(lc);
+    assert!(
+        wait_pg_count(replica.pg_port, "t", 6, Duration::from_secs(30)).await,
+        "replica late-row catch-up"
+    );
+    let leader_tree =
+        wait_tree_stable(&leader_dir, "2026.12.10", "t", Duration::from_secs(30)).await;
+    let replica_tree =
+        wait_tree_stable(&replica_dir, "2026.12.10", "t", Duration::from_secs(30)).await;
+    assert_eq!(
+        leader_tree, replica_tree,
+        "trees must already match before the kill"
+    );
+
+    // Kill -9 the replica and restart it on the same directory: WAL
+    // replay re-applies the (uncheckpointed) seal record against a
+    // tree that already contains the tail rows.
+    let _ = replica.child.kill();
+    let _ = replica.child.wait();
+    replica = spawn_node_with_repl_port(
+        &replica_dir,
+        "replica",
+        Some(leader_repl),
+        seg,
+        &secret_file,
+        "replica1",
+        Some(replica_repl),
+    );
+    assert!(
+        wait_pg_count(replica.pg_port, "t", 6, Duration::from_secs(30)).await,
+        "replica post-restart catch-up"
+    );
+    let leader_tree =
+        wait_tree_stable(&leader_dir, "2026.12.10", "t", Duration::from_secs(30)).await;
+    let replica_tree =
+        wait_tree_stable(&replica_dir, "2026.12.10", "t", Duration::from_secs(60)).await;
+    if leader_tree != replica_tree {
+        let only_l: Vec<_> = leader_tree
+            .keys()
+            .filter(|k| !replica_tree.contains_key(*k))
+            .collect();
+        let only_r: Vec<_> = replica_tree
+            .keys()
+            .filter(|k| !leader_tree.contains_key(*k))
+            .collect();
+        let diff: Vec<_> = leader_tree
+            .keys()
+            .filter(|k| replica_tree.get(*k).is_some_and(|v| v != &leader_tree[*k]))
+            .collect();
+        panic!(
+            "physical layout diverged across replica restart: only-leader={only_l:?} \
+             only-replica={only_r:?} differing={diff:?}"
+        );
+    }
+
+    // A positional DELETE of a tail row must now remove the same row
+    // on both nodes (no fence, no snapshot resync).
+    let lc = pg_connect(leader.pg_port).await;
+    lc.execute("DELETE FROM t WHERE px = 99.0", &[])
+        .await
+        .expect("delete tail row");
+    drop(lc);
+    assert!(
+        wait_pg_count(replica.pg_port, "t", 5, Duration::from_secs(30)).await,
+        "replica delete catch-up"
+    );
+    assert!(
+        wait_content_eq(
+            leader.pg_port,
+            replica.pg_port,
+            "t",
+            Duration::from_secs(30)
+        )
+        .await,
+        "post-DELETE answers must agree"
+    );
+    let _ = leader.child.kill();
+    let _ = replica.child.kill();
+}
+
+/// Manual failover: a killed leader that held unreplicated local
+/// writes is restarted and demoted onto the promoted replica. Its
+/// first overlapping record diverges positionally; the node must
+/// fence, snapshot-resync (preserving its old tree aside as
+/// `.diverged-*`), and converge -- never silently apply the new
+/// leader's positions to its divergent rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_divergent_ex_leader_resyncs_by_snapshot() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let a_dir = base.path().join("leader_a");
+    let b_dir = base.path().join("replica_b");
+    let secret_file = base.path().join("secret.txt");
+    std::fs::write(&secret_file, "failover-secret\n").expect("secret");
+    let seg = 1 << 20;
+    let mut a = spawn_node(&a_dir, "leader", None, seg, &secret_file, "node-a");
+    let a_repl = a.repl_port;
+    let mut b = spawn_node(&b_dir, "replica", Some(a_repl), seg, &secret_file, "node-b");
+    let b_repl = b.repl_port;
+
+    let ac = pg_connect(a.pg_port).await;
+    ac.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)", &[])
+        .await
+        .expect("create");
+    ac.execute(
+        "INSERT INTO t VALUES \
+         ('2026-12-10 10:00:00', 'COMMON', 1.0), \
+         ('2026-12-10 10:00:01', 'COMMON', 2.0), \
+         ('2026-12-10 10:00:02', 'COMMON', 3.0)",
+        &[],
+    )
+    .await
+    .expect("common rows");
+    drop(ac);
+    assert!(
+        wait_pg_count(b.pg_port, "t", 3, Duration::from_secs(30)).await,
+        "B common catch-up"
+    );
+
+    // Divergent local writes on A while B is down (ack-mode local).
+    let _ = b.child.kill();
+    let _ = b.child.wait();
+    let ac = pg_connect(a.pg_port).await;
+    ac.execute(
+        "INSERT INTO t VALUES ('2026-12-10 11:00:00', 'DIVERGENT', 91.0)",
+        &[],
+    )
+    .await
+    .expect("divergent row 1");
+    ac.execute(
+        "INSERT INTO t VALUES ('2026-12-10 11:00:01', 'DIVERGENT', 92.0)",
+        &[],
+    )
+    .await
+    .expect("divergent row 2");
+    drop(ac);
+    let _ = a.child.kill();
+    let _ = a.child.wait();
+
+    // Restart B (still a replica of the dead A) and promote it.
+    b = spawn_node_with_repl_port(
+        &b_dir,
+        "replica",
+        Some(a_repl),
+        seg,
+        &secret_file,
+        "node-b",
+        Some(b_repl),
+    );
+    let out = admin_op(b_repl, &secret_file, "promote", "");
+    assert!(
+        out.status.success(),
+        "promote B failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bc = pg_connect(b.pg_port).await;
+    bc.execute(
+        "INSERT INTO t VALUES ('2026-12-10 12:00:00', 'NEWMEMBER', 81.0)",
+        &[],
+    )
+    .await
+    .expect("B row 1");
+    bc.execute(
+        "INSERT INTO t VALUES ('2026-12-10 12:00:01', 'NEWMEMBER', 82.0)",
+        &[],
+    )
+    .await
+    .expect("B row 2");
+    drop(bc);
+    assert_eq!(pg_count(b.pg_port, "t").await, Some(5));
+
+    // Restart A as leader (its persisted role) and demote it onto B:
+    // the operator's manual-failover rejoin path.
+    a = spawn_node_with_repl_port(
+        &a_dir,
+        "leader",
+        None,
+        seg,
+        &secret_file,
+        "node-a",
+        Some(a_repl),
+    );
+    let out = admin_op(
+        a_repl,
+        &secret_file,
+        "demote",
+        &format!("127.0.0.1:{b_repl}"),
+    );
+    assert!(
+        out.status.success(),
+        "demote A failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(
+        wait_content_eq(a.pg_port, b.pg_port, "t", Duration::from_secs(60)).await,
+        "ex-leader A must snapshot-resync onto B and converge"
+    );
+    let a_rows = pg_sym_px(a.pg_port, "t").await.expect("A rows");
+    assert!(
+        a_rows
+            .iter()
+            .all(|(s, _)| s == "COMMON" || s == "NEWMEMBER"),
+        "divergent rows must be gone after resync: {a_rows:?}"
+    );
+    let preserved = std::fs::read_dir(base.path())
+        .expect("base dir")
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("leader_a.diverged-")
+        });
+    assert!(preserved, "old divergent tree must be preserved aside");
+    let _ = a.child.kill();
+    let _ = b.child.kill();
 }

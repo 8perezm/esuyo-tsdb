@@ -406,6 +406,7 @@ pub(crate) fn write_permuted_var_column(
     def: &ColumnDef,
     perm: &[u32],
     out_path: &Path,
+    crc: &mut crate::partition::Crc32cStream,
     patch: Option<&crate::partition::UpdatedColumnPatch>,
 ) -> Result<()> {
     let offsets_path = storage.join(&def.name);
@@ -463,6 +464,13 @@ pub(crate) fn write_permuted_var_column(
         out_offsets.extend_from_slice(&(out_blob.len() as u64).to_le_bytes());
     }
 
+    // Body-content CRC segment (see `partition::body_content_crc`):
+    // segment length, then offsets bytes, then blob bytes.
+    let seg_len = (out_offsets.len() + out_blob.len()) as u64;
+    crc.update(&seg_len.to_le_bytes());
+    crc.update(&out_offsets);
+    crc.update(&out_blob);
+
     // Blob first: offsets become readable only once their records are
     // durable in the new generation.
     let out_blob_path = PathBuf::from(crate::types::var_blob_file_name(
@@ -483,9 +491,19 @@ pub(crate) fn write_permuted_column(
     def: &ColumnDef,
     perm: &[u32],
     out_path: &Path,
+    crc: &mut crate::partition::Crc32cStream,
     patch: Option<&crate::partition::UpdatedColumnPatch>,
 ) -> Result<()> {
-    write_permuted_column_inner(storage, def, perm, out_path, patch, 1 << 20, Duration::ZERO)
+    write_permuted_column_inner(
+        storage,
+        def,
+        perm,
+        out_path,
+        crc,
+        patch,
+        1 << 20,
+        Duration::ZERO,
+    )
 }
 
 /// Throttled variant for background rewrites that must coexist with
@@ -495,29 +513,36 @@ pub(crate) fn write_permuted_column(
 /// burst that stalls concurrent appends (INSERT p99 gate). Output
 /// bytes are identical to [`write_permuted_column`] — only the
 /// pacing differs. Small permutations pay no pause at all.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_permuted_column_throttled(
     storage: &Path,
     def: &ColumnDef,
     perm: &[u32],
     out_path: &Path,
+    crc: &mut crate::partition::Crc32cStream,
     patch: Option<&crate::partition::UpdatedColumnPatch>,
     chunk_rows: usize,
     pause: Duration,
 ) -> Result<()> {
-    write_permuted_column_inner(storage, def, perm, out_path, patch, chunk_rows, pause)
+    write_permuted_column_inner(storage, def, perm, out_path, crc, patch, chunk_rows, pause)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_permuted_column_inner(
     storage: &Path,
     def: &ColumnDef,
     perm: &[u32],
     out_path: &Path,
+    crc: &mut crate::partition::Crc32cStream,
     patch: Option<&crate::partition::UpdatedColumnPatch>,
     chunk_rows: usize,
     pause: Duration,
 ) -> Result<()> {
     let chunk_rows = chunk_rows.max(1);
     let width = def.require_fixed_width()?;
+    // Body-content CRC segment header (see
+    // `partition::body_content_crc`); row bytes hash as written below.
+    crc.update(&((perm.len() * width) as u64).to_le_bytes());
     let mmap = map_column(storage, &def.name, width)?;
     let file = std::fs::File::create(out_path)?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file.try_clone()?);
@@ -541,6 +566,7 @@ fn write_permuted_column_inner(
                         None => buf.extend_from_slice(&zero_row),
                     }
                 }
+                crc.update(&buf);
                 writer.write_all(&buf)?;
                 if !pause.is_zero() && (i + 1) * chunk_rows < perm.len() {
                     std::thread::sleep(pause);
@@ -553,6 +579,7 @@ fn write_permuted_column_inner(
             let mut remaining = perm.len();
             while remaining > 0 {
                 let n = remaining.min(chunk_rows);
+                crc.update(&buf[..n * width]);
                 writer.write_all(&buf[..n * width])?;
                 remaining -= n;
                 if !pause.is_zero() && remaining > 0 {
@@ -599,31 +626,37 @@ fn next_generation(root: &Path) -> u64 {
     1
 }
 
-/// Layout descriptor for a freshly sealed body (design §4.6): the
-/// `.parted` offsets CRC (computed exactly as
-/// `current_layout_desc` derives it), the body size, and the body
-/// CRC over the sealed body's present runs (see
-/// [`crate::partition::body_crc`]). The CRC hashes only the strings
-/// in slots the body actually occupies plus their run lengths — NOT
-/// the whole dictionary file — so unreferenced dictionary entries
-/// (or their absence) can never make two nodes sealing the same
-/// logical body record different descriptors. `root` is the
-/// partition root (`<data>/<date>/<table>`); the dictionary lives
-/// two levels up at `<data>/sym`. A missing/unreadable dictionary
-/// hashes present slots as empty strings, exactly as the derived
-/// descriptor does.
+/// Layout descriptor for a freshly sealed/vacuumed body (design
+/// §4.6): the `.parted` offsets CRC (computed exactly as
+/// `current_layout_desc` derives it), the body size, and a
+/// caller-supplied body CRC. For a RAW published generation the
+/// caller passes the full-body content CRC accumulated by the
+/// permuted writers while writing the body (see
+/// [`crate::partition::body_content_crc`]; the `.layout`-absent
+/// derivation recomputes the identical value from the finished raw
+/// generation). Hashing every body byte means any content or
+/// within-slice order divergence between nodes records a different
+/// descriptor and fences positional operations instead of silently
+/// mis-applying them. For a COMPRESSED published generation the
+/// caller passes the run-based CRC ([`crate::partition::body_crc`]
+/// over the new offsets and present dictionary slots), matching
+/// what the derivation computes for compressed generations (whose
+/// raw bytes are not directly hashable); unreferenced dictionary
+/// entries never enter that hash, so nodes sealing the same
+/// logical body record identical descriptors. `root` (partition
+/// root, `<data>/<date>/<table>`) is kept for signature symmetry
+/// with the derivation helpers; the CRC is fully caller-supplied.
 pub(crate) fn layout_desc_for_body(
-    root: &Path,
+    _root: &Path,
     epoch: u64,
     offsets: &[u64],
     body_rows: usize,
+    body_crc: u32,
 ) -> crate::partition::LayoutDesc {
     let mut offset_bytes = Vec::with_capacity(offsets.len() * 8);
     for &offset in offsets {
         offset_bytes.extend_from_slice(&offset.to_le_bytes());
     }
-    let symbols = crate::partition::dictionary_strings(root);
-    let body_crc = crate::partition::body_crc(offsets, &symbols);
     crate::partition::LayoutDesc {
         epoch,
         body_rows: body_rows as u64,
@@ -742,7 +775,30 @@ pub fn seal_partition_dir(
             // as the dictionary grows (§1.7.3). A present `.layout`
             // is never touched on this path.
             if crate::partition::LayoutDesc::read_from(root)?.is_none() {
-                let desc = layout_desc_for_body(root, 0, existing.offsets(), existing.body_rows());
+                // Heal with the derivation's own computation over the
+                // live generation, so persisted and later-derived
+                // descriptors agree (§1.7.3). Compressed generations
+                // keep the run-based fallback, exactly as the
+                // derivation does.
+                let healed_crc = if crate::compression::generation_is_compressed(&storage) {
+                    crate::partition::body_crc(
+                        existing.offsets(),
+                        &crate::partition::dictionary_strings(root),
+                    )
+                } else {
+                    crate::partition::body_content_crc(
+                        &storage,
+                        schema,
+                        existing.body_rows() as u64,
+                    )?
+                };
+                let desc = layout_desc_for_body(
+                    root,
+                    0,
+                    existing.offsets(),
+                    existing.body_rows(),
+                    healed_crc,
+                );
                 desc.write_atomic(root)?;
             }
             let generation = storage
@@ -802,7 +858,9 @@ pub fn seal_partition_dir(
 
     // Rewrite every column permuted; drop stale grouped indexes
     // (executor uses slices on clustered partitions; a `.gidx` is
-    // rebuilt lazily by `Partition::group_index` when needed).
+    // rebuilt lazily by `Partition::group_index` when needed). The
+    // writers accumulate the body-content CRC in schema order.
+    let mut body_crc_stream = crate::partition::Crc32cStream::new();
     for def in schema {
         let patch = updated
             .as_deref()
@@ -813,10 +871,18 @@ pub fn seal_partition_dir(
                 def,
                 &perm,
                 &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
                 patch,
             )?;
         } else {
-            write_permuted_column(&source_storage, def, &perm, &tmp_dir.join(&def.name), patch)?;
+            write_permuted_column(
+                &source_storage,
+                def,
+                &perm,
+                &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
+                patch,
+            )?;
         }
     }
     if let Some(mirror) = &decoded_mirror {
@@ -830,6 +896,24 @@ pub fn seal_partition_dir(
     parted.save(&tmp_dir, cluster_col)?;
     fsync_dir(&tmp_dir)?;
     fault_checkpoint(3)?;
+
+    // Descriptor marker inside the generation (vacuum-publish
+    // pattern): fsynced before the flip, it names the intended
+    // epoch+1 descriptor exactly, so recovery can complete a torn
+    // publish (kill between the CURRENT flip and the root
+    // `.layout` write) deterministically — including when the new
+    // body is byte-identical to the previous generation's, where
+    // no descriptor mismatch exists to detect the tear by. The
+    // root `.layout` below is the same descriptor.
+    let desc = layout_desc_for_body(
+        root,
+        prev_layout.epoch + 1,
+        &offsets,
+        survivors,
+        body_crc_stream.finish(),
+    );
+    desc.write_atomic(&tmp_dir)?;
+    fsync_dir(&tmp_dir)?;
 
     // Invalidate `.attrs` BEFORE the CURRENT flip: a crash after the
     // flip but before the final `.attrs` rewrite below must never
@@ -883,8 +967,10 @@ pub fn seal_partition_dir(
     // the identical descriptor and a diverged node is detectable by
     // the DELETE fence instead of silently mis-applying positions.
     // Written after the flip: a crash before it leaves the previous
-    // descriptor (mismatch ⇒ fence/resync, never wrong rows).
-    layout_desc_for_body(root, prev_layout.epoch + 1, &offsets, survivors).write_atomic(root)?;
+    // root descriptor, which recovery heals exactly from the
+    // generation's fsynced marker above (never a guessed
+    // descriptor, never wrong rows).
+    desc.write_atomic(root)?;
     fault_checkpoint(5)?;
 
     // Best-effort cleanup of the superseded generation. On Windows
@@ -957,6 +1043,9 @@ pub(crate) struct BuiltGeneration {
     pub num_symbols: usize,
     pub prev_epoch: u64,
     pub deleted: Option<std::sync::Arc<crate::partition::DeletedState>>,
+    /// Full-body content CRC accumulated by the permuted writers
+    /// over the built body rows (see `partition::body_content_crc`).
+    pub body_crc: u32,
     /// Live UPDATE overlay at build time (baked into the body; GC'd
     /// at publish like `deleted`).
     pub updated: Option<std::sync::Arc<crate::partition::UpdatedState>>,
@@ -1016,6 +1105,8 @@ pub(crate) fn build_sealed_generation(
     if honor_fault {
         fault_checkpoint(1)?;
     }
+    // The writers accumulate the body-content CRC in schema order.
+    let mut body_crc_stream = crate::partition::Crc32cStream::new();
     for def in schema {
         // Variable numeric columns are an (offsets, blob) pair with no
         // fixed width: dispatch exactly like `seal_partition_dir`, or
@@ -1025,9 +1116,23 @@ pub(crate) fn build_sealed_generation(
             .as_deref()
             .and_then(|s| s.patches.iter().find(|p| p.name == def.name));
         if def.is_variable_numeric() {
-            write_permuted_var_column(&storage, def, &perm, &tmp_dir.join(&def.name), patch)?;
+            write_permuted_var_column(
+                &storage,
+                def,
+                &perm,
+                &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
+                patch,
+            )?;
         } else {
-            write_permuted_column(&storage, def, &perm, &tmp_dir.join(&def.name), patch)?;
+            write_permuted_column(
+                &storage,
+                def,
+                &perm,
+                &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
+                patch,
+            )?;
         }
     }
     if honor_fault {
@@ -1050,6 +1155,7 @@ pub(crate) fn build_sealed_generation(
         num_symbols,
         prev_epoch: prev_layout.epoch,
         deleted,
+        body_crc: body_crc_stream.finish(),
         updated,
     })
 }
@@ -1243,6 +1349,21 @@ pub(crate) fn publish_built_generation(
     if let Some((from, to)) = tail {
         merge_tail(&built, schema, from, to)?;
     }
+    // Descriptor marker inside the generation, fsynced before the
+    // flip (see `seal_partition_dir`): recovery completes a torn
+    // publish from it exactly. Written after the tail merge so the
+    // marker describes the final published body (the merge only
+    // appends past `body_rows`, so the descriptor is unaffected,
+    // but the ordering keeps marker-after-body absolute).
+    let desc = layout_desc_for_body(
+        root,
+        built.prev_epoch + 1,
+        &built.offsets,
+        built.body_rows,
+        built.body_crc,
+    );
+    desc.write_atomic(&built.tmp_dir)?;
+    fsync_dir(&built.tmp_dir)?;
     let gen_dir = root.join(&built.gen_name);
     if gen_dir.exists() {
         let _ = std::fs::remove_dir_all(&gen_dir);
@@ -1259,8 +1380,7 @@ pub(crate) fn publish_built_generation(
         flags.insert(def.name.clone(), non_empty_slices <= 1);
     }
     attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
-    layout_desc_for_body(root, built.prev_epoch + 1, &built.offsets, built.body_rows)
-        .write_atomic(root)?;
+    desc.write_atomic(root)?;
     if honor_fault {
         fault_checkpoint(5)?;
     }

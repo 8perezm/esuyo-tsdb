@@ -4757,6 +4757,8 @@ mod tests {
                 RecordKind::SealPartition {
                     table: "t".into(),
                     date,
+                    target_rows: Some(3),
+                    expected_epoch: Some(1),
                 },
             ),
             (

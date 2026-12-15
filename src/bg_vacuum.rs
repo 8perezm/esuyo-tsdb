@@ -34,6 +34,11 @@ struct Job {
     attempts: u32,
     explicit: bool,
     done: DoneSignal,
+    /// Log seq of the `VacuumPartition` record that scheduled this
+    /// job (0 = standalone/explicit): clamped in the engine's seal
+    /// watermark while unsettled, released by the worker (or just
+    /// before the post-publish checkpoint).
+    record_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -234,6 +239,7 @@ fn schedule(
     slot.vacuum = vacuum;
     slot.queued = true;
     drop(state);
+    let part_root = root.clone();
     let job = Job {
         handle,
         table,
@@ -245,10 +251,15 @@ fn schedule(
         attempts: 0,
         explicit,
         done: Arc::clone(&done),
+        record_seq,
     };
+    // Clamp the seal watermark below this record until the worker
+    // settles the job (shared registry in bg_seal).
+    crate::bg_seal::note_seal_pending_for(&part_root, record_seq);
     let tx = c.tx.lock().expect("bg-vacuum tx");
     if let Some(tx) = tx.as_ref() {
         if tx.send(job).is_err() {
+            crate::bg_seal::note_seal_published_for(&part_root, record_seq);
             mark_done(
                 &done,
                 Some((
@@ -441,6 +452,13 @@ fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
                 None,
             );
         }
+        // Release the seal-watermark clamp once settled. The
+        // auto-seal-hold requeue path returns WITHOUT marking
+        // done: the requeued job is still in flight and must stay
+        // clamped (its own worker pass releases it).
+        if job.record_seq > 0 && job.done.0.lock().expect("bg-vacuum done").done {
+            crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
+        }
     }
 }
 
@@ -509,6 +527,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 attempts: job.attempts,
                 explicit: job.explicit,
                 done: Arc::clone(&job.done),
+                record_seq: job.record_seq,
             };
             let txc = tx.clone();
             std::thread::spawn(move || {
@@ -573,6 +592,10 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         match publish(job, built) {
             Ok(outcome) => {
                 if outcome.deleted_removed > 0 || job.fence.updated.is_some() {
+                    // This publish is durable: release its clamp
+                    // before checkpointing so the seal watermark
+                    // advances past this record.
+                    crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
                     crate::bg_seal::checkpoint_after_vacuum(&job.root);
                 }
                 stats_add(|s| {

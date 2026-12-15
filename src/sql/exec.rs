@@ -1137,14 +1137,42 @@ fn partitions_with_rows(
     Ok(count)
 }
 
-fn seal_entries(table_name: &str, dates: &[crate::types::Date]) -> Vec<crate::repl::RecordKind> {
-    dates
-        .iter()
-        .map(|d| crate::repl::RecordKind::SealPartition {
+/// Build the `SealPartition` records for `dates`, fencing each with
+/// the physical row count and the next layout epoch observed on
+/// this (leader) node. Callers hold the pipeline barrier + repl
+/// write lock (manual) or write gate + barrier (Raft) and have
+/// drained apply, so no record can land between this capture and
+/// the log write; the settle wait additionally ensures no
+/// background publish for these partitions is still in flight
+/// (a publish landing after the capture would move the epoch and
+/// shrink/grow the count under the fenced values). Every node
+/// applying the record then builds over exactly `target_rows`
+/// rows and publishes exactly `expected_epoch`, even when its
+/// on-disk files already contain later tail rows (restart replay
+/// past an uncheckpointed publish).
+fn seal_entries(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    table_name: &str,
+    dates: &[crate::types::Date],
+) -> Result<Vec<crate::repl::RecordKind>> {
+    if let Some(root) = engine.root() {
+        let targets: Vec<(String, crate::types::Date)> =
+            dates.iter().map(|d| (table_name.to_string(), *d)).collect();
+        crate::bg_seal::wait_partitions_settled(root, &targets);
+    }
+    let mut out = Vec::with_capacity(dates.len());
+    for d in dates {
+        let target_rows = handle.physical_row_count_for_date(*d)? as u64;
+        let expected_epoch = handle.current_layout_desc_for_date(*d)?.epoch + 1;
+        out.push(crate::repl::RecordKind::SealPartition {
             table: table_name.to_string(),
             date: *d,
-        })
-        .collect()
+            target_rows: Some(target_rows),
+            expected_epoch: Some(expected_epoch),
+        });
+    }
+    Ok(out)
 }
 
 /// Replicated `SEAL TABLE` (Phase 7a): one `SealPartition` log entry
@@ -1193,7 +1221,7 @@ fn repl_seal(
         }
         check_token(cancel)?;
         let sealed = partitions_with_rows(engine, table, &dates)?;
-        rt.propose_blocking(seal_entries(&tname, &dates))?;
+        rt.propose_blocking(seal_entries(engine, &handle, &tname, &dates)?)?;
         wait_bg_seals(engine, &tname, &dates)?;
         return Ok(QueryResult::Command {
             tag: "SEAL TABLE".to_string(),
@@ -1215,7 +1243,7 @@ fn repl_seal(
         handle.validate_sealable(*d)?;
     }
     let sealed = partitions_with_rows(engine, table, &dates)?;
-    let rec = engine.log_and_apply_batch_locked(seal_entries(&tname, &dates))?;
+    let rec = engine.log_and_apply_batch_locked(seal_entries(engine, &handle, &tname, &dates)?)?;
     engine.wait_ack_mode(rec.seq)?;
     wait_bg_seals(engine, &tname, &dates)?;
     Ok(QueryResult::Command {
@@ -1296,7 +1324,8 @@ fn repl_auto_seal_preflight(
         return Ok(());
     }
     check_token(cancel)?;
-    let rec = engine.log_and_apply_batch_locked(seal_entries(fresh.name(), &targets))?;
+    let rec =
+        engine.log_and_apply_batch_locked(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(())
 }
@@ -1364,7 +1393,8 @@ fn manual_post_append_auto_seal_locked(
         return Ok(());
     }
     check_token(cancel)?;
-    let rec = engine.log_and_apply_batch_locked(seal_entries(fresh.name(), &targets))?;
+    let rec =
+        engine.log_and_apply_batch_locked(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(())
 }
@@ -1395,7 +1425,7 @@ fn raft_seal_targets_now(
     }
     if !targets.is_empty() {
         check_token(cancel)?;
-        rt.propose_blocking(seal_entries(fresh.name(), &targets))?;
+        rt.propose_blocking(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
     }
     Ok(())
 }
@@ -4221,7 +4251,7 @@ fn ship_delete_records_manual(
         let _submit = lock_pipeline_submit_cancellable(&state, cancel)?;
         // Reserve an in-flight slot (empty specs) so barriers drain us
         // and the finish turn-wait sees the usual pipeline accounting.
-        let _ = state.pipeline_reserve(&[], &|_, _| Ok(0));
+        state.pipeline_reserve_slot();
         let prev_last = wal.last_seq();
         match wal.append_no_wait(kind, state.term()) {
             Ok(record) => {
@@ -4281,7 +4311,7 @@ fn ship_delete_record_manual(engine: &crate::Engine, kind: crate::repl::RecordKi
         .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
     let record = {
         let _submit = state.pipeline_submit_lock();
-        let _ = state.pipeline_reserve(&[], &|_, _| Ok(0));
+        state.pipeline_reserve_slot();
         let prev_last = wal.last_seq();
         match wal.append_no_wait(kind, state.term()) {
             Ok(record) => {
@@ -4473,7 +4503,7 @@ where
         })();
         match precheck {
             Ok(()) => {
-                let _ = state.pipeline_reserve(&[], &|_, _| Ok(0));
+                state.pipeline_reserve_slot();
                 let prev_last = wal.last_seq();
                 match wal.append_no_wait(marker, state.term()) {
                     Ok(record) => {
@@ -9741,11 +9771,20 @@ impl<'a> FastCursor<'a> {
             }
             exp = if eneg { -v } else { v };
         }
-        let scale = frac - exp;
+        // A hostile exponent up to i64::MAX can make `frac - exp` (and the
+        // adjusted-magnitude count below) overflow i64; reject instead of
+        // panicking in debug builds. Mirror `Decimal::parse`'s guards.
+        let scale = match frac.checked_sub(exp) {
+            Some(s) => s,
+            None => return false,
+        };
         if !(i32::MIN as i64..=i32::MAX as i64).contains(&scale) || scale.max(0) > i16::MAX as i64 {
             return false;
         }
-        mag as i64 - scale <= MAX_DIGITS_BEFORE_POINT
+        match (mag as i64).checked_sub(scale) {
+            Some(before) => before <= MAX_DIGITS_BEFORE_POINT,
+            None => false,
+        }
     }
 
     /// Parse a literal straight to f64 when the target column is
@@ -18825,6 +18864,7 @@ fn append_result_columns(dst: &mut Vec<ResultColumn>, src: Vec<ResultColumn>) ->
             (ResultColumn::Float(a), ResultColumn::Float(mut b)) => a.append(&mut b),
             (ResultColumn::Timestamp(a), ResultColumn::Timestamp(mut b)) => a.append(&mut b),
             (ResultColumn::Numeric(a), ResultColumn::Numeric(mut b)) => a.append(&mut b),
+            (ResultColumn::Uuid(a), ResultColumn::Uuid(mut b)) => a.append(&mut b),
             (ResultColumn::Text(a), ResultColumn::Text(mut b)) => a.append(&mut b),
             (ResultColumn::Symbol { ids: a, .. }, ResultColumn::Symbol { ids: b, .. }) => {
                 a.extend(b)
@@ -32047,6 +32087,7 @@ fn merge_result_column(dst: &mut ResultColumn, src: ResultColumn) -> Result<()> 
         (ResultColumn::Text(a), ResultColumn::Text(b)) => a.extend(b),
         (ResultColumn::Timestamp(a), ResultColumn::Timestamp(b)) => a.extend(b),
         (ResultColumn::Numeric(a), ResultColumn::Numeric(b)) => a.extend(b),
+        (ResultColumn::Uuid(a), ResultColumn::Uuid(b)) => a.extend(b),
         (ResultColumn::Symbol { ids: a, .. }, ResultColumn::Symbol { ids: b, .. }) => a.extend(b),
         _ => {
             return Err(Error::TypeError(
@@ -36415,6 +36456,49 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Regression (differential harness): a UUID result column must survive
+    /// the column-wise chunk append/merge paths.  Both helpers previously
+    /// omitted the `Uuid` arm and failed with an internal column-kind
+    /// mismatch whenever a query projected UUIDs from more than one chunk.
+    #[test]
+    fn result_column_chunk_append_and_merge_preserve_uuid() {
+        use crate::uuid::Uuid;
+        let u1 = Uuid::from_bytes([1u8; 16]);
+        let u2 = Uuid::from_bytes([2u8; 16]);
+        let u3 = Uuid::from_bytes([3u8; 16]);
+
+        // append_result_columns: the first chunk seeds an empty destination,
+        // the second extends the existing (Uuid) column.
+        let mut dst: Vec<ResultColumn> = Vec::new();
+        append_result_columns(&mut dst, vec![ResultColumn::Uuid(vec![Some(u1), None])])
+            .expect("append first uuid chunk");
+        append_result_columns(&mut dst, vec![ResultColumn::Uuid(vec![Some(u2), Some(u3)])])
+            .expect("append second uuid chunk");
+        assert_eq!(dst.len(), 1);
+        match &dst[0] {
+            ResultColumn::Uuid(v) => {
+                assert_eq!(v, &vec![Some(u1), None, Some(u2), Some(u3)])
+            }
+            other => panic!("expected uuid column, got {other:?}"),
+        }
+
+        // merge_result_column: same-variant extend.
+        let mut merged = ResultColumn::Uuid(vec![Some(u1)]);
+        merge_result_column(&mut merged, ResultColumn::Uuid(vec![None, Some(u3)]))
+            .expect("merge uuid chunk");
+        match &merged {
+            ResultColumn::Uuid(v) => assert_eq!(v, &vec![Some(u1), None, Some(u3)]),
+            other => panic!("expected uuid column, got {other:?}"),
+        }
+
+        // A genuine variant mismatch still errors rather than corrupting.
+        let mut bad = ResultColumn::Uuid(vec![Some(u1)]);
+        assert!(
+            merge_result_column(&mut bad, ResultColumn::Long(vec![Some(1)])).is_err(),
+            "mismatched column kinds must be rejected"
+        );
+    }
 
     #[test]
     fn mutation_tasks_expand_every_selection_variant_in_order() {

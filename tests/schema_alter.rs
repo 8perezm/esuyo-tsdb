@@ -3095,6 +3095,38 @@ fn n7_variable_retype_fault_at_each_publish_step() {
     }
 }
 
+/// An ALTER fault stays armed until it is explicitly disarmed. A one-shot
+/// fault could be consumed by a background ALTER of a concurrent test
+/// before the test that armed it reached its own checkpoint, making that
+/// ALTER unexpectedly succeed (the n7 flake). Sticky faults prevent the
+/// steal: every matching checkpoint fails until `set_alter_fault(0)`.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn alter_fault_stays_armed_until_disarmed() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    ok(&engine, "CREATE TABLE t (n LONG)");
+    ok(&engine, "INSERT INTO t VALUES (1), (2)");
+
+    set_alter_fault(ALTER_FAULT_MID_BUILD);
+    assert!(
+        engine
+            .execute("ALTER TABLE t ADD COLUMN a DOUBLE DEFAULT 1")
+            .is_err(),
+        "first ALTER must fail at the armed fault"
+    );
+    assert!(
+        engine
+            .execute("ALTER TABLE t ADD COLUMN b DOUBLE DEFAULT 2")
+            .is_err(),
+        "fault must stay armed until explicitly disarmed"
+    );
+    set_alter_fault(0);
+    ok(&engine, "ALTER TABLE t ADD COLUMN c DOUBLE DEFAULT 3");
+}
+
 /// Compare the variable pair bytes the leader and a manual-mode follower
 /// materialise for the same ALTER: offsets, blob and `.schema` must be
 /// byte-identical (the determinism contract for replicated builds).

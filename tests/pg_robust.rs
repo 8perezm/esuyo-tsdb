@@ -150,8 +150,12 @@ fn v3_startup() -> Vec<u8> {
     startup_packet(196_608, "esuyo", "esuyo")
 }
 
-/// Read one backend message, with a hard per-read timeout. Returns `None`
-/// on EOF, timeout, or an implausible length (all mean "no message").
+/// Read one backend message, bounded by the caller's overall deadline.
+/// Returns `None` on EOF, timeout, or an implausible length. The deadline
+/// must cover the whole frame: a heavy query (e.g. a 10k-element IN list)
+/// can need longer than an arbitrary short slice to produce its first
+/// message on a loaded machine, and treating that as "no message" makes
+/// `collect_msgs` stop before ReadyForQuery.
 async fn read_msg(stream: &mut TcpStream, timeout: Duration) -> Option<(u8, Vec<u8>)> {
     let mut header = [0u8; 5];
     match tokio::time::timeout(timeout, stream.read_exact(&mut header)).await {
@@ -179,7 +183,7 @@ async fn collect_msgs(stream: &mut TcpStream, secs: u64) -> Vec<(u8, Vec<u8>)> {
         if remaining.is_zero() {
             break;
         }
-        match read_msg(stream, remaining.min(Duration::from_millis(500))).await {
+        match read_msg(stream, remaining).await {
             Some(m) => {
                 let ready = m.0 == b'Z';
                 out.push(m);

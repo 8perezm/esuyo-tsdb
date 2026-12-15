@@ -525,6 +525,8 @@ fn sealed_overlap_large_body_replay_and_divergence() {
             RecordKind::SealPartition {
                 table: "trades".to_string(),
                 date,
+                target_rows: None,
+                expected_epoch: None,
             },
         ))
         .expect("seal");
@@ -886,6 +888,8 @@ fn sealed_overlap_verification_across_reordering() {
             RecordKind::SealPartition {
                 table: "trades".to_string(),
                 date,
+                target_rows: None,
+                expected_epoch: None,
             },
         ))
         .expect("seal");
