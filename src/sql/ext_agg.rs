@@ -68,6 +68,10 @@ pub(crate) enum ExtAggFunc {
     Kurtosis,
     BitAnd,
     BitOr,
+    JsonAgg,
+    JsonbAgg,
+    JsonObjectAgg,
+    JsonbObjectAgg,
 }
 
 impl ExtAggFunc {
@@ -94,6 +98,10 @@ impl ExtAggFunc {
             ExtAggFunc::Kurtosis => "kurtosis",
             ExtAggFunc::BitAnd => "bit_and",
             ExtAggFunc::BitOr => "bit_or",
+            ExtAggFunc::JsonAgg => "json_agg",
+            ExtAggFunc::JsonbAgg => "jsonb_agg",
+            ExtAggFunc::JsonObjectAgg => "json_object_agg",
+            ExtAggFunc::JsonbObjectAgg => "jsonb_object_agg",
         }
     }
 
@@ -125,6 +133,10 @@ impl ExtAggFunc {
             "kurtosis" => ExtAggFunc::Kurtosis,
             "bit_and" => ExtAggFunc::BitAnd,
             "bit_or" => ExtAggFunc::BitOr,
+            "json_agg" => ExtAggFunc::JsonAgg,
+            "jsonb_agg" => ExtAggFunc::JsonbAgg,
+            "json_object_agg" => ExtAggFunc::JsonObjectAgg,
+            "jsonb_object_agg" => ExtAggFunc::JsonbObjectAgg,
             _ => return None,
         })
     }
@@ -143,7 +155,9 @@ impl ExtAggFunc {
             | ExtAggFunc::RegrSxx
             | ExtAggFunc::RegrSyy
             | ExtAggFunc::RegrSxy
-            | ExtAggFunc::RegrR2 => 2,
+            | ExtAggFunc::RegrR2
+            | ExtAggFunc::JsonObjectAgg
+            | ExtAggFunc::JsonbObjectAgg => 2,
             _ => 1,
         }
     }
@@ -232,6 +246,8 @@ pub(crate) enum ExtAggState {
     },
     /// `bit_and` / `bit_or` over integer inputs.
     Bits { acc: Option<i128>, is_and: bool },
+    /// JSON aggregates (see `sql::json_agg`).
+    Json(super::json_agg::JsonAggState),
 }
 
 impl ExtAggState {
@@ -295,6 +311,12 @@ impl ExtAggState {
                 acc: None,
                 is_and: func == ExtAggFunc::BitAnd,
             },
+            ExtAggFunc::JsonAgg
+            | ExtAggFunc::JsonbAgg
+            | ExtAggFunc::JsonObjectAgg
+            | ExtAggFunc::JsonbObjectAgg => {
+                ExtAggState::Json(super::json_agg::JsonAggState::new(func, def))
+            }
         }
     }
 
@@ -304,6 +326,7 @@ impl ExtAggState {
         let first = args.first().copied().flatten();
         let second = args.get(1).copied().flatten();
         match self {
+            ExtAggState::Json(st) => st.update(args)?,
             ExtAggState::Bool {
                 n,
                 any_true,
@@ -503,6 +526,7 @@ impl ExtAggState {
 
     pub(crate) fn merge(&mut self, other: ExtAggState, dict: &SymSnapshot) -> Result<()> {
         match (self, other) {
+            (ExtAggState::Json(dst), ExtAggState::Json(src)) => dst.merge(src)?,
             (
                 ExtAggState::Bool {
                     n,
@@ -693,6 +717,7 @@ impl ExtAggState {
         dict: &SymSnapshot,
     ) -> Result<Value> {
         match self {
+            ExtAggState::Json(st) => st.finalize(),
             ExtAggState::Bool {
                 n,
                 any_true,

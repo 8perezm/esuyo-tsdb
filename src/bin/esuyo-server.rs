@@ -9,6 +9,7 @@
 //!                [--max-connections 100] [--idle-timeout-secs N]
 //!                [--statement-timeout-ms N] [--max-message-bytes N]
 //!                [--log-queries]
+//!                [--copy-dir <dir>] [--copy-file-max-bytes <n>]
 //!
 //! The password comes from `--password-file` (trailing newline stripped)
 //! or the `ESUYO_PASSWORD` environment variable. `--data-dir :memory:`
@@ -16,6 +17,7 @@
 //! demos. Press Ctrl-C for graceful shutdown.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -38,6 +40,8 @@ Options:
   --statement-timeout-ms <n> Per-statement timeout in ms (cooperative; SQLSTATE 57014), overridable per session via SET statement_timeout; 0 disables (default 0)
   --max-message-bytes <n>  Maximum query message size in bytes (default 16777216)
   --copy-chunk-rows <n>    Rows per invisible chunk during COPY FROM STDIN (default 100000; the whole COPY is atomic — a failed COPY lands zero rows)
+  --copy-dir <dir>         Enable server-side COPY FROM/TO '<path>' under <dir> (Linux only). Paths are confined to this directory: symlinks, escapes, devices and FIFOs are refused. Must not be, contain, or be inside the data dir. Without this flag both statements are refused
+  --copy-file-max-bytes <n>  Hard size limit for one server-side COPY file (default 1073741824)
   --result-memory-limit-bytes <n>  Per-query result-memory guard for shapes that must materialise: REJECTS an oversized result with SQLSTATE 53200 after building it (does not bound memory). Default 0 = off; overridable per session via SET esuyo_result_memory_limit
   --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default half of physical memory). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit
   --total-memory-limit-bytes <n>  Process-wide budget across all active statements (bytes, 0 = off, default three quarters of physical memory). Env ESUYO_TOTAL_MEMORY_LIMIT_BYTES
@@ -103,6 +107,8 @@ struct Args {
     statement_timeout_ms: u64,
     max_message_bytes: usize,
     copy_chunk_rows: usize,
+    copy_dir: Option<String>,
+    copy_file_max_bytes: u64,
     result_memory_limit_bytes: u64,
     query_memory_limit_bytes: u64,
     total_memory_limit_bytes: u64,
@@ -220,6 +226,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         statement_timeout_ms: 0,
         max_message_bytes: 16 * 1024 * 1024,
         copy_chunk_rows: 100_000,
+        copy_dir: None,
+        copy_file_max_bytes: 1024 * 1024 * 1024,
         result_memory_limit_bytes: 0,
         query_memory_limit_bytes: EngineOptions::default().query_memory_limit_bytes,
         total_memory_limit_bytes: EngineOptions::default().total_memory_limit_bytes,
@@ -309,6 +317,13 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 args.copy_chunk_rows = v
                     .parse()
                     .map_err(|_| format!("--copy-chunk-rows expects a number, got {v}"))?;
+            }
+            "--copy-dir" => args.copy_dir = Some(take_value(&mut i)?),
+            "--copy-file-max-bytes" => {
+                let v = take_value(&mut i)?;
+                args.copy_file_max_bytes = v
+                    .parse()
+                    .map_err(|_| format!("--copy-file-max-bytes expects a number, got {v}"))?;
             }
             "--result-memory-limit-bytes" => {
                 let v = take_value(&mut i)?;
@@ -458,6 +473,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         "--copy-chunk-rows" => {
                             args.copy_chunk_rows = value.parse().map_err(|_| {
                                 format!("--copy-chunk-rows expects a number, got {value}")
+                            })?;
+                        }
+                        "--copy-dir" => args.copy_dir = Some(value.to_string()),
+                        "--copy-file-max-bytes" => {
+                            args.copy_file_max_bytes = value.parse().map_err(|_| {
+                                format!("--copy-file-max-bytes expects a number, got {value}")
                             })?;
                         }
                         "--result-memory-limit-bytes" => {
@@ -1351,6 +1372,8 @@ async fn run() -> ExitCode {
         statement_timeout_ms: args.statement_timeout_ms,
         max_message_bytes: args.max_message_bytes,
         copy_chunk_rows: args.copy_chunk_rows,
+        copy_dir: args.copy_dir.map(PathBuf::from),
+        copy_file_max_bytes: args.copy_file_max_bytes,
         result_memory_limit_bytes: args.result_memory_limit_bytes,
         query_memory_limit_bytes: args.query_memory_limit_bytes,
         total_memory_limit_bytes: args.total_memory_limit_bytes,
