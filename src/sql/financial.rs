@@ -1,4 +1,5 @@
-//! Financial aggregates: ordered-set percentiles and weighted aggregates.
+//! Financial aggregates: ordered-set percentiles, weighted aggregates,
+//! covariance/correlation, and the EMA window kernel.
 //!
 //! These are "collecting" aggregates (like `median`): the executor's
 //! generic path feeds them one typed `Value` per argument per row and
@@ -15,7 +16,12 @@
 //! * `percentile_disc(p)` returns the first sorted value whose cumulative
 //!   distribution reaches `p` (`ceil(p*N)-1`, clamped);
 //! * `wavg`/`vwap` skip pairs where either operand is NULL and return
-//!   NULL when the total weight is zero; `weighted_sum` is `sum(w*v)`.
+//!   NULL when the total weight is zero; `weighted_sum` is `sum(w*v)`;
+//! * `covar_samp`/`covar_pop`/`corr` skip pairs where either operand is
+//!   NULL, accumulate shifted cross-products (associative merge), and
+//!   return NULL when there are too few pairs or a variance is zero;
+//! * `ema(x, n)` seeds with the first non-NULL value and uses
+//!   `alpha = 2/(n+1)` recursively, carrying the average over NULLs.
 
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
@@ -51,6 +57,29 @@ pub(crate) enum FinAggState {
         discrete: bool,
         numeric: bool,
     },
+    /// Shifted cross-product sums for `covar_samp`/`covar_pop`/`corr`.
+    /// Sums are taken relative to the first `(x, y)` sample so values
+    /// clustered around a large offset keep their precision; merging
+    /// rebases one state's sums onto the other's shift.
+    Moment {
+        n: u64,
+        shift_x: f64,
+        shift_y: f64,
+        sx: f64,
+        sy: f64,
+        sxx: f64,
+        syy: f64,
+        sxy: f64,
+        kind: MomentKind,
+    },
+}
+
+/// Which second-order statistic a [`FinAggState::Moment`] finalizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MomentKind {
+    CovarPop,
+    CovarSamp,
+    Corr,
 }
 
 /// Small helper for percentile finalisation. For small groups a full
@@ -91,7 +120,24 @@ impl ValueOrder {
 impl FinAggState {
     /// Build a fresh state from the planned aggregate definition.
     pub(crate) fn new(def: &AggregateDef) -> Self {
-        if def.func.is_weighted() {
+        if def.func.is_moment() {
+            let kind = match def.func {
+                AggFunc::CovarPop => MomentKind::CovarPop,
+                AggFunc::CovarSamp => MomentKind::CovarSamp,
+                _ => MomentKind::Corr,
+            };
+            FinAggState::Moment {
+                n: 0,
+                shift_x: 0.0,
+                shift_y: 0.0,
+                sx: 0.0,
+                sy: 0.0,
+                sxx: 0.0,
+                syy: 0.0,
+                sxy: 0.0,
+                kind,
+            }
+        } else if def.func.is_weighted() {
             let sum_only = def.func == AggFunc::WeightedSum;
             if matches!(def.ty, SqlType::Numeric(_)) {
                 FinAggState::WeightedDec {
@@ -160,6 +206,40 @@ impl FinAggState {
                 *sum_w = sum_w.add(&da)?;
                 *n += 1;
             }
+            FinAggState::Moment {
+                n,
+                shift_x,
+                shift_y,
+                sx,
+                sy,
+                sxx,
+                syy,
+                sxy,
+                ..
+            } => {
+                let (Some(a), Some(b)) = (first, second) else {
+                    return Ok(());
+                };
+                if a.is_null() || b.is_null() {
+                    return Ok(());
+                }
+                let (x, y) = (as_f64(a)?, as_f64(b)?);
+                if !x.is_finite() || !y.is_finite() {
+                    return Ok(());
+                }
+                if *n == 0 {
+                    *shift_x = x;
+                    *shift_y = y;
+                }
+                let dx = x - *shift_x;
+                let dy = y - *shift_y;
+                *n += 1;
+                *sx += dx;
+                *sy += dy;
+                *sxx += dx * dx;
+                *syy += dy * dy;
+                *sxy += dx * dy;
+            }
             FinAggState::Percentile {
                 fraction, values, ..
             } => {
@@ -211,6 +291,61 @@ impl FinAggState {
             ) => {
                 *sum_wv = sum_wv.add(owv)?;
                 *sum_w = sum_w.add(ow)?;
+                *n += *on;
+            }
+            (
+                FinAggState::Moment {
+                    n,
+                    shift_x,
+                    shift_y,
+                    sx,
+                    sy,
+                    sxx,
+                    syy,
+                    sxy,
+                    kind,
+                },
+                FinAggState::Moment {
+                    n: on,
+                    shift_x: osx,
+                    shift_y: osy,
+                    sx: os,
+                    sy: ot,
+                    sxx: oss,
+                    syy: ott,
+                    sxy: ost,
+                    kind: okind,
+                },
+            ) => {
+                if *kind != *okind {
+                    return Err(Error::TypeError(
+                        "covariance state kind mismatch while merging".into(),
+                    ));
+                }
+                if *on == 0 {
+                    return Ok(());
+                }
+                if *n == 0 {
+                    *n = *on;
+                    *shift_x = *osx;
+                    *shift_y = *osy;
+                    *sx = *os;
+                    *sy = *ot;
+                    *sxx = *oss;
+                    *syy = *ott;
+                    *sxy = *ost;
+                    return Ok(());
+                }
+                // Rebase B's shifted sums onto A's shift. For every row,
+                // x_A' = x_B' + dx and y_A' = y_B' + dy.
+                let dx = *osx - *shift_x;
+                let dy = *osy - *shift_y;
+                let bn = *on as f64;
+                *sxy += *ost + dx * *ot + dy * *os + bn * dx * dy;
+                *sxx += *oss + 2.0 * dx * *os + bn * dx * dx;
+                *syy += *ott + 2.0 * dy * *ot + bn * dy * dy;
+                *sx += *os + bn * dx;
+                *sy += *ot + bn * dy;
                 *n += *on;
             }
             (
@@ -269,6 +404,46 @@ impl FinAggState {
                     Ok(Value::Null)
                 } else {
                     Ok(Value::Numeric(sum_wv.div(sum_w)?))
+                }
+            }
+            FinAggState::Moment {
+                n,
+                sx,
+                sy,
+                sxx,
+                syy,
+                sxy,
+                kind,
+                ..
+            } => {
+                if *n == 0 {
+                    return Ok(Value::Null);
+                }
+                let nf = *n as f64;
+                // Centered sums are invariant to the shift used during
+                // accumulation: cxy = Σ(x-x̄)(y-ȳ), etc.
+                let cxy = *sxy - *sx * *sy / nf;
+                match kind {
+                    MomentKind::CovarPop => Ok(float_value(cxy / nf)),
+                    MomentKind::CovarSamp => {
+                        if *n < 2 {
+                            Ok(Value::Null)
+                        } else {
+                            Ok(float_value(cxy / (*n - 1) as f64))
+                        }
+                    }
+                    MomentKind::Corr => {
+                        if *n < 2 {
+                            return Ok(Value::Null);
+                        }
+                        let cxx = *sxx - *sx * *sx / nf;
+                        let cyy = *syy - *sy * *sy / nf;
+                        let denom = (cxx * cyy).max(0.0).sqrt();
+                        if denom == 0.0 || !denom.is_finite() {
+                            return Ok(Value::Null);
+                        }
+                        Ok(float_value((cxy / denom).clamp(-1.0, 1.0)))
+                    }
                 }
             }
             FinAggState::Percentile {
@@ -561,6 +736,25 @@ pub(crate) fn compute_window_generic(
                 )))
             }
         },
+        WindowFunc::Ema => {
+            // Span-based exponential moving average: alpha = 2/(n+1),
+            // seeded with the first non-NULL value and recursively
+            // e[i] = alpha*x[i] + (1-alpha)*e[i-1]. NULL inputs are
+            // skipped (the previous average is carried forward).
+            let alpha = 2.0 / ((def.offset.max(1) as f64) + 1.0);
+            let beta = 1.0 - alpha;
+            let mut ema: Option<f64> = None;
+            for (pos, &row) in sorted.iter().enumerate() {
+                checked(base + pos)?;
+                if let Some(x) = num(&arg_vals[row]) {
+                    ema = Some(match ema {
+                        Some(prev) => alpha * x + beta * prev,
+                        None => x,
+                    });
+                }
+                result[row] = ema.map(Value::Float).unwrap_or(Value::Null);
+            }
+        }
         WindowFunc::Deltas => {
             let mut prev: Option<&Value> = None;
             for (pos, &row) in sorted.iter().enumerate() {
