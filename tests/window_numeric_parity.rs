@@ -63,7 +63,7 @@ fn avg_integer_window_frame_matches_full_precision() {
     assert_eq!(
         got,
         vec![
-            "1.0000000000000000000",
+            "1.00000000000000000000",
             "1.5000000000000000",
             "3.0000000000000000",
         ],
