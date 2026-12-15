@@ -1553,21 +1553,78 @@ pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
     }
 }
 
+/// A parsed `extract(part FROM ts)` field.
+///
+/// Parsing used to happen inside the per-row loop (`extract_part_ns`
+/// lowercased and allocated a `String` for every row of a 1B-row scan).
+/// Callers that evaluate `extract` over a column resolve the part once
+/// per chunk into this enum and then call [`ExtractPart::apply`] per row.
+/// `extract_part_ns` is retained for the scalar/generic paths with the
+/// exact same results and error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtractPart {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+impl ExtractPart {
+    /// Parse a field name. Case-insensitive and whitespace-tolerant,
+    /// matching the legacy `trim().to_ascii_lowercase()` behaviour. The
+    /// success path allocates nothing; the error message is built only
+    /// on the error path.
+    pub(crate) fn parse(part: &str) -> std::result::Result<Self, String> {
+        let p = part.trim();
+        if p.eq_ignore_ascii_case("year") || p.eq_ignore_ascii_case("years") {
+            Ok(ExtractPart::Year)
+        } else if p.eq_ignore_ascii_case("month") || p.eq_ignore_ascii_case("months") {
+            Ok(ExtractPart::Month)
+        } else if p.eq_ignore_ascii_case("day") || p.eq_ignore_ascii_case("days") {
+            Ok(ExtractPart::Day)
+        } else if p.eq_ignore_ascii_case("hour") || p.eq_ignore_ascii_case("hours") {
+            Ok(ExtractPart::Hour)
+        } else if p.eq_ignore_ascii_case("minute") || p.eq_ignore_ascii_case("minutes") {
+            Ok(ExtractPart::Minute)
+        } else if p.eq_ignore_ascii_case("second") || p.eq_ignore_ascii_case("seconds") {
+            Ok(ExtractPart::Second)
+        } else {
+            let other = p.to_ascii_lowercase();
+            Err(format!(
+                "extract part {other:?} (supported: year, month, day, hour, minute, second)"
+            ))
+        }
+    }
+
+    /// The extracted component for `ns` (UTC). Time-of-day parts use
+    /// arithmetic on the within-day remainder, identical to `split_ns`
+    /// because `split_ns` also takes `rem_euclid(NS_PER_DAY)` first;
+    /// calendar parts reuse `split_ns` itself.
+    #[inline]
+    pub(crate) fn apply(self, ns: i64) -> i64 {
+        match self {
+            ExtractPart::Year => split_ns(ns).0,
+            ExtractPart::Month => i64::from(split_ns(ns).1),
+            ExtractPart::Day => i64::from(split_ns(ns).2),
+            ExtractPart::Hour | ExtractPart::Minute | ExtractPart::Second => {
+                let rem = ns.rem_euclid(NS_PER_DAY);
+                match self {
+                    ExtractPart::Hour => rem / (3600 * NS_PER_SECOND),
+                    ExtractPart::Minute => (rem % (3600 * NS_PER_SECOND)) / (60 * NS_PER_SECOND),
+                    ExtractPart::Second => (rem % (60 * NS_PER_SECOND)) / NS_PER_SECOND,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
 /// `extract(part FROM ts)` for year/month/day/hour/minute/second (UTC).
 pub(crate) fn extract_part_ns(part: &str, ns: i64) -> Result<i64> {
-    let part = part.trim().to_ascii_lowercase();
-    let (year, month, day, hour, minute, second, _) = split_ns(ns);
-    match part.as_str() {
-        "year" | "years" => Ok(year),
-        "month" | "months" => Ok(i64::from(month)),
-        "day" | "days" => Ok(i64::from(day)),
-        "hour" | "hours" => Ok(hour),
-        "minute" | "minutes" => Ok(minute),
-        "second" | "seconds" => Ok(second),
-        other => Err(Error::Unsupported(format!(
-            "extract part {other:?} (supported: year, month, day, hour, minute, second)"
-        ))),
-    }
+    let part = ExtractPart::parse(part).map_err(Error::Unsupported)?;
+    Ok(part.apply(ns))
 }
 
 /// Current time as ns since the Unix epoch.
@@ -1879,5 +1936,78 @@ mod tests {
         assert_eq!(Value::Float(10.0).to_text(), Some("10".to_string()));
         assert_eq!(Value::Float(1.5).to_text(), Some("1.5".to_string()));
         assert_eq!(Value::Long(-3).to_text(), Some("-3".to_string()));
+    }
+
+    /// Independent copy of the old per-row implementation (full
+    /// `split_ns` + lowercased string match). The hoisted/arithmetic
+    /// path must agree with it bit-for-bit for every part and timestamp.
+    fn reference_extract(part: &str, ns: i64) -> Option<i64> {
+        let part = part.trim().to_ascii_lowercase();
+        let (year, month, day, hour, minute, second, _) = split_ns(ns);
+        match part.as_str() {
+            "year" | "years" => Some(year),
+            "month" | "months" => Some(i64::from(month)),
+            "day" | "days" => Some(i64::from(day)),
+            "hour" | "hours" => Some(hour),
+            "minute" | "minutes" => Some(minute),
+            "second" | "seconds" => Some(second),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn extract_part_fast_path_matches_reference_across_parts_and_timestamps() {
+        let fields = [
+            "year", "years", " YEAR ", "month", "months", " MoNtH\t", "day", "days", " Day ",
+            "hour", "hours", " HOUR ", "minute", "minutes", "\tMiNuTe", "second", "seconds",
+            " Second ",
+        ];
+        let times: [i64; 14] = [
+            0,
+            1,
+            NS_PER_SECOND - 1,
+            NS_PER_SECOND,
+            59 * NS_PER_SECOND,
+            60 * NS_PER_SECOND,
+            3599 * NS_PER_SECOND,
+            3600 * NS_PER_SECOND,
+            86399 * NS_PER_SECOND,
+            NS_PER_DAY - 1,
+            NS_PER_DAY,
+            -1,
+            -NS_PER_DAY - 1,
+            4_102_444_800_000_000_000, // 2100-03-01
+        ];
+        for field in fields {
+            let parsed = ExtractPart::parse(field).expect("valid field");
+            for &ns in &times {
+                let want = reference_extract(field, ns).expect("reference value");
+                assert_eq!(
+                    parsed.apply(ns),
+                    want,
+                    "field={field:?} ns={ns}: hoisted apply vs reference"
+                );
+                assert_eq!(
+                    extract_part_ns(field, ns).expect("wrapper value"),
+                    want,
+                    "field={field:?} ns={ns}: wrapper vs reference"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_part_invalid_field_keeps_legacy_error_message() {
+        for field in ["fortnight", "  Week ", "HOURS2", "\tfoo"] {
+            let want_other = field.trim().to_ascii_lowercase();
+            let want = format!(
+                "extract part {want_other:?} (supported: year, month, day, hour, minute, second)"
+            );
+            match extract_part_ns(field, 0) {
+                Err(Error::Unsupported(msg)) => assert_eq!(msg, want),
+                other => panic!("expected Unsupported, got {other:?}"),
+            }
+            assert_eq!(ExtractPart::parse(field).unwrap_err(), want);
+        }
     }
 }

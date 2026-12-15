@@ -27,7 +27,7 @@ use crate::types::{
 use super::catalog::SymSnapshot;
 use super::value::{
     date_trunc_ns, decimal_to_i64_round, extract_part_ns, float_to_i64_round, float_to_i64_trunc,
-    parse_timestamp_ns, SqlType, Value,
+    parse_timestamp_ns, ExtractPart, SqlType, Value,
 };
 
 /// Unary operators in the typed expression tree.
@@ -5020,14 +5020,54 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                 }
                 return Ok(Vector::FloatVec(out));
             }
+            // Resolve the field once per chunk, not once per row. The
+            // old per-row `extract_part_ns` lowercased (and allocated)
+            // the field and fully decomposed every timestamp — a
+            // measured ~20 s over a 1B-row `GROUP BY hour` scan.
+            // Keep the exact error timing: an invalid field only errors
+            // when a non-NULL row is actually extracted; an all-NULL
+            // chunk still returns all NULLs, as before.
+            let parsed = ExtractPart::parse(field);
             let mut out = Vec::with_capacity(chunk.len);
+
+            // Typed fast path for the common `extract(... FROM ts)`
+            // where the argument is a plain timestamp column: no
+            // `get_scalar` enum dispatch, no `scalar_to_timestamp`, and
+            // time-of-day parts are pure arithmetic on the ns remainder.
+            if let Vector::TimestampSlice(ts) = &arg {
+                match &parsed {
+                    Ok(part) => {
+                        for &ns in ts.iter() {
+                            if ns == TIMESTAMP_NULL {
+                                out.push(None);
+                            } else {
+                                out.push(Some(part.apply(ns)));
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        if ts.iter().any(|&ns| ns != TIMESTAMP_NULL) {
+                            return Err(Error::Unsupported(msg.clone()));
+                        }
+                        // All NULL: legacy returned one NULL per row.
+                        out.resize(chunk.len, None);
+                    }
+                }
+                return Ok(Vector::LongVec(out));
+            }
+
+            // Generic path (non-column arguments, text timestamps,
+            // constants): identical semantics, no per-row field parse.
             for i in 0..chunk.len {
                 let s = arg.get_scalar(i, chunk.dict);
                 if s.is_null() {
                     out.push(None);
                 } else {
                     let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                    out.push(Some(extract_part_ns(field, ns)?));
+                    match &parsed {
+                        Ok(part) => out.push(Some(part.apply(ns))),
+                        Err(msg) => return Err(Error::Unsupported(msg.clone())),
+                    }
                 }
             }
             Ok(Vector::LongVec(out))
