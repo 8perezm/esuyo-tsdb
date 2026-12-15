@@ -187,18 +187,25 @@ SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
 (2 rows)
 ```
 
-Statements autocommit: there are no real transactions. `BEGIN` /
-`COMMIT` / `ROLLBACK` are accepted and the transaction-status byte is
-tracked, but a write is visible immediately and `ROLLBACK` does not
-undo it (it raises a WARNING notice if the transaction wrote).
-`SAVEPOINT name` / `RELEASE SAVEPOINT name` /
-`ROLLBACK TO [SAVEPOINT] name` are likewise accepted but are no-ops:
-they record nothing and undo nothing (like `ROLLBACK` here), so any
-write applied since the savepoint stays applied. Only the aborted
-state behaves like PostgreSQL: after an error inside a transaction,
-statements are rejected with `25P02` until `ROLLBACK` (or
-`ROLLBACK TO SAVEPOINT`, which clears the aborted state like
-PostgreSQL without undoing writes). See
+Outside an explicit block, statements autocommit. Inside
+`BEGIN` … `COMMIT`, `INSERT` and `COPY FROM` are **staged**: other
+sessions cannot see the rows until `COMMIT`, at which point they
+appear all at once (across day partitions, replicas and Raft);
+`ROLLBACK`, a dropped connection, or a crash before `COMMIT`
+discards them. `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` undo to the
+savepoint correctly (unknown names are error `3B001`), and after an
+error the block is in the PostgreSQL failed state — statements are
+rejected with `25P02` until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`.
+Two limits matter: the block's own session cannot read its staged
+rows back (`SELECT`/`COPY TO` fail with `0A000` while rows are
+staged — never a silently incomplete answer), and `UPDATE`,
+`DELETE`, DDL and `INSERT … SELECT` are refused inside a block
+(`0A000`) because they would apply immediately and could not be
+rolled back; run those in autocommit. A block writes a single
+table. Staged data is bounded by the query memory limit (`53200`
+when exceeded, nothing staged). Full semantics, including what
+autocommit-off drivers experience, are in
+[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md). See also
 [Limits](#limits-and-differences-from-postgresql).
 
 On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
@@ -1245,10 +1252,15 @@ are coalesced server-side). Server-side cursors (`DECLARE`) are
 rejected with `0A000` — use `fetchmany` instead; psycopg cursor objects
 without a name work normally.
 
-Because statements autocommit, prefer `autocommit=True` unless you
-really want psycopg to drive `BEGIN`/`COMMIT`: `commit()` behaves as
-expected, but `rollback()` does not undo writes already applied (the
-documented deviation, verified in the check script).
+With the default `autocommit=False`, psycopg drives a real
+`BEGIN` … `COMMIT`: your `INSERT`/`COPY FROM` batch is invisible to
+everyone else until `commit()`, and `rollback()` genuinely discards
+it. Two things then error loudly (`0A000`) instead of silently
+misbehaving: reading the table back inside the same transaction
+(read-your-own-writes is refused while rows are staged), and
+`UPDATE`/`DELETE`/DDL inside the transaction. Commit (or roll back)
+first, then run those in autocommit. See
+[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
 
 ## Replication (manual leader/replica)
 
@@ -1471,12 +1483,14 @@ each verified against the code/tests on this branch:
 - **One user, no privileges.** `--user` (default `esuyo`) is the only
   accepted name; nothing per-table. Password required unless
   `--auth trust`, which is refused on non-loopback listen addresses.
-- **No real transactions.** Autocommit underneath; `ROLLBACK` does not
-  undo applied writes (a WARNING is sent when the transaction wrote),
-  and a failed transaction rejects statements with `25P02` until
-  `ROLLBACK`. `SAVEPOINT` / `RELEASE SAVEPOINT` /
-  `ROLLBACK TO SAVEPOINT` are accepted no-ops that undo nothing (only
-  the aborted state is cleared, as in PostgreSQL). `BEGIN READ ONLY`
+- **Explicit transactions stage `INSERT`/`COPY FROM` only** (see
+  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): rows are
+  invisible until `COMMIT`, `ROLLBACK`/disconnect/crash discard
+  them, savepoints undo correctly, and a failed block rejects
+  statements with `25P02` until rollback. Inside a block,
+  read-your-own-writes, `UPDATE`, `DELETE`, DDL and
+  `INSERT … SELECT` are refused (`0A000`) rather than applied
+  irreversibly, and one block writes one table. `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce
   read-only.
 - **Unsupported SQL:** `MERGE`, `RIGHT`/`FULL` joins, correlated

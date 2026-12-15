@@ -1243,18 +1243,19 @@ async fn transactions_pinning_and_aborted_state() {
     )
     .await
     .expect("tx insert");
-    let rows = tx
-        .query("SELECT COUNT(*) FROM trades", &[])
-        .await
-        .expect("tx count");
-    assert_eq!(rows[0].get::<_, i64>(0), 3);
+    // Real transactions (docs/design/TRANSACTIONS.md): the block's
+    // own session cannot read its staged rows back — the count query
+    // is refused 0A000 (never a silently incomplete answer), and
+    // that error puts the block in the aborted state.
+    let count_err = tx.query("SELECT COUNT(*) FROM trades", &[]).await;
+    assert!(
+        count_err.is_err(),
+        "in-tx count over staged rows must be refused: {count_err:?}"
+    );
 
     // Error inside the transaction: the following statement is
     // rejected (aborted state). ROLLBACK must reach the pinned
-    // leader and clear that state. (The engine applies writes
-    // immediately with no MVCC undo, so the pre-error insert stays
-    // visible after rollback — the gateway property under test is
-    // pinning + session recovery, not engine rollback semantics.)
+    // leader and clear that state, discarding the staged insert.
     let bad = tx.query("SELECT * FROM no_such_table_xyz", &[]).await;
     assert!(bad.is_err(), "bad query must error");
     let after = tx
@@ -1265,7 +1266,8 @@ async fn transactions_pinning_and_aborted_state() {
         .await;
     assert!(after.is_err(), "aborted tx must reject writes: {after:?}");
     tx.rollback().await.expect("rollback");
-    assert_eq!(gw_count(&client, "SELECT COUNT(*) FROM trades").await, 3);
+    // The staged 500.0 insert was discarded by the rollback.
+    assert_eq!(gw_count(&client, "SELECT COUNT(*) FROM trades").await, 2);
     client
         .execute(
             "INSERT INTO trades VALUES ('2026-12-11 13:00:02', 'S1', 502.0)",
@@ -1273,7 +1275,7 @@ async fn transactions_pinning_and_aborted_state() {
         )
         .await
         .expect("insert after rollback must work (rollback reached pinned leader)");
-    assert_eq!(gw_count(&client, "SELECT COUNT(*) FROM trades").await, 4);
+    assert_eq!(gw_count(&client, "SELECT COUNT(*) FROM trades").await, 3);
 
     // BEGIN READ ONLY: reads work (pinned to one node), writes fail.
     let other = gw_client(addr, "").await;
@@ -1286,7 +1288,7 @@ async fn transactions_pinning_and_aborted_state() {
         .await
         .expect("ro read");
     let ro_count = rows[0].get::<_, i64>(0);
-    assert!(ro_count == 4 || ro_count == 5, "ro count sane: {ro_count}");
+    assert_eq!(ro_count, 3, "ro count");
     other
         .execute(
             "INSERT INTO trades VALUES ('2026-12-11 13:05:00', 'S1', 600.0)",
@@ -1295,8 +1297,9 @@ async fn transactions_pinning_and_aborted_state() {
         .await
         .expect("concurrent insert");
     // NOTE: the engine does not currently enforce read-only
-    // transactions (a write inside BEGIN READ ONLY is applied by
-    // the leader), so no error is asserted here — the gateway
+    // transactions (a write inside BEGIN READ ONLY stages on the
+    // leader like any other block and is discarded by the
+    // ROLLBACK below), so no error is asserted here — the gateway
     // property under test is that the RO transaction stays pinned
     // and the session recovers cleanly on ROLLBACK either way.
     let _ = client
@@ -1307,10 +1310,10 @@ async fn transactions_pinning_and_aborted_state() {
         .await;
     let _ = client.simple_query("ROLLBACK").await.expect("ro rollback");
     // Session recovered either way: the concurrent insert is
-    // visible (601 may or may not have applied depending on which
-    // node the RO tx pinned to — engine enforcement gap above).
+    // visible. The RO-block 601 insert staged (engine enforcement
+    // gap above) and was discarded by the rollback.
     let c = gw_count(&client, "SELECT COUNT(*) FROM trades").await;
-    assert!(c == 5 || c == 6, "post-rollback count sane: {c}");
+    assert_eq!(c, 4, "post-rollback count");
     client
         .execute(
             "INSERT INTO trades VALUES ('2026-12-11 13:06:00', 'S1', 602.0)",

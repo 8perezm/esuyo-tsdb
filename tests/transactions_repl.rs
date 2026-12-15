@@ -1,0 +1,461 @@
+//! Explicit transactions over replication (docs/design/TRANSACTIONS.md
+//! §2): COMMIT publishes through the COPY transaction records, so a
+//! manual WAL replica and a 3-node Raft cluster converge on exactly
+//! the committed rows — and see nothing (and log nothing) before the
+//! commit marker or after a rollback.
+
+#![cfg(feature = "server")]
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio_postgres::{Client, Config, NoTls};
+
+use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig};
+use esuyo_tsdb::repl::net::{start_node, NodeConfig, NodeHandle};
+use esuyo_tsdb::repl::raft::{start_raft_node, FaultControl, RaftConfig, RaftRuntime};
+use esuyo_tsdb::{
+    Engine, EngineOptions, QueryResult, ReplConfig, ReplMode, ReplState, Role, WalSync,
+};
+
+const CREATE_TRADES: &str = "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)";
+
+async fn connect(addr: SocketAddr) -> Client {
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1")
+        .port(addr.port())
+        .user("esuyo")
+        .dbname("esuyo");
+    let (client, connection) = cfg.connect(NoTls).await.expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+async fn exec_ok(client: &Client, sql: &str) {
+    client
+        .simple_query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql} should succeed: {e}"));
+}
+
+fn engine_count(engine: &Engine) -> i64 {
+    match engine.execute("SELECT COUNT(*) FROM trades") {
+        Ok(QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(esuyo_tsdb::Value::Long(n)) => *n,
+            other => panic!("unexpected count value {other:?}"),
+        },
+        other => panic!("unexpected count result {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Manual WAL replication (leader + replica), pg server on the leader.
+// ---------------------------------------------------------------------
+
+fn repl_engine(root: &Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
+    let rcfg = ReplConfig {
+        node_id: node.to_string(),
+        initial_role: Some(role),
+        ack_mode: esuyo_tsdb::AckMode::Local,
+        wal_sync: WalSync::Always,
+        ..Default::default()
+    };
+    let state = ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+    let _ = state.set_role(role);
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(root, opts).expect("engine");
+    (Arc::new(engine), state)
+}
+
+async fn serve(
+    engine: Arc<Engine>,
+    state: Arc<ReplState>,
+    secret: &[u8],
+    follow: Option<String>,
+) -> NodeHandle {
+    start_node(
+        engine,
+        state,
+        NodeConfig {
+            secret: Some(secret.to_vec()),
+            listen_addr: Some("127.0.0.1:0".to_string()),
+            follow_addr: follow,
+        },
+    )
+    .await
+    .expect("node")
+}
+
+fn wait_seq(state: &ReplState, seq: u64, what: &str) {
+    assert!(
+        state.wait_for_seq(seq, Duration::from_secs(20)),
+        "{what} did not reach seq {seq}: {:?}",
+        state.status_rows()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_replica_sees_block_only_at_commit() {
+    let secret = b"tx-repl-secret".to_vec();
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    leader.execute(CREATE_TRADES).expect("create");
+    let leader_node = serve(Arc::clone(&leader), Arc::clone(&lstate), &secret, None).await;
+    let laddr = leader_node.repl_addr().unwrap().to_string();
+
+    let (follower, fstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    assert!(fstate.set_leader_addr(Some(laddr.clone())).is_ok());
+    let _fnode = serve(
+        Arc::clone(&follower),
+        Arc::clone(&fstate),
+        &secret,
+        Some(laddr.clone()),
+    )
+    .await;
+    wait_seq(&fstate, lstate.applied_seq(), "follower (seed)");
+
+    // pgwire server on the leader; the block is driven over pgwire.
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&leader), pg_cfg)
+        .await
+        .expect("pg start");
+    let addr = pg.local_addr();
+    let writer = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.5, 10)",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'BBB', 2.5, 20)",
+    )
+    .await;
+
+    // Nothing landed or logged yet: replica and other sessions see 0.
+    assert_eq!(engine_count(&follower), 0, "replica saw staged rows");
+    assert_eq!(engine_count(&leader), 0, "leader published staged rows");
+    let rows = observer
+        .simple_query("SELECT COUNT(*) FROM trades")
+        .await
+        .expect("observer count");
+    let data_rows = rows
+        .iter()
+        .filter(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_)))
+        .count();
+    assert_eq!(data_rows, 1, "observer count query: {rows:?}");
+
+    let seq_before_commit = lstate.applied_seq();
+    exec_ok(&writer, "COMMIT").await;
+    let seq_after_commit = lstate.applied_seq();
+    assert!(
+        seq_after_commit > seq_before_commit,
+        "COMMIT must land log records ({seq_before_commit} -> {seq_after_commit})"
+    );
+    wait_seq(&fstate, seq_after_commit, "follower (commit)");
+    assert_eq!(engine_count(&leader), 2);
+    assert_eq!(engine_count(&follower), 2, "replica did not converge");
+
+    // A rolled-back block writes no log records at all.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'CCC', 3.5, 30)",
+    )
+    .await;
+    let seq_before_rollback = lstate.applied_seq();
+    exec_ok(&writer, "ROLLBACK").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        lstate.applied_seq(),
+        seq_before_rollback,
+        "ROLLBACK wrote log records"
+    );
+    assert_eq!(engine_count(&follower), 2);
+
+    pg.shutdown().await;
+    leader_node.shutdown();
+}
+
+// ---------------------------------------------------------------------
+// Minimal 3-node Raft cluster (pattern from tests/raft_restart.rs).
+// ---------------------------------------------------------------------
+
+const ELECTION_MIN_MS: u64 = 300;
+const ELECTION_MAX_MS: u64 = 600;
+const HEARTBEAT_MS: u64 = 60;
+const RAFT_SECRET: &[u8] = b"tx-raft-test-secret";
+
+fn free_addr() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let base = 10_000 + (std::process::id() % 200) * 100;
+    for _ in 0..2_000 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = (base + n % 2_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return format!("127.0.0.1:{port}");
+        }
+    }
+    panic!("no free test port from {base}");
+}
+
+fn raft_engine(root: &Path, id: u64) -> (Arc<Engine>, Arc<ReplState>) {
+    let rcfg = ReplConfig {
+        mode: ReplMode::Raft,
+        node_id: id.to_string(),
+        initial_role: Some(Role::Replica),
+        wal_sync: WalSync::Batch,
+        wal_segment_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let state = ReplState::new(root.to_path_buf(), rcfg).expect("raft repl state");
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(root, opts).expect("engine open");
+    (Arc::new(engine), state)
+}
+
+struct RNode {
+    id: u64,
+    _dir: tempfile::TempDir,
+    engine: Option<Arc<Engine>>,
+    state: Option<Arc<ReplState>>,
+    faults: Arc<FaultControl>,
+    raft_addr: String,
+    node_handle: Option<NodeHandle>,
+    runtime: Option<Arc<RaftRuntime>>,
+}
+
+impl RNode {
+    fn eng(&self) -> Arc<Engine> {
+        Arc::clone(self.engine.as_ref().expect("engine present"))
+    }
+    fn st(&self) -> Arc<ReplState> {
+        Arc::clone(self.state.as_ref().expect("state present"))
+    }
+    fn is_leader(&self) -> bool {
+        if let Some(rt) = &self.runtime {
+            let rx = rt.raft_handle().metrics();
+            let m = rx.borrow();
+            return format!("{:?}", m.state) == "Leader" && m.current_leader == Some(self.id);
+        }
+        false
+    }
+}
+
+struct Cluster {
+    nodes: Vec<RNode>,
+    peers: Vec<(u64, String)>,
+}
+
+impl Cluster {
+    async fn start(n: usize) -> Cluster {
+        let mut nodes = Vec::new();
+        let mut peers = Vec::new();
+        for i in 0..n {
+            let id = (i + 1) as u64;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("data");
+            std::fs::create_dir_all(&root).expect("root");
+            let (engine, state) = raft_engine(&root, id);
+            let raft_addr = free_addr();
+            peers.push((id, raft_addr.clone()));
+            nodes.push(RNode {
+                id,
+                _dir: dir,
+                engine: Some(engine),
+                state: Some(state),
+                faults: Arc::new(FaultControl::new()),
+                raft_addr,
+                node_handle: None,
+                runtime: None,
+            });
+        }
+        let mut cluster = Cluster { nodes, peers };
+        for idx in 0..cluster.nodes.len() {
+            cluster.start_runtime(idx).await;
+        }
+        cluster
+    }
+
+    async fn start_runtime(&mut self, idx: usize) {
+        let peers = self.peers.clone();
+        let (id, raft_addr, faults) = {
+            let node = &self.nodes[idx];
+            (node.id, node.raft_addr.clone(), Arc::clone(&node.faults))
+        };
+        let secret = Some(RAFT_SECRET.to_vec());
+        let mut handle = None;
+        let mut last_err = String::new();
+        for _attempt in 0..150 {
+            let node = &self.nodes[idx];
+            let res = start_node(
+                node.eng(),
+                node.st(),
+                NodeConfig {
+                    secret: secret.clone(),
+                    listen_addr: Some(raft_addr.clone()),
+                    follow_addr: None,
+                },
+            )
+            .await;
+            match res {
+                Ok(h) => {
+                    handle = Some(h);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        let handle =
+            handle.unwrap_or_else(|| panic!("repl listener start addr={raft_addr}: {last_err}"));
+        let rcfg = RaftConfig {
+            raft_id: id,
+            peers,
+            dial_overrides: BTreeMap::new(),
+            election_timeout_min_ms: ELECTION_MIN_MS,
+            election_timeout_max_ms: ELECTION_MAX_MS,
+            heartbeat_ms: HEARTBEAT_MS,
+            read_mode: Default::default(),
+            write_timeout_ms: 10_000,
+            secret,
+            faults,
+        };
+        let runtime = start_raft_node(self.nodes[idx].eng(), self.nodes[idx].st(), rcfg)
+            .await
+            .expect("start raft node");
+        let node = &mut self.nodes[idx];
+        node.node_handle = Some(handle);
+        node.runtime = Some(runtime);
+    }
+
+    fn leader_idx(&self) -> Option<usize> {
+        self.nodes.iter().position(|n| n.is_leader())
+    }
+
+    async fn wait_leader(&self, timeout: Duration) -> usize {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(i) = self.leader_idx() {
+                return i;
+            }
+            assert!(std::time::Instant::now() < deadline, "no leader elected");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn stop_all(&mut self) {
+        for node in self.nodes.iter_mut() {
+            if let Some(rt) = node.runtime.take() {
+                rt.shutdown().await;
+            }
+            if let Some(h) = node.node_handle.take() {
+                h.shutdown();
+            }
+        }
+    }
+}
+
+async fn wait_all_counts(cluster: &Cluster, want: i64, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let counts: Vec<i64> = cluster
+            .nodes
+            .iter()
+            .map(|n| engine_count(&n.eng()))
+            .collect();
+        if counts.iter().all(|&c| c == want) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: counts {counts:?}, want all {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_cluster_converges_on_committed_block_only() {
+    let mut cluster = Cluster::start(3).await;
+    let leader_idx = cluster.wait_leader(Duration::from_secs(20)).await;
+    let leader = cluster.nodes[leader_idx].eng();
+
+    leader.execute(CREATE_TRADES).expect("create on leader");
+    let created_seq = cluster.nodes[leader_idx].st().applied_seq();
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), created_seq, "create table");
+    }
+    wait_all_counts(&cluster, 0, "seed").await;
+
+    // pgwire server on the Raft leader's engine.
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&leader), pg_cfg)
+        .await
+        .expect("pg start");
+    let addr = pg.local_addr();
+    let writer = connect(addr).await;
+
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.5, 10)",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'BBB', 2.5, 20)",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 11:00:00', 'CCC', 3.5, 30)",
+    )
+    .await;
+
+    // Staged only: no node sees the rows, nothing proposed yet.
+    wait_all_counts(&cluster, 0, "staged (pre-commit)").await;
+
+    exec_ok(&writer, "COMMIT").await;
+    wait_all_counts(&cluster, 3, "after commit").await;
+
+    // Rollback: still nothing anywhere.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'DDD', 4.5, 40)",
+    )
+    .await;
+    exec_ok(&writer, "ROLLBACK").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_all_counts(&cluster, 3, "after rollback").await;
+
+    pg.shutdown().await;
+    cluster.stop_all().await;
+}

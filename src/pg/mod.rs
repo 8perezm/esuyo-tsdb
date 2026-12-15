@@ -6,8 +6,7 @@
 //! `tokio::task::spawn_blocking` against a shared `Arc<Engine>`.
 //!
 //! Deviations from a real PostgreSQL backend (also in `docs/PROTOCOL.md`):
-//! no TLS, no real transactions (autocommit; `ROLLBACK` does not
-//! undo already-applied writes), timestamps truncated to microseconds on
+//! no TLS, timestamps truncated to microseconds on
 //! the wire (binary format is i64 microseconds since 2000-01-01 UTC),
 //! `CancelRequest` and `statement_timeout` cancel statements
 //! cooperatively: a per-statement [`crate::CancelToken`] is checked by
@@ -796,8 +795,13 @@ static NEXT_SEQUENCE_SESSION: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 struct SessionState {
     /// Unique per-connection sequence session (0 is reserved for embedded
-    /// callers that have no pgwire session).
+    /// callers that have no pgwire session). Also keys the engine's
+    /// explicit-transaction staging buffer for this connection.
     seq_session_id: u64,
+    /// Engine back-reference for the `Drop` rollback below: a
+    /// connection that disappears mid-block must discard its staged
+    /// rows (they were never landed, so this is a pure buffer drop).
+    engine: Option<Arc<Engine>>,
     params: HashMap<String, String>,
     wrote_in_tx: bool,
     copy_in: Option<CopyInState>,
@@ -893,16 +897,26 @@ fn lock_session(state: &std::sync::Mutex<SessionState>) -> std::sync::MutexGuard
     }
 }
 
-fn session_state<C>(client: &C, fallback_user: &str) -> Arc<std::sync::Mutex<SessionState>>
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        // Connection teardown inside an explicit transaction block
+        // discards everything staged (TRANSACTIONS.md): the rows
+        // were never landed, so nothing else is owed.
+        if let Some(engine) = &self.engine {
+            engine.explicit_tx_rollback(self.seq_session_id);
+        }
+    }
+}
+
+fn session_state<C>(client: &C, engine: &Arc<Engine>) -> Arc<std::sync::Mutex<SessionState>>
 where
     C: ClientInfo,
 {
-    let _ = fallback_user;
     client.session_extensions().get_or_insert_with(|| {
-        std::sync::Mutex::new(SessionState {
-            seq_session_id: NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed),
-            ..SessionState::default()
-        })
+        let mut state = SessionState::default();
+        state.seq_session_id = NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed);
+        state.engine = Some(Arc::clone(engine));
+        std::sync::Mutex::new(state)
     })
 }
 
@@ -915,10 +929,9 @@ enum SessionCmd {
     Begin,
     Commit,
     Rollback,
-    /// `SAVEPOINT <name>` (accepted no-op: transactions are fake,
-    /// see the module docs; only the transaction-block requirement
-    /// is enforced).
-    Savepoint,
+    /// `SAVEPOINT <name>`: snapshots the session's staged buffer in
+    /// the engine (docs/design/TRANSACTIONS.md).
+    Savepoint(String),
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
     DiscardAll,
@@ -988,6 +1001,32 @@ fn next_token(s: &str) -> (String, &str) {
         }
     }
     (trimmed[..end].to_string(), &trimmed[end..])
+}
+
+/// A savepoint name token: a plain identifier, or a double-quoted
+/// identifier (case preserved; the engine normalises folding).
+fn savepoint_name_token(s: &str) -> String {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.clone().next() == Some('"') {
+                    chars.next();
+                    out.push('"');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        format!("\"{out}\"")
+    } else {
+        let (name, _) = next_token(t);
+        name.trim_end_matches(';').to_string()
+    }
 }
 
 fn unquote_value(raw: &str) -> String {
@@ -1102,15 +1141,12 @@ fn classify(sql: &str) -> SessionCmd {
                 if w3 == "SAVEPOINT" {
                     r = after3.trim_start();
                 }
-                let (name, _) = next_token(r);
-                SessionCmd::RollbackToSavepoint(
-                    name.trim_matches('"').trim_end_matches(';').to_string(),
-                )
+                SessionCmd::RollbackToSavepoint(savepoint_name_token(r))
             } else {
                 SessionCmd::Rollback
             }
         }
-        "SAVEPOINT" => SessionCmd::Savepoint,
+        "SAVEPOINT" => SessionCmd::Savepoint(savepoint_name_token(rest)),
         "RELEASE" => {
             // `RELEASE [SAVEPOINT] <name>`
             let mut r = rest.trim_start();
@@ -1118,8 +1154,7 @@ fn classify(sql: &str) -> SessionCmd {
             if w2 == "SAVEPOINT" {
                 r = after.trim_start();
             }
-            let (name, _) = next_token(r);
-            SessionCmd::ReleaseSavepoint(name.trim_matches('"').trim_end_matches(';').to_string())
+            SessionCmd::ReleaseSavepoint(savepoint_name_token(r))
         }
         "DISCARD" => {
             let (w2, _) = first_word(rest.trim_start());
@@ -1326,6 +1361,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::SchemaChanged(_) => "40001",
         EngineError::LogGap(_) => "55000",
         EngineError::ResultTooLarge(_) => "53200",
+        EngineError::InvalidSavepoint(_) => "3B001",
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
@@ -2409,7 +2445,7 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::Begin
             | SessionCmd::Commit
             | SessionCmd::Rollback
-            | SessionCmd::Savepoint
+            | SessionCmd::Savepoint(_)
             | SessionCmd::ReleaseSavepoint(_)
             | SessionCmd::RollbackToSavepoint(_)
             | SessionCmd::DiscardAll
@@ -3344,7 +3380,7 @@ where
         SessionCmd::Set(_) => Some(crate::ops::StatementKind::Set),
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
-        SessionCmd::Begin | SessionCmd::Savepoint => Some(crate::ops::StatementKind::Begin),
+        SessionCmd::Begin | SessionCmd::Savepoint(_) => Some(crate::ops::StatementKind::Begin),
         SessionCmd::Commit | SessionCmd::ReleaseSavepoint(_) => {
             Some(crate::ops::StatementKind::Commit)
         }
@@ -3464,7 +3500,7 @@ where
     }
     let cmd = classify(sql);
     let tx_status = client.transaction_status();
-    let session = session_state(client, &inner.config.user);
+    let session = session_state(client, &inner.engine);
 
     if tx_status == TransactionStatus::Error
         && !matches!(
@@ -3564,72 +3600,139 @@ where
                     "there is already a transaction in progress",
                 )
                 .await;
+            } else {
+                // Open the engine-side staging buffer for this
+                // session (TRANSACTIONS.md). Writes now stage
+                // invisibly until COMMIT.
+                let sid = lock_session(&session).seq_session_id;
+                inner.engine.explicit_tx_begin(sid);
             }
             return Response::TransactionStart(Tag::new("BEGIN"));
         }
         SessionCmd::Commit => {
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Idle {
+                send_notice(client, "25001", "there is no transaction in progress").await;
+                lock_session(&session).wrote_in_tx = false;
+                return Response::TransactionEnd(Tag::new("COMMIT"));
+            }
+            // Publish the whole staged buffer atomically through
+            // the atomic-COPY substrate (one durable commit
+            // marker). Runs on the blocking pool like any engine
+            // write; cancellable until the marker lands.
+            let timeout_ms = resolve_statement_timeout(inner, &session);
+            let arming = arm_query_cancel(client, timeout_ms).await;
+            let tok = arming.token.clone();
+            let engine = inner.engine.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                engine.explicit_tx_commit(sid, Some(tok.as_ref()))
+            })
+            .await;
+            arming.abort();
             lock_session(&session).wrote_in_tx = false;
-            return Response::TransactionEnd(Tag::new("COMMIT"));
+            return match outcome {
+                Ok(Ok(_rows)) => Response::TransactionEnd(Tag::new("COMMIT")),
+                Ok(Err(e)) => {
+                    // The block has ended with nothing published
+                    // (or, post-marker, recovery owns roll-forward);
+                    // put the wire state in the aborted state so the
+                    // client ends the block with ROLLBACK, as in
+                    // PostgreSQL.
+                    if client.transaction_status() == TransactionStatus::Transaction {
+                        client.set_transaction_status(TransactionStatus::Error);
+                    }
+                    Response::Error(Box::new(map_engine_error(&e)))
+                }
+                Err(_) => Response::Error(Box::new(err_info(
+                    "XX000",
+                    "internal error during COMMIT".to_string(),
+                ))),
+            };
         }
         SessionCmd::Rollback => {
-            let wrote = {
-                let mut guard = lock_session(&session);
-                let w = guard.wrote_in_tx;
-                guard.wrote_in_tx = false;
-                w
-            };
-            if wrote {
-                send_notice(
-                    client,
-                    "25P02",
-                    "ROLLBACK has no effect in esuyo-tsdb: writes were already applied (transactions are not enforced)",
-                )
-                .await;
+            // Discard every staged row. Nothing was ever landed,
+            // so this cannot fail and needs no log record.
+            let sid = lock_session(&session).seq_session_id;
+            inner.engine.explicit_tx_rollback(sid);
+            lock_session(&session).wrote_in_tx = false;
+            if tx_status == TransactionStatus::Idle {
+                send_notice(client, "25001", "there is no transaction in progress").await;
             }
             return Response::TransactionEnd(Tag::new("ROLLBACK"));
         }
-        // Savepoints are accepted no-ops (transactions are fake:
-        // writes cannot be undone to a savepoint any more than to
-        // the transaction start), but the transaction-block
-        // requirement and ROLLBACK TO's aborted-state recovery
-        // behave as in PostgreSQL, so pgjdbc's savepoint cycle
-        // (setSavepoint / rollback(sp) / releaseSavepoint) works.
-        SessionCmd::Savepoint => {
+        // Savepoints snapshot the staged buffer's row lengths in the
+        // engine (TRANSACTIONS.md); ROLLBACK TO truncates back to
+        // the snapshot, RELEASE forgets it. Unknown names are
+        // SQLSTATE 3B001, as in PostgreSQL.
+        SessionCmd::Savepoint(name) => {
             if tx_status == TransactionStatus::Idle {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            return Response::Execution(Tag::new("SAVEPOINT"));
+            let sid = lock_session(&session).seq_session_id;
+            return match inner.engine.explicit_tx_savepoint(sid, &name) {
+                Ok(()) => Response::Execution(Tag::new("SAVEPOINT")),
+                Err(e) => Response::Error(Box::new(map_engine_error(&e))),
+            };
         }
-        SessionCmd::ReleaseSavepoint(_) => {
+        SessionCmd::ReleaseSavepoint(name) => {
             if tx_status == TransactionStatus::Idle {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "RELEASE SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            return Response::Execution(Tag::new("RELEASE"));
+            let sid = lock_session(&session).seq_session_id;
+            return match inner.engine.explicit_tx_release_savepoint(sid, &name) {
+                Ok(()) => Response::Execution(Tag::new("RELEASE")),
+                Err(e) => Response::Error(Box::new(map_engine_error(&e))),
+            };
         }
-        SessionCmd::RollbackToSavepoint(_) => {
+        SessionCmd::RollbackToSavepoint(name) => {
             if tx_status == TransactionStatus::Idle {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "ROLLBACK TO SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            if tx_status == TransactionStatus::Error {
-                // As in PostgreSQL, rolling back to a savepoint
-                // clears the aborted state (back to in-transaction).
-                // (The wrapper-level pre-clear normally handles the
-                // wire status; this keeps mid-loop pieces correct.)
-                client.set_transaction_status(TransactionStatus::Transaction);
-                return Response::TransactionStart(Tag::new("ROLLBACK"));
-            }
-            return Response::Execution(Tag::new("ROLLBACK"));
+            let was_error = tx_status == TransactionStatus::Error;
+            let sid = lock_session(&session).seq_session_id;
+            return match inner.engine.explicit_tx_rollback_to_savepoint(sid, &name) {
+                Ok(()) => {
+                    if was_error {
+                        // As in PostgreSQL, rolling back to a
+                        // savepoint clears the aborted state (back
+                        // to in-transaction). (The wrapper-level
+                        // pre-clear normally handles the wire
+                        // status; this keeps mid-loop pieces correct.)
+                        client.set_transaction_status(TransactionStatus::Transaction);
+                        Response::TransactionStart(Tag::new("ROLLBACK"))
+                    } else {
+                        Response::Execution(Tag::new("ROLLBACK"))
+                    }
+                }
+                Err(e) => Response::Error(Box::new(map_engine_error(&e))),
+            };
         }
         SessionCmd::DiscardAll => {
+            // DISCARD ALL cannot run inside a transaction block:
+            // silently dropping the staged buffer under a live
+            // 'Transaction' wire status would turn later writes
+            // back into autocommit appends. Refuse, as PostgreSQL
+            // does, instead.
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Transaction
+                || inner.engine.explicit_tx_is_active(sid)
+            {
+                return Response::Error(Box::new(err_info(
+                    "25001",
+                    "DISCARD ALL cannot run inside a transaction block; \
+                     COMMIT or ROLLBACK first"
+                        .to_string(),
+                )));
+            }
             {
                 let mut guard = lock_session(&session);
                 guard.params.clear();
@@ -3690,18 +3793,26 @@ where
     // materialise, parse/plan errors, and in-memory tables fall through
     // to the unchanged engine path below, so results and errors stay
     // byte-identical and small-query latency keeps its existing route.
-    if let Some(resp) = try_stream_select_response(
-        inner,
-        client,
-        &session,
-        sql,
-        params.as_ref(),
-        result_format,
-        started,
-    )
-    .await
-    {
-        return resp;
+    // While this session holds staged rows, never stream: the
+    // streaming scanner reads committed state only and would
+    // silently omit the pending rows. Falling through to the engine
+    // path makes SELECT refuse with the read-your-own-writes error
+    // and INSERT stage, both correctly (TRANSACTIONS.md).
+    let tx_sid = lock_session(&session).seq_session_id;
+    if !inner.engine.explicit_tx_buffer_nonempty(tx_sid) {
+        if let Some(resp) = try_stream_select_response(
+            inner,
+            client,
+            &session,
+            sql,
+            params.as_ref(),
+            result_format,
+            started,
+        )
+        .await
+        {
+            return resp;
+        }
     }
 
     // Engine execution under a per-statement cancellation token: a
@@ -3862,6 +3973,34 @@ fn start_copy_in(
     );
     let ncols = target_defs.len();
     let format_code = spec.format.wire_code();
+    // Inside an explicit transaction block the COPY stages into the
+    // session buffer and publishes at COMMIT (TRANSACTIONS.md);
+    // a second table in the same block is refused before
+    // CopyInResponse, never partially applied.
+    let mut spec = spec;
+    let sid = lock_session(session).seq_session_id;
+    let stage_session = if inner.engine.explicit_tx_is_active(sid) {
+        if let Some(existing) = inner.engine.explicit_tx_table(sid) {
+            if existing != handle.name() {
+                return Response::Error(Box::new(err_info(
+                    "0A000",
+                    format!(
+                        "explicit transaction blocks currently stage writes \
+                         for a single table ({existing:?}); refusing COPY \
+                         into {:?} — COMMIT or ROLLBACK first, then retry \
+                         (see docs/design/TRANSACTIONS.md)",
+                        handle.name()
+                    ),
+                )));
+            }
+        }
+        // Canonical catalog name, so the staged merge matches the
+        // name INSERT staging recorded regardless of COPY spelling.
+        spec.table = handle.name().to_string();
+        Some(sid)
+    } else {
+        None
+    };
     let state = match CopyInState::new(
         inner.engine.clone(),
         spec,
@@ -3870,6 +4009,7 @@ fn start_copy_in(
         builder,
         inner.config.copy_chunk_rows,
         cancel_token,
+        stage_session,
     ) {
         Ok(s) => s,
         Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
@@ -4084,7 +4224,22 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let engine = inner.engine.clone();
-    let session = session_state(client, &inner.config.user);
+    let session = session_state(client, &inner.engine);
+    // COPY TO (including SUBSCRIBE) reads committed state only:
+    // while this session holds staged rows it must fail loudly
+    // rather than omit them (TRANSACTIONS.md). Other sessions'
+    // subscriptions are unaffected — they only ever see commits.
+    {
+        let sid = lock_session(&session).seq_session_id;
+        if inner.engine.explicit_tx_buffer_nonempty(sid) {
+            return Response::Error(Box::new(err_info(
+                "0A000",
+                crate::sql::explicit_tx::read_own_writes_message(
+                    inner.engine.explicit_tx_table(sid).as_deref(),
+                ),
+            )));
+        }
+    }
     let timeout_ms = resolve_statement_timeout(inner, &session);
     let arming = arm_query_cancel(client, timeout_ms).await;
 
@@ -4313,7 +4468,7 @@ impl CopyHandler for EsuyoCopyHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         let state = lock_session(&session).copy_in.take();
         let Some(mut state) = state else {
             return Err(PgWireError::UserError(Box::new(err_info(
@@ -4355,7 +4510,7 @@ impl CopyHandler for EsuyoCopyHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         let state = lock_session(&session).copy_in.take();
         let Some(mut state) = state else {
             return Err(PgWireError::UserError(Box::new(err_info(
@@ -4412,7 +4567,17 @@ impl CopyHandler for EsuyoCopyHandler {
             }
         }
         match error {
-            Some(info) => Err(PgWireError::UserError(Box::new(info))),
+            Some(info) => {
+                // A failed COPY inside a transaction block puts the
+                // block in the aborted state (25P02 until ROLLBACK
+                // or ROLLBACK TO a savepoint), as in PostgreSQL.
+                // Its staged rows were discarded; rows staged by
+                // earlier statements remain for ROLLBACK TO.
+                if client.transaction_status() == TransactionStatus::Transaction {
+                    client.set_transaction_status(TransactionStatus::Error);
+                }
+                Err(PgWireError::UserError(Box::new(info)))
+            }
             None => {
                 let tag = Tag::new("COPY").with_rows(committed as usize);
                 client
@@ -4433,7 +4598,7 @@ impl CopyHandler for EsuyoCopyHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         let copy_duration = lock_session(&session)
             .copy_started_at
             .take()
@@ -4501,7 +4666,7 @@ impl SimpleQueryHandler for Backend {
         // executes (if a client interleaved them) flush first.
         flush_deferred(&self.inner, client).await?;
         {
-            let session = session_state(client, &self.inner.config.user);
+            let session = session_state(client, &self.inner.engine);
             let mut g = lock_session(&session);
             g.skip_until_sync = false;
             g.deferred_binds_credit = 0;
@@ -4666,7 +4831,7 @@ where
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
-    let session = session_state(client, &inner.config.user);
+    let session = session_state(client, &inner.engine);
     let (deferred, binds, next_seq) = {
         let mut g = lock_session(&session);
         (
@@ -4714,8 +4879,14 @@ where
 
     // Pre-validate coalescing eligibility; anything unexpected falls
     // back to plain per-set execution (identical wire behaviour).
-    let coalesce = crate::sql::exec::parse_fast_insert(&d.sql)
-        .is_some_and(|p| d.sets.iter().all(|s| s.len() == p.param_count));
+    // Inside an explicit transaction block the coalesced path is
+    // forbidden: it writes directly and would bypass session
+    // staging (rows visible before COMMIT, immune to ROLLBACK).
+    // The sequential fallback runs each set through the normal
+    // engine path, which stages it (TRANSACTIONS.md).
+    let coalesce = !inner.engine.explicit_tx_is_active(seq_session_id)
+        && crate::sql::exec::parse_fast_insert(&d.sql)
+            .is_some_and(|p| d.sets.iter().all(|s| s.len() == p.param_count));
 
     #[allow(clippy::large_enum_variant)]
     enum Outcome {
@@ -5064,7 +5235,7 @@ impl ExtendedQueryHandler for Backend {
             "Parse name={:?} sql={:?} oids={:?}",
             message.name, message.query, message.type_oids
         ));
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         // Pipeline aborted by an earlier error: remaining messages
         // until Sync are consumed silently (PostgreSQL pipeline
         // semantics), Parse included — its statement is not stored
@@ -5150,7 +5321,7 @@ impl ExtendedQueryHandler for Backend {
             .portal_name
             .as_deref()
             .unwrap_or(pgwire::api::DEFAULT_NAME);
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         let skip = lock_session(&session).skip_until_sync;
         let tx_error = client.transaction_status() == TransactionStatus::Error;
 
@@ -5242,7 +5413,7 @@ impl ExtendedQueryHandler for Backend {
             "Execute name={:?} max_rows={}",
             message.name, message.max_rows
         ));
-        let session = session_state(client, &self.inner.config.user);
+        let session = session_state(client, &self.inner.engine);
         if lock_session(&session).skip_until_sync {
             return Ok(());
         }
@@ -5394,7 +5565,7 @@ impl ExtendedQueryHandler for Backend {
         // remaining messages until Sync are consumed silently
         // (PostgreSQL pipeline semantics), Describe included.
         {
-            let session = session_state(client, &self.inner.config.user);
+            let session = session_state(client, &self.inner.engine);
             if lock_session(&session).skip_until_sync {
                 return Ok(());
             }
@@ -5407,7 +5578,7 @@ impl ExtendedQueryHandler for Backend {
         // `flush_deferred` interleaves it in wire order. Every
         // other Describe flushes first, exactly as before.
         if message.target_type == b'P' && is_unnamed_portal(message.name.as_deref()) {
-            let session = session_state(client, &self.inner.config.user);
+            let session = session_state(client, &self.inner.engine);
             let defer = {
                 let g = lock_session(&session);
                 !g.skip_until_sync
@@ -5467,7 +5638,7 @@ impl ExtendedQueryHandler for Backend {
         cancel_cycle_end(client);
         flush_result?;
         {
-            let session = session_state(client, &self.inner.config.user);
+            let session = session_state(client, &self.inner.engine);
             let mut g = lock_session(&session);
             g.skip_until_sync = false;
             g.deferred_binds_credit = 0;
@@ -6237,7 +6408,10 @@ mod tests {
             classify("ROLLBACK TO s"),
             SessionCmd::RollbackToSavepoint("s".to_string())
         );
-        assert_eq!(classify("SAVEPOINT s1"), SessionCmd::Savepoint);
+        assert_eq!(
+            classify("SAVEPOINT s1"),
+            SessionCmd::Savepoint("s1".to_string())
+        );
         assert_eq!(
             classify("RELEASE SAVEPOINT s1"),
             SessionCmd::ReleaseSavepoint("s1".to_string())
@@ -6713,13 +6887,13 @@ mod tests {
             ..PgConfig::default()
         };
         let backend = Backend {
-            inner: ServerInner::new(engine, cfg).expect("server inner"),
+            inner: ServerInner::new(Arc::clone(&engine), cfg).expect("server inner"),
         };
         let mut client = FailingClient::new();
         // One good row pending in the deferred batch; its flush
         // will execute it against the engine, then fail to deliver
         // the BindComplete (FailingClient sink).
-        let session = session_state(&client, "esuyo");
+        let session = session_state(&client, &engine);
         {
             let mut g = lock_session(&session);
             g.deferred = Some(DeferredExecutes {

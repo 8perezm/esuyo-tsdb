@@ -543,8 +543,10 @@ async fn streamed_select_respects_session_and_transaction_gates() {
     assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
     let _ = raw.simple_query("ROLLBACK").await;
 
-    // (2) Rows written in the open transaction are visible to the
-    // streamed SELECT, exactly as in the materialised path.
+    // (2) Rows staged in the open transaction are NOT readable by
+    // the block's own session (read-your-own-writes refused,
+    // docs/design/TRANSACTIONS.md): streamed and materialised arms
+    // both fail 0A000 rather than one silently omitting the row.
     let _ = raw.simple_query("BEGIN").await;
     let ins = raw
         .simple_query(
@@ -555,12 +557,29 @@ async fn streamed_select_respects_session_and_transaction_gates() {
     let streamed = raw
         .simple_query("SELECT qty, pad FROM s_gate WHERE pad = 'tx-marker-xyz'")
         .await;
+    assert_eq!(
+        error_code(&streamed).as_deref(),
+        Some("0A000"),
+        "{streamed:?}"
+    );
+    // The refusal failed the block; ROLLBACK discards the staged row
+    // and the marker is then absent in both arms.
+    let _ = raw.simple_query("ROLLBACK").await;
+    let streamed = raw
+        .simple_query("SELECT qty, pad FROM s_gate WHERE pad = 'tx-marker-xyz'")
+        .await;
     let materialized = raw
         .simple_query("SELECT * FROM (SELECT qty, pad FROM s_gate WHERE pad = 'tx-marker-xyz') x")
         .await;
     assert_eq!(data_rows(&streamed), data_rows(&materialized));
-    assert_eq!(data_rows(&streamed).len(), 1, "staged row not visible");
-    let _ = raw.simple_query("COMMIT").await;
+    assert_eq!(data_rows(&streamed).len(), 0, "rolled-back row visible");
+    // And the row commits normally in autocommit for part (3).
+    let ins = raw
+        .simple_query(
+            "INSERT INTO s_gate VALUES ('2026-12-14 10:00:00', 'TX', 7.0, 777, 'tx-marker-xyz')",
+        )
+        .await;
+    assert!(error_code(&ins).is_none(), "{ins:?}");
 
     // (3) CommandComplete tag is byte-identical: SELECT with no row
     // count, for both arms (the stream never fabricates a count).

@@ -3001,7 +3001,7 @@ fn gather_column(
     }
 }
 
-fn extend_column_data(dst: &mut ColumnData, src: &ColumnData) {
+pub(crate) fn extend_column_data(dst: &mut ColumnData, src: &ColumnData) {
     match (dst, src) {
         (ColumnData::Bool(d), ColumnData::Bool(s)) => d.extend_from_slice(s),
         (ColumnData::Short(d), ColumnData::Short(s)) => d.extend_from_slice(s),
@@ -7361,7 +7361,7 @@ fn column_len(col: &ColumnData) -> usize {
     }
 }
 
-fn truncate_column(col: &mut ColumnData, len: usize) {
+pub(crate) fn truncate_column(col: &mut ColumnData, len: usize) {
     match col {
         ColumnData::Bool(v) => v.truncate(len),
         ColumnData::Short(v) => v.truncate(len),
@@ -9510,6 +9510,20 @@ impl CopyTxState {
     }
 }
 
+/// One INSERT statement's materialised output, before anything is
+/// appended: typed per-date partitions plus the RETURNING capture.
+/// The autocommit path appends it immediately
+/// ([`append_partitioned`]); an explicit transaction block stages
+/// it in memory instead (design `TRANSACTIONS.md`).
+pub(crate) struct BuiltInsert {
+    pub(crate) handle: Arc<TableHandle>,
+    pub(crate) schema: Vec<ColumnDef>,
+    pub(crate) partitions: Vec<(Date, Vec<ColumnData>)>,
+    pub(crate) total: u64,
+    pub(crate) capture_returning: bool,
+    pub(crate) returning_cols: Vec<ColumnData>,
+}
+
 fn execute_insert<'a>(
     engine: &crate::Engine,
     insert: &'a InsertPlan,
@@ -9517,6 +9531,39 @@ fn execute_insert<'a>(
     now_ns: i64,
     stats: &mut ExecStats,
 ) -> Result<QueryResult> {
+    let built = build_insert_partitions(engine, insert, dict, now_ns, stats, false)?;
+    let total = built.total;
+    let capture_returning = built.capture_returning;
+    append_partitioned(
+        engine,
+        &built.handle,
+        built.partitions,
+        stats.cancel_token(),
+    )?;
+    if capture_returning {
+        return Ok(QueryResult::Rows(returning_result(
+            engine,
+            &built.schema,
+            &insert.returning,
+            &built.returning_cols,
+            total as usize,
+            now_ns,
+        )?));
+    }
+    Ok(QueryResult::Command {
+        tag: "INSERT".to_string(),
+        rows_affected: total,
+    })
+}
+
+pub(crate) fn build_insert_partitions(
+    engine: &crate::Engine,
+    insert: &InsertPlan,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+    staged: bool,
+) -> Result<BuiltInsert> {
     let handle = engine.lookup_table(&insert.table)?;
     let schema = handle.schema().to_vec();
     // Refuse ingest into a serial table in Raft mode (including tables
@@ -9578,6 +9625,19 @@ fn execute_insert<'a>(
             }
         }
         InsertSource::Query(select) => {
+            if staged {
+                // The SELECT would read committed state only and
+                // silently omit this block's staged rows when the
+                // source is the staged table — refuse instead
+                // (TRANSACTIONS.md: never a silent omission).
+                return Err(Error::Unsupported(
+                    "INSERT ... SELECT is not supported inside an explicit \
+                     transaction block; run it in autocommit mode, or use \
+                     INSERT ... VALUES / COPY FROM inside the block \
+                     (see docs/design/TRANSACTIONS.md)"
+                        .to_string(),
+                ));
+            }
             // Full SELECT first so INSERT INTO t SELECT ... FROM t reads
             // a consistent snapshot. The SELECT runs under the same
             // token; the append below is the point of no return.
@@ -9604,20 +9664,23 @@ fn execute_insert<'a>(
         Vec::new()
     };
     let partitions = builder.take_partitions();
-    append_partitioned(engine, &handle, partitions, stats.cancel_token())?;
-    if capture_returning {
-        return Ok(QueryResult::Rows(returning_result(
-            engine,
-            &schema,
-            &insert.returning,
-            &returning_cols,
-            total as usize,
-            now_ns,
-        )?));
+    if staged && capture_returning {
+        // The rows will not be appended (hence not interned) until
+        // COMMIT, but RETURNING must resolve their symbols now.
+        // Interning is append-only and harmless if the block later
+        // rolls back (the ids simply stay unused, as with a failed
+        // autocommit INSERT that got partway through apply).
+        for (def, col) in schema.iter().zip(returning_cols.iter()) {
+            let _ = intern_successor_symbols(engine, def, col)?;
+        }
     }
-    Ok(QueryResult::Command {
-        tag: "INSERT".to_string(),
-        rows_affected: total,
+    Ok(BuiltInsert {
+        handle,
+        schema,
+        partitions,
+        total,
+        capture_returning,
+        returning_cols,
     })
 }
 
@@ -9628,7 +9691,7 @@ fn execute_insert<'a>(
 /// before the commit marker). Column types come from the planned
 /// expressions, so the pgwire `RowDescription` is correct on both
 /// simple and extended protocols.
-fn returning_result(
+pub(crate) fn returning_result(
     engine: &crate::Engine,
     schema: &[ColumnDef],
     returning: &[ProjectionItem],
