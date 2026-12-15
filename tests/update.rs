@@ -308,7 +308,7 @@ fn sealed_clustered_update_and_query_shapes() {
             &e,
             "SELECT ts, SUM(px) FROM c WHERE ts < '2026-12-12' SAMPLE BY 1h ORDER BY ts"
         ),
-        vec![vec!["2026-12-11 10:00:00.000000", "60"]]
+        vec![vec!["2026-12-11 10:00:00", "60"]]
     );
     assert_eq!(
         text_of(

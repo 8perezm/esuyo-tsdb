@@ -101,11 +101,11 @@ fn timestamp_plus_integer_is_refused_not_silently_ignored() {
     // TIMESTAMP +/- interval must keep working (fixed 86400-second day).
     assert_eq!(
         one(&e, "SELECT ts + interval '1 day' FROM t WHERE id = 1"),
-        "2024-01-11 06:30:00.000000"
+        "2024-01-11 06:30:00"
     );
     assert_eq!(
         one(&e, "SELECT ts - interval '1 hour' FROM t WHERE id = 1"),
-        "2024-01-10 05:30:00.000000"
+        "2024-01-10 05:30:00"
     );
 }
 
@@ -137,7 +137,7 @@ fn cast_to_date_truncates_time_and_reports_date_type() {
     // DATE -> TIMESTAMP restores midnight, not the original time-of-day.
     assert_eq!(
         one(&e, "SELECT (ts::date)::timestamp FROM t WHERE id = 1"),
-        "2024-01-10 00:00:00.000000"
+        "2024-01-10 00:00:00"
     );
 }
 
@@ -222,15 +222,12 @@ fn date_trunc_extract_and_casts_both_ways() {
     );
     assert_eq!(
         one(&e, "SELECT date_trunc('day', ts::date) FROM t WHERE id = 1"),
-        "2024-01-10 00:00:00.000000"
+        "2024-01-10 00:00:00"
     );
     for (sql, want) in [
         ("SELECT '2024-01-01'::date", "2024-01-01"),
         ("SELECT DATE '2024-01-01'::text", "2024-01-01"),
-        (
-            "SELECT DATE '2024-01-01'::timestamp",
-            "2024-01-01 00:00:00.000000",
-        ),
+        ("SELECT DATE '2024-01-01'::timestamp", "2024-01-01 00:00:00"),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
     }

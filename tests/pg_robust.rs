@@ -110,7 +110,7 @@ async fn assert_alive(addr: SocketAddr) {
         .await
         .expect("query did not time out")
         .expect("server still serves after hostile input");
-    assert_eq!(rows[0].get::<_, i64>(0), 1);
+    assert_eq!(rows[0].get::<_, i32>(0), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -805,7 +805,7 @@ async fn thousands_of_prepared_statements_per_session() {
     }
     // The session is still healthy after accumulating many statements.
     let rows = client.query("SELECT 4242", &[]).await.expect("query");
-    assert_eq!(rows[0].get::<_, i64>(0), 4242);
+    assert_eq!(rows[0].get::<_, i32>(0), 4242);
     drop(client);
     assert_alive(addr).await;
     handle.shutdown().await;
@@ -886,7 +886,7 @@ async fn malformed_auth_response_is_rejected_cleanly() {
 
     let client = connect_ok(addr, "esuyo", Some("s3cret")).await;
     let rows = client.query("SELECT 7", &[]).await.expect("legit client");
-    assert_eq!(rows[0].get::<_, i64>(0), 7);
+    assert_eq!(rows[0].get::<_, i32>(0), 7);
     drop(client);
 
     assert!(
@@ -918,7 +918,7 @@ async fn hostile_session_does_not_affect_other_sessions() {
             .query(&sql, &[])
             .await
             .expect("healthy session unaffected");
-        assert_eq!(rows[0].get::<_, i64>(0), i as i64);
+        assert_eq!(rows[0].get::<_, i32>(0), i);
     }
     bad.await.expect("bad session task");
     drop(good);

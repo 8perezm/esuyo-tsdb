@@ -525,32 +525,6 @@ impl SecondaryIndex {
         }
     }
 
-    /// Whether every current partition of `handle`'s table has a
-    /// built index (EXPLAIN readiness). An empty table is ready.
-    pub(crate) fn is_ready(&self, handle: &TableHandle) -> bool {
-        if !self
-            .building
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_empty()
-        {
-            return false;
-        }
-        // Snapshot both sets without nesting locks (lock order
-        // elsewhere is cache -> ready; never invert it).
-        let ready: HashSet<Date> = self.ready.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let cached: HashSet<Date> = self
-            .cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .copied()
-            .collect();
-        dates_of(handle)
-            .iter()
-            .all(|d| ready.contains(d) || cached.contains(d))
-    }
-
     /// Fingerprint base of `source` under `handle`, or `None` when
     /// the source kind cannot be fingerprinted (empty pseudo-row).
     fn fingerprint(handle: &TableHandle, source: &PartitionSource<'_>) -> Option<FpBase> {
@@ -1751,14 +1725,46 @@ fn def_positions(
     Some(positions)
 }
 
-/// Index-driven candidate positions for one partition source, or
-/// `None` when no registered index can bound the conjuncts (or
-/// every usable index fails the ≤10% selectivity gate) — the
-/// caller then falls back to the ordinary selections. Single-column
-/// SYMBOL indexes are skipped here: the grouped-symbol branch
-/// (`.gidx`) already serves them with positions in storage order.
+/// The index access path EXPLAIN reports. Derived from the *same*
+/// decision the executor makes ([`secondary_seek_decision`]), so a plan
+/// can never name an index whose selectivity gate declined and always
+/// names the index execution will actually seek through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExplainIndex {
+    /// Plain sequential scan: no index will be used.
+    None,
+    /// A usable index is not built yet: `(index … building)`.
+    Building(String),
+    /// The index whose gate passed: `Index Scan using … (ready)`.
+    Scan(String),
+}
+
+/// Read-only outcome of probing the registered secondary indexes for
+/// one partition. `seek` is the first index (in registration order)
+/// whose candidate positions pass the ≤10% selectivity gate — exactly
+/// the index the executor seeks through. `misses` are the indexes
+/// probed before a seek was found whose entries were not ready *or*
+/// could not bound the conjuncts: the executor has always scheduled a
+/// background build for either case. `building` is the subset of
+/// misses that are genuinely usable (leading column bounded), which is
+/// the only case EXPLAIN should annotate with `(index … building)`.
+pub(crate) struct SeekDecision {
+    pub seek: Option<(Arc<SecondaryIndex>, Vec<u32>)>,
+    pub misses: Vec<Arc<SecondaryIndex>>,
+    pub building: Vec<Arc<SecondaryIndex>>,
+}
+
+/// The single decision shared by EXPLAIN and the executor: which
+/// registered non-symbol index (if any) will actually be sought for
+/// `conjuncts` on partition `date`, using the very same cheap
+/// binary-search probe over the index cache that execution uses (never
+/// a separate heuristic). No counters and no background builds are
+/// touched here — the executor's wrapper records the seek and schedules
+/// any missing builds; EXPLAIN calls this read-only to name the access
+/// path. Single-column SYMBOL indexes are skipped: the grouped-symbol
+/// branch (`.gidx`) serves those with positions in storage order.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn secondary_positions(
+pub(crate) fn secondary_seek_decision(
     engine: &crate::Engine,
     handle: &TableHandle,
     date: Date,
@@ -1767,20 +1773,24 @@ pub(crate) fn secondary_positions(
     conjuncts: &[Expr],
     dict: &SymSnapshot,
     now_ns: i64,
-) -> Option<Vec<u32>> {
+) -> SeekDecision {
+    let mut out = SeekDecision {
+        seek: None,
+        misses: Vec::new(),
+        building: Vec::new(),
+    };
     let indexes = engine.indexes_for_table(handle.name());
     if indexes.is_empty() || conjuncts.is_empty() {
-        return None;
+        return out;
     }
-    let bounds = collect_bounds(conjuncts, schema, dict, now_ns);
     let rows = source.row_count();
     if rows == 0 {
-        return None;
+        return out;
     }
+    let mut bounds = collect_bounds(conjuncts, schema, dict, now_ns);
     // Distinct encodings per IN list so duplicate literals do not
     // produce duplicate windows (positions are deduped anyway; this
     // only bounds work).
-    let mut bounds = bounds;
     for b in &mut bounds {
         if let Some(list) = &mut b.in_list {
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
@@ -1808,22 +1818,59 @@ pub(crate) fn secondary_positions(
             true,
             |c: &PartitionCache| def_positions(&col_indexes, &bounds, &c.entries),
         );
-        let Some(Some(positions)) = found else {
-            // Not built yet (or stale): schedule the background
-            // build and let this partition scan.
-            index.spawn_build_date(handle, date, engine.symbol_snapshot());
+        let Some(positions) = found.flatten() else {
+            // Not built yet (or stale), or no bound on this index's
+            // columns. The executor schedules a build for either case;
+            // EXPLAIN only reports "building" for a usable index. Keep
+            // the usability check off the successful-seek path so seeks
+            // do no extra work.
+            out.misses.push(Arc::clone(index));
+            if def_usable_for_explain(def, schema, conjuncts, dict, now_ns) {
+                out.building.push(Arc::clone(index));
+            }
             continue;
         };
         // Selectivity gate (same 10% rule as the grouped branch).
         if positions.len().saturating_mul(10) <= rows {
+            out.seek = Some((Arc::clone(index), positions));
+            return out;
+        }
+    }
+    out
+}
+
+/// Executor wrapper around the shared decision: replay the build side
+/// effects execution has always performed, record the seek in
+/// `pg_stat_user_indexes`, and hand the candidate positions back. The
+/// query decision itself lives in [`secondary_seek_decision`] so EXPLAIN
+/// and execution can never disagree.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn secondary_positions(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    date: Date,
+    schema: &[ColumnDef],
+    source: &PartitionSource<'_>,
+    conjuncts: &[Expr],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Option<Vec<u32>> {
+    let decision = secondary_seek_decision(
+        engine, handle, date, schema, source, conjuncts, dict, now_ns,
+    );
+    for index in &decision.misses {
+        index.spawn_build_date(handle, date, engine.symbol_snapshot());
+    }
+    match decision.seek {
+        Some((index, positions)) => {
             index.idx_scans.fetch_add(1, Ordering::Relaxed);
             index
                 .idx_tup_read
                 .fetch_add(positions.len() as u64, Ordering::Relaxed);
-            return Some(positions);
+            Some(positions)
         }
+        None => None,
     }
-    None
 }
 
 /// Whether any conjunct can bound `def`'s leading column — the
@@ -1854,6 +1901,85 @@ pub(crate) fn def_usable_for_explain(
             .iter()
             .filter_map(|o| o.as_ref())
             .all(|(v, _)| range_usable(v))
+}
+
+/// EXPLAIN's view of the executor's index choice. Probes the same
+/// partitions through the same cheap index cache the executor uses, so
+/// the plan can never claim an index whose selectivity gate declined,
+/// and names the same index that execution seeks through. Read-only:
+/// no counters are touched and no background builds are scheduled.
+pub(crate) fn explain_index_decision(
+    engine: &crate::Engine,
+    table: &str,
+    schema: &[ColumnDef],
+    conjuncts: &[Expr],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> ExplainIndex {
+    let Ok(handle) = engine.lookup_table(table) else {
+        return ExplainIndex::None;
+    };
+    let mut scan: Option<String> = None;
+    let mut building: Option<String> = None;
+    let mut probe = |date: Date, source: &PartitionSource<'_>| {
+        if scan.is_some() {
+            return;
+        }
+        let decision = secondary_seek_decision(
+            engine, &handle, date, schema, source, conjuncts, dict, now_ns,
+        );
+        if let Some((index, _)) = decision.seek {
+            scan = Some(index.def.name.clone());
+            return;
+        }
+        if building.is_none() {
+            building = decision.building.first().map(|i| i.def.name.clone());
+        }
+    };
+    if handle.is_in_memory() {
+        if let Some(guard) = handle.mem_guard() {
+            for date in dates_of(&handle) {
+                let Some(cols) = guard.get(&date) else {
+                    continue;
+                };
+                let rows = cols.first().map_or(0, |c| c.len());
+                if rows == 0 {
+                    continue;
+                }
+                probe(
+                    date,
+                    &PartitionSource::Mem {
+                        columns: cols,
+                        row_count: rows,
+                    },
+                );
+            }
+        }
+    } else if let Ok(dates) = handle.list_dates() {
+        for date in dates {
+            let Ok(snap) = handle.disk_snapshot(date) else {
+                continue;
+            };
+            if snap.row_count == 0 {
+                continue;
+            }
+            probe(
+                date,
+                &PartitionSource::Disk {
+                    partition: &snap.partition,
+                    row_count: snap.row_count,
+                    deleted: snap.deleted.clone(),
+                },
+            );
+        }
+    }
+    if let Some(name) = scan {
+        ExplainIndex::Scan(name)
+    } else if let Some(name) = building {
+        ExplainIndex::Building(name)
+    } else {
+        ExplainIndex::None
+    }
 }
 
 // ---------------------------------------------------------------------------

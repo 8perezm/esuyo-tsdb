@@ -25,7 +25,7 @@ These are the gaps most likely to be noticed by a financial user.
 
 | Item | Detail | Source |
 |---|---|---|
-| Real transactions | `BEGIN` and `ROLLBACK` are accepted, but `ROLLBACK` does not undo writes. | Limit |
+| Real transactions | **Delivered (re-verified 2026-12-15):** staged `INSERT`s are invisible until `COMMIT` and discarded by `ROLLBACK`; `UPDATE`/`DELETE`/DDL inside a block deliberately run immediately after a loud *publish-first* / *not covered* `WARNING` (design `docs/design/TRANSACTIONS.md` §1.5; tests `tests/transactions_pg.rs`, `tests/transactions_repl.rs`). | Delivered (Limit: publish-first DML) |
 | User accounts and privileges | One configured user, no per-table permissions, no separate admin credential. | Gap |
 | Online backup | Backup needs the server stopped. Also no backup encryption. | Gap |
 | Rolling upgrades | A cluster must be stopped and upgraded together. New record types have no version gate. | Limit |
@@ -36,7 +36,7 @@ These are the gaps most likely to be noticed by a financial user.
 
 | Item | Detail | Source |
 |---|---|---|
-| Stored functions and views | No `CREATE FUNCTION`, `CREATE PROCEDURE` or `CREATE VIEW`. | Gap |
+| Stored functions and views | **Partly delivered (re-verified 2026-12-15):** `CREATE FUNCTION … LANGUAGE sql` (scalar/SET OF/TABLE returns, defaults, `STRICT`, nesting limits) and `CREATE [OR REPLACE] VIEW`/`DROP VIEW` are implemented (`src/sql/udf.rs`, `src/sql/exec.rs`, `src/sql/plan.rs`; tests `tests/sql_udf.rs`, `tests/indexes.rs`). `CREATE PROCEDURE` is still absent. | Gap (procedure only) |
 | Nested arrays and dictionaries | All columns hold single values. | Gap |
 | Pivots, `fby`, `uj`/`pj`/`ej` | Possible today only with grouping and joins written by hand. | Gap |
 | `RIGHT`, `FULL` and `NATURAL` joins | | Gap |

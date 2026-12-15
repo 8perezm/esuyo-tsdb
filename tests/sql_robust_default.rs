@@ -77,7 +77,7 @@ fn insert_default_values_statement() {
         ok(engine, "INSERT INTO t DEFAULT VALUES");
         assert_eq!(
             rows(engine, "SELECT ts, qty FROM t"),
-            vec![vec![some("2026-12-11 09:00:00.000000"), some("7")]]
+            vec![vec![some("2026-12-11 09:00:00"), some("7")]]
         );
     });
 }

@@ -172,7 +172,7 @@ fn timestamptz_day_bucket_matches_session_zone_across_dst() {
                GROUP BY 1 ORDER BY 1";
     assert_eq!(
         rows(&engine, sql),
-        vec![row(&[Some("2026-03-08 00:00:00.000000-05"), Some("2")])]
+        vec![row(&[Some("2026-03-08 00:00:00-05"), Some("2")])]
     );
     assert_eq!(bars_fastpath_hits(), 0);
 
@@ -183,7 +183,7 @@ fn timestamptz_day_bucket_matches_session_zone_across_dst() {
                WHERE ts = '2026-07-01 00:30:00+00' GROUP BY 1 ORDER BY 1";
     assert_eq!(
         rows(&engine, sql),
-        vec![row(&[Some("2026-07-01 06:00:00.000000+05:30"), Some("1")])]
+        vec![row(&[Some("2026-07-01 06:00:00+05:30"), Some("1")])]
     );
     ok(&engine, "RESET TIME ZONE");
 }
