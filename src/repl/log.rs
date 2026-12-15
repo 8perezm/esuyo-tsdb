@@ -2366,7 +2366,13 @@ mod tests {
             .filter(|e| {
                 let n = e.file_name();
                 let n = n.to_string_lossy();
-                n.ends_with(".seg") || (n.starts_with(".wal-new-") && n.ends_with(".tmp"))
+                // A staged standby segment (background zero-fill of the
+                // next segment, F8) is a legitimate temporary file, not
+                // an orphan of the failed creation.
+                n.ends_with(".seg")
+                    || (n.starts_with(".wal-new-")
+                        && !n.starts_with(".wal-new-standby-")
+                        && n.ends_with(".tmp"))
             })
             .count();
         assert_eq!(
