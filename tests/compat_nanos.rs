@@ -67,14 +67,16 @@ async fn nanoseconds_are_stored_and_output_default_is_six_digits() {
     let (client, engine, _handle) = setup().await;
 
     // Storage keeps all nine digits: the difference to the whole second
-    // is exactly 123456789 ns, not a truncated 123456000.
+    // is exactly 123456789 ns, not a truncated 123456000. Since the
+    // TIMESTAMP-TIMESTAMP interval fix (review #19) the difference is
+    // an `interval` value, as in PostgreSQL, rendered in full.
     assert_eq!(
         text(
             &client,
             "SELECT (ts - TIMESTAMP '2026-12-11 10:00:00') FROM ticks"
         )
         .await[0],
-        "123456789"
+        "00:00:00.123456789"
     );
 
     // Default text output is PostgreSQL's six digits.

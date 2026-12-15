@@ -1085,13 +1085,27 @@ impl ReplState {
     /// publish's log record forever. When nothing is pending the
     /// seal watermark follows the data watermark.
     pub(crate) fn mark_synced(&self) -> Result<()> {
+        self.mark_synced_to(u64::MAX)
+    }
+
+    /// The highest applied sequence right now. A caller that syncs
+    /// WITHOUT holding the repl write lock must sample this BEFORE the
+    /// sync and pass it to [`ReplState::mark_synced_to`]: records applied
+    /// while the sync ran are not certified by it.
+    pub(crate) fn applied_seq_now(&self) -> u64 {
+        self.lock_inner().applied_seq
+    }
+
+    /// Like [`ReplState::mark_synced`] but certifies at most `upto`.
+    pub(crate) fn mark_synced_to(&self, upto: u64) -> Result<()> {
         let mut g = self.lock_inner();
-        g.synced_seq = g.synced_seq.max(g.applied_seq);
+        let applied = g.applied_seq.min(upto);
+        g.synced_seq = g.synced_seq.max(applied);
         let ceiling = g
             .pending_seal_seqs
             .iter()
             .next()
-            .map_or(g.applied_seq, |s| s.saturating_sub(1));
+            .map_or(applied, |s| s.saturating_sub(1));
         let target = ceiling.min(g.synced_seq);
         if target > g.seal_synced_seq {
             g.seal_synced_seq = target;

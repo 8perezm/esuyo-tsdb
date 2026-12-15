@@ -459,7 +459,12 @@ pub(crate) fn sql_to_json(value: &Value, ty: SqlType, text_kind: bool) -> Result
             escape_json_string(s, &mut out);
             out
         }
-        Value::Timestamp(_) | Value::Date(_) | Value::Uuid(_) => {
+        Value::Timestamp(_)
+        | Value::Date(_)
+        | Value::Uuid(_)
+        | Value::Time(_)
+        | Value::TimestampTz(_)
+        | Value::Interval(_) => {
             let s = value.to_text().unwrap_or_default();
             let mut out = String::new();
             escape_json_string(&s, &mut out);
