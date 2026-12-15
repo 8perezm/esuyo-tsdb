@@ -2003,6 +2003,12 @@ pub fn apply_function_scalar(
             }
         }
         "format" => {
+            // Numeric specifiers must fail like an ordinary cast rather
+            // than silently emitting an empty string or zero.
+            fn bad_format_number(v: ScalarRef<'_>, dict: &SymSnapshot, ty: &str) -> Error {
+                let t = scalar_to_text_string(v, dict).unwrap_or_default();
+                Error::TypeError(format!("invalid {ty} literal: {t:?}"))
+            }
             let fmt = args.first().copied().unwrap_or(ScalarRef::Null);
             match scalar_to_text_string(fmt, dict) {
                 None => Ok(Value::Null),
@@ -2035,10 +2041,17 @@ pub fn apply_function_scalar(
                                 match (kind, a) {
                                     (Some('f'), ScalarRef::Null) => out.push_str("NULL"),
                                     (Some('f'), v) => {
-                                        let f = scalar_as_f64(v).unwrap_or(0.0);
+                                        let f = scalar_as_f64(v)
+                                            .ok_or_else(|| bad_format_number(v, dict, "double"))?;
                                         out.push_str(&format!("{f:.p$}"));
                                     }
-                                    (Some('s' | 'd' | 'I' | 'L'), v) => {
+                                    (Some('d'), ScalarRef::Null) => out.push_str("NULL"),
+                                    (Some('d'), v) => {
+                                        let n = scalar_as_i64(v)
+                                            .ok_or_else(|| bad_format_number(v, dict, "long"))?;
+                                        out.push_str(&n.to_string());
+                                    }
+                                    (Some('s' | 'I' | 'L'), v) => {
                                         let s = scalar_to_text_string(v, dict).unwrap_or_default();
                                         let s: String = s.chars().take(p).collect();
                                         out.push_str(&s);
@@ -2061,18 +2074,20 @@ pub fn apply_function_scalar(
                                     } else if kind == 'd' {
                                         match scalar_as_i64(a) {
                                             Some(n) => out.push_str(&n.to_string()),
-                                            None => out.push_str(
-                                                &scalar_as_f64(a)
-                                                    .map(|f| (f as i64).to_string())
-                                                    .unwrap_or_default(),
-                                            ),
+                                            None => match scalar_as_f64(a) {
+                                                Some(f) => out.push_str(&(f as i64).to_string()),
+                                                None => {
+                                                    return Err(bad_format_number(a, dict, "long"))
+                                                }
+                                            },
                                         }
                                     } else {
-                                        out.push_str(
-                                            &scalar_as_f64(a)
-                                                .map(|f| format!("{f:.6}"))
-                                                .unwrap_or_default(),
-                                        );
+                                        match scalar_as_f64(a) {
+                                            Some(f) => out.push_str(&format!("{f:.6}")),
+                                            None => {
+                                                return Err(bad_format_number(a, dict, "double"))
+                                            }
+                                        }
                                     }
                                     continue;
                                 }

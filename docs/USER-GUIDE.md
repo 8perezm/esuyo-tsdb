@@ -2434,7 +2434,17 @@ column lists are not supported, so list the values explicitly. At most
 256 generated columns are allowed. `NULL` aggregate inputs follow
 normal aggregate semantics (`sum` ignores NULLs and is NULL when no
 row matches; `count` is 0). With no input rows the result is empty but
-the schema is still reported. String `GROUP BY` keys are inferred as
+the schema is still reported. A `NULL` in the `IN` list matches rows
+whose pivot column is NULL (`IS NULL`, not `= NULL`, which is never
+true), so it produces a populated column rather than a permanently
+empty one.
+
+PIVOT works over a base table, a CTE, a subquery or a join. When a
+derived table supplies the input, its text-ish keys may arrive as TEXT
+rather than SYMBOL; mixed `(TEXT, DOUBLE)` implicit group keys are
+supported (the general grouping path uses canonical text keys when a
+key has no packed word), so these queries return the same rows as the
+equivalent direct pivot. String `GROUP BY` keys are inferred as
 `SYMBOL` internally; both `SYMBOL` and `TEXT` are `varchar` (OID 1043)
 on the wire, so `Describe` matches PostgreSQL.
 
@@ -2474,18 +2484,31 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM trades;
   `OFFSET`); `WITH TIES` and `PERCENT` are refused. `LIMIT ALL` also
   works. `VALUES` is usable as a query source.
 - `GROUPING()`/`GROUPING_ID()`, `IS DISTINCT FROM`, simple `CASE`,
-  `||` with NULL propagation, regex `~`/`~*`, `ILIKE`, `position()`
-  and `BETWEEN SYMMETRIC` work as in PostgreSQL.
+  `||` with NULL propagation, regex `~`/`~*` and `ILIKE`, `position()`
+  work as in PostgreSQL. `BETWEEN SYMMETRIC` is lowered to PostgreSQL's
+  `CASE WHEN a <= b THEN x BETWEEN a AND b ELSE x BETWEEN b AND a END`
+  and works in a select list, `WHERE`, `ORDER BY` and alongside further
+  `AND`/`OR` clauses. With a NULL bound the CASE condition is NULL, so
+  the ELSE branch decides: `5 BETWEEN SYMMETRIC NULL AND 10` is `false`.
+  A missing bound is a clean error (`0A000`), never a dropped connection.
 - Row constructors compare lexicographically with PostgreSQL NULL
-  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. Comparing rows of
-  different lengths is a type error.
+  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. For `<=`/`>=` the
+  first field is compared *strictly* (`a < c OR (a = c AND b <= d)`),
+  so `(1,2) <= (1,1)` is false. Comparing rows of different lengths is
+  a type error.
 - `ORDER BY expr USING <|>|<=|>=` maps to `ASC`/`DESC` (with `<=` and
   `>=` behaving the same as `<` and `>`); other operators are refused.
 - Scalar helpers: `to_hex(n)`, `md5(text)`, `translate(s, from, to)`,
-  `overlay(s PLACING r FROM i [FOR n])`,
+  `overlay(s PLACING r FROM i [FOR n])` (a start below 1 is an error,
+  as with `SUBSTRING`; a start past the end appends),
   `format(...)` (`%s`, `%d`, `%f`, `%.Nf`, `%I`, `%L`, `%%`; width and
-  position forms are refused), `LIKE ... ESCAPE`, `SIMILAR TO` /
-  `NOT SIMILAR TO`.
+  position forms are refused; a value that cannot be converted for
+  `%d`/`%f` raises a cast-style error instead of emitting an empty
+  string), `LIKE ... ESCAPE` and `SIMILAR TO` / `NOT SIMILAR TO`.
+  `ESCAPE ''` disables escaping entirely. With any escape character,
+  an escaped escape is one literal occurrence (`'!' SIMILAR TO '!!'
+  ESCAPE '!'` is true); a non-backslash escape makes `\` an ordinary
+  character. An invalid/overlong ESCAPE is an error, not a guess.
 - `TABLESAMPLE` is refused (`0A000`) rather than silently returning
   all rows. `encode()`/`decode()` are refused because `BYTEA` is not
   supported — use `to_hex()`/`md5()` for hex output.
