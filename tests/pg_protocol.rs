@@ -2716,7 +2716,7 @@ async fn pgwire_startup_timezone_option() {
             "SELECT (TIMESTAMPTZ '2024-01-15 17:00:00+00')::text"
         )
         .await,
-        vec![vec![Some("2024-01-15 12:00:00.000000-05".to_string())]]
+        vec![vec![Some("2024-01-15 12:00:00-05".to_string())]]
     );
 
     handle.shutdown().await;

@@ -59,7 +59,7 @@ fn month_end_clamping() {
         // in PostgreSQL, yields a TIMESTAMP (review tz3/T5).
         (
             "SELECT DATE '2023-01-31' + interval '1 month'",
-            "2023-02-28 00:00:00.000000",
+            "2023-02-28 00:00:00",
         ),
         // interval + timestamp (commuted) agrees.
         (
