@@ -30,41 +30,41 @@ fn month_end_clamping() {
         // 2023 is not a leap year: Jan 31 + 1 month = Feb 28.
         (
             "SELECT TIMESTAMP '2023-01-31 10:00:00' + interval '1 month'",
-            "2023-02-28 10:00:00.000000",
+            "2023-02-28 10:00:00",
         ),
         // 2024 is a leap year: Jan 31 + 1 month = Feb 29.
         (
             "SELECT TIMESTAMP '2024-01-31 10:00:00' + interval '1 month'",
-            "2024-02-29 10:00:00.000000",
+            "2024-02-29 10:00:00",
         ),
         (
             "SELECT TIMESTAMP '2024-03-31 10:00:00' - interval '1 month'",
-            "2024-02-29 10:00:00.000000",
+            "2024-02-29 10:00:00",
         ),
         (
             "SELECT TIMESTAMP '2023-03-31 10:00:00' - interval '1 month'",
-            "2023-02-28 10:00:00.000000",
+            "2023-02-28 10:00:00",
         ),
         // Years fold to 12 months; Feb 29 + 1 year clamps to Feb 28.
         (
             "SELECT TIMESTAMP '2024-02-29 00:00:00' + interval '1 year'",
-            "2025-02-28 00:00:00.000000",
+            "2025-02-28 00:00:00",
         ),
         // Oct 31 + 1 month = Nov 30 (30-day month clamps too).
         (
             "SELECT TIMESTAMP '2024-10-31 00:00:00' + interval '1 month'",
-            "2024-11-30 00:00:00.000000",
+            "2024-11-30 00:00:00",
         ),
         // DATE +/- interval follows the same calendar rules but, as
         // in PostgreSQL, yields a TIMESTAMP (review tz3/T5).
         (
             "SELECT DATE '2023-01-31' + interval '1 month'",
-            "2023-02-28 00:00:00.000000",
+            "2023-02-28 00:00:00",
         ),
         // interval + timestamp (commuted) agrees.
         (
             "SELECT interval '1 month' + TIMESTAMP '2023-01-31 10:00:00'",
-            "2023-02-28 10:00:00.000000",
+            "2023-02-28 10:00:00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -160,8 +160,14 @@ fn interval_extract() {
         ),
         ("SELECT extract(hour FROM interval '1 day 04:05:06')", "4"),
         ("SELECT extract(minute FROM interval '04:05:06')", "5"),
-        ("SELECT extract(epoch FROM interval '1 day')", "86400"),
-        ("SELECT extract(epoch FROM interval '1 month')", "2592000"),
+        (
+            "SELECT extract(epoch FROM interval '1 day')",
+            "86400.000000",
+        ),
+        (
+            "SELECT extract(epoch FROM interval '1 month')",
+            "2592000.000000",
+        ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
     }
@@ -178,15 +184,15 @@ fn interval_over_columns_and_nulls() {
     // Column arithmetic applies the calendar clamp per row.
     assert_eq!(
         one(&e, "SELECT ts + interval '1 month' FROM t WHERE v = 1"),
-        "2023-02-28 10:00:00.000000"
+        "2023-02-28 10:00:00"
     );
     assert_eq!(
         one(&e, "SELECT ts + interval '1 month' FROM t WHERE v = 2"),
-        "2023-03-28 10:00:00.000000"
+        "2023-03-28 10:00:00"
     );
     assert_eq!(
         one(&e, "SELECT ts - interval '1 month' FROM t WHERE v = 3"),
-        "2023-02-28 10:00:00.000000"
+        "2023-02-28 10:00:00"
     );
     // NULL interval / NULL timestamp propagate to NULL.
     assert_eq!(

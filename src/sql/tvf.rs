@@ -969,6 +969,10 @@ fn const_to_expr(v: &ConstVal) -> Option<sast::Expr> {
             let lit = long_lit(*x);
             if *int4 && i32::try_from(*x).is_ok() {
                 cast_to(lit, dt_is_int4())
+            } else if i32::try_from(*x).is_ok() {
+                // int8-flavoured values stay bigint even when small
+                // (a bare literal would be typed `integer`).
+                cast_to(lit, dt_is_int8())
             } else {
                 lit
             }
@@ -4149,7 +4153,9 @@ fn append_ordinality(gen: GenOut, col_names: &mut Vec<String>) -> Option<sast::Q
                 .into_iter()
                 .enumerate()
                 .map(|(i, mut row)| {
-                    row.push(long_lit(i as i64 + 1));
+                    // Ordinality is bigint in PostgreSQL; pin the
+                    // type (a bare small literal would be `integer`).
+                    row.push(cast_to(long_lit(i as i64 + 1), dt_is_int8()));
                     row
                 })
                 .collect();
@@ -4207,7 +4213,7 @@ mod tests {
             },
         )
         .expect("add");
-        assert_eq!(format_timestamp_ns(got), "2024-02-29 00:00:00.000000");
+        assert_eq!(format_timestamp_ns(got), "2024-02-29 00:00:00");
         let iv = parse_interval_full("1 day 2 hours").expect("fixed");
         assert_eq!(iv.months, 0);
         assert_eq!(iv.days, 1);

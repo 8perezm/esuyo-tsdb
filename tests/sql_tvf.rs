@@ -190,10 +190,10 @@ fn timestamp_series_spines() {
     assert_eq!(
         got,
         vec![
-            Some("2026-12-10 00:00:00.000000".to_string()),
-            Some("2026-12-10 01:00:00.000000".to_string()),
-            Some("2026-12-10 02:00:00.000000".to_string()),
-            Some("2026-12-10 03:00:00.000000".to_string()),
+            Some("2026-12-10 00:00:00".to_string()),
+            Some("2026-12-10 01:00:00".to_string()),
+            Some("2026-12-10 02:00:00".to_string()),
+            Some("2026-12-10 03:00:00".to_string()),
         ]
     );
     // PostgreSQL calendar addition is iterative: Jan 31 + 1mo = Feb 29
@@ -207,10 +207,10 @@ fn timestamp_series_spines() {
     assert_eq!(
         got,
         vec![
-            "2024-01-31 00:00:00.000000",
-            "2024-02-29 00:00:00.000000",
-            "2024-03-29 00:00:00.000000",
-            "2024-04-29 00:00:00.000000",
+            "2024-01-31 00:00:00",
+            "2024-02-29 00:00:00",
+            "2024-03-29 00:00:00",
+            "2024-04-29 00:00:00",
         ]
     );
     // Date bounds cast to timestamp, as in PostgreSQL.
@@ -219,7 +219,7 @@ fn timestamp_series_spines() {
         "SELECT r FROM generate_series(DATE '2026-12-10', DATE '2026-12-12', INTERVAL '1 day') s(r) ORDER BY r",
     );
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 00:00:00.000000"));
+    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 00:00:00"));
     // Descending timestamp spine.
     let rows = text_rows(
         &e,
@@ -227,7 +227,7 @@ fn timestamp_series_spines() {
          '2026-12-10 00:00:00'::timestamp, '-1 hour'::interval) s(r) ORDER BY r DESC",
     );
     assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 03:00:00.000000"));
+    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 03:00:00"));
 }
 
 #[test]
