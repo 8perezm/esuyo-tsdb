@@ -34779,6 +34779,7 @@ fn rewrite_source(
             output,
             tolerance_ns,
             strict,
+            allow_following_asof,
             window,
         } => SourcePlan::Join {
             left: Box::new(rewrite_source(engine, left, dict, now_ns, stats)?),
@@ -34792,6 +34793,7 @@ fn rewrite_source(
             output: output.clone(),
             tolerance_ns: *tolerance_ns,
             strict: *strict,
+            allow_following_asof: *allow_following_asof,
             window: match window {
                 Some(w) => Some(WindowJoinPlan {
                     lo_offset_ns: w.lo_offset_ns,
@@ -36092,6 +36094,7 @@ fn execute_source(
             output,
             tolerance_ns,
             strict,
+            allow_following_asof,
             window: _,
         } => {
             if *join_type == JoinType::Window {
@@ -36110,6 +36113,7 @@ fn execute_source(
                     on.as_ref(),
                     *tolerance_ns,
                     *strict,
+                    *allow_following_asof,
                     needed,
                     preds,
                     dict,
@@ -38252,8 +38256,13 @@ struct AsofDecomp {
     left_time: Expr,
     /// Right time expression.
     right_time: Expr,
-    /// The time comparison was strict (`right < left`).
+    /// The time comparison was strict (`right < left` preceding, or
+    /// `right > left` following).
     strict_op: bool,
+    /// Following lookup (`right_ts >= left_ts`, earliest row at or
+    /// after) instead of the default preceding (`right_ts <=
+    /// left_ts`, latest row at or before).
+    following: bool,
     /// Remaining conjuncts (must hold for a candidate right row).
     residuals: Vec<Expr>,
 }
@@ -38263,9 +38272,10 @@ fn decompose_asof(
     lwidth: usize,
     left_out: &[CombinedColumn],
     right_out: &[CombinedColumn],
+    allow_following: bool,
 ) -> Result<AsofDecomp> {
     let mut keys: Vec<(Expr, Expr)> = Vec::new();
-    let mut time: Option<(Expr, Expr, bool)> = None;
+    let mut time: Option<(Expr, Expr, bool, bool)> = None;
     let mut residuals: Vec<Expr> = Vec::new();
     let side_of = |e: &Expr| -> (bool, bool) {
         // (references only left columns, references only right columns)
@@ -38300,25 +38310,50 @@ fn decompose_asof(
                             }
                         }
                         BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                            // `(strict, left_is_a, following)`: every
+                            // side-separated comparison is either a
+                            // preceding lookup (`right_ts <= left_ts`,
+                            // latest at/before) or a following one
+                            // (`right_ts >= left_ts`, earliest at/after).
                             let candidate = if has_a && has_b && l_only_a && r_only_b {
-                                // left <op> right: need right <= left.
+                                // left <op> right.
                                 match op {
-                                    BinaryOp::Gt => Some((true, true)),
-                                    BinaryOp::GtEq => Some((false, true)),
+                                    BinaryOp::Gt => Some((true, true, false)),
+                                    BinaryOp::GtEq => Some((false, true, false)),
+                                    BinaryOp::Lt => Some((true, true, true)),
+                                    BinaryOp::LtEq => Some((false, true, true)),
                                     _ => None,
                                 }
                             } else if has_a && has_b && r_only_a && l_only_b {
-                                // right <op> left: need right <= left.
+                                // right <op> left.
                                 match op {
-                                    BinaryOp::Lt => Some((true, false)),
-                                    BinaryOp::LtEq => Some((false, false)),
+                                    BinaryOp::Lt => Some((true, false, false)),
+                                    BinaryOp::LtEq => Some((false, false, false)),
+                                    BinaryOp::Gt => Some((true, false, true)),
+                                    BinaryOp::GtEq => Some((false, false, true)),
                                     _ => None,
                                 }
                             } else {
                                 None
                             };
+                            // Following comparisons are only
+                            // decomposed for synthesized (decorrelated)
+                            // ASOF joins; hand-written ones keep the
+                            // pre-existing refusal.
+                            if let Some((_, _, true)) = candidate {
+                                if !allow_following {
+                                    return Err(Error::Unsupported(
+                                        "ASOF JOIN time comparison must be \
+                                         preceding (right timestamp <= left \
+                                         timestamp); a following comparison \
+                                         is only supported for decorrelated \
+                                         subqueries"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
                             match candidate {
-                                Some((strict, left_is_a)) => {
+                                Some((strict, left_is_a, following)) => {
                                     if time.is_some() {
                                         return Err(Error::Unsupported(
                                             "ASOF JOIN with multiple time comparisons is not supported"
@@ -38330,17 +38365,9 @@ fn decompose_asof(
                                     } else {
                                         ((**right).clone(), (**left).clone())
                                     };
-                                    time = Some((le, re, strict));
+                                    time = Some((le, re, strict, following));
                                 }
                                 None => {
-                                    if (has_a && has_b && l_only_a && r_only_b)
-                                        || (has_a && has_b && r_only_a && l_only_b)
-                                    {
-                                        return Err(Error::Unsupported(
-                                            "ASOF JOIN time comparison must be of the form right_ts <= left_ts (e.g. t.ts >= q.ts)"
-                                                .to_string(),
-                                        ));
-                                    }
                                     residuals.push(conj.clone());
                                 }
                             }
@@ -38366,11 +38393,12 @@ fn decompose_asof(
                 ))
             })
     };
-    let (left_time, right_time, strict_op) = match time {
-        Some((l, r, s)) => (l, r, s),
+    let (left_time, right_time, strict_op, following) = match time {
+        Some((l, r, s, f)) => (l, r, s, f),
         None => (
             designated(left_out, 0, "left")?,
             designated(right_out, lwidth, "right")?,
+            false,
             false,
         ),
     };
@@ -38393,6 +38421,7 @@ fn decompose_asof(
         left_time,
         right_time,
         strict_op,
+        following,
         residuals,
     })
 }
@@ -38405,6 +38434,7 @@ fn execute_asof_join(
     on: Option<&Expr>,
     tolerance_ns: Option<i64>,
     strict: bool,
+    allow_following: bool,
     needed: &std::collections::HashSet<usize>,
     preds: &[Expr],
     dict: &Arc<SymSnapshot>,
@@ -38416,7 +38446,7 @@ fn execute_asof_join(
     let right_out = source_output_columns(engine, right)?;
     let lwidth = left_out.len();
     let rwidth = right_out.len();
-    let decomp = decompose_asof(on, lwidth, &left_out, &right_out)?;
+    let decomp = decompose_asof(on, lwidth, &left_out, &right_out, allow_following)?;
     let effective_strict = strict || decomp.strict_op;
 
     // Needed positions per side (+ key/time/residual columns).
@@ -38466,8 +38496,9 @@ fn execute_asof_join(
 
     // Direct on-disk/in-memory path: binary search the right side's
     // grouped index (or whole sorted partition) without materialising
-    // the right table.
-    if decomp.residuals.is_empty() {
+    // the right table. (Following lookups always take the
+    // materialised path below.)
+    if decomp.residuals.is_empty() && !decomp.following {
         if let SourcePlan::Table { name, .. } = right {
             if let Some(result) = try_asof_direct(
                 engine,
@@ -38655,6 +38686,31 @@ fn execute_asof_join(
             };
             if !times.is_empty() {
                 examined += u64::from((times.len() as u64).ilog2()) + 1;
+            }
+            if decomp.following {
+                // Earliest right row at/after the left time (strict:
+                // strictly after), walking forward past residuals.
+                let lb = if effective_strict {
+                    times.partition_point(|&t| t <= lt)
+                } else {
+                    times.partition_point(|&t| t < lt)
+                };
+                let mut cand = lb;
+                while cand < times.len() {
+                    examined += 1;
+                    let t = times[cand];
+                    if let Some(tol) = tolerance_ns {
+                        if t - lt > tol {
+                            return Ok((None, examined));
+                        }
+                    }
+                    let rj = rows[cand];
+                    if check_residuals(i, rj)? {
+                        return Ok((Some(rj), examined));
+                    }
+                    cand += 1;
+                }
+                return Ok((None, examined));
             }
             let ub = if effective_strict {
                 times.partition_point(|&t| t < lt)
@@ -43348,6 +43404,7 @@ fn try_execute_asof_streaming_agg(
         output,
         tolerance_ns,
         strict,
+        allow_following_asof: _,
         window: _,
     } = source.as_ref()
     else {
@@ -43373,11 +43430,11 @@ fn try_execute_asof_streaming_agg(
     if output.len() != lwidth + rwidth || plan.columns.len() != lwidth + rwidth {
         return None;
     }
-    let decomp = match decompose_asof(on.as_ref(), lwidth, &left_out, &right_out) {
+    let decomp = match decompose_asof(on.as_ref(), lwidth, &left_out, &right_out, false) {
         Ok(d) => d,
         Err(_) => return None,
     };
-    if !decomp.residuals.is_empty() {
+    if !decomp.residuals.is_empty() || decomp.following {
         return None;
     }
     let effective_strict = *strict || decomp.strict_op;
