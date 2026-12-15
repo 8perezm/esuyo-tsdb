@@ -3886,6 +3886,9 @@ mod tests {
                                     }
                                     crate::SqlType::Numeric(_) => ColumnType::Numeric,
                                     crate::SqlType::Uuid => ColumnType::Uuid,
+                                    crate::SqlType::Json
+                                    | crate::SqlType::Jsonb
+                                    | crate::SqlType::Array(_) => ColumnType::Symbol,
                                 },
                             )
                             .expect("def")

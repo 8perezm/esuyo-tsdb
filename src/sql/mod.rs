@@ -24,12 +24,15 @@
 //! Unsupported SQL yields [`crate::Error::Unsupported`] (or a parse/type
 //! error) rather than panicking.
 
+pub(crate) mod array_value;
 pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub(crate) mod exec;
 pub(crate) mod expr;
 pub(crate) mod ext_agg;
 pub(crate) mod financial;
+pub(crate) mod json_agg;
+pub(crate) mod json_value;
 pub(crate) mod mem_budget;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
