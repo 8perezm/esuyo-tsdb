@@ -1822,7 +1822,7 @@ SELECT * FROM pg_catalog.pg_constraint;   -- same constraints, PG column names
 SELECT * FROM pg_catalog.pg_index;         -- PK / UNIQUE backing indexes
 SELECT * FROM information_schema.sequences;
 SELECT * FROM pg_catalog.pg_class WHERE relkind = 'S';   -- psql \ds
-SELECT * FROM information_schema.views;   -- empty: CREATE VIEW is unsupported
+SELECT * FROM information_schema.views;   -- CREATE VIEW definitions (relkind 'v' in pg_class)
 
 -- psql \d / \dt use these (already supported)
 SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c
@@ -1839,9 +1839,12 @@ SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
 ```
 
 `pg_stat_activity` lists the **real** pgwire connections: their pid, the
-startup `user` / `application_name`, peer address, `active` / `idle` state,
-current statement text and start timestamps. The row is removed when the
-connection drops. `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`
+startup `user` / `application_name`, peer address, `active` / `idle` /
+`idle in transaction` state, current statement text and start timestamps.
+`pg_backend_pid()` returns the same synthetic pid the connection registers
+here, so `pg_cancel_backend(pg_backend_pid())` signals self as in PostgreSQL.
+The row is removed when the connection drops. `pg_cancel_backend(pid)` and
+`pg_terminate_backend(pid)`
 accept a backend of the calling user and return `true` when it was
 signalled, `false` for an unknown pid or another user's backend;
 termination makes every later statement on that backend fail with SQLSTATE
@@ -1851,11 +1854,16 @@ view is empty there.
 `pg_stat_user_tables` reports `n_live_tup` from the engine's visible row
 count and `n_tup_ins` / `n_tup_upd` / `n_tup_del` from per-table counters
 maintained on the storage publish paths (relaxed atomics, one add per
-batch — INSERT throughput is unchanged). `last_vacuum` is set by a real
-VACUUM and is `NULL` until one happens. On a replicated leader the
-apply-side append also counts as an insert on that node; a replica counts
-the rows it applies. Statistics the engine does not collect (`seq_scan`,
-`n_dead_tup`, column histogram) are `NULL`, never invented.
+batch — INSERT throughput is unchanged). `last_vacuum` and `vacuum_count`
+are set by a real VACUUM (including an in-memory one, which is a successful
+no-op) and are `NULL` / `0` until one happens. **These per-table counters are
+in-memory atomics and reset to zero on a clean restart** (except
+`n_live_tup`, which is recomputed from live rows); a monitoring dashboard
+that needs history across restarts must persist it externally. On a
+replicated leader the apply-side append also counts as an insert on that
+node; a replica counts the rows it applies. Statistics the engine does not
+collect (`seq_scan`, `n_dead_tup`, column histogram) are `NULL`, never
+invented.
 `pg_stat_statements` is deliberately keyed by statement *kind* because the
 metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
 
@@ -1871,18 +1879,24 @@ SELECT table_name, designated_timestamp, cluster_by, row_count,
 
 `designated_timestamp` is the ordinary `TIMESTAMP` column that keys the
 daily partitions (`DATE` columns never do); it is `NULL` for an unpartitioned
-table. (`information_schema.views`, `routines`, `parameters`, `statistics`
-and `pg_locks` are truthfully empty: this branch has no CREATE VIEW, no
-user-defined routines, no ANALYZE data and no user-visible lock manager.)
+table. (`routines`, `parameters`, `statistics` and `pg_locks` are truthfully
+empty: this branch has no user-defined routines, no ANALYZE data and no
+user-visible lock manager.) User views created with `CREATE VIEW` are queryable
+and are reported in `information_schema.views`, `information_schema.tables`
+(as `VIEW`) and `pg_class` (`relkind = 'v'`).
 
-### Wiring PRIMARY KEYs from the keyed-table branch
+### PRIMARY KEY / UNIQUE / FOREIGN KEY constraints
 
-This branch does not yet accept table constraints in `CREATE TABLE` — the
-keyed-table work is owned by another worker and is not merged here. No
-constraint is invented from column types: `table_constraints` and friends
-are empty today. Every view is generated from the engine's declared
-metadata, so when the keyed-table branch lands it only has to call one
-method at CREATE/ALTER time:
+Keyed tables are supported: `CREATE TABLE ... (id LONG PRIMARY KEY, ...)`
+records real constraints, and `table_constraints`, `key_column_usage`,
+`constraint_column_usage`, `referential_constraints`, `pg_constraint` and
+`pg_index` report them with no guessing — unkeyed tables have no rows. Each
+PRIMARY KEY / UNIQUE constraint has a backing index with a matching row in
+`pg_class` (`relkind = 'i'`) and `pg_constraint.conindid`, so the joins used
+by `psql \di`, SQLAlchemy `get_indexes` and pgjdbc `getIndexInfo` agree.
+`pg_get_indexdef(oid)` and `pg_get_constraintdef(oid)` return the definitions.
+No constraint is invented from column types. Every view is generated from
+the engine's declared metadata; a caller registers constraints through:
 
 ```rust
 use esuyo_tsdb::sql::catalog_meta::{ConstraintKind, TableConstraint};

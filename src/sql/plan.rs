@@ -661,6 +661,15 @@ pub enum InsertSource {
     Query(Box<QueryPlan>),
 }
 
+/// One `ORDER BY` item inside an aggregate call (`array_agg(x ORDER BY y)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateOrder {
+    pub expr: Expr,
+    pub desc: bool,
+    /// `None` = PostgreSQL default (NULLS LAST for ASC, NULLS FIRST for DESC).
+    pub nulls_first: Option<bool>,
+}
+
 /// One aggregate registered by the planner (deduplicated).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregateDef {
@@ -674,6 +683,9 @@ pub struct AggregateDef {
     pub extra_args: Vec<Expr>,
     /// `string_agg` literal delimiter (`None` = NULL delimiter, or n/a).
     pub delim: Option<String>,
+    /// `ORDER BY` items inside the aggregate call. Supported for the
+    /// collecting aggregates (`array_agg`, `string_agg`, `json_agg`).
+    pub order_by: Vec<AggregateOrder>,
     /// `DISTINCT` was specified.
     pub distinct: bool,
     /// `count(*)` form.
@@ -5518,6 +5530,9 @@ fn refresh_referenced(plan: &mut SelectPlan) {
         for arg in &def.extra_args {
             arg.collect_columns(&mut columns);
         }
+        for o in &def.order_by {
+            o.expr.collect_columns(&mut columns);
+        }
     }
     if let Some(sample) = &plan.sample_by {
         columns.insert(sample.ts_idx);
@@ -7614,6 +7629,9 @@ fn plan_select_inner(
         }
         for arg in &def.extra_args {
             arg.collect_columns(&mut referenced_columns);
+        }
+        for o in &def.order_by {
+            o.expr.collect_columns(&mut referenced_columns);
         }
     }
     if let Some(sample) = &sample_by {
@@ -10297,16 +10315,41 @@ impl<'a> ExprPlanner<'a> {
             return unsupported("parametric function parameters");
         }
         let name = object_name_last(&f.name)?;
-        let (arg_asts, duplicate_treatment) = match &f.args {
-            sast::FunctionArguments::None => (Vec::new(), None),
+        let (arg_asts, duplicate_treatment, agg_order) = match &f.args {
+            sast::FunctionArguments::None => (Vec::new(), None, Vec::new()),
             sast::FunctionArguments::Subquery(_) => {
                 return unsupported("function arguments as subqueries")
             }
             sast::FunctionArguments::List(list) => {
-                if !list.clauses.is_empty() {
-                    return unsupported("function argument clauses");
+                // `array_agg(x ORDER BY y)` / `string_agg(x, d ORDER BY y)`:
+                // capture the inline ORDER BY as aggregate ordering. Other
+                // clauses (WITHIN GROUP, LIMIT, ...) stay unsupported.
+                let mut order = Vec::new();
+                for clause in &list.clauses {
+                    let sast::FunctionArgumentClause::OrderBy(items) = clause else {
+                        return unsupported("function argument clauses");
+                    };
+                    for item in items {
+                        if item.with_fill.is_some() {
+                            return unsupported("ORDER BY ... WITH FILL");
+                        }
+                        let desc = match &item.options.sort {
+                            None | Some(sast::OrderBySort::Asc) => false,
+                            Some(sast::OrderBySort::Desc) => true,
+                            Some(sast::OrderBySort::Using(_)) => {
+                                return unsupported("ORDER BY ... USING")
+                            }
+                        };
+                        let nulls_first = item.options.nulls_first;
+                        let expr = self.plan(&item.expr, false)?;
+                        order.push(AggregateOrder {
+                            expr,
+                            desc,
+                            nulls_first,
+                        });
+                    }
                 }
-                (list.args.clone(), list.duplicate_treatment)
+                (list.args.clone(), list.duplicate_treatment, order)
             }
         };
         let distinct = match duplicate_treatment {
@@ -10342,6 +10385,9 @@ impl<'a> ExprPlanner<'a> {
             if !f.within_group.is_empty() {
                 return unsupported("WITHIN GROUP combined with OVER");
             }
+            if !agg_order.is_empty() {
+                return unsupported("inline ORDER BY with OVER");
+            }
             return self.plan_window(&name, &arg_asts, distinct, over, filter_expr);
         }
 
@@ -10356,12 +10402,21 @@ impl<'a> ExprPlanner<'a> {
                 if distinct {
                     return unsupported(format!("DISTINCT with {name}"));
                 }
+                if !agg_order.is_empty() {
+                    return unsupported(format!("inline ORDER BY with {name}"));
+                }
                 return self.plan_financial_aggregate(agg, &arg_asts, &f.within_group, filter_expr);
             }
             if agg.is_financial() {
+                if !agg_order.is_empty() {
+                    return unsupported(format!("inline ORDER BY with {name}"));
+                }
                 return self.plan_financial_aggregate(agg, &arg_asts, &[], filter_expr);
             }
             if let AggFunc::Ext(ext) = agg {
+                if !agg_order.is_empty() {
+                    return unsupported(format!("inline ORDER BY with {name}"));
+                }
                 // FILTER is folded into the first argument with the same
                 // CASE rewrite the built-in aggregates use. Every extension
                 // state skips a NULL first argument, so a filtered-out row
@@ -10370,7 +10425,7 @@ impl<'a> ExprPlanner<'a> {
                 // non-NULL: they check the first operand before using it.
                 return self.plan_ext_aggregate(ext, &arg_asts, distinct, &filter_expr);
             }
-            return self.plan_aggregate(agg, &arg_asts, distinct, filter_expr);
+            return self.plan_aggregate(agg, &arg_asts, distinct, filter_expr, agg_order);
         }
         if filter_expr.is_some() {
             return type_error(format!(
@@ -11095,6 +11150,7 @@ impl<'a> ExprPlanner<'a> {
                     arg: Some(case),
                     extra_args: Vec::new(),
                     delim: None,
+                    order_by: Vec::new(),
                     distinct: false,
                     star: false,
                     ty: SqlType::Long,
@@ -11163,6 +11219,7 @@ impl<'a> ExprPlanner<'a> {
             arg: Some(first),
             extra_args: second.into_iter().collect(),
             delim: None,
+            order_by: Vec::new(),
             distinct: false,
             star: false,
             ty,
@@ -11242,6 +11299,7 @@ impl<'a> ExprPlanner<'a> {
                 arg: Some(value),
                 extra_args: vec![fraction],
                 delim: None,
+                order_by: Vec::new(),
                 distinct: false,
                 star: false,
                 ty,
@@ -11265,6 +11323,7 @@ impl<'a> ExprPlanner<'a> {
                 arg: Some(x),
                 extra_args: vec![y],
                 delim: None,
+                order_by: Vec::new(),
                 distinct: false,
                 star: false,
                 ty: SqlType::Float,
@@ -11302,6 +11361,7 @@ impl<'a> ExprPlanner<'a> {
             arg: Some(weight),
             extra_args: vec![value],
             delim: None,
+            order_by: Vec::new(),
             distinct: false,
             star: false,
             ty,
@@ -11314,7 +11374,11 @@ impl<'a> ExprPlanner<'a> {
         arg_asts: &[sast::FunctionArg],
         distinct: bool,
         filter: Option<Expr>,
+        order_by: Vec<AggregateOrder>,
     ) -> Result<Expr> {
+        if !order_by.is_empty() && !matches!(func, AggFunc::ArrayAgg | AggFunc::StringAgg) {
+            return unsupported(format!("inline ORDER BY with {}", func.as_str()));
+        }
         if filter.is_some() && func == AggFunc::ArrayAgg {
             // This engine's array_agg keeps NULLs, so the CASE-wrap
             // rewrite would wrongly insert NULL elements; refuse.
@@ -11338,6 +11402,7 @@ impl<'a> ExprPlanner<'a> {
                     arg: Some(filter_count_arg(&filter)),
                     extra_args: Vec::new(),
                     delim: None,
+                    order_by: Vec::new(),
                     distinct: false,
                     star: false,
                     ty: SqlType::Long,
@@ -11348,6 +11413,7 @@ impl<'a> ExprPlanner<'a> {
                     arg: None,
                     extra_args: Vec::new(),
                     delim: None,
+                    order_by: Vec::new(),
                     distinct: false,
                     star: true,
                     ty: SqlType::Long,
@@ -11441,6 +11507,7 @@ impl<'a> ExprPlanner<'a> {
             arg: Some(arg),
             extra_args: Vec::new(),
             delim: agg_delim,
+            order_by,
             distinct,
             star: false,
             ty,

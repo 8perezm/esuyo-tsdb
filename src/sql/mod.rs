@@ -505,6 +505,20 @@ impl Engine {
         }
     }
 
+    /// All defined view names (normalized), sorted. Catalog views build
+    /// their `pg_class` / `information_schema.views` rows from this.
+    pub(crate) fn view_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .views
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
     /// The defining query SQL for view `name` (normalized), if any.
     pub(crate) fn view_query(&self, name: &str) -> Option<String> {
         self.views

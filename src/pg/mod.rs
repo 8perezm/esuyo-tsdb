@@ -3536,7 +3536,12 @@ async fn run_engine_blocking_typed<F>(
 where
     F: FnOnce(Arc<Engine>) -> crate::Result<QueryResult> + Send + 'static,
 {
-    let handle = tokio::task::spawn_blocking(move || f(engine));
+    let pid = BACKEND_PID.try_get().unwrap_or(0);
+    let handle = tokio::task::spawn_blocking(move || {
+        // `pg_backend_pid()` is evaluated inside `f` on this thread.
+        crate::sql::sessions::set_current_pid(pid);
+        f(engine)
+    });
     match await_blocking_with_grace(handle, &token).await {
         Ok(Ok(result)) => Ok(result),
         Ok(Err(e)) => Err(EngineRunError::Engine(e)),
@@ -3576,6 +3581,13 @@ where
     {
         client.set_transaction_status(TransactionStatus::Transaction);
     }
+}
+
+// The connection's synthetic backend pid, carried across the await
+// boundary until the engine call is handed to a `spawn_blocking` thread,
+// where it becomes a thread-local for `pg_backend_pid()`.
+tokio::task_local! {
+    static BACKEND_PID: i32;
 }
 
 /// Metrics wrapper around [`handle_sql_inner`]: session-level
@@ -3630,17 +3642,26 @@ where
         }
         SessionCmd::CopyIn(_) | SessionCmd::CopyOut(_) | SessionCmd::Other => None,
     };
-    let resp = handle_sql_inner(inner, client, sql, params, result_format, started).await;
+    let resp = BACKEND_PID
+        .scope(
+            backend_pid,
+            handle_sql_inner(inner, client, sql, params, result_format, started),
+        )
+        .await;
     // Drain WARNINGs queued engine-side during the statement
     // (non-transactional statements inside a block) and send them
     // before the caller feeds the response, so clients see the
     // notice ahead of the command-complete for the statement that
     // caused it.
+    let mut idle_state = "idle";
     {
         let session = session_state(client, &inner.engine);
         let sid = lock_session(&session).seq_session_id;
         for notice in inner.engine.explicit_tx_drain_notices(sid) {
             send_notice(client, "01000", &notice).await;
+        }
+        if inner.engine.explicit_tx_is_active(sid) {
+            idle_state = "idle in transaction";
         }
     }
     if let Some(kind) = session_kind {
@@ -3650,7 +3671,7 @@ where
             .metrics_registry()
             .record_statement(kind, is_error, started.elapsed(), 0);
     }
-    sessions.set_idle(backend_pid);
+    sessions.set_idle_state(backend_pid, idle_state);
     resp
 }
 

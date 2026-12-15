@@ -2318,12 +2318,21 @@ pub fn apply_function_scalar(
         | "pg_ts_template_is_visible"
         | "pg_opfamily_is_visible"
         | "pg_statistics_obj_is_visible" => Ok(Value::Bool(true)),
+        "pg_get_indexdef" | "pg_get_constraintdef" => {
+            // Definitions are published by the catalog view builder
+            // alongside the pg_index / pg_constraint rows, so a client
+            // reading those rows gets the matching definition. Objects
+            // whose SQL is not retained (e.g. CHECK expressions) stay
+            // NULL rather than being guessed.
+            let oid = args.first().copied().and_then(scalar_as_i64);
+            Ok(oid
+                .and_then(super::catalog_meta::definition)
+                .map_or(Value::Null, Value::Text))
+        }
         "obj_description"
         | "col_description"
         | "shobj_description"
         | "pg_get_expr"
-        | "pg_get_constraintdef"
-        | "pg_get_indexdef"
         | "pg_get_function_result"
         | "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
@@ -2452,7 +2461,19 @@ pub fn apply_function_scalar(
         "version" => Ok(Value::Text("PostgreSQL 16.0 on esuyo-tsdb 0.1".into())),
         "current_database" => Ok(Value::Text("esuyo".into())),
         "current_schema" => Ok(Value::Text("public".into())),
-        "pg_backend_pid" => Ok(Value::Long(i64::from(std::process::id()))),
+        "pg_backend_pid" => {
+            // Over the wire this is the same synthetic pid the startup
+            // handler registered in `pg_stat_activity`, so the standard
+            // `pg_cancel_backend(pg_backend_pid())` idiom signals self.
+            // Embedded engines have no wire session: report the OS pid.
+            let wire_pid = super::sessions::current_pid();
+            let pid = if wire_pid == 0 {
+                std::process::id() as i64
+            } else {
+                i64::from(wire_pid)
+            };
+            Ok(Value::Long(pid))
+        }
         // Backend administration. Like PostgreSQL these take a pid and
         // return whether the target was signalled; another user's backend
         // is refused. `current_user` is the single engine role.
