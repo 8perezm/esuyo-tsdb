@@ -8314,6 +8314,17 @@ impl<'a> RawScalar<'a> {
                 Some(Some(x)) => RawScalar::Timestamp(*x),
                 _ => RawScalar::Null,
             },
+            // TIME/TIMESTAMPTZ travel as their storage ns, like `Value`.
+            RC::Time(v) | RC::TimestampTz(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::Timestamp(*x),
+                _ => RawScalar::Null,
+            },
+            // INTERVAL has no storage column; render PG text so a
+            // typed target column fails with a type error, not a zero.
+            RC::Interval(v) => match v.get(i) {
+                Some(Some(iv)) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
+                _ => RawScalar::Null,
+            },
             RC::Numeric(v) => match v.get(i) {
                 Some(Some(d)) => RawScalar::Numeric(d.clone()),
                 _ => RawScalar::Null,
@@ -24738,6 +24749,17 @@ fn rewrite_sym_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> O
     let table = plan.table.as_ref()?;
     let handle = engine.lookup_table(table).ok()?;
     let ts_idx = handle.designated_ts_index()?;
+    // The fixed-width bucket kernels are UTC-aligned and emit plain
+    // timestamps. A TIMESTAMPTZ column must be truncated in the session
+    // zone and keep its type (incl. DST crossings), so leave those
+    // queries on the generic path.
+    if !handle
+        .schema()
+        .get(ts_idx)
+        .is_some_and(|c| c.is_timestamp_column() && !c.is_timestamptz())
+    {
+        return None;
+    }
     let sym_pos = plan.group_by.iter().position(|e| {
         matches!(
             e,
@@ -24834,6 +24856,15 @@ fn rewrite_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> Optio
     let table = plan.table.as_ref()?;
     let handle = engine.lookup_table(table).ok()?;
     let ts_idx = handle.designated_ts_index()?;
+    // Same zoned-truncation guard as the symbol-keyed rewrite: only a
+    // plain TIMESTAMP column may take the UTC-aligned bucket kernels.
+    if !handle
+        .schema()
+        .get(ts_idx)
+        .is_some_and(|c| c.is_timestamp_column() && !c.is_timestamptz())
+    {
+        return None;
+    }
     let bucket_expr = &plan.group_by[0];
     let interval = sym_bucket_interval(bucket_expr, ts_idx)?;
     if interval <= 0 || crate::sql::value::NS_PER_DAY % interval != 0 {
@@ -24865,6 +24896,7 @@ fn rewrite_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> Optio
         align_first: false,
         ts_idx,
         key_cols: Vec::new(),
+        zone: None,
     });
     out.is_aggregate = true;
     Some(out)
@@ -31727,9 +31759,12 @@ fn try_sample_by_parted_nokey(
         return None;
     }
     let schema = handle.schema().to_vec();
-    if schema
+    // Defense in depth: a direct UTC bucket scan is only equivalent for
+    // plain TIMESTAMP. TIMESTAMPTZ needs zone-aware truncation and the
+    // timestamptz result type, which this kernel cannot produce.
+    if !schema
         .get(sample.ts_idx)
-        .is_some_and(|c| !c.is_timestamp_column())
+        .is_some_and(|c| c.is_timestamp_column() && !c.is_timestamptz())
     {
         return None;
     }
@@ -31829,7 +31864,7 @@ fn try_sample_by_parted_nokey(
                         }
                         let args = [owned[0].as_ref(), owned[1].as_ref()];
                         if let Some(state) = states.get_mut(j) {
-                            update_agg(state, def, &args, dict_ref)?;
+                            update_agg(state, def, &args, &[], dict_ref)?;
                         }
                     }
                 }

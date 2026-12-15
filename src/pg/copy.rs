@@ -295,6 +295,13 @@ fn parse_option_value_word(cur: &mut SpecCursor<'_>) -> Option<String> {
     if cur.peek() == Some(b'=') {
         cur.pos += 1;
     }
+    cur.skip_ws();
+    // PostgreSQL permits a quoted string literal for option values, and
+    // asyncpg's COPY emits `FORMAT 'csv'`. Accept both that spelling and
+    // the bare `FORMAT csv` form.
+    if cur.peek() == Some(b'\'') {
+        return cur.string_literal();
+    }
     cur.word()
 }
 
@@ -3068,6 +3075,51 @@ mod tests {
         // STDIN/STDOUT still parse with the new fields defaulted.
         let s = parse_copy_spec("COPY t FROM STDIN").expect("stdin");
         assert!(s.file_path.is_none() && !s.overwrite);
+    }
+
+    #[test]
+    fn parse_real_client_copy_option_spellings() {
+        // PostgreSQL 9.0+ accepts a parenthesised option list with or
+        // without WITH, for both COPY TO and COPY FROM. asyncpg emits a
+        // quoted value (`FORMAT 'csv'`); psycopg and psql emit the bare
+        // `FORMAT csv` / legacy `WITH CSV HEADER` spellings.
+        for sql in [
+            "COPY (SELECT 1 AS a) TO STDOUT (FORMAT csv, HEADER true)",
+            "COPY (SELECT 1 AS a) TO STDOUT WITH (FORMAT csv, HEADER true)",
+            "COPY (SELECT 1 AS a) TO STDOUT WITH CSV HEADER",
+            "COPY (SELECT 1 AS a) TO STDOUT (FORMAT 'csv', HEADER true)",
+        ] {
+            let s = parse_copy_spec(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            assert_eq!(s.direction, CopyDirection::Out, "{sql}");
+            assert!(s.query.is_some(), "{sql}");
+            assert_eq!(s.format, CopyFormat::Csv, "{sql}");
+            assert!(s.header, "{sql}");
+        }
+        for sql in [
+            "COPY t FROM STDIN (FORMAT csv)",
+            "COPY t FROM STDIN WITH (FORMAT csv)",
+            "COPY t FROM STDIN WITH CSV HEADER",
+            "COPY t FROM STDIN (FORMAT 'csv', HEADER true)",
+        ] {
+            let s = parse_copy_spec(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            assert_eq!(s.direction, CopyDirection::In, "{sql}");
+            assert_eq!(s.format, CopyFormat::Csv, "{sql}");
+        }
+        // Quoted text and binary values are accepted too.
+        assert_eq!(
+            parse_copy_spec("COPY (SELECT 1) TO STDOUT (FORMAT 'text')")
+                .expect("text")
+                .format,
+            CopyFormat::Text
+        );
+        assert_eq!(
+            parse_copy_spec("COPY t FROM STDIN (FORMAT 'binary')")
+                .expect("binary")
+                .format,
+            CopyFormat::Binary
+        );
+        // A genuinely unknown format is still rejected.
+        assert!(parse_copy_spec("COPY t FROM STDIN (FORMAT 'bogus')").is_err());
     }
 
     struct Rng(u64);
