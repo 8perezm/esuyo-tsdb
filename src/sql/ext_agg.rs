@@ -172,7 +172,7 @@ impl ModeKey {
                 f.to_bits()
             }),
             Value::Text(s) => ModeKey::Text(s.clone()),
-            Value::Timestamp(ns) => ModeKey::Timestamp(*ns),
+            Value::Timestamp(ns) | Value::Date(ns) => ModeKey::Timestamp(*ns),
             Value::Numeric(d) => ModeKey::Numeric(d.canonical_key()),
             Value::Uuid(u) => ModeKey::Uuid(*u),
         })
@@ -405,7 +405,7 @@ impl ExtAggState {
                     return Ok(());
                 }
                 let ns = match ts {
-                    Value::Timestamp(ns) => *ns,
+                    Value::Timestamp(ns) | Value::Date(ns) => *ns,
                     Value::Long(ns) => *ns,
                     _ => {
                         return Err(Error::TypeError(
@@ -908,7 +908,7 @@ fn as_f64(v: &Value) -> Result<f64> {
         Value::Long(x) => *x as f64,
         Value::Float(x) => *x,
         Value::Numeric(d) => d.to_f64(),
-        Value::Timestamp(ns) => *ns as f64,
+        Value::Timestamp(ns) | Value::Date(ns) => *ns as f64,
         _ => return Err(Error::TypeError("expected a numeric value".into())),
     })
 }

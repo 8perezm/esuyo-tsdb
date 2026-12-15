@@ -809,3 +809,22 @@ fn ext_high_cardinality_respects_query_memory_limit() {
     assert_eq!(rows[0][1].as_deref(), Some("5000"));
     assert!(engine.execute("SELECT mode(k) FROM ml").is_err());
 }
+
+#[test]
+fn extension_aggregates_accept_dates() {
+    let e = Engine::in_memory();
+    e.execute("CREATE TABLE d (ts TIMESTAMP, v LONG)").unwrap();
+    e.execute(
+        "INSERT INTO d VALUES ('2024-01-01 09:00:00', 1), ('2024-01-01 10:00:00', 2), \
+         ('2024-01-03 09:00:00', 3)",
+    )
+    .unwrap();
+    let got = e
+        .execute("SELECT mode(ts::date), max_by(ts::date, v), min_by(v, ts::date) FROM d")
+        .unwrap();
+    let shown = format!("{got:?}");
+    assert!(
+        shown.contains("Date"),
+        "results keep the DATE type: {shown}"
+    );
+}
