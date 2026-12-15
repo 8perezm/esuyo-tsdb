@@ -117,6 +117,21 @@ fn patch_for<'a>(
     state.and_then(|s| s.patches.iter().find(|p| p.name == def.name))
 }
 
+/// Whether the live overlay patches the partition's cluster
+/// (parted-index) column. When it does, the body survivors keep
+/// storage order but their cluster values change row-by-row, so
+/// the deletion-adjusted OLD symbol slices no longer describe the
+/// baked body: publishing them would serve stale slices (a patched
+/// row stays in its old symbol's slice and never appears in its
+/// new symbol's). The safe publish drops the parted index (the
+/// generation goes out unsealed/raw; a later SEAL re-clusters).
+fn cluster_column_patched(root: &Path, updated: Option<&UpdatedState>) -> bool {
+    let Some(state) = updated else {
+        return false;
+    };
+    crate::attributes::read_cluster(root).is_some_and(|col| state.patches_column(&col))
+}
+
 /// (physical rows, tombstoned rows below physical, approx waste bytes).
 pub(crate) fn vacuum_waste(root: &Path, schema: &[ColumnDef]) -> Result<(usize, usize, u64)> {
     let rows = live_partition_rows(root, schema);
@@ -327,8 +342,15 @@ fn build_vacuum_generation_inner(
     };
 
     let parted = load_parted(&read_dir, root)?;
-    let (perm, new_offsets, body_survivors, num_symbols) =
+    let (perm, mut new_offsets, mut body_survivors, num_symbols) =
         survivor_perm(fence.rows, fence.deleted.as_deref(), parted.as_ref());
+    // A bake that patches the cluster column invalidates the old
+    // symbol slices (see `cluster_column_patched`): drop the parted
+    // index instead of publishing stale offsets over baked values.
+    if cluster_column_patched(root, fence.updated.as_deref()) {
+        new_offsets = None;
+        body_survivors = 0;
+    }
     let survivors = perm.len();
 
     let tmp_dir = root.join(format!(".vacuum-tmp-{gen_name}"));
@@ -651,8 +673,15 @@ pub(crate) fn predict_vacuum_desc(
     let storage = resolve_storage_dir(root);
     let compressed = CompressionPlan::load(&storage, schema)?.is_some();
     let parted = load_parted(&storage, root)?;
-    let (_perm, new_offsets, body_survivors, _ns) =
+    let (_perm, mut new_offsets, mut body_survivors, _ns) =
         survivor_perm(rows, deleted.as_deref(), parted.as_ref());
+    // Mirror the build (see `cluster_column_patched`): a baked
+    // cluster-column patch must predict the plain (no-parted)
+    // descriptor, or followers fence every vacuum out.
+    if cluster_column_patched(root, updated.as_deref()) {
+        new_offsets = None;
+        body_survivors = 0;
+    }
     let epoch = source.epoch.saturating_add(1);
     let mut expected = match &new_offsets {
         Some(offsets) => crate::cluster::layout_desc_for_body(root, epoch, offsets, body_survivors),

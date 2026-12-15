@@ -101,7 +101,15 @@ the pinned prior update overlay. Rows appended after the snapshot — by INSERT,
 COPY commit, or replication apply — are never scanned, never patched, and survive
 untouched. All `SET` expressions (and `WHERE`) read the row image *as of the
 snapshot*: `SET a = b, b = a` swaps, and a later assignment never sees an earlier
-assignment's result.
+assignment's result. The disk scan is chunked: partitions at or above
+131,072 snapshot rows scan in 65,536-row chunks on the DELETE scan pools
+(fast pool, or the gentle 2-thread/yield pool while an INSERT stream is
+active), merged serially in range order so matched positions, `RETURNING`
+order and the first error are identical to the sequential scan; statements
+assigning `DEFAULT` (serial allocation must stay in row order) always scan
+sequentially. (Side-effecting `nextval()` calls may allocate in
+chunk-interleaved order on the parallel path — the same allowance DELETE's
+parallel predicate scan already makes.)
 
 ### 2.3 Atomic visibility
 
@@ -181,7 +189,12 @@ live overlay's identity (`VacuumFence.updated` / the compress publish
 revalidation), encode/write from a patched image, and GC the pointer + patch
 file at publish — a concurrent UPDATE publishing a new overlay mid-build
 discards the build (`SchemaChanged`, retryable) instead of being dropped by the
-flip. COMPRESS baking is the way forward for partitions that cannot be sealed
+flip. One bake subtlety: when the overlay patches the partition's cluster
+column, the baked body's symbol slices change membership, so the old parted
+index (even deletion-adjusted) no longer describes the body — VACUUM drops it
+(publishing a plain, unsealed generation; a later SEAL re-clusters) and
+COMPRESS likewise does not carry it over, instead of serving stale slices
+after the pointer is GC'd. COMPRESS baking is the way forward for partitions that cannot be sealed
 (unclustered tables, or the newest open day once closed): close the partition,
 then `COMPRESS TABLE`. (An already-compressed partition stays an idempotent
 COMPRESS no-op with the overlay on top; VACUUM bakes that form.)
@@ -194,7 +207,8 @@ Backup/snapshot copies include `.updated` + `.upd-*.bin` like `.deleted` +
   `delete_guard` for the whole statement (no lost updates, no torn overlays).
   INSERT/COPY/SELECT never take it.
 - Auto-seal is deferred via the existing delete holds; `bg_seal::wait_all_settled`
-  runs before the snapshot, exactly as DELETE.
+  and `bg_vacuum::wait_all_settled` run before the snapshot, exactly as DELETE
+  (a background vacuum flip would otherwise spuriously fence the statement).
 - Explicit SEAL/ALTER/DROP racing the scan moves gen/layout/schema and aborts the
   statement with retryable `SchemaChanged` (SQLSTATE `40001`) at the commit
   recheck — never a prefix.
@@ -255,6 +269,20 @@ last-update-txid make races `SchemaChanged` and replay idempotent, mirroring
   (shared-host run); a 1-row-matching UPDATE on the 1M-row table took
   67ms / 148ms on the same runs (v1 scans sequentially — no index fast
   path), versus 67µs / 167µs for the same statement on a 1-row table.
+  Follow-up measurement (same bench server, `one_row_update_cost_breakdown`
+  in `tests/review_recent.rs`): the disk scan now parallelises like
+  DELETE's (§2.2), which cut a first-touch 1-row UPDATE on 1M rows from
+  22.6ms (sequential) to 15.6ms (parallel) on exclusive-lock runs;
+  repeats with a 1-cell predecessor overlay floor at ~9ms (journal /
+  patch / pointer fsyncs). The previously dominant cost — a 1-row
+  UPDATE after a full-table UPDATE paying a `Value` decode/re-encode
+  of the whole 1M-cell predecessor (~100ms) — is removed on the
+  standalone path by merging predecessor patch bytes verbatim
+  (`successor_patches_standalone`); what remains is the overlay
+  design's inherent whole-successor rewrite (patch-file write +
+  patched-slice materialisation in the scan): best-of-5 86ms on a
+  heavily loaded shared-host run (load ~9), versus 112ms for the
+  pre-merge exclusive run at load ~5.
 - pgwire: simple + extended protocol (`$n` params — psycopg and tokio-postgres
   test clients), `UPDATE n` tags, RETURNING types.
 - Gates: `cargo fmt --check`, `cargo clippy --all-features --all-targets -- -D
