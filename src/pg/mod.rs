@@ -24,6 +24,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,10 +74,11 @@ use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use crate::{CancelToken, Engine, Error as EngineError, QueryResult, ResultSet, SqlType, Value};
 
 mod copy;
+mod copy_file;
 mod copy_out;
 mod select_out;
 mod subscription;
-use copy::{CopyDirection, CopyInState, CopySpec};
+use copy::{CopyDirection, CopyFormat, CopyInState, CopySpec};
 
 /// Startup-phase per-message timeout (slow-loris protection).
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -154,6 +156,14 @@ pub struct PgConfig {
     /// COPY FROM lands invisibly in chunks of this many rows and
     /// publishes atomically at CopyDone; any failure discards all.
     pub copy_chunk_rows: usize,
+    /// Operator-controlled directory for `COPY FROM/TO '<path>'`. `None`
+    /// (the default) leaves both statements refused. When set, the
+    /// directory is resolved and validated against the data dir at
+    /// startup (must neither contain nor be inside it).
+    pub copy_dir: Option<PathBuf>,
+    /// Hard ceiling, in bytes, for one server-side COPY file. Enforced
+    /// on the opened descriptor before reading and while writing.
+    pub copy_file_max_bytes: u64,
     /// Per-query result-memory guard, in bytes. SELECT shapes that can
     /// be streamed stay bounded regardless of this value. For shapes
     /// that must materialise this only *rejects* an oversized result
@@ -197,6 +207,8 @@ impl Debug for PgConfig {
             .field("log_queries", &self.log_queries)
             .field("replication", &self.replication)
             .field("copy_chunk_rows", &self.copy_chunk_rows)
+            .field("copy_dir", &self.copy_dir)
+            .field("copy_file_max_bytes", &self.copy_file_max_bytes)
             .field("result_memory_limit_bytes", &self.result_memory_limit_bytes)
             .field("query_memory_limit_bytes", &self.query_memory_limit_bytes)
             .field("total_memory_limit_bytes", &self.total_memory_limit_bytes)
@@ -226,6 +238,8 @@ impl Default for PgConfig {
             log_queries: false,
             replication: None,
             copy_chunk_rows: 100_000,
+            copy_dir: None,
+            copy_file_max_bytes: 1024 * 1024 * 1024,
             result_memory_limit_bytes: 0,
             query_memory_limit_bytes: crate::sql::mem_budget::env_limit(
                 crate::sql::mem_budget::QUERY_LIMIT_ENV,
@@ -311,6 +325,9 @@ struct ServerInner {
     config: PgConfig,
     manager: Arc<ConnectionManager>,
     startup: StartupKind,
+    /// Resolved operator directory for server-side COPY files. `None`
+    /// when `--copy-dir` was not supplied.
+    copy_dir: Option<copy_file::CopyDir>,
 }
 
 enum StartupKind {
@@ -377,11 +394,21 @@ impl ServerInner {
                 generator: RandomPidSecretKeyGenerator::default(),
             })),
         };
+        // Resolve --copy-dir once, here at startup, and refuse a
+        // directory that is the data dir, inside it, or contains it.
+        let copy_dir = match config.copy_dir.as_deref() {
+            None => None,
+            Some(dir) => Some(
+                copy_file::CopyDir::resolve(dir, engine.root(), config.copy_file_max_bytes)
+                    .map_err(|e| invalid_input(&e))?,
+            ),
+        };
         Ok(Arc::new(ServerInner {
             engine,
             config,
             manager,
             startup,
+            copy_dir,
         }))
     }
 
@@ -3738,6 +3765,9 @@ where
             return Response::Error(Box::new(err_info(code, msg)));
         }
         SessionCmd::CopyIn(spec) => {
+            if spec.file_path.is_some() {
+                return copy_from_file_response(inner, &session, client, spec, started).await;
+            }
             let timeout_ms = resolve_statement_timeout(inner, &session);
             let arming = arm_query_cancel(client, timeout_ms).await;
             let resp = start_copy_in(inner, &session, spec, arming.token.clone());
@@ -3751,6 +3781,9 @@ where
             return resp;
         }
         SessionCmd::CopyOut(spec) => {
+            if spec.file_path.is_some() {
+                return copy_to_file_response(inner, client, &session, spec, started).await;
+            }
             return copy_out_response(inner, client, spec, started).await;
         }
         SessionCmd::Other => {}
@@ -3957,6 +3990,453 @@ fn start_copy_in(
         ncols,
         futures::stream::empty::<PgWireResult<pgwire::messages::copy::CopyData>>(),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Server-side COPY FROM / TO a file (COPY-FILE)
+// ---------------------------------------------------------------------------
+
+/// Turn a `copy_file::FileError` into a wire error response.
+fn file_error_response(e: copy_file::FileError) -> Response {
+    Response::Error(Box::new(err_info(e.code, e.message)))
+}
+
+/// `COPY FROM '<path>'`: read the operator-approved file on the server
+/// and feed it through the *same* incremental parser / COPY transaction
+/// used by `COPY FROM STDIN`. There is no CopyData exchange: the whole
+/// statement completes with one CommandComplete (`COPY n`), in both the
+/// simple and extended protocols. Cancellation, atomicity and partial
+/// chunk landing are inherited unchanged from `CopyInState`.
+async fn copy_from_file_response<C>(
+    inner: &Arc<ServerInner>,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    client: &mut C,
+    spec: CopySpec,
+    started: std::time::Instant,
+) -> Response
+where
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::PortalStore: PortalStore,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    use std::io::Read;
+
+    let path = spec.file_path.clone().unwrap_or_default();
+    let dir = match &inner.copy_dir {
+        Some(d) => d,
+        None => return file_error_response(copy_file::CopyDir::disabled_error()),
+    };
+    let timeout_ms = resolve_statement_timeout(inner, session);
+    let arming = arm_query_cancel(client, timeout_ms).await;
+    let token = arming.token.clone();
+
+    // Build the COPY transaction state BEFORE opening the file. This is
+    // where `check_writes_allowed()` rejects followers and read-only
+    // engines, so a follower never touches a local file.
+    let handle = match inner.engine.lookup_table(&spec.table) {
+        Ok(h) => h,
+        Err(e) => {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    };
+    let schema = handle.schema().to_vec();
+    if let Err(e) = crate::sql::exec::reject_serial_in_raft(&inner.engine, &schema) {
+        arming.abort();
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    let target_indexes =
+        match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                arming.abort();
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
+        };
+    let target_defs: Vec<crate::types::ColumnDef> =
+        target_indexes.iter().map(|&i| schema[i].clone()).collect();
+    let designated = handle.designated_ts_index();
+    let builder = crate::sql::exec::PartitionedColumns::new_with_sequences(
+        schema,
+        &target_indexes,
+        designated,
+        Some(inner.engine.sequences()),
+    );
+    let state = match CopyInState::new(
+        inner.engine.clone(),
+        spec,
+        handle,
+        target_defs,
+        builder,
+        inner.config.copy_chunk_rows,
+        token.clone(),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    };
+    let read_file = match dir.open_read(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            arming.abort();
+            return file_error_response(e);
+        }
+    };
+
+    let engine = inner.engine.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut state = state;
+        let mut reader = std::io::BufReader::with_capacity(copy_file::READ_BUF, read_file.file);
+        let mut buf = vec![0u8; copy_file::READ_BUF];
+        let mut total = 0u64;
+        let mut io_error: Option<copy_file::FileError> = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if total > read_file.size {
+                        io_error = Some(copy_file::FileError {
+                            code: "54000",
+                            message: "COPY FROM file grew past its declared size while loading"
+                                .to_string(),
+                        });
+                        break;
+                    }
+                    state.feed(&engine, &buf[..n]);
+                    if state.error.is_some() {
+                        break; // a parse/data error surfaces at the end
+                    }
+                }
+                Err(e) => {
+                    io_error = Some(copy_file::FileError {
+                        code: "58000",
+                        message: format!("cannot read COPY FROM file: {e}"),
+                    });
+                    break;
+                }
+            }
+        }
+        let committed = if state.error.is_none() && io_error.is_none() {
+            state.finish(&engine)
+        } else {
+            state.abort_tx();
+            0
+        };
+        (state, io_error, committed)
+    })
+    .await;
+    let (mut state, io_error, committed) = match joined {
+        Ok(v) => v,
+        Err(_) => {
+            arming.abort();
+            return Response::Error(Box::new(err_info(
+                "XX000",
+                "internal error during COPY FROM file".to_string(),
+            )));
+        }
+    };
+    arming.abort();
+    let error = state
+        .error
+        .take()
+        .or_else(|| io_error.map(|e| err_info(e.code, e.message)));
+    inner.engine.metrics_registry().record_statement(
+        crate::ops::StatementKind::Copy,
+        error.is_some(),
+        started.elapsed(),
+        committed,
+    );
+    if committed > 0 {
+        if client.transaction_status() == TransactionStatus::Transaction {
+            lock_session(session).wrote_in_tx = true;
+        }
+        if let Some(s) = inner.replication_state() {
+            let _ = client
+                .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                    "esuyo_last_write_seq".to_string(),
+                    s.last_write_seq().to_string(),
+                )))
+                .await;
+        }
+    }
+    match error {
+        Some(e) => Response::Error(Box::new(e)),
+        None => Response::Execution(Tag::new("COPY").with_rows(committed as usize)),
+    }
+}
+
+/// `COPY TO '<path>'`: write the server-side file from a consistent
+/// snapshot using the same encoders as `COPY TO STDOUT`. Rows are
+/// streamed into a bounded writer (no per-row syscalls, bounded memory),
+/// then published atomically by rename. No CopyOutResponse is sent.
+async fn copy_to_file_response<C>(
+    inner: &Arc<ServerInner>,
+    client: &mut C,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    spec: CopySpec,
+    started: std::time::Instant,
+) -> Response
+where
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::PortalStore: PortalStore,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    use std::io::Write;
+
+    let path = spec.file_path.clone().unwrap_or_default();
+    let dir = match &inner.copy_dir {
+        Some(d) => d,
+        None => return file_error_response(copy_file::CopyDir::disabled_error()),
+    };
+    let timeout_ms = resolve_statement_timeout(inner, session);
+    let arming = arm_query_cancel(client, timeout_ms).await;
+    let token = arming.token.clone();
+    let engine = inner.engine.clone();
+    let mut pending = match dir.prepare_write(&path, spec.overwrite) {
+        Ok(p) => p,
+        Err(e) => {
+            arming.abort();
+            return file_error_response(e);
+        }
+    };
+    let digits = resolve_timestamp_precision(session);
+    let format = spec.format;
+    let max_bytes = inner.config.copy_file_max_bytes;
+
+    // Build the SELECT exactly as the STDOUT path does.
+    let (sql, table_defs) = if let Some(query) = spec.query.as_deref() {
+        (query.to_string(), None)
+    } else {
+        let handle = match engine.lookup_table(&spec.table) {
+            Ok(h) => h,
+            Err(e) => {
+                arming.abort();
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
+        };
+        let schema = handle.schema().to_vec();
+        let target_indexes =
+            match crate::sql::exec::resolve_target_indexes(&schema, spec.columns.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    arming.abort();
+                    return Response::Error(Box::new(map_engine_error(&e)));
+                }
+            };
+        let defs: Vec<crate::types::ColumnDef> =
+            target_indexes.iter().map(|&i| schema[i].clone()).collect();
+        let cols_sql = defs
+            .iter()
+            .map(|d| quote_ident(&d.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!("SELECT {cols_sql} FROM {}", quote_ident(&spec.table)),
+            Some(defs),
+        )
+    };
+    let (stmt, extras) = match engine.parse_one(&sql) {
+        Ok(v) => v,
+        Err(e) => {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    };
+    let ts_cursor = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
+        extras,
+    )));
+    let plan = match crate::sql::plan::plan_statement(&engine, &stmt, ts_cursor.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    };
+    if let Err(e) = crate::sql::ts_syntax::lock_cursor(&ts_cursor).finish() {
+        arming.abort();
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    let dict = engine.symbol_snapshot();
+    let now_ns = crate::sql::value::now_ns();
+
+    let streamable_sel = match &plan {
+        crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+            crate::sql::plan::QueryPlan::Select(sel)
+                if crate::sql::exec::CopyOutScanner::supports(sel)
+                    && sel.table.as_deref().is_some_and(|t| {
+                        engine.lookup_table(t).is_ok_and(|h| !h.is_in_memory())
+                    }) =>
+            {
+                Some(sel.as_ref().clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let mut rows: usize = 0;
+    let mut bytes: u64 = 0;
+    let mut write_error: Option<ErrorInfo> = None;
+    let mut persisted = false;
+
+    // Append one encoded chunk, enforcing the byte ceiling.
+    fn append(
+        pending: &mut copy_file::PendingWrite,
+        bytes: &mut u64,
+        max: u64,
+        chunk: &[u8],
+    ) -> Option<ErrorInfo> {
+        if *bytes + chunk.len() as u64 > max {
+            return Some(err_info(
+                "54000",
+                format!("COPY TO output exceeds the --copy-file-max-bytes limit ({max} bytes)"),
+            ));
+        }
+        match pending.write_all(chunk) {
+            Ok(()) => {
+                *bytes += chunk.len() as u64;
+                None
+            }
+            Err(e) => Some(err_info("58000", format!("COPY TO file write failed: {e}"))),
+        }
+    }
+
+    if let Some(sel) = streamable_sel {
+        let defs = table_defs.unwrap_or_else(|| copy_out_column_defs(&sel));
+        let prefix = copy::copy_out_initial_prefix(&spec, &defs);
+        let scanner = match crate::sql::exec::CopyOutScanner::new(
+            engine,
+            sel,
+            dict,
+            now_ns,
+            Some(token),
+            inner.config.copy_chunk_rows,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                arming.abort();
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
+        };
+        // The stream's recorder would count 0 rows; we record this
+        // statement ourselves below with the real row count.
+        let sink_metrics = StreamStatementRecorder::new(
+            inner.engine.metrics_registry(),
+            crate::ops::StatementKind::Copy,
+            started,
+        );
+        sink_metrics.dismiss();
+        let mut stream = copy_out::start_copy_out_stream(
+            scanner,
+            spec,
+            defs,
+            arming.token.clone(),
+            arming,
+            sink_metrics,
+            digits,
+        );
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(data) => {
+                    let chunk = data.data.as_ref();
+                    if let Some(e) = append(&mut pending, &mut bytes, max_bytes, chunk) {
+                        write_error = Some(e);
+                        break;
+                    }
+                    rows += 1;
+                }
+                Err(e) => {
+                    let info = match e {
+                        PgWireError::UserError(info) => *info,
+                        other => err_info("XX000", format!("{other}")),
+                    };
+                    write_error = Some(info);
+                    break;
+                }
+            }
+        }
+        // A zero-row COPY still emits the header as its only chunk.
+        if rows == 1 && bytes == prefix.len() as u64 && !prefix.is_empty() {
+            rows = 0;
+        }
+    } else {
+        // In-memory / non-streamable shapes: materialise the query,
+        // then encode in bounded chunks to the file.
+        let tok2 = token.clone();
+        let result = run_engine_blocking(engine, token.clone(), move |e| {
+            e.execute_with_cancel(&sql, tok2)
+        })
+        .await;
+        match result {
+            Ok(QueryResult::Rows(rs)) => {
+                let defs = table_defs.unwrap_or_else(|| match &plan {
+                    crate::sql::plan::LogicalPlan::Select(qp) => match qp.as_ref() {
+                        crate::sql::plan::QueryPlan::Select(sel) => copy_out_column_defs(sel),
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                });
+                match copy::encode_copy_out_rs_precision(&spec, &defs, &rs, Some(&token), digits) {
+                    Ok(chunks) => {
+                        let prefix = copy::copy_out_initial_prefix(&spec, &defs);
+                        for chunk in &chunks {
+                            if let Some(e) = append(&mut pending, &mut bytes, max_bytes, chunk) {
+                                write_error = Some(e);
+                                break;
+                            }
+                            rows += 1;
+                        }
+                        if rows == 1 && bytes == prefix.len() as u64 && !prefix.is_empty() {
+                            rows = 0;
+                        }
+                    }
+                    Err(e) => write_error = Some(map_engine_error(&e)),
+                }
+            }
+            Ok(QueryResult::Command { .. }) => {
+                write_error = Some(err_info(
+                    "XX000",
+                    "COPY TO file produced no rows".to_string(),
+                ));
+            }
+            Err(e) => write_error = Some(e),
+        }
+        arming.abort();
+    }
+
+    // PostgreSQL's binary COPY file ends with the -1 (0xFFFF) trailer;
+    // pgwire adds it for STDOUT, but here we write the file ourselves.
+    if write_error.is_none() && format == CopyFormat::Binary {
+        if let Some(e) = append(&mut pending, &mut bytes, max_bytes, &[0xFF, 0xFF]) {
+            write_error = Some(e);
+        }
+    }
+    if write_error.is_none() {
+        match pending.commit() {
+            Ok(_) => persisted = true,
+            Err(e) => write_error = Some(err_info(e.code, e.message)),
+        }
+    }
+    let failed = write_error.is_some();
+    if !persisted {
+        // PendingWrite's Drop unlinks the temp file.
+        drop(pending);
+    }
+    inner.engine.metrics_registry().record_statement(
+        crate::ops::StatementKind::Copy,
+        failed,
+        started.elapsed(),
+        rows as u64,
+    );
+    match write_error {
+        Some(e) => Response::Error(Box::new(e)),
+        None => Response::Execution(Tag::new("COPY").with_rows(rows)),
+    }
 }
 
 /// Column definitions for a projected SELECT used by `COPY (SELECT ...)`.

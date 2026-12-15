@@ -1,0 +1,629 @@
+//! Server-side `COPY FROM/TO '<path>'` wire tests (COPY-FILE).
+//!
+//! Happy paths use values computed independently in the test (not read
+//! back from the implementation). The adversarial section exercises the
+//! confinement rules through the real statement path over the wire.
+
+#![cfg(feature = "server")]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tokio_postgres::{Client, Config, NoTls};
+
+use esuyo_tsdb::pg::{start, AuthMode, PgConfig, ServerHandle};
+use esuyo_tsdb::Engine;
+
+struct Rig {
+    addr: SocketAddr,
+    server: ServerHandle,
+    #[allow(dead_code)]
+    data: tempfile::TempDir,
+    #[allow(dead_code)]
+    copy: tempfile::TempDir,
+    engine: Arc<Engine>,
+}
+
+async fn rig(copy_dir: Option<PathBuf>, max_bytes: u64) -> Rig {
+    rig_with_data(copy_dir, max_bytes, false).await
+}
+
+async fn rig_memory(copy_dir: Option<PathBuf>, max_bytes: u64) -> Rig {
+    rig_with_data(copy_dir, max_bytes, true).await
+}
+
+async fn rig_with_data(copy_dir: Option<PathBuf>, max_bytes: u64, in_memory: bool) -> Rig {
+    let data = tempfile::tempdir().expect("data tempdir");
+    let engine = if in_memory {
+        Arc::new(Engine::in_memory())
+    } else {
+        Arc::new(Engine::open(data.path()).expect("open disk engine"))
+    };
+    engine
+        .execute(
+            "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, amt NUMERIC(12,2)) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create table");
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        copy_dir,
+        copy_file_max_bytes: max_bytes,
+        ..Default::default()
+    };
+    let server = start(engine.clone(), cfg).await.expect("start server");
+    let addr = server.local_addr();
+    Rig {
+        addr,
+        server,
+        data,
+        copy: tempfile::tempdir().expect("copy tempdir"),
+        engine,
+    }
+}
+
+async fn connect(addr: SocketAddr) -> Client {
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1")
+        .port(addr.port())
+        .user("esuyo")
+        .dbname("esuyo");
+    let (client, connection) = cfg.connect(NoTls).await.expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+fn lit(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+}
+
+async fn query(
+    client: &Client,
+    sql: &str,
+) -> Result<Vec<Vec<Option<String>>>, tokio_postgres::Error> {
+    use tokio_postgres::SimpleQueryMessage;
+    let msgs = client.simple_query(sql).await?;
+    Ok(msgs
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(
+                (0..r.len())
+                    .map(|c| r.get(c).map(|s| s.to_string()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Command tag from a simple query's CommandComplete message.
+async fn tag(client: &Client, sql: &str) -> Result<String, tokio_postgres::Error> {
+    use tokio_postgres::SimpleQueryMessage;
+    let msgs = client.simple_query(sql).await?;
+    for m in msgs {
+        if let SimpleQueryMessage::CommandComplete(n) = m {
+            return Ok(format!("COPY {n}"));
+        }
+    }
+    panic!("no CommandComplete for {sql}");
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).expect("write file");
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn copy_from_csv_file_loads_two_days_with_nulls() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let src = copy.path().join("ticks.csv");
+    // Independent expected values, written literally below.
+    let csv = b"ts,sym,px,qty,amt\n\
+                2026-12-11 10:00:00,A,1.5,3,1.20\n\
+                2026-12-11 10:00:01,,,,\n\
+                2026-12-12 09:00:00,B,2.25,7,3.40\n";
+    write(&src, csv);
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+
+    let got = tag(
+        &client,
+        &format!(
+            "COPY trades FROM {} WITH (FORMAT csv, HEADER MATCH)",
+            lit(&src)
+        ),
+    )
+    .await
+    .expect("copy from file");
+    assert_eq!(got, "COPY 3", "unexpected tag");
+
+    let rows = query(&client, "SELECT sym, qty, amt FROM trades ORDER BY ts")
+        .await
+        .expect("select");
+    // Independent expectation derived from the CSV literals above.
+    let expected: Vec<[Option<&str>; 3]> = vec![
+        [Some("A"), Some("3"), Some("1.20")],
+        [None, None, None], // CSV: every empty field is NULL, including the symbol
+        [Some("B"), Some("7"), Some("3.40")],
+    ];
+    assert_eq!(rows.len(), expected.len(), "rows={rows:?}");
+    for (got, want) in rows.iter().zip(expected.iter()) {
+        let g: [Option<&str>; 3] = [got[0].as_deref(), got[1].as_deref(), got[2].as_deref()];
+        assert_eq!(&g, want, "row mismatch: {got:?}");
+    }
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_from_text_file_and_empty_input() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let src = copy.path().join("rows.txt");
+    // Text format: tab-delimited, \N is NULL.
+    write(
+        &src,
+        b"2026-12-11 11:00:00\tC\t4.75\t9\t8.10\n2026-12-12 11:00:00\tD\t\\N\t\\N\t\\N\n",
+    );
+    let empty = copy.path().join("empty.txt");
+    write(&empty, b"");
+
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    assert_eq!(
+        tag(&client, &format!("COPY trades FROM {}", lit(&src)))
+            .await
+            .expect("text copy"),
+        "COPY 2"
+    );
+    let rows = query(&client, "SELECT sym, qty FROM trades ORDER BY ts")
+        .await
+        .expect("select");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0].as_deref(), Some("C"));
+    assert_eq!(rows[0][1].as_deref(), Some("9"));
+    assert_eq!(rows[1][1], None, "NULL must stay NULL");
+    assert_eq!(
+        tag(&client, &format!("COPY trades FROM {}", lit(&empty)))
+            .await
+            .expect("empty copy"),
+        "COPY 0"
+    );
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_from_binary_file() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let src = copy.path().join("rows.bin");
+    let mut bin = Vec::new();
+    bin.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+    bin.extend_from_slice(&0i32.to_be_bytes());
+    bin.extend_from_slice(&0i32.to_be_bytes());
+    // one row: ts(i64 us), sym(text), px(f64), qty(i64), amt(text)
+    let micros = 946_684_800_000_000i64 + 12 * 3_600_000_000;
+    bin.extend_from_slice(&5i16.to_be_bytes());
+    bin.extend_from_slice(&8i32.to_be_bytes());
+    bin.extend_from_slice(&micros.to_be_bytes());
+    bin.extend_from_slice(&1i32.to_be_bytes());
+    bin.push(b'Z');
+    bin.extend_from_slice(&8i32.to_be_bytes());
+    bin.extend_from_slice(&10.5f64.to_be_bytes());
+    bin.extend_from_slice(&8i32.to_be_bytes());
+    bin.extend_from_slice(&11i64.to_be_bytes());
+    // NULL numeric (length -1), avoiding the binary NUMERIC layout.
+    bin.extend_from_slice(&(-1i32).to_be_bytes());
+    bin.extend_from_slice(&(-1i16).to_be_bytes());
+    write(&src, &bin);
+
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    assert_eq!(
+        tag(
+            &client,
+            &format!("COPY trades FROM {} WITH (FORMAT binary)", lit(&src))
+        )
+        .await
+        .expect("binary copy"),
+        "COPY 1"
+    );
+    let rows = query(&client, "SELECT sym, px, qty, amt FROM trades")
+        .await
+        .expect("select");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_deref(), Some("Z"));
+    assert_eq!(rows[0][2].as_deref(), Some("11"));
+    assert_eq!(rows[0][3], None, "NULL numeric stays NULL");
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_to_file_csv_then_overwrite_semantics() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let dst = copy.path().join("out.csv");
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    r.engine
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00','A',1.5,3,1.20), \
+             ('2026-12-12 10:00:00',NULL,NULL,NULL,NULL)",
+        )
+        .expect("seed");
+
+    assert_eq!(
+        tag(
+            &client,
+            &format!("COPY trades TO {} WITH (FORMAT csv, HEADER)", lit(&dst))
+        )
+        .await
+        .expect("copy to file"),
+        "COPY 2"
+    );
+    let text = std::fs::read_to_string(&dst).expect("read output");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "header + 2 rows: {text:?}");
+    assert_eq!(lines[0], "ts,sym,px,qty,amt");
+    assert!(lines[1].contains("A"));
+    // NULL amt is an empty CSV field, matching COPY TO STDOUT.
+
+    // Default: refuse to replace an existing target.
+    let err = client
+        .simple_query(&format!("COPY trades TO {}", lit(&dst)))
+        .await
+        .expect_err("must refuse overwrite by default");
+    assert!(db_msg(&err).contains("already exists"), "{err}");
+    // Explicit option: replace it.
+    assert_eq!(
+        tag(
+            &client,
+            &format!("COPY trades TO {} WITH (FORMAT csv, OVERWRITE)", lit(&dst))
+        )
+        .await
+        .expect("overwrite"),
+        "COPY 2"
+    );
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_to_file_from_memory_and_extended_protocol() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let dst = copy.path().join("out.txt");
+    let r = rig_memory(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    r.engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00','Q',9.5,1,4.20)")
+        .expect("seed");
+    // Extended protocol: prepare -> describe (NoData) -> execute.
+    let stmt = client
+        .prepare(&format!("COPY trades TO {}", lit(&dst)))
+        .await
+        .expect("prepare");
+    assert_eq!(stmt.columns().len(), 0, "COPY describes as NoData");
+    let n = client.execute(&stmt, &[]).await.expect("execute");
+    assert_eq!(n, 1, "one row copied");
+    let text = std::fs::read_to_string(&dst).expect("read output");
+    assert!(text.contains('Q'), "unexpected output: {text:?}");
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_to_file_sealed_deleted_updated_and_absolute_path() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    // An absolute path inside the copy dir is allowed.
+    let dst: PathBuf = copy.path().join("sealed.csv");
+    assert!(dst.is_absolute());
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    r.engine
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00','A',1.0,1,1.00), \
+             ('2026-12-11 10:00:01','B',2.0,2,2.00), \
+             ('2026-12-12 10:00:00','C',3.0,3,3.00), \
+             ('2026-12-12 10:00:01','D',4.0,4,4.00)",
+        )
+        .expect("seed");
+    r.engine
+        .execute("SEAL TABLE trades FOR DATE '2026-12-11'")
+        .expect("seal day 1");
+    r.engine
+        .execute("DELETE FROM trades WHERE sym = 'B'")
+        .expect("delete sealed row");
+    r.engine
+        .execute("DELETE FROM trades WHERE sym = 'D'")
+        .expect("delete unsealed row");
+    r.engine
+        .execute("UPDATE trades SET px = 33.0 WHERE sym = 'C'")
+        .expect("update row");
+
+    let client = connect(r.addr).await;
+    assert_eq!(
+        tag(
+            &client,
+            &format!("COPY trades TO {} WITH (FORMAT csv)", lit(&dst))
+        )
+        .await
+        .expect("copy to absolute file"),
+        "COPY 2"
+    );
+    let text = std::fs::read_to_string(&dst).expect("read output");
+    // Independent expectation: only A and the updated C remain.
+    assert_eq!(text.lines().count(), 2, "unexpected output: {text:?}");
+    assert!(text.contains(",A,1,"), "missing A: {text:?}");
+    assert!(text.contains(",C,33,"), "missing updated C: {text:?}");
+    assert!(!text.contains(",B,"), "deleted sealed row leaked: {text:?}");
+    assert!(
+        !text.contains(",D,"),
+        "deleted unsealed row leaked: {text:?}"
+    );
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn copy_query_to_file_nonstreamable_shape() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let dst = copy.path().join("query.csv");
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    r.engine
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00','C',1,1,1), \
+             ('2026-12-11 10:00:01','A',2,2,2), \
+             ('2026-12-11 10:00:02','B',3,3,3)",
+        )
+        .expect("seed");
+    let client = connect(r.addr).await;
+    // ORDER BY forces the materialised (non-streamable) COPY OUT path.
+    assert_eq!(
+        tag(
+            &client,
+            &format!(
+                "COPY (SELECT sym, qty FROM trades ORDER BY sym) TO {} WITH (FORMAT csv, HEADER)",
+                lit(&dst)
+            )
+        )
+        .await
+        .expect("query copy to file"),
+        "COPY 3"
+    );
+    let text = std::fs::read_to_string(&dst).expect("read output");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "sym,qty", "wrong header: {text:?}");
+    assert_eq!(lines[1], "A,2");
+    assert_eq!(lines[2], "B,3");
+    assert_eq!(lines[3], "C,1");
+    r.server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial / security properties
+// ---------------------------------------------------------------------------
+
+fn db_msg(e: &tokio_postgres::Error) -> String {
+    e.as_db_error()
+        .map(|d| d.message().to_string())
+        .unwrap_or_else(|| e.to_string())
+}
+
+async fn refused(client: &Client, sql: &str) -> String {
+    let err = client
+        .simple_query(sql)
+        .await
+        .expect_err("statement must be refused");
+    db_msg(&err)
+}
+
+#[tokio::test]
+async fn attack_01_no_copy_dir_is_refused_with_enable_hint() {
+    let r = rig(None, 1 << 20).await;
+    let client = connect(r.addr).await;
+    let msg = refused(&client, "COPY trades FROM '/etc/passwd'").await;
+    assert!(msg.contains("--copy-dir"), "no hint in: {msg}");
+    let msg2 = refused(&client, "COPY trades TO '/tmp/x.csv'").await;
+    assert!(msg2.contains("--copy-dir"), "no hint in: {msg2}");
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn attack_02_absolute_outside_and_dotdot_escape() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    let cases: Vec<String> = vec![
+        "COPY trades FROM '/etc/passwd'".to_string(),
+        "COPY trades FROM '/proc/self/environ'".to_string(),
+        "COPY trades TO '/dev/null'".to_string(),
+        format!(
+            "COPY trades FROM '{}'",
+            copy.path().join("../../etc/passwd").to_string_lossy()
+        ),
+        "COPY trades FROM '../outside.csv'".to_string(),
+        "COPY trades FROM 'sub/../../outside.csv'".to_string(),
+    ];
+    for sql in &cases {
+        let msg = refused(&client, sql).await;
+        assert!(
+            msg.contains("outside") || msg.contains("COPY file"),
+            "unexpected message for {sql}: {msg}"
+        );
+    }
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn attack_03_symlink_escape_is_refused() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let outside = tempfile::tempdir().expect("outside dir");
+    let secret = outside.path().join("secret.csv");
+    write(&secret, b"2026-12-11 00:00:00\tSECRET\t1\t1\t1\n");
+
+    // Final component symlink.
+    let link_file = copy.path().join("link.csv");
+    std::os::unix::fs::symlink(&secret, &link_file).expect("symlink file");
+    // Intermediate component symlink.
+    let link_dir = copy.path().join("linkdir");
+    std::os::unix::fs::symlink(outside.path(), &link_dir).expect("symlink dir");
+    let via_dir = link_dir.join("secret.csv");
+
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    for sql in [
+        format!("COPY trades FROM {}", lit(&link_file)),
+        format!("COPY trades FROM {}", lit(&via_dir)),
+        format!("COPY trades TO {}", lit(&link_file)),
+    ] {
+        let msg = refused(&client, &sql).await;
+        assert!(
+            msg.contains("symlink") || msg.contains("COPY file") || msg.contains("already exists"),
+            "unexpected message for {sql}: {msg}"
+        );
+    }
+    let rows = query(&client, "SELECT COUNT(*) FROM trades")
+        .await
+        .expect("count");
+    assert_eq!(rows[0][0].as_deref(), Some("0"), "no secret rows may land");
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn attack_04_fifo_and_data_directory_paths() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let fifo = copy.path().join("pipe");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+    let msg = refused(&client, &format!("COPY trades FROM {}", lit(&fifo))).await;
+    assert!(msg.contains("regular file"), "unexpected: {msg}");
+    // A directory is not a file either.
+    let msg = refused(&client, &format!("COPY trades FROM {}", lit(copy.path()))).await;
+    assert!(
+        msg.contains("COPY file") || msg.contains("regular file"),
+        "unexpected: {msg}"
+    );
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn attack_05_size_limit_and_long_path() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let big = copy.path().join("big.csv");
+    write(&big, &vec![b'x'; 5000]);
+    let r = rig(Some(copy.path().to_path_buf()), 1024).await;
+    let client = connect(r.addr).await;
+    let msg = refused(&client, &format!("COPY trades FROM {}", lit(&big))).await;
+    assert!(
+        msg.contains("max-bytes") || msg.contains("limit"),
+        "unexpected: {msg}"
+    );
+
+    let long = "x".repeat(5000);
+    let msg = refused(&client, &format!("COPY trades FROM '{long}'")).await;
+    assert!(msg.contains("too long"), "unexpected: {msg}");
+    // NUL and control characters are rejected before any syscall.
+    let msg = refused(&client, "COPY trades FROM E'a\\x00b'").await;
+    assert!(
+        msg.contains("NUL") || msg.contains("COPY file"),
+        "unexpected: {msg}"
+    );
+    let msg = refused(&client, "COPY trades FROM E'a\\nb'").await;
+    assert!(
+        msg.contains("control") || msg.contains("COPY file"),
+        "unexpected: {msg}"
+    );
+    r.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn attack_06_copy_dir_equal_to_or_containing_data_dir_refused() {
+    let data = tempfile::tempdir().expect("data dir");
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        auth: AuthMode::Trust,
+        copy_dir: Some(data.path().to_path_buf()),
+        ..Default::default()
+    };
+    let engine = Arc::new(Engine::open(data.path()).expect("open"));
+    let err = start(engine, cfg)
+        .await
+        .err()
+        .expect("copy dir == data dir");
+    assert!(err.to_string().contains("data directory"), "{err}");
+
+    // A parent of the data dir must also be refused.
+    let parent = data.path().parent().unwrap().to_path_buf();
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        auth: AuthMode::Trust,
+        copy_dir: Some(parent),
+        ..Default::default()
+    };
+    let engine = Arc::new(Engine::open(data.path()).expect("open"));
+    let err = start(engine, cfg)
+        .await
+        .err()
+        .expect("copy dir contains data dir");
+    assert!(err.to_string().contains("data directory"), "{err}");
+}
+
+#[tokio::test]
+async fn attack_07_component_swapped_to_symlink_during_load() {
+    // The outside file has different values from the file inside the
+    // copy dir. Whatever the race outcome, either the statement is
+    // refused or only the in-dir values may land — never the secret.
+    let copy = tempfile::tempdir().expect("copy dir");
+    let outside = tempfile::tempdir().expect("outside dir");
+    let sub = copy.path().join("sub");
+    std::fs::create_dir(&sub).expect("mkdir sub");
+    let good = sub.join("rows.csv");
+    let secret = outside.path().join("rows.csv");
+    let good_bytes = b"2026-12-11 00:00:00\tGOOD\t1\t1\t1\n".repeat(20000);
+    let secret_bytes = b"2026-12-11 00:00:00\tSECRET\t9\t9\t9\n".repeat(20000);
+    write(&good, &good_bytes);
+    write(&secret, &secret_bytes);
+
+    let r = rig(Some(copy.path().to_path_buf()), 64 << 20).await;
+    let client = connect(r.addr).await;
+    let sql = format!("COPY trades FROM {}", lit(&good));
+
+    // Flip `sub` into a symlink while the COPY is reading. If the open
+    // already happened our descriptor keeps the original directory.
+    let sub2 = sub.clone();
+    let outside2 = outside.path().to_path_buf();
+    let flipper = tokio::task::spawn_blocking(move || {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let backup = sub2.with_extension("bak");
+        let _ = std::fs::rename(&sub2, &backup);
+        let _ = std::os::unix::fs::symlink(&outside2, &sub2);
+    });
+
+    let outcome = client.simple_query(&sql).await;
+    flipper.await.expect("flipper join");
+    match outcome {
+        Err(e) => {
+            // The symlink was seen during resolution: refused.
+            assert!(
+                db_msg(&e).contains("symlink") || db_msg(&e).contains("COPY file"),
+                "unexpected refusal: {e}"
+            );
+        }
+        Ok(_) => {
+            let rows = query(&client, "SELECT DISTINCT sym FROM trades")
+                .await
+                .expect("select");
+            let syms: Vec<&str> = rows.iter().map(|r| r[0].as_deref().unwrap_or("")).collect();
+            assert!(!syms.contains(&"SECRET"), "secret leaked: {syms:?}");
+            assert!(syms.contains(&"GOOD"), "no rows loaded: {syms:?}");
+        }
+    }
+    r.server.shutdown().await;
+}

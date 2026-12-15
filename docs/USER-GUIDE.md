@@ -590,7 +590,8 @@ Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over
 psql, psycopg, JDBC, or any client that speaks `COPY FROM STDIN` /
 `TO STDOUT` (the gateway forwards it too; see
 [Gateway](#the-gateway)). Server-side file paths
-(`COPY t FROM '/path/file'`) are not supported.
+(`COPY t FROM '/path/file'`) are also supported when the operator opts in
+with `--copy-dir`; see [Server-side COPY files](#server-side-copy-files).
 
 With psql, `\copy` is the client-side form (it streams the file over
 `COPY FROM STDIN`):
@@ -657,6 +658,72 @@ SELECT COUNT(*) FROM cp;
 
 A zero-row `COPY ... TO STDOUT` still emits the CSV header or binary
 signature/trailer framing (as PostgreSQL does) and reports `COPY 0`.
+
+### Server-side COPY files
+
+By default `COPY FROM '<path>'` and `COPY TO '<path>'` are refused with
+`42501` and a message explaining how to enable them. An operator can
+enable them (Linux only) by starting the server with a dedicated
+directory:
+
+```sh
+esuyo-server --data-dir /var/lib/esuyo --copy-dir /var/lib/esuyo/import \
+  --copy-file-max-bytes 1073741824
+```
+
+There is no config file in this version; every server setting is a
+command-line flag, so `--copy-dir` follows the same pattern as
+`--copy-chunk-rows` / `--data-dir`. The directory must already exist,
+must not be the data directory, must not be inside it, and must not
+contain it — this is checked at startup. `:memory:` engines have no data
+directory to conflict with.
+
+With the flag set:
+
+```sql
+COPY trades FROM '/var/lib/esuyo/import/ticks.csv'
+  WITH (FORMAT csv, HEADER match);          -- COPY 3
+COPY trades FROM 'export/ticks.csv';        -- relative to --copy-dir
+COPY (SELECT * FROM trades WHERE sym = 'A')
+  TO '/var/lib/esuyo/import/out.csv' WITH (FORMAT csv, HEADER);
+COPY trades TO 'out.bin' WITH (FORMAT binary);
+```
+
+The path may be absolute or relative; either way it must resolve inside
+`--copy-dir`. All the `COPY` format options work exactly as for STDIN /
+STDOUT (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
+`ENCODING`). `COPY TO` adds one new option, `OVERWRITE`: without it an
+existing target is refused (`42501`); with `WITH (OVERWRITE)` the file is
+replaced atomically. `SUBSCRIBE` remains STDOUT-only.
+
+Security properties (all enforced at open time, not by a separate check):
+
+* paths are resolved one component at a time with `openat(O_NOFOLLOW)`;
+  symlinks (even ones pointing back inside) and `..` that escapes the
+  copy dir are refused;
+* only regular files are accepted — FIFOs, device files (`/dev/*`),
+  `/proc/*`, directories and sockets are refused;
+* NUL bytes, control characters, non-UTF-8 names and paths over 4096
+  bytes (or components over 255) are refused;
+* a file larger than `--copy-file-max-bytes` (default 1 GiB) is refused
+  from `fstat` on the opened descriptor, and growth during the load also
+  fails the statement;
+* `COPY TO` writes mode-0600 data to a temporary file in the same
+  directory, fsyncs it, then publishes it with an atomic
+  `renameat2(RENAME_NOREPLACE)` (or `renameat` with `OVERWRITE`);
+* the same cancellation and all-or-nothing transaction semantics as
+  `COPY FROM STDIN` apply; statement privileges are unchanged (the
+  server currently has a single authenticated user, treated as
+  superuser; writes are additionally gated by leader/standalone role);
+* in replicated modes only the leader reads/writes the file — followers
+  apply replicated rows and never open local files. The gateway treats
+  these statements as ordinary leader-bound writes and passes them
+  through; the client sends no CopyData and receives no CopyOutResponse.
+
+Files are streamed with large buffered reads/writes, so memory stays
+bounded and there are no per-row syscalls. INSERT performance is
+unchanged. `\copy` remains the client-side alternative and needs no
+server flag.
 
 Python COPY examples are in [Connecting with Python](#connecting-with-python-psycopg-3).
 
