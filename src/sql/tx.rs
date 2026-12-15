@@ -1999,6 +1999,20 @@ impl crate::Engine {
                 handle.set_auto_seal_hold(part.date, false);
             }
         }
+        // Disk COPY lands through TxChunk/TxCommit records and its
+        // commit path uses segment merges / new-partition publish —
+        // never `append_columns_data*` — so `n_tup_ins` was never
+        // advanced. (In-memory COPY already goes through
+        // `append_columns_data` above, which counts it.) Count the
+        // committed rows once on the first successful disk apply
+        // (already-resolved / already-merged redo paths return
+        // above). Shared by standalone, manual and Raft modes.
+        if !is_mem {
+            let copied_rows: usize = partitions.iter().map(|p| p.row_count as usize).sum();
+            if copied_rows > 0 {
+                handle.table_stats().record_inserts(copied_rows);
+            }
+        }
         self.tx_record_outcome(txid, TxOutcome::Committed);
         self.tx_rebuild_blocked();
         self.tx_drain_pending()?;

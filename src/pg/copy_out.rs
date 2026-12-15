@@ -86,6 +86,7 @@ impl Drop for CopyOutBody {
 /// Start a streaming COPY OUT. `scanner` owns the consistent snapshot;
 /// the blocking producer checks the token between chunks and never
 /// holds a lock that could block writers while waiting for the client.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_copy_out_stream(
     mut scanner: CopyOutScanner,
     spec: CopySpec,
@@ -94,9 +95,13 @@ pub(crate) fn start_copy_out_stream(
     arming: QueryCancel,
     metrics: StreamStatementRecorder,
     digits: usize,
+    zone_name: String,
 ) -> CopyOutBody {
     let (tx, rx) = mpsc::channel(STREAM_QUEUE);
     tokio::task::spawn_blocking(move || {
+        // TIMESTAMPTZ text renders in the session zone (PostgreSQL);
+        // the producer thread's thread-local defaults to UTC.
+        let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
         let mut prefix = super::copy::copy_out_initial_prefix(&spec, &defs);
         let mut pending: Vec<Vec<u8>> = Vec::with_capacity(ENCODE_BATCH_ROWS);
         loop {
