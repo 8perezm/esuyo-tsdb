@@ -406,7 +406,7 @@ async fn auth_scram_success_and_wrong_password_rejected() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Scram, Some("s3cret")).await;
     let client = connect_ok(addr, "esuyo", Some("s3cret")).await;
     let rows = client.query("SELECT 1", &[]).await.expect("scram query");
-    assert_eq!(rows[0].get::<_, i64>(0), 1);
+    assert_eq!(rows[0].get::<_, i32>(0), 1);
     // Wrong password and wrong user are both rejected.
     assert!(connect(addr, "esuyo", Some("wrong")).await.is_err());
     assert!(connect(addr, "mallory", Some("s3cret")).await.is_err());
@@ -418,7 +418,7 @@ async fn auth_md5_success_and_wrong_password_rejected() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Md5, Some("md5pw")).await;
     let client = connect_ok(addr, "esuyo", Some("md5pw")).await;
     let rows = client.query("SELECT 42", &[]).await.expect("md5 query");
-    assert_eq!(rows[0].get::<_, i64>(0), 42);
+    assert_eq!(rows[0].get::<_, i32>(0), 42);
     assert!(connect(addr, "esuyo", Some("nope")).await.is_err());
     handle.shutdown().await;
 }
@@ -431,7 +431,7 @@ async fn auth_cleartext_success_and_wrong_password_rejected() {
         .query("SELECT 7", &[])
         .await
         .expect("cleartext query");
-    assert_eq!(rows[0].get::<_, i64>(0), 7);
+    assert_eq!(rows[0].get::<_, i32>(0), 7);
     assert!(connect(addr, "esuyo", Some("bad")).await.is_err());
     handle.shutdown().await;
 }
@@ -441,7 +441,7 @@ async fn auth_trust_accepts_any_password_and_rejects_non_loopback() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
     let client = connect_ok(addr, "whoever", None).await;
     let rows = client.query("SELECT 3", &[]).await.expect("trust query");
-    assert_eq!(rows[0].get::<_, i64>(0), 3);
+    assert_eq!(rows[0].get::<_, i32>(0), 3);
     handle.shutdown().await;
 
     // Trust on a non-loopback listener must be refused at startup.
@@ -746,7 +746,7 @@ async fn extended_typed_parameters() {
         .expect("prepare again");
     assert!(client.query(&stmt, &[&1i64, &2i64]).await.is_err());
     let rows = client.query("SELECT 1", &[]).await.expect("still usable");
-    assert_eq!(rows[0].get::<_, i64>(0), 1);
+    assert_eq!(rows[0].get::<_, i32>(0), 1);
     handle.shutdown().await;
 }
 
@@ -975,7 +975,7 @@ async fn raw_binary_parameters_and_results() {
     let msgs = read_until_ready(&mut stream).await;
     let row = msgs.iter().find(|(k, _)| *k == b'D').expect("data row");
     let values = decode_text_row(&row.1);
-    assert_eq!(values[0].as_deref(), Some("2026-12-11 10:00:00.000000"));
+    assert_eq!(values[0].as_deref(), Some("2026-12-11 10:00:00"));
     handle.shutdown().await;
 }
 
@@ -1055,7 +1055,7 @@ async fn session_selects_and_unsupported_statements() {
     assert!(rows[0].get::<_, i64>(4) > 0);
 
     let rows = client.query("SELECT 1", &[]).await.expect("select 1");
-    assert_eq!(rows[0].get::<_, i64>(0), 1);
+    assert_eq!(rows[0].get::<_, i32>(0), 1);
 
     for sql in ["LISTEN chan", "NOTIFY chan, 'x'", "UNLISTEN chan"] {
         client
@@ -1426,19 +1426,22 @@ async fn grafana_queries() {
         )
         .await
         .expect("prepare grafana");
-    // floor(...) * 60 is float8.
-    assert_eq!(stmt.columns()[0].type_().oid(), Type::FLOAT8.oid());
-    let rows = client.query(&stmt, &[]).await.expect("grafana query");
-    assert_eq!(
-        rows.len(),
-        3,
-        "rows: {:?}",
-        rows.iter().map(|r| r.get::<_, f64>(0)).collect::<Vec<_>>()
-    );
-    assert!((rows[0].get::<_, f64>(0) - epoch_1000).abs() < 1e-6);
-    assert!((rows[0].get::<_, f64>(1) - 191.75).abs() < 1e-9);
-    assert!((rows[1].get::<_, f64>(0) - (epoch_1000 + 60.0)).abs() < 1e-6);
-    assert!((rows[2].get::<_, f64>(0) - (epoch_1000 + 3600.0)).abs() < 1e-6);
+    // extract() is numeric (PG14+), so floor(...) * 60 is numeric too.
+    assert_eq!(stmt.columns()[0].type_().oid(), Type::NUMERIC.oid());
+    let rows = simple_text_rows(
+        &mut client,
+        "SELECT floor(extract(epoch from ts)/60)*60 AS \"time\", avg(px) AS \"avg\" \
+         FROM trades \
+         WHERE ts BETWEEN '2026-12-11T10:00:00Z' AND '2026-12-11T11:00:00Z' \
+         GROUP BY 1 ORDER BY 1",
+    )
+    .await;
+    assert_eq!(rows.len(), 3, "rows: {rows:?}");
+    let v = |r: usize, c: usize| rows[r][c].as_deref().unwrap().parse::<f64>().unwrap();
+    assert!((v(0, 0) - epoch_1000).abs() < 1e-6);
+    assert!((v(0, 1) - 191.75).abs() < 1e-9);
+    assert!((v(1, 0) - (epoch_1000 + 60.0)).abs() < 1e-6);
+    assert!((v(2, 0) - (epoch_1000 + 3600.0)).abs() < 1e-6);
 
     // date_part('epoch') and to_timestamp(double).
     let rows = client
@@ -1452,7 +1455,7 @@ async fn grafana_queries() {
     let rows = simple_text_rows(&mut client, "SELECT to_timestamp(0)").await;
     // to_timestamp returns timestamptz (review tz5/F2): text timestamps
     // carry six fractional digits (microseconds) plus the session offset.
-    assert_eq!(rows[0][0].as_deref(), Some("1970-01-01 00:00:00.000000+00"));
+    assert_eq!(rows[0][0].as_deref(), Some("1970-01-01 00:00:00+00"));
 
     // date_trunc form.
     let rows = client
@@ -2495,7 +2498,7 @@ async fn pgwire_tz_session_copy_and_params() {
             "SELECT (TIMESTAMPTZ '2024-01-15 12:00:00+00')::text"
         )
         .await,
-        vec![vec![Some("2024-01-15 17:00:00.000000+05".to_string())]]
+        vec![vec![Some("2024-01-15 17:00:00+05".to_string())]]
     );
 
     // Defect #2 over the extended protocol (binary params/results):
@@ -2510,7 +2513,7 @@ async fn pgwire_tz_session_copy_and_params() {
         .query_one(&stmt, &[&2.0f64])
         .await
         .expect("extended tz text");
-    assert_eq!(row.get::<_, String>(0), "2024-11-03 01:30:00.000000-04");
+    assert_eq!(row.get::<_, String>(0), "2024-11-03 01:30:00-04");
     let stmt = client
         .prepare_typed("SELECT tz FROM mp WHERE px = $1", &[Type::FLOAT8])
         .await
@@ -2572,13 +2575,13 @@ async fn pgwire_tz_session_copy_and_params() {
     sink.finish().await.expect("copy finish");
     assert_eq!(
         simple_text_rows(&mut client, "SELECT (tz)::text FROM cf").await,
-        vec![vec![Some("2024-01-15 12:00:00.000000-05".to_string())]],
+        vec![vec![Some("2024-01-15 12:00:00-05".to_string())]],
         "COPY FROM must decode offset-less timestamptz in the session zone"
     );
     simple_text_rows(&mut client, "SET TIME ZONE 'UTC'").await;
     assert_eq!(
         simple_text_rows(&mut client, "SELECT (tz)::text FROM cf").await,
-        vec![vec![Some("2024-01-15 17:00:00.000000+00".to_string())]]
+        vec![vec![Some("2024-01-15 17:00:00+00".to_string())]]
     );
 
     // Defect #17: COPY TO text renders TIMESTAMPTZ in the session
@@ -2600,7 +2603,7 @@ async fn pgwire_tz_session_copy_and_params() {
         }
         let text = String::from_utf8_lossy(&data);
         assert!(
-            text.contains("2024-01-15 12:00:00.000000-05"),
+            text.contains("2024-01-15 12:00:00-05"),
             "COPY TO must render in session zone ({stmt_sql}): {text:?}"
         );
     }
@@ -2640,7 +2643,7 @@ async fn pgwire_set_local_time_zone_scoping() {
             "SELECT (TIMESTAMPTZ '2024-01-15 17:00:00+00')::text"
         )
         .await,
-        vec![vec![Some("2024-01-15 12:00:00.000000-05".to_string())]]
+        vec![vec![Some("2024-01-15 12:00:00-05".to_string())]]
     );
     simple_text_rows(&mut client, "COMMIT").await;
     assert_eq!(
@@ -2730,7 +2733,7 @@ async fn pgwire_startup_timezone_option() {
             "SELECT (TIMESTAMPTZ '2024-01-15 17:00:00+00')::text"
         )
         .await,
-        vec![vec![Some("2024-01-15 12:00:00.000000-05".to_string())]]
+        vec![vec![Some("2024-01-15 12:00:00-05".to_string())]]
     );
 
     handle.shutdown().await;

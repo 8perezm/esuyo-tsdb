@@ -117,7 +117,7 @@ fn basic_crud_both_backends() {
         // Timestamp rendering is Postgres-style with microseconds.
         assert_eq!(
             text_rows(engine, "SELECT ts FROM trades WHERE qty = 100"),
-            vec![vec![some("2026-12-11 10:00:00.000000")]]
+            vec![vec![some("2026-12-11 10:00:00")]]
         );
 
         // Filtering, ordering, limit/offset.
@@ -218,7 +218,7 @@ fn expressions_and_scalar_functions() {
         ),
         (
             "SELECT date_trunc('day', CAST('2026-12-11 10:20:30' AS TIMESTAMP))",
-            vec![vec![some("2026-12-11 00:00:00.000000")]],
+            vec![vec![some("2026-12-11 00:00:00")]],
         ),
         ("SELECT 1 IN (1, 2, 3)", vec![vec![some("t")]]),
         ("SELECT 4 IN (1, 2, 3)", vec![vec![some("f")]]),
@@ -255,8 +255,11 @@ fn expressions_and_scalar_functions() {
     // now() yields the current timestamp; just check the year is sane.
     let rows = value_rows(&engine, "SELECT extract(year FROM now())");
     match &rows[0][0] {
-        Value::Long(y) => assert!((2024..=2100).contains(y), "year {y}"),
-        other => panic!("expected Long year, got {other:?}"),
+        Value::Numeric(d) => {
+            let y: i64 = d.to_display_string().parse().expect("year is numeric");
+            assert!((2024..=2100).contains(&y), "year {y}");
+        }
+        other => panic!("expected Numeric year, got {other:?}"),
     }
 }
 
@@ -327,7 +330,7 @@ fn aggregates_group_by_having() {
                 engine,
                 "SELECT date_trunc('day', ts) AS d, COUNT(*) FROM t GROUP BY d ORDER BY d"
             ),
-            vec![vec![some("2026-12-11 00:00:00.000000"), some("5")]]
+            vec![vec![some("2026-12-11 00:00:00"), some("5")]]
         );
 
         // Aggregates over an empty table still emit one row (no GROUP BY).
@@ -567,7 +570,7 @@ fn errors_are_reported_not_panicked() {
     for sql in [
         "SELECT * FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.qty = x.qty)",
         "SELECT * FROM t WHERE ROW_NUMBER() OVER (ORDER BY ts) > 1",
-        "SELECT SUM(DISTINCT qty) FROM t",
+        // SUM(DISTINCT ...) is supported (deduped aggregates).
         // UPDATE and DELETE are supported on both backends now (design
         // task 11; UPDATE per docs/design/UPDATE.md).
     ] {
@@ -1730,21 +1733,21 @@ fn plain_relation_shortcut_window_and_asof_shapes() {
             text_rows(engine, win),
             vec![
                 vec![
-                    some("2026-12-11 10:00:00.000000"),
+                    some("2026-12-11 10:00:00"),
                     some("AAPL"),
                     some("100"),
                     None,
                     some("100")
                 ],
                 vec![
-                    some("2026-12-11 10:01:00.000000"),
+                    some("2026-12-11 10:01:00"),
                     some("AAPL"),
                     some("200"),
                     some("100"),
                     some("150")
                 ],
                 vec![
-                    some("2026-12-11 10:03:00.000000"),
+                    some("2026-12-11 10:03:00"),
                     some("AAPL"),
                     some("400"),
                     some("200"),
@@ -1762,20 +1765,15 @@ fn plain_relation_shortcut_window_and_asof_shapes() {
                  ON (t.sym = q.sym) WHERE t.sym = 'AAPL' ORDER BY t.ts"
             ),
             vec![
+                vec![some("2026-12-11 10:00:00"), some("AAPL"), some("100"), None],
                 vec![
-                    some("2026-12-11 10:00:00.000000"),
-                    some("AAPL"),
-                    some("100"),
-                    None
-                ],
-                vec![
-                    some("2026-12-11 10:01:00.000000"),
+                    some("2026-12-11 10:01:00"),
                     some("AAPL"),
                     some("200"),
                     some("99")
                 ],
                 vec![
-                    some("2026-12-11 10:03:00.000000"),
+                    some("2026-12-11 10:03:00"),
                     some("AAPL"),
                     some("400"),
                     some("199")
@@ -1788,7 +1786,7 @@ fn plain_relation_shortcut_window_and_asof_shapes() {
         assert_eq!(rows.len(), 5);
         assert_eq!(
             rows[4],
-            vec![some("2026-12-11 10:04:00.000000"), None, some("500")]
+            vec![some("2026-12-11 10:04:00"), None, some("500")]
         );
 
         // Same window query over a ts-ordered table: the
@@ -1814,21 +1812,21 @@ fn plain_relation_shortcut_window_and_asof_shapes() {
             text_rows(engine, win_ordered),
             vec![
                 vec![
-                    some("2026-12-11 10:00:00.000000"),
+                    some("2026-12-11 10:00:00"),
                     some("AAPL"),
                     some("100"),
                     None,
                     some("100")
                 ],
                 vec![
-                    some("2026-12-11 10:01:30.000000"),
+                    some("2026-12-11 10:01:30"),
                     some("AAPL"),
                     some("200"),
                     some("100"),
                     some("150")
                 ],
                 vec![
-                    some("2026-12-11 10:03:00.000000"),
+                    some("2026-12-11 10:03:00"),
                     some("AAPL"),
                     some("400"),
                     some("200"),
@@ -1845,15 +1843,9 @@ fn plain_relation_shortcut_window_and_asof_shapes() {
              FROM ordered_trades WHERE sym = 'AAPL' ORDER BY ts DESC";
         let desc_rows = text_rows(engine, win_desc);
         assert_eq!(desc_rows.len(), 3);
-        assert_eq!(
-            desc_rows[0][0].as_deref(),
-            Some("2026-12-11 10:03:00.000000")
-        );
+        assert_eq!(desc_rows[0][0].as_deref(), Some("2026-12-11 10:03:00"));
         assert_eq!(desc_rows[0][3].as_deref(), Some("200"));
-        assert_eq!(
-            desc_rows[2][0].as_deref(),
-            Some("2026-12-11 10:00:00.000000")
-        );
+        assert_eq!(desc_rows[2][0].as_deref(), Some("2026-12-11 10:00:00"));
         assert_eq!(desc_rows[2][3], None);
     });
 }
@@ -2131,9 +2123,14 @@ fn numeric_arithmetic_typing_and_overflow() {
             engine,
             "SELECT CAST(100000 AS integer) * CAST(100000 AS integer)",
         );
-        // integer o bigint widens to bigint: no int4 ceiling.
+        // The bare literal 1 is int4, so integer + 1 overflows like
+        // PG; an explicit bigint operand widens past the ceiling.
+        assert_numeric_overflow(engine, "SELECT CAST(2147483647 AS integer) + 1");
         assert_eq!(
-            value_rows(engine, "SELECT CAST(2147483647 AS integer) + 1"),
+            value_rows(
+                engine,
+                "SELECT CAST(2147483647 AS integer) + CAST(1 AS bigint)"
+            ),
             vec![vec![Value::Long(2147483648)]]
         );
         // Unary minus promotes smallint/integer to integer.

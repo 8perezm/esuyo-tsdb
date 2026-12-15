@@ -34,9 +34,42 @@ and is not ranked as a fresh gap.
 
 ---
 
+## Re-verification note (2026-12-15, follow-up pass)
+
+The body below is a historical probe and is **partly stale**. The
+following entries are no longer accurate; they were confirmed against
+the current source and tests (a fresh binary re-probe of every row was
+out of scope for this pass):
+
+- **0.1 "Transactions are not transactions" — IMPLEMENTED.** Explicit
+  transactions stage `INSERT`s invisibly and `ROLLBACK` discards them.
+  `UPDATE`/`DELETE`/DDL inside a block deliberately run immediately
+  after a loud *publish-first* `WARNING` and a *not covered by this
+  transaction* `WARNING` (design: `docs/design/TRANSACTIONS.md` §1.5);
+  `ROLLBACK` then recaps the immediate changes. Wire tests pin this:
+  `tests/transactions_pg.rs`, `tests/transactions_repl.rs`; unit tests:
+  `src/sql/explicit_tx.rs`. See also
+  `docs/reviews/DELETE-IN-TRANSACTION.md`. The original two-connection
+  "uncommitted writes are visible" claim does not hold for staged
+  INSERTs.
+- **Window functions** (listed under "Exclusions" as missing) are
+  IMPLEMENTED: `OVER (…)` frames, ranking, named windows, moving/
+  financial functions and typed fast kernels. See `docs/USER-GUIDE.md`,
+  `tests/window_fast.rs`, `tests/q11_window.rs`,
+  `tests/financial_aggregates.rs`, `tests/financial_moments.rs`.
+- **0.3 `SELECT … FOR UPDATE`** is IMPLEMENTED (the inline
+  "Status: implemented" note below is correct): table-granularity locks
+  with `NOWAIT`/`SKIP LOCKED`/deadlock semantics and `pg_locks` rows;
+  `tests/notify_lock_wire.rs`.
+
+Priority/severity rankings in the body were written for the historical
+snapshot and should not be reused without re-probing.
+
+---
+
 ## Priority 0 — WRONG ANSWERS and CRASH-level correctness
 
-### 0.1 Transactions are not transactions: ROLLBACK is a no-op, uncommitted writes are visible
+### 0.1 Transactions are not transactions: ROLLBACK is a no-op, uncommitted writes are visible (STALE — see re-verification note above)
 
 **Evidence.** Default psycopg connection (autocommit=False):
 
