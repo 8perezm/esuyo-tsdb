@@ -8257,7 +8257,9 @@ impl<'a> RawScalar<'a> {
             // INTERVAL has no storage column; render PG text so uses
             // against typed columns fail with a type error, not a
             // silent zero.
-            Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
+            Value::Interval(iv) => {
+                RawScalar::OwnedText(crate::sql::tz::format_interval_postgres(*iv))
+            }
             Value::Numeric(d) => RawScalar::Numeric(d.clone()),
             Value::Uuid(u) => RawScalar::Uuid(*u),
         }
@@ -12941,7 +12943,7 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
         Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
-        Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
+        Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_postgres(*iv)),
         Value::Numeric(d) => RawScalar::Numeric(d.clone()),
         Value::Uuid(u) => RawScalar::Uuid(*u),
     })
@@ -14675,7 +14677,7 @@ impl KeyVal {
             // Dates group/distinct by their midnight ns: two timestamps on
             // the same day cast to DATE collapse to one group.
             Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => KeyVal::Timestamp(*ns),
-            Value::Interval(iv) => KeyVal::Text(crate::sql::tz::format_interval_pg(*iv)),
+            Value::Interval(iv) => KeyVal::Text(crate::sql::tz::format_interval_postgres(*iv)),
             Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
             Value::Uuid(u) => KeyVal::Uuid(*u),
         }
@@ -23655,8 +23657,24 @@ fn os_finalize_i64(kind: OsKind, func: AggFunc, p: f64, vals: &mut [i64]) -> Val
             }
         }
         _ => {
-            // PercentileCont converts through f64 like the generic
-            // `as_f64` path (Long and Timestamp alike).
+            // PercentileCont: temporal inputs interpolate in ns and
+            // stay timestamps (review tz3/T7); numeric converts
+            // through f64 like the generic `as_f64` path.
+            if kind == OsKind::Ts {
+                if n == 1 {
+                    return Value::Timestamp(vals[0]);
+                }
+                let pos = p * (n - 1) as f64;
+                let lo = pos.floor() as usize;
+                let frac = pos - lo as f64;
+                if lo + 1 >= n || frac == 0.0 {
+                    return Value::Timestamp(kth_i64(vals, lo));
+                }
+                let (a, b) = kth_pair_i64(vals, lo);
+                let delta = (b as i128) - (a as i128);
+                let interp = (a as i128) + (frac * delta as f64).round() as i128;
+                return Value::Timestamp(interp.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+            }
             if n == 1 {
                 return float_value(vals[0] as f64);
             }
@@ -25640,7 +25658,7 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
         SqlType::Interval => RelCol::Text(
             vals.iter()
                 .map(|v| match v {
-                    Value::Interval(iv) => Some(crate::sql::tz::format_interval_pg(*iv)),
+                    Value::Interval(iv) => Some(crate::sql::tz::format_interval_postgres(*iv)),
                     Value::Null => None,
                     other => other.to_text(),
                 })

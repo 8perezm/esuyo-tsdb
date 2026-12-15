@@ -301,9 +301,15 @@ other fields are `bigint`. The short forms `year(ts)`, `month(ts)`,
 is no separate SQL `date` column type yet). `make_date(y, m, d)` and
 `make_timestamp(y, m, d, h, mi, s)` build one; `to_char(ts, fmt)`,
 `to_date(text, fmt)` and `to_timestamp(text, fmt)` understand the common
-codes `YYYY`, `YY`, `MM`, `DD`, `HH24`, `HH`/`HH12`, `MI`, `SS`, `MS`,
-`US` and double-quoted literals; `to_timestamp(epoch_seconds)` keeps its
-original one-argument form. Unknown codes are refused with an error.
+codes `YYYY`, `IYYY`, `YY`, `MM`, `DD`, `DDD`, `D`, `HH24`, `HH`/`HH12`,
+`MI`, `SS`, `MS`, `US`, `AM`/`PM`, `TZ`, `OF`, `TZH`, `TZM`, `Day`, `Dy`,
+`Month`, `Mon`, `Q`, `W`, `WW`, `IW`, `RM` and `SSSS`, the `FM` prefix
+(fill mode) and the `TH` ordinal suffix, and double-quoted literals.
+Pattern matching is case-insensitive, and the output case of textual
+codes follows the pattern's case. A `TIMESTAMPTZ` argument is formatted
+in the session zone (with its abbreviation/offset for `TZ`/`OF`/`TZH`/
+`TZM`); `to_timestamp(epoch_seconds)` keeps its original one-argument
+form. Unknown codes are refused with an error.
 
 Intervals for `time_bucket(interval, ts)`, `date_bin(interval, ts,
 origin)` and `xbar(interval, ts)` are text such as `'5 minutes'`,
@@ -330,16 +336,20 @@ Plain `TIMESTAMP` values remain UTC wall-clock nanoseconds. On top of
 that, the engine understands PostgreSQL time zones and the
 `timestamptz`/`time`/`interval` types:
 
-- **Zones are compiled in.** IANA zone data (2025b, via the pure-Rust
-  `chrono-tz` crate) ships inside the binary — there is no dependency on
+- **Zones are compiled in.** IANA zone data (tzdata **2026f**, embedded
+  as a generated table — see `scripts/gen_tzdata.py`, which regenerates
+  `src/sql/tzdata.bin` from a host zoneinfo tree when the pin is bumped;
+  `chrono-tz` is only a fallback for zones absent from the table) ships
+  inside the binary — there is no dependency on
   the host OS tz database, and an unknown zone is refused with
   `time zone "X" not recognized` (SQLSTATE `22023`). Zone names are
   accepted case-insensitively (`america/new_york`), plus `UTC`/`GMT`,
   POSIX names such as `EST5EDT`, `Etc/GMT+5`, and fixed offsets such as
   `+05:30`, `-0500` or `+05`. Names with surrounding whitespace are
-  refused (`22023`), as in PostgreSQL. The classic abbreviations are
-  resolved as fixed offsets before any IANA lookup, again as in
-  PostgreSQL (`CET` is always `+01`, `EDT` is `-04`, even in July);
+  refused (`22023`), as in PostgreSQL. IANA zone names are tried
+  before the classic abbreviations, again as in PostgreSQL: `CET`
+  (also a zone name) follows DST rules, while pure abbreviations
+  with no zone file (`EDT` is `-04`, even in July) are fixed offsets;
   `Factory` is the fixed-zero zone. One deliberate deviation:
   `localtime` is **not** mapped to the host zone (there is no host
   tzdata by design) and is refused with `22023` like any unknown name.
@@ -391,8 +401,9 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   a distinct schema token (`time`). `TIME '06:30:15'`, `'06:30:15'::time`
   and `ts::time` work; comparisons, `BETWEEN`, `GROUP BY`, `min`/`max`,
   `extract` and `time ± interval` (wrapping modulo 24 h) behave as in
-  PostgreSQL, and `time - time` returns an `interval`. There is no
-  separate `TIMETZ` type: an offset suffix on `TIME` input is ignored.
+  PostgreSQL, and `time - time` returns an `interval`. `TIMETZ` is
+  **refused** (`0A000`, at DDL, literal and cast alike) rather than
+  silently storing the time with its UTC offset discarded.
 - **`date_trunc(unit, ts, zone)`** (three-argument form) truncates in
   the named zone and returns a `TIMESTAMPTZ`; on a plain `TIMESTAMP`
   the zone is validated (an unknown zone is refused with `22023`, as
@@ -450,6 +461,29 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   Binary `COPY` uses the PostgreSQL wire widths: `DATE` is a 4-byte
   day count since 2000-01-01 (both directions) and `INTERVAL` COPY TO
   emits the 16-byte (time, days, months) triple.
+
+- **Round-3 temporal details.** A connection's startup timezone is
+  honoured: `options=-c timezone=…`, a direct `timezone`/`TimeZone`
+  startup parameter and `PGTZ` all seed the session zone, and the zone
+  and styles are reported as `ParameterStatus` (`timezone` and
+  `TimeZone`, `intervalstyle`, `datestyle`) at connect and on `SET`.
+  `SET intervalstyle` accepts `postgres`, `postgres_verbose`,
+  `sql_standard` and `iso_8601` and changes interval `::text`
+  rendering accordingly; invalid `intervalstyle`/`datestyle` values are
+  refused with `22023` (`datestyle` is validated and canonicalised in
+  `SHOW`, but date/timestamp rendering stays ISO). `DATE ± interval`
+  yields a `timestamp` with the time part kept. `percentile_cont`
+  interpolates temporal and interval inputs in their own type (a
+  `DATE` input yields `timestamp`). Interval input accepts `HH:MM`
+  times (`'12:34'`), compact SQL-standard signs are per-component
+  (`'1-2 -3 -04:05:06'`), and `interval / interval` is the PostgreSQL
+  `double precision` ratio. A plain `SET` in the same transaction as a
+  `SET LOCAL` survives `COMMIT`. `time_bucket`/`xbar` day and week
+  buckets on a `TIMESTAMPTZ` anchor to the session zone.
+  `ALTER DATABASE`/`ALTER ROLE`/`ALTER USER … SET timezone` and the
+  `pg_timezone_names`/`pg_timezone_abbrevs` catalogs are not supported
+  (there is no per-database/role settings store); set the zone per
+  session or at connect.
 
 See [Limits](#limits-and-differences-from-postgresql) for the remaining
 small deviations (for example `timezone(zone, time)` returning the
@@ -2941,7 +2975,7 @@ each verified against the code/tests on this branch:
   `date_trunc(unit, plain_timestamp, zone)` validates the zone but
   otherwise ignores it, `localtime` is refused (no host tzdata by
   design), `timezone(zone, time)` returns the time-of-day unchanged, `TIMETZ`
-  input offsets are ignored, and inserting a `TIMESTAMPTZ` value into a
+  is refused outright (see above), and inserting a `TIMESTAMPTZ` value into a
   plain `TIMESTAMP` column stores the instant nanoseconds unchanged on
   some paths instead of converting to the session wall reading.
 

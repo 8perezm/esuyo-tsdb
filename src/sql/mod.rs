@@ -1121,6 +1121,43 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
+            // SET intervalstyle / datestyle (review tz3/T4): validate
+            // eagerly (22023-style error) instead of accepting bogus
+            // values silently.
+            if w1.eq_ignore_ascii_case("intervalstyle") || w1.eq_ignore_ascii_case("datestyle") {
+                let value = strip_value_prefix(after1);
+                let name = value.trim().trim_matches(|c| c == '\'' || c == '"');
+                if name.eq_ignore_ascii_case("default") {
+                    if w1.eq_ignore_ascii_case("intervalstyle") {
+                        tz::set_current_interval_style(tz::IntervalStyle::Postgres);
+                    } else {
+                        tz::set_current_datestyle("ISO, MDY");
+                    }
+                } else if w1.eq_ignore_ascii_case("intervalstyle") {
+                    match tz::canonical_intervalstyle(name) {
+                        Some(c) => {
+                            tz::set_current_interval_style(
+                                tz::IntervalStyle::parse(&c).unwrap_or(tz::IntervalStyle::Postgres),
+                            );
+                        }
+                        None => {
+                            return Err(crate::error::Error::TypeError(format!(
+                                "invalid value for parameter \"intervalstyle\": \"{name}\""
+                            )))
+                        }
+                    }
+                } else {
+                    match tz::canonical_datestyle(name) {
+                        Some(c) => tz::set_current_datestyle(&c),
+                        None => {
+                            return Err(crate::error::Error::TypeError(format!(
+                                "invalid value for parameter \"datestyle\": \"{name}\""
+                            )))
+                        }
+                    }
+                }
+                return tag("SET");
+            }
             let zone_value: Option<&str> = if w1.eq_ignore_ascii_case("time") {
                 let (w2, after2) = first(after1);
                 if w2.eq_ignore_ascii_case("zone") {
@@ -1156,6 +1193,14 @@ impl Engine {
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")
                     && first(after1).0.eq_ignore_ascii_case("zone"));
+            if w1.eq_ignore_ascii_case("intervalstyle") {
+                tz::set_current_interval_style(tz::IntervalStyle::Postgres);
+                return tag("RESET");
+            }
+            if w1.eq_ignore_ascii_case("datestyle") {
+                tz::set_current_datestyle("ISO, MDY");
+                return tag("RESET");
+            }
             if !is_tz {
                 return Ok(None);
             }
@@ -1167,6 +1212,22 @@ impl Engine {
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")
                     && first(after1).0.eq_ignore_ascii_case("zone"));
+            if w1.eq_ignore_ascii_case("intervalstyle") || w1.eq_ignore_ascii_case("datestyle") {
+                let (label, value) = if w1.eq_ignore_ascii_case("intervalstyle") {
+                    (
+                        "intervalstyle",
+                        tz::current_interval_style().canonical().to_string(),
+                    )
+                } else {
+                    ("datestyle", tz::current_datestyle())
+                };
+                let rs = ResultSet::from_rows(
+                    vec![label.to_string()],
+                    &[SqlType::Text],
+                    vec![vec![Value::Text(value)]],
+                )?;
+                return Ok(Some(QueryResult::Rows(rs)));
+            }
             if !is_tz {
                 return Ok(None);
             }
