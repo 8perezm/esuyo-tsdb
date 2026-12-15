@@ -884,6 +884,10 @@ struct SessionState {
     /// Per-savepoint `params` snapshots (name, snapshot), in
     /// SAVEPOINT order; ROLLBACK TO restores the named one.
     savepoint_params: Vec<(String, HashMap<String, String>)>,
+    /// Parameter names set with `SET LOCAL` in the current
+    /// transaction block: reverted to their BEGIN values at COMMIT
+    /// and ROLLBACK alike (review N21).
+    tx_local_params: Vec<String>,
     wrote_in_tx: bool,
     copy_in: Option<CopyInState>,
     /// Deferred executemany INSERT parameter sets (Phase 7b
@@ -984,6 +988,30 @@ fn lock_session(state: &std::sync::Mutex<SessionState>) -> std::sync::MutexGuard
 /// values stand. Savepoint snapshots never survive the block.
 fn end_tx_params(session: &std::sync::Mutex<SessionState>, restore: bool) {
     let mut guard = lock_session(session);
+    // SET LOCAL values revert at COMMIT too (not only ROLLBACK):
+    // restore every locally-set name from the BEGIN snapshot.
+    if !guard.tx_local_params.is_empty() {
+        let names: Vec<String> = std::mem::take(&mut guard.tx_local_params);
+        if let Some(snap) = &guard.tx_params_snapshot {
+            let saved: Vec<(String, Option<String>)> = names
+                .into_iter()
+                .map(|n| {
+                    let v = snap.get(&n).cloned();
+                    (n, v)
+                })
+                .collect();
+            for (name, value) in saved {
+                match value {
+                    Some(v) => {
+                        guard.params.insert(name, v);
+                    }
+                    None => {
+                        guard.params.remove(&name);
+                    }
+                }
+            }
+        }
+    }
     if restore {
         if let Some(snap) = guard.tx_params_snapshot.take() {
             guard.params = snap;
@@ -1020,6 +1048,8 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionCmd {
     Set(Vec<(String, String)>),
+    /// `SET LOCAL ...`: transactional-scope only (review N21).
+    SetLocal(Vec<(String, String)>),
     Reset(Option<String>),
     Show(String),
     ShowAll,
@@ -1176,6 +1206,7 @@ fn classify(sql: &str) -> SessionCmd {
             // of `SET timezone = 'zone'`.
             {
                 let (w1, a1) = first_word(rest.trim_start());
+                let set_local = w1 == "LOCAL";
                 let (w1, a1) = if w1 == "SESSION" || w1 == "LOCAL" {
                     first_word(a1.trim_start())
                 } else {
@@ -1198,7 +1229,12 @@ fn classify(sql: &str) -> SessionCmd {
                         } else {
                             unquote_value(v)
                         };
-                        return SessionCmd::Set(vec![("timezone".to_string(), value)]);
+                        let pairs = vec![("timezone".to_string(), value)];
+                        return if set_local {
+                            SessionCmd::SetLocal(pairs)
+                        } else {
+                            SessionCmd::Set(pairs)
+                        };
                     }
                 }
             }
@@ -1214,7 +1250,12 @@ fn classify(sql: &str) -> SessionCmd {
                     return SessionCmd::Set(vec![("transaction_isolation".to_string(), level)]);
                 }
             }
-            SessionCmd::Set(parse_set(rest))
+            let (w0, _) = first_word(rest.trim_start());
+            if w0 == "LOCAL" {
+                SessionCmd::SetLocal(parse_set(rest))
+            } else {
+                SessionCmd::Set(parse_set(rest))
+            }
         }
         "RESET" => {
             let mut r = rest.trim_start();
@@ -2899,6 +2940,7 @@ impl QueryParser for PgQueryParser {
                 ),
             ]),
             SessionCmd::Set(_)
+            | SessionCmd::SetLocal(_)
             | SessionCmd::Reset(_)
             | SessionCmd::Begin
             | SessionCmd::Commit
@@ -3919,7 +3961,7 @@ where
     }
     sessions.set_query(backend_pid, sql);
     let session_kind = match classify(sql) {
-        SessionCmd::Set(_) => Some(crate::ops::StatementKind::Set),
+        SessionCmd::Set(_) | SessionCmd::SetLocal(_) => Some(crate::ops::StatementKind::Set),
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
         SessionCmd::Begin | SessionCmd::Savepoint(_) => Some(crate::ops::StatementKind::Begin),
@@ -4120,6 +4162,52 @@ where
             }
             return Response::Execution(Tag::new("SET"));
         }
+        SessionCmd::SetLocal(mut pairs) => {
+            // PostgreSQL SET LOCAL outside a transaction block is a
+            // no-op with a 25001 warning; inside one it applies for
+            // the block only and reverts at COMMIT/ROLLBACK alike
+            // (review N21).
+            let sid = lock_session(&session).seq_session_id;
+            if !inner.engine.explicit_tx_is_active(sid) {
+                send_notice(
+                    client,
+                    "25001",
+                    "SET LOCAL can only be used in transaction blocks",
+                )
+                .await;
+                return Response::Execution(Tag::new("SET"));
+            }
+            for (name, value) in &mut pairs {
+                if name == "timezone" && !value.eq_ignore_ascii_case("DEFAULT") {
+                    if let Some(offset_name) = crate::sql::tz::zone_name_from_interval_text(value) {
+                        *value = offset_name;
+                    }
+                    match crate::sql::tz::parse_zone(value) {
+                        Ok(zone) => {
+                            *value = crate::sql::tz::canonical_zone_name(zone);
+                        }
+                        Err(_) => {
+                            return Response::Error(Box::new(err_info(
+                                "22023",
+                                crate::sql::tz::zone_error(value).to_string(),
+                            )));
+                        }
+                    }
+                }
+            }
+            let mut guard = lock_session(&session);
+            for (name, value) in pairs {
+                if value.eq_ignore_ascii_case("DEFAULT") {
+                    guard.params.remove(&name);
+                } else {
+                    guard.params.insert(name.clone(), value);
+                }
+                if !guard.tx_local_params.contains(&name) {
+                    guard.tx_local_params.push(name);
+                }
+            }
+            return Response::Execution(Tag::new("SET"));
+        }
         SessionCmd::Reset(name) => {
             let mut guard = lock_session(&session);
             match name {
@@ -4195,6 +4283,7 @@ where
                 let sid = guard.seq_session_id;
                 guard.tx_params_snapshot = Some(guard.params.clone());
                 guard.savepoint_params.clear();
+                guard.tx_local_params.clear();
                 drop(guard);
                 inner.engine.explicit_tx_begin(sid);
             }
@@ -4403,6 +4492,7 @@ where
                 guard.params.clear();
                 guard.tx_params_snapshot = None;
                 guard.savepoint_params.clear();
+                guard.tx_local_params.clear();
                 guard.wrote_in_tx = false;
             }
             if let Some(mem) = client
@@ -4829,7 +4919,12 @@ where
     };
 
     let engine = inner.engine.clone();
+    // The file load runs on a blocking thread: carry the session
+    // zone into it so offset-less TIMESTAMPTZ text parses exactly as
+    // it does over STDIN COPY (review N3).
+    let zone_name = resolve_session_zone_name(session);
     let joined = tokio::task::spawn_blocking(move || {
+        let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
         let mut state = state;
         let mut reader = std::io::BufReader::with_capacity(copy_file::READ_BUF, read_file.file);
         let mut buf = vec![0u8; copy_file::READ_BUF];
@@ -5139,7 +5234,10 @@ where
         // In-memory / non-streamable shapes: materialise the query,
         // then encode in bounded chunks to the file.
         let tok2 = token.clone();
+        let zone_name = resolve_session_zone_name(session);
+        let zn2 = zone_name.clone();
         let result = run_engine_blocking(engine, token.clone(), move |e| {
+            let _zone_guard = crate::sql::tz::enter_zone(&zn2);
             e.execute_with_cancel(&sql, tok2)
         })
         .await;
@@ -5152,7 +5250,11 @@ where
                     },
                     _ => Vec::new(),
                 });
-                match copy::encode_copy_out_rs_precision(&spec, &defs, &rs, Some(&token), digits) {
+                let encoded = {
+                    let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                    copy::encode_copy_out_rs_precision(&spec, &defs, &rs, Some(&token), digits)
+                };
+                match encoded {
                     Ok(chunks) => {
                         let prefix = copy::copy_out_initial_prefix(&spec, &defs);
                         for chunk in &chunks {
@@ -5232,8 +5334,9 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Date => (ColumnType::Timestamp, crate::types::DATE_TYPMOD),
                 SqlType::Time => (ColumnType::Timestamp, crate::types::TIME_TYPMOD),
                 SqlType::TimestampTz => (ColumnType::Timestamp, crate::types::TIMESTAMPTZ_TYPMOD),
-                // INTERVAL has no COPY-out storage form; render as text.
-                SqlType::Interval => (ColumnType::Symbol, -1),
+                // INTERVAL has no storage form; the typmod sentinel
+                // marks it so binary COPY emits PG's 16-byte interval.
+                SqlType::Interval => (ColumnType::Symbol, copy::OUT_INTERVAL_TYPMOD),
                 SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
                 SqlType::Uuid => (ColumnType::Uuid, -1),
                 SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => (ColumnType::Symbol, -1),

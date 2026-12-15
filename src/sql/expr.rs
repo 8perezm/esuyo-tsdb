@@ -29,10 +29,10 @@ use super::ext_agg::ExtAggFunc;
 use super::scalar_extra::{apply_extra, extract_float_field, extract_int_field};
 use super::tz::{self, PgInterval};
 use super::value::{
-    date_add_days, date_diff_days, date_trunc_ns, decimal_to_i64_round, float_to_i64_round,
-    float_to_i64_trunc, format_date_ns, format_time_ns, format_timestamptz_ns, parse_date_ns,
-    parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns, start_of_day_ns, ExtractPart, SqlType,
-    Value, NS_PER_DAY,
+    date_add_days, date_diff_days, date_trunc_ns, days_from_civil, decimal_to_i64_round,
+    float_to_i64_round, float_to_i64_trunc, format_date_ns, format_time_ns, format_timestamp_ns,
+    format_timestamptz_ns, parse_date_ns, parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns,
+    start_of_day_ns, ExtractPart, SqlType, Value, NS_PER_DAY,
 };
 
 /// Unary operators in the typed expression tree.
@@ -1372,10 +1372,217 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 target == SqlType::Jsonb,
             )?)),
         },
-        SqlType::Array(_) => Err(Error::Unsupported(
-            "CAST to an array type is not supported; use an ARRAY[...] literal".into(),
-        )),
+        SqlType::Array(oid) => {
+            // `'{...}'::elem[]`: parse the PostgreSQL array-literal
+            // text, cast every element to the element type, and
+            // re-render canonically. A bare scalar (no braces) is a
+            // one-element array, which is how folded bare array
+            // parameters arrive.
+            let elem_ty = SqlType::from_array_oid(oid).ok_or_else(|| {
+                Error::Unsupported(format!("cast to array OID {oid} is not supported"))
+            })?;
+            let rendered = match s {
+                ScalarRef::Null => return Ok(Value::Null),
+                ScalarRef::Text(t) => cast_array_literal_text(t, elem_ty, dict)?,
+                ScalarRef::Symbol(idx) => {
+                    let t = dict
+                        .get(idx)
+                        .ok_or_else(|| Error::TypeError("invalid symbol in array cast".into()))?;
+                    cast_array_literal_text(&t, elem_ty, dict)?
+                }
+                other => {
+                    let elem = format_array_element_text(other, elem_ty, elem_ty, dict)?;
+                    format_pg_array_literal(&[Some(elem)])
+                        .ok_or_else(|| Error::TypeError("cannot render array element".into()))?
+                }
+            };
+            Ok(Value::Text(rendered))
+        }
     }
+}
+
+/// Parse a PostgreSQL array-literal text (`{a,"b c",NULL}`) into its
+/// element texts (`None` for NULL elements). Bare text without braces
+/// is a single-element array. Backslash escapes inside quoted
+/// elements follow PostgreSQL's input rules.
+fn parse_pg_array_literal(text: &str) -> Result<Vec<Option<String>>> {
+    let t = text.trim();
+    if !t.starts_with('{') {
+        return Ok(vec![Some(t.to_string())]);
+    }
+    let bytes = t.as_bytes();
+    let mut pos = 1usize;
+    let mut out: Vec<Option<String>> = Vec::new();
+    let skip_ws = |pos: &mut usize| {
+        while *pos < bytes.len() && bytes[*pos] == b' ' {
+            *pos += 1;
+        }
+    };
+    skip_ws(&mut pos);
+    if pos < bytes.len() && bytes[pos] == b'}' {
+        return Ok(out);
+    }
+    loop {
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return Err(Error::TypeError(
+                "malformed array literal: missing '}'".into(),
+            ));
+        }
+        if bytes[pos] == b'"' {
+            pos += 1;
+            let mut elem = String::new();
+            loop {
+                if pos >= bytes.len() {
+                    return Err(Error::TypeError(
+                        "malformed array literal: unterminated quoted element".into(),
+                    ));
+                }
+                match bytes[pos] {
+                    b'\\' => {
+                        pos += 1;
+                        if pos < bytes.len() {
+                            // Copy the (possibly multi-byte) char.
+                            let ch_len = t[pos..].chars().next().map_or(1, |c| c.len_utf8());
+                            elem.push_str(&t[pos..pos + ch_len]);
+                            pos += ch_len;
+                        }
+                    }
+                    b'"' => {
+                        pos += 1;
+                        break;
+                    }
+                    _ => {
+                        let ch_len = t[pos..].chars().next().map_or(1, |c| c.len_utf8());
+                        elem.push_str(&t[pos..pos + ch_len]);
+                        pos += ch_len;
+                    }
+                }
+            }
+            out.push(Some(elem));
+        } else {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b',' && bytes[pos] != b'}' {
+                pos += 1;
+            }
+            let raw = t[start..pos].trim();
+            if raw.eq_ignore_ascii_case("null") {
+                out.push(None);
+            } else {
+                out.push(Some(raw.to_string()));
+            }
+        }
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return Err(Error::TypeError(
+                "malformed array literal: missing '}'".into(),
+            ));
+        }
+        match bytes[pos] {
+            b',' => pos += 1,
+            b'}' => break,
+            other => {
+                return Err(Error::TypeError(format!(
+                    "malformed array literal: unexpected '{}'",
+                    other as char
+                )))
+            }
+        }
+        skip_ws(&mut pos);
+        if pos < bytes.len() && bytes[pos] == b'}' {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Render element texts as a PostgreSQL array literal, applying
+/// PostgreSQL's output quoting (quote when the element is empty,
+/// looks like NULL, or contains whitespace, braces, commas, quotes
+/// or backslashes).
+fn format_pg_array_literal(elements: &[Option<String>]) -> Option<String> {
+    let mut out = String::from("{");
+    for (i, elem) in elements.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match elem {
+            None => out.push_str("NULL"),
+            Some(s) => {
+                let needs_quote = s.is_empty()
+                    || s.eq_ignore_ascii_case("null")
+                    || s.bytes().any(|b| {
+                        b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b',' | b'"' | b'\\')
+                    });
+                if needs_quote {
+                    out.push('"');
+                    for ch in s.chars() {
+                        if ch == '"' || ch == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(s);
+                }
+            }
+        }
+    }
+    out.push('}');
+    Some(out)
+}
+
+/// Format one scalar as an array element of type `elem_ty`, casting
+/// from its own type first (temporal elements render in their
+/// PostgreSQL forms: DATE `YYYY-MM-DD`, TIME `HH:MM:SS`, TIMESTAMPTZ
+/// in the session zone, INTERVAL via the PostgreSQL interval text).
+fn format_array_element_text(
+    s: ScalarRef<'_>,
+    source_ty: SqlType,
+    elem_ty: SqlType,
+    dict: &SymSnapshot,
+) -> Result<String> {
+    if s.is_null() {
+        return Err(Error::TypeError("NULL array element".into()));
+    }
+    let v = cast_expr_scalar(s, source_ty, elem_ty, dict)?;
+    Ok(match (&v, elem_ty) {
+        (Value::Date(ns), _) | (Value::Timestamp(ns), SqlType::Date) => format_date_ns(*ns),
+        (Value::Time(ns), _) | (Value::Timestamp(ns), SqlType::Time) => format_time_ns(*ns),
+        (Value::TimestampTz(ns), _) => format_timestamptz_ns(*ns, tz::current_zone()),
+        (Value::Timestamp(ns), SqlType::TimestampTz) => {
+            format_timestamptz_ns(*ns, tz::current_zone())
+        }
+        (Value::Timestamp(ns), _) => format_timestamp_ns(*ns),
+        (Value::Interval(iv), _) => tz::format_interval_pg(*iv),
+        (Value::Text(t), _) => t.clone(),
+        _ => v.to_text().unwrap_or_default(),
+    })
+}
+
+/// Cast every element of an array-literal text to `elem_ty` and
+/// re-render it canonically (the runtime side of `text::elem[]` and
+/// of bare whole-array parameters).
+fn cast_array_literal_text(text: &str, elem_ty: SqlType, dict: &SymSnapshot) -> Result<String> {
+    let elements = parse_pg_array_literal(text)?;
+    let mut rendered: Vec<Option<String>> = Vec::with_capacity(elements.len());
+    for elem in elements {
+        match elem {
+            None => rendered.push(None),
+            Some(t) => {
+                let s = ScalarRef::Text(&t);
+                rendered.push(Some(format_array_element_text(
+                    s,
+                    SqlType::Text,
+                    elem_ty,
+                    dict,
+                )?));
+            }
+        }
+    }
+    format_pg_array_literal(&rendered)
+        .ok_or_else(|| Error::TypeError("cannot render array literal".into()))
 }
 
 /// Cast a scalar to `target`, using the source expression's type to keep
@@ -1459,6 +1666,40 @@ fn cast_expr_scalar(
         return match s {
             ScalarRef::Null => Ok(Value::Null),
             ScalarRef::Timestamp(ns) => Ok(Value::Text(format_time_ns(ns))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    // DATE -> TIMESTAMPTZ: midnight of that calendar day read in the
+    // session zone (PostgreSQL). The stored ns is the zoneless
+    // midnight wall reading, so the zone conversion shifts it.
+    if source == SqlType::Date && target == SqlType::TimestampTz {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::TimestampTz(tz::current_zone().wall_to_utc(ns))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    // TIME -> TIMESTAMP / TIMESTAMPTZ / DATE: PostgreSQL anchors a
+    // bare time at 2000-01-01.
+    if source == SqlType::Time
+        && matches!(
+            target,
+            SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+        )
+    {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => {
+                let anchor = days_from_civil(2000, 1, 1) * NS_PER_DAY;
+                let wall = anchor.saturating_add(ns);
+                Ok(match target {
+                    SqlType::Timestamp => Value::Timestamp(wall),
+                    SqlType::TimestampTz => {
+                        Value::TimestampTz(tz::current_zone().wall_to_utc(wall))
+                    }
+                    _ => Value::Date(anchor),
+                })
+            }
             _ => cast_scalar(s, target, dict),
         };
     }
@@ -2051,6 +2292,28 @@ pub fn apply_function_scalar(
 ) -> Result<Value> {
     match name {
         "now" => Ok(Value::Timestamp(now_ns)),
+        // `ARRAY[...]` constructor (planned under this synthetic
+        // name): elements are cast to the array's element type and
+        // rendered as a PostgreSQL array literal.
+        "__array_ctor" => {
+            let elem_ty = match ty {
+                SqlType::Array(oid) => SqlType::from_array_oid(oid)
+                    .ok_or_else(|| Error::Unsupported(format!("array OID {oid} unsupported")))?,
+                _ => SqlType::Text,
+            };
+            let mut rendered: Vec<Option<String>> = Vec::with_capacity(args.len());
+            for (i, a) in args.iter().enumerate() {
+                if a.is_null() {
+                    rendered.push(None);
+                } else {
+                    let src = arg_tys.get(i).copied().unwrap_or(SqlType::Null);
+                    rendered.push(Some(format_array_element_text(*a, src, elem_ty, dict)?));
+                }
+            }
+            Ok(Value::Text(format_pg_array_literal(&rendered).ok_or_else(
+                || Error::TypeError("cannot render array literal".into()),
+            )?))
+        }
         // PostgreSQL client-introspection helpers. They are additive
         // match arms: no existing function evaluation is changed.
         "chr" => match args.first().copied().unwrap_or(ScalarRef::Null) {
@@ -2419,6 +2682,9 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let unit_text = scalar_to_text_string(unit, dict).unwrap_or_default();
+            if let ScalarRef::Interval(iv) = ts {
+                return Ok(Value::Interval(tz::date_trunc_interval(&unit_text, iv)?));
+            }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             if ty == SqlType::TimestampTz {
                 let zone = match args.get(2).copied() {
@@ -2441,6 +2707,38 @@ pub fn apply_function_scalar(
                 Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
             } else {
                 Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
+            }
+        }
+        "age" => {
+            let a = args.first().copied().unwrap_or(ScalarRef::Null);
+            let b = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if a.is_null() || b.is_null() {
+                return Ok(Value::Null);
+            }
+            if let (ScalarRef::Interval(ia), ScalarRef::Interval(ib)) = (a, b) {
+                // age(interval, interval): symbolic component
+                // difference, justified like PostgreSQL.
+                let diff = PgInterval {
+                    months: ia.months - ib.months,
+                    days: ia.days - ib.days,
+                    ns: ia.ns - ib.ns,
+                };
+                return Ok(Value::Interval(tz::justify_interval(diff)));
+            }
+            let a_ns = scalar_to_timestamp(a)?.unwrap_or(0);
+            let b_ns = scalar_to_timestamp(b)?.unwrap_or(0);
+            let a_ty = arg_tys.first().copied().unwrap_or(SqlType::Null);
+            let b_ty = arg_tys.get(1).copied().unwrap_or(SqlType::Null);
+            if a_ty == SqlType::TimestampTz || b_ty == SqlType::TimestampTz {
+                // TIMESTAMPTZ age is computed on session-zone wall
+                // readings, as in PostgreSQL.
+                let zone = tz::current_zone();
+                Ok(Value::Interval(tz::age_interval(
+                    zone.utc_to_wall(a_ns),
+                    zone.utc_to_wall(b_ns),
+                )))
+            } else {
+                Ok(Value::Interval(tz::age_interval(a_ns, b_ns)))
             }
         }
         "timezone" | "__at_time_zone" => {
@@ -3336,12 +3634,9 @@ pub fn apply_function_scalar(
             let value = x.to_value(dict);
             Ok(Value::Text(super::json_value::sql_to_json(
                 &value,
-                if canonical {
-                    SqlType::Jsonb
-                } else {
-                    SqlType::Json
-                },
+                xt,
                 xt == SqlType::Json || xt == SqlType::Jsonb,
+                canonical,
             )?))
         }
         "json_build_object" | "jsonb_build_object" => {
@@ -3364,12 +3659,9 @@ pub fn apply_function_scalar(
                 let vt = arg_tys.get(2 * i + 1).copied().unwrap_or(SqlType::Null);
                 let fragment = super::json_value::sql_to_json(
                     &pair[1].to_value(dict),
-                    if canonical {
-                        SqlType::Jsonb
-                    } else {
-                        SqlType::Json
-                    },
+                    vt,
                     vt == SqlType::Json || vt == SqlType::Jsonb,
+                    canonical,
                 )?;
                 // Last duplicate key wins, as in PostgreSQL.
                 if let Some(existing) = members.iter_mut().find(|(k, _)| *k == key) {

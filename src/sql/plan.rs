@@ -1101,6 +1101,32 @@ fn find_column(schema: &[ColumnDef], ident: &sast::Ident) -> Option<usize> {
 /// `LONG` or `SYMBOL`, which arrive as user type names).
 pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
     let printed = dt.to_string().to_ascii_uppercase();
+    // Array types print with trailing `[]` per dimension
+    // (`DATE[]`, `TIMESTAMP WITH TIME ZONE[]`, ...). One dimension
+    // maps to `SqlType::Array` of the element type; multi-dim
+    // arrays are refused rather than misread.
+    let mut dims = 0usize;
+    let mut base = printed.as_str();
+    while let Some(stripped) = base.strip_suffix("[]") {
+        dims += 1;
+        base = stripped;
+    }
+    if dims > 1 {
+        return unsupported(format!("multi-dimensional array type {dt}"));
+    }
+    let elem = sql_type_from_printed(base, &dt.to_string())?;
+    Ok(if dims == 1 {
+        if matches!(elem, SqlType::Array(_)) {
+            return unsupported(format!("column type {dt}"));
+        }
+        SqlType::Array(array_oid_for(elem))
+    } else {
+        elem
+    })
+}
+
+fn sql_type_from_printed(printed_up: &str, dt: &str) -> Result<SqlType> {
+    let printed = printed_up.to_string();
     // Extract a trailing "(...)" parameter list, e.g. VARCHAR(10) or
     // FLOAT(24): `float(p)` selects real for p in 1..=24 and double
     // precision for p in 25..=53 (PostgreSQL); anything else errors.
@@ -8265,7 +8291,7 @@ fn window_range_interval_ns(ast: &AstExpr) -> Result<Option<i64>> {
 /// the only place that knows the key type; see [`FrameBound`]).
 fn range_offset_value(ast: &AstExpr, order_ty: SqlType) -> Result<i64> {
     match order_ty {
-        SqlType::Timestamp => {
+        SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date => {
             let ns = match window_range_interval_ns(ast)? {
                 Some(ns) => ns,
                 None => {
@@ -8732,17 +8758,20 @@ fn is_textish(ty: SqlType) -> bool {
 /// PostgreSQL array type OID for the element type of `array_agg`.
 fn array_oid_for(ty: SqlType) -> u32 {
     match ty {
-        SqlType::Bool => 1000,       // _bool
-        SqlType::Short => 1005,      // _int2
-        SqlType::Int => 1007,        // _int4
-        SqlType::Long => 1016,       // _int8
-        SqlType::Real => 1021,       // _float4
-        SqlType::Float => 1022,      // _float8
-        SqlType::Numeric(_) => 1231, // _numeric
-        SqlType::Timestamp => 1115,  // _timestamp
-        SqlType::Date => 1182,       // _date
-        SqlType::Uuid => 2951,       // _uuid
-        _ => 1009,                   // _text (text/symbol/null/unknown)
+        SqlType::Bool => 1000,        // _bool
+        SqlType::Short => 1005,       // _int2
+        SqlType::Int => 1007,         // _int4
+        SqlType::Long => 1016,        // _int8
+        SqlType::Real => 1021,        // _float4
+        SqlType::Float => 1022,       // _float8
+        SqlType::Numeric(_) => 1231,  // _numeric
+        SqlType::Timestamp => 1115,   // _timestamp
+        SqlType::Date => 1182,        // _date
+        SqlType::Time => 1183,        // _time
+        SqlType::TimestampTz => 1185, // _timestamptz
+        SqlType::Interval => 1187,    // _interval
+        SqlType::Uuid => 2951,        // _uuid
+        _ => 1009,                    // _text (text/symbol/null/unknown)
     }
 }
 
@@ -8895,6 +8924,23 @@ fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {
         if right.ty() == target && left.ty() == SqlType::Text {
             return Ok((coerce_text_literal(left, target)?, right));
         }
+    }
+    // DATE vs TIMESTAMPTZ: PostgreSQL promotes the date to
+    // timestamptz at the session zone (midnight wall time), so
+    // equality is against the zoned instant, not zoneless midnight.
+    if left.ty() == SqlType::Date && right.ty() == SqlType::TimestampTz {
+        let cast = Expr::Cast {
+            expr: Box::new(left),
+            target: SqlType::TimestampTz,
+        };
+        return Ok((cast, right));
+    }
+    if right.ty() == SqlType::Date && left.ty() == SqlType::TimestampTz {
+        let cast = Expr::Cast {
+            expr: Box::new(right),
+            target: SqlType::TimestampTz,
+        };
+        return Ok((left, cast));
     }
     if comparable(left.ty(), right.ty()) {
         return Ok((left, right));
@@ -9917,6 +9963,29 @@ impl<'a> ExprPlanner<'a> {
                 Ok(Expr::Cast {
                     expr: Box::new(inner),
                     target,
+                })
+            }
+            AstExpr::Array(array) => {
+                // `ARRAY[expr, ...]` constructor: plan elements,
+                // unify to one element type, and evaluate through
+                // the synthetic `__array_ctor` function (which casts
+                // each element to the element type at runtime).
+                let mut elems = Vec::with_capacity(array.elem.len());
+                let mut tys: Vec<SqlType> = Vec::with_capacity(array.elem.len());
+                for e in &array.elem {
+                    let planned = self.plan(e, allow_agg)?;
+                    tys.push(planned.ty());
+                    elems.push(planned);
+                }
+                let elem_ty = if tys.is_empty() {
+                    SqlType::Text
+                } else {
+                    unify_types(&tys)?
+                };
+                Ok(Expr::Function {
+                    name: "__array_ctor".to_string(),
+                    args: elems,
+                    ty: SqlType::Array(array_oid_for(elem_ty)),
                 })
             }
             AstExpr::Interval(_) => match super::pg_compat::interval_literal_full(ast) {
@@ -12183,6 +12252,76 @@ impl<'a> ExprPlanner<'a> {
         arg_asts: &[sast::FunctionArg],
         allow_agg: bool,
     ) -> Result<Expr> {
+        // PostgreSQL named notation is supported for make_interval
+        // (every parameter defaults to 0): reorder named arguments
+        // into the positional slots, filling gaps with zero.
+        if name.eq_ignore_ascii_case("make_interval") {
+            const PARAMS: [&str; 7] = ["years", "months", "weeks", "days", "hours", "mins", "secs"];
+            let mut slots: [Option<Expr>; 7] = Default::default();
+            let mut next = 0usize;
+            for arg in arg_asts {
+                match arg {
+                    sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                        if next >= PARAMS.len() {
+                            return type_error(format!(
+                                "function {name} expects at most 7 arguments"
+                            ));
+                        }
+                        slots[next] = Some(self.plan(e, allow_agg)?);
+                        next += 1;
+                    }
+                    sast::FunctionArg::Named {
+                        name: pname,
+                        arg: e,
+                        ..
+                    } => {
+                        let sast::FunctionArgExpr::Expr(e) = e else {
+                            return unsupported(format!("arguments of function {name}"));
+                        };
+                        let idx = PARAMS
+                            .iter()
+                            .position(|p| p.eq_ignore_ascii_case(&pname.value))
+                            .ok_or_else(|| {
+                                Error::TypeError(format!(
+                                    "function {name} has no parameter {pname:?}"
+                                ))
+                            })?;
+                        if slots[idx].is_some() {
+                            return type_error(format!(
+                                "function {name} argument {pname} given more than once"
+                            ));
+                        }
+                        slots[idx] = Some(self.plan(e, allow_agg)?);
+                        next = next.max(idx + 1);
+                    }
+                    _ => return unsupported(format!("arguments of function {name}")),
+                }
+            }
+            let args: Vec<Expr> = slots
+                .into_iter()
+                .map(|s| s.unwrap_or(Expr::Literal(Value::Long(0))))
+                .collect();
+            let arg_tys: Vec<SqlType> = args.iter().map(|a| a.ty()).collect();
+            for (i, ty) in arg_tys.iter().enumerate() {
+                let ok = if i == 6 {
+                    ty.is_numeric() || *ty == SqlType::Null
+                } else {
+                    ty.is_integer() || *ty == SqlType::Null
+                };
+                if !ok {
+                    return type_error(format!(
+                        "make_interval argument {} must be {}, got {ty}",
+                        PARAMS[i],
+                        if i == 6 { "numeric" } else { "integer" }
+                    ));
+                }
+            }
+            return Ok(Expr::Function {
+                name: name.to_string(),
+                args,
+                ty: SqlType::Interval,
+            });
+        }
         let mut args: Vec<Expr> = Vec::with_capacity(arg_asts.len());
         for arg in arg_asts {
             match arg {
@@ -12367,16 +12506,21 @@ impl<'a> ExprPlanner<'a> {
                 if !is_textish(arg_tys[0]) {
                     return type_error("date_trunc unit must be text");
                 }
-                if !is_timestampish(arg_tys[1]) {
+                if arg_tys[1] == SqlType::Interval {
+                    // PostgreSQL date_trunc on an interval zeroes the
+                    // fields smaller than the unit.
+                    if arg_tys.len() == 3 {
+                        return type_error("date_trunc on an interval takes no zone argument");
+                    }
+                    SqlType::Interval
+                } else if !is_timestampish(arg_tys[1]) {
                     return type_error(format!(
                         "date_trunc requires a timestamp argument, got {}",
                         arg_tys[1]
                     ));
-                }
-                if arg_tys.len() == 3 && !is_textish(arg_tys[2]) {
+                } else if arg_tys.len() == 3 && !is_textish(arg_tys[2]) {
                     return type_error("date_trunc zone must be text");
-                }
-                if arg_tys[1] == SqlType::TimestampTz {
+                } else if arg_tys[1] == SqlType::TimestampTz {
                     SqlType::TimestampTz
                 } else {
                     SqlType::Timestamp
@@ -12427,7 +12571,13 @@ impl<'a> ExprPlanner<'a> {
                         SqlType::Long
                     }
                 } else if is_timestampish(arg_tys[1]) {
-                    SqlType::Long
+                    // `julian` is float-valued (like epoch/second).
+                    let julian = matches!(args.first(), Some(Expr::Literal(Value::Text(s))) if s.trim().eq_ignore_ascii_case("julian"));
+                    if julian {
+                        SqlType::Float
+                    } else {
+                        SqlType::Long
+                    }
                 } else {
                     return type_error(format!(
                         "extract requires a timestamp argument, got {}",
@@ -13020,6 +13170,35 @@ impl<'a> ExprPlanner<'a> {
                 }
                 require_numeric(arg_tys[5], name)?;
                 SqlType::Timestamp
+            }
+            "make_interval" => {
+                // Positional form (named notation is reordered
+                // before this match); omitted trailing args are 0.
+                arity((0, 7))?;
+                for (i, ty) in arg_tys.iter().enumerate() {
+                    let ok = if i == 6 {
+                        ty.is_numeric() || *ty == SqlType::Null
+                    } else {
+                        ty.is_integer() || *ty == SqlType::Null
+                    };
+                    if !ok {
+                        return type_error(format!("make_interval argument {}: {ty}", i + 1));
+                    }
+                }
+                SqlType::Interval
+            }
+            "age" => {
+                arity((2, 2))?;
+                let ok_pair = (is_timestampish(arg_tys[0]) && is_timestampish(arg_tys[1]))
+                    || (arg_tys[0] == SqlType::Interval
+                        && arg_tys[1] == SqlType::Interval);
+                if !ok_pair {
+                    return type_error(format!(
+                        "age requires two timestamp or two interval arguments, got {} and {}",
+                        arg_tys[0], arg_tys[1]
+                    ));
+                }
+                SqlType::Interval
             }
             "datediff" => {
                 arity((3, 3))?;

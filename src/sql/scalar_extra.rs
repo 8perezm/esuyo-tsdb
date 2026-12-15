@@ -210,6 +210,9 @@ pub(crate) fn extract_float_field(field: &str, ns: i64) -> Option<f64> {
     let f = field.trim();
     if f.eq_ignore_ascii_case("epoch") {
         Some(ns as f64 / NS_PER_SECOND as f64)
+    } else if f.eq_ignore_ascii_case("julian") {
+        // Julian day number: 1970-01-01 00:00 UTC is JD 2440587.5.
+        Some(2_440_587.5 + ns as f64 / NS_PER_DAY as f64)
     } else if f.eq_ignore_ascii_case("second") || f.eq_ignore_ascii_case("seconds") {
         // PostgreSQL keeps the fractional part for SECOND too; the
         // milliseconds/microseconds fields below already do this.
@@ -1094,6 +1097,54 @@ pub(crate) fn apply_extra(
                 let mi = int_arg(arg(args, 4), "make_timestamp minute")?;
                 let s = num(arg(args, 5))?;
                 make_timestamp_value(y, mo, d, h, mi, s)?
+            }
+        }
+        "make_interval" => {
+            // PostgreSQL make_interval(years, months, weeks, days,
+            // hours, mins, secs): every argument defaults to 0 and
+            // the planner pads omitted (named) arguments, so a
+            // missing tail here is also 0.
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let get = |i: usize, what: &str| -> Result<i64> {
+                    match args.get(i) {
+                        Some(a) if !a.is_null() => int_arg(*a, what),
+                        _ => Ok(0),
+                    }
+                };
+                let years = get(0, "make_interval years")?;
+                let months = get(1, "make_interval months")?;
+                let weeks = get(2, "make_interval weeks")?;
+                let days = get(3, "make_interval days")?;
+                let hours = get(4, "make_interval hours")?;
+                let mins = get(5, "make_interval mins")?;
+                let secs = match args.get(6) {
+                    Some(a) if !a.is_null() => num(*a)?,
+                    _ => 0.0,
+                };
+                if !secs.is_finite() {
+                    return Err(Error::TypeError("make_interval secs is not finite".into()));
+                }
+                let total_months = years
+                    .checked_mul(12)
+                    .and_then(|y| y.checked_add(months))
+                    .ok_or_else(|| Error::Overflow("make_interval months overflow".into()))?;
+                let total_days = weeks
+                    .checked_mul(7)
+                    .and_then(|w| w.checked_add(days))
+                    .ok_or_else(|| Error::Overflow("make_interval days overflow".into()))?;
+                // PostgreSQL stores interval time at microsecond
+                // resolution (rounded).
+                let total_us = ((hours * 3600 + mins * 60) as f64 + secs) * 1_000_000.0;
+                if !total_us.is_finite() || total_us.abs() > (i64::MAX / 1000) as f64 {
+                    return Err(Error::Overflow("make_interval time overflow".into()));
+                }
+                Value::Interval(super::tz::PgInterval {
+                    months: total_months,
+                    days: total_days,
+                    ns: (total_us.round() as i64) * 1000,
+                })
             }
         }
         "datediff" => {

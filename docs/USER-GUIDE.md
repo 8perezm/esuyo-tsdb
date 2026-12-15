@@ -420,6 +420,36 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   (like `TIMESTAMPTZ - TIMESTAMPTZ`) returns an `interval` of whole
   days plus a same-sign time remainder. `INTERVAL` columns are **not** supported — `CREATE
   TABLE` refuses them; intervals are expression values only.
+- **Round-2 temporal details.** `SET LOCAL TIME ZONE ...` applies only
+  inside a transaction block (warning `25001` and no-op in autocommit)
+  and reverts at both `COMMIT` and `ROLLBACK`. `date_trunc` on a
+  `TIMESTAMPTZ` is occurrence-aware in a fall-back overlap: the second
+  `01:30` truncates to the second `01:00` (EST), so `GROUP BY
+  date_trunc('hour', ts)` keeps the two repeated hours apart.
+  `date_trunc(unit, interval)` truncates the interval itself,
+  `make_interval(...)` accepts both named (`years => 1`) and positional
+  arguments, and `age(a, b)` computes the symbolic difference, as in
+  PostgreSQL. `extract` also accepts `decade`/`century`/`millennium`
+  (with PostgreSQL's truncating interval rules) and `julian`.
+  Interval typmods mask fields PostgreSQL-style:
+  `INTERVAL '1 day 2:03:04' HOUR TO MINUTE` → `1 day 02:03:00`
+  (fields above the leading one are kept; smaller fields are cut).
+  `generate_series` has a `timestamptz` overload returning real
+  `TIMESTAMPTZ` rows (OID 1184): month/day steps are wall-clock steps
+  in the session zone, time steps are absolute (so an hourly series
+  visits both occurrences of a repeated hour). `DATE = TIMESTAMPTZ`
+  compares at session-zone midnight (`(DATE '2024-01-15')::timestamptz`
+  is midnight in the session zone), `TIME` casts anchor at
+  `2000-01-01` (`TIME '12:30'::timestamp` → `2000-01-01 12:30:00`),
+  and window `RANGE ... PRECEDING` frames work over
+  `TIMESTAMPTZ`/`DATE` orderings. `to_json`/`to_jsonb` render temporal
+  values in PostgreSQL's forms (`2024-01-15T12:00:00-05:00` for
+  `timestamptz`, `06:30:15` for `time`). `ARRAY[...]` constructors and
+  `::date[]`/`::timestamptz[]`/`::time[]`/`::interval[]`/`::text[]`
+  casts are supported, with the PostgreSQL array element OIDs.
+  Binary `COPY` uses the PostgreSQL wire widths: `DATE` is a 4-byte
+  day count since 2000-01-01 (both directions) and `INTERVAL` COPY TO
+  emits the 16-byte (time, days, months) triple.
 
 See [Limits](#limits-and-differences-from-postgresql) for the remaining
 small deviations (for example `timezone(zone, time)` returning the
