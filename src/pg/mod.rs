@@ -5109,6 +5109,7 @@ where
             arming,
             sink_metrics,
             digits,
+            resolve_session_zone_name(session),
         );
         while let Some(item) = stream.next().await {
             match item {

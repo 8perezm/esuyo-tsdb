@@ -23520,6 +23520,7 @@ fn rewrite_sym_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> O
         align_first: false,
         ts_idx,
         key_cols: vec![sym_idx],
+        zone: None,
     });
     out.is_aggregate = true;
     Some(out)

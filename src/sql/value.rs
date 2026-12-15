@@ -107,6 +107,9 @@ impl SqlType {
             SqlType::Symbol | SqlType::Text => 25,
             SqlType::Timestamp => 1114,
             SqlType::Date => 1082,
+            SqlType::Time => 1083,
+            SqlType::TimestampTz => 1184,
+            SqlType::Interval => 1186,
             SqlType::Numeric(_) => 1700,
             SqlType::Uuid => 2950,
             SqlType::Json => 114,
@@ -234,6 +237,9 @@ impl SqlType {
             SqlType::Interval => "interval",
             SqlType::Numeric(_) => "numeric",
             SqlType::Uuid => "uuid",
+            SqlType::Json => "json",
+            SqlType::Jsonb => "jsonb",
+            SqlType::Array(_) => "ARRAY",
             SqlType::Null => "unknown",
         }
     }
