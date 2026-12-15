@@ -44,8 +44,8 @@ use super::expr::{
 use super::financial::{compute_window_generic, FinAggState};
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
-    LogicalPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SourcePlan,
-    UnionPlan, WindowDef, WindowFunc, WindowJoinPlan,
+    LogicalPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan, SelectPlan, SetOpKind,
+    SetOpPlan, SourcePlan, UnionPlan, WindowDef, WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -938,6 +938,43 @@ pub fn execute_plan<'a>(
         LogicalPlan::Alter(plan) => execute_alter(engine, plan, stats.cancel_token()),
         LogicalPlan::RenameTable { old, new } => {
             execute_rename(engine, old, new, stats.cancel_token())
+        }
+        LogicalPlan::Explain { inner, analyze } => {
+            let mut lines = super::query_shapes::explain_lines(inner);
+            if *analyze {
+                let started = std::time::Instant::now();
+                let mut inner_stats = ExecStats {
+                    cancel_token: stats.cancel_token.clone(),
+                    ..ExecStats::default()
+                };
+                match inner.as_ref() {
+                    LogicalPlan::Select(qp) => {
+                        let rs = execute_query(engine, qp, dict, now_ns, &mut inner_stats)?;
+                        lines.push(format!("Rows returned: {}", rs.rows().len()));
+                    }
+                    _ => {
+                        let rs = execute_plan(engine, inner, dict, now_ns, &mut inner_stats)?;
+                        if let QueryResult::Rows(rs) = rs {
+                            lines.push(format!("Rows returned: {}", rs.rows().len()));
+                        }
+                    }
+                }
+                lines.push(format!(
+                    "Partitions scanned: {}",
+                    inner_stats.partitions_scanned
+                ));
+                lines.push(format!("Rows scanned: {}", inner_stats.rows_scanned));
+                lines.push(format!(
+                    "Execution time: {:.3} ms",
+                    started.elapsed().as_secs_f64() * 1e3
+                ));
+            }
+            let rows: Vec<Vec<Value>> = lines.into_iter().map(|l| vec![Value::Text(l)]).collect();
+            Ok(QueryResult::Rows(ResultSet::from_rows(
+                vec!["QUERY PLAN".to_string()],
+                &[SqlType::Text],
+                rows,
+            )?))
         }
         LogicalPlan::Select(_) => Err(Error::Unsupported(
             "SELECT is dispatched by the engine entry point".into(),
@@ -20754,6 +20791,20 @@ pub fn execute_query(
     stats.check_cancel()?;
     match plan {
         QueryPlan::Select(sel) => {
+            // Safety backstop: DISTINCT ON and ROLLUP/CUBE/GROUPING
+            // SETS are rewritten at plan time (`finalize_select_plan`);
+            // a plan still carrying them must never execute silently.
+            if !sel.distinct_on.is_empty() {
+                return Err(Error::Unsupported(
+                    "DISTINCT ON plan was not rewritten (internal planner error)".to_string(),
+                ));
+            }
+            if !sel.grouping_sets.is_empty() {
+                return Err(Error::Unsupported(
+                    "GROUP BY ROLLUP/CUBE/GROUPING SETS plan was not expanded (internal planner error)"
+                        .to_string(),
+                ));
+            }
             let rewritten = rewrite_select_plan(engine, sel, dict, now_ns, stats)?;
             if rewritten.sample_by.is_some() {
                 return execute_sample_by(engine, &rewritten, dict, now_ns, stats);
@@ -20778,6 +20829,7 @@ pub fn execute_query(
             execute_select(engine, &rewritten, dict, now_ns, stats)
         }
         QueryPlan::Union(union) => execute_union(engine, union, dict, now_ns, stats),
+        QueryPlan::SetOp(setop) => execute_setop(engine, setop, dict, now_ns, stats),
     }
 }
 
@@ -28868,20 +28920,127 @@ fn eval_mask_relation(
     Ok(out)
 }
 
-/// Build the join output relation from matched pairs (`None` right =
-/// unmatched LEFT row, NULL-filled).
+/// Coalesce one merged USING column: rows with no left side take
+/// the right side's value (PostgreSQL `COALESCE(l, r)` semantics
+/// for the merged column of RIGHT/FULL joins).
+#[allow(clippy::too_many_arguments)]
+fn coalesce_using_column(
+    out: &mut RelCol,
+    right_col: &RelCol,
+    pairs: &[(Option<usize>, Option<usize>)],
+    dict: &SymSnapshot,
+) {
+    let from_right = |i: usize, pairs: &[(Option<usize>, Option<usize>)]| -> Option<usize> {
+        match pairs.get(i) {
+            Some((None, r)) => *r,
+            _ => None,
+        }
+    };
+    match (out, right_col) {
+        (RelCol::Bool(l), RelCol::Bool(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r.get(ri).copied().flatten();
+                }
+            }
+        }
+        (RelCol::Long(l), RelCol::Long(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r.get(ri).copied().unwrap_or(LONG_NULL);
+                }
+            }
+        }
+        (RelCol::Float(l), RelCol::Float(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r.get(ri).copied().unwrap_or(f64::NAN);
+                }
+            }
+        }
+        (RelCol::Symbol(l), RelCol::Symbol(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r.get(ri).copied().unwrap_or(SYMBOL_NULL);
+                }
+            }
+        }
+        (RelCol::Symbol(l), RelCol::Text(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r
+                        .get(ri)
+                        .and_then(|o| o.as_deref())
+                        .and_then(|s| dict.resolve(s))
+                        .unwrap_or(SYMBOL_NULL);
+                }
+            }
+        }
+        (RelCol::Text(l), RelCol::Text(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r.get(ri).cloned().flatten();
+                }
+            }
+        }
+        (RelCol::Text(l), RelCol::Symbol(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r
+                        .get(ri)
+                        .copied()
+                        .filter(|id| *id != SYMBOL_NULL)
+                        .and_then(|id| dict.get(id));
+                }
+            }
+        }
+        (RelCol::Timestamp(l), RelCol::Timestamp(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r.get(ri).copied().unwrap_or(i64::MIN);
+                }
+            }
+        }
+        (RelCol::Numeric(l), RelCol::Numeric(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r.get(ri).cloned().flatten();
+                }
+            }
+        }
+        (RelCol::Uuid(l), RelCol::Uuid(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r.get(ri).copied().flatten();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Build the join output relation from matched pairs (`None` side =
+/// unmatched row of the preserved side, NULL-filled). `using_pairs`
+/// holds `(left_pos, right_pos)` merged columns to coalesce.
 fn build_join_output(
     left: &Relation,
     right: &Relation,
-    pairs: &[(usize, Option<usize>)],
+    pairs: &[(Option<usize>, Option<usize>)],
     right_keep: &[usize],
+    using_pairs: &[(usize, usize)],
+    dict: &SymSnapshot,
 ) -> Relation {
-    let lidx: Vec<Option<usize>> = pairs.iter().map(|&(l, _)| Some(l)).collect();
+    let lidx: Vec<Option<usize>> = pairs.iter().map(|&(l, _)| l).collect();
     let ridx: Vec<Option<usize>> = pairs.iter().map(|&(_, r)| r).collect();
     let mut cols: Vec<RelCol> = left.cols.iter().map(|c| c.gather(&lidx)).collect();
     for &rp in right_keep {
         if let Some(c) = right.cols.get(rp) {
             cols.push(c.gather(&ridx));
+        }
+    }
+    for &(lpos, rpos) in using_pairs {
+        if let (Some(out_col), Some(rcol)) = (cols.get_mut(lpos), right.cols.get(rpos)) {
+            coalesce_using_column(out_col, rcol, pairs, dict);
         }
     }
     Relation {
@@ -28994,7 +29153,7 @@ fn execute_join(
     // --- classify: equi keys (+ residual), nested loop, or cross ----
     let (equi, residual) = classify_join(left_out, right_out, on, using)?;
 
-    let mut out_pairs: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut out_pairs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
 
     if !equi.is_empty() {
         // ---- hash join ---------------------------------------------
@@ -29015,7 +29174,13 @@ fn execute_join(
         let left_keys = extract_side_keys(left, &lexprs, &modes, dict, now_ns, cancel)?;
         let right_keys = extract_side_keys(right, &rexprs, &modes, dict, now_ns, cancel)?;
 
-        let build_right = join_type == JoinType::Left || right.len <= left.len;
+        // RIGHT/FULL probe the right (preserved) side: build on the
+        // left so probe-major order walks right rows and unmatched
+        // left rows can be appended for FULL.
+        let build_right = join_type == JoinType::Left
+            || (join_type != JoinType::Right
+                && join_type != JoinType::Full
+                && right.len <= left.len);
         let (build_keys, probe_keys): (&[Option<Vec<JoinKey>>], &[Option<Vec<JoinKey>>]) =
             if build_right {
                 (&right_keys, &left_keys)
@@ -29094,21 +29259,52 @@ fn execute_join(
                 }
                 let mut any = false;
                 while cursor < kept_flat.len() && kept_flat[cursor].1 == l {
-                    out_pairs.push((l, Some(kept_flat[cursor].2)));
+                    out_pairs.push((Some(l), Some(kept_flat[cursor].2)));
                     any = true;
                     cursor += 1;
                 }
                 if !any {
-                    out_pairs.push((l, None));
+                    out_pairs.push((Some(l), None));
+                }
+            }
+        } else if join_type == JoinType::Right || join_type == JoinType::Full {
+            // Probe side is the preserved right side (probe == r).
+            let mut matched_left = vec![false; left.len];
+            let mut cursor = 0;
+            for r in 0..right.len {
+                if r & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
+                let mut any = false;
+                while cursor < kept_flat.len() && kept_flat[cursor].2 == r {
+                    let l = kept_flat[cursor].1;
+                    matched_left[l] = true;
+                    out_pairs.push((Some(l), Some(r)));
+                    any = true;
+                    cursor += 1;
+                }
+                if !any {
+                    out_pairs.push((None, Some(r)));
+                }
+            }
+            if join_type == JoinType::Full {
+                for (l, &matched) in matched_left.iter().enumerate() {
+                    if !matched {
+                        out_pairs.push((Some(l), None));
+                    }
                 }
             }
         } else {
             out_pairs = kept_flat
                 .into_iter()
-                .map(|(_, l, r)| (l, Some(r)))
+                .map(|(_, l, r)| (Some(l), Some(r)))
                 .collect();
         }
-    } else if on.is_some() || join_type == JoinType::Left {
+    } else if on.is_some()
+        || join_type == JoinType::Left
+        || join_type == JoinType::Right
+        || join_type == JoinType::Full
+    {
         // ---- nested-loop fallback (non-equi ON / bare LEFT JOIN) ----
         // Generic fallback: cartesian candidates filtered by ON over a
         // gathered pair relation. Correct for exotic conditions; the
@@ -29137,20 +29333,57 @@ fn execute_join(
             }
             None => cand,
         };
-        let mut cursor = 0;
-        for l in 0..left.len {
-            let mut any = false;
-            while cursor < kept.len() && kept[cursor].0 == l {
-                out_pairs.push((l, Some(kept[cursor].1)));
-                any = true;
-                cursor += 1;
+        // `kept` is l-major (cartesian order filtered by ON).
+        match join_type {
+            JoinType::Right | JoinType::Full => {
+                let mut by_right: Vec<Vec<usize>> = vec![Vec::new(); right.len];
+                let mut matched_left = vec![false; left.len];
+                for &(l, r) in &kept {
+                    by_right[r].push(l);
+                    matched_left[l] = true;
+                }
+                if join_type == JoinType::Full {
+                    // Matched pairs first (l-major, as kept), then
+                    // unmatched rows from both sides.
+                    for &(l, r) in &kept {
+                        out_pairs.push((Some(l), Some(r)));
+                    }
+                    for (l, &m) in matched_left.iter().enumerate() {
+                        if !m {
+                            out_pairs.push((Some(l), None));
+                        }
+                    }
+                    for (r, ls) in by_right.iter().enumerate() {
+                        if ls.is_empty() {
+                            out_pairs.push((None, Some(r)));
+                        }
+                    }
+                } else {
+                    for (r, ls) in by_right.iter().enumerate() {
+                        if ls.is_empty() {
+                            out_pairs.push((None, Some(r)));
+                        } else {
+                            for &l in ls {
+                                out_pairs.push((Some(l), Some(r)));
+                            }
+                        }
+                    }
+                }
             }
-            if join_type == JoinType::Left && !any {
-                out_pairs.push((l, None));
+            _ => {
+                let mut cursor = 0;
+                for l in 0..left.len {
+                    let mut any = false;
+                    while cursor < kept.len() && kept[cursor].0 == l {
+                        out_pairs.push((Some(l), Some(kept[cursor].1)));
+                        any = true;
+                        cursor += 1;
+                    }
+                    if join_type == JoinType::Left && !any {
+                        out_pairs.push((Some(l), None));
+                    }
+                }
             }
-        }
-        if join_type != JoinType::Left {
-            // kept is l-major already; nothing extra.
         }
     } else {
         // ---- cross join ---------------------------------------------
@@ -29162,12 +29395,27 @@ fn execute_join(
                 if r & (CHUNK_ROWS - 1) == 0 {
                     check_token(cancel)?;
                 }
-                out_pairs.push((l, Some(r)));
+                out_pairs.push((Some(l), Some(r)));
             }
         }
     }
 
-    Ok(build_join_output(left, right, &out_pairs, right_keep))
+    let using_pairs: Vec<(usize, usize)> = using
+        .iter()
+        .filter_map(|name| {
+            let lpos = left_out.iter().position(|c| name_eq(&c.name, name))?;
+            let rpos = right_out.iter().position(|c| name_eq(&c.name, name))?;
+            Some((lpos, rpos))
+        })
+        .collect();
+    Ok(build_join_output(
+        left,
+        right,
+        &out_pairs,
+        right_keep,
+        &using_pairs,
+        dict,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -34811,7 +35059,9 @@ fn try_execute_join_streaming(
             (None, Some(rn)) => (false, rn, left.as_ref()),
             (None, None) => return None,
         },
-        JoinType::Cross | JoinType::Asof | JoinType::Window => return None,
+        JoinType::Cross | JoinType::Asof | JoinType::Window | JoinType::Right | JoinType::Full => {
+            return None
+        }
     };
 
     let handle = engine.lookup_table(&probe_name).ok()?;
@@ -36283,6 +36533,126 @@ fn execute_union(
         stats.cancel_token(),
     )?;
     let entries = apply_offset_limit(entries, union.offset, union.limit);
+    let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
+    ResultSet::from_rows(names, &types, out_rows)
+}
+
+/// Execute `left INTERSECT [ALL] right` / `left EXCEPT [ALL] right`.
+///
+/// Rows are normalised to the unified output types first (the same
+/// `ResultSet::from_rows` round-trip `UNION` uses), then combined
+/// with multiset semantics: the `ALL` forms keep
+/// `min(left_count, right_count)` copies for INTERSECT and
+/// `left_count - right_count` (floored at 0) for EXCEPT; the
+/// `DISTINCT` forms deduplicate the left side and test membership
+/// in the right side. Whole-result ORDER BY/LIMIT then applies
+/// exactly as in [`execute_union`].
+fn execute_setop(
+    engine: &crate::Engine,
+    setop: &SetOpPlan,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<ResultSet> {
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    let names = setop.left.output_names();
+    let types = setop.output_types.clone();
+    let left_rs = execute_query(engine, &setop.left, dict, now_ns, stats)?;
+    let right_rs = execute_query(engine, &setop.right, dict, now_ns, stats)?;
+    let left_rows = ResultSet::from_rows(names.clone(), &types, left_rs.rows())?.rows();
+    let right_rows = ResultSet::from_rows(names.clone(), &types, right_rs.rows())?.rows();
+    stats.check_cancel()?;
+
+    let key_of = |row: &[Value]| -> Vec<KeyVal> { row.iter().map(KeyVal::of).collect() };
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    if setop.all {
+        let mut counts: std::collections::HashMap<Vec<KeyVal>, usize> =
+            std::collections::HashMap::new();
+        for r in &right_rows {
+            *counts.entry(key_of(r)).or_insert(0) += 1;
+        }
+        for (i, row) in left_rows.into_iter().enumerate() {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            let key = key_of(&row);
+            let available = counts.get_mut(&key);
+            match setop.op {
+                SetOpKind::Intersect => {
+                    if let Some(c) = available {
+                        if *c > 0 {
+                            *c -= 1;
+                            rows.push(row);
+                        }
+                    }
+                }
+                SetOpKind::Except => {
+                    if let Some(c) = available {
+                        if *c > 0 {
+                            *c -= 1;
+                            continue;
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+        }
+    } else {
+        let right_keys: HashSet<Vec<KeyVal>> = right_rows.iter().map(|r| key_of(r)).collect();
+        let mut seen: HashSet<Vec<KeyVal>> = HashSet::new();
+        for (i, row) in left_rows.into_iter().enumerate() {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            let key = key_of(&row);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let keep = match setop.op {
+                SetOpKind::Intersect => right_keys.contains(&key),
+                SetOpKind::Except => !right_keys.contains(&key),
+            };
+            if keep {
+                rows.push(row);
+            }
+        }
+    }
+
+    // ORDER BY keys over the unified output (same tail as UNION).
+    let keys_per_row: Vec<Vec<Value>> = if setop.order_by.is_empty() {
+        vec![Vec::new(); rows.len()]
+    } else {
+        let rel = relation_from_rows(&rows, &types);
+        let mut all: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+        let mut start = 0;
+        while start < rel.len {
+            stats.check_cancel()?;
+            let end = (start + CHUNK_ROWS).min(rel.len);
+            let chunk = relation_chunk(&rel, start..end, dict_ref, now_ns);
+            let mut vecs: Vec<Vector<'_>> = Vec::with_capacity(setop.order_by.len());
+            for item in &setop.order_by {
+                vecs.push(eval_expr(&item.expr, &chunk)?);
+            }
+            for i in 0..chunk.len {
+                all.push(vecs.iter().map(|v| v.get_value(i, dict_ref)).collect());
+            }
+            start = end;
+        }
+        all
+    };
+
+    let mut entries: Vec<Entry> = rows
+        .into_iter()
+        .zip(keys_per_row)
+        .map(|(values, keys)| Entry { values, keys })
+        .collect();
+    sort_entries(
+        &mut entries,
+        &setop.order_by,
+        dict_ref,
+        stats.cancel_token(),
+    )?;
+    let entries = apply_offset_limit(entries, setop.offset, setop.limit);
     let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
     ResultSet::from_rows(names, &types, out_rows)
 }

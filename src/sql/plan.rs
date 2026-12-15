@@ -129,6 +129,16 @@ pub enum LogicalPlan {
         /// New table name (normalized).
         new: String,
     },
+    /// `EXPLAIN [ANALYZE] <statement>`: `inner` is the planned
+    /// explained statement. Without `analyze` the executor only
+    /// describes the plan; with it, the statement executes and the
+    /// description gains measured rows/time lines.
+    Explain {
+        /// The planned statement being explained.
+        inner: Box<LogicalPlan>,
+        /// `true` when ANALYZE was requested.
+        analyze: bool,
+    },
 }
 
 /// A fully resolved `ALTER TABLE` plan (design §4.2, task B3):
@@ -286,13 +296,58 @@ pub enum AlterAction {
     RepairPartitions,
 }
 
-/// A query: either one `SELECT` or a `UNION [ALL]` of two queries.
+/// A query: either one `SELECT`, a `UNION [ALL]` of two queries, or
+/// an `INTERSECT` / `EXCEPT` set operation over two queries.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryPlan {
     /// A single `SELECT`.
     Select(Box<SelectPlan>),
     /// `left UNION [ALL] right` with ordering/limit over the whole result.
     Union(Box<UnionPlan>),
+    /// `left INTERSECT [ALL] right` / `left EXCEPT [ALL] right` with
+    /// ordering/limit over the whole result.
+    SetOp(Box<SetOpPlan>),
+}
+
+/// Which set operation a [`SetOpPlan`] applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpKind {
+    /// `INTERSECT`: rows present in both operands.
+    Intersect,
+    /// `EXCEPT`: rows present in the left operand only.
+    Except,
+}
+
+impl SetOpKind {
+    /// PostgreSQL keyword.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SetOpKind::Intersect => "INTERSECT",
+            SetOpKind::Except => "EXCEPT",
+        }
+    }
+}
+
+/// A planned `INTERSECT [ALL]` / `EXCEPT [ALL]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOpPlan {
+    /// Left operand.
+    pub left: Box<QueryPlan>,
+    /// Right operand.
+    pub right: Box<QueryPlan>,
+    /// Which set operation.
+    pub op: SetOpKind,
+    /// `true` for the `ALL` form (multiset semantics); `false` for the
+    /// `DISTINCT` form (set semantics, the default).
+    pub all: bool,
+    /// Unified output types (one per output column).
+    pub output_types: Vec<SqlType>,
+    /// `ORDER BY` over the whole result (columns index the output).
+    pub order_by: Vec<OrderItem>,
+    /// `LIMIT` (`None` = unlimited).
+    pub limit: Option<usize>,
+    /// `OFFSET` rows.
+    pub offset: usize,
 }
 
 /// A planned `UNION` / `UNION ALL`.
@@ -320,6 +375,7 @@ impl QueryPlan {
         match self {
             QueryPlan::Select(sel) => sel.output_names(),
             QueryPlan::Union(u) => u.left.output_names(),
+            QueryPlan::SetOp(s) => s.left.output_names(),
         }
     }
 
@@ -328,6 +384,7 @@ impl QueryPlan {
         match self {
             QueryPlan::Select(sel) => sel.output_types(),
             QueryPlan::Union(u) => u.output_types.clone(),
+            QueryPlan::SetOp(s) => s.output_types.clone(),
         }
     }
 
@@ -372,6 +429,11 @@ pub enum JoinType {
     Inner,
     /// `LEFT [OUTER] JOIN`
     Left,
+    /// `RIGHT [OUTER] JOIN` (kdb+ `uj` with operands swapped)
+    Right,
+    /// `FULL OUTER JOIN` (kdb+ `uj`/`pj` style: unmatched rows from
+    /// both sides kept, NULL-extended)
+    Full,
     /// `CROSS JOIN` / comma join
     Cross,
     /// `ASOF JOIN` / `LT JOIN`: for each left row, the right row with
@@ -675,14 +737,28 @@ pub struct SelectPlan {
     pub projection: Vec<ProjectionItem>,
     /// `WHERE` expression.
     pub where_expr: Option<Expr>,
-    /// `GROUP BY` expressions.
+    /// `GROUP BY` expressions. With `ROLLUP`/`CUBE`/`GROUPING SETS`
+    /// this holds every flattened key; `grouping_sets` carries the
+    /// per-leg subsets until the planner rewrite expands them.
     pub group_by: Vec<Expr>,
+    /// `ROLLUP`/`CUBE`/`GROUPING SETS` expansion: one subset of
+    /// `group_by` per generated leg. Empty for a plain `GROUP BY`;
+    /// the planner rewrite in `finalize_select_plan` consumes it
+    /// (the executor refuses a plan that still carries it).
+    pub grouping_sets: Vec<Vec<Expr>>,
     /// `HAVING` expression.
     pub having: Option<Expr>,
     /// Aggregate registry (ids referenced by [`Expr::Aggregate`]).
     pub aggregates: Vec<AggregateDef>,
     /// `SELECT DISTINCT`.
     pub distinct: bool,
+    /// `SELECT DISTINCT ON (...)` expressions (planned over the FROM
+    /// columns, aliases already expanded). Non-empty only between
+    /// `plan_select` and the DISTINCT ON rewrite in
+    /// `plan_select_query`, which wraps the plan in a derived-table
+    /// outer select; the executor refuses an unrewritten plan carrying
+    /// this field rather than silently ignoring it.
+    pub distinct_on: Vec<Expr>,
     /// `ORDER BY` keys.
     pub order_by: Vec<OrderItem>,
     /// `LIMIT` (`None` = unlimited).
@@ -1110,6 +1186,7 @@ impl ScopeAssigner {
                     self.query(query);
                 }
             }
+            sast::Statement::Explain { statement, .. } => self.statement(statement),
             _ => {}
         }
     }
@@ -1867,6 +1944,68 @@ pub fn plan_statement(
             Ok(LogicalPlan::Drop {
                 names: table_names,
                 if_exists: *if_exists,
+            })
+        }
+        sast::Statement::Explain {
+            analyze,
+            query_plan,
+            estimate,
+            statement,
+            format,
+            options,
+            ..
+        } => {
+            if *query_plan {
+                return unsupported("EXPLAIN QUERY PLAN (SQLite syntax)");
+            }
+            if *estimate {
+                return unsupported("EXPLAIN ESTIMATE (ClickHouse syntax)");
+            }
+            if let Some(f) = format {
+                let fmt = match f {
+                    sast::AnalyzeFormatKind::Keyword(x)
+                    | sast::AnalyzeFormatKind::Assignment(x) => *x,
+                };
+                if fmt != sast::AnalyzeFormat::TEXT {
+                    return unsupported(format!(
+                        "EXPLAIN FORMAT {fmt} (only FORMAT TEXT is supported)"
+                    ));
+                }
+            }
+            let mut analyze_flag = *analyze;
+            if let Some(opts) = options {
+                for o in opts {
+                    let name = o.name.value.to_ascii_lowercase();
+                    let arg_text = o.arg.as_ref().map(|a| a.to_string());
+                    let arg_is_false = arg_text.as_deref().is_some_and(|t| {
+                        let t = t.trim().trim_matches('"').to_ascii_lowercase();
+                        matches!(t.as_str(), "false" | "off" | "0" | "no")
+                    });
+                    match name.as_str() {
+                        "analyze" => analyze_flag = !arg_is_false,
+                        "verbose" | "costs" | "buffers" | "settings" | "summary" | "wal"
+                        | "serialize" | "parallel" => {}
+                        "format" => {
+                            let ok = arg_text.as_deref().is_some_and(|t| {
+                                t.trim()
+                                    .trim_matches(|c| c == '"' || c == '\'')
+                                    .eq_ignore_ascii_case("text")
+                            });
+                            if !ok {
+                                return unsupported(format!(
+                                    "EXPLAIN FORMAT {} (only FORMAT TEXT is supported)",
+                                    arg_text.as_deref().unwrap_or_default()
+                                ));
+                            }
+                        }
+                        other => return unsupported(format!("EXPLAIN option {other}")),
+                    }
+                }
+            }
+            let inner = plan_statement(engine, statement, base_ctx.ts.clone())?;
+            Ok(LogicalPlan::Explain {
+                inner: Box::new(inner),
+                analyze: analyze_flag,
             })
         }
         other => unsupported(format!("statement starting {other}")),
@@ -3876,13 +4015,9 @@ fn plan_query_body(
     ctx: &PlanCtx,
 ) -> Result<QueryPlan> {
     match body {
-        sast::SetExpr::Select(select) => Ok(QueryPlan::Select(Box::new(plan_select(
-            engine,
-            select,
-            order_by,
-            limit_clause,
-            ctx,
-        )?))),
+        sast::SetExpr::Select(select) => {
+            finalize_select_plan(plan_select(engine, select, order_by, limit_clause, ctx)?)
+        }
         sast::SetExpr::Query(inner) => {
             let qp = plan_query(engine, inner, ctx)?;
             apply_outer_order_limit(engine, qp, order_by, limit_clause, ctx)
@@ -3893,13 +4028,10 @@ fn plan_query_body(
             set_quantifier,
             right,
         } => {
-            if *op != sast::SetOperator::Union {
-                return unsupported(format!("set operation {op} (only UNION is supported)"));
-            }
             let all = match set_quantifier {
                 sast::SetQuantifier::All => true,
                 sast::SetQuantifier::Distinct | sast::SetQuantifier::None => false,
-                other => return unsupported(format!("UNION quantifier {other}")),
+                other => return unsupported(format!("set-operation quantifier {other}")),
             };
             let lp = plan_set_operand(engine, left, ctx)?;
             let rp = plan_set_operand(engine, right, ctx)?;
@@ -3907,7 +4039,7 @@ fn plan_query_body(
             let rt = rp.output_types();
             if lt.len() != rt.len() {
                 return type_error(format!(
-                    "UNION operands have different column counts ({} vs {})",
+                    "set-operation operands have different column counts ({} vs {})",
                     lt.len(),
                     rt.len()
                 ));
@@ -3916,15 +4048,39 @@ fn plan_query_body(
             for (a, b) in lt.iter().zip(rt.iter()) {
                 unified.push(unify_union_types(*a, *b)?);
             }
-            let qp = QueryPlan::Union(Box::new(UnionPlan {
-                left: Box::new(lp),
-                right: Box::new(rp),
-                all,
-                output_types: unified,
-                order_by: Vec::new(),
-                limit: None,
-                offset: 0,
-            }));
+            let qp = match *op {
+                sast::SetOperator::Union => QueryPlan::Union(Box::new(UnionPlan {
+                    left: Box::new(lp),
+                    right: Box::new(rp),
+                    all,
+                    output_types: unified,
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: 0,
+                })),
+                sast::SetOperator::Intersect | sast::SetOperator::Except => {
+                    let kind = if *op == sast::SetOperator::Intersect {
+                        SetOpKind::Intersect
+                    } else {
+                        SetOpKind::Except
+                    };
+                    QueryPlan::SetOp(Box::new(SetOpPlan {
+                        left: Box::new(lp),
+                        right: Box::new(rp),
+                        op: kind,
+                        all,
+                        output_types: unified,
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: 0,
+                    }))
+                }
+                other => {
+                    return unsupported(format!(
+                        "set operation {other} (only UNION, INTERSECT and EXCEPT are supported)"
+                    ))
+                }
+            };
             apply_outer_order_limit(engine, qp, order_by, limit_clause, ctx)
         }
         sast::SetExpr::Values(values) => {
@@ -3986,9 +4142,11 @@ fn plan_values_query(
             projection,
             where_expr: None,
             group_by: Vec::new(),
+            grouping_sets: Vec::new(),
             having: None,
             aggregates: Vec::new(),
             distinct: false,
+            distinct_on: Vec::new(),
             order_by: Vec::new(),
             limit: None,
             offset: 0,
@@ -4021,9 +4179,9 @@ fn plan_set_operand(
     ctx: &PlanCtx,
 ) -> Result<QueryPlan> {
     match expr {
-        sast::SetExpr::Select(select) => Ok(QueryPlan::Select(Box::new(plan_select(
-            engine, select, None, None, ctx,
-        )?))),
+        sast::SetExpr::Select(select) => {
+            finalize_select_plan(plan_select(engine, select, None, None, ctx)?)
+        }
         sast::SetExpr::Query(inner) => plan_query(engine, inner, ctx),
         sast::SetExpr::SetOperation { .. } => plan_query_body(engine, expr, None, None, ctx),
         sast::SetExpr::Values(values) => plan_values_query(engine, values, ctx),
@@ -4157,6 +4315,67 @@ fn apply_outer_order_limit(
             }
             Ok(QueryPlan::Union(union))
         }
+        QueryPlan::SetOp(mut setop) => {
+            if let Some(order_by) = order_by {
+                let names = setop.left.output_names();
+                let tys = setop.output_types.clone();
+                let columns: Vec<CombinedColumn> = names
+                    .iter()
+                    .cloned()
+                    .zip(tys.iter().copied())
+                    .map(|(name, ty)| CombinedColumn {
+                        qualifier: String::new(),
+                        underlying: None,
+                        name,
+                        ty,
+                    })
+                    .collect();
+                let mut aliases: HashMap<String, Expr> = HashMap::new();
+                for (idx, col) in columns.iter().enumerate() {
+                    aliases
+                        .entry(col.name.clone())
+                        .or_insert_with(|| Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        });
+                }
+                let projection: Vec<ProjectionItem> = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, col)| ProjectionItem {
+                        expr: Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        },
+                        name: col.name.clone(),
+                    })
+                    .collect();
+                let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
+                let mut dummy_windows: Vec<WindowDef> = Vec::new();
+                setop.order_by = plan_order_by_with(
+                    engine,
+                    ctx,
+                    &columns,
+                    &projection,
+                    &aliases,
+                    &mut dummy_aggs,
+                    &mut dummy_windows,
+                    false,
+                    order_by,
+                )?;
+                if !dummy_aggs.is_empty() || !dummy_windows.is_empty() {
+                    return unsupported("aggregate/window functions in set-operation ORDER BY");
+                }
+            }
+            if let Some(limit_clause) = limit_clause {
+                let (limit, offset) = parse_limit_clause(limit_clause)?;
+                setop.limit = limit;
+                setop.offset = offset;
+            }
+            Ok(QueryPlan::SetOp(setop))
+        }
     }
 }
 
@@ -4220,6 +4439,604 @@ fn refresh_referenced(plan: &mut SelectPlan) {
         }
     }
     plan.referenced_columns = columns;
+}
+
+/// Flatten `GROUP BY` items containing `ROLLUP`/`CUBE`/`GROUPING
+/// SETS` into the full key list plus the expansion (one key subset
+/// per leg). Returns `(flat, None)` for a plain `GROUP BY`.
+#[allow(clippy::type_complexity)]
+fn flatten_group_by(exprs: &[AstExpr]) -> Result<(Vec<AstExpr>, Option<Vec<Vec<AstExpr>>>)> {
+    fn push_flat(flat: &mut Vec<AstExpr>, e: &AstExpr) {
+        if !flat.iter().any(|f| f == e) {
+            flat.push(e.clone());
+        }
+    }
+    let mut flat: Vec<AstExpr> = Vec::new();
+    let mut per_element: Vec<Vec<Vec<AstExpr>>> = Vec::new();
+    let mut has_modifier = false;
+    for e in exprs {
+        match e {
+            // sqlparser groups each ROLLUP/CUBE element into a unit
+            // (`Vec<Expr>`, usually a singleton or a parenthesised
+            // tuple); alternatives combine whole units.
+            AstExpr::Rollup(units) => {
+                has_modifier = true;
+                for unit in units {
+                    for k in unit {
+                        push_flat(&mut flat, k);
+                    }
+                }
+                let mut alts: Vec<Vec<AstExpr>> = Vec::with_capacity(units.len() + 1);
+                for n in (0..=units.len()).rev() {
+                    let mut alt: Vec<AstExpr> = Vec::new();
+                    for unit in &units[..n] {
+                        for k in unit {
+                            if !alt.iter().any(|a| a == k) {
+                                alt.push(k.clone());
+                            }
+                        }
+                    }
+                    alts.push(alt);
+                }
+                per_element.push(alts);
+            }
+            AstExpr::Cube(units) => {
+                has_modifier = true;
+                if units.len() > 10 {
+                    return unsupported("GROUP BY CUBE with more than 10 keys");
+                }
+                for unit in units {
+                    for k in unit {
+                        push_flat(&mut flat, k);
+                    }
+                }
+                let n = units.len();
+                let mut alts: Vec<Vec<AstExpr>> = Vec::with_capacity(1usize << n);
+                for mask in (0usize..(1usize << n)).rev() {
+                    let mut subset: Vec<AstExpr> = Vec::new();
+                    for (i, unit) in units.iter().enumerate() {
+                        if mask & (1usize << (n - 1 - i)) != 0 {
+                            for k in unit {
+                                if !subset.iter().any(|a| a == k) {
+                                    subset.push(k.clone());
+                                }
+                            }
+                        }
+                    }
+                    alts.push(subset);
+                }
+                per_element.push(alts);
+            }
+            AstExpr::GroupingSets(sets) => {
+                has_modifier = true;
+                for s in sets {
+                    for k in s {
+                        push_flat(&mut flat, k);
+                    }
+                }
+                per_element.push(sets.clone());
+            }
+            other => {
+                push_flat(&mut flat, other);
+                per_element.push(vec![vec![other.clone()]]);
+            }
+        }
+    }
+    if !has_modifier {
+        return Ok((flat, None));
+    }
+    // Cartesian product of the per-element alternatives.
+    let mut legs: Vec<Vec<AstExpr>> = vec![Vec::new()];
+    for alts in &per_element {
+        let mut next: Vec<Vec<AstExpr>> = Vec::new();
+        for leg in &legs {
+            for alt in alts {
+                let mut combined = leg.clone();
+                for k in alt {
+                    if !combined.iter().any(|c| c == k) {
+                        combined.push(k.clone());
+                    }
+                }
+                next.push(combined);
+                if next.len() > 64 {
+                    return unsupported(
+                        "GROUP BY ROLLUP/CUBE/GROUPING SETS expansion exceeds 64 grouping sets",
+                    );
+                }
+            }
+        }
+        legs = next;
+    }
+    Ok((flat, Some(legs)))
+}
+
+/// Replace `GROUPING(...)` / `GROUPING_ID(...)` calls in `expr` with
+/// the literal bitmask for the grouping set `present` (first
+/// argument is the most significant bit; a bit is 1 when its
+/// argument is aggregated away in this leg). Arguments must be
+/// grouping expressions of the query (members of `flat`).
+fn replace_grouping_calls(expr: &mut Expr, present: &[Expr], flat: &[Expr]) -> Result<()> {
+    if let Expr::Function { name, args, .. } = &*expr {
+        if name == "grouping" || name == "grouping_id" {
+            let mut mask: i64 = 0;
+            for arg in args {
+                if !flat.iter().any(|f| f == arg) {
+                    return type_error(format!(
+                        "arguments to {name}() must be grouping expressions of the query"
+                    ));
+                }
+                let bit = if present.iter().any(|p| p == arg) {
+                    0i64
+                } else {
+                    1i64
+                };
+                mask = (mask << 1) | bit;
+            }
+            *expr = Expr::Literal(Value::Long(mask));
+            return Ok(());
+        }
+    }
+    match expr {
+        Expr::Unary { expr, .. } => replace_grouping_calls(expr, present, flat),
+        Expr::Binary { left, right, .. } => {
+            replace_grouping_calls(left, present, flat)?;
+            replace_grouping_calls(right, present, flat)
+        }
+        Expr::IsNull { expr, .. } => replace_grouping_calls(expr, present, flat),
+        Expr::InList { expr, list, .. } => {
+            replace_grouping_calls(expr, present, flat)?;
+            for e in list {
+                replace_grouping_calls(e, present, flat)?;
+            }
+            Ok(())
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            replace_grouping_calls(expr, present, flat)?;
+            replace_grouping_calls(low, present, flat)?;
+            replace_grouping_calls(high, present, flat)
+        }
+        Expr::Like { expr, pattern, .. } => {
+            replace_grouping_calls(expr, present, flat)?;
+            replace_grouping_calls(pattern, present, flat)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                replace_grouping_calls(o, present, flat)?;
+            }
+            for (cond, res) in whens {
+                replace_grouping_calls(cond, present, flat)?;
+                replace_grouping_calls(res, present, flat)?;
+            }
+            if let Some(e) = else_result {
+                replace_grouping_calls(e, present, flat)?;
+            }
+            Ok(())
+        }
+        Expr::Cast { expr, .. } => replace_grouping_calls(expr, present, flat),
+        Expr::Function { args, .. } => {
+            for a in args {
+                replace_grouping_calls(a, present, flat)?;
+            }
+            Ok(())
+        }
+        Expr::Extract { expr, .. } => replace_grouping_calls(expr, present, flat),
+        Expr::IsDistinctFrom { left, right, .. } => {
+            replace_grouping_calls(left, present, flat)?;
+            replace_grouping_calls(right, present, flat)
+        }
+        Expr::InSubquery { expr, .. } => replace_grouping_calls(expr, present, flat),
+        _ => Ok(()),
+    }
+}
+
+/// Replace subtrees identical to an omitted grouping key with a
+/// typed NULL (`CAST(NULL AS <key type>)`), so output types are
+/// preserved in super-aggregate legs.
+fn replace_omitted_keys(expr: &mut Expr, omitted: &[Expr]) {
+    if let Some(key) = omitted.iter().find(|k| *k == expr) {
+        let ty = key.ty();
+        *expr = Expr::Cast {
+            expr: Box::new(Expr::Literal(Value::Null)),
+            target: ty,
+        };
+        return;
+    }
+    match expr {
+        Expr::Unary { expr, .. } => replace_omitted_keys(expr, omitted),
+        Expr::Binary { left, right, .. } => {
+            replace_omitted_keys(left, omitted);
+            replace_omitted_keys(right, omitted);
+        }
+        Expr::IsNull { expr, .. } => replace_omitted_keys(expr, omitted),
+        Expr::InList { expr, list, .. } => {
+            replace_omitted_keys(expr, omitted);
+            for e in list {
+                replace_omitted_keys(e, omitted);
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            replace_omitted_keys(expr, omitted);
+            replace_omitted_keys(low, omitted);
+            replace_omitted_keys(high, omitted);
+        }
+        Expr::Like { expr, pattern, .. } => {
+            replace_omitted_keys(expr, omitted);
+            replace_omitted_keys(pattern, omitted);
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            if let Some(o) = operand {
+                replace_omitted_keys(o, omitted);
+            }
+            for (cond, res) in whens {
+                replace_omitted_keys(cond, omitted);
+                replace_omitted_keys(res, omitted);
+            }
+            if let Some(e) = else_result {
+                replace_omitted_keys(e, omitted);
+            }
+        }
+        Expr::Cast { expr, .. } => replace_omitted_keys(expr, omitted),
+        Expr::Function { args, .. } => {
+            for a in args {
+                replace_omitted_keys(a, omitted);
+            }
+        }
+        Expr::Extract { expr, .. } => replace_omitted_keys(expr, omitted),
+        Expr::IsDistinctFrom { left, right, .. } => {
+            replace_omitted_keys(left, omitted);
+            replace_omitted_keys(right, omitted);
+        }
+        Expr::InSubquery { expr, .. } => replace_omitted_keys(expr, omitted),
+        _ => {}
+    }
+}
+
+/// Per-leg transforms over the select-list/HAVING/ORDER BY trees:
+/// `GROUPING()` calls become literals for `present`, then omitted
+/// keys become typed NULLs. Aggregate arguments live in the
+/// registry and are intentionally untouched.
+fn transform_grouped_trees(plan: &mut SelectPlan, present: &[Expr], flat: &[Expr]) -> Result<()> {
+    for item in &mut plan.projection {
+        replace_grouping_calls(&mut item.expr, present, flat)?;
+    }
+    if let Some(h) = &mut plan.having {
+        replace_grouping_calls(h, present, flat)?;
+    }
+    for item in &mut plan.order_by {
+        replace_grouping_calls(&mut item.expr, present, flat)?;
+    }
+    let omitted: Vec<Expr> = flat
+        .iter()
+        .filter(|k| !present.iter().any(|p| p == *k))
+        .cloned()
+        .collect();
+    if !omitted.is_empty() {
+        for item in &mut plan.projection {
+            replace_omitted_keys(&mut item.expr, &omitted);
+        }
+        if let Some(h) = &mut plan.having {
+            replace_omitted_keys(h, &omitted);
+        }
+        for item in &mut plan.order_by {
+            replace_omitted_keys(&mut item.expr, &omitted);
+        }
+    }
+    Ok(())
+}
+
+/// Post-planning rewrites that need the finished `SelectPlan`:
+/// `DISTINCT ON` (row_number window + outer filter) and
+/// `ROLLUP`/`CUBE`/`GROUPING SETS` (per-leg clones folded as
+/// `UNION ALL`). Plain plans get their `GROUPING()` calls folded
+/// to literals. Called at both `plan_select` sites.
+fn finalize_select_plan(mut plan: SelectPlan) -> Result<QueryPlan> {
+    if !plan.distinct_on.is_empty() && !plan.grouping_sets.is_empty() {
+        return unsupported(
+            "DISTINCT ON cannot be combined with GROUP BY ROLLUP/CUBE/GROUPING SETS",
+        );
+    }
+    if !plan.distinct_on.is_empty() {
+        return distinct_on_rewrite(plan);
+    }
+    if !plan.grouping_sets.is_empty() {
+        return rollup_rewrite(plan);
+    }
+    let present = plan.group_by.clone();
+    transform_grouped_trees(&mut plan, &present, &present)?;
+    Ok(QueryPlan::Select(Box::new(plan)))
+}
+
+/// `SELECT DISTINCT ON (k...) ... ORDER BY k..., ...`: add a hidden
+/// `row_number() OVER (PARTITION BY k... ORDER BY <query order>)`
+/// projection to the inner plan and wrap it in an outer derived
+/// select keeping `rn = 1`, re-applying order (by hidden column
+/// where the key is not a plain projection) and limit.
+fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
+    let distinct_on = std::mem::take(&mut plan.distinct_on);
+    let orig_order = std::mem::take(&mut plan.order_by);
+    let orig_limit = plan.limit;
+    let orig_offset = plan.offset;
+    plan.limit = None;
+    plan.offset = 0;
+    let orig_len = plan.projection.len();
+    let win_order: Vec<WindowOrder> = if orig_order.is_empty() {
+        distinct_on
+            .iter()
+            .map(|e| WindowOrder {
+                expr: e.clone(),
+                desc: false,
+                nulls_first: None,
+            })
+            .collect()
+    } else {
+        orig_order
+            .iter()
+            .map(|o| WindowOrder {
+                expr: o.expr.clone(),
+                desc: o.desc,
+                nulls_first: o.nulls_first,
+            })
+            .collect()
+    };
+    let win_id = plan.windows.len();
+    plan.windows.push(WindowDef {
+        func: WindowFunc::RowNumber,
+        arg: None,
+        star: false,
+        offset: 0,
+        default: None,
+        partition_by: distinct_on,
+        order_by: win_order,
+        frame: None,
+        ty: SqlType::Long,
+    });
+    plan.projection.push(ProjectionItem {
+        expr: Expr::Window {
+            id: win_id,
+            ty: SqlType::Long,
+        },
+        name: "__esuyo_distinct_on_rn".to_string(),
+    });
+    let mut outer_order: Vec<OrderItem> = Vec::with_capacity(orig_order.len());
+    for (i, item) in orig_order.iter().enumerate() {
+        let idx = match plan.projection[..orig_len]
+            .iter()
+            .position(|p| p.expr == item.expr)
+        {
+            Some(pos) => pos,
+            None => {
+                let idx = plan.projection.len();
+                plan.projection.push(ProjectionItem {
+                    expr: item.expr.clone(),
+                    name: format!("__esuyo_distinct_on_ord{i}"),
+                });
+                idx
+            }
+        };
+        outer_order.push(OrderItem {
+            expr: Expr::Column {
+                idx,
+                name: plan.projection[idx].name.clone(),
+                ty: item.expr.ty(),
+            },
+            desc: item.desc,
+            nulls_first: item.nulls_first,
+        });
+    }
+    refresh_referenced(&mut plan);
+    let qp = QueryPlan::Select(Box::new(plan));
+    let inner_columns = qp.output_columns();
+    let mut outer_ref = BTreeSet::new();
+    for i in 0..orig_len {
+        outer_ref.insert(i);
+    }
+    outer_ref.insert(orig_len);
+    for o in &outer_order {
+        if let Expr::Column { idx, .. } = &o.expr {
+            outer_ref.insert(*idx);
+        }
+    }
+    let projection: Vec<ProjectionItem> = inner_columns[..orig_len]
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| ProjectionItem {
+            expr: Expr::Column {
+                idx,
+                name: c.name.clone(),
+                ty: c.ty,
+            },
+            name: c.name.clone(),
+        })
+        .collect();
+    let outer = SelectPlan {
+        table: None,
+        schema: Vec::new(),
+        source: Some(Box::new(SourcePlan::Derived {
+            query: Box::new(qp),
+            qualifier: String::new(),
+            column_aliases: Vec::new(),
+        })),
+        columns: inner_columns,
+        projection,
+        where_expr: Some(Expr::Binary {
+            op: BinaryOp::Eq,
+            left: Box::new(Expr::Column {
+                idx: orig_len,
+                name: "__esuyo_distinct_on_rn".to_string(),
+                ty: SqlType::Long,
+            }),
+            right: Box::new(Expr::Literal(Value::Long(1))),
+            ty: SqlType::Bool,
+        }),
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        aggregates: Vec::new(),
+        distinct: false,
+        distinct_on: Vec::new(),
+        order_by: outer_order,
+        limit: orig_limit,
+        offset: orig_offset,
+        referenced_columns: outer_ref,
+        is_aggregate: false,
+        sample_by: None,
+        latest_on: None,
+        windows: Vec::new(),
+    };
+    Ok(QueryPlan::Select(Box::new(outer)))
+}
+
+/// Expand `ROLLUP`/`CUBE`/`GROUPING SETS`: clone the plan per
+/// grouping set with that subset as `group_by`, omitted keys and
+/// `GROUPING()` folded per leg, legs folded as `UNION ALL`, and
+/// the query's ORDER BY/LIMIT applied over the whole result via a
+/// derived outer select (hidden order columns) or the union's own
+/// limit tail when there is no ORDER BY.
+fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
+    let sets = std::mem::take(&mut plan.grouping_sets);
+    let flat = plan.group_by.clone();
+    if sets.iter().any(|s| s.is_empty()) && plan.aggregates.is_empty() {
+        return unsupported(
+            "GROUPING SETS with an empty grouping set requires an aggregate in the select list",
+        );
+    }
+    let orig_order = plan.order_by.clone();
+    let orig_limit = plan.limit;
+    let orig_offset = plan.offset;
+    let orig_len = plan.projection.len();
+
+    // Single leg: keep the plan shape (and its ORDER BY/LIMIT).
+    if sets.len() == 1 {
+        let mut leg = plan;
+        leg.group_by = sets[0].clone();
+        transform_grouped_trees(&mut leg, &sets[0], &flat)?;
+        return Ok(QueryPlan::Select(Box::new(leg)));
+    }
+
+    let mut legs: Vec<QueryPlan> = Vec::with_capacity(sets.len());
+    let mut unified: Option<Vec<SqlType>> = None;
+    for set in &sets {
+        let mut leg = plan.clone();
+        leg.group_by = set.clone();
+        transform_grouped_trees(&mut leg, set, &flat)?;
+        // Hidden order projections (transformed per leg).
+        let leg_order = leg.order_by.clone();
+        for (i, item) in leg_order.iter().enumerate() {
+            leg.projection.push(ProjectionItem {
+                expr: item.expr.clone(),
+                name: format!("__esuyo_rollup_ord{i}"),
+            });
+        }
+        leg.order_by = Vec::new();
+        leg.limit = None;
+        leg.offset = 0;
+        refresh_referenced(&mut leg);
+        let leg_types = leg.output_types();
+        unified = Some(match unified {
+            None => leg_types,
+            Some(prev) => {
+                let mut u = Vec::with_capacity(prev.len());
+                for (a, b) in prev.iter().zip(leg_types.iter()) {
+                    u.push(unify_union_types(*a, *b)?);
+                }
+                u
+            }
+        });
+        legs.push(QueryPlan::Select(Box::new(leg)));
+    }
+    let unified = unified.unwrap_or_default();
+    let mut folded = legs.remove(0);
+    for leg in legs {
+        folded = QueryPlan::Union(Box::new(UnionPlan {
+            left: Box::new(folded),
+            right: Box::new(leg),
+            all: true,
+            output_types: unified.clone(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: 0,
+        }));
+    }
+    if orig_order.is_empty() {
+        if let QueryPlan::Union(u) = &mut folded {
+            u.limit = orig_limit;
+            u.offset = orig_offset;
+        }
+        return Ok(folded);
+    }
+    // Outer derived select: project only the original columns,
+    // order by the hidden per-leg order columns, apply limit.
+    let inner_columns = folded.output_columns();
+    let mut outer_ref = BTreeSet::new();
+    for i in 0..orig_len {
+        outer_ref.insert(i);
+    }
+    let mut outer_order: Vec<OrderItem> = Vec::with_capacity(orig_order.len());
+    for (i, item) in orig_order.iter().enumerate() {
+        outer_ref.insert(orig_len + i);
+        outer_order.push(OrderItem {
+            expr: Expr::Column {
+                idx: orig_len + i,
+                name: format!("__esuyo_rollup_ord{i}"),
+                ty: item.expr.ty(),
+            },
+            desc: item.desc,
+            nulls_first: item.nulls_first,
+        });
+    }
+    let projection: Vec<ProjectionItem> = inner_columns[..orig_len]
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| ProjectionItem {
+            expr: Expr::Column {
+                idx,
+                name: c.name.clone(),
+                ty: c.ty,
+            },
+            name: c.name.clone(),
+        })
+        .collect();
+    let outer = SelectPlan {
+        table: None,
+        schema: Vec::new(),
+        source: Some(Box::new(SourcePlan::Derived {
+            query: Box::new(folded),
+            qualifier: String::new(),
+            column_aliases: Vec::new(),
+        })),
+        columns: inner_columns,
+        projection,
+        where_expr: None,
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        aggregates: Vec::new(),
+        distinct: false,
+        distinct_on: Vec::new(),
+        order_by: outer_order,
+        limit: orig_limit,
+        offset: orig_offset,
+        referenced_columns: outer_ref,
+        is_aggregate: false,
+        sample_by: None,
+        latest_on: None,
+        windows: Vec::new(),
+    };
+    Ok(QueryPlan::Select(Box::new(outer)))
 }
 
 /// Apply `alias(c1, c2, ...)` column renames positionally.
@@ -4763,6 +5580,10 @@ fn plan_table_with_joins(
             sast::JoinOperator::Left(c) | sast::JoinOperator::LeftOuter(c) => {
                 (JoinType::Left, c, None)
             }
+            sast::JoinOperator::Right(c) | sast::JoinOperator::RightOuter(c) => {
+                (JoinType::Right, c, None)
+            }
+            sast::JoinOperator::FullOuter(c) => (JoinType::Full, c, None),
             sast::JoinOperator::CrossJoin(c) => (JoinType::Cross, c, None),
             sast::JoinOperator::AsOf {
                 match_condition,
@@ -4861,7 +5682,26 @@ fn plan_table_with_joins(
                     return unsupported("JOIN ... USING ... AS");
                 }
                 sast::JoinConstraint::Natural => {
-                    return unsupported("NATURAL joins");
+                    if join_type == JoinType::Cross {
+                        return unsupported("CROSS JOIN ... NATURAL");
+                    }
+                    // NATURAL: USING over every column name present
+                    // in both sides (left order). No common columns
+                    // degrades to a cross join, as in PostgreSQL.
+                    for lcol in &cols {
+                        if using.iter().any(|u| combined_name_matches(lcol, u)) {
+                            continue;
+                        }
+                        if let Some(rcol) = right_cols.iter().find(|r| r.name == lcol.name) {
+                            if !comparable(lcol.ty, rcol.ty) {
+                                return type_error(format!(
+                                    "NATURAL join column {:?} has incompatible types ({} vs {})",
+                                    lcol.name, lcol.ty, rcol.ty
+                                ));
+                            }
+                            using.push(lcol.name.clone());
+                        }
+                    }
                 }
                 sast::JoinConstraint::None | sast::JoinConstraint::On(_) => {}
             },
@@ -5038,9 +5878,9 @@ fn plan_select_inner(
     if select.prewhere.is_some() {
         return unsupported("PREWHERE");
     }
-    if select.qualify.is_some() {
-        return unsupported("QUALIFY");
-    }
+    // QUALIFY is planned below (after the projection aliases exist)
+    // and applied as a derived-table rewrite at the end.
+    let qualify_ast: Option<&AstExpr> = select.qualify.as_ref();
     if !select.named_window.is_empty() {
         return unsupported("named WINDOW definitions");
     }
@@ -5104,11 +5944,14 @@ fn plan_select_inner(
         }
     };
 
-    let distinct = match &select.distinct {
-        None | Some(sast::Distinct::All) => false,
-        Some(sast::Distinct::Distinct) => true,
-        Some(sast::Distinct::On(_)) => return unsupported("DISTINCT ON"),
+    // DISTINCT ON expressions are planned after the aliases exist
+    // and rewritten into a row_number() window + outer filter by
+    // `finalize_select_plan`.
+    let distinct_on_asts: Vec<&AstExpr> = match &select.distinct {
+        Some(sast::Distinct::On(exprs)) => exprs.iter().collect(),
+        _ => Vec::new(),
     };
+    let distinct = matches!(select.distinct, Some(sast::Distinct::Distinct));
 
     let mut aggregates: Vec<AggregateDef> = Vec::new();
     let mut windows: Vec<WindowDef> = Vec::new();
@@ -5227,15 +6070,37 @@ fn plan_select_inner(
 
     let aliases = alias_map(&projection);
 
+    // --- DISTINCT ON ---------------------------------------------------------
+    let mut distinct_on: Vec<Expr> = Vec::with_capacity(distinct_on_asts.len());
+    for ast in &distinct_on_asts {
+        distinct_on.push(plan_group_or_order_expr(
+            engine,
+            ctx,
+            ast,
+            &columns,
+            &projection,
+            &aliases,
+            &mut aggregates,
+            &mut windows,
+            false,
+            false,
+        )?);
+    }
+
     // --- GROUP BY -------------------------------------------------------------
-    let group_by: Vec<Expr> = match &select.group_by {
+    // ROLLUP/CUBE/GROUPING SETS flatten to the full key list here
+    // (validation runs against it); `grouping_sets` records the
+    // per-leg subsets for the expansion rewrite in
+    // `finalize_select_plan`.
+    let (group_by, grouping_sets): (Vec<Expr>, Vec<Vec<Expr>>) = match &select.group_by {
         sast::GroupByExpr::Expressions(exprs, modifiers) => {
             if !modifiers.is_empty() {
-                return unsupported("GROUP BY modifiers (ROLLUP/CUBE/GROUPING SETS)");
+                return unsupported("GROUP BY modifiers (WITH ROLLUP / WITH CUBE)");
             }
-            let mut planned_group = Vec::with_capacity(exprs.len());
-            for ast in exprs {
-                planned_group.push(plan_group_or_order_expr(
+            let (flat_asts, expansion_asts) = flatten_group_by(exprs)?;
+            let mut planned_flat: Vec<Expr> = Vec::with_capacity(flat_asts.len());
+            for ast in &flat_asts {
+                planned_flat.push(plan_group_or_order_expr(
                     engine,
                     ctx,
                     ast,
@@ -5248,7 +6113,25 @@ fn plan_select_inner(
                     false,
                 )?);
             }
-            planned_group
+            let sets = match expansion_asts {
+                None => Vec::new(),
+                Some(legs) => {
+                    let mut out: Vec<Vec<Expr>> = Vec::with_capacity(legs.len());
+                    for leg in &legs {
+                        let mut planned_leg: Vec<Expr> = Vec::with_capacity(leg.len());
+                        for ast in leg {
+                            let pos = flat_asts
+                                .iter()
+                                .position(|f| f == ast)
+                                .expect("expansion key is in the flattened list");
+                            planned_leg.push(planned_flat[pos].clone());
+                        }
+                        out.push(planned_leg);
+                    }
+                    out
+                }
+            };
+            (planned_flat, sets)
         }
         sast::GroupByExpr::All(_) => return unsupported("GROUP BY ALL"),
     };
@@ -5271,6 +6154,32 @@ fn plan_select_inner(
             match planned.ty() {
                 SqlType::Bool | SqlType::Null => Some(planned),
                 other => return type_error(format!("HAVING clause must be boolean, got {other}")),
+            }
+        }
+        None => None,
+    };
+
+    // --- QUALIFY ---------------------------------------------------------------
+    // Evaluated after WHERE/GROUP BY/HAVING (window functions and
+    // output aliases are visible), before DISTINCT/ORDER BY/LIMIT.
+    // Applied as a hidden projection + outer filter at the end.
+    let qualify_expr: Option<Expr> = match qualify_ast {
+        Some(ast) => {
+            let mut planner = ExprPlanner {
+                depth: 0,
+                columns: &columns,
+                engine,
+                ctx,
+                aliases: &aliases,
+                alias_mode: true,
+                aggregates: &mut aggregates,
+                windows: &mut windows,
+                allow_window: true,
+            };
+            let planned = planner.plan(ast, true)?;
+            match planned.ty() {
+                SqlType::Bool | SqlType::Null => Some(planned),
+                other => return type_error(format!("QUALIFY clause must be boolean, got {other}")),
             }
         }
         None => None,
@@ -5381,6 +6290,60 @@ fn plan_select_inner(
     if sample_by.is_some() && latest_on.is_some() {
         return unsupported("SAMPLE BY combined with LATEST ON");
     }
+    if !distinct_on.is_empty() {
+        if is_aggregate || sample_by.is_some() || latest_on.is_some() || window_root.is_some() {
+            return unsupported(
+                "DISTINCT ON cannot be combined with GROUP BY/HAVING/aggregates, SAMPLE BY, LATEST ON or WINDOW JOIN \
+                 (wrap the query in a derived table instead)",
+            );
+        }
+        if has_windows {
+            return unsupported("DISTINCT ON cannot be combined with window functions");
+        }
+        // PostgreSQL: the DISTINCT ON expressions must match the
+        // leftmost ORDER BY expressions.
+        let matches = order_by.len() >= distinct_on.len()
+            && distinct_on
+                .iter()
+                .zip(order_by.iter())
+                .all(|(d, o)| *d == o.expr);
+        if !order_by.is_empty() && !matches {
+            return type_error(
+                "SELECT DISTINCT ON expressions must match the initial ORDER BY expressions",
+            );
+        }
+    }
+    if qualify_expr.is_some() {
+        if sample_by.is_some() {
+            return unsupported("QUALIFY cannot be combined with SAMPLE BY");
+        }
+        if latest_on.is_some() {
+            return unsupported("QUALIFY cannot be combined with LATEST ON");
+        }
+        if window_root.is_some() {
+            return unsupported("QUALIFY cannot be combined with WINDOW JOIN");
+        }
+        if !distinct_on.is_empty() {
+            return unsupported("QUALIFY cannot be combined with DISTINCT ON");
+        }
+    }
+    if !grouping_sets.is_empty() {
+        if sample_by.is_some() || latest_on.is_some() {
+            return unsupported(
+                "GROUP BY ROLLUP/CUBE/GROUPING SETS cannot be combined with SAMPLE BY or LATEST ON",
+            );
+        }
+        if !distinct_on.is_empty() {
+            return unsupported(
+                "DISTINCT ON cannot be combined with GROUP BY ROLLUP/CUBE/GROUPING SETS",
+            );
+        }
+        if distinct {
+            return unsupported(
+                "SELECT DISTINCT cannot be combined with GROUP BY ROLLUP/CUBE/GROUPING SETS",
+            );
+        }
+    }
     if let Some((wplan, _)) = &window_root {
         if !group_by.is_empty() {
             return unsupported(
@@ -5441,6 +6404,9 @@ fn plan_select_inner(
         if let Some(h) = &having {
             validate_grouped(h, &group_by)?;
         }
+        if let Some(q) = &qualify_expr {
+            validate_grouped(q, &group_by)?;
+        }
         for item in &order_by {
             validate_grouped(&item.expr, &group_by)?;
         }
@@ -5451,6 +6417,17 @@ fn plan_select_inner(
         e.collect_columns(&mut referenced_columns);
     }
     for e in &group_by {
+        e.collect_columns(&mut referenced_columns);
+    }
+    for e in &grouping_sets {
+        for g in e {
+            g.collect_columns(&mut referenced_columns);
+        }
+    }
+    for e in &distinct_on {
+        e.collect_columns(&mut referenced_columns);
+    }
+    if let Some(e) = &qualify_expr {
         e.collect_columns(&mut referenced_columns);
     }
     if let Some(e) = &having {
@@ -5500,17 +6477,19 @@ fn plan_select_inner(
         }
     }
 
-    Ok(SelectPlan {
+    let mut plan = SelectPlan {
         table: table_name,
         schema,
         source,
-        columns,
+        columns: columns.clone(),
         projection,
         where_expr,
         group_by,
+        grouping_sets,
         having,
         aggregates,
         distinct,
+        distinct_on,
         order_by,
         limit,
         offset,
@@ -5519,7 +6498,110 @@ fn plan_select_inner(
         sample_by,
         latest_on,
         windows,
-    })
+    };
+
+    // --- QUALIFY rewrite -------------------------------------------------------
+    // Inner plan gains the QUALIFY expression (and each ORDER BY
+    // expression) as hidden projections and loses DISTINCT/ORDER
+    // BY/LIMIT; the outer derived select filters on the hidden
+    // QUALIFY column, projects only the original columns, re-applies
+    // ordering (by hidden column position) and limit.
+    if let Some(qexpr) = qualify_expr {
+        let orig_len = plan.projection.len();
+        let orig_order = std::mem::take(&mut plan.order_by);
+        let orig_distinct = plan.distinct;
+        let orig_limit = plan.limit;
+        let orig_offset = plan.offset;
+        plan.distinct = false;
+        plan.limit = None;
+        plan.offset = 0;
+        plan.projection.push(ProjectionItem {
+            expr: qexpr,
+            name: "__esuyo_qualify".to_string(),
+        });
+        let mut outer_order: Vec<OrderItem> = Vec::with_capacity(orig_order.len());
+        for (i, item) in orig_order.iter().enumerate() {
+            plan.projection.push(ProjectionItem {
+                expr: item.expr.clone(),
+                name: format!("__esuyo_qualify_ord{i}"),
+            });
+            outer_order.push(OrderItem {
+                expr: Expr::Column {
+                    idx: orig_len + 1 + i,
+                    name: format!("__esuyo_qualify_ord{i}"),
+                    ty: item.expr.ty(),
+                },
+                desc: item.desc,
+                nulls_first: item.nulls_first,
+            });
+        }
+        refresh_referenced(&mut plan);
+        let inner_columns: Vec<CombinedColumn> = plan
+            .output_names()
+            .into_iter()
+            .zip(plan.output_types())
+            .map(|(name, ty)| CombinedColumn {
+                qualifier: String::new(),
+                underlying: None,
+                name,
+                ty,
+            })
+            .collect();
+        let where_hidden = Expr::Column {
+            idx: orig_len,
+            name: "__esuyo_qualify".to_string(),
+            ty: SqlType::Bool,
+        };
+        let mut outer_ref = BTreeSet::new();
+        for i in 0..orig_len {
+            outer_ref.insert(i);
+        }
+        outer_ref.insert(orig_len);
+        for i in 0..orig_order.len() {
+            outer_ref.insert(orig_len + 1 + i);
+        }
+        let projection: Vec<ProjectionItem> = inner_columns[..orig_len]
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| ProjectionItem {
+                expr: Expr::Column {
+                    idx,
+                    name: c.name.clone(),
+                    ty: c.ty,
+                },
+                name: c.name.clone(),
+            })
+            .collect();
+        let outer = SelectPlan {
+            table: None,
+            schema: Vec::new(),
+            source: Some(Box::new(SourcePlan::Derived {
+                query: Box::new(QueryPlan::Select(Box::new(plan))),
+                qualifier: String::new(),
+                column_aliases: Vec::new(),
+            })),
+            columns: inner_columns,
+            projection,
+            where_expr: Some(where_hidden),
+            group_by: Vec::new(),
+            grouping_sets: Vec::new(),
+            having: None,
+            aggregates: Vec::new(),
+            distinct: orig_distinct,
+            distinct_on: Vec::new(),
+            order_by: outer_order,
+            limit: orig_limit,
+            offset: orig_offset,
+            referenced_columns: outer_ref,
+            is_aggregate: false,
+            sample_by: None,
+            latest_on: None,
+            windows: Vec::new(),
+        };
+        return Ok(outer);
+    }
+
+    Ok(plan)
 }
 
 fn resolve_named_column(columns: &[CombinedColumn], name: &str) -> Result<usize> {
@@ -6801,6 +7883,33 @@ fn number_literal(text: &str) -> Result<Value> {
     }
 }
 
+/// Fold an aggregate `FILTER (WHERE p)` into an aggregate argument:
+/// `arg` becomes `CASE WHEN p THEN arg END` (implicit ELSE NULL), so
+/// rows the filter rejects (FALSE or NULL) contribute a NULL input,
+/// which every aggregate that goes through this rewrite skips —
+/// exactly PostgreSQL's FILTER semantics. `count(*)` filters use the
+/// literal `1` as the argument (see [`filter_count_arg`]).
+fn wrap_filter_arg(filter: &Option<Expr>, arg: Expr) -> Expr {
+    match filter {
+        None => arg,
+        Some(cond) => {
+            let ty = arg.ty();
+            Expr::Case {
+                operand: None,
+                whens: vec![(cond.clone(), arg)],
+                else_result: Some(Box::new(Expr::Literal(Value::Null))),
+                ty,
+            }
+        }
+    }
+}
+
+/// The filtered argument for `count(*) FILTER (WHERE p)`: counts the
+/// non-NULL `1`s, i.e. exactly the rows passing the filter.
+fn filter_count_arg(filter: &Option<Expr>) -> Expr {
+    wrap_filter_arg(filter, Expr::Literal(Value::Long(1)))
+}
+
 impl<'a> ExprPlanner<'a> {
     fn plan(&mut self, ast: &AstExpr, allow_agg: bool) -> Result<Expr> {
         if self.depth >= super::pg_compat::MAX_EXPR_DEPTH {
@@ -7700,9 +8809,6 @@ impl<'a> ExprPlanner<'a> {
                     .to_string(),
             ));
         }
-        if f.filter.is_some() {
-            return unsupported("aggregate FILTER clauses");
-        }
         if f.null_treatment.is_some() {
             return unsupported("NULL treatment clauses");
         }
@@ -7730,11 +8836,35 @@ impl<'a> ExprPlanner<'a> {
             Some(sast::DuplicateTreatment::All) | None => false,
         };
 
+        // Aggregate `FILTER (WHERE ...)`: planned over the input rows
+        // (no nested aggregates or window functions), boolean-typed.
+        // The aggregate planners below fold it into the aggregate
+        // argument as `CASE WHEN <filter> THEN <arg> END`, which every
+        // supported aggregate evaluates identically because they all
+        // skip NULL inputs (PostgreSQL semantics). Rows whose filter
+        // is FALSE or NULL therefore never reach the accumulator.
+        let filter_expr: Option<Expr> = match &f.filter {
+            Some(ast) => {
+                let saved_allow_window = self.allow_window;
+                self.allow_window = false;
+                let planned = self.plan(ast, false);
+                self.allow_window = saved_allow_window;
+                let planned = planned?;
+                match planned.ty() {
+                    SqlType::Bool | SqlType::Null => Some(planned),
+                    other => {
+                        return type_error(format!("FILTER clause must be boolean, got {other}"))
+                    }
+                }
+            }
+            None => None,
+        };
+
         if let Some(over) = &f.over {
             if !f.within_group.is_empty() {
                 return unsupported("WITHIN GROUP combined with OVER");
             }
-            return self.plan_window(&name, &arg_asts, distinct, over);
+            return self.plan_window(&name, &arg_asts, distinct, over, filter_expr);
         }
 
         if let Some(agg) = AggFunc::from_name(&name) {
@@ -7748,12 +8878,17 @@ impl<'a> ExprPlanner<'a> {
                 if distinct {
                     return unsupported(format!("DISTINCT with {name}"));
                 }
-                return self.plan_financial_aggregate(agg, &arg_asts, &f.within_group);
+                return self.plan_financial_aggregate(agg, &arg_asts, &f.within_group, filter_expr);
             }
             if agg.is_financial() {
-                return self.plan_financial_aggregate(agg, &arg_asts, &[]);
+                return self.plan_financial_aggregate(agg, &arg_asts, &[], filter_expr);
             }
-            return self.plan_aggregate(agg, &arg_asts, distinct);
+            return self.plan_aggregate(agg, &arg_asts, distinct, filter_expr);
+        }
+        if filter_expr.is_some() {
+            return type_error(format!(
+                "FILTER clause is only allowed on aggregate functions, not on {name}"
+            ));
         }
         if !f.within_group.is_empty() {
             return unsupported("WITHIN GROUP with a non-aggregate function");
@@ -7790,6 +8925,7 @@ impl<'a> ExprPlanner<'a> {
         arg_asts: &[sast::FunctionArg],
         distinct: bool,
         over: &sast::WindowType,
+        filter: Option<Expr>,
     ) -> Result<Expr> {
         let spec = match over {
             sast::WindowType::WindowSpec(spec) => spec,
@@ -7802,7 +8938,7 @@ impl<'a> ExprPlanner<'a> {
         // aggregates or nested windows.
         let saved_allow_window = self.allow_window;
         self.allow_window = false;
-        let planned = self.plan_window_inner(name, arg_asts, distinct, spec);
+        let planned = self.plan_window_inner(name, arg_asts, distinct, spec, filter);
         self.allow_window = saved_allow_window;
         planned
     }
@@ -7813,7 +8949,30 @@ impl<'a> ExprPlanner<'a> {
         arg_asts: &[sast::FunctionArg],
         distinct: bool,
         spec: &sast::WindowSpec,
+        filter: Option<Expr>,
     ) -> Result<Expr> {
+        // FILTER is folded into the value argument of the aggregate
+        // window functions (sum/avg/min/max/count and the moving
+        // aggregates) by `wrap_filter_arg`; every other window
+        // function has no aggregate input to filter.
+        if filter.is_some()
+            && !matches!(
+                name,
+                "sum"
+                    | "avg"
+                    | "min"
+                    | "max"
+                    | "count"
+                    | "mavg"
+                    | "msum"
+                    | "mmin"
+                    | "mmax"
+                    | "mcount"
+                    | "mdev"
+            )
+        {
+            return unsupported(format!("FILTER clause with window function {name}"));
+        }
         let mut partition_by: Vec<Expr> = Vec::with_capacity(spec.partition_by.len());
         for ast in &spec.partition_by {
             partition_by.push(self.plan(ast, false)?);
@@ -7936,7 +9095,7 @@ impl<'a> ExprPlanner<'a> {
                 if distinct {
                     return unsupported(format!("DISTINCT in {name}"));
                 }
-                let star = arg_asts.len() == 1
+                let mut star = arg_asts.len() == 1
                     && matches!(
                         arg_asts[0],
                         sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Wildcard)
@@ -7944,7 +9103,7 @@ impl<'a> ExprPlanner<'a> {
                 if star && name != "mcount" {
                     return type_error(format!("{name}(*) is not supported"));
                 }
-                let (arg, n) = if star {
+                let (mut arg, n) = if star {
                     (None, moving_window_size(name, frame)?)
                 } else {
                     if arg_asts.is_empty() || arg_asts.len() > 2 {
@@ -7977,8 +9136,13 @@ impl<'a> ExprPlanner<'a> {
                             ))
                         }
                     };
-                    (Some(a), n)
+                    (Some(wrap_filter_arg(&filter, a)), n)
                 };
+                if filter.is_some() && star {
+                    // mcount(*) FILTER (...): count the passing rows.
+                    arg = Some(filter_count_arg(&filter));
+                    star = false;
+                }
                 if n == 0 {
                     return type_error(format!("{name} window size must be positive"));
                 }
@@ -8092,7 +9256,18 @@ impl<'a> ExprPlanner<'a> {
                             agg.as_str()
                         ));
                     }
-                    (WindowFunc::Agg(agg), None, true, 0, None, SqlType::Long)
+                    if filter.is_some() {
+                        (
+                            WindowFunc::Agg(agg),
+                            Some(filter_count_arg(&filter)),
+                            false,
+                            0,
+                            None,
+                            SqlType::Long,
+                        )
+                    } else {
+                        (WindowFunc::Agg(agg), None, true, 0, None, SqlType::Long)
+                    }
                 } else {
                     if arg_asts.len() != 1 {
                         return type_error(format!(
@@ -8100,7 +9275,7 @@ impl<'a> ExprPlanner<'a> {
                             agg.as_str()
                         ));
                     }
-                    let a = arg_expr(self, 0)?;
+                    let a = wrap_filter_arg(&filter, arg_expr(self, 0)?);
                     let ty = match agg {
                         AggFunc::Count => SqlType::Long,
                         AggFunc::Sum => {
@@ -8141,6 +9316,7 @@ impl<'a> ExprPlanner<'a> {
         func: AggFunc,
         arg_asts: &[sast::FunctionArg],
         within: &[sast::OrderByExpr],
+        filter: Option<Expr>,
     ) -> Result<Expr> {
         let expr_arg = |planner: &mut Self, ast: &sast::FunctionArg| -> Result<Expr> {
             match ast {
@@ -8188,6 +9364,7 @@ impl<'a> ExprPlanner<'a> {
                 }
             }
             let value = self.plan(&ob.expr, false)?;
+            let value = wrap_filter_arg(&filter, value);
             let ty = match func {
                 AggFunc::PercentileCont => {
                     if matches!(value.ty(), SqlType::Numeric(_)) {
@@ -8219,6 +9396,8 @@ impl<'a> ExprPlanner<'a> {
             let y = expr_arg(self, &arg_asts[1])?;
             require_numeric(x.ty(), func.as_str())?;
             require_numeric(y.ty(), func.as_str())?;
+            let x = wrap_filter_arg(&filter, x);
+            let y = wrap_filter_arg(&filter, y);
             return Ok(self.register_aggregate(AggregateDef {
                 func,
                 arg: Some(x),
@@ -8249,6 +9428,8 @@ impl<'a> ExprPlanner<'a> {
         // is the weight: swap them into the accumulator's (weight, value)
         // argument order. This makes vwap(px, qty) equal
         // sum(px*qty)/sum(qty) exactly.
+        let first = wrap_filter_arg(&filter, first);
+        let second = wrap_filter_arg(&filter, second);
         let (weight, value) = if func == AggFunc::VWap {
             (second, first)
         } else {
@@ -8270,7 +9451,13 @@ impl<'a> ExprPlanner<'a> {
         func: AggFunc,
         arg_asts: &[sast::FunctionArg],
         distinct: bool,
+        filter: Option<Expr>,
     ) -> Result<Expr> {
+        if filter.is_some() && func == AggFunc::ArrayAgg {
+            // This engine's array_agg keeps NULLs, so the CASE-wrap
+            // rewrite would wrongly insert NULL elements; refuse.
+            return unsupported("array_agg with FILTER clause");
+        }
         let star = arg_asts.len() == 1
             && matches!(
                 &arg_asts[0],
@@ -8283,14 +9470,26 @@ impl<'a> ExprPlanner<'a> {
             if distinct {
                 return type_error("count(DISTINCT *) is not valid");
             }
-            let def = AggregateDef {
-                func,
-                arg: None,
-                extra_args: Vec::new(),
-                delim: None,
-                distinct: false,
-                star: true,
-                ty: SqlType::Long,
+            let def = if filter.is_some() {
+                AggregateDef {
+                    func,
+                    arg: Some(filter_count_arg(&filter)),
+                    extra_args: Vec::new(),
+                    delim: None,
+                    distinct: false,
+                    star: false,
+                    ty: SqlType::Long,
+                }
+            } else {
+                AggregateDef {
+                    func,
+                    arg: None,
+                    extra_args: Vec::new(),
+                    delim: None,
+                    distinct: false,
+                    star: true,
+                    ty: SqlType::Long,
+                }
             };
             return Ok(self.register_aggregate(def));
         }
@@ -8334,6 +9533,7 @@ impl<'a> ExprPlanner<'a> {
             _ => return unsupported("named arguments in aggregate calls"),
         };
         let arg = self.plan(arg_ast, false)?;
+        let arg = wrap_filter_arg(&filter, arg);
         let ty = match func {
             AggFunc::Count => SqlType::Long,
             AggFunc::Sum => {
@@ -8430,6 +9630,15 @@ impl<'a> ExprPlanner<'a> {
             }
         };
         let ty = match name {
+            "grouping" | "grouping_id" => {
+                if !allow_agg {
+                    return type_error(format!(
+                        "{name}() is only allowed in the SELECT list, HAVING and ORDER BY"
+                    ));
+                }
+                arity((1, usize::MAX))?;
+                SqlType::Long
+            }
             "now" => {
                 arity((0, 0))?;
                 SqlType::Timestamp

@@ -1432,6 +1432,90 @@ curl localhost:9187/health   # 200 ok
 curl localhost:9187/ready    # 200 ready when accepting queries
 ```
 
+## More query shapes: FILTER, DISTINCT ON, QUALIFY, set operations, outer joins, ROLLUP/CUBE, EXPLAIN
+
+These PostgreSQL query shapes work on disk and in-memory tables,
+across day partitions, and with sealed/unsealed and deleted/updated
+rows:
+
+- **Aggregate `FILTER (WHERE ...)`** — only rows passing the filter
+  (true, three-valued) feed the aggregate, in plain, grouped,
+  `SAMPLE BY` and window aggregates:
+
+  ```sql
+  SELECT sum(qty) FILTER (WHERE up), count(*) FILTER (WHERE sym = 'AAPL')
+  FROM trades;
+  SELECT sym, sum(px) FILTER (WHERE NOT up) FROM trades GROUP BY sym;
+  ```
+
+  The filter must be boolean and may only appear on aggregates
+  (`array_agg ... FILTER` is refused: this engine's `array_agg`
+  keeps NULLs, so filtering it would silently add NULL elements).
+- **`SELECT DISTINCT ON (keys)`** — first row per key group in
+  `ORDER BY` order. The DISTINCT ON expressions must match the
+  leftmost `ORDER BY` expressions (a type error otherwise, as in
+  PostgreSQL). Combining it with `GROUP BY`/aggregates, `SAMPLE BY`,
+  `LATEST ON` or `WINDOW JOIN` is refused — wrap the query in a
+  derived table instead.
+
+  ```sql
+  SELECT DISTINCT ON (sym) sym, px FROM trades ORDER BY sym, px DESC;
+  ```
+- **`QUALIFY`** — filter rows after window functions/aggregation,
+  before `DISTINCT`/`ORDER BY`/`LIMIT`. Output aliases are visible.
+
+  ```sql
+  SELECT sym, px, row_number() OVER (PARTITION BY sym ORDER BY px DESC) AS rn
+  FROM trades QUALIFY rn = 1;
+
+  SELECT sym, count(*) AS c FROM trades GROUP BY sym QUALIFY count(*) > 1;
+  ```
+- **`INTERSECT [ALL]` / `EXCEPT [ALL]`** — set operations with
+  PostgreSQL multiset semantics for the `ALL` forms and set
+  semantics otherwise. Operand column types are unified like
+  `UNION`; a trailing `ORDER BY`/`LIMIT` applies to the whole result.
+
+  ```sql
+  SELECT sym FROM trades INTERSECT ALL SELECT sym FROM trades WHERE up;
+  SELECT sym FROM trades EXCEPT SELECT sym FROM quotes;
+  ```
+- **`RIGHT [OUTER] JOIN`, `FULL OUTER JOIN`, `NATURAL ... JOIN`** —
+  preserved-side outer joins NULL-extend the other side, with
+  PostgreSQL `USING`-column coalescing for the merged join columns.
+  `NATURAL` joins on every same-named column pair (incompatible
+  types are a type error); with no common columns a natural join is
+  a cross join, as in PostgreSQL.
+
+  ```sql
+  SELECT sym, bid FROM trades RIGHT JOIN quotes USING (sym);
+  SELECT sym, bid FROM trades NATURAL LEFT JOIN quotes;
+  ```
+- **`GROUP BY ROLLUP (...)`, `CUBE (...)`, `GROUPING SETS (...)`** —
+  super-aggregate rows are produced per grouping set (omitted keys
+  read back as NULL) and carry the same types as the detail rows.
+  `GROUPING(a, b)` / `GROUPING_ID(a, b)` return a bitmask (first
+  argument most significant) with a 1 bit per argument aggregated
+  away in the current grouping set; in a plain `GROUP BY` all bits
+  are 0. Combining these with `SELECT DISTINCT`, `SAMPLE BY` or
+  `LATEST ON` is refused, expansions over 64 grouping sets are
+  refused, and an empty grouping set requires an aggregate.
+
+  ```sql
+  SELECT sym, up, grouping(sym, up) AS g, count(*)
+  FROM trades GROUP BY ROLLUP (sym, up);
+  ```
+- **`EXPLAIN`** — one text column named `QUERY PLAN` describing the
+  planned shape (scans, joins, filters, grouping, ordering, limits).
+  Only `FORMAT TEXT` is supported; other formats and options are
+  refused rather than approximated. `EXPLAIN ANALYZE` executes the
+  statement and appends measured rows scanned/returned, partitions
+  scanned and execution time lines.
+
+  ```sql
+  EXPLAIN SELECT sym, count(*) FROM trades GROUP BY sym;
+  EXPLAIN (ANALYZE, FORMAT TEXT) SELECT count(*) FROM trades;
+  ```
+
 ## Limits and differences from PostgreSQL
 
 Differences that will bite if you assume stock PostgreSQL behaviour,
@@ -1479,10 +1563,10 @@ each verified against the code/tests on this branch:
   the aborted state is cleared, as in PostgreSQL). `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce
   read-only.
-- **Unsupported SQL:** `MERGE`, `RIGHT`/`FULL` joins, correlated
+- **Unsupported SQL:** `MERGE`, correlated
   subqueries in general (narrow catalog-query rewrites for psql/JDBC
   exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)), recursive CTEs,
-  `NATURAL` joins, `CREATE TABLE AS`, temporary tables, table/column
+  `CREATE TABLE AS`, temporary tables, table/column
   constraints and column options (`PRIMARY KEY`, `NOT NULL`, `DEFAULT`,
   …), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`, server-side
   cursors (`DECLARE`), `COPY (SELECT …)`, server-side `COPY` files.

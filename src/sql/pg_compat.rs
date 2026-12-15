@@ -251,6 +251,10 @@ impl crate::Engine {
                 .zip(qp.output_types())
                 .map(|(name, ty)| ResultColumnDesc { name, ty })
                 .collect(),
+            LogicalPlan::Explain { .. } => vec![ResultColumnDesc {
+                name: "QUERY PLAN".to_string(),
+                ty: SqlType::Text,
+            }],
             LogicalPlan::Insert(insert) => insert
                 .returning
                 .iter()
