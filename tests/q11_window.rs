@@ -423,11 +423,13 @@ fn frames_and_ranking_functions() {
              avg(qty) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS aq \
              FROM {t} WHERE sym = 'AAA' AND ts >= '2026-01-10 00:00:00' ORDER BY ts, qty",
             vec![
-                row(&[Some("1"), Some("1"), Some("1")]),
-                row(&[Some("2"), Some("3"), Some("1.5")]),
-                row(&[Some("3"), Some("5"), Some("2.5")]),
-                row(&[Some("4"), Some("7"), Some("3.5")]),
-                row(&[Some("5"), Some("9"), Some("4.5")]),
+                // avg(bigint) is full-precision numeric (scale 16),
+                // matching the engine's scalar AVG and PostgreSQL.
+                row(&[Some("1"), Some("1"), Some("1.0000000000000000000")]),
+                row(&[Some("2"), Some("3"), Some("1.5000000000000000")]),
+                row(&[Some("3"), Some("5"), Some("2.5000000000000000")]),
+                row(&[Some("4"), Some("7"), Some("3.5000000000000000")]),
+                row(&[Some("5"), Some("9"), Some("4.5000000000000000")]),
             ],
         );
     });
