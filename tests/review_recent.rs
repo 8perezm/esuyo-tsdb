@@ -951,10 +951,10 @@ fn seed_many(e: &Engine, rows: i64) {
 
 #[test]
 fn parallel_update_scan_matches_sequential_model() {
-    // 300k rows crosses the pooled-scan threshold
-    // (`UPDATE_PARALLEL_MIN_ROWS`): RETURNING order, matched
-    // counts and the all-or-nothing overflow abort must be
-    // identical to the sequential scan's.
+    // 300k rows on one partition: index-narrowed and full-range
+    // task scans must give RETURNING order, matched counts and the
+    // all-or-nothing overflow abort identical to the sequential
+    // full scan (`ESUYO_MUTATION_LEGACY_SCAN` semantics).
     let dir = tempfile::tempdir().expect("tempdir");
     let e = open(dir.path());
     ok(

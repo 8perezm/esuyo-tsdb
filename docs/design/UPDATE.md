@@ -101,15 +101,16 @@ the pinned prior update overlay. Rows appended after the snapshot — by INSERT,
 COPY commit, or replication apply — are never scanned, never patched, and survive
 untouched. All `SET` expressions (and `WHERE`) read the row image *as of the
 snapshot*: `SET a = b, b = a` swaps, and a later assignment never sees an earlier
-assignment's result. The disk scan is chunked: partitions at or above
-131,072 snapshot rows scan in 65,536-row chunks on the DELETE scan pools
-(fast pool, or the gentle 2-thread/yield pool while an INSERT stream is
-active), merged serially in range order so matched positions, `RETURNING`
-order and the first error are identical to the sequential scan; statements
-assigning `DEFAULT` (serial allocation must stay in row order) always scan
-sequentially. (Side-effecting `nextval()` calls may allocate in
-chunk-interleaved order on the parallel path — the same allowance DELETE's
-parallel predicate scan already makes.)
+assignment's result. The disk scan is index-driven (§12): per partition a
+candidate superset from `attr_selection` (designated-ts span, parted
+slice, group-index positions) is re-evaluated with the full `WHERE`, and
+partitions scan in parallel on the cooperative DELETE scan pools (the
+gentle pool while an INSERT stream is active), merged in date order so
+matched positions, `RETURNING` order and the first error are identical
+to the sequential scan. Statements containing sequence-allocating
+expressions (`DEFAULT`/`nextval` in `SET` or `WHERE`) always scan
+sequentially — partitions in date order, rows in physical order, no
+index narrowing — so serial allocation order never changes.
 
 ### 2.3 Atomic visibility
 
@@ -269,21 +270,72 @@ last-update-txid make races `SchemaChanged` and replay idempotent, mirroring
   (shared-host run); a 1-row-matching UPDATE on the 1M-row table took
   67ms / 148ms on the same runs (v1 scans sequentially — no index fast
   path), versus 67µs / 167µs for the same statement on a 1-row table.
-  Follow-up measurement (same bench server, `one_row_update_cost_breakdown`
-  in `tests/review_recent.rs`): the disk scan now parallelises like
-  DELETE's (§2.2), which cut a first-touch 1-row UPDATE on 1M rows from
-  22.6ms (sequential) to 15.6ms (parallel) on exclusive-lock runs;
-  repeats with a 1-cell predecessor overlay floor at ~9ms (journal /
-  patch / pointer fsyncs). The previously dominant cost — a 1-row
-  UPDATE after a full-table UPDATE paying a `Value` decode/re-encode
-  of the whole 1M-cell predecessor (~100ms) — is removed on the
-  standalone path by merging predecessor patch bytes verbatim
-  (`successor_patches_standalone`); what remains is the overlay
-  design's inherent whole-successor rewrite (patch-file write +
-  patched-slice materialisation in the scan): best-of-5 86ms on a
-  heavily loaded shared-host run (load ~9), versus 112ms for the
-  pre-merge exclusive run at load ~5.
+  Follow-up measurements on the combined index-driven scan (§12,
+  release, `~/bench/run/quiet`, 1M-row disk tables): the speed bench
+  (20 partitions) FAST vs `ESUYO_MUTATION_LEGACY_SCAN=1` — 1-row
+  UPDATE `WHERE n=12345` 3.44ms vs 4.72ms, `WHERE sym='S3' AND
+  n=12345` 1.27ms vs 2.33ms, 200 small UPDATEs 599ms vs 818ms. The
+  cost breakdown (single-partition 1M rows) floors at ~4.7ms for
+  repeats with a 1-cell predecessor (journal / patch / pointer
+  fsyncs). The previously dominant cost — a 1-row UPDATE after a
+  full-table UPDATE paying a `Value` decode/re-encode of the whole
+  1M-cell predecessor — is removed on the standalone path by merging
+  predecessor patch bytes verbatim (`successor_patches_standalone`):
+  best-of-5 20.5ms with the byte merge vs 107.7ms with the decoded
+  merge forced (same binary, A/B), so the byte merge is kept; what
+  remains is the overlay design's inherent whole-successor rewrite
+  (patch-file write + patched-slice materialisation in the scan).
+  INSERT latency during a full-table UPDATE (`update_bench`,
+  alternating FAST/LEGACY runs under `quiet`): p99 ratios 1.13 /
+  1.29 (FAST) vs 1.30 / 1.19 (LEGACY) — no systematic regression
+  from the parallel scan; one run on a loaded host breached the
+  bench's 1.5 assert at 1.64 while seeding ran 2.3x slow.
 - pgwire: simple + extended protocol (`$n` params — psycopg and tokio-postgres
   test clients), `UPDATE n` tags, RETURNING types.
 - Gates: `cargo fmt --check`, `cargo clippy --all-features --all-targets -- -D
   warnings`, full `cargo test --all-features --no-fail-fast`.
+
+---
+
+## 12. Index-driven scan (fast path)
+
+The §9 single-row numbers are the historical pre-index baseline: the
+executor used to scan `[0, snapshot_end)` sequentially for every
+partition a statement touched. UPDATE and DELETE now reuse the SELECT
+executor's `attr_selection` machinery per partition: sorted-designated-ts
+binary search narrows a contiguous span, an exact parted-symbol slice or
+group-index position list narrows to candidate rows, and the full `WHERE`
+is re-evaluated on every candidate. The selection is a *superset hint*
+only — never a correctness input — so a stale or non-selective index can
+only cost speed, never rows. Partitions are scanned in parallel on the
+existing cooperative scan pool (the gentle pool still protects a live
+INSERT stream), and SET expressions stay sequential when a statement
+contains an order-sensitive `DEFAULT`/serial expression.
+
+`ESUYO_MUTATION_LEGACY_SCAN=1` forces the old full sequential scan for
+differential tests and before/after measurement; disabling
+`EngineOptions::use_attributes` also disables the index narrowing.
+`execute_with_stats` reports `rows_skipped_by_ts_search` /
+`rows_skipped_by_group_index` for mutations, the same counters SELECT
+uses.
+
+Release measurements on the shared bench server (1M-row disk table,
+20-core host, `cargo test --release --all-features --test
+update_speed_bench -- --ignored`, median of two alternating runs):
+
+| statement | before (HEAD) | after | speedup |
+|---|---|---|---|
+| 1-row UPDATE, `WHERE sym='S3' AND n=12345` | 1.65 ms | 0.94 ms | 1.75x |
+| 1-row UPDATE, `WHERE n=12345` (no index) | 1.96 ms | 1.35 ms | 1.45x |
+| 1-row DELETE, `WHERE sym='S3' AND n=...` | 3.85 ms | 3.09 ms | 1.25x |
+| 200 small UPDATEs + grouped read | 275 ms | 143 ms | 1.92x |
+| grouped SUM read after overlays | 2.71 ms | 2.74 ms | ~1x |
+
+**Overlay memory bound.** A materialised patched column is O(partition
+rows) bytes, so a process-wide cache keyed by update txid would retain
+one stale full image per past update forever. Overlay caches are now
+per-snapshot (a query's `Partition` clone owns them and frees them when
+the statement ends); resident memory is bounded by concurrent readers,
+not by the number of updates applied. `set_updated_state` also drops the
+template's images when the live overlay changes. The read-after-200-
+updates measurement above shows no latency regression from this bound.

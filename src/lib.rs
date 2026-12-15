@@ -127,10 +127,10 @@ pub use table::{
     set_column_write_fault, set_partition_truncate_fault, set_sync_recording, take_synced_files,
 };
 pub use types::{
-    format_schema, format_schema_with_header, parse_schema_file_text, parse_schema_text, Batch,
-    ColumnData, ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, ParsedSchema, Schema,
-    FLOAT_NULL, INT_NULL, LONG_NULL, REAL_NULL, REAL_NULL_BITS, SHORT_NULL, SYMBOL_NULL,
-    TIMESTAMP_NULL,
+    disk_format_marker_line, format_schema, format_schema_with_header, parse_schema_file_text,
+    parse_schema_text, Batch, ColumnData, ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date,
+    ParsedSchema, Schema, DISK_FORMAT_MARKER_PREFIX, DISK_FORMAT_VERSION, FLOAT_NULL, INT_NULL,
+    LONG_NULL, REAL_NULL, REAL_NULL_BITS, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 pub use uuid::{Uuid, UUID_NULL};
 

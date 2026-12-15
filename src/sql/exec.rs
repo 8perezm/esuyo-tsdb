@@ -58,26 +58,6 @@ use super::value::{
 /// Rows per parallel chunk task.
 const CHUNK_ROWS: usize = 262_144;
 
-/// UPDATE scan parallelism (mirrors the DELETE scan of §5.3): a
-/// disk partition at or above this many snapshot rows scans on the
-/// shared scan pools (`delete_scan_pool_for_statement`: fast pool
-/// when no INSERT stream is active, gentle 2-thread/yield pool
-/// while INSERTs stream) in sub-chunks of
-/// `UPDATE_PARALLEL_CHUNK_ROWS` (finer than `CHUNK_ROWS` for load
-/// balance). Chunk results are merged serially in range order, so
-/// matched positions, RETURNING rows and the first error are
-/// identical to the sequential scan; only side-effecting
-/// expressions (`nextval()` in WHERE/SET) may allocate in
-/// chunk-interleaved order, exactly as DELETE's parallel predicate
-/// scan already allows. Statements assigning `DEFAULT` (serial
-/// allocation must stay in row order) always scan sequentially.
-const UPDATE_PARALLEL_MIN_ROWS: usize = 131_072;
-const UPDATE_PARALLEL_CHUNK_ROWS: usize = 65_536;
-
-/// One UPDATE chunk scan's result: matched physical positions plus,
-/// per assignment, the new values aligned with them.
-type UpdateChunkScan = Result<(Vec<u32>, Vec<Vec<Value>>)>;
-
 /// Streaming typed arithmetic over aggregate arguments (`SUM(a*b)` and
 /// friends). Kept in a child module so its kernels can reuse the private
 /// accumulator helpers here without growing this file.
@@ -3037,6 +3017,213 @@ fn deleted_positions(
 // borrows; grouping them into a struct would add indirection to the hot
 // path for a single call site. The optional `returning` slice keeps the
 // no-RETURNING hot path allocation-free.
+// ---------------------------------------------------------------------------
+// Index-driven mutation scan (shared by UPDATE and DELETE)
+// ---------------------------------------------------------------------------
+//
+// A one-row correction must not read a billion rows. The SELECT executor
+// already turns a WHERE into a `SourceSelection` (`attr_selection`): a
+// sorted-ts binary-search span, exact parted-symbol slices, or group-index
+// positions. UPDATE/DELETE used to ignore it and scan `[0, snapshot_end)`.
+// They now reuse the very same selection as a *candidate superset*, then
+// re-evaluate the full predicate on every candidate row. Keeping the full
+// re-evaluation is what makes this safe: even if an index is stale or
+// partially selective, no row the predicate accepts can be missed (the
+// indexes are consulted only to skip rows it would reject).
+
+/// A CHUNK_ROWS-sized unit of candidate physical rows for a mutation.
+/// Ranges come from ts narrowing / parted slices; Positions from the
+/// group index. Both stay in ascending physical order.
+enum MutationTaskKind<'a> {
+    Range(std::ops::Range<usize>),
+    Positions(&'a [u32]),
+}
+
+/// Expand one range into ordered chunk tasks.
+fn push_range_tasks<'a>(out: &mut Vec<MutationTask<'a>>, r: &std::ops::Range<usize>, rows: usize) {
+    let mut start = r.start.min(rows);
+    let end = r.end.min(rows);
+    while start < end {
+        let stop = (start + CHUNK_ROWS).min(end);
+        out.push(MutationTask {
+            kind: MutationTaskKind::Range(start..stop),
+        });
+        start = stop;
+    }
+}
+
+struct MutationTask<'a> {
+    kind: MutationTaskKind<'a>,
+}
+
+/// One chunk's predicate hits for DELETE. Contiguous ranges keep the
+/// compact bitmap-bytes form (a whole-table DELETE must not materialise
+/// a u32 per row); indexed position lists are small by construction.
+enum DeleteChunkHits {
+    Bytes(usize, Vec<u8>),
+    Positions(Vec<u32>),
+}
+
+/// Expand a selection into CHUNK_ROWS-sized tasks, in scan order.
+fn mutation_tasks(sel: &SourceSelection, rows: usize) -> Vec<MutationTask<'_>> {
+    let mut tasks = Vec::new();
+    match sel {
+        SourceSelection::Range(r) => push_range_tasks(&mut tasks, r, rows),
+        SourceSelection::Ranges(rs) => {
+            for r in rs {
+                push_range_tasks(&mut tasks, r, rows);
+            }
+        }
+        SourceSelection::Positions(ps) => {
+            for chunk in ps.chunks(CHUNK_ROWS) {
+                tasks.push(MutationTask {
+                    kind: MutationTaskKind::Positions(chunk),
+                });
+            }
+        }
+    }
+    tasks
+}
+
+/// `ESUYO_MUTATION_LEGACY_SCAN=1` forces the pre-index, sequential full
+/// scan for UPDATE/DELETE. It exists only for differential tests and
+/// before/after measurement; correctness never depends on it being set.
+fn mutation_legacy_scan() -> bool {
+    std::env::var("ESUYO_MUTATION_LEGACY_SCAN").is_ok_and(|v| v == "1")
+}
+
+/// Whether an expression can allocate a serial value. Such expressions
+/// are order-sensitive: a parallel scan would allocate values in
+/// nondeterministic order, so mutations containing one keep the original
+/// sequential evaluation path (identical results, no surprises).
+fn expr_uses_sequence(expr: &Expr) -> bool {
+    match expr {
+        Expr::Default => true,
+        Expr::Function { name, args, .. } => {
+            matches!(name.as_str(), "nextval" | "currval" | "setval" | "lastval")
+                || args.iter().any(expr_uses_sequence)
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Extract { expr, .. } => {
+            expr_uses_sequence(expr)
+        }
+        Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            expr_uses_sequence(left) || expr_uses_sequence(right)
+        }
+        Expr::IsNull { expr, .. } | Expr::InList { expr, .. } | Expr::Like { expr, .. } => {
+            expr_uses_sequence(expr) || {
+                match &**expr {
+                    Expr::InList { list, .. } => list.iter().any(expr_uses_sequence),
+                    Expr::Like { pattern, .. } => expr_uses_sequence(pattern),
+                    _ => false,
+                }
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_uses_sequence(expr) || expr_uses_sequence(low) || expr_uses_sequence(high),
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_uses_sequence)
+                || whens
+                    .iter()
+                    .any(|(a, b)| expr_uses_sequence(a) || expr_uses_sequence(b))
+                || else_result.as_deref().is_some_and(expr_uses_sequence)
+        }
+        // Literals, columns and aggregates cannot allocate a serial.
+        _ => false,
+    }
+}
+
+/// Top-level AND conjuncts of a WHERE, cloned to owned form so they can
+/// be shared with rayon tasks (there are only a handful).
+fn mutation_conjuncts(where_expr: Option<&Expr>) -> Vec<Expr> {
+    let mut refs = Vec::new();
+    if let Some(e) = where_expr {
+        collect_conjuncts(e, &mut refs);
+    }
+    refs.into_iter().cloned().collect()
+}
+
+/// Build a `SourceSelection` for one mutation partition. With `use_index`
+/// false (the legacy path, or `EngineOptions::use_attributes == false`)
+/// this is the full `[0, rows)` range.
+#[allow(clippy::too_many_arguments)]
+fn mutation_selection(
+    handle: &TableHandle,
+    date: Date,
+    schema: &[ColumnDef],
+    source: &PartitionSource<'_>,
+    designated: Option<usize>,
+    pruning: &Pruning,
+    conjuncts: &[Expr],
+    dict: &SymSnapshot,
+    now_ns: i64,
+    use_index: bool,
+) -> SourceSelection {
+    if !use_index {
+        return SourceSelection::Range(0..source.row_count());
+    }
+    attr_selection(
+        handle, date, schema, source, designated, pruning, conjuncts, dict, now_ns, true,
+    )
+    .0
+}
+
+/// Build one chunk's column views and physical positions, then call
+/// `eval` with them. Range tasks use zero-copy sub-slices; Positions
+/// tasks gather only the referenced columns at the indexed positions.
+#[allow(clippy::too_many_arguments)]
+fn with_mutation_chunk<T, F>(
+    source: &PartitionSource<'_>,
+    schema: &[ColumnDef],
+    referenced_cols: &BTreeSet<usize>,
+    task: &MutationTaskKind<'_>,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    eval: F,
+) -> Result<T>
+where
+    F: FnOnce(&ChunkView<'_>, &[u32]) -> Result<T>,
+{
+    let mut gathered: Vec<Option<GatheredCol>> = (0..schema.len()).map(|_| None).collect();
+    let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema.len()).map(|_| None).collect();
+    let phys: Vec<u32> = match task {
+        MutationTaskKind::Range(r) => (r.start..r.end).map(|p| p as u32).collect(),
+        MutationTaskKind::Positions(ps) => ps.to_vec(),
+    };
+    for &idx in referenced_cols {
+        let slice = source.column_slice(schema, idx)?;
+        match task {
+            MutationTaskKind::Range(r) => {
+                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, r.clone())));
+            }
+            MutationTaskKind::Positions(ps) => {
+                gathered[idx] = Some(gather_probe_slice(&slice, ps));
+            }
+        }
+    }
+    // `slices` borrows `gathered`; it is declared after it so it drops
+    // first. Range tasks leave `gathered` empty and keep Storage slices.
+    for (idx, g) in gathered.iter().enumerate() {
+        if let Some(g) = g {
+            slices[idx] = Some(g.chunk_col());
+        }
+    }
+    let chunk = ChunkView {
+        slices,
+        len: phys.len(),
+        deleted: None,
+        base_row: 0,
+        dict,
+        now_ns,
+    };
+    eval(&chunk, &phys)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_delete(
     engine: &crate::Engine,
@@ -3046,7 +3233,7 @@ fn execute_delete(
     returning: &[ProjectionItem],
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
-    stats: &ExecStats,
+    stats: &mut ExecStats,
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, deleted_bitmap_file_name, live_generation_name, write_deleted_bitmap,
@@ -3088,7 +3275,10 @@ fn execute_delete(
             stats,
         );
     }
-    let cancel = stats.cancel_token();
+    // Own the token so `stats` can be updated with pruning counters
+    // after the scan without fighting a borrow of `stats`.
+    let cancel_owned = stats.cancel_token.clone();
+    let cancel = cancel_owned.as_deref();
     // Serialize DELETE vs DELETE on this table (§6.1). INSERT,
     // COPY and SELECT never take this lock.
     let _delete_lock = handle.delete_guard(cancel)?;
@@ -3220,37 +3410,35 @@ fn execute_delete(
             }
         }
 
-        // Raw chunk scan (§5.3): the ChunkView carries NO
-        // tombstone state, so the predicate sees every row in
-        // [0, snapshot_end); already-tombstoned rows are ANDed
-        // out of the newly count by hand below (and are already
-        // set in the successor bitmap).
+        // Index-driven chunk scan (§5.3 + UPDATE/DELETE fast path):
+        // `attr_selection` narrows the candidate rows through the same
+        // parted/group symbol indexes and sorted-ts search SELECT uses.
+        // The full predicate is still evaluated on every candidate, so
+        // the selection is only a superset hint — never a correctness
+        // input. The ChunkView carries NO tombstone state; already-
+        // tombstoned rows are excluded by the merge below (their bits
+        // are already set in the successor bitmap).
         let source = PartitionSource::Disk {
             partition: &snap.partition,
             row_count: snapshot_end,
             deleted: None,
         };
-        // Parallel chunk scan (design section 5.3/19): chunk tasks
-        // run on the DELETE scan pool (all cores but one — see
-        // `delete_scan_pool`) and each returns its predicate hits
-        // as raw bitmap bytes (built a 64-row word at a time),
-        // collected in chunk order. The serial merge ORs each
-        // chunk's bytes into the successor bitmap —
-        // already-tombstoned rows are already set there, so
-        // `or_chunk_bytes`' newly count excludes them exactly
-        // like the old hand-ANDed per-row loop (§2.4). Results are
-        // positionally deterministic regardless of scheduling.
-        let ranges: Vec<std::ops::Range<usize>> = {
-            let mut v = Vec::new();
-            let mut s = 0usize;
-            while s < snapshot_end {
-                let e = (s + CHUNK_ROWS).min(snapshot_end);
-                v.push(s..e);
-                s = e;
-            }
-            v
-        };
-        let schema_len = handle.schema().len();
+        let conjuncts = mutation_conjuncts(where_expr);
+        // A sequence-allocating WHERE (nextval/DEFAULT) evaluates
+        // per candidate row: index narrowing would change how many
+        // values it allocates, and parallel chunks would allocate
+        // them in nondeterministic order. Keep the legacy sequential
+        // full scan for such predicates.
+        let seq_sensitive = where_expr.is_some_and(expr_uses_sequence);
+        let use_index = !seq_sensitive && !mutation_legacy_scan() && engine.use_attributes();
+        let sel = mutation_selection(
+            &handle, *date, schema, &source, designated, &pruning, &conjuncts, dict, now_ns,
+            use_index,
+        );
+        let (skipped_ts, skipped_index) = selection_skipped(snapshot_end, &sel);
+        stats.rows_skipped_by_ts_search += skipped_ts;
+        stats.rows_skipped_by_group_index += skipped_index;
+        let tasks = mutation_tasks(&sel, snapshot_end);
         // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
         // yield the OS thread between chunk tasks so a concurrent
         // INSERT can run. Always on for the gentle pool (live INSERT
@@ -3258,58 +3446,93 @@ fn execute_delete(
         let (scan_pool, gentle_scan) = delete_scan_pool_for_statement();
         let yield_between_chunks =
             gentle_scan || std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
-        let scan_chunks = || -> Result<Vec<(usize, Vec<u8>)>> {
-            ranges
-                .par_iter()
-                .map(|range| -> Result<(usize, Vec<u8>)> {
-                    check_token(cancel)?;
-                    let mut slices: Vec<Option<ChunkCol<'_>>> =
-                        (0..schema_len).map(|_| None).collect();
-                    for &idx in referenced_cols {
-                        // A seal also removes the files of the generation it
-                        // replaced, if this column was not mapped yet.
-                        let slice = source.column_slice(handle.schema(), idx).map_err(|e| {
-                            if live_generation_name(&part_root) == snap.partition.generation_name()
-                            {
-                                return e;
-                            }
-                            Error::SchemaChanged(format!(
-                                "table {table:?} partition {date} changed layout during DELETE \
-                             (a seal raced the scan); retry the statement"
+        let scan_chunks = || -> Result<Vec<DeleteChunkHits>> {
+            let scan_one = |task: &MutationTask<'_>| -> Result<DeleteChunkHits> {
+                check_token(cancel)?;
+                // `or_chunk_bytes` needs byte-aligned starts. Only
+                // full-scan chunks are guaranteed aligned; an index
+                // slice may start mid-byte, so it takes the safe
+                // per-position path instead.
+                let byte_range = match &task.kind {
+                    MutationTaskKind::Range(r) => r.start % 8 == 0,
+                    MutationTaskKind::Positions(_) => false,
+                };
+                with_mutation_chunk(
+                    &source,
+                    schema,
+                    referenced_cols,
+                    &task.kind,
+                    dict,
+                    now_ns,
+                    |chunk, phys| {
+                        // The fused single-comparison predicate is the
+                        // SELECT kernel's: `FusedPred::test` is false
+                        // for NULL/NaN, the same keep set as
+                        // `eval_tri == 1` (§10.2).
+                        let mask = where_mask_pred(where_expr, chunk)?;
+                        if byte_range {
+                            Ok(DeleteChunkHits::Bytes(
+                                phys[0] as usize,
+                                delete_chunk_pred_bytes(&mask, chunk.len),
                             ))
-                        })?;
-                        slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
+                        } else {
+                            let mut out = Vec::new();
+                            for (i, &p) in phys.iter().enumerate() {
+                                // `bm` was seeded from the predecessor
+                                // tombstone state, so the merge below
+                                // excludes already-deleted rows.
+                                if mask.test(i) {
+                                    out.push(p);
+                                }
+                            }
+                            Ok(DeleteChunkHits::Positions(out))
+                        }
+                    },
+                )
+                .map_err(|e| {
+                    // A seal also removes the files of the generation it
+                    // replaced, if this column was not mapped yet.
+                    if live_generation_name(&part_root) == snap.partition.generation_name() {
+                        e
+                    } else {
+                        Error::SchemaChanged(format!(
+                            "table {table:?} partition {date} changed layout during DELETE \
+                             (a seal raced the scan); retry the statement"
+                        ))
                     }
-                    let chunk = ChunkView {
-                        slices,
-                        len: range.end - range.start,
-                        deleted: None,
-                        base_row: range.start,
-                        dict,
-                        now_ns,
-                    };
-                    // Use the same fused single-comparison predicate the SELECT
-                    // kernel uses (section 19 scan budget): `eval_tri` would
-                    // materialise a Vec<i8> per chunk and evaluate through the
-                    // generic tri path, while `where_mask_pred` keeps a simple
-                    // comparison inline. `FusedPred::test` returns false for
-                    // NULL/NaN, the same keep set as `eval_tri == 1` (§10.2).
-                    let mask = where_mask_pred(where_expr, &chunk)?;
-                    let bytes = delete_chunk_pred_bytes(&mask, chunk.len);
+                })
+                .inspect(|_hits| {
                     if yield_between_chunks {
                         std::thread::yield_now();
                     }
-                    Ok((range.start, bytes))
                 })
-                .collect::<Result<Vec<(usize, Vec<u8>)>>>()
+            };
+            if seq_sensitive {
+                tasks.iter().map(scan_one).collect()
+            } else {
+                tasks.par_iter().map(scan_one).collect()
+            }
         };
-        let chunk_bytes = match scan_pool {
+        let chunk_hits = match scan_pool {
             Some(pool) => pool.install(scan_chunks)?,
             None => scan_chunks()?,
         };
         let mut newly: u64 = 0;
-        for (start, bytes) in &chunk_bytes {
-            newly += bm.or_chunk_bytes(*start, bytes) as u64;
+        for hits in &chunk_hits {
+            match hits {
+                DeleteChunkHits::Bytes(start, bytes) => {
+                    newly += bm.or_chunk_bytes(*start, bytes) as u64;
+                }
+                DeleteChunkHits::Positions(positions) => {
+                    for &p in positions {
+                        let row = p as usize;
+                        if row < snapshot_end && !bm.is_set(row) {
+                            bm.set(row);
+                            newly += 1;
+                        }
+                    }
+                }
+            }
         }
         if newly == 0 {
             continue;
@@ -4713,6 +4936,201 @@ fn eval_update_assignments(
 /// `(date, positions, col_idx -> row -> new value)`.
 type UpdateMatchedByDate = Vec<(Date, Vec<u32>, BTreeMap<usize, BTreeMap<u32, Value>>)>;
 
+/// One UPDATE chunk task's matched physical rows and, per assignment,
+/// their new values (aligned with the positions).
+type UpdateTaskHits = Option<(Vec<u32>, Vec<Vec<Value>>)>;
+
+/// Per-partition output of an UPDATE scan, before commit staging.
+struct UpdatePartitionScan {
+    date: Date,
+    part_root: std::path::PathBuf,
+    gen_name: String,
+    layout: crate::partition::LayoutDesc,
+    snapshot_end: usize,
+    successor: Vec<(usize, Vec<u32>, ColumnData)>,
+    /// Byte-tier successor patches for the standalone commit
+    /// (predecessor cells reused verbatim); empty when replicated.
+    successor_patches: Vec<crate::partition::UpdatedColumnPatch>,
+    prev_txid: Option<u64>,
+    new_values: BTreeMap<usize, BTreeMap<u32, Value>>,
+    matched: Vec<u32>,
+    skipped_ts: u64,
+    skipped_index: u64,
+}
+
+/// Scan one partition for UPDATE. Partitions are independent (each owns
+/// its snapshot, layout fence and predecessor overlay), so the caller
+/// runs several of these in parallel and merges in date order.
+#[allow(clippy::too_many_arguments)]
+fn scan_update_partition(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    table: &str,
+    date: Date,
+    snap: &super::catalog::DiskSnapshot,
+    schema: &[ColumnDef],
+    assignments: &[(usize, Expr)],
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+    designated: Option<usize>,
+    pruning: &Pruning,
+    conjuncts: &[Expr],
+) -> Result<Option<UpdatePartitionScan>> {
+    use crate::partition::{current_layout_desc, live_generation_name};
+
+    let snapshot_end = snap.row_count;
+    if snapshot_end == 0 {
+        return Ok(None);
+    }
+    check_token(cancel)?;
+    let part_root = snap.partition.path().to_path_buf();
+    let gen_name = snap.partition.generation_name();
+    let layout = current_layout_desc(&part_root)?;
+    let prev_updated = snap.updated.clone();
+    let prev_txid = prev_updated.as_ref().map(|s| s.txid);
+    let deleted = snap.deleted.clone();
+
+    // Replicated commits need the successor as typed `ColumnData`
+    // for the WAL record (built from the decoded `Value` merge);
+    // standalone commits merge predecessor patch bytes verbatim in
+    // `successor_patches_standalone` below, so the predecessor is
+    // never decoded to `Value`s.
+    let replicated = engine.replication().is_some();
+    // Successor merge map seeded from the predecessor overlay
+    // (replicated path only).
+    let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = match (&prev_updated, replicated) {
+        (Some(prev), true) => prev_patch_values(schema, prev, dict)?,
+        _ => BTreeMap::new(),
+    };
+    let mut new_values: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
+    let mut matched: Vec<u32> = Vec::new();
+
+    let source = PartitionSource::Disk {
+        partition: &snap.partition,
+        row_count: snapshot_end,
+        deleted: None,
+    };
+    // Serial allocation (`DEFAULT` / `nextval`) is order-sensitive:
+    // keep the original sequential evaluation so results are identical
+    // to the pre-parallel executor. The legacy knob forces the same.
+    let legacy = mutation_legacy_scan()
+        || assignments.iter().any(|(_, e)| expr_uses_sequence(e))
+        || where_expr.is_some_and(expr_uses_sequence);
+    let use_index = !legacy && engine.use_attributes();
+    let sel = mutation_selection(
+        handle, date, schema, &source, designated, pruning, conjuncts, dict, now_ns, use_index,
+    );
+    let (skipped_ts, skipped_index) = selection_skipped(snapshot_end, &sel);
+    let tasks = mutation_tasks(&sel, snapshot_end);
+
+    let scan_task = |task: &MutationTask<'_>| -> Result<UpdateTaskHits> {
+        check_token(cancel)?;
+        with_mutation_chunk(
+            &source,
+            schema,
+            referenced_cols,
+            &task.kind,
+            dict,
+            now_ns,
+            |chunk, phys| {
+                let tri = match where_expr {
+                    None => vec![1i8; chunk.len],
+                    Some(expr) => eval_tri(expr, chunk)?,
+                };
+                let matched_local: Vec<usize> = tri
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| {
+                        **t == 1
+                            && !deleted
+                                .as_ref()
+                                .is_some_and(|d| d.is_deleted(phys[*i] as usize))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if matched_local.is_empty() {
+                    return Ok(None);
+                }
+                let per_assignment = eval_update_assignments(
+                    engine,
+                    schema,
+                    assignments,
+                    chunk,
+                    &matched_local,
+                    dict,
+                )?;
+                let phys_matched: Vec<u32> = matched_local.iter().map(|&i| phys[i]).collect();
+                Ok(Some((phys_matched, per_assignment)))
+            },
+        )
+        .map_err(|e| {
+            if live_generation_name(&part_root) == gen_name {
+                e
+            } else {
+                Error::SchemaChanged(format!(
+                    "table {table:?} partition {date} changed layout during UPDATE \
+                     (a seal raced the scan); retry the statement"
+                ))
+            }
+        })
+    };
+    let hits: Vec<UpdateTaskHits> = tasks.iter().map(scan_task).collect::<Result<Vec<_>>>()?;
+    for (phys_matched, per_assignment) in hits.into_iter().flatten() {
+        for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
+            let col_idx = assignment.0;
+            let col_new = new_values.entry(col_idx).or_default();
+            let mut col_merged = if replicated {
+                Some(merged.entry(col_idx).or_default())
+            } else {
+                None
+            };
+            for (&pos, v) in phys_matched.iter().zip(values.iter()) {
+                col_new.insert(pos, v.clone());
+                if let Some(col_merged) = col_merged.as_deref_mut() {
+                    col_merged.insert(pos, v.clone());
+                }
+            }
+        }
+        matched.extend(phys_matched);
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    // Successor build validates every new value (push_typed) here,
+    // pre-marker: a type/overflow error aborts the whole statement.
+    // Replicated: typed successor over the decoded merge.
+    // Standalone: byte merge over the predecessor patch cells (only
+    // this statement's new values go through push_typed).
+    let (successor, successor_patches) = if replicated {
+        (
+            successor_columns(schema, &merged, schema.len())?,
+            Vec::new(),
+        )
+    } else {
+        let new_successor = successor_columns(schema, &new_values, schema.len())?;
+        let patches =
+            successor_patches_standalone(engine, schema, prev_updated.as_deref(), new_successor)?;
+        (Vec::new(), patches)
+    };
+    Ok(Some(UpdatePartitionScan {
+        date,
+        part_root,
+        gen_name,
+        layout,
+        snapshot_end,
+        successor,
+        successor_patches,
+        prev_txid,
+        new_values,
+        matched,
+        skipped_ts,
+        skipped_index,
+    }))
+}
+
 /// Execute `UPDATE` on a disk table (UPDATE design §§4-7). Mirrors
 /// `execute_delete`: `delete_guard` serialises UPDATE vs UPDATE/DELETE,
 /// the grouped snapshot pins `(row_count, deleted, updated)` per
@@ -4733,7 +5151,7 @@ fn execute_update(
     returning: &[ProjectionItem],
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
-    stats: &ExecStats,
+    stats: &mut ExecStats,
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, encode_updated_patches, live_generation_name, updated_patch_file_name,
@@ -4757,7 +5175,9 @@ fn execute_update(
         );
     }
     let schema = handle.schema();
-    let cancel = stats.cancel_token();
+    // Own the token so pruning counters can be recorded after the scan.
+    let cancel_owned = stats.cancel_token.clone();
+    let cancel = cancel_owned.as_deref();
     // Serialize UPDATE vs UPDATE/DELETE (§5.1); INSERT/COPY/SELECT never take it.
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
@@ -4789,18 +5209,6 @@ fn execute_update(
         // with `execute_delete`).
         crate::bg_vacuum::wait_all_settled(root);
     }
-    // Scan-pool choice is made once per statement (see
-    // `UPDATE_PARALLEL_MIN_ROWS`): the DELETE scan pools, so an
-    // UPDATE overlapping a live INSERT stream scans gently and
-    // leaves INSERT latency at baseline.
-    let has_default_assignments = assignments
-        .iter()
-        .any(|(_, expr)| matches!(expr, Expr::Default));
-    let (update_scan_pool, update_gentle_scan) = if has_default_assignments {
-        (None, false)
-    } else {
-        delete_scan_pool_for_statement()
-    };
     let mut parts = Vec::with_capacity(dates.len());
     for (date, snap) in dates.iter().zip(handle.disk_snapshots_grouped(&dates)) {
         parts.push((*date, snap?));
@@ -4821,187 +5229,71 @@ fn execute_update(
     check_token(cancel)?;
 
     let txid = crate::Engine::new_tx_id();
-    // Replicated commits need the successor as typed `ColumnData`
-    // for the WAL record (built from the decoded `Value` merge);
-    // standalone commits merge predecessor patch bytes verbatim
-    // (`successor_patches_standalone`), so the predecessor is never
-    // decoded to `Value`s — the cost of a 1-row UPDATE no longer
-    // scales with the predecessor overlay size.
-    let replicated = engine.replication().is_some();
     let mut staged: Vec<StagedUpdate> = Vec::new();
     // Per-partition matched positions + new values (RETURNING scatter).
     let mut matched_by_date: UpdateMatchedByDate = Vec::new();
     let mut total_matched: u64 = 0;
 
-    for (date, snap) in &parts {
-        let snapshot_end = snap.row_count;
-        if snapshot_end == 0 {
+    // Partitions are independent (own snapshot, layout fence and
+    // predecessor overlay), so scan them in parallel and merge the
+    // per-partition results in date order. `ESUYO_MUTATION_LEGACY_SCAN`
+    // keeps the old sequential full scan for differential tests.
+    // Sequence-allocating expressions (SET ... = DEFAULT / nextval,
+    // or the same in WHERE) are order-sensitive across partitions
+    // too: parallel scans would allocate serial values in
+    // nondeterministic partition order, so they stay sequential here
+    // exactly as scan_update_partition keeps them sequential (and
+    // index-free) within a partition.
+    let conjuncts = mutation_conjuncts(where_expr);
+    let seq_sensitive = assignments.iter().any(|(_, e)| expr_uses_sequence(e))
+        || where_expr.is_some_and(expr_uses_sequence);
+    let parallel_parts = !mutation_legacy_scan() && !seq_sensitive && parts.len() > 1;
+    let scan_part = |(date, snap): &(Date, super::catalog::DiskSnapshot)| {
+        scan_update_partition(
+            engine,
+            &handle,
+            table,
+            *date,
+            snap,
+            schema,
+            assignments,
+            where_expr,
+            referenced_cols,
+            dict,
+            now_ns,
+            cancel,
+            designated,
+            &pruning,
+            &conjuncts,
+        )
+    };
+    let scans: Vec<Result<Option<UpdatePartitionScan>>> = if parallel_parts {
+        let run = || parts.par_iter().map(scan_part).collect::<Vec<_>>();
+        match delete_scan_pool_for_statement().0 {
+            Some(pool) => pool.install(run),
+            None => run(),
+        }
+    } else {
+        parts.iter().map(scan_part).collect()
+    };
+    for scan in scans {
+        let Some(scan) = scan? else {
             continue;
-        }
-        check_token(cancel)?;
-        let part_root = snap.partition.path().to_path_buf();
-        let gen_name = snap.partition.generation_name();
-        let layout = current_layout_desc(&part_root)?;
-        let prev_updated = snap.updated.clone();
-        let prev_txid = prev_updated.as_ref().map(|s| s.txid);
-        let deleted = snap.deleted.clone();
-
-        // Successor merge map seeded from the predecessor overlay
-        // (replicated path only; standalone merges patch bytes in
-        // `successor_patches_standalone` below).
-        let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = match (&prev_updated, replicated) {
-            (Some(prev), true) => prev_patch_values(schema, prev, dict)?,
-            _ => BTreeMap::new(),
         };
-        let mut new_values: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
-        let mut matched: Vec<u32> = Vec::new();
-
-        let source = PartitionSource::Disk {
-            partition: &snap.partition,
-            row_count: snapshot_end,
-            deleted: None,
-        };
-        let schema_len = schema.len();
-        // Chunk scan (sequential or pooled-parallel — see
-        // `UPDATE_PARALLEL_MIN_ROWS`): each chunk returns its matched
-        // physical positions plus, per assignment, the new values
-        // aligned with them. Chunks are merged serially in range
-        // order below, so the outcome is identical either way.
-        let scan_range = |range: &std::ops::Range<usize>| -> UpdateChunkScan {
-            check_token(cancel)?;
-            let start = range.start;
-            let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema_len).map(|_| None).collect();
-            for &idx in referenced_cols {
-                let slice = source.column_slice(schema, idx).map_err(|e| {
-                    if live_generation_name(&part_root) == gen_name {
-                        return e;
-                    }
-                    Error::SchemaChanged(format!(
-                        "table {table:?} partition {date} changed layout during UPDATE \
-                         (a seal raced the scan); retry the statement"
-                    ))
-                })?;
-                slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, range.clone())));
-            }
-            let chunk = ChunkView {
-                slices,
-                len: range.end - range.start,
-                deleted: None,
-                base_row: start,
-                dict,
-                now_ns,
-            };
-            let tri = match where_expr {
-                None => vec![1i8; range.end - range.start],
-                Some(expr) => eval_tri(expr, &chunk)?,
-            };
-            let matched_local: Vec<usize> = tri
-                .iter()
-                .enumerate()
-                .filter(|(i, t)| {
-                    **t == 1 && !deleted.as_ref().is_some_and(|d| d.is_deleted(start + i))
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if matched_local.is_empty() {
-                return Ok((Vec::new(), Vec::new()));
-            }
-            let per_assignment =
-                eval_update_assignments(engine, schema, assignments, &chunk, &matched_local, dict)?;
-            let positions: Vec<u32> = matched_local.iter().map(|li| (start + li) as u32).collect();
-            if update_gentle_scan {
-                std::thread::yield_now();
-            }
-            Ok((positions, per_assignment))
-        };
-        let parallel_scan = update_scan_pool.is_some() && snapshot_end >= UPDATE_PARALLEL_MIN_ROWS;
-        let chunk_rows = if parallel_scan {
-            UPDATE_PARALLEL_CHUNK_ROWS
-        } else {
-            CHUNK_ROWS
-        };
-        let ranges: Vec<std::ops::Range<usize>> = {
-            let mut v = Vec::new();
-            let mut s = 0usize;
-            while s < snapshot_end {
-                let e = (s + chunk_rows).min(snapshot_end);
-                v.push(s..e);
-                s = e;
-            }
-            v
-        };
-        let chunk_results: Vec<(Vec<u32>, Vec<Vec<Value>>)> = if parallel_scan {
-            // Collect every chunk's Result first, then surface the
-            // first error in range order — the same error the
-            // sequential scan would return.
-            let results: Vec<UpdateChunkScan> = update_scan_pool
-                .expect("parallel scan implies a pool")
-                .install(|| ranges.par_iter().map(&scan_range).collect());
-            let mut out = Vec::with_capacity(results.len());
-            for r in results {
-                out.push(r?);
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(ranges.len());
-            for r in &ranges {
-                out.push(scan_range(r)?);
-            }
-            out
-        };
-        for (positions, per_assignment) in chunk_results {
-            if positions.is_empty() {
-                continue;
-            }
-            for (assignment, values) in assignments.iter().zip(per_assignment) {
-                let col_idx = assignment.0;
-                let col_new = new_values.entry(col_idx).or_default();
-                let mut col_merged = if replicated {
-                    Some(merged.entry(col_idx).or_default())
-                } else {
-                    None
-                };
-                for (pos, v) in positions.iter().zip(values) {
-                    col_new.insert(*pos, v.clone());
-                    if let Some(col_merged) = col_merged.as_deref_mut() {
-                        col_merged.insert(*pos, v);
-                    }
-                }
-            }
-            matched.extend(positions);
-        }
-        if matched.is_empty() {
-            continue;
-        }
-        total_matched += matched.len() as u64;
-        // Successor build validates every new value (push_typed) here,
-        // pre-marker: a type/overflow error aborts the whole statement.
-        // Replicated: typed successor over the decoded merge.
-        // Standalone: byte merge over the predecessor patch cells
-        // (only this statement's new values go through push_typed).
-        let (successor, successor_patches) = if replicated {
-            (successor_columns(schema, &merged, schema_len)?, Vec::new())
-        } else {
-            let new_successor = successor_columns(schema, &new_values, schema_len)?;
-            let patches = successor_patches_standalone(
-                engine,
-                schema,
-                prev_updated.as_deref(),
-                new_successor,
-            )?;
-            (Vec::new(), patches)
-        };
+        stats.rows_skipped_by_ts_search += scan.skipped_ts;
+        stats.rows_skipped_by_group_index += scan.skipped_index;
+        total_matched += scan.matched.len() as u64;
         staged.push(StagedUpdate {
-            date: *date,
-            part_root,
-            gen_name,
-            layout,
-            snapshot_end,
-            successor,
-            successor_patches,
-            prev_txid,
+            date: scan.date,
+            part_root: scan.part_root,
+            gen_name: scan.gen_name,
+            layout: scan.layout,
+            snapshot_end: scan.snapshot_end,
+            successor: scan.successor,
+            successor_patches: scan.successor_patches,
+            prev_txid: scan.prev_txid,
         });
-        matched_by_date.push((*date, matched, new_values));
+        matched_by_date.push((scan.date, scan.matched, scan.new_values));
     }
 
     check_update_returning_limit(returning, total_matched)?;
@@ -11387,19 +11679,24 @@ fn attr_selection(
     }
 }
 
-/// Fold one selection into the scan statistics.
-fn attr_stats_add(stats: &mut ExecStats, rows: usize, sel: &SourceSelection) {
+/// Rows a selection skips, split by mechanism: `(ts search, index)`.
+/// Shared with mutation scans so `execute_with_stats` reports the same
+/// pruning signal UPDATE/DELETE get from SELECT's attribute machinery.
+fn selection_skipped(rows: usize, sel: &SourceSelection) -> (u64, u64) {
     let kept = sel.len();
     match sel {
-        SourceSelection::Range(_) => {
-            if kept < rows {
-                stats.rows_skipped_by_ts_search += (rows - kept) as u64;
-            }
-        }
+        SourceSelection::Range(_) => ((rows.saturating_sub(kept)) as u64, 0),
         SourceSelection::Positions(_) | SourceSelection::Ranges(_) => {
-            stats.rows_skipped_by_group_index += rows.saturating_sub(kept) as u64;
+            (0, (rows.saturating_sub(kept)) as u64)
         }
     }
+}
+
+/// Fold one selection into the scan statistics.
+fn attr_stats_add(stats: &mut ExecStats, rows: usize, sel: &SourceSelection) {
+    let (ts, index) = selection_skipped(rows, sel);
+    stats.rows_skipped_by_ts_search += ts;
+    stats.rows_skipped_by_group_index += index;
 }
 
 // ---------------------------------------------------------------------------
@@ -30760,6 +31057,8 @@ fn execute_window_join(
     now_ns: i64,
     stats: &mut ExecStats,
 ) -> Result<ResultSet> {
+    let prof = exec_profile_enabled();
+    let t_prof = prof.then(std::time::Instant::now);
     let dict_ref: &SymSnapshot = dict.as_ref();
     let source = plan
         .source
@@ -30916,6 +31215,12 @@ fn execute_window_join(
 
     let left_rel = execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?;
     stats.materialised_join_rows += left_rel.len as u64;
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_entry left_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
 
     // Direct typed path (the materialised path below remains the
     // fallback for every shape it does not cover): single symbol key,
@@ -30926,16 +31231,23 @@ fn execute_window_join(
         if let Some(result) = try_window_join_direct(
             engine, plan, right, &keys, &left_rel, lwidth, &right_out, dict_ref, stats,
         ) {
-            let agg_results = result?;
-            return finish_window_join(
+            let agg_store = result?;
+            let finished = finish_window_join(
                 plan,
                 &left_rel,
                 lwidth,
-                &agg_results,
+                &|i| agg_store.row(i),
                 dict_ref,
                 now_ns,
                 stats,
             );
+            if let Some(t) = t_prof {
+                eprintln!(
+                    "[exec-profile] wj_entry total_ms={:.1}",
+                    t.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            return finished;
         }
     }
 
@@ -31153,7 +31465,7 @@ fn execute_window_join(
         plan,
         &left_rel,
         lwidth,
-        &agg_results,
+        &|i| agg_results.get(i).and_then(|a| a.as_deref()),
         dict_ref,
         now_ns,
         stats,
@@ -31176,16 +31488,18 @@ enum WjProj {
 /// per-row string allocation or arena lock). Returns `None` for any
 /// other shape; the caller falls back to the generic Entry path.
 #[allow(clippy::too_many_arguments)]
-fn try_build_window_join_columns(
+fn try_build_window_join_columns<'s>(
     plan: &SelectPlan,
     left_rel: &Relation,
     bare_cols: &[Expr],
-    agg_results: &[Option<Vec<Value>>],
+    agg_at: &(dyn Fn(usize) -> Option<&'s [Value]> + Sync),
     empty_vals: &[Value],
     dict_ref: &SymSnapshot,
     now_ns: i64,
     stats: &ExecStats,
 ) -> Option<Result<ResultSet>> {
+    let prof = exec_profile_enabled();
+    let t_prof = prof.then(std::time::Instant::now);
     if plan.distinct || !plan.order_by.is_empty() {
         return None;
     }
@@ -31221,13 +31535,13 @@ fn try_build_window_join_columns(
 
     // Kept row indexes (HAVING filter), in left-relation order.
     let cancel = stats.cancel_token();
-    let kept_opts: Vec<Option<u32>> = match agg_results
-        .par_iter()
-        .enumerate()
-        .map(|(i, agg)| -> Result<Option<u32>> {
+    let kept_opts: Vec<Option<u32>> = match (0..left_rel.len)
+        .into_par_iter()
+        .map(|i| -> Result<Option<u32>> {
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
+            let agg = agg_at(i);
             if let Some(having) = &plan.having {
                 let key_values: Vec<Value> = bare_cols
                     .iter()
@@ -31240,7 +31554,7 @@ fn try_build_window_join_columns(
                         _ => Value::Null,
                     })
                     .collect();
-                let agg_values: &[Value] = agg.as_deref().unwrap_or(empty_vals);
+                let agg_values: &[Value] = agg.unwrap_or(empty_vals);
                 let verdict =
                     eval_group_expr(having, bare_cols, &key_values, agg_values, dict_ref, now_ns)?;
                 if !matches!(verdict, Value::Bool(true)) {
@@ -31268,6 +31582,12 @@ fn try_build_window_join_columns(
         }
     }
 
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_finish kept_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
     let empty_col = |ci: usize| -> ResultColumn {
         if sym_fast[ci] {
             ResultColumn::Symbol {
@@ -31300,7 +31620,7 @@ fn try_build_window_join_columns(
                     .collect();
                 for &li in chunk {
                     let i = li as usize;
-                    let agg_row = agg_results.get(i).and_then(|a| a.as_ref());
+                    let agg_row = agg_at(i);
                     for (ci, proj) in projs.iter().enumerate() {
                         match proj {
                             WjProj::Agg(id) => {
@@ -31350,16 +31670,46 @@ fn try_build_window_join_columns(
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_finish chunks_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
     let mut columns: Vec<ResultColumn> = (0..types.len()).map(&empty_col).collect();
     for column in &mut columns {
         column.reserve(kept.len());
     }
+    // Merge chunk columns into the finals in parallel across
+    // output columns (each column's pieces stay in chunk order).
+    let mut pieces: Vec<Vec<ResultColumn>> = (0..types.len())
+        .map(|_| Vec::with_capacity(chunk_cols.len()))
+        .collect();
     for chunk in chunk_cols {
-        for (dst, src) in columns.iter_mut().zip(chunk) {
-            if let Err(e) = merge_result_column(dst, src) {
-                return Some(Err(e));
-            }
+        for (ci, src) in chunk.into_iter().enumerate() {
+            pieces[ci].push(src);
         }
+    }
+    let merge_results: Vec<Result<()>> = columns
+        .par_iter_mut()
+        .zip(pieces.into_par_iter())
+        .map(|(dst, col_pieces)| {
+            for src in col_pieces {
+                merge_result_column(dst, src)?;
+            }
+            Ok(())
+        })
+        .collect();
+    for res in merge_results {
+        if let Err(e) = res {
+            return Some(Err(e));
+        }
+    }
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_finish total_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
     }
     Some(Ok(ResultSet {
         column_names: plan.output_names(),
@@ -31372,11 +31722,11 @@ fn try_build_window_join_columns(
 /// (bare left columns are the synthetic group keys; `None` aggregate
 /// slots are the empty set), then HAVING / DISTINCT / ORDER BY /
 /// LIMIT as usual, and build the columnar result in parallel chunks.
-fn finish_window_join(
+fn finish_window_join<'s>(
     plan: &SelectPlan,
     left_rel: &Relation,
     lwidth: usize,
-    agg_results: &[Option<Vec<Value>>],
+    agg_at: &(dyn Fn(usize) -> Option<&'s [Value]> + Sync),
     dict_ref: &SymSnapshot,
     now_ns: i64,
     stats: &mut ExecStats,
@@ -31391,7 +31741,7 @@ fn finish_window_join(
         plan,
         left_rel,
         &bare_cols,
-        agg_results,
+        agg_at,
         &empty_vals,
         dict_ref,
         now_ns,
@@ -31400,14 +31750,13 @@ fn finish_window_join(
         return result;
     }
     let cancel = stats.cancel_token();
-    let mut entries: Vec<Entry> = agg_results
-        .par_iter()
-        .enumerate()
-        .map(|(i, agg)| -> Result<Option<Entry>> {
+    let mut entries: Vec<Entry> = (0..left_rel.len)
+        .into_par_iter()
+        .map(|i| -> Result<Option<Entry>> {
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
-            let agg_values: &[Value] = agg.as_deref().unwrap_or(&empty_vals);
+            let agg_values: &[Value] = agg_at(i).unwrap_or(&empty_vals);
             let key_values: Vec<Value> = bare_cols
                 .iter()
                 .map(|c| match c {
@@ -31569,6 +31918,13 @@ fn merge_result_column(dst: &mut ResultColumn, src: ResultColumn) -> Result<()> 
 enum WjOwner {
     Disk(Arc<crate::Partition>),
     Mem,
+    /// Owned column buffers built by the grouped-partition
+    /// transpose (see `wj_transpose_part`).
+    OwnedI64(Arc<Vec<i64>>),
+    OwnedI32(Arc<Vec<i32>>),
+    OwnedI16(Arc<Vec<i16>>),
+    OwnedF64(Arc<Vec<f64>>),
+    OwnedF32(Arc<Vec<f32>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31578,6 +31934,9 @@ enum WjKind {
     Short,
     Float,
     Real,
+    /// Symbol dictionary ids (`u32` storage); only ever a key
+    /// column, never an aggregate argument.
+    Sym,
 }
 
 /// A typed column slice borrowed as (address, len) plus its owner —
@@ -31631,6 +31990,14 @@ impl WjSlice {
             _owner: owner,
         }
     }
+    fn u32s(s: &[u32], owner: WjOwner) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            len: s.len(),
+            kind: WjKind::Sym,
+            _owner: owner,
+        }
+    }
 
     fn is_float(&self) -> bool {
         matches!(self.kind, WjKind::Float | WjKind::Real)
@@ -31658,6 +32025,10 @@ impl WjSlice {
     fn as_f32s(&self) -> &[f32] {
         // SAFETY: as `as_i64s`.
         unsafe { std::slice::from_raw_parts(self.addr as *const f32, self.len) }
+    }
+    fn as_u32s(&self) -> &[u32] {
+        // SAFETY: as `as_i64s`.
+        unsafe { std::slice::from_raw_parts(self.addr as *const u32, self.len) }
     }
 
     /// Integer value at `pos` (`None` on the storage NULL sentinel).
@@ -31693,17 +32064,53 @@ impl WjSlice {
             _ => None,
         }
     }
+
+    /// Hardware-prefetch the cache line holding element `pos`
+    /// (a hint only; `pos` must be in bounds). Gather segments
+    /// stride unpredictably for the hardware prefetcher, so the
+    /// sweep issues these ahead of consumption.
+    fn prefetch(&self, pos: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let elem = match self.kind {
+                WjKind::Long | WjKind::Float => 8,
+                WjKind::Int | WjKind::Real | WjKind::Sym => 4,
+                WjKind::Short => 2,
+            };
+            // SAFETY: `pos` is a live position from a segment cursor
+            // over this slice (held by `owner` for the query's
+            // duration); a prefetch hint never faults regardless.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    (self.addr + pos * elem) as *const i8,
+                    std::arch::x86_64::_MM_HINT_T0,
+                )
+            };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = pos;
+        }
+    }
 }
 
 enum WjIndex {
     Grouped(Arc<crate::attributes::GroupIndex>),
     Parted(Arc<crate::attributes::PartedIndex>),
+    /// One owned per-key buffer built by the grouped-partition
+    /// transpose: `ts`/`args` hold only this key's rows (in the
+    /// source partition's storage order), so the key's segment is
+    /// the whole part (`start 0`).
+    Owned(u32),
 }
 
 struct WjPart {
     ts: WjSlice,
     /// Deduped aggregate-argument columns, aligned with the slot list.
     args: Vec<WjSlice>,
+    /// Symbol column slice, present only when this part can be
+    /// transposed (grouped index over the full partition storage).
+    sym: Option<WjSlice>,
     index: WjIndex,
 }
 
@@ -31783,6 +32190,223 @@ impl<'a> WjCursor<'a> {
         }
         Some(r)
     }
+}
+
+/// One owned column buffer for the grouped-partition transpose:
+/// rows are pushed in storage order, so each key's buffer ends up
+/// in exactly the order the grouped index's `positions` named.
+enum WjOwnedData {
+    I64(Vec<i64>),
+    I32(Vec<i32>),
+    I16(Vec<i16>),
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+}
+
+struct WjOwnedCol {
+    data: WjOwnedData,
+}
+
+impl WjOwnedCol {
+    fn new_for(slice: &WjSlice, capacity: usize) -> Self {
+        let data = match slice.kind {
+            WjKind::Long => WjOwnedData::I64(Vec::with_capacity(capacity)),
+            // `Sym` shares the `i32` buffer shape; the transpose only
+            // ever builds argument/timestamp columns, never symbols.
+            WjKind::Int | WjKind::Sym => WjOwnedData::I32(Vec::with_capacity(capacity)),
+            WjKind::Short => WjOwnedData::I16(Vec::with_capacity(capacity)),
+            WjKind::Float => WjOwnedData::F64(Vec::with_capacity(capacity)),
+            WjKind::Real => WjOwnedData::F32(Vec::with_capacity(capacity)),
+        };
+        Self { data }
+    }
+
+    fn push_from(&mut self, slice: &WjSlice, pos: usize) {
+        match (&mut self.data, slice.kind) {
+            (WjOwnedData::I64(v), WjKind::Long) => v.push(slice.as_i64s()[pos]),
+            (WjOwnedData::I32(v), WjKind::Int) => v.push(slice.as_i32s()[pos]),
+            (WjOwnedData::I32(v), WjKind::Sym) => v.push(slice.as_u32s()[pos] as i32),
+            (WjOwnedData::I16(v), WjKind::Short) => v.push(slice.as_i16s()[pos]),
+            (WjOwnedData::F64(v), WjKind::Float) => v.push(slice.as_f64s()[pos]),
+            (WjOwnedData::F32(v), WjKind::Real) => v.push(slice.as_f32s()[pos]),
+            _ => unreachable!("owned column built for a different source kind"),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.data {
+            WjOwnedData::I64(v) => v.len(),
+            WjOwnedData::I32(v) => v.len(),
+            WjOwnedData::I16(v) => v.len(),
+            WjOwnedData::F64(v) => v.len(),
+            WjOwnedData::F32(v) => v.len(),
+        }
+    }
+
+    fn into_slice(self) -> WjSlice {
+        match self.data {
+            WjOwnedData::I64(v) => {
+                let arc = Arc::new(v);
+                WjSlice::i64s(&arc, WjOwner::OwnedI64(Arc::clone(&arc)))
+            }
+            WjOwnedData::I32(v) => {
+                let arc = Arc::new(v);
+                WjSlice::i32s(&arc, WjOwner::OwnedI32(Arc::clone(&arc)))
+            }
+            WjOwnedData::I16(v) => {
+                let arc = Arc::new(v);
+                WjSlice::i16s(&arc, WjOwner::OwnedI16(Arc::clone(&arc)))
+            }
+            WjOwnedData::F64(v) => {
+                let arc = Arc::new(v);
+                WjSlice::f64s(&arc, WjOwner::OwnedF64(Arc::clone(&arc)))
+            }
+            WjOwnedData::F32(v) => {
+                let arc = Arc::new(v);
+                WjSlice::f32s(&arc, WjOwner::OwnedF32(Arc::clone(&arc)))
+            }
+        }
+    }
+}
+
+/// Staging buffer for one key within one storage chunk of a
+/// transposed partition.
+struct WjOwnedPart {
+    key: u32,
+    ts: WjOwnedCol,
+    args: Vec<WjOwnedCol>,
+}
+
+impl WjOwnedPart {
+    fn new(key: u32, ts: &WjSlice, args: &[WjSlice], capacity: usize) -> Self {
+        Self {
+            key,
+            ts: WjOwnedCol::new_for(ts, capacity),
+            args: args
+                .iter()
+                .map(|s| WjOwnedCol::new_for(s, capacity))
+                .collect(),
+        }
+    }
+
+    fn push_row(&mut self, ts: &WjSlice, args: &[WjSlice], pos: usize) {
+        self.ts.push_from(ts, pos);
+        for (col, slice) in self.args.iter_mut().zip(args) {
+            col.push_from(slice, pos);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ts.len()
+    }
+
+    fn into_wj_part(self) -> WjPart {
+        let Self { key, ts, args } = self;
+        WjPart {
+            ts: ts.into_slice(),
+            args: args.into_iter().map(WjOwnedCol::into_slice).collect(),
+            sym: None,
+            index: WjIndex::Owned(key),
+        }
+    }
+}
+
+/// Transpose one grouped partition into per-key contiguous owned
+/// parts, one per (storage-chunk, key) with rows present. Chunks
+/// are scattered in parallel; within a chunk rows are visited in
+/// storage order, which for the time-sorted partitions the direct
+/// path admits is also time order — the same sequence the grouped
+/// gather segment would have produced. Rows whose key is NULL,
+/// at/above `dict_len`, or absent from `distinct` (no valid left
+/// row carries it) can never match a swept left row and are
+/// dropped. Chunk parts stay in chunk order, so concatenating
+/// transposed parts in partition order preserves the per-key
+/// sequence across partitions.
+fn wj_transpose_part(
+    part: &WjPart,
+    key_pos_of_sid: &[i32],
+    dict_len: usize,
+    distinct: &[u32],
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<WjPart>> {
+    let syms = part
+        .sym
+        .as_ref()
+        .expect("transposable part carries its symbol slice")
+        .as_u32s();
+    let rows = part.ts.len.min(syms.len());
+    let nchunks = rows.div_ceil(CHUNK_ROWS);
+    let per_chunk: Vec<Vec<WjPart>> = (0..nchunks)
+        .into_par_iter()
+        .map(|ci| -> Result<Vec<WjPart>> {
+            check_token(cancel)?;
+            let start = ci * CHUNK_ROWS;
+            let end = (start + CHUNK_ROWS).min(rows);
+            // Count first so every staging buffer is allocated at
+            // its final size (no growth copies); the symbol slice
+            // is cache-resident for the second pass.
+            let key_pos_at = |pos: usize| -> Option<usize> {
+                let sid = syms[pos];
+                if sid == SYMBOL_NULL || (sid as usize) >= dict_len {
+                    return None;
+                }
+                let kp = key_pos_of_sid[sid as usize];
+                (kp >= 0).then_some(kp as usize)
+            };
+            let mut counts: Vec<u32> = vec![0; distinct.len()];
+            for pos in start..end {
+                if let Some(kp) = key_pos_at(pos) {
+                    counts[kp] += 1;
+                }
+            }
+            let mut staging: Vec<WjOwnedPart> = distinct
+                .iter()
+                .zip(&counts)
+                .map(|(&sid, &cap)| WjOwnedPart::new(sid, &part.ts, &part.args, cap as usize))
+                .collect();
+            for pos in start..end {
+                if let Some(kp) = key_pos_at(pos) {
+                    staging[kp].push_row(&part.ts, &part.args, pos);
+                }
+            }
+            Ok(staging
+                .into_iter()
+                .filter(|p| p.len() > 0)
+                .map(WjOwnedPart::into_wj_part)
+                .collect())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(per_chunk.into_iter().flatten().collect())
+}
+
+/// Transpose every large grouped part (see `wj_transpose_part`);
+/// parted and small parts pass through untouched. Part order is
+/// preserved, so per-key segment order is unchanged.
+fn wj_transpose_parts(
+    parts: Vec<WjPart>,
+    key_pos_of_sid: &[i32],
+    dict_len: usize,
+    distinct: &[u32],
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<WjPart>> {
+    let mut out: Vec<WjPart> = Vec::with_capacity(parts.len());
+    for part in parts {
+        let transposable = matches!(part.index, WjIndex::Grouped(_))
+            && part.ts.len >= 1024
+            && part.sym.as_ref().is_some_and(|s| s.len == part.ts.len);
+        if transposable {
+            out.extend(wj_transpose_part(
+                &part,
+                key_pos_of_sid,
+                dict_len,
+                distinct,
+                cancel,
+            )?);
+        } else {
+            out.push(part);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -32115,6 +32739,33 @@ impl WjKernel {
     }
 }
 
+/// Per-key sweep output: left-row indexes plus their aggregate
+/// values in one flat row-major arena (`stride` values per row;
+/// stride = number of aggregate defs). One allocation per key
+/// instead of one `Vec<Value>` per left row — at 2M left rows the
+/// per-row allocations (and their serial drop after finishing)
+/// cost ~100 ms.
+struct WjKeyOut {
+    lidxs: Vec<u32>,
+    vals: Vec<Value>,
+}
+
+/// All keys' sweep outputs plus a left-row index into them, so the
+/// finish builder can fetch any left row's aggregate slice.
+struct WjAggStore {
+    arenas: Vec<WjKeyOut>,
+    index: Vec<Option<(u32, u32)>>,
+    stride: usize,
+}
+
+impl WjAggStore {
+    fn row(&self, i: usize) -> Option<&[Value]> {
+        let (arena, r) = (*self.index.get(i)?)?;
+        let start = r as usize * self.stride;
+        Some(&self.arenas[arena as usize].vals[start..start + self.stride])
+    }
+}
+
 /// Sweep one key's left rows (sorted by time) over its right sequence
 /// with three sequential cursors (add-by-`hi`, inside-by-`lo`,
 /// remove-to-segment-start). Mirrors `sweep_window_group` semantics.
@@ -32129,14 +32780,40 @@ fn sweep_wj_key(
     lefts: &[(i64, u32)],
     dict: &SymSnapshot,
     cancel: Option<&CancelToken>,
-) -> Result<Vec<(u32, Vec<Value>)>> {
+) -> Result<WjKeyOut> {
     let mut kernels: Vec<WjKernel> = specs.iter().map(wj_fresh).collect();
     let mut vals: Vec<Option<WjVal>> = vec![None; nslots];
     let mut add_cur = WjCursor::new(segs);
     let mut in_cur = WjCursor::new(segs);
     let mut rem_cur = WjCursor::new(segs);
+    // Lockstep prefetch cursors trailing the add/remove cursors by
+    // a fixed distance: each step prefetches the row the consuming
+    // cursor will reach `WJ_PREFETCH_DIST` rows later (gather
+    // segments stride through memory, so this hides most of the
+    // latency the hardware prefetcher cannot).
+    const WJ_PREFETCH_DIST: usize = 32;
+    // Software prefetch only pays off over gather segments (the
+    // transposed/clustered contiguous layout streams fine on the
+    // hardware prefetcher, and the extra instructions are pure
+    // overhead there).
+    let use_pf = segs.iter().any(|s| matches!(s, WjSeg::Gather { .. }));
+    let mut add_pf = WjCursor::new(segs);
+    if use_pf {
+        for _ in 0..WJ_PREFETCH_DIST {
+            add_pf.next_loc();
+        }
+    }
+    let mut rem_pf = WjCursor::new(segs);
+    if use_pf {
+        for _ in 0..WJ_PREFETCH_DIST {
+            rem_pf.next_loc();
+        }
+    }
     let (mut add_n, mut in_n, mut rem_n) = (0usize, 0usize, 0usize);
-    let mut out: Vec<(u32, Vec<Value>)> = Vec::with_capacity(lefts.len());
+    let mut out = WjKeyOut {
+        lidxs: Vec::with_capacity(lefts.len()),
+        vals: Vec::with_capacity(lefts.len().saturating_mul(defs.len())),
+    };
     for (li, &(t, lidx)) in lefts.iter().enumerate() {
         if li & 8191 == 0 {
             check_token(cancel)?;
@@ -32155,6 +32832,16 @@ fn sweep_wj_key(
             }
             if add_n & 8191 == 0 {
                 check_token(cancel)?;
+            }
+            if use_pf {
+                if let Some((pf_part, pf_pos)) = add_pf.peek_loc() {
+                    let part_ref = &parts[pf_part];
+                    part_ref.ts.prefetch(pf_pos);
+                    for slice in &part_ref.args {
+                        slice.prefetch(pf_pos);
+                    }
+                }
+                add_pf.next_loc();
             }
             let (part, pos) = add_cur.next_loc().expect("peeked element");
             for (slot, slice) in parts[part].args.iter().enumerate() {
@@ -32182,6 +32869,16 @@ fn sweep_wj_key(
             in_n
         };
         while rem_n < target_l {
+            if use_pf {
+                if let Some((pf_part, pf_pos)) = rem_pf.peek_loc() {
+                    let part_ref = &parts[pf_part];
+                    part_ref.ts.prefetch(pf_pos);
+                    for slice in &part_ref.args {
+                        slice.prefetch(pf_pos);
+                    }
+                }
+                rem_pf.next_loc();
+            }
             let (part, pos) = rem_cur.next_loc().expect("inside element");
             for (slot, slice) in parts[part].args.iter().enumerate() {
                 vals[slot] = if slice.is_float() {
@@ -32195,11 +32892,10 @@ fn sweep_wj_key(
             }
             rem_n += 1;
         }
-        let mut row: Vec<Value> = Vec::with_capacity(defs.len());
+        out.lidxs.push(lidx);
         for (k, def) in kernels.iter().zip(defs.iter()) {
-            row.push(k.finalize(def, dict)?);
+            out.vals.push(k.finalize(def, dict)?);
         }
-        out.push((lidx, row));
     }
     Ok(out)
 }
@@ -32244,7 +32940,9 @@ fn try_window_join_direct(
     right_out: &[CombinedColumn],
     dict: &SymSnapshot,
     stats: &mut ExecStats,
-) -> Option<Result<Vec<Option<Vec<Value>>>>> {
+) -> Option<Result<WjAggStore>> {
+    let prof = exec_profile_enabled();
+    let t_prof = prof.then(std::time::Instant::now);
     let SourcePlan::Table {
         name: right_name, ..
     } = right
@@ -32442,11 +33140,55 @@ fn try_window_join_direct(
         (v != i64::MIN).then_some(v)
     };
 
+    // Left time range over keyed, valid left rows: right partitions
+    // whose whole date range lies outside every window
+    // `[left_ts+lo, left_ts+hi]` contribute no rows and are skipped
+    // (their indexes/slices are never loaded). Before-range
+    // partitions are only skippable without the prevailing row —
+    // with `WJ` the prevailing candidate may sit in the oldest
+    // partition. (Partition dates own their rows' timestamps, the
+    // same invariant the storage pruning relies on.)
+    let (mut left_min, mut left_max, mut any_left) = (i64::MAX, i64::MIN, false);
+    for (i, &sid) in key_col.iter().enumerate() {
+        if sid == SYMBOL_NULL {
+            continue;
+        }
+        if let Some(t) = left_time_at(i) {
+            any_left = true;
+            left_min = left_min.min(t);
+            left_max = left_max.max(t);
+        }
+    }
+    let range_lo = if !any_left || w.prevailing {
+        None
+    } else {
+        w.lo_offset_ns.map(|o| left_min.saturating_add(o))
+    };
+    let range_hi = if !any_left {
+        None
+    } else {
+        w.hi_offset_ns.map(|o| left_max.saturating_add(o))
+    };
+
     // Right partitions as borrowed slices + indexes.
     let dates = match handle.list_dates() {
         Ok(d) => d,
         Err(_) => return None,
     };
+    let dates: Vec<Date> = dates
+        .into_iter()
+        .filter(|date| {
+            let start = day_start_ns(*date);
+            if range_hi.is_some_and(|hi| start > hi) {
+                return false;
+            }
+            if range_lo.is_some_and(|lo| start.saturating_add(crate::sql::value::NS_PER_DAY) <= lo)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
     let mem_guard;
     let mut parts: Vec<WjPart> = Vec::new();
     // Total right rows across partitions: the per-key sweep sequence
@@ -32518,9 +33260,21 @@ fn try_window_join_direct(
                 }
                 arg_slices.push(s);
             }
+            // The symbol slice is only needed to transpose grouped
+            // parts; parted parts sweep contiguously already.
+            let sym = match &index {
+                WjIndex::Grouped(_) => match columns.get(rk) {
+                    Some(super::catalog::MemColumn::Symbol(symbols)) => {
+                        Some(WjSlice::u32s(symbols, WjOwner::Mem))
+                    }
+                    _ => return None,
+                },
+                _ => None,
+            };
             parts.push(WjPart {
                 ts: WjSlice::i64s(ts_vec, WjOwner::Mem),
                 args: arg_slices,
+                sym,
                 index,
             });
         }
@@ -32597,14 +33351,32 @@ fn try_window_join_direct(
                 }
                 arg_slices.push(s);
             }
+            // As in the in-memory branch: the symbol slice serves
+            // only the grouped-partition transpose.
+            let sym = match &index {
+                WjIndex::Grouped(_) => match part.column(&key_name) {
+                    Ok(ColumnSlice::Symbol(s)) => {
+                        Some(WjSlice::u32s(s, WjOwner::Disk(Arc::clone(part))))
+                    }
+                    _ => return None,
+                },
+                _ => None,
+            };
             parts.push(WjPart {
                 ts: WjSlice::i64s(&ts_full[..rows], WjOwner::Disk(Arc::clone(part))),
                 args: arg_slices,
+                sym,
                 index,
             });
         }
     }
     let _ = &mem_guard;
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_direct setup_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
 
     // Group valid left rows by symbol id (counting scatter; rows
     // arrive in left-relation order within each key).
@@ -32658,14 +33430,51 @@ fn try_window_join_direct(
         .map(|(s, _)| s as u32)
         .collect();
 
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_direct scatter_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    // Transpose large grouped partitions into per-key contiguous
+    // buffers so the sweep reads sequentially (the gather over the
+    // grouped index strides through the whole partition per key).
+    // Gated on a handful of distinct left keys: below that the
+    // gather's working set is small, and the per-chunk staging is
+    // sized by the distinct count, so very wide key spaces keep the
+    // borrowed-slice path.
+    if (4..=8192).contains(&distinct.len()) {
+        let mut key_pos_of_sid: Vec<i32> = vec![-1; dict_len];
+        for (i, &sid) in distinct.iter().enumerate() {
+            key_pos_of_sid[sid as usize] = i as i32;
+        }
+        match wj_transpose_parts(
+            parts,
+            &key_pos_of_sid,
+            dict_len,
+            &distinct,
+            stats.cancel_token.as_deref(),
+        ) {
+            Ok(transposed) => {
+                parts = transposed;
+            }
+            Err(e) => return Some(Err(e)),
+        }
+        if let Some(t) = t_prof {
+            eprintln!(
+                "[exec-profile] wj_direct transpose_ms={:.1}",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
     // Sweep each key in parallel; results are per left row, so the
     // thread count cannot change them.
     let cancel_token = stats.cancel_token.clone();
     let defs: &[AggregateDef] = &plan.aggregates;
     let nslots = slots.len();
-    let per_key: Vec<Vec<(u32, Vec<Value>)>> = match distinct
+    let per_key: Vec<WjKeyOut> = match distinct
         .par_iter()
-        .map(|&sid| -> Result<Vec<(u32, Vec<Value>)>> {
+        .map(|&sid| -> Result<WjKeyOut> {
             let seg_slice = &flat[offsets[sid as usize]..offsets[sid as usize + 1]];
             let mut segs: Vec<WjSeg> = Vec::with_capacity(parts.len());
             for (pi, part) in parts.iter().enumerate() {
@@ -32688,6 +33497,15 @@ fn try_window_join_direct(
                                 part: pi,
                                 start: r.start,
                                 len: r.end - r.start,
+                            });
+                        }
+                    }
+                    WjIndex::Owned(key) => {
+                        if *key == sid && part.ts.len > 0 {
+                            segs.push(WjSeg::Contig {
+                                part: pi,
+                                start: 0,
+                                len: part.ts.len,
                             });
                         }
                     }
@@ -32726,13 +33544,23 @@ fn try_window_join_direct(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let mut agg_results: Vec<Option<Vec<Value>>> = vec![None; n];
-    for res in per_key {
-        for (li, vals) in res {
-            agg_results[li as usize] = Some(vals);
+    if let Some(t) = t_prof {
+        eprintln!(
+            "[exec-profile] wj_direct sweep_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    let mut index: Vec<Option<(u32, u32)>> = vec![None; n];
+    for (arena, res) in per_key.iter().enumerate() {
+        for (r, &li) in res.lidxs.iter().enumerate() {
+            index[li as usize] = Some((arena as u32, r as u32));
         }
     }
-    Some(Ok(agg_results))
+    Some(Ok(WjAggStore {
+        arenas: per_key,
+        index,
+        stride: defs.len(),
+    }))
 }
 
 /// Direct ASOF path over a base-table right side: per left row, binary
@@ -35419,6 +36247,67 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn mutation_tasks_expand_every_selection_variant_in_order() {
+        // A contiguous range splits into CHUNK_ROWS tasks in scan order.
+        let rows = CHUNK_ROWS * 2 + 7;
+        let range_sel = SourceSelection::Range(0..rows);
+        let tasks = mutation_tasks(&range_sel, rows);
+        assert_eq!(tasks.len(), 3);
+        let mut at = 0usize;
+        for task in &tasks {
+            let MutationTaskKind::Range(r) = &task.kind else {
+                panic!("range selection produced a positions task");
+            };
+            assert_eq!(r.start, at);
+            assert_eq!(r.end, (at + CHUNK_ROWS).min(rows));
+            at = r.end;
+        }
+        assert_eq!(at, rows);
+
+        // Several disjoint ranges keep their order and never overlap.
+        let sel = SourceSelection::Ranges(vec![3..9, 40..44]);
+        let tasks = mutation_tasks(&sel, 100);
+        let got: Vec<(usize, usize)> = tasks
+            .iter()
+            .map(|t| match &t.kind {
+                MutationTaskKind::Range(r) => (r.start, r.end),
+                MutationTaskKind::Positions(_) => panic!("unexpected positions"),
+            })
+            .collect();
+        assert_eq!(got, vec![(3, 9), (40, 44)]);
+
+        // Index positions are chunked, deduped order preserved.
+        let positions: Vec<u32> = (0..(CHUNK_ROWS + 5) as u32).collect();
+        let pos_sel = SourceSelection::Positions(positions.clone());
+        let tasks = mutation_tasks(&pos_sel, positions.len());
+        assert_eq!(tasks.len(), 2);
+        let first = match &tasks[0].kind {
+            MutationTaskKind::Positions(p) => p,
+            _ => panic!("positions selection produced a range"),
+        };
+        assert_eq!(first.len(), CHUNK_ROWS);
+        assert_eq!(first[0], 0);
+    }
+
+    #[test]
+    fn sequence_expressions_force_sequential_update_scan() {
+        let seq = Expr::Default;
+        assert!(expr_uses_sequence(&seq));
+        let lit = Expr::Literal(Value::Long(1));
+        assert!(!expr_uses_sequence(&lit));
+        let nested = Expr::Binary {
+            op: BinaryOp::Plus,
+            left: Box::new(lit),
+            right: Box::new(Expr::Cast {
+                expr: Box::new(seq),
+                target: SqlType::Long,
+            }),
+            ty: SqlType::Long,
+        };
+        assert!(expr_uses_sequence(&nested));
+    }
 
     #[test]
     fn delete_returning_limit_rejects_only_oversized_returning() {

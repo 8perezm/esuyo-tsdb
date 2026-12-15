@@ -1887,16 +1887,24 @@ impl crate::Engine {
             return Ok(Some((Arc::clone(&handle), date, current as usize)));
         }
         let skip = overlap as usize;
-        let to_append: Vec<ColumnData> = if skip == 0 {
-            columns.to_vec()
-        } else {
-            slice_columns_tail(columns, skip)
-        };
-        if to_append.is_empty() || row_count_of(&to_append) == 0 {
-            return Ok(None);
-        }
         let mem_symbols = self.mem_symbols();
-        handle.append_columns_data(date, to_append, mem_symbols.as_deref())?;
+        if skip == 0 {
+            // Common case (fresh append at the physical tail): write
+            // straight from the record's columns. The owned path
+            // deep-cloned every column vector — `SymbolStr` strings
+            // included — only for the writer to immediately replace
+            // the symbol columns with interned indexes.
+            if columns.is_empty() || n == 0 {
+                return Ok(None);
+            }
+            handle.append_columns_data_borrowed(date, columns, mem_symbols.as_deref())?;
+        } else {
+            let to_append = slice_columns_tail(columns, skip);
+            if to_append.is_empty() || row_count_of(&to_append) == 0 {
+                return Ok(None);
+            }
+            handle.append_columns_data(date, to_append, mem_symbols.as_deref())?;
+        }
         // Physical rows now end at start_row + n (the overlap prefix
         // was already present; the tail appended the rest).
         Ok(Some((handle, date, (start_row + n) as usize)))
@@ -2943,16 +2951,20 @@ impl crate::Engine {
             crate::bg_seal::wait_pending_vacuum(root, &targets);
             crate::bg_vacuum::wait_pending_vacuum(root, &targets);
         }
-        let mut specs: Vec<(String, Date, u64, u64)> = Vec::with_capacity(partitions.len());
+        let mut specs: Vec<(String, Date, u64)> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
             let rows = columns.first().map_or(0, ColumnData::len) as u64;
-            let seed = handle.physical_row_count_for_date(*date)? as u64;
-            specs.push((table.to_string(), *date, rows, seed));
+            specs.push((table.to_string(), *date, rows));
         }
-        let starts = state.pipeline_reserve(&specs);
+        // Lazy seed: the physical-count read runs only when the
+        // reservation counter for a key is missing (pipeline idle /
+        // first touch), never per statement mid-flight.
+        let starts = state.pipeline_reserve(&specs, &|_t, d| {
+            handle.physical_row_count_for_date(d).map(|n| n as u64)
+        })?;
         let reservations: Vec<(String, Date, u64)> = specs
             .iter()
-            .map(|(t, d, rows, _)| (t.clone(), *d, *rows))
+            .map(|(t, d, rows)| (t.clone(), *d, *rows))
             .collect();
         // Build the Append entries with the reserved starts.
         let mut appends: Vec<RecordKind> = Vec::with_capacity(partitions.len());

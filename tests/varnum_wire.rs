@@ -17,8 +17,10 @@ use esuyo_tsdb::{set_tx_fault, Engine, TX_FAULT_MID_MERGE_COLUMN};
 
 const WIDE: &str = "1234567890123456789012345678901234567890.01";
 
-/// `set_tx_fault` is a process-global one-shot; the two abort tests
-/// must not run concurrently or one consumes the other's fault.
+/// `set_tx_fault` is a process-global one-shot; the abort tests
+/// must not run concurrently with each other (or with the COPY in
+/// `copy_var_pair_round_trip`, which would otherwise consume the
+/// armed fault) or one test steals another's fault.
 static FAULT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn start_server(
@@ -164,6 +166,9 @@ impl RawConn {
 /// both directions, including chunked input.
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_var_pair_round_trip() {
+    // COPY FROM runs the same TX checkpoints the fault tests arm;
+    // hold the lock so an armed one-shot fault cannot fire here.
+    let _g = FAULT_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (addr, server, _engine) = start_server(dir.path(), 16).await;
     let client = connect(addr).await;

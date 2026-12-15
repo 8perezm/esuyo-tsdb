@@ -101,6 +101,12 @@ pub enum Error {
     #[error("invalid schema file: {0}")]
     InvalidSchemaFile(String),
 
+    /// A data directory declares an on-disk format this build cannot
+    /// read. Never guess across a format boundary: stop every node,
+    /// upgrade all binaries, then restart.
+    #[error("unsupported on-disk format: {0}")]
+    UnsupportedFormat(String),
+
     /// A column file length is not a multiple of its fixed width, or columns disagree on row count.
     #[error("corrupt column file: {0}")]
     CorruptColumnFile(String),

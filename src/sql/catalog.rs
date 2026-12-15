@@ -3091,6 +3091,21 @@ impl TableHandle {
             }
             TableKind::Disk(disk) => {
                 let table = disk.lock();
+                // Fast path: a cached writer tracks the physical
+                // count in memory (seeded at open, bumped per
+                // batch). Positional replication asks this on
+                // every INSERT (reserve seed + apply validation);
+                // without it each ask re-read `.schema`, resolved
+                // `CURRENT`, probed `.compression` and statted
+                // every column file — several opens/stats per
+                // statement under the pipeline submit lock. Every
+                // path that rewrites the live files drops the
+                // writer first, so a cached count is authoritative;
+                // a cold partition (no writer) keeps the exact
+                // metadata behaviour below.
+                if let Some(n) = table.writer_row_count(date) {
+                    return Ok(n);
+                }
                 table.row_count(date)
             }
         }
@@ -3363,6 +3378,53 @@ impl TableHandle {
                     Error::TypeError("internal: in-memory append without a symbol store".into())
                 })?;
                 let mem_cols = data_to_mem_columns(&self.schema, columns, symbols)?;
+                mem.append(&self.schema, date, mem_cols);
+                Ok(rows)
+            }
+        }
+    }
+
+    /// Borrowed-slice counterpart of [`Self::append_columns_data`]
+    /// for replication apply's no-overlap case: the record's columns
+    /// are written without deep-cloning them first (the owned path
+    /// used to `columns.to_vec()` — every inner `Vec` and every
+    /// `SymbolStr` `String` copied — only for the disk writer to
+    /// replace the symbol columns with interned indexes anyway).
+    /// Disk tables append straight from the borrowed slice via
+    /// [`Table::append_borrowed`]; the in-memory branch still hands
+    /// `data_to_mem_columns` an owned clone (mem tables are the
+    /// cheap no-WAL control path, not the disk write path this
+    /// exists for). Same publish contract as the owned variant:
+    /// disk appends are NOT published here.
+    pub(crate) fn append_columns_data_borrowed(
+        &self,
+        date: Date,
+        columns: &[ColumnData],
+        mem_symbols: Option<&MemSymbols>,
+    ) -> Result<usize> {
+        crate::delete_sched::note_append();
+        self.check_not_retired()?;
+        if columns.is_empty() {
+            return Err(Error::TypeError("append with no columns".into()));
+        }
+        let rows = columns.first().map_or(0, ColumnData::len);
+        match &self.kind {
+            TableKind::Disk(disk) => {
+                disk.ensure_visible_entry(date)?;
+                let appended = {
+                    let mut table = disk.lock();
+                    let a = table.append_borrowed(date, columns)?;
+                    table.flush_partition_buffers_and_symbols(date)?;
+                    a
+                };
+                self.reconcile_auto_sealed_visible(date);
+                Ok(appended)
+            }
+            TableKind::Mem(mem) => {
+                let symbols = mem_symbols.ok_or_else(|| {
+                    Error::TypeError("internal: in-memory append without a symbol store".into())
+                })?;
+                let mem_cols = data_to_mem_columns(&self.schema, columns.to_vec(), symbols)?;
                 mem.append(&self.schema, date, mem_cols);
                 Ok(rows)
             }
@@ -4793,6 +4855,60 @@ mod tests {
         assert_eq!(handle.row_count_for_date(absent).expect("absent ok"), 0);
     }
 
+    /// The writer-cached physical count (the fast path positional
+    /// replication reserves/applies against) must agree with the
+    /// files after every INSERT, must not go stale across a
+    /// rollback truncate (which drops the writer), and must
+    /// reseed correctly on the next append.
+    #[test]
+    fn physical_row_count_tracks_inserts_truncate_and_reseed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let date = Date::new(2026, 12, 11).expect("date");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 ('2026-12-11 10:00:00', 1), ('2026-12-11 10:00:01', 2)",
+            )
+            .expect("insert 2");
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            2
+        );
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:02', 3)")
+            .expect("insert 1 more");
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            3,
+            "cached writer count must bump per append"
+        );
+        // Rollback-style truncate: writer dropped, count must
+        // reflect the truncated files, not the stale cache.
+        assert_eq!(
+            handle.truncate_partition_date(date, 1).expect("truncate"),
+            1
+        );
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            1,
+            "truncate must not leave a stale cached count"
+        );
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:03', 4)")
+            .expect("insert after truncate");
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            2,
+            "reopened writer reseeds from the truncated files"
+        );
+        assert_eq!(handle.row_count_for_date(date).expect("visible"), 2);
+    }
+
     /// Public write-path audit (A1 continuation): every catalog write
     /// path must leave readers seeing correct data.
     /// `append_rows` publishes its single partition immediately;
@@ -4861,6 +4977,114 @@ mod tests {
         handle.publish_visible(date, 4);
         assert_eq!(handle.row_count_for_date(date).expect("visible"), 4);
         assert_eq!(handle.disk_snapshot(date).expect("snapshot").row_count, 4);
+    }
+
+    /// `append_columns_data_borrowed` (replication apply's no-clone
+    /// path) keeps the owned variant's contract on both backends:
+    /// disk rows land physically but stay invisible until publish,
+    /// mem rows are visible at once with symbols interned through
+    /// the caller's store, the source batch is untouched, and
+    /// empty / wrong-shape batches are refused without writing.
+    #[test]
+    fn append_columns_data_borrowed_disk_and_mem() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        let handle = engine.lookup_table("t").expect("lookup");
+        let date = Date::new(2026, 12, 11).expect("date");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 0)")
+            .expect("probe");
+        let base_ns = {
+            let snap = handle.disk_snapshot(date).expect("snapshot");
+            snap.partition.timestamp_column("ts").expect("ts col")[0]
+        };
+
+        // Disk branch: physical now, visible after publish.
+        let cols = vec![
+            ColumnData::Timestamp(vec![base_ns + 1_000_000_000, base_ns + 2_000_000_000]),
+            ColumnData::Long(vec![9, 10]),
+        ];
+        assert_eq!(
+            handle
+                .append_columns_data_borrowed(date, &cols, None)
+                .expect("borrowed disk append"),
+            2
+        );
+        assert!(
+            matches!(cols[1], ColumnData::Long(ref v) if v.as_slice() == [9, 10]),
+            "source untouched"
+        );
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            3
+        );
+        assert_eq!(
+            handle.row_count_for_date(date).expect("visible"),
+            1,
+            "borrowed disk append must not publish early"
+        );
+        handle.publish_visible(date, 3);
+        assert_eq!(handle.row_count_for_date(date).expect("visible"), 3);
+        // Refusals write nothing.
+        assert!(
+            handle
+                .append_columns_data_borrowed(date, &[], None)
+                .is_err(),
+            "empty batch refused"
+        );
+        assert!(
+            handle
+                .append_columns_data_borrowed(date, &[ColumnData::Long(vec![1])], None)
+                .is_err(),
+            "wrong column count refused"
+        );
+        assert_eq!(
+            handle.physical_row_count_for_date(date).expect("physical"),
+            3,
+            "refused borrowed appends wrote nothing"
+        );
+
+        // Mem branch: visible immediately, symbols interned in the
+        // caller's store in first-seen order.
+        let engine = Engine::in_memory();
+        engine
+            .execute("CREATE TABLE m (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create mem");
+        engine
+            .execute("INSERT INTO m VALUES ('2026-12-11 10:00:00', 'ZZ', 0)")
+            .expect("mem probe");
+        let mhandle = engine.lookup_table("m").expect("lookup mem");
+        let symbols = MemSymbols::new();
+        let mcols = vec![
+            ColumnData::Timestamp(vec![base_ns + 1_000_000_000, base_ns + 2_000_000_000]),
+            ColumnData::SymbolStr(vec![Some("MSFT".to_string()), Some("AAPL".to_string())]),
+            ColumnData::Long(vec![1, 2]),
+        ];
+        assert_eq!(
+            mhandle
+                .append_columns_data_borrowed(date, &mcols, Some(&symbols))
+                .expect("borrowed mem append"),
+            2
+        );
+        assert_eq!(
+            mhandle.row_count_for_date(date).expect("mem visible"),
+            3,
+            "mem appends are visible immediately (probe + 2)"
+        );
+        assert_eq!(symbols.resolve("MSFT"), Some(0));
+        assert_eq!(symbols.resolve("AAPL"), Some(1));
+        assert!(
+            matches!(mcols[1], ColumnData::SymbolStr(_)),
+            "mem borrowed append leaves the source batch as strings"
+        );
+        // Mem branch without a symbol store is an error, not a panic.
+        assert!(mhandle
+            .append_columns_data_borrowed(date, &mcols, None)
+            .is_err());
+        assert_eq!(mhandle.row_count_for_date(date).expect("mem visible"), 3);
     }
 
     /// The publish gate is writer-preferring: once a publisher is

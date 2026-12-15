@@ -2689,6 +2689,11 @@ fn column_names(engine: &Engine, table: &str) -> Vec<String> {
 /// actions have to see the schema after the skipped one.
 #[test]
 fn alter_if_exists_forms_skip_missing_in_memory_and_disk() {
+    // The disk sections execute real ALTER publishes, which pass
+    // the same fault checkpoints the fault tests arm one-shot:
+    // keep the whole test under the lock so it cannot consume (or
+    // be failed by) another test's armed fault.
+    let _g = alter_test_lock();
     let setup = [
         "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG, q LONG)",
         "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1, 2)",
@@ -2759,7 +2764,6 @@ fn alter_if_exists_forms_skip_missing_in_memory_and_disk() {
 
     // ---- on disk with WAL: replay must produce the same schema -----------
     {
-        let _guard = alter_test_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("db");
         {
@@ -3099,6 +3103,7 @@ fn n7_variable_retype_fault_at_each_publish_step() {
 /// materialise for the same ALTER: offsets, blob and `.schema` must be
 /// byte-identical (the determinism contract for replicated builds).
 #[cfg(feature = "server")]
+#[allow(clippy::await_holding_lock)] // test-wide ALTER serialization, intentional
 #[tokio::test(flavor = "multi_thread")]
 async fn n7_manual_follower_byte_comparison_variable_retype() {
     use esuyo_tsdb::repl::net::{start_node, NodeConfig};
@@ -3126,10 +3131,13 @@ async fn n7_manual_follower_byte_comparison_variable_retype() {
             state,
         )
     };
-    // Scope the process-global ALTER lock to the synchronous write:
-    // an async node must never hold it across an await.
+    // Hold the process-global ALTER lock for the whole test: the
+    // follower node applies the retype on its own thread until
+    // shutdown, and that apply passes the same fault checkpoints
+    // the fault tests arm one-shot — releasing the lock after the
+    // leader write lets the follower consume another test's fault.
+    let _g = alter_test_lock();
     let (leader, lstate) = {
-        let _g = alter_test_lock();
         let (leader, lstate) = mk(ldir.path(), Role::Leader, "n7-leader");
         n7_seed_long(&leader, &[1, 2, 3]);
         ok(

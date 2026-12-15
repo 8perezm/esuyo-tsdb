@@ -1138,9 +1138,11 @@ impl ReplState {
     }
 
     /// Reserve positional `start_row`s for one pipelined statement.
-    /// `specs` are `(table, date, rows, physical_seed)`; the seed is
-    /// the partition's physical row count, used only the FIRST time
-    /// a key is seen. Entries persist across statements (cleared by
+    /// `specs` are `(table, date, rows)`; `seed` supplies a missing
+    /// key's initial counter from the partition's physical row
+    /// count and is invoked only the FIRST time a key is seen
+    /// (never for a key an in-flight statement already reserved).
+    /// Entries persist across statements (cleared by
     /// the barrier and by [`Self::pipeline_clear_if_idle`] — always
     /// under the submit lock with nothing in flight): reseeding
     /// mid-flight would race
@@ -1151,19 +1153,40 @@ impl ReplState {
     /// entry at its reserve), so the seed read under the submit
     /// lock is stable. Caller must hold the submit lock. Bumps the
     /// in-flight count by one (per statement).
-    pub(crate) fn pipeline_reserve(&self, specs: &[(String, Date, u64, u64)]) -> Vec<u64> {
+    pub(crate) fn pipeline_reserve(
+        &self,
+        specs: &[(String, Date, u64)],
+        seed: &dyn Fn(&str, Date) -> Result<u64>,
+    ) -> Result<Vec<u64>> {
         let mut g = self.lock_inner();
+        // Lazy seeding: a present entry means an in-flight statement
+        // already reserved this key, so the seed (a physical-count
+        // read the caller holds the submit lock across) is only
+        // paid on a genuine miss — mid-flight statements on a busy
+        // pipeline skip it entirely. Collect every missing seed
+        // before inserting any, so a seed error leaves no partial
+        // counter state behind.
+        let mut seeds: Vec<((String, Date), u64)> = Vec::new();
+        for (table, date, _) in specs {
+            let key = (table.clone(), *date);
+            if !g.pipeline_entries.contains_key(&key) && !seeds.iter().any(|(k, _)| k == &key) {
+                seeds.push((key, seed(table, *date)?));
+            }
+        }
+        for (key, value) in seeds {
+            g.pipeline_entries.entry(key).or_insert(value);
+        }
         let mut starts = Vec::with_capacity(specs.len());
-        for (table, date, rows, seed) in specs {
+        for (table, date, rows) in specs {
             let entry = g
                 .pipeline_entries
-                .entry((table.clone(), *date))
-                .or_insert(*seed);
+                .get_mut(&(table.clone(), *date))
+                .expect("pipeline_reserve: key seeded or present");
             starts.push(*entry);
             *entry += rows;
         }
         g.pipeline_in_flight += 1;
-        starts
+        Ok(starts)
     }
 
     /// Undo a reservation whose statement never reached the WAL
