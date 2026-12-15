@@ -18,6 +18,13 @@ cargo run --release --example pg_bench -- 20000
 cargo run --release --example raft_bench
 ```
 
+For a first-user, client-side walkthrough (CSV inference, streaming COPY with
+an explicit delimiter/NULL, batching and ten queries), see
+[GETTING-STARTED.md](GETTING-STARTED.md) and the runnable
+[`examples/`](../examples/) suite. Those were verified end to end on 2026-12-15
+with 10M trades + 2M quotes; the CSV delimiter/NULL default trap is
+[OWN-DATA-ROUGH-EDGES.md](OWN-DATA-ROUGH-EDGES.md) #1.
+
 ## Before (baseline, commit state at Phase 7b start)
 
 `ingest_bench` (in-process PG server, tokio-postgres client shapes):

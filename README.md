@@ -9,6 +9,12 @@ psycopg 3, JDBC (pgjdbc) and Grafana's PostgreSQL data source to
 connect. Detailed references are in [`docs/`](docs/); this file is an
 overview and quickstart.
 
+**Bringing your own tick data?** Follow
+[`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md) (install, load CSV/COPY,
+ten queries, operations and limits), or run the verified 10M-row example in
+[`examples/`](examples/). q users can start with
+[`docs/MIGRATING-FROM-KDB.md`](docs/MIGRATING-FROM-KDB.md).
+
 ## Build and run
 
 v1 supports **Linux only**: the server and gateway are built and
@@ -66,7 +72,8 @@ query message. Supported:
   `ALTER TABLE` (`ADD COLUMN [IF NOT EXISTS] <name> <type>
   [DEFAULT <literal>]`, `DROP COLUMN`, `RENAME TO`,
   `RENAME [COLUMN] <col> TO <col>`, `ALTER COLUMN <col> TYPE <type>`,
-  `ALTER COLUMN <col> SET/DROP DEFAULT`; multiple comma-separated
+  `ALTER COLUMN <col> SET/DROP DEFAULT`, `ALTER TABLE t SET/DROP SORTED <ts-col>`
+  / `SET/DROP GROUPED <sym-col>`; multiple comma-separated
   actions in one statement are applied together),
   `COMPRESS TABLE <t> [FOR DATE '...']` (see below)
 - `INSERT ... VALUES` (single- or multi-row, optional column list,
@@ -97,13 +104,27 @@ query message. Supported:
 - Time-series extensions: `SAMPLE BY <n><unit>` with units
   `us|ms|s|m|h|d|w` (plus `FILL(...)` and `ALIGN TO ...`),
   `LATEST ON <ts> PARTITION BY ...`, `ASOF JOIN` / `LT JOIN` (with
-  optional `TOLERANCE`), and window functions (`row_number()`,
-  `rank()`, `dense_rank()`, `lag(...)`, `lead(...)`, `first_value`,
-  `last_value`, and `sum`/`avg`/`min`/`max`/`count` over `ROWS`
-  frames)
+  optional `TOLERANCE`), `WINDOW JOIN ... RANGE BETWEEN ... [WJ1]`
+  (with `FIRST`/`LAST`/weighted aggregates over the right-hand table),
+  financial aggregates `vwap(px, size)` / `wavg(weight, value)` /
+  `weighted_sum`, `percentile_cont|disc(p) WITHIN GROUP (ORDER BY x)`,
+  and moving/row-to-row functions `mavg|msum|mcount|mmin|mmax|mdev(x, n)`,
+  `deltas`, `ratios`, `fills` over named windows
+- Window functions (`row_number()`, `rank()`, `dense_rank()`, `lag(...)`,
+  `lead(...)`, `first_value`, `last_value`, and `sum`/`avg`/`min`/`max`/`count`
+  over `ROWS` frames). `last(x) OVER (...)` is not a supported window
+  aggregate; use `LATEST ON` or `LAST(right.x)` inside a `WINDOW JOIN`.
+- Keyed tables: `PRIMARY KEY (...)` with `INSERT ... ON CONFLICT (<key>) DO
+  UPDATE SET ... = excluded.<col>` (the conflict target is mandatory). Do not
+  combine `PRIMARY KEY` with `CLUSTER BY` on one table in this build — see
+  [`docs/OWN-DATA-ROUGH-EDGES.md`](docs/OWN-DATA-ROUGH-EDGES.md) #15.
+- Live feed: `COPY <table> TO STDOUT WITH (FORMAT binary, SUBSCRIBE
+  [, FROM_SEQ n [, FROM_ORDINAL n]])` — see [`docs/KDB-PARITY.md`](docs/KDB-PARITY.md).
 
 `FILL` generates the missing buckets between a key's first and last
-observed bucket (never outside them): `NULL` fills counts with 0
+observed bucket (never outside them; check the emitted range when combining
+it with a `WHERE` filter — see [OWN-DATA-ROUGH-EDGES.md](docs/OWN-DATA-ROUGH-EDGES.md)
+#16): `NULL` fills counts with 0
 and other aggregates with NULL, a numeric literal does the same
 with that constant, `PREV` carries the previous bucket's values,
 and `LINEAR` interpolates each numeric aggregate linearly (by
