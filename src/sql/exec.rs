@@ -15251,25 +15251,18 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
 // Typed aggregate kernels (fast path)
 // ---------------------------------------------------------------------------
 
-/// Median of collected non-NULL values (sorted copy): odd n takes the
-/// middle value, even n averages the two middles for numeric/timestamp
-/// inputs and takes the lower middle otherwise. Long middles report as
-/// float (matching the planned `median` result type).
-pub(crate) fn median_value(values: &[Value], dict: &SymSnapshot) -> Result<Value> {
-    if values.is_empty() {
-        return Ok(Value::Null);
+/// Odd-count median element: Longs report as float, everything else
+/// is taken as-is (matching the planned `median` result type).
+fn median_odd_value(v: &Value) -> Value {
+    match v {
+        Value::Long(v) => float_value(*v as f64),
+        other => other.clone(),
     }
-    let mut sorted: Vec<Value> = values.to_vec();
-    sorted.sort_by(|a, b| compare_values(a, b, dict));
-    let n = sorted.len();
-    let mid = n / 2;
-    if n % 2 == 1 {
-        return Ok(match &sorted[mid] {
-            Value::Long(v) => float_value(*v as f64),
-            other => other.clone(),
-        });
-    }
-    let (a, b) = (&sorted[mid - 1], &sorted[mid]);
+}
+
+/// Even-count median of the two middle values: numeric/timestamp
+/// inputs average the middles, everything else takes the lower one.
+fn median_even_values(a: &Value, b: &Value) -> Result<Value> {
     Ok(match (a, b) {
         // Split before adding so even the extremes of f64 cannot overflow
         // the intermediate sum. Longs are exact integers but the result is
@@ -15288,6 +15281,205 @@ pub(crate) fn median_value(values: &[Value], dict: &SymSnapshot) -> Result<Value
         }
         _ => a.clone(),
     })
+}
+
+/// Median of collected non-NULL values: odd n takes the middle value,
+/// even n averages the two middles for numeric/timestamp inputs and
+/// takes the lower middle otherwise. Long middles report as float
+/// (matching the planned `median` result type).
+///
+/// Homogeneous `Float`/`Long`/`Timestamp`/`Date` inputs (the shape a
+/// single typed column produces) are selected with
+/// `select_nth_unstable` (introselect, O(n) average) on the raw
+/// scalars instead of sorting `Value`s: the comparator is the exact
+/// total order the sort would have used (`f64::partial_cmp` on
+/// non-NaN values, integer order otherwise), and the even-count
+/// averaging arithmetic is identical. NaN or `-0.0` floats, NULLs and
+/// mixed/non-numeric inputs keep the original sorted-`Value` path
+/// for small inputs and a `compare_values` quickselect for large
+/// ones, so their results are unchanged.
+pub(crate) fn median_value(values: &[Value], dict: &SymSnapshot) -> Result<Value> {
+    if values.is_empty() {
+        return Ok(Value::Null);
+    }
+    // One classification pass: a homogeneous family we can select on
+    // raw scalars, or `None` for shapes that keep the `Value` path
+    // (mixed families, NULLs, NaN/`-0.0` floats whose sorted position
+    // among equals is observable in the result).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fam {
+        Float,
+        Long,
+        Timestamp,
+        Date,
+    }
+    let mut fam: Option<Fam> = None;
+    let mut raw_ok = true;
+    for v in values {
+        let f = match v {
+            Value::Float(x) => {
+                if x.is_nan() || (*x == 0.0 && x.is_sign_negative()) {
+                    raw_ok = false;
+                }
+                Fam::Float
+            }
+            Value::Long(_) => Fam::Long,
+            Value::Timestamp(_) => Fam::Timestamp,
+            Value::Date(_) => Fam::Date,
+            _ => {
+                raw_ok = false;
+                Fam::Float
+            }
+        };
+        match fam {
+            None => fam = Some(f),
+            Some(cur) if cur == f => {}
+            Some(_) => raw_ok = false,
+        }
+        if !raw_ok {
+            break;
+        }
+    }
+    if raw_ok {
+        match fam {
+            Some(Fam::Float) => {
+                let mut xs: Vec<f64> = values
+                    .iter()
+                    .map(|v| match v {
+                        Value::Float(x) => *x,
+                        _ => unreachable!("classified float"),
+                    })
+                    .collect();
+                return Ok(median_f64_slice(&mut xs));
+            }
+            Some(Fam::Long) => {
+                let mut xs: Vec<i64> = values
+                    .iter()
+                    .map(|v| match v {
+                        Value::Long(x) => *x,
+                        _ => unreachable!("classified long"),
+                    })
+                    .collect();
+                let n = xs.len();
+                let mid = n / 2;
+                if n % 2 == 1 {
+                    let v = kth_i64(&mut xs, mid);
+                    return Ok(float_value(v as f64));
+                }
+                let (a, b) = kth_pair_i64(&mut xs, mid - 1);
+                return Ok(float_value(a as f64 / 2.0 + b as f64 / 2.0));
+            }
+            Some(Fam::Timestamp) => {
+                let mut xs: Vec<i64> = values
+                    .iter()
+                    .map(|v| match v {
+                        Value::Timestamp(x) => *x,
+                        _ => unreachable!("classified timestamp"),
+                    })
+                    .collect();
+                let n = xs.len();
+                let mid = n / 2;
+                if n % 2 == 1 {
+                    return Ok(Value::Timestamp(kth_i64(&mut xs, mid)));
+                }
+                let (a, b) = kth_pair_i64(&mut xs, mid - 1);
+                return Ok(Value::Timestamp(ns_midpoint(a, b)));
+            }
+            Some(Fam::Date) => {
+                let mut xs: Vec<i64> = values
+                    .iter()
+                    .map(|v| match v {
+                        Value::Date(x) => *x,
+                        _ => unreachable!("classified date"),
+                    })
+                    .collect();
+                let n = xs.len();
+                let mid = n / 2;
+                if n % 2 == 1 {
+                    return Ok(Value::Date(kth_i64(&mut xs, mid)));
+                }
+                let (a, b) = kth_pair_i64(&mut xs, mid - 1);
+                return Ok(Value::Date(ns_midpoint(a, b)));
+            }
+            None => unreachable!("non-empty input classified"),
+        }
+    }
+    // Generic `Value` path: full sort for small inputs (byte-identical
+    // to the historical behaviour), introselect for large ones.
+    let mut sorted: Vec<Value> = values.to_vec();
+    let n = sorted.len();
+    let mid = n / 2;
+    if n <= 128 {
+        sorted.sort_by(|a, b| compare_values(a, b, dict));
+        if n % 2 == 1 {
+            return Ok(median_odd_value(&sorted[mid]));
+        }
+        return median_even_values(&sorted[mid - 1], &sorted[mid]);
+    }
+    let cmp = |a: &Value, b: &Value| compare_values(a, b, dict);
+    if n % 2 == 1 {
+        let (_, picked, _) = sorted.select_nth_unstable_by(mid, cmp);
+        return Ok(median_odd_value(picked));
+    }
+    let (_, lo, hi) = sorted.select_nth_unstable_by(mid - 1, cmp);
+    let lo = lo.clone();
+    let hi = hi
+        .iter()
+        .min_by(|a, b| cmp(a, b))
+        .expect("right partition non-empty")
+        .clone();
+    median_even_values(&lo, &hi)
+}
+
+/// Element at rank `k` (0-based) of `xs` under `f64` order via
+/// introselect. Callers guarantee no NaN (NaN has no place in
+/// `partial_cmp`'s total order here).
+fn kth_f64(xs: &mut [f64], k: usize) -> f64 {
+    *xs.select_nth_unstable_by(k, |a, b| {
+        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    })
+    .1
+}
+
+/// `(element at k, element at k + 1)` of `xs` under `f64` order: one
+/// introselect at `k`, then the minimum of the right partition.
+fn kth_pair_f64(xs: &mut [f64], k: usize) -> (f64, f64) {
+    let (_, mid, right) = xs.select_nth_unstable_by(k, |a, b| {
+        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let a = *mid;
+    let b = *right
+        .iter()
+        .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .expect("right partition non-empty");
+    (a, b)
+}
+
+/// Median of a mutable float buffer (no NaNs): middle value for odd
+/// counts, `a / 2 + b / 2` of the two middles for even counts — the
+/// same split-before-add arithmetic [`median_even_values`] uses.
+fn median_f64_slice(xs: &mut [f64]) -> Value {
+    let n = xs.len();
+    let mid = n / 2;
+    if n % 2 == 1 {
+        return float_value(kth_f64(xs, mid));
+    }
+    let (a, b) = kth_pair_f64(xs, mid - 1);
+    float_value(a / 2.0 + b / 2.0)
+}
+
+/// Element at rank `k` (0-based) of `xs` via introselect.
+fn kth_i64(xs: &mut [i64], k: usize) -> i64 {
+    *xs.select_nth_unstable_by(k, |a, b| a.cmp(b)).1
+}
+
+/// `(element at k, element at k + 1)` via one introselect at `k` plus
+/// the minimum of the right partition.
+fn kth_pair_i64(xs: &mut [i64], k: usize) -> (i64, i64) {
+    let (_, mid, right) = xs.select_nth_unstable_by(k, |a, b| a.cmp(b));
+    let a = *mid;
+    let b = *right.iter().min().expect("right partition non-empty");
+    (a, b)
 }
 
 /// Midpoint of two nanosecond timestamps/dates stored as `i64`.
@@ -22991,6 +23183,665 @@ impl TaskOutput {
 
 /// Run chunk tasks over prepared partition sources and finalize the
 /// result set (row mode, or aggregate merge + grouping finalization).
+/// Direct `SELECT DISTINCT <symbol column>` scan: instead of
+/// materialising one entry per scanned row and hash-deduping them,
+/// stream the raw symbol ids once and record first occurrences in a
+/// dense slot bitmap (`dict_len` real slots + the trailing NULL slot).
+/// Scan order is source order, then selection order (ranges in order,
+/// positions in listed order), exactly the order the generic
+/// chunk-task finalize would visit rows, so the no-ORDER-BY output
+/// (first-occurrence order) and the ORDER BY output (same-column key
+/// through the shared sort) are unchanged. `WHERE` is evaluated with
+/// the shared chunk mask (which ANDs tombstones); unfiltered scans
+/// consult the tombstone bitmap directly. Disk sources read through
+/// `column_slice`, so UPDATE overlays on the symbol column are
+/// honoured. Any shape this cannot prove equivalent declines (`None`)
+/// to the generic path.
+#[allow(clippy::too_many_lines)]
+fn try_distinct_symbol_direct<'a>(
+    plan: &'a SelectPlan,
+    sources: &[PartitionSource<'a>],
+    sels: Option<&[SourceSelection]>,
+    dict_ref: &'a SymSnapshot,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<Option<ResultSet>> {
+    if !plan.distinct
+        || plan.is_aggregate
+        || plan.source.is_some()
+        || plan.having.is_some()
+        || plan.latest_on.is_some()
+        || plan.sample_by.is_some()
+        || !plan.windows.is_empty()
+        || !plan.group_by.is_empty()
+        || !plan.distinct_on.is_empty()
+        || plan.projection.len() != 1
+    {
+        return Ok(None);
+    }
+    let sym_idx = match &plan.projection[0].expr {
+        Expr::Column { idx, ty, .. } if *ty == SqlType::Symbol => *idx,
+        _ => return Ok(None),
+    };
+    if plan.schema.get(sym_idx).map(|c| c.ty) != Some(ColumnType::Symbol)
+        || !plan.referenced_columns.contains(&sym_idx)
+    {
+        return Ok(None);
+    }
+    let order_ok = match plan.order_by.as_slice() {
+        [] => true,
+        [item] => matches!(&item.expr, Expr::Column { idx, .. } if *idx == sym_idx),
+        _ => false,
+    };
+    if !order_ok {
+        return Ok(None);
+    }
+    let dict_len = dict_ref.len();
+    let nslots = dict_len + 1;
+    // The dense bitmap is O(dictionary); decline absurd universes to
+    // the generic hash path rather than allocating unbounded state.
+    if nslots > (1 << 24) {
+        return Ok(None);
+    }
+    // Symbol id -> dense slot (`SYMBOL_NULL` is the trailing slot).
+    // Ids at/above the snapshot watermark decline to the generic
+    // path, whose NULL rendering for unknown ids this cannot mirror.
+    let slot_of = |id: u32| -> Option<usize> {
+        if id == SYMBOL_NULL {
+            Some(dict_len)
+        } else if (id as usize) < dict_len {
+            Some(id as usize)
+        } else {
+            None
+        }
+    };
+    let mut seen = vec![0u8; nslots];
+    let mut order: Vec<u32> = Vec::new();
+    for (sidx, source) in sources.iter().enumerate() {
+        stats.check_cancel()?;
+        match sels.and_then(|s| s.get(sidx)) {
+            Some(SourceSelection::Positions(positions)) => {
+                // Mask evaluation over gathered positions needs the
+                // generic chunk machinery; keep that shape generic.
+                if plan.where_expr.is_some() {
+                    return Ok(None);
+                }
+                let ColumnSlice::Symbol(syms) = source.column_slice(&plan.schema, sym_idx)? else {
+                    return Ok(None);
+                };
+                let deleted = source.deleted_state();
+                for &p in positions {
+                    let pos = p as usize;
+                    if deleted.is_some_and(|d| d.is_deleted(pos)) {
+                        continue;
+                    }
+                    let id = syms.get(pos).copied().unwrap_or(SYMBOL_NULL);
+                    let Some(slot) = slot_of(id) else {
+                        return Ok(None);
+                    };
+                    if seen[slot] == 0 {
+                        seen[slot] = 1;
+                        order.push(slot as u32);
+                    }
+                }
+            }
+            sel => {
+                let ranges: Vec<std::ops::Range<usize>> = match sel {
+                    Some(SourceSelection::Range(r)) => vec![r.clone()],
+                    Some(SourceSelection::Ranges(rs)) => rs.clone(),
+                    Some(SourceSelection::Positions(_)) => unreachable!("handled above"),
+                    None => vec![0..source.row_count()],
+                };
+                for range in ranges {
+                    let mut start = range.start;
+                    while start < range.end {
+                        stats.check_cancel()?;
+                        let end = (start + CHUNK_ROWS).min(range.end);
+                        let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
+                        let syms: &[u32] = match chunk.slices.get(sym_idx).and_then(|s| s.as_ref())
+                        {
+                            Some(ChunkCol::Storage(ColumnSlice::Symbol(v))) => *v,
+                            _ => return Ok(None),
+                        };
+                        let mask: Option<Vec<bool>> = match &plan.where_expr {
+                            Some(_) => Some(where_mask(plan.where_expr.as_ref(), &chunk)?),
+                            None => None,
+                        };
+                        let any_del = mask.is_none() && chunk.any_deleted();
+                        for i in 0..chunk.len {
+                            if let Some(m) = &mask {
+                                if !m.get(i).copied().unwrap_or(false) {
+                                    continue;
+                                }
+                            } else if any_del && chunk.deleted_at(i) {
+                                continue;
+                            }
+                            let id = syms.get(i).copied().unwrap_or(SYMBOL_NULL);
+                            let Some(slot) = slot_of(id) else {
+                                return Ok(None);
+                            };
+                            if seen[slot] == 0 {
+                                seen[slot] = 1;
+                                order.push(slot as u32);
+                            }
+                        }
+                        start = end;
+                    }
+                }
+            }
+        }
+    }
+    let mut entries: Vec<Entry> = Vec::with_capacity(order.len());
+    for slot in order {
+        let values = sym_slot_key_values(slot as usize, dict_len, dict_ref);
+        let keys = if plan.order_by.is_empty() {
+            Vec::new()
+        } else {
+            values.clone()
+        };
+        entries.push(Entry { values, keys });
+    }
+    sort_entries(&mut entries, &plan.order_by, dict_ref, stats.cancel_token())?;
+    let entries = apply_offset_limit(entries, plan.offset, plan.limit);
+    Ok(Some(entries_to_result_set(plan, entries)?))
+}
+
+/// Value kind of a typed order-statistic column (see
+/// [`try_order_stats_direct`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OsKind {
+    /// `Float`/`Real` storage, collected as `f64` (NaN = NULL).
+    F64,
+    /// `Long`/`Int`/`Short` storage, collected as `i64`.
+    Long,
+    /// `Timestamp` storage, collected as `i64` ns but finalised with
+    /// timestamp semantics.
+    Ts,
+}
+
+/// One collected non-NULL order-statistic input.
+enum OsVal {
+    F(f64),
+    I(i64),
+}
+
+/// Extract row `i` of `slice` under `kind`: `None` declines the
+/// direct path (a `-0.0` float, whose position among `0.0` equals
+/// is observable in the generic result, or a slice shape that does
+/// not match the planned column kind); `Some(None)` is a NULL input.
+fn os_extract(slice: &ColumnSlice<'_>, i: usize, kind: OsKind) -> Option<Option<OsVal>> {
+    Some(match (kind, slice) {
+        (OsKind::F64, ColumnSlice::Float(v)) => match v.get(i) {
+            Some(x) if !x.is_nan() => {
+                if *x == 0.0 && x.is_sign_negative() {
+                    return None;
+                }
+                Some(OsVal::F(*x))
+            }
+            _ => None,
+        },
+        (OsKind::F64, ColumnSlice::Real(v)) => match v.get(i) {
+            Some(x) if !x.is_nan() => {
+                let f = f64::from(*x);
+                if f == 0.0 && f.is_sign_negative() {
+                    return None;
+                }
+                Some(OsVal::F(f))
+            }
+            _ => None,
+        },
+        (OsKind::Long, ColumnSlice::Long(v)) => {
+            v.get(i).filter(|x| **x != LONG_NULL).map(|x| OsVal::I(*x))
+        }
+        (OsKind::Long, ColumnSlice::Int(v)) => v
+            .get(i)
+            .filter(|x| **x != INT_NULL)
+            .map(|x| OsVal::I(i64::from(*x))),
+        (OsKind::Long, ColumnSlice::Short(v)) => v
+            .get(i)
+            .filter(|x| **x != SHORT_NULL)
+            .map(|x| OsVal::I(i64::from(*x))),
+        (OsKind::Ts, ColumnSlice::Timestamp(v)) => v
+            .get(i)
+            .filter(|x| **x != TIMESTAMP_NULL)
+            .map(|x| OsVal::I(*x)),
+        _ => return None,
+    })
+}
+
+/// Collected inputs for [`try_order_stats_direct`]: one flat buffer
+/// ungrouped, or per-dictionary-slot buffers grouped by a single
+/// symbol column (groups in first-seen scan order, exactly like the
+/// generic merge).
+struct OsCollector {
+    grouped: bool,
+    f: Vec<f64>,
+    i: Vec<i64>,
+    gf: Vec<Vec<f64>>,
+    gi: Vec<Vec<i64>>,
+    present: Vec<bool>,
+    order: Vec<u32>,
+}
+
+impl OsCollector {
+    fn new(grouped: bool, nslots: usize, kind: OsKind) -> Self {
+        let mut c = OsCollector {
+            grouped,
+            f: Vec::new(),
+            i: Vec::new(),
+            gf: Vec::new(),
+            gi: Vec::new(),
+            present: Vec::new(),
+            order: Vec::new(),
+        };
+        if grouped {
+            c.present = vec![false; nslots];
+            match kind {
+                OsKind::F64 => c.gf = vec![Vec::new(); nslots],
+                OsKind::Long | OsKind::Ts => c.gi = vec![Vec::new(); nslots],
+            }
+        }
+        c
+    }
+
+    fn mark(&mut self, slot: u32) {
+        if !self.present[slot as usize] {
+            self.present[slot as usize] = true;
+            self.order.push(slot);
+        }
+    }
+
+    fn emit(&mut self, slot: Option<u32>, v: OsVal) {
+        match v {
+            OsVal::F(x) => {
+                if self.grouped {
+                    self.gf[slot.expect("grouped slot") as usize].push(x);
+                } else {
+                    self.f.push(x);
+                }
+            }
+            OsVal::I(x) => {
+                if self.grouped {
+                    self.gi[slot.expect("grouped slot") as usize].push(x);
+                } else {
+                    self.i.push(x);
+                }
+            }
+        }
+    }
+}
+
+/// Float order-statistic finalisation, replicating the generic
+/// `median_value` / percentile formulas on raw scalars.
+fn os_finalize_f64(func: AggFunc, p: f64, vals: &mut [f64]) -> Value {
+    let n = vals.len();
+    if n == 0 {
+        return Value::Null;
+    }
+    match func {
+        AggFunc::Median => median_f64_slice(vals),
+        AggFunc::PercentileDisc => {
+            let idx = ((p * n as f64).ceil() as i64 - 1).clamp(0, n as i64 - 1) as usize;
+            Value::Float(kth_f64(vals, idx))
+        }
+        _ => {
+            // PercentileCont (the only other admitted func).
+            if n == 1 {
+                return float_value(vals[0]);
+            }
+            let pos = p * (n - 1) as f64;
+            let lo = pos.floor() as usize;
+            let frac = pos - lo as f64;
+            if lo + 1 >= n || frac == 0.0 {
+                return float_value(kth_f64(vals, lo));
+            }
+            let (a, b) = kth_pair_f64(vals, lo);
+            float_value(a + frac * (b - a))
+        }
+    }
+}
+
+/// Integer/timestamp order-statistic finalisation (see
+/// [`os_finalize_f64`]; Long medians report as float, timestamp
+/// medians as timestamps, discrete percentiles as the stored type).
+fn os_finalize_i64(kind: OsKind, func: AggFunc, p: f64, vals: &mut [i64]) -> Value {
+    let n = vals.len();
+    if n == 0 {
+        return Value::Null;
+    }
+    match func {
+        AggFunc::Median => {
+            let mid = n / 2;
+            if n % 2 == 1 {
+                let v = kth_i64(vals, mid);
+                return match kind {
+                    OsKind::Ts => Value::Timestamp(v),
+                    _ => float_value(v as f64),
+                };
+            }
+            let (a, b) = kth_pair_i64(vals, mid - 1);
+            match kind {
+                OsKind::Ts => Value::Timestamp(ns_midpoint(a, b)),
+                _ => float_value(a as f64 / 2.0 + b as f64 / 2.0),
+            }
+        }
+        AggFunc::PercentileDisc => {
+            let idx = ((p * n as f64).ceil() as i64 - 1).clamp(0, n as i64 - 1) as usize;
+            let v = kth_i64(vals, idx);
+            match kind {
+                OsKind::Ts => Value::Timestamp(v),
+                _ => Value::Long(v),
+            }
+        }
+        _ => {
+            // PercentileCont converts through f64 like the generic
+            // `as_f64` path (Long and Timestamp alike).
+            if n == 1 {
+                return float_value(vals[0] as f64);
+            }
+            let pos = p * (n - 1) as f64;
+            let lo = pos.floor() as usize;
+            let frac = pos - lo as f64;
+            if lo + 1 >= n || frac == 0.0 {
+                return float_value(kth_i64(vals, lo) as f64);
+            }
+            let (a, b) = kth_pair_i64(vals, lo);
+            let (a, b) = (a as f64, b as f64);
+            float_value(a + frac * (b - a))
+        }
+    }
+}
+
+/// One group entry for [`try_order_stats_direct`]: HAVING verdict,
+/// then projection/order keys evaluated over the single aggregate
+/// value — the same finalisation the generic aggregate path applies.
+fn os_entry(
+    plan: &SelectPlan,
+    key_values: Vec<Value>,
+    agg_value: Value,
+    dict_ref: &SymSnapshot,
+    now_ns: i64,
+) -> Result<Option<Entry>> {
+    let agg_values = vec![agg_value];
+    if let Some(having) = &plan.having {
+        let verdict = eval_group_expr(
+            having,
+            &plan.group_by,
+            &key_values,
+            &agg_values,
+            dict_ref,
+            now_ns,
+        )?;
+        if !matches!(verdict, Value::Bool(true)) {
+            return Ok(None);
+        }
+    }
+    let mut values = Vec::with_capacity(plan.projection.len());
+    for item in &plan.projection {
+        values.push(eval_group_expr(
+            &item.expr,
+            &plan.group_by,
+            &key_values,
+            &agg_values,
+            dict_ref,
+            now_ns,
+        )?);
+    }
+    let mut keys = Vec::with_capacity(plan.order_by.len());
+    for item in &plan.order_by {
+        keys.push(eval_group_expr(
+            &item.expr,
+            &plan.group_by,
+            &key_values,
+            &agg_values,
+            dict_ref,
+            now_ns,
+        )?);
+    }
+    Ok(Some(Entry { values, keys }))
+}
+
+/// Typed direct path for a lone `median` / `percentile_cont` /
+/// `percentile_disc` over one plain numeric/timestamp column,
+/// ungrouped or grouped by one plain symbol column. The generic
+/// path collects one `Value` per row and merges per-chunk vectors;
+/// here raw scalars stream straight from the column slices into
+/// per-group buffers and finish with introselect, skipping NULLs
+/// (NaN floats, typed sentinels) exactly as the generic collectors
+/// do. `WHERE` reuses the shared chunk mask (tombstones ANDed);
+/// disk reads go through `column_slice`, so UPDATE overlays apply.
+/// Everything else — non-plain arguments, distinct aggregates,
+/// numeric (exact-decimal) result types, non-constant or
+/// out-of-range fractions, `-0.0` inputs, unknown dictionary ids —
+/// declines to the generic path, which owns those semantics.
+#[allow(clippy::too_many_lines)]
+fn try_order_stats_direct<'a>(
+    plan: &'a SelectPlan,
+    sources: &[PartitionSource<'a>],
+    sels: Option<&[SourceSelection]>,
+    dict_ref: &'a SymSnapshot,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<Option<ResultSet>> {
+    if !plan.is_aggregate
+        || plan.source.is_some()
+        || plan.distinct
+        || plan.latest_on.is_some()
+        || plan.sample_by.is_some()
+        || !plan.windows.is_empty()
+        || !plan.grouping_sets.is_empty()
+        || plan.aggregates.len() != 1
+        || sources
+            .iter()
+            .any(|s| matches!(s, PartitionSource::Empty { .. }))
+    {
+        return Ok(None);
+    }
+    let def = &plan.aggregates[0];
+    if def.distinct || matches!(def.ty, SqlType::Numeric(_)) {
+        return Ok(None);
+    }
+    let func = def.func;
+    if !matches!(
+        func,
+        AggFunc::Median | AggFunc::PercentileCont | AggFunc::PercentileDisc
+    ) {
+        return Ok(None);
+    }
+    let arg_idx = match &def.arg {
+        Some(Expr::Column { idx, .. }) => *idx,
+        _ => return Ok(None),
+    };
+    let kind = match plan.schema.get(arg_idx).map(|c| c.ty) {
+        Some(ColumnType::Float) | Some(ColumnType::Real) => OsKind::F64,
+        Some(ColumnType::Long) | Some(ColumnType::Int) | Some(ColumnType::Short) => OsKind::Long,
+        Some(ColumnType::Timestamp) => OsKind::Ts,
+        _ => return Ok(None),
+    };
+    if !plan.referenced_columns.contains(&arg_idx) {
+        return Ok(None);
+    }
+    // Percentile fraction: constant literal only, in range. The
+    // generic finaliser owns NULL/non-constant fractions and the
+    // out-of-range error, so those shapes decline untouched.
+    let p: f64 = if func == AggFunc::Median {
+        0.5
+    } else {
+        // SQL numeric literals plan as `Value::Numeric`; the generic
+        // finaliser converts them with `to_f64`, and so do we (the
+        // exact-decimal result path is declined via `def.ty` above).
+        match def.extra_args.first() {
+            Some(Expr::Literal(Value::Float(x))) => *x,
+            Some(Expr::Literal(Value::Long(x))) => *x as f64,
+            Some(Expr::Literal(Value::Numeric(d))) => d.to_f64(),
+            _ => return Ok(None),
+        }
+    };
+    if func != AggFunc::Median && !(0.0..=1.0).contains(&p) {
+        return Ok(None);
+    }
+    let (grouped, sym_idx) = match plan.group_by.as_slice() {
+        [] => (false, None),
+        [Expr::Column { idx, ty, .. }] if *ty == SqlType::Symbol => (true, Some(*idx)),
+        _ => return Ok(None),
+    };
+    if grouped {
+        let sidx = sym_idx.expect("grouped");
+        if plan.schema.get(sidx).map(|c| c.ty) != Some(ColumnType::Symbol)
+            || !plan.referenced_columns.contains(&sidx)
+        {
+            return Ok(None);
+        }
+    }
+    let dict_len = dict_ref.len();
+    if grouped && dict_len + 1 > (1 << 21) {
+        return Ok(None);
+    }
+    let slot_of = |id: u32| -> Option<u32> {
+        if id == SYMBOL_NULL {
+            Some(dict_len as u32)
+        } else if (id as usize) < dict_len {
+            Some(id)
+        } else {
+            None
+        }
+    };
+    let mut col = OsCollector::new(grouped, dict_len + 1, kind);
+    for (sidx, source) in sources.iter().enumerate() {
+        stats.check_cancel()?;
+        match sels.and_then(|s| s.get(sidx)) {
+            Some(SourceSelection::Positions(positions)) => {
+                if plan.where_expr.is_some() {
+                    return Ok(None);
+                }
+                let arg_slice = source.column_slice(&plan.schema, arg_idx)?;
+                let sym_slice: Option<ColumnSlice<'_>> = match sym_idx {
+                    Some(si) => {
+                        let s = source.column_slice(&plan.schema, si)?;
+                        if !matches!(s, ColumnSlice::Symbol(_)) {
+                            return Ok(None);
+                        }
+                        Some(s)
+                    }
+                    None => None,
+                };
+                let deleted = source.deleted_state();
+                for (n, &p) in positions.iter().enumerate() {
+                    if n & (CHUNK_ROWS - 1) == 0 && n > 0 {
+                        stats.check_cancel()?;
+                    }
+                    let pos = p as usize;
+                    if deleted.is_some_and(|d| d.is_deleted(pos)) {
+                        continue;
+                    }
+                    let slot: Option<u32> = match (grouped, sym_slice) {
+                        (true, Some(ColumnSlice::Symbol(syms))) => {
+                            let id = syms.get(pos).copied().unwrap_or(SYMBOL_NULL);
+                            let Some(slot) = slot_of(id) else {
+                                return Ok(None);
+                            };
+                            col.mark(slot);
+                            Some(slot)
+                        }
+                        (true, _) => return Ok(None),
+                        _ => None,
+                    };
+                    match os_extract(&arg_slice, pos, kind) {
+                        Some(Some(v)) => col.emit(slot, v),
+                        Some(None) => {}
+                        None => return Ok(None),
+                    }
+                }
+            }
+            sel => {
+                let ranges: Vec<std::ops::Range<usize>> = match sel {
+                    Some(SourceSelection::Range(r)) => vec![r.clone()],
+                    Some(SourceSelection::Ranges(rs)) => rs.clone(),
+                    Some(SourceSelection::Positions(_)) => unreachable!("handled above"),
+                    None => vec![0..source.row_count()],
+                };
+                for range in ranges {
+                    let mut start = range.start;
+                    while start < range.end {
+                        stats.check_cancel()?;
+                        let end = (start + CHUNK_ROWS).min(range.end);
+                        let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
+                        let arg_slice: ColumnSlice<'_> =
+                            match chunk.slices.get(arg_idx).and_then(|s| s.as_ref()) {
+                                Some(ChunkCol::Storage(s)) => *s,
+                                _ => return Ok(None),
+                            };
+                        let syms: Option<&[u32]> = match sym_idx {
+                            Some(si) => match chunk.slices.get(si).and_then(|s| s.as_ref()) {
+                                Some(ChunkCol::Storage(ColumnSlice::Symbol(v))) => Some(*v),
+                                _ => return Ok(None),
+                            },
+                            None => None,
+                        };
+                        let mask: Option<Vec<bool>> = match &plan.where_expr {
+                            Some(_) => Some(where_mask(plan.where_expr.as_ref(), &chunk)?),
+                            None => None,
+                        };
+                        let any_del = mask.is_none() && chunk.any_deleted();
+                        for i in 0..chunk.len {
+                            if let Some(m) = &mask {
+                                if !m.get(i).copied().unwrap_or(false) {
+                                    continue;
+                                }
+                            } else if any_del && chunk.deleted_at(i) {
+                                continue;
+                            }
+                            let slot: Option<u32> = match syms {
+                                Some(syms) => {
+                                    let id = syms.get(i).copied().unwrap_or(SYMBOL_NULL);
+                                    let Some(slot) = slot_of(id) else {
+                                        return Ok(None);
+                                    };
+                                    col.mark(slot);
+                                    Some(slot)
+                                }
+                                None => None,
+                            };
+                            match os_extract(&arg_slice, i, kind) {
+                                Some(Some(v)) => col.emit(slot, v),
+                                Some(None) => {}
+                                None => return Ok(None),
+                            }
+                        }
+                        start = end;
+                    }
+                }
+            }
+        }
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    if grouped {
+        for slot in std::mem::take(&mut col.order) {
+            let agg_value = match kind {
+                OsKind::F64 => os_finalize_f64(func, p, &mut col.gf[slot as usize]),
+                OsKind::Long | OsKind::Ts => {
+                    os_finalize_i64(kind, func, p, &mut col.gi[slot as usize])
+                }
+            };
+            let key_values = sym_slot_key_values(slot as usize, dict_len, dict_ref);
+            if let Some(entry) = os_entry(plan, key_values, agg_value, dict_ref, now_ns)? {
+                entries.push(entry);
+            }
+        }
+    } else {
+        let agg_value = match kind {
+            OsKind::F64 => os_finalize_f64(func, p, &mut col.f),
+            OsKind::Long | OsKind::Ts => os_finalize_i64(kind, func, p, &mut col.i),
+        };
+        if let Some(entry) = os_entry(plan, Vec::new(), agg_value, dict_ref, now_ns)? {
+            entries.push(entry);
+        }
+    }
+    sort_entries(&mut entries, &plan.order_by, dict_ref, stats.cancel_token())?;
+    let entries = apply_offset_limit(entries, plan.offset, plan.limit);
+    Ok(Some(entries_to_result_set(plan, entries)?))
+}
+
 fn run_select<'a>(
     plan: &'a SelectPlan,
     sources: &[PartitionSource<'a>],
@@ -23000,6 +23851,15 @@ fn run_select<'a>(
     stats: &mut ExecStats,
 ) -> Result<ResultSet> {
     let dict_ref: &SymSnapshot = dict.as_ref();
+
+    // Direct paths that stream raw column slices instead of
+    // materialising per-row entries/values (see each helper).
+    if let Some(rs) = try_distinct_symbol_direct(plan, sources, sels, dict_ref, now_ns, stats)? {
+        return Ok(rs);
+    }
+    if let Some(rs) = try_order_stats_direct(plan, sources, sels, dict_ref, now_ns, stats)? {
+        return Ok(rs);
+    }
 
     // ---- chunk tasks ---------------------------------------------------------
     enum TaskKind<'b> {
@@ -30795,15 +31655,31 @@ fn latest_on_candidates(
             Some((gcol, _, ids)) if gcol == kidx => Some(ids),
             _ => None,
         };
-    // Candidate seeks take slice/index tails directly (§10.2):
-    // with tombstones present the no-WHERE shortcut would crown a
-    // deleted row. Decline wholesale; the caller's backward scan
-    // (mask-filtered via `where_mask`) handles the query instead.
-    if sources.iter().any(|s| {
-        s.deleted_state()
-            .is_some_and(|d| d.any_deleted_in(0..s.row_count()))
-    }) {
-        return Ok(None);
+    // Tombstones no longer decline the candidate seeks: the
+    // no-WHERE arms below walk backwards past deleted rows, and the
+    // WHERE arms evaluate masks that already AND the tombstone
+    // bitmap (§10.2).
+    //
+    // UPDATE overlays are different: a patched symbol/ts column
+    // makes the persisted parted/grouped indexes (and the sorted
+    // flag) describe the pre-update layout, so any disk partition
+    // whose overlay patches the key or timestamp column declines
+    // the candidate path wholesale. Patches to other columns keep
+    // the indexes valid, and the winner rows are read back through
+    // `column_slice`, which applies those patches.
+    let ts_name = plan
+        .schema
+        .get(latest.ts_idx)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    for source in sources {
+        if let PartitionSource::Disk { partition, .. } = source {
+            if let Some(state) = partition.updated_state() {
+                if state.patches_column(&col_name) || state.patches_column(&ts_name) {
+                    return Ok(None);
+                }
+            }
+        }
     }
     // slot (symbol id, None = NULL) -> (ts, source idx, pos)
     let mut best: HashMap<Option<u32>, (i64, usize, usize)> = HashMap::new();
@@ -30835,9 +31711,10 @@ fn latest_on_candidates(
 
         // --- Parted (clustered) slice seek ---
         if let Some((pcol, pi)) = source_parted(handle, *date, &plan.schema, source) {
-            if pcol != kidx || pi.body_rows() != rows {
-                return Ok(None); // tail / wrong key: generic fallback
+            if pcol != kidx || pi.body_rows() > rows {
+                return Ok(None); // wrong key / stale index: generic fallback
             }
+            let body_rows = pi.body_rows();
             let slots: Vec<Option<u32>> = match &sym_filter {
                 Some(ids) => ids.iter().map(|&id| Some(id)).collect(),
                 None => {
@@ -30875,8 +31752,19 @@ fn latest_on_candidates(
                 while end > range.start && found_pos.is_none() {
                     stats.check_cancel()?;
                     if plan.where_expr.is_none() {
-                        examined += 1;
-                        found_pos = Some(end - 1);
+                        // Walk backwards past tombstoned rows (§10.2):
+                        // the slice tail is the max-ts row only among
+                        // live rows.
+                        let deleted = source.deleted_state();
+                        let mut p = end;
+                        while p > range.start {
+                            p -= 1;
+                            examined += 1;
+                            if !deleted.is_some_and(|d| d.is_deleted(p)) {
+                                found_pos = Some(p);
+                                break;
+                            }
+                        }
                         break;
                     }
                     let block_start = end.saturating_sub(1024).max(range.start);
@@ -30896,12 +31784,134 @@ fn latest_on_candidates(
                     consider(&mut best, slot, ts, sidx, pos);
                 }
             }
+            // Unsealed tail: rows appended after sealing sit past the
+            // clustered body the parted slices describe. Scan them
+            // generically (tombstone- and mask-aware, ts-window
+            // pruned) and fold them into the same winners.
+            if body_rows < rows {
+                let syms: &[u32] = match source.column_slice(&plan.schema, kidx)? {
+                    ColumnSlice::Symbol(v) => v,
+                    _ => return Ok(None),
+                };
+                let tail_slot = |pos: usize| -> Option<u32> {
+                    match syms.get(pos).copied().unwrap_or(SYMBOL_NULL) {
+                        SYMBOL_NULL => None,
+                        id => Some(id),
+                    }
+                };
+                let in_window = |ts: i64| {
+                    !pruning.lo.is_some_and(|lo| ts < lo) && !pruning.hi.is_some_and(|hi| ts > hi)
+                };
+                if plan.where_expr.is_none() {
+                    let deleted = source.deleted_state();
+                    for pos in body_rows..rows {
+                        examined += 1;
+                        if deleted.is_some_and(|d| d.is_deleted(pos)) {
+                            continue;
+                        }
+                        let ts = ts_all.get(pos).copied().unwrap_or(i64::MIN);
+                        if !in_window(ts) {
+                            continue;
+                        }
+                        let slot = tail_slot(pos);
+                        if let Some(ids) = &sym_filter {
+                            if !slot.is_some_and(|id| ids.contains(&id)) {
+                                continue;
+                            }
+                        }
+                        consider(&mut best, slot, ts, sidx, pos);
+                    }
+                } else {
+                    let mut tstart = body_rows;
+                    while tstart < rows {
+                        stats.check_cancel()?;
+                        let tend = (tstart + 1024).min(rows);
+                        examined += (tend - tstart) as u64;
+                        let chunk = make_chunk(plan, source, tstart..tend, dict_ref, now_ns)?;
+                        let mask = where_mask(plan.where_expr.as_ref(), &chunk)?;
+                        for i in 0..chunk.len {
+                            if !mask.get(i).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let pos = tstart + i;
+                            let ts = ts_all.get(pos).copied().unwrap_or(i64::MIN);
+                            if !in_window(ts) {
+                                continue;
+                            }
+                            consider(&mut best, tail_slot(pos), ts, sidx, pos);
+                        }
+                        tstart = tend;
+                    }
+                }
+            }
             continue;
         }
 
         // --- Grouped-index seek on a ts-sorted partition ---
         if !source_ts_sorted(handle, *date, &plan.schema, source, Some(latest.ts_idx)) {
-            return Ok(None);
+            // Unsealed/unsorted partition with no parted index (e.g.
+            // a flat tail partition): scan just this partition
+            // generically — tombstone/mask/ts-window aware, same
+            // (ts, source, pos) winner rule as the seeks above —
+            // instead of declining the seek for every partition.
+            let syms: &[u32] = match source.column_slice(&plan.schema, kidx)? {
+                ColumnSlice::Symbol(v) => v,
+                _ => return Ok(None),
+            };
+            let slot_of = |pos: usize| -> Option<u32> {
+                match syms.get(pos).copied().unwrap_or(SYMBOL_NULL) {
+                    SYMBOL_NULL => None,
+                    id => Some(id),
+                }
+            };
+            let in_window = |ts: i64| {
+                !pruning.lo.is_some_and(|lo| ts < lo) && !pruning.hi.is_some_and(|hi| ts > hi)
+            };
+            if plan.where_expr.is_none() {
+                let deleted = source.deleted_state();
+                for pos in 0..rows {
+                    examined += 1;
+                    if examined & (CHUNK_ROWS as u64 - 1) == 0 {
+                        stats.check_cancel()?;
+                    }
+                    if deleted.is_some_and(|d| d.is_deleted(pos)) {
+                        continue;
+                    }
+                    let ts = ts_all.get(pos).copied().unwrap_or(i64::MIN);
+                    if !in_window(ts) {
+                        continue;
+                    }
+                    let slot = slot_of(pos);
+                    if let Some(ids) = &sym_filter {
+                        if !slot.is_some_and(|id| ids.contains(&id)) {
+                            continue;
+                        }
+                    }
+                    consider(&mut best, slot, ts, sidx, pos);
+                }
+            } else {
+                let mut tstart = 0;
+                while tstart < rows {
+                    stats.check_cancel()?;
+                    let tend = (tstart + 1024).min(rows);
+                    examined += (tend - tstart) as u64;
+                    let chunk = make_chunk(plan, source, tstart..tend, dict_ref, now_ns)?;
+                    let mask = where_mask(plan.where_expr.as_ref(), &chunk)?;
+                    for i in 0..chunk.len {
+                        if !mask.get(i).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let pos = tstart + i;
+                        let ts = ts_all.get(pos).copied().unwrap_or(i64::MIN);
+                        if !in_window(ts) {
+                            continue;
+                        }
+                        consider(&mut best, slot_of(pos), ts, sidx, pos);
+                    }
+                    tstart = tend;
+                }
+            }
+            continue;
         }
         let gi: Arc<crate::attributes::GroupIndex> = if handle.is_in_memory() {
             let Some(guard) = mem_guard.as_ref() else {
@@ -30979,6 +31989,15 @@ fn latest_on_candidates(
                     stats.check_cancel()?;
                 }
                 if plan.where_expr.is_none() {
+                    // Skip tombstoned positions (§10.2): the index
+                    // still lists them, but a deleted row can never
+                    // win. (The WHERE arm's mask ANDs tombstones.)
+                    if source
+                        .deleted_state()
+                        .is_some_and(|d| d.is_deleted(p as usize))
+                    {
+                        continue;
+                    }
                     found_pos = Some(p as usize);
                     break;
                 }
@@ -31187,6 +32206,23 @@ fn try_latest_on_fast(
         };
         if !sorted {
             return Ok(None);
+        }
+        // An UPDATE overlay patching the timestamp or a key column
+        // invalidates both the sorted flag and any index-derived
+        // expectations below; the backward scan would stop at the
+        // wrong row. Decline to the generic LATEST ON executor,
+        // which materialises through the patched columns.
+        if !handle.is_in_memory() {
+            if let Some(state) = disk_parts.get(idx).and_then(|p| p.updated_state()) {
+                let key_patched = latest.key_cols.iter().any(|&ci| {
+                    plan.schema
+                        .get(ci)
+                        .is_some_and(|c| state.patches_column(&c.name))
+                });
+                if key_patched || state.patches_column(&ts_name) {
+                    return Ok(None);
+                }
+            }
         }
     }
 

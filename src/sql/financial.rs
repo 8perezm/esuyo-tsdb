@@ -116,6 +116,27 @@ impl ValueOrder {
             }
         }
     }
+
+    /// `(element at k, element at k + 1)` for `k + 1 < len`: one
+    /// introselect at `k` plus the minimum of the right partition,
+    /// instead of two full introselects. The pair is exactly the two
+    /// adjacent sorted elements percentile interpolation needs.
+    fn pair(&mut self, k: usize, dict: &SymSnapshot) -> (Value, Value) {
+        match self {
+            ValueOrder::Sorted(sorted) => (sorted[k].clone(), sorted[k + 1].clone()),
+            ValueOrder::Selected(values) => {
+                let (_, mid, right) =
+                    values.select_nth_unstable_by(k, |a, b| compare_values(a, b, dict));
+                let a = mid.clone();
+                let b = right
+                    .iter()
+                    .min_by(|x, y| compare_values(x, y, dict))
+                    .expect("right partition non-empty")
+                    .clone();
+                (a, b)
+            }
+        }
+    }
 }
 
 impl FinAggState {
@@ -484,11 +505,12 @@ impl FinAggState {
                     let lo_dec = pos.trunc(0);
                     let lo = lo_dec.to_f64() as usize;
                     let weight = pos.sub(&lo_dec)?;
-                    let a = as_decimal(&ord.at(lo, dict))?;
                     if lo + 1 >= n || weight.is_zero() {
-                        return Ok(Value::Numeric(a));
+                        return Ok(Value::Numeric(as_decimal(&ord.at(lo, dict))?));
                     }
-                    let b = as_decimal(&ord.at(lo + 1, dict))?;
+                    let (av, bv) = ord.pair(lo, dict);
+                    let a = as_decimal(&av)?;
+                    let b = as_decimal(&bv)?;
                     let interpolated = a.add(&weight.mul(&b.sub(&a)?)?)?;
                     Ok(Value::Numeric(interpolated))
                 } else {
@@ -498,11 +520,12 @@ impl FinAggState {
                     let pos = p * (n - 1) as f64;
                     let lo = pos.floor() as usize;
                     let frac = pos - lo as f64;
-                    let a = as_f64(&ord.at(lo, dict))?;
                     if lo + 1 >= n || frac == 0.0 {
-                        return Ok(float_value(a));
+                        return Ok(float_value(as_f64(&ord.at(lo, dict))?));
                     }
-                    let b = as_f64(&ord.at(lo + 1, dict))?;
+                    let (av, bv) = ord.pair(lo, dict);
+                    let a = as_f64(&av)?;
+                    let b = as_f64(&bv)?;
                     Ok(float_value(a + frac * (b - a)))
                 }
             }
