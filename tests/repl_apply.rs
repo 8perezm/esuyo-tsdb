@@ -725,7 +725,7 @@ fn lost_seal_then_delete_fences_loudly_not_silently() {
     assert!(
         records
             .iter()
-            .any(|r| matches!(r.kind, RecordKind::DeleteCommit { .. })),
+            .any(|r| matches!(r.kind, RecordKind::DeleteCommitMarker { .. })),
         "leader WAL must carry the delete record"
     );
 
@@ -736,7 +736,7 @@ fn lost_seal_then_delete_fences_loudly_not_silently() {
             continue; // simulate the lost seal
         }
         let res = replica.apply_log_record(rec);
-        if matches!(rec.kind, RecordKind::DeleteCommit { .. }) {
+        if matches!(rec.kind, RecordKind::DeleteCommitMarker { .. }) {
             assert!(
                 res.is_err(),
                 "DeleteCommit against an unsealed layout must fence, not silently apply"
