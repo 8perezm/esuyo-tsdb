@@ -195,6 +195,11 @@ pub struct TsExtras {
     /// does not parse that clause, so the pre-parser removes it and
     /// the planner re-parses each expression (task B3).
     pub alter_usings: Vec<String>,
+    /// `INSERT INTO t [[AS] alias] …` target alias, stripped from
+    /// the text by the pre-parser (GenericDialect does not parse
+    /// insert table aliases) and consumed by INSERT planning as the
+    /// qualifier for target references (DO UPDATE / RETURNING).
+    pub insert_alias: Option<String>,
 }
 
 /// Result of [`preparse`]: rewritten SQL plus extracted clauses.
@@ -217,6 +222,7 @@ pub struct TsCursor {
     window_joins: HashMap<(usize, usize), WindowJoinSpec>,
     cluster_by: Option<String>,
     alter_usings: Vec<String>,
+    insert_alias: Option<String>,
     scope_map: HashMap<usize, usize>,
     current_scope: Option<usize>,
     asof_next: HashMap<usize, usize>,
@@ -231,6 +237,7 @@ impl TsCursor {
             window_joins: extras.window_joins,
             cluster_by: extras.cluster_by,
             alter_usings: extras.alter_usings,
+            insert_alias: extras.insert_alias,
             scope_map: HashMap::new(),
             current_scope: None,
             asof_next: HashMap::new(),
@@ -276,6 +283,12 @@ impl TsCursor {
     /// `CREATE TABLE` planning).
     pub fn pop_cluster_by(&mut self) -> Option<String> {
         self.cluster_by.take()
+    }
+
+    /// Take the `INSERT INTO t [[AS] alias]` target alias (consumed
+    /// by INSERT planning; `None` for statements without one).
+    pub fn pop_insert_alias(&mut self) -> Option<String> {
+        self.insert_alias.take()
     }
 
     /// Take the next stripped `ALTER ... TYPE ... USING` expression
@@ -1536,10 +1549,176 @@ fn extract_custom_alter(
     Ok(Some((AlterSpec { table, action }, end)))
 }
 
+/// Strip an `INSERT INTO t [[AS] alias]` target alias from the
+/// statement head: sqlparser's `GenericDialect` does not parse
+/// insert table aliases (`supports_insert_table_alias` is false),
+/// so the alias tokens are removed by edit here and the normalized
+/// alias is recorded in `extras` for INSERT planning. Handles the
+/// explicit `AS alias` form and the bare form — a bare identifier
+/// is only treated as an alias when it is not a clause keyword and
+/// is followed by a column list or a VALUES/SELECT/DEFAULT/WITH
+/// source, which keeps ordinary statements untouched.
+fn extract_insert_alias(sql: &str, toks: &[Tok], extras: &mut TsExtras, edits: &mut Vec<Edit>) {
+    let mut i = 0usize;
+    if !is_word(sql, toks.get(i), "INSERT") {
+        return;
+    }
+    i += 1;
+    // MySQL-style priority clauses the planner rejects later; skip
+    // them so the table position is still found.
+    while i < toks.len()
+        && (is_word(sql, toks.get(i), "LOW_PRIORITY")
+            || is_word(sql, toks.get(i), "DELAYED")
+            || is_word(sql, toks.get(i), "HIGH_PRIORITY")
+            || is_word(sql, toks.get(i), "IGNORE"))
+    {
+        i += 1;
+    }
+    if is_word(sql, toks.get(i), "INTO") {
+        i += 1;
+    }
+    // Target table name: ident ('.' ident)*.
+    match toks.get(i) {
+        Some(t) if t.kind == TokKind::Word || t.kind == TokKind::QIdent => i += 1,
+        _ => return,
+    }
+    while is_sym(toks.get(i), b'.')
+        && matches!(
+            toks.get(i + 1).map(|t| t.kind),
+            Some(TokKind::Word) | Some(TokKind::QIdent)
+        )
+    {
+        i += 2;
+    }
+    // Explicit form: AS alias.
+    if is_word(sql, toks.get(i), "AS") {
+        if let Some(a) = toks.get(i + 1) {
+            if a.kind == TokKind::Word || a.kind == TokKind::QIdent {
+                if let Some(name) = ident_name(sql, a) {
+                    extras.insert_alias = Some(name);
+                    edits.push(Edit {
+                        start: toks[i].start,
+                        end: a.end,
+                        replacement: " ".to_string(),
+                    });
+                }
+            }
+        }
+        return;
+    }
+    // Bare form: alias not followed by '(' or a source keyword is
+    // not an alias (it would be the source/clause start itself).
+    let Some(t) = toks.get(i).copied() else {
+        return;
+    };
+    if t.kind != TokKind::Word && t.kind != TokKind::QIdent {
+        return;
+    }
+    if t.kind == TokKind::Word {
+        let upper = tok_text(sql, &t).to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "VALUES"
+                | "SELECT"
+                | "DEFAULT"
+                | "WITH"
+                | "TABLE"
+                | "SET"
+                | "BY"
+                | "OVERRIDING"
+                | "PARTITION"
+                | "FORMAT"
+                | "SETTINGS"
+                | "ON"
+                | "RETURNING"
+        ) {
+            return;
+        }
+    }
+    let next_ok = match toks.get(i + 1) {
+        Some(n) if n.kind == TokKind::Sym(b'(') => true,
+        Some(n) => {
+            is_word(sql, Some(n), "VALUES")
+                || is_word(sql, Some(n), "SELECT")
+                || is_word(sql, Some(n), "DEFAULT")
+                || is_word(sql, Some(n), "WITH")
+        }
+        None => false,
+    };
+    if next_ok {
+        if let Some(name) = ident_name(sql, &t) {
+            extras.insert_alias = Some(name);
+            edits.push(Edit {
+                start: t.start,
+                end: t.end,
+                replacement: " ".to_string(),
+            });
+        }
+    }
+}
+
+/// Move a trailing `IF EXISTS` in a TRUNCATE statement to the
+/// leading position sqlparser accepts (`TRUNCATE [TABLE] [IF
+/// EXISTS] names …`). The user guide documents the trailing
+/// placement (`… t1[, t2 …] [RESTART IDENTITY] [IF EXISTS]`), so
+/// both placements are accepted: a depth-0 `IF EXISTS` pair after
+/// the table list (before/after identity/cascade options or at
+/// statement end) is removed and re-inserted after `TABLE` (or
+/// after `TRUNCATE` when no TABLE keyword). When the leading form
+/// is already present the trailing pair is simply dropped.
+fn move_trailing_truncate_if_exists(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) {
+    if !is_word(sql, toks.first(), "TRUNCATE") {
+        return;
+    }
+    let mut idx = 1usize;
+    let mut anchor_end = toks[0].end;
+    if is_word(sql, toks.get(idx), "TABLE") {
+        anchor_end = toks[idx].end;
+        idx += 1;
+    }
+    let mut leading_if_exists = false;
+    if is_word(sql, toks.get(idx), "IF") && is_word(sql, toks.get(idx + 1), "EXISTS") {
+        leading_if_exists = true;
+        idx += 2;
+    }
+    let mut depth: i32 = 0;
+    let mut j = idx;
+    while j < toks.len() {
+        match toks[j].kind {
+            TokKind::Sym(b'(') => depth += 1,
+            TokKind::Sym(b')') => depth = (depth - 1).max(0),
+            TokKind::Sym(b';') if depth == 0 => break,
+            TokKind::Word
+                if depth == 0
+                    && is_word(sql, toks.get(j), "IF")
+                    && is_word(sql, toks.get(j + 1), "EXISTS") =>
+            {
+                edits.push(Edit {
+                    start: toks[j].start,
+                    end: toks[j + 1].end,
+                    replacement: " ".to_string(),
+                });
+                if !leading_if_exists {
+                    edits.push(Edit {
+                        start: anchor_end,
+                        end: anchor_end,
+                        replacement: " IF EXISTS".to_string(),
+                    });
+                }
+                return;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+}
+
 pub fn preparse(sql: &str) -> Result<Preparsed> {
     let toks = lex(sql);
     let mut extras = TsExtras::default();
     let mut edits: Vec<Edit> = Vec::new();
+    extract_insert_alias(sql, &toks, &mut extras, &mut edits);
+    move_trailing_truncate_if_exists(sql, &toks, &mut edits);
     let mut depth: i32 = 0;
     // (scope id, paren depth at the SELECT token); ids assigned in
     // textual SELECT-token order.

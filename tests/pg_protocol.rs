@@ -1064,7 +1064,8 @@ async fn transaction_status_bytes_and_failed_transaction() {
     assert!(error_code(&msgs).is_none(), "{msgs:?}");
     assert_eq!(ready_status(&msgs), Some(b'T'));
 
-    // A write inside the transaction applies immediately (autocommit).
+    // A write inside the transaction stages invisibly (real
+    // transactions, docs/design/TRANSACTIONS.md).
     let msgs = raw_simple(
         &mut stream,
         "INSERT INTO trades VALUES ('2026-12-11 14:00:00', 'NVDA', 100.0, 1, true)",
@@ -1083,8 +1084,8 @@ async fn transaction_status_bytes_and_failed_transaction() {
     assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
     assert_eq!(ready_status(&msgs), Some(b'E'));
 
-    // ROLLBACK ends the block -> 'I', and the earlier INSERT is still
-    // there (documented deviation: ROLLBACK does not undo writes).
+    // ROLLBACK ends the block -> 'I' and discards the staged INSERT
+    // (real transactions, docs/design/TRANSACTIONS.md).
     let msgs = raw_simple(&mut stream, "ROLLBACK").await;
     assert_eq!(ready_status(&msgs), Some(b'I'), "{msgs:?}");
     let msgs = raw_simple(
@@ -1093,7 +1094,7 @@ async fn transaction_status_bytes_and_failed_transaction() {
     )
     .await;
     let row = msgs.iter().find(|(k, _)| *k == b'D').expect("count row");
-    assert_eq!(decode_text_row(&row.1)[0].as_deref(), Some("1"));
+    assert_eq!(decode_text_row(&row.1)[0].as_deref(), Some("0"));
 
     // COMMIT path returns to idle as well.
     let msgs = raw_simple(&mut stream, "BEGIN").await;
@@ -1104,7 +1105,7 @@ async fn transaction_status_bytes_and_failed_transaction() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn transactions_via_client_commit_and_rollback_deviation() {
+async fn transactions_via_client_commit_and_rollback() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
     let mut client = connect_ok(addr, "esuyo", None).await;
 
@@ -1123,7 +1124,7 @@ async fn transactions_via_client_commit_and_rollback_deviation() {
         .expect("count amd");
     assert_eq!(rows[0].get::<_, i64>(0), 1);
 
-    // Documented deviation: rollback does NOT undo the insert.
+    // Real rollback: the staged insert is discarded.
     let tx = client.transaction().await.expect("begin tx2");
     tx.execute(
         "INSERT INTO trades VALUES ('2026-12-11 16:00:00', 'INTC', 20.0, 3, true)",
@@ -1138,8 +1139,8 @@ async fn transactions_via_client_commit_and_rollback_deviation() {
         .expect("count intc");
     assert_eq!(
         rows[0].get::<_, i64>(0),
-        1,
-        "rollback is a documented no-op"
+        0,
+        "rollback must discard the staged insert"
     );
     handle.shutdown().await;
 }
