@@ -74,6 +74,15 @@ struct SavepointSnapshot {
     lens: Vec<(String, Date, Vec<usize>)>,
     rows: u64,
     bytes: u64,
+    /// Staged-notification count at capture time (hub side):
+    /// ROLLBACK TO truncates the block's staged `NOTIFY`s back to
+    /// this length, as in PostgreSQL.
+    notify_len: usize,
+    /// Staged LISTEN/UNLISTEN op count at capture time.
+    listen_len: usize,
+    /// Row-lock count at capture time: ROLLBACK TO releases locks
+    /// taken after the savepoint.
+    lock_count: usize,
 }
 
 /// Staged state of one session's open explicit transaction.
@@ -194,6 +203,8 @@ impl crate::Engine {
     pub(crate) fn explicit_tx_begin(&self, session_id: u64) {
         let mut map = self.explicit_txs_lock();
         map.entry(session_id).or_default();
+        drop(map);
+        self.notify_hub.tx_begin(session_id);
         self.explicit_tx_any_active.store(true, Ordering::Relaxed);
     }
 
@@ -484,11 +495,17 @@ impl crate::Engine {
                 ));
             }
         }
+        let notify_len = self.notify_hub.tx_len(session_id);
+        let listen_len = self.notify_hub.tx_listen_len(session_id);
+        let lock_count = self.row_locks.lock_count(session_id);
         st.savepoints.push(SavepointSnapshot {
             name,
             lens,
             rows: st.rows,
             bytes: st.bytes,
+            notify_len,
+            listen_len,
+            lock_count,
         });
         Ok(())
     }
@@ -564,9 +581,19 @@ impl crate::Engine {
         }
         st.rows = snap_rows;
         st.bytes = snap_bytes;
+        // Notifications staged and locks taken after the savepoint
+        // are discarded/released (PostgreSQL semantics).
+        let (notify_len, listen_len, lock_count) = {
+            let sp = &st.savepoints[pos];
+            (sp.notify_len, sp.listen_len, sp.lock_count)
+        };
         // Savepoints established after the target are destroyed;
         // the target itself survives (PostgreSQL semantics).
         st.savepoints.truncate(pos + 1);
+        drop(map);
+        self.notify_hub
+            .tx_truncate(session_id, notify_len, listen_len);
+        self.row_locks.release_after(session_id, lock_count);
         Ok(())
     }
 
@@ -578,11 +605,18 @@ impl crate::Engine {
     /// descriptions are returned so the wire layer can warn exactly
     /// what a ROLLBACK did not undo.
     pub(crate) fn explicit_tx_rollback(&self, session_id: u64) -> Vec<String> {
-        let mut map = self.explicit_txs_lock();
-        let removed = map.remove(&session_id);
-        if map.is_empty() {
-            self.explicit_tx_any_active.store(false, Ordering::Relaxed);
-        }
+        let removed = {
+            let mut map = self.explicit_txs_lock();
+            let removed = map.remove(&session_id);
+            if map.is_empty() {
+                self.explicit_tx_any_active.store(false, Ordering::Relaxed);
+            }
+            removed
+        };
+        // Staged NOTIFYs are dropped and row locks released: the
+        // block is over and nothing it staged was ever delivered.
+        self.notify_hub.tx_discard(session_id);
+        self.row_locks.release_all(session_id);
         removed.map_or_else(Vec::new, |st| st.non_tx_effects)
     }
 
@@ -686,12 +720,36 @@ impl crate::Engine {
         let Some(st) = st else {
             // COMMIT outside a block (the wire layer has already
             // noticed): a successful no-op, as in PostgreSQL.
+            self.notify_hub.tx_discard(session_id);
+            self.row_locks.release_all(session_id);
             return Ok(0);
         };
-        if st.rows == 0 {
-            return Ok(0);
+        // The block ends here whichever way the publish goes:
+        // staged NOTIFYs publish only on success (below), and row
+        // locks are released unconditionally.
+        let (notifications, listen_ops) = self.notify_hub.tx_take(session_id);
+        let result = if st.rows == 0 {
+            Ok(0)
+        } else {
+            self.explicit_tx_commit_tables(st.tables, cancel)
+        };
+        self.row_locks.release_all(session_id);
+        match result {
+            Ok(rows) => {
+                let pid = {
+                    let wire = crate::sql::sessions::current_pid();
+                    if wire != 0 {
+                        wire
+                    } else {
+                        session_id.min(i32::MAX as u64) as i32
+                    }
+                };
+                self.notify_hub.apply_listen_ops(session_id, &listen_ops);
+                self.publish_notifications(pid, &notifications);
+                Ok(rows)
+            }
+            Err(e) => Err(e),
         }
-        self.explicit_tx_commit_tables(st.tables, cancel)
     }
 
     /// Publish the session's staged rows NOW, keeping the block
@@ -732,6 +790,18 @@ impl crate::Engine {
                     sp.lens.clear();
                     sp.rows = 0;
                     sp.bytes = 0;
+                }
+                // Notifications staged so far (and locks already
+                // held) stay queued/held — the block is still open;
+                // a later ROLLBACK TO an older savepoint must not
+                // un-stage them, only discard what came after.
+                let notify_len = self.notify_hub.tx_len(session_id);
+                let listen_len = self.notify_hub.tx_listen_len(session_id);
+                let lock_count = self.row_locks.lock_count(session_id);
+                for sp in st.savepoints.iter_mut() {
+                    sp.notify_len = notify_len;
+                    sp.listen_len = listen_len;
+                    sp.lock_count = lock_count;
                 }
                 let mut map = self.explicit_txs_lock();
                 map.insert(session_id, st);

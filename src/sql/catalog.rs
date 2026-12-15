@@ -4558,6 +4558,14 @@ impl crate::Engine {
         if let Some(h) = &removed {
             h.publish_invalidated_live();
         }
+        // Secondary indexes die with their table (PostgreSQL
+        // semantics): definitions, persisted files and caches go.
+        // RENAME paths retarget definitions to the new name BEFORE
+        // their handle swap reaches this function, so a rename never
+        // trips this cleanup.
+        if removed.is_some() {
+            self.remove_indexes_for_table(name);
+        }
         removed
     }
 

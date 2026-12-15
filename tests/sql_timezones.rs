@@ -983,11 +983,17 @@ fn zone_abbreviations_aliases_and_whitespace() {
     // by design — see USER-GUIDE).
     let e = Engine::in_memory();
     for (sql, want) in [
-        // CET is fixed +01 even in July (IANA Europe/CET would be
-        // CEST +02 -> 10:00Z here).
+        // CET is also an IANA zone name (with DST rules), so the zone
+        // file wins over the +01 abbreviation: July is CEST (+02).
+        // Pure abbreviations with no zone file (EDT/BST/IST below)
+        // stay fixed offsets.
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'CET'",
-            "2024-07-15 11:00:00.000000+00",
+            "2024-07-15 10:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'CET'",
+            "2024-01-15 11:00:00.000000+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'EDT'",
@@ -1534,4 +1540,381 @@ fn n23_series_row_order_preserved() {
         vals,
         vec!["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
     );
+}
+
+/// T1 (round 3): embedded 2026f tables — LMT-era offsets and the
+/// post-2026 permanent-(-07) Vancouver rule.
+#[test]
+fn t1_embedded_tzdata_offsets() {
+    let e = Engine::in_memory();
+    for (sql, want) in [
+        (
+            "SELECT (TIMESTAMPTZ '1902-06-19 12:53:33+00' \
+             AT TIME ZONE 'Europe/Amsterdam')::text",
+            "1902-06-19 13:13:05.000000",
+        ),
+        (
+            "SELECT (TIMESTAMPTZ '1967-01-15 12:00:00+00' \
+             AT TIME ZONE 'Atlantic/Reykjavik')::text",
+            "1967-01-15 11:00:00.000000",
+        ),
+        (
+            "SELECT (TIMESTAMPTZ '1945-06-15 12:00:00+00' \
+             AT TIME ZONE 'Europe/Oslo')::text",
+            "1945-06-15 14:00:00.000000",
+        ),
+        (
+            "SELECT (TIMESTAMPTZ '2078-01-15 12:00:00+00' \
+             AT TIME ZONE 'America/Vancouver')::text",
+            "2078-01-15 05:00:00.000000",
+        ),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+    }
+}
+
+/// T2 (round 3): TIMESTAMPTZ PRIMARY KEY upsert in a non-UTC session
+/// finds the existing row when one side is offset-less.
+#[test]
+fn t2_timestamptz_pk_upsert_non_utc() {
+    let e = Engine::in_memory();
+    ok(
+        &e,
+        "CREATE TABLE pkny (tz TIMESTAMPTZ PRIMARY KEY, sym SYMBOL, px DOUBLE)",
+    );
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    ok(
+        &e,
+        "INSERT INTO pkny VALUES (TIMESTAMPTZ '2024-01-15 17:00:00+00', 'A', 1)",
+    );
+    ok(
+        &e,
+        "INSERT INTO pkny VALUES ('2024-01-15 12:00:00', 'B', 2) \
+         ON CONFLICT (tz) DO UPDATE SET px = pkny.px + EXCLUDED.px",
+    );
+    assert_eq!(one(&e, "SELECT count(*) FROM pkny"), "1");
+    assert_eq!(one(&e, "SELECT px::bigint FROM pkny"), "3");
+    // Reverse order on a fresh table also conflicts.
+    ok(&e, "DROP TABLE pkny");
+    ok(
+        &e,
+        "CREATE TABLE pkny (tz TIMESTAMPTZ PRIMARY KEY, sym SYMBOL, px DOUBLE)",
+    );
+    ok(
+        &e,
+        "INSERT INTO pkny VALUES ('2024-01-15 12:00:00', 'A', 1)",
+    );
+    ok(
+        &e,
+        "INSERT INTO pkny VALUES (TIMESTAMPTZ '2024-01-15 17:00:00+00', 'B', 2) \
+         ON CONFLICT (tz) DO UPDATE SET px = pkny.px + EXCLUDED.px",
+    );
+    assert_eq!(one(&e, "SELECT count(*) FROM pkny"), "1");
+    assert_eq!(one(&e, "SELECT px::bigint FROM pkny"), "3");
+    ok(&e, "SET TIME ZONE 'UTC'");
+}
+
+/// T5 (round 3): DATE +/- interval yields timestamp with the time
+/// part kept (not truncated DATE).
+#[test]
+fn t5_date_plus_interval_is_timestamp() {
+    let e = Engine::in_memory();
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (DATE '2024-03-09' + INTERVAL '1 day 12:00:00')::text"
+        ),
+        "2024-03-10 12:00:00.000000"
+    );
+    assert_eq!(
+        one(&e, "SELECT (DATE '2024-03-09' + INTERVAL '12 hours')::text"),
+        "2024-03-09 12:00:00.000000"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (DATE '2024-03-09' - INTERVAL '1 day 12:00:00')::text"
+        ),
+        "2024-03-07 12:00:00.000000"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (INTERVAL '1 day 12:00:00' + DATE '2024-03-09')::text"
+        ),
+        "2024-03-10 12:00:00.000000"
+    );
+    match ok(&e, "SELECT DATE '2024-03-09' + INTERVAL '12 hours'") {
+        QueryResult::Rows(rs) => assert_eq!(rs.column_types, vec![SqlType::Timestamp]),
+        other => panic!("unexpected {other:?}"),
+    }
+    // DATE + integer still stays DATE.
+    assert_eq!(
+        one(&e, "SELECT (DATE '2024-03-09' + 1)::text"),
+        "2024-03-10"
+    );
+}
+
+/// T6 (round 3): TIMETZ is refused, never silently degraded to TIME.
+#[test]
+fn t6_timetz_refused() {
+    let e = Engine::in_memory();
+    assert!(
+        e.execute("SELECT TIMETZ '06:30:15+05:30'").is_err(),
+        "TIMETZ literal must be refused"
+    );
+    assert!(
+        e.execute("CREATE TABLE ttz (tm TIMETZ, sym SYMBOL)")
+            .is_err(),
+        "TIMETZ column DDL must be refused"
+    );
+    assert!(
+        e.execute("SELECT '06:30:15+05:30'::timetz").is_err(),
+        "TIMETZ cast must be refused"
+    );
+}
+
+/// T7 (round 3): percentile_cont over temporal columns interpolates
+/// in the input type.
+#[test]
+fn t7_percentile_cont_temporal() {
+    let e = Engine::in_memory();
+    ok(
+        &e,
+        "CREATE TABLE med (tz TIMESTAMPTZ, ts TIMESTAMP, d DATE, px DOUBLE)",
+    );
+    ok(
+        &e,
+        "INSERT INTO med VALUES \
+         (TIMESTAMPTZ '2024-01-15 12:00:00+00', '2024-01-15 12:00:00', DATE '2024-01-15', 1), \
+         (TIMESTAMPTZ '2024-01-15 13:00:00+00', '2024-01-15 13:00:00', DATE '2024-01-16', 2), \
+         (TIMESTAMPTZ '2024-01-15 14:00:00+00', '2024-01-15 14:00:00', DATE '2024-01-17', 100)",
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY tz) FROM med"
+        ),
+        "2024-01-15 13:00:00.000000+00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY tz) FROM med"
+        ),
+        "2024-01-15 12:30:00.000000+00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY ts) FROM med"
+        ),
+        "2024-01-15 13:00:00.000000"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY d) FROM med"
+        ),
+        "2024-01-16 00:00:00.000000"
+    );
+    match ok(
+        &e,
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY tz) FROM med",
+    ) {
+        QueryResult::Rows(rs) => assert_eq!(rs.column_types, vec![SqlType::TimestampTz]),
+        other => panic!("unexpected {other:?}"),
+    }
+    // Numeric percentile_cont unchanged.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY px) FROM med"
+        ),
+        "2"
+    );
+}
+
+/// T10/T13 (round 3): sql_standard compact interval signs, HH:MM
+/// interval times, interval/interval ratio.
+#[test]
+fn t10_t13_interval_parsing_and_ratio() {
+    let e = Engine::in_memory();
+    assert_eq!(
+        one(&e, "SELECT (INTERVAL '1-2 -3 -04:05:06')::text"),
+        "1 year 2 mons -3 days -04:05:06"
+    );
+    assert_eq!(
+        one(&e, "SELECT (INTERVAL '1-2 3 -04:05:06')::text"),
+        "1 year 2 mons 3 days -04:05:06"
+    );
+    assert_eq!(
+        one(&e, "SELECT (INTERVAL '1-2 -3 04:05:06')::text"),
+        "1 year 2 mons -3 days 04:05:06"
+    );
+    assert_eq!(one(&e, "SELECT (INTERVAL '12:34')::text"), "12:34:00");
+    assert_eq!(
+        one(&e, "SELECT (INTERVAL '1 day 12:34')::text"),
+        "1 day 12:34:00"
+    );
+    assert_eq!(
+        one(&e, "SELECT (INTERVAL '1 day' / INTERVAL '1 hour') = 24"),
+        "t"
+    );
+    assert!(
+        e.execute("SELECT INTERVAL '1 day' / INTERVAL '0'").is_err(),
+        "interval/zero must error"
+    );
+}
+
+/// T3 (round 3): to_char renders timestamptz in the session zone,
+/// matches codes case-insensitively, supports TZ/OF/TZH/TZM,
+/// AM/PM, Day/Mon, Q/W/IW/IYYY/D/DDD/RM, FM and TH.
+#[test]
+fn t3_to_char_session_zone_and_codes() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMPTZ '2024-01-15 17:00:00+00', 'YYYY-MM-DD HH24:MI:SS')"
+        ),
+        "2024-01-15 12:00:00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMPTZ '2024-01-15 17:00:00+00', 'yyyy-mm-dd hh24:mi:ss tz')"
+        ),
+        "2024-01-15 12:00:00 est"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMPTZ '2024-01-15 17:00:00+00', 'TZ OF TZH TZM')"
+        ),
+        "EST -05:00 -05 00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMP '2024-01-15 17:00:00', 'Day Mon Q')"
+        ),
+        "Monday    Jan 1"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMP '2024-01-15 17:00:00', 'FMDay FMMonth')"
+        ),
+        "Monday January"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMP '2024-01-15 17:00:00', 'HH12:MI AM')"
+        ),
+        "05:00 PM"
+    );
+    assert_eq!(
+        one(&e, "SELECT to_char(TIMESTAMP '2024-01-15 05:00:00', 'am')"),
+        "am"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMP '2024-01-15 17:00:00', 'DDD D W IW IYYY')"
+        ),
+        "015 2 3 03 2024"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMP '2024-01-31 17:00:00', 'DDTH RM')"
+        ),
+        "31ST I"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMP '2024-01-15 17:00:00', 'FMDDD rm')"
+        ),
+        "15 i"
+    );
+    ok(&e, "SET TIME ZONE 'UTC'");
+}
+
+/// T4 (round 3): intervalstyle/datestyle validated at SET and
+/// intervalstyle changes `::text` rendering.
+#[test]
+fn t4_intervalstyle_and_datestyle() {
+    let e = Engine::in_memory();
+    assert!(
+        e.execute("SET intervalstyle = 'bogus'").is_err(),
+        "bogus intervalstyle must be rejected"
+    );
+    assert!(
+        e.execute("SET datestyle = 'bogus'").is_err(),
+        "bogus datestyle must be rejected"
+    );
+    ok(&e, "SET intervalstyle = 'iso_8601'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (INTERVAL '1 year 2 mons 3 days 04:05:06')::text"
+        ),
+        "P1Y2M3DT4H5M6S"
+    );
+    assert_eq!(one(&e, "SHOW intervalstyle"), "iso_8601");
+    ok(&e, "SET intervalstyle = 'sql_standard'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (INTERVAL '1 year 2 mons 3 days 04:05:06')::text"
+        ),
+        "1-2 3 4:05:06"
+    );
+    ok(&e, "SET intervalstyle = 'postgres_verbose'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (INTERVAL '1 year 2 mons 3 days 04:05:06')::text"
+        ),
+        "@ 1 year 2 mons 3 days 4 hours 5 mins 6 secs"
+    );
+    ok(&e, "SET datestyle = 'SQL'");
+    assert_eq!(one(&e, "SHOW datestyle"), "SQL, MDY");
+    // Restore defaults on this thread.
+    ok(&e, "SET intervalstyle = 'postgres'");
+    ok(&e, "SET datestyle = 'ISO, MDY'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (INTERVAL '1 year 2 mons 3 days 04:05:06')::text"
+        ),
+        "1 year 2 mons 3 days 04:05:06"
+    );
+}
+
+/// T9 (round 3): time_bucket/xbar day buckets on timestamptz follow
+/// the session zone, like date_trunc.
+#[test]
+fn t9_time_bucket_session_zone() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT time_bucket('1 day', TIMESTAMPTZ '2024-11-03 04:30:00+00')"
+        ),
+        "2024-11-03 00:00:00.000000-04"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('day', TIMESTAMPTZ '2024-11-03 04:30:00+00')"
+        ),
+        "2024-11-03 00:00:00.000000-04"
+    );
+    ok(&e, "SET TIME ZONE 'UTC'");
 }

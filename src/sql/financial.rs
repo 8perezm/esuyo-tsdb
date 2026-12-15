@@ -499,7 +499,11 @@ impl FinAggState {
                         Decimal::from_f64(p)
                     };
                     if n == 1 {
-                        return Ok(ord.at(0, dict));
+                        let v = ord.at(0, dict);
+                        return Ok(match v {
+                            Value::Date(ns) => Value::Timestamp(ns),
+                            other => other,
+                        });
                     }
                     let pos = frac.mul(&Decimal::from_i64(n as i64 - 1))?;
                     let lo_dec = pos.trunc(0);
@@ -514,16 +518,30 @@ impl FinAggState {
                     let interpolated = a.add(&weight.mul(&b.sub(&a)?)?)?;
                     Ok(Value::Numeric(interpolated))
                 } else {
+                    // Temporal/interval inputs interpolate in their own
+                    // type (review tz3/T7); date promotes to timestamp.
+                    let temporal = |v: &Value| -> Option<Value> { interp_temporal_single(v) };
                     if n == 1 {
-                        return Ok(float_value(as_f64(&ord.at(0, dict))?));
+                        let v = ord.at(0, dict);
+                        if let Some(t) = temporal(&v) {
+                            return Ok(t);
+                        }
+                        return Ok(float_value(as_f64(&v)?));
                     }
                     let pos = p * (n - 1) as f64;
                     let lo = pos.floor() as usize;
                     let frac = pos - lo as f64;
                     if lo + 1 >= n || frac == 0.0 {
-                        return Ok(float_value(as_f64(&ord.at(lo, dict))?));
+                        let v = ord.at(lo, dict);
+                        if let Some(t) = temporal(&v) {
+                            return Ok(t);
+                        }
+                        return Ok(float_value(as_f64(&v)?));
                     }
                     let (av, bv) = ord.pair(lo, dict);
+                    if let Some(t) = interp_temporal_pair(&av, &bv, frac) {
+                        return Ok(t);
+                    }
                     let a = as_f64(&av)?;
                     let b = as_f64(&bv)?;
                     Ok(float_value(a + frac * (b - a)))
@@ -531,6 +549,38 @@ impl FinAggState {
             }
         }
     }
+}
+
+fn interp_ns(a: i64, b: i64, frac: f64) -> i64 {
+    let delta = (b as i128) - (a as i128);
+    let v = (a as i128) + (frac * delta as f64).round() as i128;
+    v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+fn interp_temporal_single(v: &Value) -> Option<Value> {
+    Some(match v {
+        Value::Date(ns) => Value::Timestamp(*ns),
+        Value::Timestamp(_) | Value::TimestampTz(_) | Value::Time(_) | Value::Interval(_) => {
+            v.clone()
+        }
+        _ => return None,
+    })
+}
+
+fn interp_temporal_pair(a: &Value, b: &Value, frac: f64) -> Option<Value> {
+    let li = |x: i64, y: i64| interp_ns(x, y, frac);
+    Some(match (a, b) {
+        (Value::Timestamp(x), Value::Timestamp(y)) => Value::Timestamp(li(*x, *y)),
+        (Value::TimestampTz(x), Value::TimestampTz(y)) => Value::TimestampTz(li(*x, *y)),
+        (Value::Date(x), Value::Date(y)) => Value::Timestamp(li(*x, *y)),
+        (Value::Time(x), Value::Time(y)) => Value::Time(li(*x, *y)),
+        (Value::Interval(x), Value::Interval(y)) => Value::Interval(crate::sql::tz::PgInterval {
+            months: ((x.months as f64) + frac * ((y.months - x.months) as f64)).round() as i64,
+            days: ((x.days as f64) + frac * ((y.days - x.days) as f64)).round() as i64,
+            ns: li(x.ns, y.ns),
+        }),
+        _ => return None,
+    })
 }
 
 fn float_value(f: f64) -> Value {

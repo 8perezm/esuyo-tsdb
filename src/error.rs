@@ -264,6 +264,24 @@ pub enum Error {
     /// PostgreSQL as SQLSTATE `3B001` (invalid_savepoint_specification).
     #[error("savepoint {0:?} does not exist")]
     InvalidSavepoint(String),
+
+    /// A `NOTIFY`/`pg_notify` payload exceeded PostgreSQL's 8000-byte
+    /// limit (`payload string too long`). Surfaced over PostgreSQL
+    /// as SQLSTATE `54000` (program_limit_exceeded), as in PostgreSQL.
+    #[error("payload string too long")]
+    PayloadTooLong,
+
+    /// A row/table lock requested with `NOWAIT` (or a bounded wait)
+    /// could not be obtained because another transaction holds a
+    /// conflicting lock. Surfaced over PostgreSQL as SQLSTATE
+    /// `55P03` (lock_not_available), as in PostgreSQL.
+    #[error("could not obtain lock: {0}")]
+    LockNotAvailable(String),
+
+    /// A lock wait would close a deadlock cycle. Surfaced over
+    /// PostgreSQL as SQLSTATE `40P01` (deadlock_detected).
+    #[error("deadlock detected: {0}")]
+    DeadlockDetected(String),
 }
 
 /// Convenience alias used throughout the crate.
