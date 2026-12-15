@@ -84,7 +84,9 @@ pub const ALTER_FAULT_MID_RENAME: u32 = 6;
 #[allow(dead_code)] // read only under cfg(test)/fault-inject
 static ALTER_FAULT_POINT: AtomicU32 = AtomicU32::new(0);
 
-/// Arm a one-shot fault at ALTER checkpoint `point` (0 = disarmed).
+/// Arm a fault at ALTER checkpoint `point` (0 = disarmed). The fault is
+/// sticky: it fires at every matching checkpoint until explicitly
+/// disarmed with `set_alter_fault(0)`.
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn set_alter_fault(point: u32) {
     ALTER_FAULT_POINT.store(point, Ordering::SeqCst);
@@ -100,8 +102,12 @@ pub fn alter_fault_armed() -> bool {
 fn fault_checkpoint(point: u32) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     {
+        // Deliberately sticky (no store(0) here): a one-shot fault could be
+        // consumed by a background ALTER of a concurrent test before the
+        // test that armed it reached its own checkpoint, so that ALTER
+        // unexpectedly succeeded. Keeping the fault armed until the test
+        // disarms it means the intended ALTER always sees the fault too.
         if ALTER_FAULT_POINT.load(Ordering::SeqCst) == point {
-            ALTER_FAULT_POINT.store(0, Ordering::SeqCst);
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::StorageFull,
                 format!("injected ALTER fault at checkpoint {point}"),

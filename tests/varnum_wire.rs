@@ -17,8 +17,11 @@ use esuyo_tsdb::{set_tx_fault, Engine, TX_FAULT_MID_MERGE_COLUMN};
 
 const WIDE: &str = "1234567890123456789012345678901234567890.01";
 
-/// `set_tx_fault` is a process-global one-shot; the two abort tests
-/// must not run concurrently or one consumes the other's fault.
+/// `set_tx_fault` is a process-global one-shot. The fault checkpoints
+/// sit on the common COPY commit path, so *any* COPY in this test binary
+/// can consume a fault armed by an abort test (and fail itself). Every
+/// test that performs a COPY must therefore hold this lock, not just
+/// the tests that arm the fault.
 static FAULT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn start_server(
@@ -164,6 +167,7 @@ impl RawConn {
 /// both directions, including chunked input.
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_var_pair_round_trip() {
+    let _g = FAULT_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (addr, server, _engine) = start_server(dir.path(), 16).await;
     let client = connect(addr).await;
@@ -246,6 +250,7 @@ async fn copy_var_pair_rollback() {
 /// a derived-table wrapper) for a var column, including wide/NULL.
 #[tokio::test(flavor = "multi_thread")]
 async fn streamed_select_var_pair_matches_materialized() {
+    let _g = FAULT_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (addr, server, engine) = start_server(dir.path(), 100_000).await;
     for i in 0..64 {

@@ -178,10 +178,15 @@ impl Stream for SubscriptionBody {
 
 impl Drop for SubscriptionBody {
     fn drop(&mut self) {
-        // Disarming releases the cancel watcher and (by dropping the
-        // receiver) lets the producer observe `Closed` and free its
-        // permit. No server-side subscription state is left behind.
+        // The producer is parked in a `tokio::select!` when idle: it
+        // never writes to the channel, so dropping the receiver alone
+        // cannot wake it and its process-global producer permit (and
+        // subscriber registration) leak until some later commit wakes
+        // it. Cancel the statement token first so the producer observes
+        // the cancellation at its next tick (<= WAKE_TICK) and frees
+        // both, then disarm cancel routing for this statement.
         if let Some(arming) = self.arming.take() {
+            arming.token.cancel();
             arming.abort();
         }
     }
