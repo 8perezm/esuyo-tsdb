@@ -3621,6 +3621,8 @@ fn is_volatile_function(name: &str) -> bool {
             | "uuid"
             | "pg_backend_pid"
             | "pg_sleep"
+            | "pg_cancel_backend"
+            | "pg_terminate_backend"
     )
 }
 
@@ -12033,6 +12035,10 @@ impl<'a> ExprPlanner<'a> {
             "pg_backend_pid" => {
                 arity((0, 0))?;
                 SqlType::Long
+            }
+            "pg_cancel_backend" | "pg_terminate_backend" => {
+                arity((1, 1))?;
+                SqlType::Bool
             }
             "current_user" | "session_user" | "user" => {
                 arity((0, 1))?;

@@ -60,6 +60,11 @@ use super::value::{
 /// Rows per parallel chunk task.
 const CHUNK_ROWS: usize = 262_144;
 
+/// Largest `(OFFSET + LIMIT)` that takes the bounded top-K path. Beyond
+/// this the candidate set is no longer meaningfully smaller than the
+/// full result, so the ordinary stable-sort path is used instead.
+const TOPK_K_CAP: usize = 65_536;
+
 /// Streaming typed arithmetic over aggregate arguments (`SUM(a*b)` and
 /// friends). Kept in a child module so its kernels can reuse the private
 /// accumulator helpers here without growing this file.
@@ -13667,6 +13672,141 @@ fn trim_selection_topk(
     }
 }
 
+/// `GROUP BY <designated ts> ORDER BY <same key> LIMIT n` with no WHERE:
+/// when storage is sorted on the group key, only the first
+/// `k = OFFSET + LIMIT` distinct groups can appear in the answer. The
+/// scan can be trimmed to the rows containing those groups, so a
+/// ten-million-group aggregate never has to build and sort all groups.
+/// Returns `(desc, k)`.
+fn group_topk_shape(plan: &SelectPlan, designated: Option<usize>) -> Option<(bool, usize)> {
+    if !plan.is_aggregate
+        || plan.distinct
+        || plan.where_expr.is_some()
+        || plan.having.is_some()
+        || plan.group_by.len() != 1
+        || plan.order_by.len() != 1
+    {
+        return None;
+    }
+    let limit = plan.limit?;
+    if limit == 0 {
+        return None;
+    }
+    let k = plan.offset.saturating_add(limit);
+    if k > TOPK_K_CAP {
+        return None;
+    }
+    let ti = designated?;
+    let on_ts = |e: &Expr| matches!(e, Expr::Column { idx, .. } if *idx == ti);
+    if !on_ts(&plan.group_by[0]) || !on_ts(&plan.order_by[0].expr) {
+        return None;
+    }
+    Some((plan.order_by[0].desc, k))
+}
+
+/// Row range holding the first `k` distinct non-NULL key values in sort
+/// order from a sorted key slice, extended over the boundary key's whole
+/// run so every kept group is complete. `None` when the key is not a
+/// plain Timestamp/Long slice, the storage is unsorted, or a NULL key is
+/// met inside the scanned prefix (NULL placement could change the
+/// result). With fewer than `k` distinct keys the whole range is kept.
+fn group_topk_range(
+    source: &PartitionSource<'_>,
+    schema: &[ColumnDef],
+    ti: usize,
+    desc: bool,
+    k: usize,
+    full: std::ops::Range<usize>,
+    sorted: bool,
+) -> Option<std::ops::Range<usize>> {
+    if !sorted || full.is_empty() {
+        return None;
+    }
+    let slice = source.column_slice(schema, ti).ok()?;
+    let key: &[i64] = match slice {
+        ColumnSlice::Timestamp(v) | ColumnSlice::Long(v) => v,
+        _ => return None,
+    };
+    let null = i64::MIN; // TIMESTAMP_NULL == LONG_NULL == i64::MIN
+                         // Sorted storage places NULLs (the i64::MIN sentinel) at the front of
+                         // the ascending range. Their placement in DESC (nulls-first by
+                         // default) would put them ahead of the largest keys, which a suffix
+                         // scan cannot express, so decline the whole trim in that case.
+    if key.get(full.start).copied() == Some(null) {
+        return None;
+    }
+    let mut seen: HashSet<i64> = HashSet::with_capacity(k.min(1024));
+    let mut idx = if desc { full.end } else { full.start };
+    let stop_at = if desc { full.start } else { full.end };
+    let mut boundary = None;
+    while idx != stop_at {
+        if desc {
+            idx -= 1;
+        }
+        let v = *key.get(idx)?;
+        if v == null {
+            return None;
+        }
+        if seen.insert(v) && seen.len() == k {
+            boundary = Some((idx, v));
+            break;
+        }
+        if !desc {
+            idx += 1;
+        }
+    }
+    let Some((pos, value)) = boundary else {
+        return Some(full);
+    };
+    if desc {
+        let mut start = pos;
+        while start > full.start && key[start - 1] == value {
+            start -= 1;
+        }
+        Some(start..full.end)
+    } else {
+        let mut end = pos + 1;
+        while end < full.end && key[end] == value {
+            end += 1;
+        }
+        Some(full.start..end)
+    }
+}
+
+/// Apply [`group_topk_range`] to one source selection. Only sorted
+/// `Range`/`Ranges` selections are trimmed; `Positions` (index-driven)
+/// is left whole.
+#[allow(clippy::too_many_arguments)]
+fn trim_group_selection(
+    handle: &TableHandle,
+    date: Date,
+    schema: &[ColumnDef],
+    source: &PartitionSource<'_>,
+    sel: SourceSelection,
+    ti: usize,
+    desc: bool,
+    k: usize,
+) -> SourceSelection {
+    let sorted = source_ts_sorted(handle, date, schema, source, Some(ti));
+    match sel {
+        SourceSelection::Range(r) => {
+            match group_topk_range(source, schema, ti, desc, k, r.clone(), sorted) {
+                Some(t) => SourceSelection::Range(t),
+                None => SourceSelection::Range(r),
+            }
+        }
+        SourceSelection::Ranges(ranges) => SourceSelection::Ranges(
+            ranges
+                .into_iter()
+                .map(|r| {
+                    group_topk_range(source, schema, ti, desc, k, r.clone(), sorted).unwrap_or(r)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// Whether `conjunct` is a designated-ts bound comparison (or a
 /// fully-constant `BETWEEN`) of exactly the forms
 /// [`prune_from_where`] folds into the inclusive
@@ -21592,6 +21732,153 @@ fn finalize_direct_chunks(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Bounded partial selection for ORDER BY ... LIMIT
+// ---------------------------------------------------------------------------
+
+/// Offer `item` to a bounded max-heap of at most `k` elements. `greater(a, b)`
+/// is true when `a` sorts *after* `b` under the query's full ordering
+/// (key cascade with physical-order tie-break). The heap root is therefore
+/// the worst element currently kept; a later item displaces it only when it
+/// is strictly better. Because rows are offered in physical order and the
+/// tie-break is the physical index, equal-key rows never displace earlier
+/// equal-key rows — this is exactly the stability of the full sort path.
+fn topk_offer<T>(heap: &mut Vec<T>, k: usize, item: T, greater: impl Fn(&T, &T) -> bool) {
+    if heap.len() < k {
+        heap.push(item);
+        let mut i = heap.len() - 1;
+        while i > 0 {
+            let p = (i - 1) / 2;
+            if greater(&heap[i], &heap[p]) {
+                heap.swap(i, p);
+                i = p;
+            } else {
+                break;
+            }
+        }
+        return;
+    }
+    if heap.is_empty() || !greater(&item, &heap[0]) {
+        // `item` is better than the current worst (or the heap is empty):
+        // evict the worst. Equal keys compare worse for the later row, so
+        // they are rejected here and the earlier row survives.
+        heap[0] = item;
+        let mut i = 0usize;
+        loop {
+            let l = 2 * i + 1;
+            let r = 2 * i + 2;
+            let mut worst = i;
+            if l < heap.len() && greater(&heap[l], &heap[worst]) {
+                worst = l;
+            }
+            if r < heap.len() && greater(&heap[r], &heap[worst]) {
+                worst = r;
+            }
+            if worst == i {
+                break;
+            }
+            heap.swap(i, worst);
+            i = worst;
+        }
+    }
+}
+
+/// Compare two `DirectKey` cells under one ORDER BY item, mirroring the
+/// mixed-column comparison in [`finalize_direct_chunks`] (symbols resolve
+/// to borrowed text, so rank-based and text-based comparison agree).
+fn cmp_direct_key(
+    a: &DirectKey,
+    b: &DirectKey,
+    item: &OrderItem,
+    dict: &SymSnapshot,
+) -> std::cmp::Ordering {
+    match (a, b) {
+        (DirectKey::Val(va), DirectKey::Val(vb)) => compare_key(va, vb, item, dict),
+        (DirectKey::Sym(ia), DirectKey::Sym(ib)) => cmp_ordered_opt(
+            ia.and_then(|i| dict.get_str(i)),
+            ib.and_then(|i| dict.get_str(i)),
+            item,
+        ),
+        (DirectKey::Sym(ia), DirectKey::Val(vb)) => {
+            let va = ia
+                .and_then(|i| dict.get_str(i))
+                .map_or(Value::Null, |s| Value::Text(s.to_string()));
+            compare_key(&va, vb, item, dict)
+        }
+        (DirectKey::Val(va), DirectKey::Sym(ib)) => {
+            let vb = ib
+                .and_then(|i| dict.get_str(i))
+                .map_or(Value::Null, |s| Value::Text(s.to_string()));
+            compare_key(va, &vb, item, dict)
+        }
+    }
+}
+
+/// `(OFFSET + LIMIT)` for a plain row query with a bounded top-K shape.
+/// DISTINCT, window and join plans never reach this path (they use the
+/// Entry/materialised-relation executors), so they keep the generic sort.
+fn direct_topk_k(plan: &SelectPlan) -> Option<usize> {
+    if plan.is_aggregate || plan.distinct || plan.order_by.is_empty() {
+        return None;
+    }
+    let limit = plan.limit?;
+    if limit == 0 {
+        return None;
+    }
+    let k = plan.offset.saturating_add(limit);
+    (k <= TOPK_K_CAP).then_some(k)
+}
+
+/// Reduce one direct chunk to its local top-`k` rows before materialising
+/// the chunk result. Every chunk is processed in physical order and the
+/// kept rows are re-sorted by (key cascade, physical index), so the later
+/// global stable sort sees exactly the same relative order as it would
+/// have seen on the full chunk. Local top-`k` is a superset of global
+/// top-`k`, so the merge cannot miss an answer row.
+fn reduce_direct_chunk_topk(
+    plan: &SelectPlan,
+    chunk: DirectChunk,
+    dict: &SymSnapshot,
+    k: usize,
+) -> Result<DirectChunk> {
+    if chunk.kept <= k || k == 0 {
+        return Ok(chunk);
+    }
+    let nk = plan.order_by.len();
+    let cmp = |a: u32, b: u32| -> std::cmp::Ordering {
+        for (idx, item) in plan.order_by.iter().enumerate() {
+            let ord = cmp_direct_key(
+                &chunk.keys[a as usize * nk + idx],
+                &chunk.keys[b as usize * nk + idx],
+                item,
+                dict,
+            );
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.cmp(&b)
+    };
+    let mut heap: Vec<u32> = Vec::with_capacity(k);
+    for row in 0..chunk.kept as u32 {
+        topk_offer(&mut heap, k, row, |a, b| {
+            cmp(*a, *b) == std::cmp::Ordering::Greater
+        });
+    }
+    heap.sort_by(|&a, &b| cmp(a, b));
+    let mut keys = Vec::with_capacity(heap.len() * nk);
+    for &row in &heap {
+        keys.extend_from_slice(&chunk.keys[row as usize * nk..row as usize * nk + nk]);
+    }
+    let types = plan.output_types();
+    let cols = gather_result_columns(&chunk.cols, &heap, &types)?;
+    Ok(DirectChunk {
+        cols,
+        keys,
+        kept: heap.len(),
+    })
+}
+
 fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
     let dict = chunk.dict;
     let mask = where_mask(plan.where_expr.as_ref(), chunk)?;
@@ -21807,6 +22094,34 @@ pub fn execute_select<'a>(
                         }
                     }
                 }
+                // GROUP BY <sorted key> ORDER BY <same key> LIMIT n:
+                // trim each partition to the rows holding the first k
+                // distinct groups (boundary group extended to its full
+                // run), so a 10M-group query never builds 10M groups.
+                let group_topk = if engine.use_attributes() {
+                    group_topk_shape(plan, handle.designated_ts_index())
+                } else {
+                    None
+                };
+                if let Some((desc, k)) = group_topk {
+                    if let Some(ti) = handle.designated_ts_index() {
+                        for (sel, (source, date)) in
+                            sels.iter_mut().zip(sources.iter().zip(src_dates.iter()))
+                        {
+                            let taken = std::mem::replace(sel, SourceSelection::Range(0..0));
+                            *sel = trim_group_selection(
+                                &handle,
+                                *date,
+                                &plan.schema,
+                                source,
+                                taken,
+                                ti,
+                                desc,
+                                k,
+                            );
+                        }
+                    }
+                }
                 // Read-your-own-writes overlay: this session's staged
                 // rows ride as extra full-range Mem sources (never
                 // attribute-selected — the indexes describe committed
@@ -21922,6 +22237,33 @@ pub fn execute_select<'a>(
                         }
                     }
                 }
+                // GROUP BY <sorted key> ORDER BY <same key> LIMIT n:
+                // same per-partition prefix/suffix trim as the row path.
+                let group_topk = if engine.use_attributes() {
+                    group_topk_shape(plan, handle.designated_ts_index())
+                } else {
+                    None
+                };
+                if let Some((desc, k)) = group_topk {
+                    if let Some(ti) = handle.designated_ts_index() {
+                        for (sel, (source, date)) in sels
+                            .iter_mut()
+                            .zip(sources.iter().zip(scanned_dates.iter()))
+                        {
+                            let taken = std::mem::replace(sel, SourceSelection::Range(0..0));
+                            *sel = trim_group_selection(
+                                &handle,
+                                *date,
+                                &plan.schema,
+                                source,
+                                taken,
+                                ti,
+                                desc,
+                                k,
+                            );
+                        }
+                    }
+                }
                 // Tombstones inside a selection no longer decline
                 // it (design section 19): Range/Ranges tasks carry
                 // the partition's deleted state with the correct
@@ -21941,7 +22283,9 @@ pub fn execute_select<'a>(
                     .zip(sel_masks.iter_mut())
                     .zip(sources.iter())
                 {
-                    if topk.is_some() && selection_intersects_deleted(source, sel) {
+                    if (topk.is_some() || group_topk.is_some())
+                        && selection_intersects_deleted(source, sel)
+                    {
                         *sel = SourceSelection::Range(0..source.row_count());
                         for m in mask.iter_mut() {
                             *m = false;
@@ -22149,6 +22493,15 @@ fn run_select<'a>(
     // Direct column-wise row output (Phase 7c Q11) for plain row
     // queries; DISTINCT keeps the Entry path (dedup needs rows).
     let direct_rows = !plan.is_aggregate && !plan.distinct;
+    // ORDER BY ... LIMIT with a bounded candidate set: reduce each chunk
+    // to its local top-K before retaining it, so `outputs` holds O(chunks*K)
+    // rows rather than the whole scanned table. The global stable sort in
+    // `finalize_direct_chunks` then runs on the small merged candidate set.
+    let topk_k = if direct_rows {
+        direct_topk_k(plan)
+    } else {
+        None
+    };
 
     // Bound memory before we allocate: a plain row query retains
     // roughly one row per selected source row, and we know that count
@@ -22166,9 +22519,15 @@ fn run_select<'a>(
         // 32 bytes per projected/order cell matches the observed peak
         // (~100 bytes/row for a two-column, two-key ORDER BY) closely
         // enough to reject before the real allocation fills memory.
-        let bytes = (total_effective as u64)
-            .saturating_mul(width)
-            .saturating_mul(32);
+        // With a bounded top-K reduction the retained set is at most one
+        // candidate set per chunk, not one entry per scanned row.
+        let charge_rows = match topk_k {
+            Some(k) => (tasks.len() as u64)
+                .saturating_mul(k as u64)
+                .min(total_effective as u64),
+            None => total_effective as u64,
+        };
+        let bytes = charge_rows.saturating_mul(width).saturating_mul(32);
         crate::sql::mem_budget::charge(bytes)?;
     }
     // Rayon workers don't inherit the engine thread's thread-local
@@ -22191,7 +22550,12 @@ fn run_select<'a>(
                         AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk)?),
                     })
                 } else if direct_rows {
-                    Ok(TaskOutput::Direct(run_row_chunk_direct(plan, &chunk)?))
+                    let chunk = run_row_chunk_direct(plan, &chunk)?;
+                    let chunk = match topk_k {
+                        Some(k) => reduce_direct_chunk_topk(plan, chunk, dict_ref, k)?,
+                        None => chunk,
+                    };
+                    Ok(TaskOutput::Direct(chunk))
                 } else {
                     Ok(TaskOutput::Rows(run_row_chunk(plan, &chunk)?))
                 }
@@ -22239,7 +22603,12 @@ fn run_select<'a>(
                         AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk)?),
                     })
                 } else if direct_rows {
-                    Ok(TaskOutput::Direct(run_row_chunk_direct(plan, &chunk)?))
+                    let chunk = run_row_chunk_direct(plan, &chunk)?;
+                    let chunk = match topk_k {
+                        Some(k) => reduce_direct_chunk_topk(plan, chunk, dict_ref, k)?,
+                        None => chunk,
+                    };
+                    Ok(TaskOutput::Direct(chunk))
                 } else {
                     Ok(TaskOutput::Rows(run_row_chunk(plan, &chunk)?))
                 }
