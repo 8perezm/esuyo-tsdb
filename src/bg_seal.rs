@@ -232,8 +232,19 @@ pub fn register_repl_state(root: PathBuf, state: &Arc<crate::repl::state::ReplSt
 /// state and skip this.
 pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
     if let Some((engine_root, repl)) = repl_state_for_part_root(part_root) {
-        let _ = crate::repl::apply::sync_filesystem(&engine_root);
-        let _ = repl.mark_synced();
+        // Sample the applied sequence BEFORE the sync: this runs on the
+        // background worker without the repl write lock, so appends to
+        // other partitions keep applying while the sync runs and are not
+        // certified by it. And certify nothing if the sync failed.
+        let upto = repl.applied_seq_now();
+        match crate::repl::apply::sync_filesystem(&engine_root) {
+            Ok(()) => {
+                let _ = repl.mark_synced_to(upto);
+            }
+            Err(e) => eprintln!(
+                "esuyo: post-vacuum checkpoint sync failed ({e}); watermark not advanced"
+            ),
+        }
     }
 }
 
