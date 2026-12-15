@@ -46,7 +46,7 @@ except Exception as e:
 cur.execute("SELECT count(*) FROM pipe_t WHERE sym='PIPE'")
 ck("pipeline prefix committed only (6)", cur.fetchone()[0] == 6, "")
 
-# explicit transaction: commit persists, rollback is a documented no-op
+# explicit transaction: commit persists, rollback discards
 conn.autocommit = False
 cur.execute("INSERT INTO pipe_t VALUES ('2026-12-11 12:00:00','TX',1.0,1)")
 conn.commit()
@@ -57,7 +57,7 @@ conn.autocommit = True
 cur.execute("SELECT count(*) FROM pipe_t WHERE sym='TX'")
 ck("tx commit persists", cur.fetchone()[0] == 1)
 cur.execute("SELECT count(*) FROM pipe_t WHERE sym='TX2'")
-ck("tx rollback deviation remains", cur.fetchone()[0] == 1)
+ck("tx rollback discards the write", cur.fetchone()[0] == 0)
 
 # failed tx: error inside tx then query -> 25P02 until rollback
 conn.autocommit = False

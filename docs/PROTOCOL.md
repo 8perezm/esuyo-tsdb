@@ -387,13 +387,27 @@ the fixture set.
   `INSERT ... RETURNING` and `DELETE ... RETURNING` are both supported
   (column lists, `*`, expressions and aliases) over the simple and
   extended protocols, each keeping its DML command tag.
-- **Transactions are fake (autocommit underneath)**: writes apply
-  immediately; `ROLLBACK` does not undo them (a WARNING notice is sent
-  when rolling back after a write in the transaction, and the
-  ReadyForQuery status bytes `I`/`T`/`E` are tracked honestly,
-  including `25P02` rejection inside a failed transaction until
-  ROLLBACK). Client-side `commit()` therefore behaves correctly; only
-  rollback/undo is a no-op. Verified with both psycopg and pgjdbc.
+- **Explicit transactions are real for `INSERT`/`COPY FROM`/
+  `INSERT … SELECT`** (docs/design/TRANSACTIONS.md): inside
+  `BEGIN`, writes stage in the session buffer (several tables per
+  block), invisible to others — visible to the owning session's own
+  reads — until `COMMIT` publishes them all-or-nothing through the
+  COPY transaction records (one `Batch` decision in WAL modes, a
+  journal-group decision standalone; no new log kinds);
+  `ROLLBACK`/disconnect/crash discard them. `SAVEPOINT` /
+  `RELEASE` / `ROLLBACK TO` operate on the buffer correctly
+  (`3B001` for unknown names); a statement error puts the block in
+  the aborted state (`25P02` until rollback, cleared by
+  `ROLLBACK TO`), and `COMMIT` of a failed block discards the whole
+  buffer and answers with the `ROLLBACK` tag. `UPDATE`/`DELETE`/DDL
+  inside a block run immediately after publishing staged rows first
+  (statement order preserved), each with a `WARNING` (SQLSTATE
+  `01000`) that it is not covered by the transaction; `ROLLBACK`
+  and failed `COMMIT` repeat a warning listing what remains
+  applied. `COPY TO`/`SUBSCRIBE` by the owning session while rows
+  are staged is refused `0A000`. Staged bytes are bounded by the
+  query memory limit (`53200`). Autocommit statements take the
+  unchanged fast path.
 - **Microsecond timestamps**: engine nanoseconds are truncated toward
   −∞ to µs on the wire (text always shows six fractional digits;
   binary is µs since 2000-01-01).

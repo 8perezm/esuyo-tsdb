@@ -571,6 +571,7 @@ async fn rogue_leader_without_secret_is_refused() {
                                     ColumnDef::new("px", ColumnType::Float).expect("c3"),
                                 ],
                                 cluster_by: None,
+                                primary_key: Vec::new(),
                             },
                         ),
                         LogRecord::new(

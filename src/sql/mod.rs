@@ -28,9 +28,11 @@ pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub mod catalog_meta;
 pub(crate) mod exec;
+pub(crate) mod explicit_tx;
 pub(crate) mod expr;
 pub(crate) mod ext_agg;
 pub(crate) mod financial;
+pub(crate) mod keyed;
 pub(crate) mod mem_budget;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
@@ -48,18 +50,54 @@ pub(crate) mod tx;
 pub mod value;
 
 pub use cancel::CancelToken;
+
+// ---------------------------------------------------------------------------
+// Internal-scan Raft read-gate bypass
+// ---------------------------------------------------------------------------
+//
+// PRIMARY KEY index rebuilds scan local applied state from inside
+// Raft state-machine apply (post-publish). Routing that scan
+// through the linearizable-leader-read gate would deadlock: the
+// gate's ReadIndex confirmation waits for the SM to apply up to
+// the read index, but the SM is blocked in the scan. Internal
+// rebuild scans therefore run with the gate skipped (thread-local
+// counter); linearizability is irrelevant — the scan reads this
+// node's applied tree by design. Client SELECTs always take the
+// gate.
+
+thread_local! {
+    static RAFT_READ_GATE_SKIP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the Raft leader-read gate skipped for SELECTs
+/// executed on this thread (see module comment above).
+pub(crate) fn with_raft_read_gate_skipped<R>(f: impl FnOnce() -> R) -> R {
+    RAFT_READ_GATE_SKIP.with(|c| c.set(c.get() + 1));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    RAFT_READ_GATE_SKIP.with(|c| c.set(c.get().saturating_sub(1)));
+    match out {
+        Ok(v) => v,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+pub(crate) fn raft_read_gate_skip_active() -> bool {
+    RAFT_READ_GATE_SKIP.with(|c| c.get() > 0)
+}
 #[cfg(any(test, feature = "fault-inject"))]
 pub use catalog::{arm_snapshot_pause_for, release_snapshot_pause, snapshot_pause_reached};
 pub use catalog::{SymSnapshot, TableHandle};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use exec::{
-    arm_delete_pause_for, arm_update_pause_for, delete_fault_checkpoint_disarm,
-    delete_pause_reached, release_delete_pause, release_update_pause, set_delete_fault,
-    set_update_fault, update_fault_checkpoint_disarm, update_pause_reached,
+    arm_delete_pause_for, arm_update_pause_for, batch_fault_checkpoint_disarm,
+    delete_fault_checkpoint_disarm, delete_pause_reached, release_delete_pause,
+    release_update_pause, set_batch_fault, set_delete_fault, set_update_fault,
+    update_fault_checkpoint_disarm, update_pause_reached,
 };
 pub use exec::{
-    DELETE_FAULT_AFTER_FLIPS, DELETE_FAULT_AFTER_JOURNAL, DELETE_FAULT_AFTER_LOG,
-    DELETE_FAULT_AFTER_PUBLISH, DELETE_FAULT_AFTER_STAGING, DELETE_FAULT_BEFORE_APPLY_PUBLISH,
+    BATCH_FAULT_AFTER_LOG, BATCH_FAULT_BEFORE_LOG, DELETE_FAULT_AFTER_FLIPS,
+    DELETE_FAULT_AFTER_JOURNAL, DELETE_FAULT_AFTER_LOG, DELETE_FAULT_AFTER_PUBLISH,
+    DELETE_FAULT_AFTER_STAGING, DELETE_FAULT_BEFORE_APPLY_PUBLISH,
     DELETE_FAULT_BEFORE_JOURNAL_FSYNC, DELETE_FAULT_BEFORE_LOG, DELETE_FAULT_BETWEEN_FLIPS,
     UPDATE_FAULT_AFTER_FLIPS, UPDATE_FAULT_AFTER_JOURNAL, UPDATE_FAULT_AFTER_LOG,
     UPDATE_FAULT_AFTER_PUBLISH, UPDATE_FAULT_AFTER_STAGING, UPDATE_FAULT_BEFORE_APPLY_PUBLISH,
@@ -180,6 +218,11 @@ impl Default for EngineOptions {
 /// `Engine` is `Send + Sync` and may be shared across threads.
 pub struct Engine {
     catalog: RwLock<BTreeMap<String, Arc<TableHandle>>>,
+    /// Named views (`CREATE VIEW`): normalized name -> defining query
+    /// SQL text. Expanded at plan time (`plan::plan_table_factor`);
+    /// persisted to `<root>/.views/<name>.sql` on disk engines and
+    /// replicated via WAL kinds 27/28 (`repl::record`).
+    views: RwLock<BTreeMap<String, String>>,
     backend: Backend,
     options: EngineOptions,
     /// Serializes leader log+apply per statement (and follower apply).
@@ -218,6 +261,15 @@ pub struct Engine {
     /// before rows are materialised and committed via `SeqAlloc` WAL
     /// records. Shared with WAL apply/replay for max-set convergence.
     pub(crate) sequences: Arc<sequences::SequenceAllocator>,
+    /// Open explicit transaction blocks keyed by pgwire session id
+    /// (design `TRANSACTIONS.md`): rows staged in memory, invisible
+    /// to every other session until `explicit_tx_commit` publishes
+    /// them through the atomic-COPY substrate. Empty — and the
+    /// atomic below false — whenever no session is inside BEGIN, so
+    /// autocommit statements pay one relaxed load.
+    pub(crate) explicit_txs:
+        std::sync::Mutex<std::collections::HashMap<u64, explicit_tx::ExplicitTxState>>,
+    pub(crate) explicit_tx_any_active: std::sync::atomic::AtomicBool,
 }
 
 impl Engine {
@@ -233,6 +285,7 @@ impl Engine {
         let sequences = Arc::new(sequences::SequenceAllocator::new(None));
         Engine {
             catalog: RwLock::new(BTreeMap::new()),
+            views: RwLock::new(BTreeMap::new()),
             backend: Backend::Mem {
                 symbols: Arc::new(MemSymbols::new()),
             },
@@ -249,6 +302,8 @@ impl Engine {
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
             sequences,
+            explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -275,6 +330,7 @@ impl Engine {
         let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));
         let engine = Engine {
             catalog: RwLock::new(BTreeMap::new()),
+            views: RwLock::new(BTreeMap::new()),
             backend: Backend::Disk { db },
             options,
             repl_write_lock: parking_lot::Mutex::new(()),
@@ -289,11 +345,14 @@ impl Engine {
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
             sequences,
+            explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
         };
         // Load durable sequence high-water before WAL replay: replay's
         // max-set observations can only advance it, never reuse a value.
         engine.sequences.load()?;
         engine.discover_disk_tables()?;
+        engine.load_views();
         if let Some(state) = engine.replication() {
             // Register before replay: seal jobs scheduled during
             // replay must be able to checkpoint after a vacuum
@@ -344,11 +403,172 @@ impl Engine {
                 }
                 Backend::Mem { .. } => (Vec::new(), None, 0, 1),
             };
-            let handle = self
-                .make_table_handle_cluster_versioned(name, schema, cluster_by, table_id, version)?;
-            self.register_table(handle);
+            // Restore a persisted PRIMARY KEY (`<root>/<table>.primarykey`,
+            // stable column ids): resolution is by id, so the key
+            // survives column reorders that keep ids stable; an
+            // unreadable/malformed file degrades to "unkeyed" rather
+            // than bricking discovery (with a warning).
+            let primary_key = match self.backend().root() {
+                Some(root) => {
+                    let ids = keyed::read_primary_key_ids(root, &name);
+                    if std::path::Path::new(&keyed::primary_key_path(root, &name)).exists()
+                        && ids.is_none()
+                    {
+                        eprintln!(
+                            "warning: ignoring malformed PRIMARY KEY file for table {name:?} during discovery"
+                        );
+                    }
+                    ids.map(|ids| keyed::primary_key_names(&schema, &ids))
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            let staging_orphan = keyed::is_ctas_staging(&name);
+            let handle = self.make_table_handle_cluster_versioned_pk(
+                name.clone(),
+                schema,
+                cluster_by,
+                primary_key,
+                table_id,
+                version,
+                true,
+            )?;
+            if staging_orphan {
+                // CREATE TABLE AS crash orphan (see
+                // `keyed::CTAS_STAGING_PREFIX`): the rename publish
+                // never happened, so the statement never committed.
+                // Remove the staging table wholesale and do not
+                // register it — the final name simply never appears.
+                eprintln!("warning: removing orphaned CREATE TABLE AS staging table {name:?}");
+                if let Some(root) = self.backend().root() {
+                    let _ = handle.remove_disk_partitions(root);
+                    let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
+                    let _ = std::fs::remove_file(root.join(format!("{name}.primarykey")));
+                    let _ = std::fs::remove_file(root.join(format!("{name}.primarykey.tmp")));
+                    crate::partition::sync_dir_best_effort(root);
+                }
+                continue;
+            }
+            self.register_table(Arc::clone(&handle));
+            // Rebuild the in-memory PRIMARY KEY index from the live
+            // rows (the index is memory-only state; WAL replay after
+            // discovery then maintains it incrementally). Also covers
+            // snapshot-swap reopen, which reuses this discovery.
+            if handle.is_keyed() {
+                keyed::rebuild_pk_index(self, &handle);
+            }
         }
         Ok(())
+    }
+
+    /// Directory holding persisted view definitions
+    /// (`<root>/.views/`), `None` on in-memory engines.
+    pub(crate) fn views_dir(&self) -> Option<std::path::PathBuf> {
+        self.backend().root().map(|r| r.join(".views"))
+    }
+
+    /// Load persisted views (`<root>/.views/<name>.sql`) into the
+    /// registry. Unreadable entries are skipped with a warning
+    /// (discovery must not brick on a stray file, mirroring table
+    /// discovery).
+    pub(crate) fn load_views(&self) {
+        let Some(dir) = self.views_dir() else {
+            return;
+        };
+        // Clear first (snapshot-swap reload): a tree without a
+        // `.views/` dir means zero views, not stale ones.
+        self.views
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut views = self.views.write().unwrap_or_else(|p| p.into_inner());
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().and_then(|s| s.to_str()) != Some("sql") {
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(sql) => {
+                    views.insert(stem.to_string(), sql);
+                }
+                Err(e) => {
+                    eprintln!("warning: skipping unreadable view {stem:?} during load: {e}");
+                }
+            }
+        }
+    }
+
+    /// The defining query SQL for view `name` (normalized), if any.
+    pub(crate) fn view_query(&self, name: &str) -> Option<String> {
+        self.views
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// Whether a view named `name` (normalized) exists.
+    pub(crate) fn view_exists(&self, name: &str) -> bool {
+        self.views
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(name)
+    }
+
+    /// Create or replace view `name` with defining query `query_sql`,
+    /// persisting it to `<root>/.views/<name>.sql` on disk engines
+    /// (atomic temp-file + rename + fsync, like `.primarykey`).
+    pub(crate) fn store_view(&self, name: &str, query_sql: &str) -> Result<()> {
+        if let Some(dir) = self.views_dir() {
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{name}.sql"));
+            let mut tmp_os = path.as_os_str().to_owned();
+            tmp_os.push(".tmp");
+            let tmp = std::path::PathBuf::from(tmp_os);
+            {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&tmp)?;
+                f.write_all(query_sql.as_bytes())?;
+                f.sync_all()?;
+            }
+            std::fs::rename(&tmp, &path)?;
+            crate::partition::sync_dir_best_effort(&dir);
+        }
+        self.views
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_string(), query_sql.to_string());
+        Ok(())
+    }
+
+    /// Drop view `name` (normalized) if present, removing its
+    /// persisted file on disk engines. Returns whether it existed.
+    pub(crate) fn remove_view(&self, name: &str) -> bool {
+        let removed = self
+            .views
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name)
+            .is_some();
+        if let Some(dir) = self.views_dir() {
+            let path = dir.join(format!("{name}.sql"));
+            let _ = std::fs::remove_file(&path);
+            let mut tmp_os = path.as_os_str().to_owned();
+            tmp_os.push(".tmp");
+            let _ = std::fs::remove_file(std::path::PathBuf::from(tmp_os));
+            crate::partition::sync_dir_best_effort(&dir);
+        }
+        removed
     }
 
     /// Replication state, if this engine is a replicated node.
@@ -570,7 +790,11 @@ impl Engine {
         // reissue ids after promotion (review issue 3). `load` is max-set
         // and invalidates blocks reserved against the old root.
         self.sequences.load()?;
-        self.discover_disk_tables()
+        self.discover_disk_tables()?;
+        // The root was replaced wholesale: views reload from the
+        // incoming tree's `.views/` (registry cleared first).
+        self.load_views();
+        Ok(())
     }
 
     /// This engine's options.
@@ -741,8 +965,16 @@ impl Engine {
         }
         // Phase 7b fast INSERT: literal VALUES templates bypass
         // sqlparser/planner and append straight into typed columns.
-        // Shapes outside the template grammar fall back below.
-        if let Some(res) = exec::try_fast_insert(self, sql, &[], &[], token.as_deref()) {
+        // Shapes outside the template grammar fall back below. Inside
+        // an explicit transaction block the fast path is skipped
+        // entirely: the statement must stage, not append
+        // (TRANSACTIONS.md). Autocommit pays one relaxed atomic load.
+        let fast_insert = if self.explicit_tx_is_active_current() {
+            None
+        } else {
+            exec::try_fast_insert(self, sql, &[], &[], token.as_deref())
+        };
+        if let Some(res) = fast_insert {
             let rows = res?;
             return Ok((
                 QueryResult::Command {
@@ -1125,6 +1357,14 @@ impl Engine {
                 return Ok((r, ExecStats::default()));
             }
         }
+        // Read-your-own-writes: intern this session's staged symbol
+        // strings BEFORE the dict snapshot so partition pruning and
+        // attribute selection resolve symbols that exist only in
+        // staged rows (append-only interning; see explicit_tx.rs).
+        if self.explicit_tx_is_active_current() {
+            let sid = sequences::current_session_id();
+            self.explicit_tx_preintern_staged(sid);
+        }
         // A catalog-refreshing caller passes its merged snapshot
         // (database + virtual-catalog overlay) so literals and
         // virtual-table ids resolve in one id space; everyone else
@@ -1132,11 +1372,34 @@ impl Engine {
         let dict = dict_override.unwrap_or_else(|| self.symbol_snapshot());
         let now_ns = value::now_ns();
         let mut stats = ExecStats {
-            cancel_token: token,
+            cancel_token: token.clone(),
             ..ExecStats::default()
         };
         stats.check_cancel()?;
         let mut extras = extras;
+        // Explicit transaction blocks (TRANSACTIONS.md): the
+        // pre-parser extras below (SEAL/COMPRESS/VACUUM/ALTER) are
+        // DDL/layout statements that cannot stage — they run
+        // immediately as in autocommit, after publishing any staged
+        // rows first (order preserved), with a WARNING queued and
+        // the effect recorded for a later ROLLBACK recap.
+        if self.explicit_tx_is_active_current() {
+            let extras_what = if extras.seal.is_some() {
+                Some("SEAL TABLE")
+            } else if extras.compress.is_some() {
+                Some("COMPRESS")
+            } else if extras.vacuum.is_some() {
+                Some("VACUUM")
+            } else if extras.alter.is_some() {
+                Some("ALTER TABLE")
+            } else {
+                None
+            };
+            if let Some(what) = extras_what {
+                let sid = sequences::current_session_id();
+                self.explicit_tx_non_tx_statement(sid, what, token.as_deref())?;
+            }
+        }
         // Phase 7a: SEAL TABLE was rewritten to a dummy SELECT by the
         // pre-parser; dispatch it as its own plan kind here.
         if let Some(seal) = extras.seal.take() {
@@ -1176,16 +1439,81 @@ impl Engine {
             std::sync::Arc::new(std::sync::Mutex::new(ts_syntax::TsCursor::new(extras)));
         let plan = plan::plan_statement(self, stmt, std::sync::Arc::clone(&ts_cursor))?;
         ts_syntax::lock_cursor(&ts_cursor).finish()?;
+        // Explicit transaction blocks (docs/design/TRANSACTIONS.md):
+        // when the calling session is inside BEGIN, INSERT stages
+        // invisibly instead of appending (INSERT ... SELECT stages
+        // its result too, sourcing through the read-your-own
+        // overlay), SELECTs read staged rows back through the scan
+        // overlay, and every other statement kind runs immediately
+        // after a publish-first + WARNING (never silently out of
+        // order, never refused). Autocommit never enters here: the
+        // atomic is false and this block is skipped.
+        if self.explicit_tx_is_active_current() {
+            let sid = sequences::current_session_id();
+            match &plan {
+                plan::LogicalPlan::Select(_) => {}
+                // Keyed tables (PRIMARY KEY) enforce uniqueness at the
+                // append seam, which a staged block cannot do before
+                // COMMIT: INSERT into a keyed table runs immediately
+                // (publish-first + WARNING, like UPDATE/DELETE).
+                plan::LogicalPlan::Insert(insert)
+                    if !self
+                        .lookup_table(&insert.table)
+                        .map(|h| h.is_keyed())
+                        .unwrap_or(false) =>
+                {
+                    let built = exec::build_insert_partitions(
+                        self, insert, &dict, now_ns, &mut stats, true,
+                    )?;
+                    let table_name = built.handle.name().to_string();
+                    self.explicit_tx_stage(sid, &table_name, built.partitions)?;
+                    let result = if built.capture_returning {
+                        QueryResult::Rows(exec::returning_result(
+                            self,
+                            &built.schema,
+                            &insert.returning,
+                            &built.returning_cols,
+                            built.total as usize,
+                            now_ns,
+                        )?)
+                    } else {
+                        QueryResult::Command {
+                            tag: "INSERT".to_string(),
+                            rows_affected: built.total,
+                        }
+                    };
+                    return Ok((result, stats));
+                }
+                other => {
+                    let what = match other {
+                        plan::LogicalPlan::Create { .. } => "CREATE TABLE",
+                        plan::LogicalPlan::Drop { .. } => "DROP TABLE",
+                        plan::LogicalPlan::Delete { .. } => "DELETE",
+                        plan::LogicalPlan::Update { .. } => "UPDATE",
+                        plan::LogicalPlan::Seal { .. } => "SEAL TABLE",
+                        plan::LogicalPlan::Compress { .. } => "COMPRESS",
+                        plan::LogicalPlan::Vacuum { .. } => "VACUUM",
+                        plan::LogicalPlan::Alter(_) => "ALTER TABLE",
+                        plan::LogicalPlan::RenameTable { .. } => "RENAME TABLE",
+                        plan::LogicalPlan::Insert(_) => "INSERT into a keyed table",
+                        _ => "this statement",
+                    };
+                    self.explicit_tx_non_tx_statement(sid, what, token.as_deref())?;
+                }
+            }
+        }
         let result = match &plan {
             plan::LogicalPlan::Select(select) => {
                 stats.check_cancel()?;
                 #[cfg(feature = "server")]
-                if let Some(rt) = self.raft_runtime() {
-                    // Raft mode leader reads must be linearizable: a
-                    // deposed leader that does not know it was deposed
-                    // must not serve stale data (ReadIndex / lease per
-                    // --raft-read-mode; `none` skips the check).
-                    rt.ensure_leader_read_blocking()?;
+                if !raft_read_gate_skip_active() {
+                    if let Some(rt) = self.raft_runtime() {
+                        // Raft mode leader reads must be linearizable: a
+                        // deposed leader that does not know it was deposed
+                        // must not serve stale data (ReadIndex / lease per
+                        // --raft-read-mode; `none` skips the check).
+                        rt.ensure_leader_read_blocking()?;
+                    }
                 }
                 let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
                 // Contract backstop for every SELECT family: never
