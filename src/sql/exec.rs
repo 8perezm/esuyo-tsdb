@@ -1001,11 +1001,19 @@ pub fn execute_plan<'a>(
             }
         }
         LogicalPlan::Vacuum { tables, date } => {
-            if repl_wal_ready(engine)? {
+            let result = if repl_wal_ready(engine)? {
                 repl_vacuum(engine, tables, *date, stats.cancel_token())
             } else {
                 execute_vacuum(engine, tables, *date, stats.cancel_token())
+            };
+            // A VACUUM statement always publishes `last_vacuum` /
+            // `vacuum_count`, on both the in-memory and the WAL-backed
+            // (replicated) paths — even when nothing was reclaimable.
+            // `execute_vacuum` / `repl_vacuum` own only the actual work.
+            if result.is_ok() {
+                publish_vacuum_stats(engine, tables, *date);
             }
+            result
         }
         LogicalPlan::Drop { names, if_exists } => {
             if repl_wal_ready(engine)? {
@@ -2239,6 +2247,20 @@ fn execute_vacuum(
         tag: "VACUUM".to_string(),
         rows_affected: 0,
     })
+}
+
+/// Publish `last_vacuum` / `vacuum_count` for every table a VACUUM
+/// statement targeted. Called once per successful statement from the
+/// dispatch, independent of whether the WAL-backed or in-memory path
+/// performed the reclamation, so the statistics stay truthful in both
+/// modes (a no-op VACUUM is still a VACUUM).
+fn publish_vacuum_stats(engine: &crate::Engine, tables: &[String], date: Option<Date>) {
+    if let Ok(targets) = vacuum_targets(engine, tables, date) {
+        let now_ns = super::value::now_ns();
+        for (handle, _) in &targets {
+            handle.table_stats().note_vacuum(now_ns);
+        }
+    }
 }
 
 /// Leader-side `VacuumPartition` entries: source + predicted expected
@@ -14384,9 +14406,11 @@ enum AggKind {
     /// Collected non-NULL values for `median` (generic path only).
     Median(Vec<Value>),
     /// Collected values (NULLs included) for `array_agg` (generic path).
-    List(Vec<Value>),
-    /// Collected non-NULL values + literal delimiter for `string_agg`.
-    StrList(Vec<Value>, Option<String>),
+    /// Each value carries its inline-ORDER BY keys (empty when unordered).
+    List(Vec<(Value, Vec<Value>)>),
+    /// Collected non-NULL values + literal delimiter for `string_agg`,
+    /// with inline-ORDER BY keys per value.
+    StrList(Vec<(Value, Vec<Value>)>, Option<String>),
     /// Ordered-set / weighted aggregates (see `sql::financial`).
     Financial(FinAggState),
     /// Extension aggregates (see `sql::ext_agg`).
@@ -14525,6 +14549,7 @@ fn update_agg(
     state: &mut AggState,
     def: &AggregateDef,
     args: &[Option<&Value>],
+    order_vals: &[Value],
     dict: &SymSnapshot,
 ) -> Result<()> {
     let arg = args.first().copied().flatten();
@@ -14550,7 +14575,7 @@ fn update_agg(
                 }
             }
             if let AggKind::List(values) = &mut state.kind {
-                values.push(value.clone());
+                values.push((value.clone(), order_vals.to_vec()));
             }
             Ok(())
         }
@@ -14566,7 +14591,7 @@ fn update_agg(
                 }
             }
             if let AggKind::StrList(values, _) = &mut state.kind {
-                values.push(value.clone());
+                values.push((value.clone(), order_vals.to_vec()));
             }
             Ok(())
         }
@@ -14822,6 +14847,49 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
     Ok(())
 }
 
+/// Sort collected `(value, order-keys)` pairs by the aggregate's inline
+/// ORDER BY. `nulls_first` is a per-key override (PostgreSQL default:
+/// NULLS LAST for ASC, NULLS FIRST for DESC when unspecified).
+fn sort_collected(
+    items: &mut [(Value, Vec<Value>)],
+    order_by: &[super::plan::AggregateOrder],
+    dict: &SymSnapshot,
+) {
+    if order_by.is_empty() {
+        return;
+    }
+    items.sort_by(|a, b| {
+        for (k, o) in order_by.iter().enumerate() {
+            let av = a.1.get(k).unwrap_or(&Value::Null);
+            let bv = b.1.get(k).unwrap_or(&Value::Null);
+            let mut ord = if av.is_null() != bv.is_null() {
+                // PostgreSQL default: NULLS FIRST for DESC, NULLS LAST for ASC.
+                let nulls_first = o.nulls_first.unwrap_or(o.desc);
+                if av.is_null() {
+                    if nulls_first {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                } else if nulls_first {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            } else {
+                compare_values(av, bv, dict)
+            };
+            if o.desc {
+                ord = ord.reverse();
+            }
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+}
+
 fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Result<Value> {
     Ok(match &state.kind {
         AggKind::Count(n) => Value::Long(i64::try_from(*n).unwrap_or(i64::MAX)),
@@ -14906,7 +14974,10 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             if values.is_empty() {
                 Value::Null
             } else {
-                Value::Text(format_pg_array_literal(values))
+                let mut items = values.clone();
+                sort_collected(&mut items, &def.order_by, dict);
+                let vals: Vec<Value> = items.into_iter().map(|(v, _)| v).collect();
+                Value::Text(format_pg_array_literal(&vals))
             }
         }
         AggKind::StrList(values, delim) => match delim {
@@ -14915,9 +14986,11 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
                 if values.is_empty() {
                     Value::Null
                 } else {
-                    let parts: Vec<String> = values
+                    let mut items = values.clone();
+                    sort_collected(&mut items, &def.order_by, dict);
+                    let parts: Vec<String> = items
                         .iter()
-                        .map(|v| v.to_text().unwrap_or_default())
+                        .map(|(v, _)| v.to_text().unwrap_or_default())
                         .collect();
                     Value::Text(parts.join(d))
                 }
@@ -21972,6 +22045,16 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
         }
         arg_vectors.push(vectors);
     }
+    // Inline ORDER BY keys for collecting aggregates (array_agg/string_agg).
+    let mut order_vectors: Vec<Vec<super::expr::Vector<'_>>> =
+        Vec::with_capacity(plan.aggregates.len());
+    for def in &plan.aggregates {
+        let mut vecs = Vec::with_capacity(def.order_by.len());
+        for o in &def.order_by {
+            vecs.push(eval_expr(&o.expr, chunk)?);
+        }
+        order_vectors.push(vecs);
+    }
 
     // Single-symbol-column fast path: group on raw dictionary indexes.
     let sym_slice: Option<&[u32]> = if plan.group_by.len() == 1
@@ -22011,10 +22094,11 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
             (key, values)
         };
         let group = ensure_group(plan, key, key_values, &mut result);
-        for (def, (state, vectors)) in plan
+        for (aidx, (def, (state, vectors))) in plan
             .aggregates
             .iter()
             .zip(group.states.iter_mut().zip(arg_vectors.iter()))
+            .enumerate()
         {
             // Fixed stack array: every planned aggregate has at most two
             // operands, so the generic path never allocates per row.
@@ -22023,7 +22107,11 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
                 owned[k] = vector.as_ref().map(|v| v.get_value(i, dict));
             }
             let args = [owned[0].as_ref(), owned[1].as_ref()];
-            update_agg(state, def, &args, dict)?;
+            let order_vals: Vec<Value> = order_vectors[aidx]
+                .iter()
+                .map(|v| v.get_value(i, dict))
+                .collect();
+            update_agg(state, def, &args, &order_vals, dict)?;
         }
     }
     Ok(result)
@@ -29671,7 +29759,10 @@ fn try_sample_by_streaming(
                             }
                             let args = [owned[0].as_ref(), owned[1].as_ref()];
                             if let Some(state) = slot_states.get_mut(j) {
-                                update_agg(state, def, &args, dict_ref)?;
+                                // SAMPLE BY path: inline ORDER BY collecting
+                                // aggregates are not expanded here; the
+                                // generic GROUP BY path carries their keys.
+                                update_agg(state, def, &args, &[], dict_ref)?;
                             }
                         }
                     }
@@ -35115,7 +35206,7 @@ fn wstate_finalize(
                 let mut args: Vec<Option<&Value>> = Vec::with_capacity(1 + extra_vals.len());
                 args.push(Some(&v));
                 args.extend(extra_vals.iter().map(Some));
-                update_agg(&mut state, def, &args, dict)?;
+                update_agg(&mut state, def, &args, &[], dict)?;
             }
             return finalize_agg(&state, def, dict);
         }
@@ -40825,6 +40916,7 @@ mod tests {
             arg: None,
             extra_args: Vec::new(),
             delim: None,
+            order_by: Vec::new(),
             distinct: false,
             star: false,
             ty: SqlType::Long,
