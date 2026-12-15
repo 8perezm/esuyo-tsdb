@@ -196,7 +196,7 @@ pub fn register_handle(handle: &Arc<crate::sql::catalog::TableHandle>) {
 
 /// Resolve the registered handle for a job's partition root
 /// (`<engine>/<date>/<table>`), if one is live.
-fn lookup_handle(part_root: &Path) -> Option<Arc<crate::sql::catalog::TableHandle>> {
+pub(crate) fn lookup_handle(part_root: &Path) -> Option<Arc<crate::sql::catalog::TableHandle>> {
     let table_name = part_root.file_name()?;
     let engine_root = part_root.parent()?.parent()?;
     let key = engine_root.join(table_name);
@@ -1426,10 +1426,18 @@ fn publish(
     // registered (raw `Table` API use) there is no catalog
     // watermark to protect and the flip proceeds unguarded by
     // commit (writers + seal_publish still serialize it).
-    let guard_handle: Option<Arc<crate::sql::catalog::TableHandle>> = match &job.target {
-        Target::Handle(handle, _) => Some(Arc::clone(handle)),
-        Target::Table(_) => lookup_handle(&job.root),
-    };
+    // Prefer the currently-registered handle over the one carried by
+    // the job: a job queued by a since-dropped engine still publishes
+    // after a reopen on the same root, and taking the carried (old)
+    // handle's commit guard / cache invalidation would leave the live
+    // handle's snapshot cache pointing at the pre-flip generation
+    // (stale template reuse -> layout-change errors or, if the flip
+    // lands mid-mutation, tombstone bits in wrong coordinates).
+    let guard_handle: Option<Arc<crate::sql::catalog::TableHandle>> = lookup_handle(&job.root)
+        .or_else(|| match &job.target {
+            Target::Handle(handle, _) => Some(Arc::clone(handle)),
+            Target::Table(_) => None,
+        });
     let _commit = guard_handle.as_ref().map(|h| h.commit_guard());
     // Serialize the generation flip against snapshot file walks. Take
     // this BEFORE the writers guard: `create_snapshot` also takes

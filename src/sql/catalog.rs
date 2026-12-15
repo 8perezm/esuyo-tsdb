@@ -1703,13 +1703,20 @@ impl DiskTable {
                 // contract: appends to them fail, and every in-process
                 // seal/close bumps this date's generation via
                 // `invalidate_date`, so a closed entry at the current
-                // generation needs no filesystem revalidation
-                // (Phase 7c Q12: CURRENT read + per-column metadata +
-                // `.closed` probe cost ~150-260µs/query warm). Open
+                // generation needs no metadata revalidation (Phase 7c
+                // Q12: per-column metadata + `.closed` probe cost
+                // ~150-260µs/query warm). The CURRENT/storage_dir
+                // check stays even for closed entries: a background
+                // seal queued by a since-dropped engine can flip the
+                // generation without bumping THIS handle's generation
+                // (see the refresh-path reuse check below). Open
                 // partitions keep the full check below (also catches
                 // the Table-level auto-seal, which flips CURRENT for
                 // older partitions without a catalog generation bump).
-                let closed_current = entry.closed && entry.generation == gen;
+                let closed_current = entry.closed
+                    && entry.generation == gen
+                    && crate::partition::resolve_storage_dir(entry.template.path())
+                        == entry.template.storage_dir();
                 // `storage_dir` check: a seal flips CURRENT to a new
                 // generation under the same row count — the template
                 // must be refreshed when the live generation moved.
@@ -1769,7 +1776,17 @@ impl DiskTable {
         let mut cache = crate::lock(&self.cache);
         let gen = cache.generations.get(&date).copied().unwrap_or(0);
         if let Some(entry) = cache.entries.get(&date) {
-            if entry.row_count == rc && entry.generation == gen && entry.closed == closed {
+            // `storage_dir` must match the freshly resolved template's:
+            // a seal can flip CURRENT under the same row count /
+            // cache generation / closed flag (e.g. a bg-seal job queued
+            // by a dropped engine publishing after reopen, which
+            // invalidates the OLD handle only). Reusing the pre-flip
+            // template then scans rows in stale coordinates.
+            if entry.row_count == rc
+                && entry.generation == gen
+                && entry.closed == closed
+                && entry.template.storage_dir() == fresh.storage_dir()
+            {
                 cache.clock += 1;
                 let used = cache.clock;
                 let entry = cache.entries.get_mut(&date).ok_or_else(|| {
@@ -1798,7 +1815,11 @@ impl DiskTable {
                     updated,
                 });
             }
-            if !closed && !entry.closed && rc >= entry.row_count {
+            if !closed
+                && !entry.closed
+                && rc >= entry.row_count
+                && entry.template.storage_dir() == fresh.storage_dir()
+            {
                 let old_rows = entry.row_count;
                 for (col, gi) in entry.template.cached_group_indexes() {
                     if gi.row_count() != old_rows {
