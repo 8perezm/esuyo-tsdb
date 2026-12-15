@@ -22111,6 +22111,7 @@ pub fn execute_select<'a>(
                             );
                         }
                     }
+                }
                 // Read-your-own-writes overlay: this session's staged
                 // rows ride as extra full-range Mem sources (never
                 // attribute-selected — the indexes describe committed
