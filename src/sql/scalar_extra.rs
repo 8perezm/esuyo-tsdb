@@ -77,6 +77,7 @@ fn kind(s: ScalarRef<'_>) -> &'static str {
         ScalarRef::Text(_) => "text",
         ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => "numeric",
         ScalarRef::Uuid(_) => "uuid",
+        ScalarRef::Interval(_) => "interval",
     }
 }
 

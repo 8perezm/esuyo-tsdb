@@ -322,6 +322,29 @@ pub struct ReplState {
     inner: Mutex<Inner>,
     raft_info: RwLock<RaftStatusInfo>,
     changed: Condvar,
+    /// Pipeline apply-turn condvar, split from `changed`: turn
+    /// waiters (one per in-flight pipelined statement) must be woken
+    /// when `applied_seq` advances or the node is poisoned, but not
+    /// by unrelated state changes (roles, barriers, acks), and
+    /// unrelated waiters must not be woken by every apply. The hot
+    /// `set_applied*` path signals both condvars.
+    turn_changed: Condvar,
+    /// Lock-free mirror of `Inner::applied_seq` for the turn-wait
+    /// fast path. Advisory only: a stale-low value costs a spin,
+    /// never correctness — the authoritative check always runs
+    /// under the inner lock before any return.
+    applied_mirror: std::sync::atomic::AtomicU64,
+    /// Lock-free mirror of `Inner::apply_poisoned` (likewise advisory;
+    /// set once, when poisoned, and never cleared in-process).
+    poison_mirror: std::sync::atomic::AtomicBool,
+    /// Last wall-clock ms a throttled checkpoint was claimed (see
+    /// `claim_checkpoint_due`).
+    last_checkpoint_ms: std::sync::atomic::AtomicU64,
+    /// `applied_seq` at the last claimed checkpoint; a new claim
+    /// also requires enough progress since then, so a trickle
+    /// workload does not syncfs every interval for a handful of
+    /// records (replaying a handful at restart is cheap anyway).
+    last_checkpoint_seq: std::sync::atomic::AtomicU64,
     /// Manual-pipeline submit lock: held over positional reservation +
     /// WAL frame append only (never over the fsync wait or apply), so
     /// WAL seq order equals reservation order while group commit
@@ -430,6 +453,11 @@ impl ReplState {
             inner: Mutex::new(inner),
             raft_info: RwLock::new(RaftStatusInfo::default()),
             changed: Condvar::new(),
+            turn_changed: Condvar::new(),
+            applied_mirror: Default::default(),
+            poison_mirror: Default::default(),
+            last_checkpoint_ms: Default::default(),
+            last_checkpoint_seq: Default::default(),
             pipeline_submit_lock: parking_lot::Mutex::new(()),
             snapshot_gate: RwLock::new(()),
             serves_replicas: Default::default(),
@@ -438,6 +466,10 @@ impl ReplState {
         if !root.as_os_str().is_empty() {
             let had_file = state.state_path().exists();
             state.load_persisted()?;
+            state.applied_mirror.store(
+                state.lock_inner().applied_seq,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             // Mode discipline (Phase 6): never mix manual and Raft on
             // one data dir. A Raft dir opened manually is always an
             // error; a manual dir with data (applied/last-write seqs or
@@ -774,11 +806,13 @@ impl ReplState {
             g.apply_poisoned = true;
             g.apply_poison_reason = Some(reason);
         }
-        // Pipelined writers turn-wait on `changed` for their apply
-        // turn; a poison must release them promptly (they report
-        // OutcomeUnknown instead of waiting for an apply that will
-        // never come).
+        // Pipelined writers turn-wait for their apply turn; a poison
+        // must release them promptly (they report OutcomeUnknown
+        // instead of waiting for an apply that will never come).
+        self.poison_mirror
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.changed.notify_all();
+        self.turn_changed.notify_all();
     }
 
     /// Current apply-poison reason, if poisoned.
@@ -915,7 +949,10 @@ impl ReplState {
                 g.applied_seq = seq;
             }
         }
+        self.applied_mirror
+            .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
         self.changed.notify_all();
+        self.turn_changed.notify_all();
         Ok(())
     }
 
@@ -930,7 +967,10 @@ impl ReplState {
                 g.last_write_seq = seq;
             }
         }
+        self.applied_mirror
+            .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
         self.changed.notify_all();
+        self.turn_changed.notify_all();
         Ok(())
     }
 
@@ -971,6 +1011,8 @@ impl ReplState {
             g.snap_base_crc = None;
             self.persist_locked(&g)?;
         }
+        self.applied_mirror
+            .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
         self.changed.notify_all();
         Ok(())
     }
@@ -999,6 +1041,8 @@ impl ReplState {
             g.blocked_before_seq = 0;
             self.persist_locked(&g)?;
         }
+        self.applied_mirror
+            .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
         self.changed.notify_all();
         Ok(())
     }
@@ -1022,6 +1066,8 @@ impl ReplState {
             g.acked_floor_persisted = g.acked_floor;
             self.persist_locked(&g)?;
         }
+        self.applied_mirror
+            .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
         self.changed.notify_all();
         Ok(())
     }
@@ -1039,13 +1085,27 @@ impl ReplState {
     /// publish's log record forever. When nothing is pending the
     /// seal watermark follows the data watermark.
     pub(crate) fn mark_synced(&self) -> Result<()> {
+        self.mark_synced_to(u64::MAX)
+    }
+
+    /// The highest applied sequence right now. A caller that syncs
+    /// WITHOUT holding the repl write lock must sample this BEFORE the
+    /// sync and pass it to [`ReplState::mark_synced_to`]: records applied
+    /// while the sync ran are not certified by it.
+    pub(crate) fn applied_seq_now(&self) -> u64 {
+        self.lock_inner().applied_seq
+    }
+
+    /// Like [`ReplState::mark_synced`] but certifies at most `upto`.
+    pub(crate) fn mark_synced_to(&self, upto: u64) -> Result<()> {
         let mut g = self.lock_inner();
-        g.synced_seq = g.synced_seq.max(g.applied_seq);
+        let applied = g.applied_seq.min(upto);
+        g.synced_seq = g.synced_seq.max(applied);
         let ceiling = g
             .pending_seal_seqs
             .iter()
             .next()
-            .map_or(g.applied_seq, |s| s.saturating_sub(1));
+            .map_or(applied, |s| s.saturating_sub(1));
         let target = ceiling.min(g.synced_seq);
         if target > g.seal_synced_seq {
             g.seal_synced_seq = target;
@@ -1614,6 +1674,31 @@ impl ReplState {
     /// an earlier statement: the turn will never come.
     pub(crate) fn wait_pipeline_turn(&self, seq: u64) -> Result<()> {
         let need = seq.saturating_sub(1);
+        // Fast path: the predecessor's apply usually lands while this
+        // finisher is still arriving (the fsync wave releases many
+        // finishers at once and they queue here in WAL order). A
+        // brief spin on the lock-free mirror lets the common case
+        // skip the condvar sleep/wake round trip entirely; the
+        // authoritative check under the inner lock below decides,
+        // so a stale mirror can only waste the spin, never release
+        // a finisher early. The yields keep a same-core predecessor
+        // schedulable when finishers outnumber cores.
+        for i in 0..1024u32 {
+            if self
+                .applied_mirror
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= need
+                || self
+                    .poison_mirror
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                break;
+            }
+            std::hint::spin_loop();
+            if i % 128 == 127 {
+                std::thread::yield_now();
+            }
+        }
         let mut g = self.lock_inner();
         loop {
             if g.applied_seq >= need {
@@ -1626,12 +1711,59 @@ impl ReplState {
                     g.apply_poison_reason.as_deref().unwrap_or("unknown reason")
                 )));
             }
-            let (g2, _) = match self.changed.wait_timeout(g, Duration::from_millis(200)) {
+            let (g2, _) = match self
+                .turn_changed
+                .wait_timeout(g, Duration::from_millis(200))
+            {
                 Ok(x) => x,
                 Err(p) => p.into_inner(),
             };
             g = g2;
         }
+    }
+
+    /// Claim the next throttled-checkpoint slot: at most one claim
+    /// per interval process-wide on this state. The caller runs the
+    /// checkpoint (filesystem sync + `mark_synced`) under the repl
+    /// write lock, mirroring the apply-time checkpoint invariant
+    /// that `applied_seq` is stable while the sync runs. Without a
+    /// periodic claim, a plain-INSERT workload never checkpoints
+    /// (`mark_synced` fires only at schema/seal/delete boundaries),
+    /// so a restart replays the whole WAL from a stale watermark.
+    pub(crate) fn claim_checkpoint_due(&self) -> bool {
+        const INTERVAL_MS: u64 = 2_000;
+        const MIN_PROGRESS: u64 = 1_024;
+        let applied = self
+            .applied_mirror
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let last_seq = self
+            .last_checkpoint_seq
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if applied.saturating_sub(last_seq) < MIN_PROGRESS {
+            return false;
+        }
+        let now = now_ms() as u64;
+        let last = self
+            .last_checkpoint_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) < INTERVAL_MS {
+            return false;
+        }
+        if self
+            .last_checkpoint_ms
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        self.last_checkpoint_seq
+            .store(applied, std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// Begin a pipeline barrier: take the submit lock, then wait
@@ -2226,5 +2358,72 @@ mod tests {
             Ok(Err(e)) => panic!("barrier after rewind must succeed, got {e:?}"),
             Err(e) => panic!("barrier after rewind hung: {e}"),
         }
+    }
+
+    /// The throttled-checkpoint claim needs both enough applied
+    /// progress since the last claim and the time interval; a
+    /// trickle workload must not claim (and syncfs) constantly.
+    #[test]
+    fn checkpoint_claim_requires_progress_and_interval() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        assert!(
+            !state.claim_checkpoint_due(),
+            "no applied progress yet: must not claim"
+        );
+        state.set_applied(1_024).expect("applied");
+        assert!(state.claim_checkpoint_due(), "first claim after progress");
+        state.set_applied(1_024 + 5_000).expect("applied more");
+        assert!(
+            !state.claim_checkpoint_due(),
+            "interval has not elapsed: must not claim twice"
+        );
+        // Simulate the interval elapsing (same-module tests may poke
+        // the claim clocks directly instead of sleeping).
+        state.last_checkpoint_ms.store(0, Ordering::Relaxed);
+        assert!(
+            state.claim_checkpoint_due(),
+            "progress + elapsed interval: must claim again"
+        );
+        // And without further progress it must not claim even with
+        // the interval elapsed.
+        state.last_checkpoint_ms.store(0, Ordering::Relaxed);
+        assert!(
+            !state.claim_checkpoint_due(),
+            "no new progress since last claim: must not claim"
+        );
+    }
+
+    /// A turn waiter must be released promptly (with OutcomeUnknown)
+    /// when the node is poisoned, via the dedicated turn condvar.
+    #[test]
+    fn wait_pipeline_turn_releases_on_poison() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        let state2 = std::sync::Arc::clone(&state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(state2.wait_pipeline_turn(5).map_err(|e| e.to_string()));
+        });
+        // Give the waiter a moment to reach the condvar (any delay
+        // is fine: the poison flag is checked under the lock first).
+        std::thread::sleep(Duration::from_millis(50));
+        state.poison_apply("test poison".to_string());
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Err(msg)) => assert!(
+                msg.contains("poisoned"),
+                "expected poison OutcomeUnknown, got {msg}"
+            ),
+            Ok(Ok(())) => panic!("turn wait must not succeed after poison"),
+            Err(e) => panic!("turn wait hung after poison: {e}"),
+        }
+        // Happy path: once applied reaches seq-1 the turn is granted.
+        let state3 =
+            ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state3");
+        state3.set_applied(4).expect("applied 4");
+        state3
+            .wait_pipeline_turn(5)
+            .expect("turn granted when predecessor applied");
     }
 }

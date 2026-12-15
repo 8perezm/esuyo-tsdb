@@ -112,7 +112,8 @@ below.
 ## Create a table and insert data
 
 Column types are `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
-`REAL`, `DOUBLE`, `NUMERIC(p,s)`, `TIMESTAMP`, and
+`REAL`, `DOUBLE`, `NUMERIC(p,s)`, `TIMESTAMP`, `TIMESTAMPTZ`
+(alias `TIMESTAMP WITH TIME ZONE`), `DATE`, `TIME`, and
 `SYMBOL`/`VARCHAR`/`TEXT` (the last three are dictionary-encoded text);
 `SMALLSERIAL`/`SERIAL`/`BIGSERIAL` add a generated sequence. Widths,
 aliases, aggregate result types, and the Raft-mode refusal of serial
@@ -323,8 +324,114 @@ SELECT extract(dow FROM '2026-12-11'::TIMESTAMP),   -- 5 (Friday)
 -- 5 | 2026 | 50 | 2026-12-11 10:20:00.000000 | 2026-12-11 10:20
 ```
 
-Time zones (`AT TIME ZONE`) and `TIME`/`INTERVAL` column types are not
-part of this branch; all timestamps remain UTC.
+#### Time zones, `TIMESTAMPTZ`, `TIME` and intervals
+
+Plain `TIMESTAMP` values remain UTC wall-clock nanoseconds. On top of
+that, the engine understands PostgreSQL time zones and the
+`timestamptz`/`time`/`interval` types:
+
+- **Zones are compiled in.** IANA zone data (2025b, via the pure-Rust
+  `chrono-tz` crate) ships inside the binary — there is no dependency on
+  the host OS tz database, and an unknown zone is refused with
+  `time zone "X" not recognized` (SQLSTATE `22023`). Zone names are
+  accepted case-insensitively (`america/new_york`), plus `UTC`/`GMT`,
+  POSIX names such as `EST5EDT`, `Etc/GMT+5`, and fixed offsets such as
+  `+05:30`, `-0500` or `+05`. Names with surrounding whitespace are
+  refused (`22023`), as in PostgreSQL. The classic abbreviations are
+  resolved as fixed offsets before any IANA lookup, again as in
+  PostgreSQL (`CET` is always `+01`, `EDT` is `-04`, even in July);
+  `Factory` is the fixed-zero zone. One deliberate deviation:
+  `localtime` is **not** mapped to the host zone (there is no host
+  tzdata by design) and is refused with `22023` like any unknown name.
+- **`AT TIME ZONE` / `timezone(zone, ts)` both directions.** A wall
+  `TIMESTAMP` yields a `TIMESTAMPTZ` instant; a `TIMESTAMPTZ` yields the
+  wall reading in that zone. DST edges follow PostgreSQL: a nonexistent
+  wall time (spring-forward gap) is read with the pre-transition offset,
+  and an ambiguous wall time (fall-back overlap) resolves to its first
+  occurrence (the pre-transition offset). Conversions are verified
+  against Python `zoneinfo` for every zone and transition through 2100
+  (`tests/tz_transitions.txt`, `scripts/gen_tz_vectors.py`). The rules
+  also continue past the compiled table's last year (2099): instants
+  from 2100 on are mapped onto the latest calendar-identical year
+  inside the table, so DST keeps recurring instead of freezing —
+  verified monthly for 2100–2200 across 30 zones
+  (`tests/tz_2100_offsets.txt`).
+
+```sql
+SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York';
+-- 2024-01-15 17:00:00.000000+00   (rendered in the UTC session zone)
+SELECT TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York';
+-- 2024-11-03 05:30:00.000000+00   (ambiguous: EDT, first occurrence)
+SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
+-- 2024-01-15 12:00:00.000000      (plain wall timestamp)
+```
+
+- **`SET TIME ZONE` / `SET timezone = 'zone'`** sets the per-session
+  zone (default UTC). `SHOW TIME ZONE` / `SHOW timezone` report it
+  (in canonical form, e.g. `Asia/Kolkata`) and `RESET TIME ZONE`
+  restores UTC. As in PostgreSQL the setting is transactional:
+  `ROLLBACK` (or committing a failed block, or rolling back to a
+  savepoint) restores the value from `BEGIN`/the savepoint, while a
+  successful `COMMIT` keeps it. The interval form
+  `SET TIME ZONE INTERVAL '5 hours'` is also accepted (whole seconds
+  only, no months, within ±16 h) and shows as `+05`. The session zone controls how
+  `TIMESTAMPTZ` values render, how offset-less `TIMESTAMPTZ` input is
+  read, `extract(...)`/`date_part(...)` on `TIMESTAMPTZ`/`TIME`, and the
+  two-argument `date_trunc` on a `TIMESTAMPTZ`. Invalid zones are
+  refused at `SET` time with `22023`.
+- **`TIMESTAMPTZ` columns** store the UTC instant (8-byte ns, like
+  `TIMESTAMP`) but use a distinct schema token (`timestamptz`), so an
+  older binary refuses a database containing one rather than silently
+  misreading it. Text input may carry an offset (`2024-01-15
+  12:00:00+05:30`); offset-less input is read in the session zone. Text
+  output renders `YYYY-MM-DD HH:MM:SS.ffffff±HH[:MM]` in the session
+  zone. `now()`/`current_timestamp` are unchanged: they still return
+  plain `TIMESTAMP` (UTC).
+- **`TIME` columns** store nanoseconds since midnight and likewise use
+  a distinct schema token (`time`). `TIME '06:30:15'`, `'06:30:15'::time`
+  and `ts::time` work; comparisons, `BETWEEN`, `GROUP BY`, `min`/`max`,
+  `extract` and `time ± interval` (wrapping modulo 24 h) behave as in
+  PostgreSQL, and `time - time` returns an `interval`. There is no
+  separate `TIMETZ` type: an offset suffix on `TIME` input is ignored.
+- **`date_trunc(unit, ts, zone)`** (three-argument form) truncates in
+  the named zone and returns a `TIMESTAMPTZ`; on a plain `TIMESTAMP`
+  the zone is validated (an unknown zone is refused with `22023`, as
+  in PostgreSQL) but otherwise has no effect (wall truncation), as an
+  allowed extension.
+- **Intervals are real calendar values** (months + days + time, like
+  PostgreSQL), not a nanosecond count. `interval '1 month'` added to a
+  timestamp advances the calendar month with month-end clamping
+  (`2024-01-31 + interval '1 month'` → `2024-02-29`), `interval *
+  number` and `number * interval` scale all three fields with the
+  PostgreSQL fractional spill (a fraction of a month becomes days at
+  30 days/month, a fraction of a day becomes time, and the time part
+  rounds to the nearest microsecond: `interval '1 day'/3` →
+  `08:00:00`, `interval '1 month'*0.5` → `15 days`), and
+  `justify_days`/`justify_hours`/`justify_minutes`/`justify_interval`
+  normalize signs and over-long fields the PostgreSQL way
+  (`justify_interval(interval '1 mon -3 hours')` → `29 days 21:00:00`;
+  `justify_interval(interval '3000 hours')` → `4 mons 5 days`;
+  `justify_minutes` is the identity because the time field already
+  renders as hours). Literal spellings include ISO 8601
+  (`P1Y2M3DT4H5M6.789S`, `P1W`), the SQL-standard `Y-M` form
+  (`'1-2'` → `1 year 2 mons`), a leading `@`, trailing `ago`, and
+  fractional/`decade`/`century`/`millennium` units.
+  `extract(field FROM interval)` works, and `TIMESTAMP - TIMESTAMP`
+  (like `TIMESTAMPTZ - TIMESTAMPTZ`) returns an `interval` of whole
+  days plus a same-sign time remainder. `INTERVAL` columns are **not** supported — `CREATE
+  TABLE` refuses them; intervals are expression values only.
+
+See [Limits](#limits-and-differences-from-postgresql) for the remaining
+small deviations (for example `timezone(zone, time)` returning the
+time-of-day unchanged).
+
+`LIKE`/`ILIKE` on a `SYMBOL` column follows PostgreSQL NULL semantics:
+`NULL LIKE ...` is NULL, so a NULL symbol matches neither the positive nor
+the negated (`NOT LIKE`) form. The pattern is evaluated once per distinct
+dictionary entry rather than once per row, so a filter such as
+`WHERE sym LIKE 'SYM0%'` costs the same on a 100-symbol, 50M-row table as on
+a small one apart from the symbol-id scan itself. `ESCAPE` is not supported;
+the usual `%` and `_` wildcards are.
 
 ### Timestamp precision and client-introspection helpers
 
@@ -385,6 +492,9 @@ spellings stay as aliases for the 8-byte types:
 | `DOUBLE` (`DOUBLE PRECISION`, `FLOAT`, `FLOAT8`) | 8 B IEEE float | NaN |
 | `NUMERIC(p,s)` / `DECIMAL(p,s)` | 8 B for `p ≤ 18`, 16 B for `19 ≤ p ≤ 38`, variable-length for `p > 38` or unconstrained | NULL is a zero-length blob |
 | `TIMESTAMP` | 8 B ns | least `i64` |
+| `TIMESTAMPTZ` (`TIMESTAMP WITH TIME ZONE`) | 8 B ns instant (UTC) | least `i64` |
+| `DATE` | 8 B ns (UTC midnight) | least `i64` |
+| `TIME` | 8 B ns since midnight | least `i64` |
 | `UUID` (`GUID`) | 16 B | all-zero GUID |
 | `SYMBOL` / `VARCHAR` / `TEXT` | 4 B dictionary index | `u32::MAX` |
 
@@ -1144,6 +1254,20 @@ that key's first observed timestamp: for `SAMPLE BY 1h ALIGN TO FIRST
 OBSERVATION` the AAPL rows land in buckets starting `09:30` (both days),
 not `09:00`.
 
+A trailing `TIME ZONE 'zone'` clause aligns buckets to that zone's
+local clock instead of UTC — for `SAMPLE BY 1d TIME ZONE
+'America/New_York'` the local day of 2024-03-10 is a 23-hour bucket
+(05:00Z–04:00Z) and 2024-11-03 is a 25-hour bucket. Bucket labels remain
+the bucket-start instant as a plain (UTC) timestamp, exactly as without
+the clause. The repeated fall-back hour produces two distinct buckets
+labelled by their start instants (the EDT and EST occurrences of
+01:00), `FILL` steps over the zone's real boundaries (so the 23-hour
+spring day is emitted as a bucket and the repeated hour is
+synthesised when empty), and with `ALIGN TO FIRST OBSERVATION` the
+buckets are spaced in absolute time from the anchor instant. Zoned
+`SAMPLE BY` always uses the generic path, so it is slower than the UTC
+fast paths; an unknown zone is refused with `22023`.
+
 Rules the planner enforces: the table needs a designated timestamp
 column; an explicit `GROUP BY` with `SAMPLE BY` is unsupported; the
 timestamp may only appear bare or inside aggregates; the usual
@@ -1857,7 +1981,7 @@ SELECT * FROM pg_catalog.pg_constraint;   -- same constraints, PG column names
 SELECT * FROM pg_catalog.pg_index;         -- PK / UNIQUE backing indexes
 SELECT * FROM information_schema.sequences;
 SELECT * FROM pg_catalog.pg_class WHERE relkind = 'S';   -- psql \ds
-SELECT * FROM information_schema.views;   -- empty: CREATE VIEW is unsupported
+SELECT * FROM information_schema.views;   -- CREATE VIEW definitions (relkind 'v' in pg_class)
 
 -- psql \d / \dt use these (already supported)
 SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c
@@ -1874,9 +1998,12 @@ SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
 ```
 
 `pg_stat_activity` lists the **real** pgwire connections: their pid, the
-startup `user` / `application_name`, peer address, `active` / `idle` state,
-current statement text and start timestamps. The row is removed when the
-connection drops. `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`
+startup `user` / `application_name`, peer address, `active` / `idle` /
+`idle in transaction` state, current statement text and start timestamps.
+`pg_backend_pid()` returns the same synthetic pid the connection registers
+here, so `pg_cancel_backend(pg_backend_pid())` signals self as in PostgreSQL.
+The row is removed when the connection drops. `pg_cancel_backend(pid)` and
+`pg_terminate_backend(pid)`
 accept a backend of the calling user and return `true` when it was
 signalled, `false` for an unknown pid or another user's backend;
 termination makes every later statement on that backend fail with SQLSTATE
@@ -1886,11 +2013,16 @@ view is empty there.
 `pg_stat_user_tables` reports `n_live_tup` from the engine's visible row
 count and `n_tup_ins` / `n_tup_upd` / `n_tup_del` from per-table counters
 maintained on the storage publish paths (relaxed atomics, one add per
-batch — INSERT throughput is unchanged). `last_vacuum` is set by a real
-VACUUM and is `NULL` until one happens. On a replicated leader the
-apply-side append also counts as an insert on that node; a replica counts
-the rows it applies. Statistics the engine does not collect (`seq_scan`,
-`n_dead_tup`, column histogram) are `NULL`, never invented.
+batch — INSERT throughput is unchanged). `last_vacuum` and `vacuum_count`
+are set by a real VACUUM (including an in-memory one, which is a successful
+no-op) and are `NULL` / `0` until one happens. **These per-table counters are
+in-memory atomics and reset to zero on a clean restart** (except
+`n_live_tup`, which is recomputed from live rows); a monitoring dashboard
+that needs history across restarts must persist it externally. On a
+replicated leader the apply-side append also counts as an insert on that
+node; a replica counts the rows it applies. Statistics the engine does not
+collect (`seq_scan`, `n_dead_tup`, column histogram) are `NULL`, never
+invented.
 `pg_stat_statements` is deliberately keyed by statement *kind* because the
 metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
 
@@ -1906,18 +2038,24 @@ SELECT table_name, designated_timestamp, cluster_by, row_count,
 
 `designated_timestamp` is the ordinary `TIMESTAMP` column that keys the
 daily partitions (`DATE` columns never do); it is `NULL` for an unpartitioned
-table. (`information_schema.views`, `routines`, `parameters`, `statistics`
-and `pg_locks` are truthfully empty: this branch has no CREATE VIEW, no
-user-defined routines, no ANALYZE data and no user-visible lock manager.)
+table. (`routines`, `parameters`, `statistics` and `pg_locks` are truthfully
+empty: this branch has no user-defined routines, no ANALYZE data and no
+user-visible lock manager.) User views created with `CREATE VIEW` are queryable
+and are reported in `information_schema.views`, `information_schema.tables`
+(as `VIEW`) and `pg_class` (`relkind = 'v'`).
 
-### Wiring PRIMARY KEYs from the keyed-table branch
+### PRIMARY KEY / UNIQUE / FOREIGN KEY constraints
 
-This branch does not yet accept table constraints in `CREATE TABLE` — the
-keyed-table work is owned by another worker and is not merged here. No
-constraint is invented from column types: `table_constraints` and friends
-are empty today. Every view is generated from the engine's declared
-metadata, so when the keyed-table branch lands it only has to call one
-method at CREATE/ALTER time:
+Keyed tables are supported: `CREATE TABLE ... (id LONG PRIMARY KEY, ...)`
+records real constraints, and `table_constraints`, `key_column_usage`,
+`constraint_column_usage`, `referential_constraints`, `pg_constraint` and
+`pg_index` report them with no guessing — unkeyed tables have no rows. Each
+PRIMARY KEY / UNIQUE constraint has a backing index with a matching row in
+`pg_class` (`relkind = 'i'`) and `pg_constraint.conindid`, so the joins used
+by `psql \di`, SQLAlchemy `get_indexes` and pgjdbc `getIndexInfo` agree.
+`pg_get_indexdef(oid)` and `pg_get_constraintdef(oid)` return the definitions.
+No constraint is invented from column types. Every view is generated from
+the engine's declared metadata; a caller registers constraints through:
 
 ```rust
 use esuyo_tsdb::sql::catalog_meta::{ConstraintKind, TableConstraint};
@@ -2434,7 +2572,17 @@ column lists are not supported, so list the values explicitly. At most
 256 generated columns are allowed. `NULL` aggregate inputs follow
 normal aggregate semantics (`sum` ignores NULLs and is NULL when no
 row matches; `count` is 0). With no input rows the result is empty but
-the schema is still reported. String `GROUP BY` keys are inferred as
+the schema is still reported. A `NULL` in the `IN` list matches rows
+whose pivot column is NULL (`IS NULL`, not `= NULL`, which is never
+true), so it produces a populated column rather than a permanently
+empty one.
+
+PIVOT works over a base table, a CTE, a subquery or a join. When a
+derived table supplies the input, its text-ish keys may arrive as TEXT
+rather than SYMBOL; mixed `(TEXT, DOUBLE)` implicit group keys are
+supported (the general grouping path uses canonical text keys when a
+key has no packed word), so these queries return the same rows as the
+equivalent direct pivot. String `GROUP BY` keys are inferred as
 `SYMBOL` internally; both `SYMBOL` and `TEXT` are `varchar` (OID 1043)
 on the wire, so `Describe` matches PostgreSQL.
 
@@ -2474,18 +2622,31 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM trades;
   `OFFSET`); `WITH TIES` and `PERCENT` are refused. `LIMIT ALL` also
   works. `VALUES` is usable as a query source.
 - `GROUPING()`/`GROUPING_ID()`, `IS DISTINCT FROM`, simple `CASE`,
-  `||` with NULL propagation, regex `~`/`~*`, `ILIKE`, `position()`
-  and `BETWEEN SYMMETRIC` work as in PostgreSQL.
+  `||` with NULL propagation, regex `~`/`~*` and `ILIKE`, `position()`
+  work as in PostgreSQL. `BETWEEN SYMMETRIC` is lowered to PostgreSQL's
+  `CASE WHEN a <= b THEN x BETWEEN a AND b ELSE x BETWEEN b AND a END`
+  and works in a select list, `WHERE`, `ORDER BY` and alongside further
+  `AND`/`OR` clauses. With a NULL bound the CASE condition is NULL, so
+  the ELSE branch decides: `5 BETWEEN SYMMETRIC NULL AND 10` is `false`.
+  A missing bound is a clean error (`0A000`), never a dropped connection.
 - Row constructors compare lexicographically with PostgreSQL NULL
-  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. Comparing rows of
-  different lengths is a type error.
+  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. For `<=`/`>=` the
+  first field is compared *strictly* (`a < c OR (a = c AND b <= d)`),
+  so `(1,2) <= (1,1)` is false. Comparing rows of different lengths is
+  a type error.
 - `ORDER BY expr USING <|>|<=|>=` maps to `ASC`/`DESC` (with `<=` and
   `>=` behaving the same as `<` and `>`); other operators are refused.
 - Scalar helpers: `to_hex(n)`, `md5(text)`, `translate(s, from, to)`,
-  `overlay(s PLACING r FROM i [FOR n])`,
+  `overlay(s PLACING r FROM i [FOR n])` (a start below 1 is an error,
+  as with `SUBSTRING`; a start past the end appends),
   `format(...)` (`%s`, `%d`, `%f`, `%.Nf`, `%I`, `%L`, `%%`; width and
-  position forms are refused), `LIKE ... ESCAPE`, `SIMILAR TO` /
-  `NOT SIMILAR TO`.
+  position forms are refused; a value that cannot be converted for
+  `%d`/`%f` raises a cast-style error instead of emitting an empty
+  string), `LIKE ... ESCAPE` and `SIMILAR TO` / `NOT SIMILAR TO`.
+  `ESCAPE ''` disables escaping entirely. With any escape character,
+  an escaped escape is one literal occurrence (`'!' SIMILAR TO '!!'
+  ESCAPE '!'` is true); a non-backslash escape makes `\` an ordinary
+  character. An invalid/overlong ESCAPE is an error, not a guess.
 - `TABLESAMPLE` is refused (`0A000`) rather than silently returning
   all rows. `encode()`/`decode()` are refused because `BYTEA` is not
   supported — use `to_hex()`/`md5()` for hex output.
@@ -2592,13 +2753,25 @@ each verified against the code/tests on this branch:
   default (PostgreSQL-compatible), or nine with
   `SET esuyo_timestamp_precision = 9`. Binary wire/binary `COPY` remain
   microsecond-fixed; `ts::text` always uses the six-digit cast. See
-  [Timestamp precision](#timestamp-precision-and-client-introspection-helpers);
-  `::timestamptz` is treated as UTC.
-  Timestamp ± interval arithmetic **is** supported, including on a
-  column (`SELECT ts + interval '1 day' FROM t`, and literal forms such
-  as `'2026-12-11 10:00:00'::timestamp + interval '1 day'`), returning a
-  `timestamp`. A bare `INTERVAL '1 day'` expression (without a timestamp
-  operand) is still unsupported (`0A000`).
+  [Timestamp precision](#timestamp-precision-and-client-introspection-helpers).
+  `TIMESTAMPTZ` and `TIME` are real types now (distinct schema tokens
+  `timestamptz`/`time` over the same 8-byte storage, so older binaries
+  refuse such tables); casting a wall timestamp to `timestamptz` reads
+  it in the session zone, as in PostgreSQL. Timestamp ± interval
+  arithmetic **is** supported, including on a column (`SELECT ts +
+  interval '1 day' FROM t`, and literal forms such as
+  `'2026-12-11 10:00:00'::timestamp + interval '1 day'`), returning a
+  `timestamp`, and bare `INTERVAL` expressions are fully supported
+  (arithmetic, scaling, `extract`, `justify_*`) — but `INTERVAL`
+  **columns** are refused at `CREATE TABLE`. See
+  [Time zones, TIMESTAMPTZ, TIME and intervals](#time-zones-timestamptz-time-and-intervals)
+  for zone semantics and the accepted deviations:
+  `date_trunc(unit, plain_timestamp, zone)` validates the zone but
+  otherwise ignores it, `localtime` is refused (no host tzdata by
+  design), `timezone(zone, time)` returns the time-of-day unchanged, `TIMETZ`
+  input offsets are ignored, and inserting a `TIMESTAMPTZ` value into a
+  plain `TIMESTAMP` column stores the instant nanoseconds unchanged on
+  some paths instead of converting to the session wall reading.
 
  - **DATE arithmetic and casts (PostgreSQL semantics):** `DATE` is a distinct
    SQL type whose stored bytes are the same UTC-midnight nanoseconds used by

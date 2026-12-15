@@ -27,10 +27,12 @@ use crate::types::{
 use super::catalog::SymSnapshot;
 use super::ext_agg::ExtAggFunc;
 use super::scalar_extra::{apply_extra, extract_float_field, extract_int_field};
+use super::tz::{self, PgInterval};
 use super::value::{
     date_add_days, date_diff_days, date_trunc_ns, decimal_to_i64_round, float_to_i64_round,
-    float_to_i64_trunc, format_date_ns, parse_date_ns, parse_timestamp_ns, start_of_day_ns,
-    ExtractPart, SqlType, Value,
+    float_to_i64_trunc, format_date_ns, format_time_ns, format_timestamptz_ns, parse_date_ns,
+    parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns, start_of_day_ns, ExtractPart, SqlType,
+    Value, NS_PER_DAY,
 };
 
 /// Unary operators in the typed expression tree.
@@ -407,6 +409,9 @@ impl Expr {
                 Value::Text(_) => SqlType::Text,
                 Value::Timestamp(_) => SqlType::Timestamp,
                 Value::Date(_) => SqlType::Date,
+                Value::Time(_) => SqlType::Time,
+                Value::TimestampTz(_) => SqlType::TimestampTz,
+                Value::Interval(_) => SqlType::Interval,
                 Value::Numeric(_) => SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED),
                 Value::Uuid(_) => SqlType::Uuid,
             },
@@ -679,6 +684,8 @@ pub enum ScalarRef<'a> {
     Numeric16(i128, i32),
     /// Borrowed exact decimal (expression intermediates).
     Decimal(&'a Decimal),
+    /// Interval (expression-only; months/days/ns fields).
+    Interval(PgInterval),
     /// UUID/GUID (owned copy; 16 bytes).
     Uuid(crate::uuid::Uuid),
 }
@@ -724,6 +731,7 @@ impl<'a> ScalarRef<'a> {
                 }
             }
             ScalarRef::Decimal(d) => Value::Numeric(d.clone()),
+            ScalarRef::Interval(iv) => Value::Interval(iv),
             ScalarRef::Uuid(u) => Value::Uuid(u),
         }
     }
@@ -747,6 +755,11 @@ pub fn value_scalar<'a>(v: &'a Value) -> ScalarRef<'a> {
         // A DATE is a midnight timestamp in the type-erased evaluator;
         // the planned result type re-tags it when materialised.
         Value::Date(ns) => ScalarRef::Timestamp(*ns),
+        // TIME / TIMESTAMPTZ travel type-erased as Timestamp scalars;
+        // the planned result type re-tags them on materialisation.
+        Value::Time(ns) => ScalarRef::Timestamp(*ns),
+        Value::TimestampTz(ns) => ScalarRef::Timestamp(*ns),
+        Value::Interval(iv) => ScalarRef::Interval(*iv),
         Value::Numeric(d) => ScalarRef::Decimal(d),
         Value::Uuid(u) => ScalarRef::Uuid(*u),
     }
@@ -847,6 +860,7 @@ fn scalar_kind(s: ScalarRef<'_>) -> &'static str {
         ScalarRef::Symbol(_) => "symbol",
         ScalarRef::Text(_) => "text",
         ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => "numeric",
+        ScalarRef::Interval(_) => "interval",
         ScalarRef::Uuid(_) => "uuid",
     }
 }
@@ -944,6 +958,25 @@ pub fn compare_scalars(
         }));
     }
     match (a, b) {
+        (ScalarRef::Interval(x), ScalarRef::Interval(y)) => {
+            Ok(Some(x.total_ns_pg().cmp(&y.total_ns_pg())))
+        }
+        (ScalarRef::Interval(_), ScalarRef::Text(_))
+        | (ScalarRef::Text(_), ScalarRef::Interval(_)) => {
+            let parse = |s: ScalarRef<'_>| -> Result<Option<PgInterval>> {
+                match s {
+                    ScalarRef::Interval(iv) => Ok(Some(iv)),
+                    ScalarRef::Text(t) => tz::parse_interval_full(t).map(Some).ok_or_else(|| {
+                        Error::TypeError(format!("invalid input syntax for type interval: {t:?}"))
+                    }),
+                    _ => Ok(None),
+                }
+            };
+            match (parse(a)?, parse(b)?) {
+                (Some(x), Some(y)) => Ok(Some(x.total_ns_pg().cmp(&y.total_ns_pg()))),
+                _ => Ok(None),
+            }
+        }
         (ScalarRef::Timestamp(x), ScalarRef::Timestamp(y)) => Ok(Some(x.cmp(&y))),
         (ScalarRef::Timestamp(_), ScalarRef::Text(_))
         | (ScalarRef::Text(_), ScalarRef::Timestamp(_)) => {
@@ -1066,7 +1099,8 @@ fn value_kind_rank(v: &Value) -> u8 {
         Value::Long(_) => 2,
         Value::Float(_) => 3,
         Value::Text(_) => 4,
-        Value::Timestamp(_) | Value::Date(_) => 5,
+        Value::Timestamp(_) | Value::Date(_) | Value::Time(_) | Value::TimestampTz(_) => 5,
+        Value::Interval(_) => 8,
         Value::Numeric(_) => 6,
         Value::Uuid(_) => 7,
     }
@@ -1288,6 +1322,47 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 scalar_kind(s)
             ))),
         },
+        SqlType::Time => match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::Time(ns.rem_euclid(NS_PER_DAY))),
+            ScalarRef::Text(t) => Ok(Value::Time(parse_time_ns(t)?)),
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to time",
+                scalar_kind(s)
+            ))),
+        },
+        SqlType::TimestampTz => match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::TimestampTz(ns)),
+            ScalarRef::Text(t) => Ok(Value::TimestampTz(parse_timestamptz_ns(
+                t,
+                tz::current_zone(),
+            )?)),
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to timestamptz",
+                scalar_kind(s)
+            ))),
+        },
+        SqlType::Interval => match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Interval(iv) => Ok(Value::Interval(iv)),
+            ScalarRef::Text(t) => {
+                tz::parse_interval_full(t)
+                    .map(Value::Interval)
+                    .ok_or_else(|| {
+                        Error::TypeError(format!("invalid input syntax for type interval: {t:?}"))
+                    })
+            }
+            ScalarRef::Long(ns) => Ok(Value::Interval(PgInterval {
+                months: 0,
+                days: 0,
+                ns,
+            })),
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to interval",
+                scalar_kind(s)
+            ))),
+        },
         // A cast to `json`/`jsonb` validates the text and keeps its
         // PostgreSQL text-format representation (canonical for jsonb).
         SqlType::Json | SqlType::Jsonb => match scalar_to_text_string(s, dict) {
@@ -1318,6 +1393,72 @@ fn cast_expr_scalar(
         return match s {
             ScalarRef::Null => Ok(Value::Null),
             ScalarRef::Timestamp(ns) => Ok(Value::Text(format_date_ns(ns))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    // TIME / TIMESTAMPTZ travel as Timestamp scalars; the source type
+    // decides the conversion (session-zone wall clock for TIMESTAMPTZ).
+    if matches!(target, SqlType::Text | SqlType::Symbol) {
+        if source == SqlType::Time {
+            return match s {
+                ScalarRef::Null => Ok(Value::Null),
+                ScalarRef::Timestamp(ns) => Ok(Value::Text(format_time_ns(ns))),
+                _ => cast_scalar(s, target, dict),
+            };
+        }
+        if source == SqlType::TimestampTz {
+            return match s {
+                ScalarRef::Null => Ok(Value::Null),
+                ScalarRef::Timestamp(ns) => {
+                    Ok(Value::Text(format_timestamptz_ns(ns, tz::current_zone())))
+                }
+                _ => cast_scalar(s, target, dict),
+            };
+        }
+        if source == SqlType::Interval {
+            return match s {
+                ScalarRef::Null => Ok(Value::Null),
+                ScalarRef::Interval(iv) => Ok(Value::Text(tz::format_interval_pg(iv))),
+                _ => cast_scalar(s, target, dict),
+            };
+        }
+    }
+    if source == SqlType::TimestampTz && target == SqlType::Timestamp {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::Timestamp(tz::current_zone().utc_to_wall(ns))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    if source == SqlType::Timestamp && target == SqlType::TimestampTz {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::TimestampTz(tz::current_zone().wall_to_utc(ns))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    if source == SqlType::TimestampTz && target == SqlType::Time {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::Time(
+                tz::current_zone().utc_to_wall(ns).rem_euclid(NS_PER_DAY),
+            )),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    if source == SqlType::TimestampTz && target == SqlType::Date {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::Date(start_of_day_ns(
+                tz::current_zone().utc_to_wall(ns),
+            ))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    if source == SqlType::Time && target == SqlType::Text {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::Text(format_time_ns(ns))),
             _ => cast_scalar(s, target, dict),
         };
     }
@@ -1383,9 +1524,26 @@ pub fn apply_binary_scalar(
             if l.is_null() || r.is_null() {
                 return Ok(Value::Null);
             }
-            let ord = match compare_scalars(l, r, dict)? {
-                Some(o) => o,
-                None => return Ok(Value::Null),
+            // Mixed TIMESTAMPTZ vs TIMESTAMP: PostgreSQL reads the plain
+            // timestamp in the session zone before comparing instants.
+            let mixed_zone = (left_ty == SqlType::TimestampTz && right_ty == SqlType::Timestamp)
+                || (left_ty == SqlType::Timestamp && right_ty == SqlType::TimestampTz);
+            let ord = if mixed_zone {
+                let zone = tz::current_zone();
+                let conv = |s: ScalarRef<'_>, t: SqlType| -> Result<i64> {
+                    let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                    Ok(if t == SqlType::Timestamp {
+                        zone.wall_to_utc(ns)
+                    } else {
+                        ns
+                    })
+                };
+                conv(l, left_ty)?.cmp(&conv(r, right_ty)?)
+            } else {
+                match compare_scalars(l, r, dict)? {
+                    Some(o) => o,
+                    None => return Ok(Value::Null),
+                }
             };
             let hit = match op {
                 BinaryOp::Eq => ord == Ordering::Equal,
@@ -1411,6 +1569,155 @@ pub fn apply_binary_scalar(
     // Arithmetic.
     if l.is_null() || r.is_null() {
         return Ok(Value::Null);
+    }
+    // Interval / TIME / TIMESTAMPTZ arithmetic (PostgreSQL rules).
+    {
+        let iv = |s: ScalarRef<'_>| -> Option<PgInterval> {
+            match s {
+                ScalarRef::Interval(v) => Some(v),
+                _ => None,
+            }
+        };
+        let ts_ns = |s: ScalarRef<'_>| -> Result<i64> {
+            scalar_to_timestamp(s)?.ok_or_else(|| overflow_err("timestamp out of range"))
+        };
+        let cal_ty = |t: SqlType| {
+            matches!(
+                t,
+                SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date | SqlType::Time
+            )
+        };
+        // interval op interval / interval * number / number * interval.
+        if result_ty == SqlType::Interval {
+            if let (Some(a), Some(b)) = (iv(l), iv(r)) {
+                return match op {
+                    BinaryOp::Plus => a
+                        .add(b)
+                        .map(Value::Interval)
+                        .ok_or_else(|| overflow_err("interval overflowed")),
+                    BinaryOp::Minus => a
+                        .add(b.negated())
+                        .map(Value::Interval)
+                        .ok_or_else(|| overflow_err("interval overflowed")),
+                    _ => Err(Error::TypeError(format!(
+                        "operator {op:?} is not defined for interval and interval"
+                    ))),
+                };
+            }
+            if let Some(a) = iv(l) {
+                if matches!(op, BinaryOp::Multiply | BinaryOp::Divide) {
+                    let f = scalar_as_f64(r)
+                        .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+                    let f = if op == BinaryOp::Divide {
+                        if f == 0.0 {
+                            return Err(Error::DivisionByZero);
+                        }
+                        1.0 / f
+                    } else {
+                        f
+                    };
+                    return a
+                        .scale(f)
+                        .map(Value::Interval)
+                        .ok_or_else(|| overflow_err("interval overflowed"));
+                }
+            }
+            if let Some(b) = iv(r) {
+                if op == BinaryOp::Multiply {
+                    let f = scalar_as_f64(l)
+                        .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+                    return b
+                        .scale(f)
+                        .map(Value::Interval)
+                        .ok_or_else(|| overflow_err("interval overflowed"));
+                }
+            }
+            // timestamp/timestamptz differences and time - time ->
+            // interval (mixed plain/timestamptz reads the plain side
+            // in the session zone, as PostgreSQL does).
+            if op == BinaryOp::Minus
+                && ((left_ty == SqlType::TimestampTz && right_ty == SqlType::TimestampTz)
+                    || (left_ty == SqlType::Time && right_ty == SqlType::Time)
+                    || (left_ty == SqlType::Timestamp && right_ty == SqlType::Timestamp)
+                    || (matches!(left_ty, SqlType::Timestamp | SqlType::TimestampTz)
+                        && matches!(right_ty, SqlType::Timestamp | SqlType::TimestampTz)
+                        && (left_ty == SqlType::TimestampTz || right_ty == SqlType::TimestampTz)))
+            {
+                let zone = tz::current_zone();
+                let conv = |s: ScalarRef<'_>, t: SqlType| -> Result<i64> {
+                    let ns = ts_ns(s)?;
+                    Ok(
+                        if t == SqlType::Timestamp && left_ty == SqlType::TimestampTz
+                            || t == SqlType::Timestamp && right_ty == SqlType::TimestampTz
+                        {
+                            zone.wall_to_utc(ns)
+                        } else {
+                            ns
+                        },
+                    )
+                };
+                let a = conv(l, left_ty)?;
+                let b = conv(r, right_ty)?;
+                return a
+                    .checked_sub(b)
+                    .map(|diff| {
+                        // PostgreSQL splits timestamp differences into a
+                        // trunc-toward-zero day count plus a same-sign
+                        // time remainder; TIME differences (< 24h) stay a
+                        // pure time field.
+                        let (days, ns) = if left_ty == SqlType::Time {
+                            (0, diff)
+                        } else {
+                            let d = diff / crate::sql::value::NS_PER_DAY;
+                            (d, diff - d * crate::sql::value::NS_PER_DAY)
+                        };
+                        Value::Interval(PgInterval {
+                            months: 0,
+                            days,
+                            ns,
+                        })
+                    })
+                    .ok_or_else(|| overflow_err("interval overflowed"));
+            }
+            return Err(Error::TypeError(format!(
+                "operator {op:?} is not defined for {left_ty} and {right_ty}"
+            )));
+        }
+        // calendar +/- interval (either order for '+').
+        if (cal_ty(left_ty) && iv(r).is_some()) || (cal_ty(right_ty) && iv(l).is_some()) {
+            let (base_s, base_ty, interval, sign) = if iv(r).is_some() {
+                (l, left_ty, iv(r).expect("interval"), 1i64)
+            } else {
+                (r, right_ty, iv(l).expect("interval"), 1i64)
+            };
+            if iv(l).is_some() && op == BinaryOp::Minus {
+                return Err(Error::TypeError(
+                    "operator is not defined for interval and a timestamp type".into(),
+                ));
+            }
+            let iv = if op == BinaryOp::Minus && iv(r).is_some() {
+                interval.negated()
+            } else {
+                let _ = sign;
+                interval
+            };
+            let base = ts_ns(base_s)?;
+            let zone = tz::current_zone();
+            return match base_ty {
+                SqlType::Timestamp => tz::add_interval_to_wall(base, iv).map(Value::Timestamp),
+                SqlType::TimestampTz => {
+                    tz::add_interval_to_instant(base, iv, zone).map(Value::TimestampTz)
+                }
+                SqlType::Date => {
+                    tz::add_interval_to_wall(base, iv).map(|ns| Value::Date(start_of_day_ns(ns)))
+                }
+                SqlType::Time => Ok(Value::Time(tz::add_interval_to_time(base, iv))),
+                _ => Err(Error::TypeError("internal: calendar operand".into())),
+            };
+        }
+        // date +/- interval handled above; tstz must not fall into the
+        // plain-timestamp block below with raw-ns semantics for
+        // integer operands (no such PG operator) — planner refuses.
     }
     // Date arithmetic: +/- whole days keeps the midnight value (a DATE),
     // date - date yields an integer number of days. Timestamps carrying a
@@ -1621,6 +1928,7 @@ pub fn apply_unary_scalar(op: UnaryOp, s: ScalarRef<'_>) -> Result<Value> {
         },
         UnaryOp::Plus => match s {
             ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Interval(iv) => Ok(Value::Interval(iv)),
             ScalarRef::Long(v) => Ok(Value::Long(v)),
             ScalarRef::Float(f) => Ok(float_value(f)),
             s if scalar_is_decimal_family(s) => Ok(Value::Numeric(scalar_decimal_required(s)?)),
@@ -1631,6 +1939,7 @@ pub fn apply_unary_scalar(op: UnaryOp, s: ScalarRef<'_>) -> Result<Value> {
         },
         UnaryOp::Minus => match s {
             ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Interval(iv) => Ok(Value::Interval(iv.negated())),
             ScalarRef::Long(v) => v
                 .checked_neg()
                 .map(Value::Long)
@@ -1717,7 +2026,7 @@ fn session_setting_value(key: &str) -> String {
         "server_version" => "16.0 (esuyo-tsdb 0.1)".into(),
         "server_encoding" | "client_encoding" => "UTF8".into(),
         "datestyle" => "ISO, MDY".into(),
-        "timezone" => "UTC".into(),
+        "timezone" => tz::current_zone_name(),
         "integer_datetimes" => "on".into(),
         "standard_conforming_strings" => "on".into(),
         "search_path" => "\"$user\", public".into(),
@@ -1789,6 +2098,7 @@ pub fn apply_function_scalar(
                 ScalarRef::Long(_) => "bigint",
                 ScalarRef::Float(_) => "double precision",
                 ScalarRef::Timestamp(_) => "timestamp without time zone",
+                ScalarRef::Interval(_) => "interval",
                 ScalarRef::Text(_) | ScalarRef::Symbol(_) => "text",
                 ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => {
                     "numeric"
@@ -2003,6 +2313,12 @@ pub fn apply_function_scalar(
             }
         }
         "format" => {
+            // Numeric specifiers must fail like an ordinary cast rather
+            // than silently emitting an empty string or zero.
+            fn bad_format_number(v: ScalarRef<'_>, dict: &SymSnapshot, ty: &str) -> Error {
+                let t = scalar_to_text_string(v, dict).unwrap_or_default();
+                Error::TypeError(format!("invalid {ty} literal: {t:?}"))
+            }
             let fmt = args.first().copied().unwrap_or(ScalarRef::Null);
             match scalar_to_text_string(fmt, dict) {
                 None => Ok(Value::Null),
@@ -2035,10 +2351,17 @@ pub fn apply_function_scalar(
                                 match (kind, a) {
                                     (Some('f'), ScalarRef::Null) => out.push_str("NULL"),
                                     (Some('f'), v) => {
-                                        let f = scalar_as_f64(v).unwrap_or(0.0);
+                                        let f = scalar_as_f64(v)
+                                            .ok_or_else(|| bad_format_number(v, dict, "double"))?;
                                         out.push_str(&format!("{f:.p$}"));
                                     }
-                                    (Some('s' | 'd' | 'I' | 'L'), v) => {
+                                    (Some('d'), ScalarRef::Null) => out.push_str("NULL"),
+                                    (Some('d'), v) => {
+                                        let n = scalar_as_i64(v)
+                                            .ok_or_else(|| bad_format_number(v, dict, "long"))?;
+                                        out.push_str(&n.to_string());
+                                    }
+                                    (Some('s' | 'I' | 'L'), v) => {
                                         let s = scalar_to_text_string(v, dict).unwrap_or_default();
                                         let s: String = s.chars().take(p).collect();
                                         out.push_str(&s);
@@ -2061,18 +2384,20 @@ pub fn apply_function_scalar(
                                     } else if kind == 'd' {
                                         match scalar_as_i64(a) {
                                             Some(n) => out.push_str(&n.to_string()),
-                                            None => out.push_str(
-                                                &scalar_as_f64(a)
-                                                    .map(|f| (f as i64).to_string())
-                                                    .unwrap_or_default(),
-                                            ),
+                                            None => match scalar_as_f64(a) {
+                                                Some(f) => out.push_str(&(f as i64).to_string()),
+                                                None => {
+                                                    return Err(bad_format_number(a, dict, "long"))
+                                                }
+                                            },
                                         }
                                     } else {
-                                        out.push_str(
-                                            &scalar_as_f64(a)
-                                                .map(|f| format!("{f:.6}"))
-                                                .unwrap_or_default(),
-                                        );
+                                        match scalar_as_f64(a) {
+                                            Some(f) => out.push_str(&format!("{f:.6}")),
+                                            None => {
+                                                return Err(bad_format_number(a, dict, "double"))
+                                            }
+                                        }
                                     }
                                     continue;
                                 }
@@ -2110,7 +2435,72 @@ pub fn apply_function_scalar(
             }
             let unit_text = scalar_to_text_string(unit, dict).unwrap_or_default();
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
-            Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
+            if ty == SqlType::TimestampTz {
+                let zone = match args.get(2).copied() {
+                    Some(z) if !z.is_null() => {
+                        let name = scalar_to_text_string(z, dict).unwrap_or_default();
+                        tz::parse_zone(&name)?
+                    }
+                    _ => tz::current_zone(),
+                };
+                Ok(Value::TimestampTz(tz::date_trunc_in_zone(
+                    &unit_text, ns, zone,
+                )?))
+            } else if args.len() > 2 && !args[2].is_null() {
+                // date_trunc(unit, timestamp, zone): truncating a plain
+                // wall time in a zone is the wall truncation itself,
+                // but an unrecognized zone is an error (22023), as in
+                // PostgreSQL, not silently ignored.
+                let name = scalar_to_text_string(args[2], dict).unwrap_or_default();
+                tz::parse_zone(&name)?;
+                Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
+            } else {
+                Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
+            }
+        }
+        "timezone" | "__at_time_zone" => {
+            let zone_arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            let ts = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if zone_arg.is_null() || ts.is_null() {
+                return Ok(Value::Null);
+            }
+            let zone_name = scalar_to_text_string(zone_arg, dict).unwrap_or_default();
+            let zone = tz::parse_zone(&zone_name)?;
+            let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
+            Ok(match ty {
+                // plain timestamp -> timestamptz: read wall in zone.
+                SqlType::TimestampTz => Value::TimestampTz(zone.wall_to_utc(ns)),
+                // timestamptz -> plain timestamp: wall reading.
+                SqlType::Timestamp => Value::Timestamp(zone.utc_to_wall(ns)),
+                SqlType::Time => Value::Time(ns.rem_euclid(NS_PER_DAY)),
+                _ => Value::Timestamp(zone.utc_to_wall(ns)),
+            })
+        }
+        "justify_days" | "justify_hours" | "justify_minutes" | "justify_interval" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() {
+                return Ok(Value::Null);
+            }
+            let iv = match x {
+                ScalarRef::Interval(iv) => iv,
+                ScalarRef::Long(ns) => PgInterval {
+                    months: 0,
+                    days: 0,
+                    ns,
+                },
+                other => {
+                    return Err(Error::TypeError(format!(
+                        "{name} requires an interval argument, got {}",
+                        scalar_kind(other)
+                    )))
+                }
+            };
+            Ok(Value::Interval(match name {
+                "justify_days" => tz::justify_days(iv),
+                "justify_hours" => tz::justify_hours(iv),
+                "justify_minutes" => tz::justify_minutes(iv),
+                _ => tz::justify_interval(iv),
+            }))
         }
         "extract" => {
             let field = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -2119,9 +2509,37 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
+            if let ScalarRef::Interval(iv) = ts {
+                if let Some(f) = tz::extract_interval_float(&field_text, iv) {
+                    return Ok(float_value(f));
+                }
+                return tz::extract_interval_int(&field_text, iv)
+                    .map(Value::Long)
+                    .ok_or_else(|| {
+                        Error::Unsupported(format!(
+                            "extract part {field_text:?} is not supported for interval"
+                        ))
+                    });
+            }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             if let Some(f) = extract_float_field(&field_text, ns) {
                 Ok(float_value(f))
+            } else if matches!(
+                field_text.trim().to_ascii_lowercase().as_str(),
+                "timezone"
+                    | "timezone_hour"
+                    | "timezone_hours"
+                    | "timezone_minute"
+                    | "timezone_minutes"
+            ) {
+                // `extract(timezone_hour FROM tstz)` reaching the
+                // scalar path (date_part-style calls and const
+                // folding): answer in the session zone.
+                Ok(Value::Long(tz::extract_from_instant(
+                    &field_text,
+                    ns,
+                    tz::current_zone(),
+                )?))
             } else {
                 Ok(Value::Long(extract_int_field(&field_text, ns)?))
             }
@@ -2133,11 +2551,37 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
+            if let ScalarRef::Interval(iv) = ts {
+                if let Some(f) = tz::extract_interval_float(&field_text, iv) {
+                    return Ok(float_value(f));
+                }
+                let part = tz::extract_interval_int(&field_text, iv).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "extract part {field_text:?} is not supported for interval"
+                    ))
+                })?;
+                return Ok(if ty == SqlType::Float {
+                    float_value(part as f64)
+                } else {
+                    Value::Long(part)
+                });
+            }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             if let Some(f) = extract_float_field(&field_text, ns) {
                 Ok(float_value(f))
             } else {
-                let part = extract_int_field(&field_text, ns)?;
+                let part = if matches!(
+                    field_text.trim().to_ascii_lowercase().as_str(),
+                    "timezone"
+                        | "timezone_hour"
+                        | "timezone_hours"
+                        | "timezone_minute"
+                        | "timezone_minutes"
+                ) {
+                    tz::extract_from_instant(&field_text, ns, tz::current_zone())?
+                } else {
+                    extract_int_field(&field_text, ns)?
+                };
                 if ty == SqlType::Float {
                     Ok(float_value(part as f64))
                 } else {
@@ -2470,12 +2914,21 @@ pub fn apply_function_scalar(
         | "pg_ts_template_is_visible"
         | "pg_opfamily_is_visible"
         | "pg_statistics_obj_is_visible" => Ok(Value::Bool(true)),
+        "pg_get_indexdef" | "pg_get_constraintdef" => {
+            // Definitions are published by the catalog view builder
+            // alongside the pg_index / pg_constraint rows, so a client
+            // reading those rows gets the matching definition. Objects
+            // whose SQL is not retained (e.g. CHECK expressions) stay
+            // NULL rather than being guessed.
+            let oid = args.first().copied().and_then(scalar_as_i64);
+            Ok(oid
+                .and_then(super::catalog_meta::definition)
+                .map_or(Value::Null, Value::Text))
+        }
         "obj_description"
         | "col_description"
         | "shobj_description"
         | "pg_get_expr"
-        | "pg_get_constraintdef"
-        | "pg_get_indexdef"
         | "pg_get_function_result"
         | "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
@@ -2604,7 +3057,19 @@ pub fn apply_function_scalar(
         "version" => Ok(Value::Text("PostgreSQL 16.0 on esuyo-tsdb 0.1".into())),
         "current_database" => Ok(Value::Text("esuyo".into())),
         "current_schema" => Ok(Value::Text("public".into())),
-        "pg_backend_pid" => Ok(Value::Long(i64::from(std::process::id()))),
+        "pg_backend_pid" => {
+            // Over the wire this is the same synthetic pid the startup
+            // handler registered in `pg_stat_activity`, so the standard
+            // `pg_cancel_backend(pg_backend_pid())` idiom signals self.
+            // Embedded engines have no wire session: report the OS pid.
+            let wire_pid = super::sessions::current_pid();
+            let pid = if wire_pid == 0 {
+                std::process::id() as i64
+            } else {
+                i64::from(wire_pid)
+            };
+            Ok(Value::Long(pid))
+        }
         // Backend administration. Like PostgreSQL these take a pid and
         // return whether the target was signalled; another user's backend
         // is refused. `current_user` is the single engine role.
@@ -3139,6 +3604,8 @@ pub enum Vector<'a> {
     UuidVec(Vec<Option<crate::uuid::Uuid>>),
     /// UUID values borrowed from a materialised relation.
     UuidOptSlice(&'a [Option<crate::uuid::Uuid>]),
+    /// Interval values from an expression (expression-only type).
+    IntervalVec(Vec<Option<PgInterval>>),
 }
 
 impl<'a> Vector<'a> {
@@ -3260,6 +3727,10 @@ impl<'a> Vector<'a> {
             },
             Vector::UuidOptSlice(v) => match v.get(i) {
                 Some(Some(u)) => ScalarRef::Uuid(*u),
+                _ => ScalarRef::Null,
+            },
+            Vector::IntervalVec(v) => match v.get(i) {
+                Some(Some(iv)) => ScalarRef::Interval(*iv),
                 _ => ScalarRef::Null,
             },
         }
@@ -3539,6 +4010,68 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                             Some(ns)
                         }
                     }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        SqlType::Time => Vector::TimestampVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Time(ns) => {
+                        if ns == TIMESTAMP_NULL {
+                            None
+                        } else if ns == NS_PER_DAY {
+                            // Preserve the distinct parsed 24:00:00
+                            // maximum (PG); only arithmetic wraps it.
+                            // Genuine timestamp->time casts already
+                            // wrapped at the scalar cast stage.
+                            Some(ns)
+                        } else {
+                            Some(ns.rem_euclid(NS_PER_DAY))
+                        }
+                    }
+                    // `TimestampVec` erases the TIME tag, so a
+                    // `Timestamp(NS_PER_DAY)` reaching this TIME-typed
+                    // builder via a tag-erasing carrier is the
+                    // preserved 24:00 case; scalar timestamp->time
+                    // casts produce `Value::Time(0)` above instead.
+                    Value::Timestamp(ns) => {
+                        if ns == NS_PER_DAY {
+                            Some(ns)
+                        } else {
+                            Some(ns.rem_euclid(NS_PER_DAY))
+                        }
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        SqlType::TimestampTz => Vector::TimestampVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::TimestampTz(ns) | Value::Timestamp(ns) => {
+                        if ns == TIMESTAMP_NULL {
+                            None
+                        } else {
+                            Some(ns)
+                        }
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        SqlType::Interval => Vector::IntervalVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Interval(iv) => Some(iv),
+                    Value::Long(ns) => Some(PgInterval {
+                        months: 0,
+                        days: 0,
+                        ns,
+                    }),
                     _ => None,
                 })
                 .collect(),
@@ -4834,6 +5367,7 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
         Vector::UuidSlice(s) => s.iter().map(|u| hit(u.is_null())).collect(),
         Vector::UuidVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::UuidOptSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::IntervalVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
     }
 }
 
@@ -5196,22 +5730,32 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
             // Fast path: symbol/text column against a constant pattern
             // (dictionary strings are looked up in place, no copies).
             let fast = match (&xv, &pv) {
-                (Vector::SymbolSlice(s), Vector::Const(Value::Text(pat))) => Some(
-                    s.iter()
-                        .map(|&idx| {
-                            if idx == SYMBOL_NULL {
-                                -1
-                            } else {
-                                match chunk.dict.get_str(idx) {
-                                    Some(t) => {
-                                        tri_hit(like_match(t, pat, *case_insensitive) != *negated)
-                                    }
-                                    None => -1,
+                (Vector::SymbolSlice(s), Vector::Const(Value::Text(pat))) => {
+                    // A symbol column has at most a few thousand distinct
+                    // strings but can span tens of millions of rows. Evaluate
+                    // LIKE once per dictionary entry (including NULL/invalid
+                    // slots) instead of resolving a string and running the
+                    // pattern matcher on every row. The id -> tri-state array
+                    // is tiny and built once per chunk.
+                    let dict_len = chunk.dict.len();
+                    let mut by_id = vec![-1i8; dict_len];
+                    for (idx, cell) in by_id.iter_mut().enumerate() {
+                        if let Some(t) = chunk.dict.get_str(idx as u32) {
+                            *cell = tri_hit(like_match(t, pat, *case_insensitive) != *negated);
+                        }
+                    }
+                    Some(
+                        s.iter()
+                            .map(|&idx| {
+                                if idx == SYMBOL_NULL || idx as usize >= dict_len {
+                                    -1
+                                } else {
+                                    by_id[idx as usize]
                                 }
-                            }
-                        })
-                        .collect::<Vec<i8>>(),
-                ),
+                            })
+                            .collect::<Vec<i8>>(),
+                    )
+                }
                 (Vector::TextVec(s), Vector::Const(Value::Text(pat))) => Some(
                     s.iter()
                         .map(|o| match o {
@@ -5502,6 +6046,17 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             if name == "now" {
                 return Ok(Vector::Const(Value::Timestamp(chunk.now_ns)));
             }
+            // pg_typeof reports the *planned* argument type: the
+            // scalar carriers erase TIME/DATE/TIMESTAMPTZ into plain
+            // timestamps, so answer from `args[0].ty()` when known.
+            if name == "pg_typeof" {
+                if let Some(arg) = args.first() {
+                    if arg.ty() != SqlType::Null {
+                        let name = arg.ty().pg_typeof_name();
+                        return Ok(Vector::Const(Value::Text(name.to_string())));
+                    }
+                }
+            }
             let mut arg_vecs = Vec::with_capacity(args.len());
             for a in args {
                 arg_vecs.push(eval_expr(a, chunk)?);
@@ -5524,7 +6079,71 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             build_typed_vector(values, *ty)
         }
         Expr::Extract { field, expr } => {
+            let child_ty = expr.ty();
             let arg = eval_expr(expr, chunk)?;
+            // Interval and TIMESTAMPTZ extraction are type-aware.
+            if child_ty == SqlType::Interval {
+                let is_float = tz::extract_interval_float(field, PgInterval::ZERO).is_some();
+                if is_float {
+                    let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        match arg.get_scalar(i, chunk.dict) {
+                            ScalarRef::Interval(iv) => {
+                                out.push(tz::extract_interval_float(field, iv))
+                            }
+                            _ => out.push(None),
+                        }
+                    }
+                    return Ok(Vector::FloatVec(out));
+                }
+                let mut out: Vec<Option<i64>> = Vec::with_capacity(chunk.len);
+                for i in 0..chunk.len {
+                    match arg.get_scalar(i, chunk.dict) {
+                        ScalarRef::Interval(iv) => match tz::extract_interval_int(field, iv) {
+                            Some(v) => out.push(Some(v)),
+                            None => {
+                                return Err(Error::Unsupported(format!(
+                                    "extract part {field:?} is not supported for interval"
+                                )))
+                            }
+                        },
+                        _ => out.push(None),
+                    }
+                }
+                return Ok(Vector::LongVec(out));
+            }
+            if child_ty == SqlType::TimestampTz {
+                let zone = tz::current_zone();
+                if extract_float_field(field, 0).is_some()
+                    && !field.trim().eq_ignore_ascii_case("timezone")
+                {
+                    let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        let s = arg.get_scalar(i, chunk.dict);
+                        if s.is_null() {
+                            out.push(None);
+                        } else {
+                            let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                            // epoch/second/ms/us of the instant (second
+                            // fields agree with the wall clock except
+                            // for sub-minute historical offsets).
+                            out.push(extract_float_field(field, ns));
+                        }
+                    }
+                    return Ok(Vector::FloatVec(out));
+                }
+                let mut out: Vec<Option<i64>> = Vec::with_capacity(chunk.len);
+                for i in 0..chunk.len {
+                    let s = arg.get_scalar(i, chunk.dict);
+                    if s.is_null() {
+                        out.push(None);
+                    } else {
+                        let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                        out.push(Some(tz::extract_from_instant(field, ns, zone)?));
+                    }
+                }
+                return Ok(Vector::LongVec(out));
+            }
             if extract_float_field(field, 0).is_some() {
                 let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
                 for i in 0..chunk.len {
@@ -5558,6 +6177,8 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                         for &ns in ts.iter() {
                             if ns == TIMESTAMP_NULL {
                                 out.push(None);
+                            } else if child_ty == SqlType::Time {
+                                out.push(Some(part.apply_time(ns)));
                             } else {
                                 out.push(Some(part.apply(ns)));
                             }
@@ -5583,7 +6204,11 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                 } else {
                     let ns = scalar_to_timestamp(s)?.unwrap_or(0);
                     match &parsed {
-                        Ok(part) => out.push(Some(part.apply(ns))),
+                        Ok(part) => out.push(Some(if child_ty == SqlType::Time {
+                            part.apply_time(ns)
+                        } else {
+                            part.apply(ns)
+                        })),
                         Err(msg) => return Err(Error::Unsupported(msg.clone())),
                     }
                 }
@@ -5662,7 +6287,40 @@ fn eval_binary(
     chunk: &ChunkView<'_>,
 ) -> Result<Vector<'static>> {
     // Typed kernels first: comparisons and arithmetic over typed
-    // columns never build per-row `Value`s.
+    // columns never build per-row `Value`s. Zoned/interval types skip
+    // the kernels (they compare/convert through the session zone);
+    // the scalar path below implements their semantics exactly.
+    let zoned = matches!(
+        (left_ty, right_ty, result_ty),
+        (
+            SqlType::Time | SqlType::TimestampTz | SqlType::Interval,
+            _,
+            _
+        ) | (
+            _,
+            SqlType::Time | SqlType::TimestampTz | SqlType::Interval,
+            _
+        ) | (
+            _,
+            _,
+            SqlType::Time | SqlType::TimestampTz | SqlType::Interval
+        )
+    );
+    if zoned {
+        let mut values = Vec::with_capacity(chunk.len);
+        for i in 0..chunk.len {
+            values.push(apply_binary_scalar(
+                op,
+                lv.get_scalar(i, chunk.dict),
+                rv.get_scalar(i, chunk.dict),
+                left_ty,
+                right_ty,
+                result_ty,
+                chunk.dict,
+            )?);
+        }
+        return build_typed_vector(values, result_ty);
+    }
     if matches!(
         op,
         BinaryOp::Eq
@@ -6053,6 +6711,16 @@ pub fn eval_group_expr(
             cast_expr_scalar(value_scalar(&v), expr.ty(), *target, dict)
         }
         Expr::Function { name, args, ty } => {
+            // pg_typeof from the planned argument type (see the
+            // vector evaluator): TIME/DATE/TIMESTAMPTZ would
+            // otherwise read back as plain timestamps.
+            if name == "pg_typeof" {
+                if let Some(arg) = args.first() {
+                    if arg.ty() != SqlType::Null {
+                        return Ok(Value::Text(arg.ty().pg_typeof_name().to_string()));
+                    }
+                }
+            }
             let mut values = Vec::with_capacity(args.len());
             for a in args {
                 values.push(eval_group_expr(
@@ -6076,6 +6744,39 @@ pub fn eval_group_expr(
         }
         Expr::Extract { field, expr } => {
             let v = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
+            if v == Value::Null {
+                return Ok(Value::Null);
+            }
+            if let Value::Interval(iv) = v {
+                if let Some(f) = tz::extract_interval_float(field, iv) {
+                    return Ok(float_value(f));
+                }
+                return tz::extract_interval_int(field, iv)
+                    .map(Value::Long)
+                    .ok_or_else(|| {
+                        Error::Unsupported(format!(
+                            "extract part {field:?} is not supported for interval"
+                        ))
+                    });
+            }
+            if expr.ty() == SqlType::Time
+                && field.trim().eq_ignore_ascii_case("hour")
+                && matches!(v, Value::Time(ns) if ns == crate::sql::value::NS_PER_DAY)
+            {
+                return Ok(Value::Long(24));
+            }
+            if expr.ty() == SqlType::TimestampTz {
+                let ns = scalar_to_timestamp(value_scalar(&v))?.unwrap_or(0);
+                if extract_float_field(field, 0).is_some()
+                    && !field.trim().eq_ignore_ascii_case("timezone")
+                {
+                    return Ok(match extract_float_field(field, ns) {
+                        Some(f) => float_value(f),
+                        None => Value::Null,
+                    });
+                }
+                return tz::extract_from_instant(field, ns, tz::current_zone()).map(Value::Long);
+            }
             let scalars = [ScalarRef::Text(field), value_scalar(&v)];
             apply_function_scalar(
                 "extract",

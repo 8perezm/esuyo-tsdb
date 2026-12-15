@@ -61,6 +61,9 @@ pub struct SampleSpec {
     /// `true` for `ALIGN TO FIRST OBSERVATION`,
     /// `false` (default) for `ALIGN TO CALENDAR`.
     pub align_first: bool,
+    /// IANA zone from `TIME ZONE '…'`: buckets align to that zone's
+    /// local calendar (23/25-hour DST days are real buckets).
+    pub zone: Option<String>,
 }
 
 /// One extracted `LATEST ON ... [PARTITION BY ...]` clause.
@@ -1713,14 +1716,15 @@ fn move_trailing_truncate_if_exists(sql: &str, toks: &[Tok], edits: &mut Vec<Edi
     }
 }
 
-/// Rewrite `x BETWEEN SYMMETRIC a AND b` into
-/// `(x BETWEEN a AND b) OR (x BETWEEN b AND a)` at the text level:
-/// sqlparser 0.64's `Between` node has no symmetric flag and
-/// GenericDialect does not accept the keyword. The OR form has the
-/// same three-valued/NULL behaviour as PostgreSQL (bounds are swapped
-/// only when the first comparison is false, and NULL propagates).
-/// Only a simple left-hand expression (column, literal or parenthesised
-/// expression) is accepted; anything wider is refused clearly.
+/// Rewrite `x BETWEEN SYMMETRIC a AND b` into PostgreSQL's documented
+/// `CASE WHEN a <= b THEN x BETWEEN a AND b ELSE x BETWEEN b AND a END`
+/// at the text level: sqlparser 0.64's `Between` node has no symmetric
+/// flag and GenericDialect does not accept the keyword. The CASE form
+/// matters for NULL bounds: a NULL `a <= b` condition takes the ELSE
+/// branch, so `5 BETWEEN SYMMETRIC NULL AND 10` is `false`, not NULL
+/// (the OR form would give NULL). Only a simple left-hand expression
+/// (column, literal or parenthesised expression) is accepted; anything
+/// wider is refused clearly.
 fn rewrite_between_symmetric(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> Result<()> {
     let mut depth = 0i32;
     let mut i = 0usize;
@@ -1774,8 +1778,17 @@ fn rewrite_between_symmetric(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> 
                     "BETWEEN SYMMETRIC requires a matching AND".to_string(),
                 ));
             };
-            // End of the high bound: next boundary at the same depth.
-            let mut high_end = and_idx + 1;
+            // An AND immediately after SYMMETRIC means there is no lower
+            // bound. Refuse it cleanly rather than slicing SYMMETRIC as one.
+            if and_idx <= i + 2 {
+                return Err(Error::Unsupported(
+                    "BETWEEN SYMMETRIC requires a lower bound".to_string(),
+                ));
+            }
+            // End of the high bound: the last token before the next
+            // boundary at the same depth. Track an Option so a missing
+            // upper bound is a clean error, never `toks[toks.len()]`.
+            let mut high_last: Option<usize> = None;
             let mut k = and_idx + 1;
             let mut hdepth = at_depth;
             while k < toks.len() {
@@ -1793,11 +1806,62 @@ fn rewrite_between_symmetric(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> 
                     {
                         true
                     }
+                    // Any clause keyword, conjunction, or expression
+                    // terminator ends the bound. Without this list the
+                    // rewrite swallows AS/FROM/ORDER/... into the bound
+                    // and produces unparseable SQL.
                     TokKind::Word
                         if hdepth == at_depth
                             && matches!(
                                 tok_text(sql, &toks[k]).to_ascii_uppercase().as_str(),
-                                "AND" | "OR" | "WHERE" | "HAVING" | "ON" | "WHEN"
+                                "AND"
+                                    | "OR"
+                                    | "NOT"
+                                    | "WHERE"
+                                    | "HAVING"
+                                    | "ON"
+                                    | "WHEN"
+                                    | "THEN"
+                                    | "ELSE"
+                                    | "END"
+                                    | "AS"
+                                    | "FROM"
+                                    | "GROUP"
+                                    | "ORDER"
+                                    | "BY"
+                                    | "LIMIT"
+                                    | "OFFSET"
+                                    | "FETCH"
+                                    | "FOR"
+                                    | "UNION"
+                                    | "EXCEPT"
+                                    | "INTERSECT"
+                                    | "WINDOW"
+                                    | "QUALIFY"
+                                    | "INTO"
+                                    | "RETURNING"
+                                    | "JOIN"
+                                    | "INNER"
+                                    | "LEFT"
+                                    | "RIGHT"
+                                    | "FULL"
+                                    | "OUTER"
+                                    | "CROSS"
+                                    | "USING"
+                                    | "IS"
+                                    | "IN"
+                                    | "LIKE"
+                                    | "BETWEEN"
+                                    | "SIMILAR"
+                                    | "ESCAPE"
+                                    | "COLLATE"
+                                    | "CASE"
+                                    | "DISTINCT"
+                                    | "ALL"
+                                    | "SAMPLE"
+                                    | "LATEST"
+                                    | "ASOF"
+                                    | "WITH"
                             ) =>
                     {
                         true
@@ -1807,9 +1871,14 @@ fn rewrite_between_symmetric(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> 
                 if boundary {
                     break;
                 }
-                high_end = k;
+                high_last = Some(k);
                 k += 1;
             }
+            let Some(high_last) = high_last else {
+                return Err(Error::Unsupported(
+                    "BETWEEN SYMMETRIC requires an upper bound".to_string(),
+                ));
+            };
             // Start of the left-hand expression: identifiers, dots or
             // a single parenthesised group immediately before BETWEEN.
             let mut lhs_start = i.saturating_sub(1);
@@ -1860,20 +1929,24 @@ fn rewrite_between_symmetric(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> 
             }
             let lhs = sql[toks[lhs_start].start..toks[i - 1].end].trim();
             let low = sql[toks[i + 2].start..toks[and_idx - 1].end].trim();
-            let high = sql[toks[and_idx + 1].start..toks[high_end].end].trim();
+            let high = sql[toks[and_idx + 1].start..toks[high_last].end].trim();
             if low.is_empty() || high.is_empty() {
                 return Err(Error::Unsupported(
                     "BETWEEN SYMMETRIC has an empty bound".to_string(),
                 ));
             }
+            // PostgreSQL's CASE form (not OR): a NULL bound makes the
+            // `a <= b` condition NULL, which takes the ELSE branch and
+            // yields false where the OR form would yield NULL.
             edits.push(Edit {
                 start: toks[lhs_start].start,
-                end: toks[high_end].end,
+                end: toks[high_last].end,
                 replacement: format!(
-                    "(({lhs} BETWEEN {low} AND {high}) OR ({lhs} BETWEEN {high} AND {low}))"
+                    "(CASE WHEN {low} <= {high} THEN {lhs} BETWEEN {low} AND {high} \
+                     ELSE {lhs} BETWEEN {high} AND {low} END)"
                 ),
             });
-            i = high_end + 1;
+            i = high_last + 1;
             continue;
         }
         i += 1;
@@ -2377,7 +2450,8 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     }
                     let mut fill = FillSpec::None;
                     let mut align_first = false;
-                    // Optional FILL(...) / ALIGN TO ... in any order.
+                    let mut zone: Option<String> = None;
+                    // Optional FILL(...) / ALIGN TO ... / TIME ZONE '…' in any order.
                     loop {
                         if is_word(sql, toks.get(j), "FILL") && is_sym(toks.get(j + 1), b'(') {
                             let group_end = skip_balanced(&toks, j + 1);
@@ -2410,6 +2484,32 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                                 "ALIGN TO must be CALENDAR or FIRST OBSERVATION".to_string(),
                             ));
                         }
+                        if is_word(sql, toks.get(j), "TIME")
+                            && is_word(sql, toks.get(j + 1), "ZONE")
+                        {
+                            let zt = toks.get(j + 2).copied().ok_or_else(|| {
+                                Error::Parse("TIME ZONE requires a zone name".to_string())
+                            })?;
+                            let name = match zt.kind {
+                                TokKind::Str => {
+                                    let text = tok_text(sql, &zt);
+                                    text.strip_prefix('\'')
+                                        .and_then(|s| s.strip_suffix('\''))
+                                        .unwrap_or(text)
+                                        .replace("''", "'")
+                                }
+                                TokKind::Word => tok_text(sql, &zt).to_string(),
+                                _ => {
+                                    return Err(Error::Parse(
+                                        "TIME ZONE requires a quoted zone name".to_string(),
+                                    ))
+                                }
+                            };
+                            crate::sql::tz::parse_zone(&name)?;
+                            zone = Some(name);
+                            j += 3;
+                            continue;
+                        }
                         break;
                     }
                     let _ = &mut j;
@@ -2421,6 +2521,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                                 interval_ns,
                                 fill,
                                 align_first,
+                                zone,
                             },
                         )
                         .is_some()

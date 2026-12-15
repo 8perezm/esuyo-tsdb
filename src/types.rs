@@ -149,6 +149,20 @@ pub const NUMERIC_UNCONSTRAINED: i32 = -1;
 /// a DATE as a TIMESTAMP.
 pub const DATE_TYPMOD: i32 = -1_082;
 
+/// Typmod marker on a TIMESTAMP storage column that is a SQL `TIME`
+/// (time of day). Same scheme as [`DATE_TYPMOD`]: the physical bytes
+/// are 8-byte nanoseconds since midnight UTC (range 0..86_400e9), so
+/// every storage path keeps working; the distinct `time` schema token
+/// makes older builds refuse the directory rather than misread a
+/// TIME as a TIMESTAMP.
+pub const TIME_TYPMOD: i32 = -1_083;
+
+/// Typmod marker on a TIMESTAMP storage column that is a SQL
+/// `TIMESTAMPTZ` (timestamp with time zone). The physical bytes are
+/// the usual UTC epoch nanoseconds (the instant); only the SQL type
+/// (display in the session zone, OID 1184) differs.
+pub const TIMESTAMPTZ_TYPMOD: i32 = -1_184;
+
 /// Encode a `numeric(p,s)` typmod the PostgreSQL way. Callers must
 /// have validated `p` in `1..=1000` and `s` in `-1000..=1000`
 /// (see [`validate_numeric_typmod`]).
@@ -267,6 +281,11 @@ impl ColumnType {
         match head {
             "numeric" => Ok((ColumnType::Numeric, parse_numeric_params(params)?)),
             "date" if params.is_empty() => Ok((ColumnType::Timestamp, DATE_TYPMOD)),
+            "time" if params.is_empty() => Ok((ColumnType::Timestamp, TIME_TYPMOD)),
+            "timestamptz" if params.is_empty() => Ok((ColumnType::Timestamp, TIMESTAMPTZ_TYPMOD)),
+            "timestamp with time zone" if params.is_empty() => {
+                Ok((ColumnType::Timestamp, TIMESTAMPTZ_TYPMOD))
+            }
             "timestamp" if params.eq_ignore_ascii_case("(date)") => {
                 Ok((ColumnType::Timestamp, DATE_TYPMOD))
             }
@@ -541,10 +560,24 @@ impl ColumnDef {
         self.ty == ColumnType::Timestamp && self.typmod == DATE_TYPMOD
     }
 
+    /// Whether this is a SQL `TIME` (time of day). Physically it is
+    /// 8-byte nanoseconds since midnight; the typmod marker is what
+    /// distinguishes it.
+    pub fn is_time(&self) -> bool {
+        self.ty == ColumnType::Timestamp && self.typmod == TIME_TYPMOD
+    }
+
+    /// Whether this is a SQL `TIMESTAMPTZ`. Physically it is the
+    /// usual UTC epoch nanoseconds (the instant).
+    pub fn is_timestamptz(&self) -> bool {
+        self.ty == ColumnType::Timestamp && self.typmod == TIMESTAMPTZ_TYPMOD
+    }
+
     /// Whether this column is the designated-timestamp kind (an ordinary
-    /// TIMESTAMP, not a DATE).DATE columns never key daily partitions.
+    /// TIMESTAMP or TIMESTAMPTZ, not a DATE or TIME). DATE and TIME
+    /// columns never key daily partitions.
     pub fn is_timestamp_column(&self) -> bool {
-        self.ty == ColumnType::Timestamp && self.typmod != DATE_TYPMOD
+        self.ty == ColumnType::Timestamp && self.typmod != DATE_TYPMOD && self.typmod != TIME_TYPMOD
     }
 
     /// Precision of a constrained `numeric(p,s)` column; `None` for
@@ -690,7 +723,10 @@ pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
                     }
                 }
             }
-            _ if column.typmod == DATE_TYPMOD && column.ty == ColumnType::Timestamp => {}
+            _ if matches!(
+                column.typmod,
+                DATE_TYPMOD | TIME_TYPMOD | TIMESTAMPTZ_TYPMOD
+            ) && column.ty == ColumnType::Timestamp => {}
             _ if column.typmod != NUMERIC_UNCONSTRAINED => {
                 return Err(Error::InvalidSchemaFile(format!(
                     "typmod {} on non-numeric column {:?}",
@@ -909,6 +945,10 @@ fn format_column(column: &ColumnDef, v2: bool) -> String {
         // A DATE is a TIMESTAMP at UTC midnight on disk; the distinct
         // token preserves the SQL type without changing any byte.
         out.push_str("date");
+    } else if column.ty == ColumnType::Timestamp && column.typmod == TIME_TYPMOD {
+        out.push_str("time");
+    } else if column.ty == ColumnType::Timestamp && column.typmod == TIMESTAMPTZ_TYPMOD {
+        out.push_str("timestamptz");
     } else {
         out.push_str(column.ty.as_str());
     }
