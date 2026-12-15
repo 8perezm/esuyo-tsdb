@@ -61,10 +61,14 @@ Manual failover:
 - A node whose log diverges force-resubscribes, installs a snapshot,
   and keeps its old data directory aside as
   `<root>.diverged-<timestamp>` for manual inspection. Detection on
-  rejoin is active, not passive: when the leader's term has advanced
-  past the follower's, the follower re-requests its last applied
-  record and fences + snapshot-resyncs if that seq carries a
-  different term in the leader's log; if the leader's log is shorter
+  rejoin is active, not passive: the follower re-requests its last
+  applied record at session start whenever that record can be
+  verified locally (its WAL still holds it, or the installed
+  snapshot base carries the creator's term + record-at-base CRC) —
+  not only when the leader's term advanced, since independent
+  promotions can bump to the same term value on divergent branches —
+  and fences + snapshot-resyncs if the leader's record at that seq
+  differs (term or encoded bytes); if the leader's log is shorter
   than the follower's applied seq (the ex-leader applied local writes
   the new leader never had), it forces a snapshot immediately. An
   overlapping `Append` whose rows do not match the stored rows at
@@ -385,9 +389,16 @@ ack mode and on which nodes are alive at promotion time:
   (acks this same node gave as a follower before being promoted).
   `admin status` therefore also reports `client_acked_floor`: the
   persisted, cross-term, monotonic floor of seqs that may have been
-  acked to clients. Read it from the dead leader *before* killing
-  it — it, not the per-term watermark, bounds what a promotion may
-  truncate.
+  acked to clients. It is persisted opportunistically as it
+  advances (throttled to ~100 ms, not per ack frame), so a sudden
+  kill loses at most ~100 ms of acked writes from the on-disk
+  floor; the live in-memory value (read over `admin status`) is
+  exact. Read it from the dead leader *before* killing it — it,
+  not the per-term watermark, bounds what a promotion may
+  truncate. Installing a snapshot (or discarding the log
+  wholesale) clamps the floor to the new base seq: acks above it
+  belonged to the replaced history and must not pin the resynced
+  node's floor above its applied seq.
 - It does **not** survive the leader *and* the acking replica being
   unavailable at promotion time (two failures). The surviving replica
   legitimately never received those records; promoting it makes its
@@ -461,6 +472,9 @@ visible <table> <YYYY.MM.DD date> <published rows>
 table <name> <table_id> <schema_version> <cluster column or -> <hex of .schema text>
 ... (one per live disk table, including tables with no partition
 files yet — file rediscovery alone cannot find those at install)
+base_crc=<8 hex digits>   (optional: CRC32C of the creator's encoded
+...                       record at `seq`, stored at install as the
+...                       snapshot-base identity for overlap probes)
 open_tx <txid> <table> <schema_version> <first_seq> <next_chunk_seq>
 open_tx_part <txid> <date> <placement tag> <start_row> <rows_so_far>
 ... (one open_tx header per still-open transaction, its parts follow)

@@ -165,6 +165,69 @@ fn positional_apply_overlap_gap_and_idempotency() {
     assert_eq!(count(&engine, "trades"), 3);
 }
 
+/// Promote-vs-append_at ghost (regression): a follower record
+/// that reached the WAL (`append_at`) but had not applied yet
+/// when promote truncates the unapplied tail and reuses its seq
+/// for TermStart must NOT apply afterwards. The pre-fix path
+/// applied the stale record positionally on top of TermStart —
+/// ghost rows no WAL record contains, invisible to peers
+/// following the new leader (and resurrected differently on
+/// restart replay). The follower lock (append_at+apply atomic
+/// under the repl lock, which promote also holds) closes the
+/// race; the apply identity guard makes even the sequential
+/// interleaving below safe.
+#[test]
+fn promote_truncated_tail_record_does_not_apply_as_ghost() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, state) = repl_engine(dir.path(), Role::Replica, "r-ghost");
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: None,
+        },
+    );
+    let wal = state.wal().expect("wal");
+    wal.append_at(&create).expect("append create");
+    engine.apply_log_record(&create).expect("apply create");
+    assert_eq!(state.applied_seq(), 1);
+
+    // The racing follower frame: WAL-appended, not yet applied.
+    let ghost = append_record(2, 0, &[(ts(0), "AAPL", 1.0)]);
+    wal.append_at(&ghost).expect("append ghost");
+    assert_eq!(wal.last_seq(), 2);
+    assert_eq!(state.applied_seq(), 1);
+
+    // Promote: truncates the unapplied tail, TermStart reuses seq 2.
+    let term = engine.promote().expect("promote");
+    assert_eq!(state.applied_seq(), 2);
+    let slot2 = wal.read_at(2).expect("read slot2").expect("seq2 present");
+    assert!(
+        matches!(slot2.kind, RecordKind::TermStart { term: t } if t == term),
+        "seq 2 must now hold TermStart {{ term: {term} }}, got {:?}",
+        slot2.kind
+    );
+
+    // The stale follower applies its record late: must be a no-op.
+    engine
+        .apply_log_record(&ghost)
+        .expect("ghost apply must be skipped, not error");
+    assert_eq!(
+        count(&engine, "trades"),
+        0,
+        "ghost rows from the truncated tail must not land"
+    );
+    assert_eq!(state.applied_seq(), 2);
+
+    // The promoted node still applies its own next record normally.
+    let real = append_record(3, 0, &[(ts(1), "MSFT", 2.0)]);
+    wal.append_at(&real).expect("append real");
+    engine.apply_log_record(&real).expect("apply real");
+    assert_eq!(count(&engine, "trades"), 1);
+}
+
 #[test]
 fn torn_column_append_recovered_on_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -688,7 +751,7 @@ fn replay_end_checkpoint_does_not_synced_past_queued_seal_record() {
 fn lost_seal_then_delete_fences_loudly_not_silently() {
     // Companion to the checkpoint test: IF a node somehow misses a
     // seal (its partition stays unsealed under epoch 0 while peers
-    // sealed epoch 1), the next DeleteCommit — whose tombstone
+    // sealed epoch 1), the next DeleteCommitMarker — whose tombstone
     // positions were computed against the sealed layout — must
     // fence loudly (layout mismatch → snapshot resync), never
     // apply bits against the wrong physical order.
@@ -722,11 +785,14 @@ fn lost_seal_then_delete_fences_loudly_not_silently() {
             .any(|r| matches!(r.kind, RecordKind::SealPartition { .. })),
         "leader WAL must carry the seal record"
     );
+    // Replicated DELETE ships chunked (DeleteBegin/DeleteChunk staging
+    // + DeleteCommitMarker point of no return); the legacy bare
+    // DeleteCommit record is never written by this path any more.
     assert!(
         records
             .iter()
-            .any(|r| matches!(r.kind, RecordKind::DeleteCommit { .. })),
-        "leader WAL must carry the delete record"
+            .any(|r| matches!(r.kind, RecordKind::DeleteCommitMarker { .. })),
+        "leader WAL must carry the delete commit marker"
     );
 
     let rdir = tempfile::tempdir().expect("replica dir");
@@ -736,10 +802,10 @@ fn lost_seal_then_delete_fences_loudly_not_silently() {
             continue; // simulate the lost seal
         }
         let res = replica.apply_log_record(rec);
-        if matches!(rec.kind, RecordKind::DeleteCommit { .. }) {
+        if matches!(rec.kind, RecordKind::DeleteCommitMarker { .. }) {
             assert!(
                 res.is_err(),
-                "DeleteCommit against an unsealed layout must fence, not silently apply"
+                "DeleteCommitMarker against an unsealed layout must fence, not silently apply"
             );
         } else {
             res.expect("pre-delete records apply");
