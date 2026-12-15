@@ -2497,6 +2497,169 @@ no further change to any view. See the module docs in
 `tests/catalog_meta.rs` and the Python model in
 `tests/fixtures/catalog_meta_model.py`.
 
+## Users, roles and privileges
+
+The server is multi-user: alongside the single bootstrap identity it
+supports PostgreSQL-style roles with passwords, role memberships,
+table/column privileges and object ownership. Privileges are enforced
+on every statement shape (simple and extended protocol, `COPY`,
+`INSERT ... SELECT`, `UPDATE ... FROM`, `DELETE ... USING`, joins,
+subqueries, CTEs, views and functions) on the leader **and** on
+replicas, and a denied statement fails with SQLSTATE `42501`
+(`permission denied for table <name>`). Superusers bypass all checks.
+`GRANT`/`REVOKE` take effect on the very next statement of every
+session — no reconnect needed (per-session effective-privilege caches
+are invalidated by the catalog version).
+
+**Bootstrap superuser.** The configured `--user` (default `esuyo`,
+password from `--password-file`/`ESUYO_PASSWORD`) always exists as a
+virtual superuser (oid 10), even when no roles have been created; an
+explicit `ALTER ROLE` on it materialises a real catalog row. With an
+empty role catalog the behaviour is exactly the historical
+single-user one, and unregistered embedded `Engine::execute` callers
+keep bootstrap-superuser semantics. Embedded multi-user callers use
+`Engine::execute_as_user(sql, session_id, user)`, which preserves a
+prior `SET ROLE` for that session.
+
+### Roles and passwords
+
+```sql
+CREATE ROLE alice LOGIN PASSWORD 'alicepw';
+CREATE USER app SUPERUSER PASSWORD 'apppw';        -- USER defaults to LOGIN
+CREATE ROLE analyst NOLOGIN;                        -- group role, cannot log in
+CREATE ROLE limited LOGIN PASSWORD 'pw' CONNECTION LIMIT 2
+  VALID UNTIL '2027-01-01 00:00:00';
+ALTER ROLE alice PASSWORD 'newpw';                  -- or PASSWORD NULL (clears it)
+ALTER ROLE alice NOLOGIN;
+ALTER ROLE alice RENAME TO alice2;
+GRANT analyst TO alice;                              -- membership (INHERIT is on by default)
+REVOKE analyst FROM alice;
+DROP ROLE alice;
+```
+
+Options: `LOGIN`/`NOLOGIN`, `SUPERUSER`/`NOSUPERUSER`,
+`INHERIT`/`NOINHERIT`, `CREATEROLE`/`NOCREATEROLE`, `CREATEDB`/
+`NOCREATEDB` (parsed; only superuser/CREATEROLE actually gate role
+administration), `CONNECTION LIMIT <n>` (`-1` = unlimited),
+`VALID UNTIL '<timestamp>'`, `PASSWORD '<pw>'` / `PASSWORD NULL`,
+`IN ROLE <r>[, ...]`, and a leading `WITH`. `REPLICATION`/`BYPASSRLS`
+are accepted and ignored. Role administration requires superuser, or
+`CREATEROLE` for non-superuser roles; a role may change its own
+password. Duplicate creation fails with `42710`, unknown roles with
+`42704`.
+
+Only password *verifiers* are stored — a SCRAM-SHA-256 verifier plus
+the MD5 inner hash used by MD5 authentication — never plaintext
+(`ALTER ROLE ... PASSWORD` replaces them immediately; live sessions
+keep working). All three wire modes (`--auth scram|md5|cleartext`)
+authenticate catalog roles against their stored verifier, exactly as
+`--auth trust` (loopback-only) accepts any existing login role.
+Unknown role, `NOLOGIN` role, expired `VALID UNTIL` and wrong
+password are indistinguishable (`28P01`, same message; dummy SCRAM
+material is used for unknown roles). A role at its `CONNECTION LIMIT`
+is refused new logins with `53300`.
+
+`DROP ROLE` is refused with `2BP01` while the role still owns objects
+or holds table/column privileges (reassign ownership with
+`ALTER TABLE ... OWNER TO` and revoke first), and dropping — or
+removing superuser from — the *last* superuser is refused. Dropping a
+role terminates its live sessions: their next statement fails rather
+than silently continuing under another identity.
+
+### Session identity
+
+```sql
+SELECT current_user, session_user, current_role;
+SET ROLE analyst;        -- any membership (or superuser); RESET ROLE restores
+SET SESSION AUTHORIZATION other;   -- superuser only; DEFAULT restores
+```
+
+`SET ROLE` requires membership in the target role (or superuser);
+`SET SESSION AUTHORIZATION` requires superuser. The gateway applies
+`SET SESSION AUTHORIZATION <role>` on each backend connection (see
+[The gateway](#the-gateway)).
+
+### Privileges and ownership
+
+```sql
+GRANT SELECT, INSERT ON t TO alice;
+GRANT SELECT (a, b), UPDATE (a) ON t TO alice;            -- column-level
+GRANT ALL ON ALL TABLES IN SCHEMA public TO analyst;       -- currently-existing tables
+GRANT SELECT ON t TO PUBLIC;
+REVOKE INSERT ON t FROM alice;
+ALTER DEFAULT PRIVILEGES FOR ROLE alice IN SCHEMA public
+  GRANT SELECT ON TABLES TO analyst;                       -- tables alice creates later
+ALTER TABLE t OWNER TO bob;                                -- owner or superuser
+```
+
+Privileges are `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`
+(`ALL [PRIVILEGES]` = all five) on tables and views; `WITH GRANT
+OPTION` is recorded and honoured (granting otherwise requires
+ownership or superuser). `COPY FROM` requires `INSERT`, `COPY TO`
+requires `SELECT` (including `COPY (SELECT ...)`). The creator of a
+table, view or function owns it and implicitly holds every privilege
+on it; DDL on an existing object (`DROP`/`ALTER`/`RENAME TABLE`,
+`SEAL`, `VACUUM`, `CREATE INDEX` on it, ...) requires ownership or
+superuser. Any login role may `CREATE TABLE`/`VIEW`/`FUNCTION` (it
+becomes the owner) — there is no per-schema `CREATE` privilege.
+
+Two deliberate deviations from stock PostgreSQL to know before you
+rely on them:
+
+- **Views and functions are invoker-rights.** Views are expanded at
+  plan time and UDFs run in the caller's identity, so the *caller*
+  needs the privileges on the underlying tables. A view does **not**
+  leak its owner's access.
+- **Column grants are best-effort.** Enforcement uses the columns
+  referenced by the plan; for derived tables/CTEs column attribution
+  degrades to the base tables it can resolve. Use table-level grants
+  where you need a hard guarantee.
+
+### Catalog views and functions
+
+`pg_roles`, `pg_user`, `pg_authid` (the `rolpassword` verifier is
+visible only to superuser sessions, `NULL` otherwise) and
+`pg_auth_members` carry real rows; so do
+`information_schema.role_table_grants`, `information_schema.table_privileges`,
+`information_schema.role_column_grants` and
+`information_schema.column_privileges` (owner and `PUBLIC` grants
+included). `has_table_privilege(t, 'SELECT')`,
+`has_column_privilege(t, 'a', 'SELECT')` and `pg_has_role('analyst')`
+answer for the current identity (or another named role in the
+three-argument forms). psql `\du` lists roles from `pg_roles`, and
+`\dp`/`\z` show table ACLs from `pg_class.relacl` (owner first, then
+explicit grants; column grants live in `pg_attribute.attacl`). The
+*Column privileges* line of `\dp` may still render blank — that
+correlated-subquery shape is a pre-existing engine limitation, the
+underlying `attacl` values are populated.
+
+### Persistence, replication and the gateway
+
+The catalog lives in `<data-dir>/.roles` (atomic replace, like
+`.views/`/`.functions/`), so restarts, snapshots and backups carry
+it; protect that file like the data itself — it holds password
+verifiers. In a cluster the catalog replicates as WAL record kind
+31 (a whole-catalog snapshot; a new object's owner is piggybacked
+atomically onto its `CREATE TABLE`/`VIEW`/`FUNCTION` batch), in
+both manual leader/replica streaming and Raft, and replicas enforce
+the same grants. Kind 33 records only appear once roles exist
+(pre-roles logs are byte-identical), but **an older binary cannot
+decode kind 33 and will fail to apply it**: upgrade every node
+before creating the first role — there is no rolling upgrade across
+this boundary.
+
+Through `esuyo-gateway`, clients may log in as catalog roles, not
+just `--user`: the gateway fetches the role's verifier from the
+leader over an internal superuser-only channel, terminates
+SCRAM/MD5/cleartext authentication itself, then runs
+`SET SESSION AUTHORIZATION <role>` on the backend connection, where
+the backend re-enforces every grant. A role with no write privilege
+anywhere (including via `PUBLIC` or defaults) and no owned objects
+is read-only: the gateway refuses its writes itself with `42501`
+before routing; roles with some write privilege are checked
+per-table by the backend. With `--auth trust` the gateway still
+requires the role to exist and be `LOGIN`.
+
 ## Replication (manual leader/replica)
 
 For a small cluster you operate yourself: one leader accepts writes,
@@ -3120,9 +3283,15 @@ each verified against the code/tests on this branch:
 - **No TLS.** `SSLRequest`/`GSSENCRequest` are refused; the listener is
   plaintext. Terminate TLS in front of it or keep it on a trusted
   network.
-- **One user, no privileges.** `--user` (default `esuyo`) is the only
-  accepted name; nothing per-table. Password required unless
-  `--auth trust`, which is refused on non-loopback listen addresses.
+- **Roles are opt-in; views are invoker-rights.** The bootstrap
+  `--user` (default `esuyo`) stays a superuser and the behaviour with
+  an empty role catalog is unchanged; see
+  [Users, roles and privileges](#users-roles-and-privileges). Caller
+  needs privileges on a view's underlying tables (no definer-rights
+  views), column grants are best-effort for complex shapes, and any
+  login role may create objects it then owns (no schema `CREATE`
+  privilege). `--auth trust` is refused on non-loopback listen
+  addresses.
 - **Explicit transactions stage `INSERT`/`COPY FROM` (and
   `INSERT … SELECT`)** (see
   [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): rows are
@@ -3253,7 +3422,11 @@ each verified against the code/tests on this branch:
   can differ in the last bit between layouts. One writer per data
   directory: `esuyo-server` refuses to start on a locked directory.
 - **Replication/Raft specifics:** protocol v5 is a stop-all upgrade
-  (no rolling compatibility); without a cluster secret, replication is
+  (no rolling compatibility) — likewise, once the role catalog has
+  been used, WAL kind 33 records appear and older binaries fail to
+  apply them, so upgrade every node before creating the first role
+  (see [Users, roles and privileges](#users-roles-and-privileges));
+  without a cluster secret, replication is
   loopback-only corruption detection, not authentication. Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and
   no check-quorum step-down — a partitioned ex-leader stays "leader"

@@ -1217,6 +1217,50 @@ fn repl_wal_ready(engine: &crate::Engine) -> Result<bool> {
     }
 }
 
+/// Commit a whole role-catalog mutation (multi-user access control):
+/// replicated nodes log one `RoleCatalog` record (kind 31) and apply
+/// it locally through the shared apply path; standalone engines
+/// persist `<root>/.roles` directly. Mirrors the CreateView shape.
+pub(crate) fn commit_role_catalog(
+    engine: &crate::Engine,
+    cat: super::roles::RoleCatalog,
+    tag: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let text = cat.serialize();
+    if repl_wal_ready(engine)? {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let record = crate::repl::RecordKind::RoleCatalog { text };
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_token(cancel)?;
+            rt.propose_blocking(vec![record])?;
+            return Ok(QueryResult::Command {
+                tag: tag.to_string(),
+                rows_affected: 0,
+            });
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        engine.wait_ack_mode(rec.seq)?;
+    } else {
+        engine.install_role_catalog(cat)?;
+    }
+    Ok(QueryResult::Command {
+        tag: tag.to_string(),
+        rows_affected: 0,
+    })
+}
+
 /// Raft mode cannot allocate serial values safely: `SeqAlloc` is not a
 /// proposed Raft command, so after a leader change the new leader would
 /// count from its own state and hand out ids already handed out by the old
@@ -1332,6 +1376,9 @@ fn repl_create(
             cluster_by: cluster_by.map(str::to_string),
             primary_key: pk_ids.clone(),
         });
+        if let Some(rec) = engine.object_created_record(name) {
+            entries.push(rec);
+        }
         check_token(cancel)?;
         rt.propose_blocking(entries)?;
         return Ok(QueryResult::Command {
@@ -1370,6 +1417,9 @@ fn repl_create(
         cluster_by: cluster_by.map(str::to_string),
         primary_key: pk_ids,
     });
+    if let Some(rec) = engine.object_created_record(name) {
+        entries.push(rec);
+    }
     let rec = engine.log_and_apply_batch_locked(entries)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(QueryResult::Command {
@@ -7425,6 +7475,7 @@ fn execute_rename(
             new,
             u64::MAX, // standalone: preflight already proved the table exists
         )?;
+        engine.catalog_object_renamed(&canonical_old, new);
         engine.record_direct_schema_epochs(&kind)?;
         return Ok(alter_command());
     }
@@ -7458,6 +7509,7 @@ fn execute_rename(
         }
         _ => unreachable!("rename kind by construction"),
     }
+    engine.catalog_object_renamed(&canonical_old, new);
     engine.record_direct_schema_epochs(&kind)?;
     crate::schema_alter::delete_alter_journal(&journal);
     Ok(alter_command())
@@ -7616,6 +7668,7 @@ fn execute_create(
         cluster_by: cluster_by.map(str::to_string),
         primary_key: pk_ids,
     })?;
+    engine.note_object_created(name);
     Ok(QueryResult::Command {
         tag: "CREATE TABLE".to_string(),
         rows_affected: 0,
@@ -7638,6 +7691,7 @@ fn execute_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Re
         match engine.lookup_table(name) {
             Ok(handle) => {
                 remove_table_everywhere(engine, &handle)?;
+                engine.catalog_object_dropped(name);
                 engine.record_direct_schema_epochs(&crate::repl::RecordKind::DropTable {
                     name: name.to_string(),
                 })?;
@@ -7918,13 +7972,17 @@ fn execute_create_view(
             name: name.to_string(),
             query: query_sql.to_string(),
         };
+        let mut records = vec![record];
+        if let Some(rec) = engine.object_created_record(name) {
+            records.push(rec);
+        }
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![record])?;
+            rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
                 tag: "CREATE VIEW".to_string(),
                 rows_affected: 0,
@@ -7935,10 +7993,11 @@ fn execute_create_view(
         }
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
         engine.store_view(name, query_sql)?;
+        engine.note_object_created(name);
     }
     Ok(QueryResult::Command {
         tag: "CREATE VIEW".to_string(),
@@ -7998,6 +8057,7 @@ fn execute_drop_view(
     } else {
         for name in &existing {
             engine.remove_view(name);
+            engine.catalog_object_dropped(name);
         }
     }
     Ok(QueryResult::Command {
@@ -8046,13 +8106,17 @@ fn execute_create_function(
             name: func.name.clone(),
             definition: func.definition_sql.clone(),
         };
+        let mut records = vec![record];
+        if let Some(rec) = engine.object_created_record(&format!("func:{}", func.name)) {
+            records.push(rec);
+        }
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![record])?;
+            rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
                 tag: "CREATE FUNCTION".to_string(),
                 rows_affected: 0,
@@ -8063,10 +8127,11 @@ fn execute_create_function(
         }
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
         engine.store_user_function(func)?;
+        engine.note_object_created(&format!("func:{}", func.name));
     }
     Ok(QueryResult::Command {
         tag: "CREATE FUNCTION".to_string(),
@@ -8171,6 +8236,7 @@ fn execute_drop_function(
     } else {
         for func in &resolved {
             engine.remove_user_function(&func.name, &func.arg_types());
+            engine.catalog_object_dropped(&format!("func:{}", func.name));
         }
     }
     Ok(QueryResult::Command {
@@ -13760,6 +13826,16 @@ pub(crate) fn try_fast_insert(
     if params.len() != parsed.param_count {
         return None;
     }
+    {
+        let ident = engine.session_identity_for(None);
+        if engine.enforcement_active(&ident) {
+            if let Err(e) =
+                engine.require_table_priv(&ident, &parsed.table, super::roles::PRIV_INSERT, None)
+            {
+                return Some(Err(e));
+            }
+        }
+    }
     if let Some(e) = fast_write_reject(engine) {
         return Some(Err(e));
     }
@@ -13805,6 +13881,20 @@ pub(crate) fn try_execute_insert_many(
     let mut parsed = parse_fast_insert(sql)?;
     if param_sets.iter().any(|s| s.len() != parsed.param_count) {
         return None;
+    }
+    {
+        let ident = engine.session_identity_for(None);
+        if engine.enforcement_active(&ident) {
+            if let Err(e) =
+                engine.require_table_priv(&ident, &parsed.table, super::roles::PRIV_INSERT, None)
+            {
+                return Some(Err(InsertManyFailure {
+                    error: e,
+                    committed_executes: 0,
+                    per_execute_rows: Vec::new(),
+                }));
+            }
+        }
     }
     if let Some(e) = fast_write_reject(engine) {
         return Some(Err(InsertManyFailure {

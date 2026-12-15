@@ -417,6 +417,9 @@ impl crate::Engine {
         token: Option<std::sync::Arc<crate::sql::CancelToken>>,
     ) -> Result<QueryResult> {
         super::cancel::check_token(token.as_deref())?;
+        if let Some(r) = self.try_role_statement(sql, token.as_deref()) {
+            return r;
+        }
         // Phase 7b fast INSERT for prepared/extended executes:
         // literal+placeholder templates append directly. Parameter
         // count mismatches and other shapes fall back to the AST
@@ -3559,7 +3562,9 @@ fn rewrite_expr(
         if ident.quote_style.is_none() {
             let lower = ident.value.to_ascii_lowercase();
             let fname = match lower.as_str() {
-                "current_user" | "session_user" | "user" => Some("current_user"),
+                "current_user" => Some("current_user"),
+                "current_role" => Some("current_role"),
+                "session_user" | "user" => Some("session_user"),
                 "current_schema" => Some("current_schema"),
                 "current_catalog" => Some("current_database"),
                 _ => None,
@@ -6055,6 +6060,12 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Internal: key-ordinal rows backing LATERAL unnest(indkey/conkey)
     // reflection queries (appended last so all other oids stay stable).
     "_key_columns",
+    // information_schema privilege views (appended after _key_columns
+    // so all earlier oids stay stable).
+    "role_table_grants",
+    "table_privileges",
+    "role_column_grants",
+    "column_privileges",
     // Secondary-index statistics (appended after `_key_columns` so
     // every oid above stays stable).
     "pg_stat_user_indexes",
@@ -6615,6 +6626,25 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("update_rule", text),
             ("delete_rule", text),
         ]),
+        "role_table_grants" | "table_privileges" => s(&[
+            ("grantor", text),
+            ("grantee", text),
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("privilege_type", text),
+            ("is_grantable", text),
+        ]),
+        "role_column_grants" | "column_privileges" => s(&[
+            ("grantor", text),
+            ("grantee", text),
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("column_name", text),
+            ("privilege_type", text),
+            ("is_grantable", text),
+        ]),
         "views" => s(&[
             ("table_catalog", text),
             ("table_schema", text),
@@ -6952,6 +6982,150 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         compat_view_schema("referential_constraints").expect("schema"),
         rc_rows,
     ));
+
+    // --- role_table_grants / table_privileges / column grants ---
+    // Rows come from the role catalog; owners implicitly hold every
+    // privilege (as in PostgreSQL's information_schema views).
+    {
+        use super::roles;
+        let catalog = engine.roles_snapshot();
+        let bootstrap = engine.bootstrap_user();
+        let display_grantee = |g: &str| -> String {
+            if g == roles::PUBLIC_GRANTEE {
+                "PUBLIC".to_string()
+            } else {
+                g.to_string()
+            }
+        };
+        let bit_names: [u8; 7] = [
+            roles::PRIV_SELECT,
+            roles::PRIV_INSERT,
+            roles::PRIV_UPDATE,
+            roles::PRIV_DELETE,
+            roles::PRIV_TRUNCATE,
+            roles::PRIV_REFERENCES,
+            roles::PRIV_TRIGGER,
+        ];
+        let mut rt_rows: Vec<Vec<Value>> = Vec::new();
+        let mut tp_rows: Vec<Vec<Value>> = Vec::new();
+        let push_table_priv = |grantor: &str,
+                               grantee: &str,
+                               table: &str,
+                               bits: u8,
+                               grantable: bool,
+                               rt: &mut Vec<Vec<Value>>,
+                               tp: &mut Vec<Vec<Value>>| {
+            for bit in bit_names {
+                if bits & bit != 0 {
+                    let row = vec![
+                        txt(grantor),
+                        txt(&display_grantee(grantee)),
+                        txt("esuyo"),
+                        txt("public"),
+                        txt(table),
+                        txt(roles::priv_name(bit)),
+                        txt(if grantable { "YES" } else { "NO" }),
+                    ];
+                    rt.push(row.clone());
+                    tp.push(row);
+                }
+            }
+        };
+        for (table, owner) in &catalog.owners {
+            if table.starts_with("func:") {
+                continue;
+            }
+            push_table_priv(
+                owner,
+                owner,
+                table,
+                roles::PRIV_ALL,
+                true,
+                &mut rt_rows,
+                &mut tp_rows,
+            );
+        }
+        // Objects created before roles existed have no owners entry;
+        // their implicit owner is the bootstrap user (as in
+        // snapshot_has_table_priv), so they still get owner rows.
+        for table in user_table_names(engine)
+            .into_iter()
+            .chain(engine.view_names())
+        {
+            if !catalog.owners.contains_key(&table) {
+                push_table_priv(
+                    &bootstrap,
+                    &bootstrap,
+                    &table,
+                    roles::PRIV_ALL,
+                    true,
+                    &mut rt_rows,
+                    &mut tp_rows,
+                );
+            }
+        }
+        for ((table, grantee), (bits, grant_option)) in &catalog.table_grants {
+            let grantor = catalog
+                .owners
+                .get(table)
+                .map(|o| o.as_str())
+                .unwrap_or(bootstrap.as_str());
+            push_table_priv(
+                grantor,
+                grantee,
+                table,
+                *bits,
+                *grant_option,
+                &mut rt_rows,
+                &mut tp_rows,
+            );
+        }
+        defs.push((
+            "role_table_grants".into(),
+            compat_view_schema("role_table_grants").expect("schema"),
+            rt_rows,
+        ));
+        defs.push((
+            "table_privileges".into(),
+            compat_view_schema("table_privileges").expect("schema"),
+            tp_rows,
+        ));
+        let mut rcg_rows: Vec<Vec<Value>> = Vec::new();
+        let mut cp_rows: Vec<Vec<Value>> = Vec::new();
+        for ((table, column, grantee), (bits, grant_option)) in &catalog.column_grants {
+            let grantor = catalog
+                .owners
+                .get(table)
+                .map(|o| o.as_str())
+                .unwrap_or(bootstrap.as_str());
+            for bit in bit_names {
+                if bits & bit != 0 {
+                    let row = vec![
+                        txt(grantor),
+                        txt(&display_grantee(grantee)),
+                        txt("esuyo"),
+                        txt("public"),
+                        txt(table),
+                        txt(column),
+                        txt(roles::priv_name(bit)),
+                        txt(if *grant_option { "YES" } else { "NO" }),
+                    ];
+                    rcg_rows.push(row.clone());
+                    cp_rows.push(row);
+                }
+            }
+        }
+        defs.push((
+            "role_column_grants".into(),
+            compat_view_schema("role_column_grants").expect("schema"),
+            rcg_rows,
+        ));
+        defs.push((
+            "column_privileges".into(),
+            compat_view_schema("column_privileges").expect("schema"),
+            cp_rows,
+        ));
+    }
 
     // --- views: CREATE VIEW definitions from the engine ---
     defs.push((
@@ -7302,6 +7476,7 @@ fn view_output_columns(engine: &crate::Engine, name: &str) -> Vec<(String, SqlTy
 
 fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     use super::catalog_meta::ConstraintKind;
+    use super::roles;
     let mut defs: Vec<VDef> = Vec::new();
     // Constraints shared by pg_class / pg_index / pg_constraint so their
     // synthetic oids agree across every reflection join.
@@ -7495,6 +7670,11 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         });
     }
 
+    // Role catalog for pg_class.relacl / relowner and
+    // pg_attribute.attacl (psql \dp / \z read these).
+    let role_catalog = engine.roles_snapshot();
+    let bootstrap_user = engine.bootstrap_user();
+
     // --- pg_class ---
     defs.push((
         "pg_class".into(),
@@ -7535,13 +7715,56 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
         rels.iter()
             .map(|r| {
+                let owner_name: &str = role_catalog
+                    .owners
+                    .get(&r.name)
+                    .map(|o| o.as_str())
+                    .unwrap_or(bootstrap_user.as_str());
+                let relowner_oid = engine
+                    .role_def(owner_name)
+                    .map(|d| d.oid as i64)
+                    .unwrap_or(10);
+                // aclitem[] text for user tables/views: owner first
+                // (implicit all privileges), then explicit grants;
+                // PUBLIC displays as the empty grantee. Anything else
+                // (virtuals, sequences, indexes) keeps NULL (= the
+                // default ACL) as before.
+                let relacl_value = if r.namespace == NS_PUBLIC && (r.kind == "r" || r.kind == "v") {
+                    let mut items: Vec<String> = vec![format!(
+                        "{owner_name}={}/{}",
+                        roles::acl_privilege_letters(roles::PRIV_ALL, false),
+                        owner_name
+                    )];
+                    for ((table, grantee), (bits, go)) in &role_catalog.table_grants {
+                        if table == &r.name && *bits != 0 {
+                            let g = if grantee == roles::PUBLIC_GRANTEE {
+                                ""
+                            } else {
+                                grantee.as_str()
+                            };
+                            items.push(format!(
+                                "{}={}/{}",
+                                g,
+                                roles::acl_privilege_letters(*bits, *go),
+                                owner_name
+                            ));
+                        }
+                    }
+                    let elems: Vec<String> = items
+                        .iter()
+                        .map(|i| format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\"")))
+                        .collect();
+                    txt(&format!("{{{}}}", elems.join(",")))
+                } else {
+                    nul()
+                };
                 vec![
                     lng(r.oid),
                     txt(&r.name),
                     lng(r.namespace),
                     lng(0),
                     lng(0),
-                    lng(10),
+                    lng(relowner_oid),
                     lng(2),
                     lng(r.oid),
                     lng(0),
@@ -7567,7 +7790,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     txt("d"),
                     boolean(false),
                     lng(0),
-                    nul(),
+                    relacl_value,
                     nul(),
                 ]
             })
@@ -7578,6 +7801,42 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     let mut attr_rows: Vec<Vec<Value>> = Vec::new();
     for rel in &rels {
         for (i, cdef) in rel.schema.iter().enumerate() {
+            // attacl: explicit column grants only (NULL = default,
+            // owner-implicit), as aclitem[] text for psql \dp.
+            let attacl_value = {
+                let mut items: Vec<String> = Vec::new();
+                if rel.namespace == NS_PUBLIC && (rel.kind == "r" || rel.kind == "v") {
+                    let owner_name: &str = role_catalog
+                        .owners
+                        .get(&rel.name)
+                        .map(|o| o.as_str())
+                        .unwrap_or(bootstrap_user.as_str());
+                    for ((table, column, grantee), (bits, go)) in &role_catalog.column_grants {
+                        if table == &rel.name && column == &cdef.name && *bits != 0 {
+                            let g = if grantee == roles::PUBLIC_GRANTEE {
+                                ""
+                            } else {
+                                grantee.as_str()
+                            };
+                            items.push(format!(
+                                "{}={}/{}",
+                                g,
+                                roles::acl_privilege_letters(*bits, *go),
+                                owner_name
+                            ));
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    nul()
+                } else {
+                    let elems: Vec<String> = items
+                        .iter()
+                        .map(|i| format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\"")))
+                        .collect();
+                    txt(&format!("{{{}}}", elems.join(",")))
+                }
+            };
             attr_rows.push(vec![
                 lng(rel.oid),
                 txt(&cdef.name),
@@ -7600,7 +7859,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 lng(0),
                 lng(0),
                 lng(-1),
-                nul(),
+                attacl_value,
                 nul(),
                 nul(),
                 match &cdef.default {
@@ -7784,70 +8043,162 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ]],
     ));
 
-    // --- pg_roles / pg_user ---
-    let rolename = "esuyo";
-    defs.push((
-        "pg_roles".into(),
-        vec![
-            col("oid", ColumnType::Long),
-            col("rolname", ColumnType::Symbol),
-            col("rolsuper", ColumnType::Bool),
-            col("rolinherit", ColumnType::Bool),
-            col("rolcreaterole", ColumnType::Bool),
-            col("rolcreatedb", ColumnType::Bool),
-            col("rolcanlogin", ColumnType::Bool),
-            col("rolreplication", ColumnType::Bool),
-            col("rolconnlimit", ColumnType::Long),
-            col("rolpassword", ColumnType::Symbol),
-            col("rolvaliduntil", ColumnType::Timestamp),
-            col("rolbypassrls", ColumnType::Bool),
-            col("rolconfig", ColumnType::Symbol),
-        ],
-        vec![vec![
-            lng(10),
-            txt(rolename),
-            boolean(true),
-            boolean(true),
-            boolean(false),
-            boolean(false),
-            boolean(true),
-            boolean(false),
-            lng(-1),
-            nul(),
-            nul(),
-            boolean(false),
-            nul(),
-        ]],
-    ));
-    defs.push((
-        "pg_user".into(),
-        vec![
-            col("oid", ColumnType::Long),
-            col("usename", ColumnType::Symbol),
-            col("usesysid", ColumnType::Long),
-            col("usecreatedb", ColumnType::Bool),
-            col("usesuper", ColumnType::Bool),
-            col("userepl", ColumnType::Bool),
-            col("usepassword", ColumnType::Symbol),
-            col("usebypassrls", ColumnType::Bool),
-            col("passwd", ColumnType::Symbol),
-            col("valuntil", ColumnType::Timestamp),
-            col("useconfig", ColumnType::Symbol),
-        ],
-        vec![vec![
-            lng(10),
-            txt(rolename),
-            lng(10),
-            boolean(false),
-            boolean(true),
-            boolean(false),
-            nul(),
-            boolean(false),
-            nul(),
-            nul(),
-            nul(),
-        ]],
-    ));
+    // --- pg_roles / pg_user / pg_authid / pg_auth_members ---
+    // Real rows from the role catalog (plus the virtual bootstrap
+    // superuser when it has no catalog row). Password verifiers are
+    // masked (NULL) unless the calling identity is superuser.
+    {
+        let role_defs = engine.all_role_defs();
+        let ident = super::roles::current_identity();
+        let show_passwords = ident.superuser;
+        let valid_until = |d: &super::roles::RoleDef| match d.valid_until_ns {
+            Some(ns) => Value::Timestamp(ns),
+            None => nul(),
+        };
+        let mut pg_roles_rows: Vec<Vec<Value>> = Vec::new();
+        let mut pg_user_rows: Vec<Vec<Value>> = Vec::new();
+        let mut pg_authid_rows: Vec<Vec<Value>> = Vec::new();
+        for d in &role_defs {
+            let password = if show_passwords {
+                d.pg_verifier().map(|v| txt(&v)).unwrap_or_else(nul)
+            } else {
+                nul()
+            };
+            pg_roles_rows.push(vec![
+                lng(d.oid as i64),
+                txt(&d.name),
+                boolean(d.superuser),
+                boolean(d.inherit),
+                boolean(d.createrole),
+                boolean(d.createdb),
+                boolean(d.login),
+                boolean(false),
+                lng(d.connlimit),
+                password.clone(),
+                valid_until(d),
+                boolean(false),
+                nul(),
+            ]);
+            pg_user_rows.push(vec![
+                lng(d.oid as i64),
+                txt(&d.name),
+                lng(d.oid as i64),
+                boolean(d.createdb),
+                boolean(d.superuser),
+                boolean(false),
+                nul(),
+                boolean(false),
+                nul(),
+                valid_until(d),
+                nul(),
+            ]);
+            pg_authid_rows.push(vec![
+                lng(d.oid as i64),
+                txt(&d.name),
+                boolean(d.superuser),
+                boolean(d.inherit),
+                boolean(d.createrole),
+                boolean(d.createdb),
+                boolean(d.login),
+                boolean(false),
+                boolean(false),
+                lng(d.connlimit),
+                password,
+                valid_until(d),
+            ]);
+        }
+        defs.push((
+            "pg_roles".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("rolname", ColumnType::Symbol),
+                col("rolsuper", ColumnType::Bool),
+                col("rolinherit", ColumnType::Bool),
+                col("rolcreaterole", ColumnType::Bool),
+                col("rolcreatedb", ColumnType::Bool),
+                col("rolcanlogin", ColumnType::Bool),
+                col("rolreplication", ColumnType::Bool),
+                col("rolconnlimit", ColumnType::Long),
+                col("rolpassword", ColumnType::Symbol),
+                col("rolvaliduntil", ColumnType::Timestamp),
+                col("rolbypassrls", ColumnType::Bool),
+                col("rolconfig", ColumnType::Symbol),
+            ],
+            pg_roles_rows,
+        ));
+        defs.push((
+            "pg_user".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("usename", ColumnType::Symbol),
+                col("usesysid", ColumnType::Long),
+                col("usecreatedb", ColumnType::Bool),
+                col("usesuper", ColumnType::Bool),
+                col("userepl", ColumnType::Bool),
+                col("usepassword", ColumnType::Symbol),
+                col("usebypassrls", ColumnType::Bool),
+                col("passwd", ColumnType::Symbol),
+                col("valuntil", ColumnType::Timestamp),
+                col("useconfig", ColumnType::Symbol),
+            ],
+            pg_user_rows,
+        ));
+        defs.push((
+            "pg_authid".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("rolname", ColumnType::Symbol),
+                col("rolsuper", ColumnType::Bool),
+                col("rolinherit", ColumnType::Bool),
+                col("rolcreaterole", ColumnType::Bool),
+                col("rolcreatedb", ColumnType::Bool),
+                col("rolcanlogin", ColumnType::Bool),
+                col("rolreplication", ColumnType::Bool),
+                col("rolbypassrls", ColumnType::Bool),
+                col("rolconnlimit", ColumnType::Long),
+                col("rolpassword", ColumnType::Symbol),
+                col("rolvaliduntil", ColumnType::Timestamp),
+            ],
+            pg_authid_rows,
+        ));
+        let catalog = engine.roles_snapshot();
+        let oid_of = |name: &str| -> i64 {
+            role_defs
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| d.oid as i64)
+                .unwrap_or(0)
+        };
+        let mut member_rows: Vec<Vec<Value>> = Vec::new();
+        let mut next_oid: i64 = 900_000;
+        for (member, granted) in &catalog.memberships {
+            for (role, admin) in granted {
+                member_rows.push(vec![
+                    lng(next_oid),
+                    lng(oid_of(role)),
+                    lng(oid_of(member)),
+                    lng(oid_of(&engine.bootstrap_user())),
+                    boolean(*admin),
+                    boolean(true),
+                    boolean(true),
+                ]);
+                next_oid += 1;
+            }
+        }
+        defs.push((
+            "pg_auth_members".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("roleid", ColumnType::Long),
+                col("member", ColumnType::Long),
+                col("grantor", ColumnType::Long),
+                col("admin_option", ColumnType::Bool),
+                col("inherit_option", ColumnType::Bool),
+                col("set_option", ColumnType::Bool),
+            ],
+            member_rows,
+        ));
+    }
 
     // --- pg_settings ---
     let settings: [(&str, &str, &str); 15] = [

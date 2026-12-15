@@ -16,6 +16,75 @@ password modes other than `trust` therefore travel in the clear unless an
 operator supplies encryption outside this project. This is a known,
 accepted limitation, not a finding to be fixed in v1.
 
+## Roles and privileges: threat model and boundaries
+
+Multi-user roles (`docs/USER-GUIDE.md`, "Users, roles and
+privileges") add SQL-level identities on top of the above. Reviewed
+with this pass:
+
+- **Who is checked.** Every wire session is registered under its
+  authenticated role; enforcement applies to those sessions once the
+  catalog is non-empty, at plan level before execution (all statement
+  shapes, `COPY`, views/UDFs expanded invoker-rights) on leaders and
+  replicas alike. The bootstrap `--user` remains a virtual superuser,
+  and unregistered embedded `Engine::execute` callers run as that
+  superuser — library embedding is trusted code, not a boundary.
+  Denials are `42501` with PostgreSQL wording; superusers bypass.
+- **Passwords.** Only SCRAM-SHA-256 verifiers (plus the MD5 inner
+  hash MD5 login needs) are ever stored — in `<data-dir>/.roles`,
+  in WAL kind 31 records, snapshots and backups. Plaintext is never
+  persisted, and the `--log-queries` preview now truncates at the
+  `PASSWORD` keyword so role DDL cannot log it. Treat the data
+  directory and its backups as secret material: a captured verifier
+  permits offline dictionary attacks, and the stored MD5 inner hash
+  is directly usable for MD5 login (pass-the-hash, as in PostgreSQL).
+  Superuser sessions can read verifiers via `pg_authid` /
+  `esuyo_role_verifier`; non-superusers see `NULL`s and are refused.
+- **No existence leak.** Unknown role, `NOLOGIN` role, expired
+  `VALID UNTIL` and wrong password all fail with the same `28P01`
+  message, against dummy verifier material where no real verifier
+  exists, with constant-time comparisons throughout. (In `--auth
+  trust` mode there is no password to fail, so unknown roles get the
+  explicit `28000` does-not-exist instead.) `CONNECTION LIMIT` is
+  checked against live sessions at login (`53300`).
+- **Gateway.** Role authentication is terminated at the gateway
+  against verifiers fetched from the leader over a short-lived
+  backend-user (bootstrap superuser) connection using the internal
+  superuser-only `esuyo_role_verifier` query; unknown roles authenticate
+  against dummy material. The backend connection then runs as the
+  client role (`SET SESSION AUTHORIZATION`) and re-enforces every
+  grant at the engine, so gateway compromise of the read-only
+  shortcut cannot widen a role's rights — but the gateway's backend
+  credential can read all verifiers, so protect it like a superuser
+  password. Read-only roles (no write privilege anywhere, including
+  via `PUBLIC`/defaults) are refused writes at the gateway (`42501`)
+  before routing.
+- **Lifecycle.** Dropping a role terminates its live sessions
+  (their next statement is refused); password changes do not kill
+  existing sessions. A role that owns objects or holds privileges
+  cannot be dropped (`2BP01`), and the last superuser cannot be
+  dropped or demoted.
+
+**Not protected / accepted limitations:**
+
+- No TLS (above): session traffic is plaintext; `--auth cleartext`
+  and `--auth md5` expose password-equivalent material on the wire.
+  Use SCRAM and/or an encrypted transport outside this project.
+- No row-level security, column masking or per-schema `CREATE`
+  privilege: any authenticated login role may create objects (and
+  consume disk) as their owner. Authenticated users are trusted not
+  to abuse storage; there are no quotas.
+- Views/functions are invoker-rights by design — a view does not
+  grant its owner's access, so do not rely on views to hide base
+  tables from callers who lack privileges on them (and vice versa).
+- Column-level grants are enforced best-effort from plan-referenced
+  columns; derived-table/CTE attribution can degrade. Use
+  table-level grants for hard guarantees.
+- Replication admin operations remain shared-secret authorised
+  (M3): SQL roles do not govern the replication/admin protocol, and
+  the cluster secret — which can also read the role catalog via
+  WAL/snapshots — stays an admin credential.
+
 ## Findings by severity
 
 ### High
@@ -58,7 +127,8 @@ on the replication listener accepts `status`, `promote`, `demote`,
 completed the HMAC handshake. That secret is shared with every replica,
 so any replica (or any process that can read the secret file) can change
 cluster membership or force a snapshot. This is a design boundary, not a
-bug: there is no separate admin credential and no role model in v1.
+bug: there is no separate admin credential, and the SQL role model
+(see "Roles and privileges" above) does not govern this protocol.
 *Left as-is* — fixing it needs a second secret/role and a protocol change,
 which is out of scope for this pass. Operators should treat the cluster
 secret as an admin credential and restrict read access to its file.
@@ -131,6 +201,7 @@ documented semantics are honest about the limitation.
 | --- | --- | --- |
 | `src/pg/mod.rs` | `FrameScanner` enforces `SMALL_PACKET_LIMIT` for all frame types until auth completes | `frame_scanner_limits_statements_but_not_bulk_data`, `oversized_bulk_frame_before_auth_is_rejected` |
 | `src/gateway/session.rs` | Auth-phase frame reads use `AUTH_FRAME_BYTES` (64 KiB) instead of the 64 MiB post-auth limit | `auth_frame_reads_use_the_small_auth_bound` |
+| `src/pg/mod.rs` | `--log-queries` preview truncates at the `PASSWORD` keyword so role DDL passwords cannot reach the log | `sql_preview_for_log_redacts_password_literals` |
 
 ## Residual risks / not finished
 

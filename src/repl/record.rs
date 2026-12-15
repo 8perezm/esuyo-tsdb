@@ -120,6 +120,16 @@ pub const KIND_CREATE_FUNCTION: u8 = 29;
 /// where `signature` is the comma-joined declared argument type
 /// names of the one overload to remove.
 pub const KIND_DROP_FUNCTION: u8 = 30;
+/// Role catalog snapshot (kind 33, multi-user access control): the
+/// whole serialized role/grant catalog (`sql::roles` text format),
+/// replaced atomically on apply. One record per role/grant mutation
+/// (and piggybacked on CREATE TABLE/VIEW/FUNCTION batches to carry
+/// the new object's owner) keeps every node — leader, streaming
+/// replica, Raft follower, restart replay — byte-identical without a
+/// per-operation record family. Payload `[text]`. Older binaries
+/// reject this kind as `CorruptLog` and fence cleanly — see
+/// docs/USER-GUIDE.md ("Upgrading a replicated cluster").
+pub const KIND_ROLE_CATALOG: u8 = 33;
 /// CREATE INDEX (kind 31): payload `[name][definition]` where
 /// `definition` is the canonical `CREATE [UNIQUE] INDEX ...`
 /// statement text. Older binaries reject this kind as
@@ -584,6 +594,12 @@ pub enum RecordKind {
         name: String,
         signature: String,
     },
+    /// Whole role-catalog snapshot (kind 33, `sql::roles`): apply
+    /// replaces the node's catalog with `text` (and persists it to
+    /// `<root>/.roles`). Text is never interpreted as SQL.
+    RoleCatalog {
+        text: String,
+    },
     /// CREATE INDEX (kind 31): `definition` is the canonical
     /// CREATE INDEX statement text. Applied by storing it in the
     /// node's index registry and (disk)
@@ -648,6 +664,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::DropView { .. } => KIND_DROP_VIEW,
         RecordKind::CreateFunction { .. } => KIND_CREATE_FUNCTION,
         RecordKind::DropFunction { .. } => KIND_DROP_FUNCTION,
+        RecordKind::RoleCatalog { .. } => KIND_ROLE_CATALOG,
         RecordKind::CreateIndex { .. } => KIND_CREATE_INDEX,
         RecordKind::DropIndex { .. } => KIND_DROP_INDEX,
     }
@@ -1709,6 +1726,18 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_str(&mut out, name);
             w_str(&mut out, signature);
         }
+        RecordKind::RoleCatalog { text } => {
+            // A catalog is small (roles/grants), but bound it anyway:
+            // a forged record must not force a huge allocation. The
+            // cap (16 MiB) is far above any plausible catalog.
+            if text.len() > 16 * 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "RoleCatalog text length {} out of range",
+                    text.len()
+                )));
+            }
+            w_str(&mut out, text);
+        }
         RecordKind::CreateIndex { name, definition } => {
             check_name(name)?;
             if definition.is_empty() || definition.len() > 1024 * 1024 {
@@ -2723,6 +2752,16 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 )));
             }
             RecordKind::DropFunction { name, signature }
+        }
+        KIND_ROLE_CATALOG => {
+            let text = r.string()?;
+            if text.len() > 16 * 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "RoleCatalog text length {} out of range",
+                    text.len()
+                )));
+            }
+            RecordKind::RoleCatalog { text }
         }
         KIND_CREATE_INDEX => {
             let name = r.string()?;

@@ -2843,6 +2843,7 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "current_date",
     "current_schema",
     "current_setting",
+    "current_role",
     "current_timestamp",
     "current_user",
     "date",
@@ -3101,6 +3102,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "current_date"
             | "current_schema"
             | "current_setting"
+            | "current_role"
             | "current_timestamp"
             | "current_user"
             | "date"
@@ -14986,7 +14988,7 @@ impl<'a> ExprPlanner<'a> {
                 arity((1, 1))?;
                 SqlType::Bool
             }
-            "current_user" | "session_user" | "user" => {
+            "current_user" | "current_role" | "session_user" | "user" => {
                 arity((0, 1))?;
                 SqlType::Text
             }
