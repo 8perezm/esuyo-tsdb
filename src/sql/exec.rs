@@ -1135,17 +1135,25 @@ pub fn execute_plan<'a>(
             json,
         } => {
             let mut lines = super::query_shapes::explain_lines(inner);
-            // Text EXPLAIN names the registered index that can
-            // bound the query (FORMAT JSON unchanged — see
-            // USER-GUIDE "Indexes").
-            if !*json {
-                if let Some(line) = explain_index_line(engine, inner, dict, now_ns) {
-                    lines.push(line);
-                }
-            }
+            // The single-table SELECT whose access path EXPLAIN describes.
+            let table = match inner.as_ref() {
+                LogicalPlan::Select(qp) => match qp.as_ref() {
+                    crate::sql::plan::QueryPlan::Select(sel) => sel.table.clone(),
+                    _ => None,
+                },
+                _ => None,
+            };
             let mut actual_rows = 0usize;
             let mut elapsed_ms = 0.0f64;
-            if *analyze {
+            let mut partitions_scanned = 0usize;
+            let mut rows_scanned = 0u64;
+
+            // Decide the access path. Plain EXPLAIN probes the same cheap
+            // index cache the executor uses through the shared decision
+            // function; EXPLAIN ANALYZE reports the truth measured at run
+            // time (did any idx_scan counter actually move?).
+            let decision = if *analyze {
+                let before = idx_scan_snapshot(engine, table.as_deref());
                 let started = std::time::Instant::now();
                 let mut inner_stats = ExecStats {
                     cancel_token: stats.cancel_token.clone(),
@@ -1155,26 +1163,68 @@ pub fn execute_plan<'a>(
                     LogicalPlan::Select(qp) => {
                         let rs = execute_query(engine, qp, dict, now_ns, &mut inner_stats)?;
                         actual_rows = rs.rows().len();
-                        lines.push(format!("Rows returned: {actual_rows}"));
                     }
                     _ => {
                         let rs = execute_plan(engine, inner, dict, now_ns, &mut inner_stats)?;
                         if let QueryResult::Rows(rs) = rs {
                             actual_rows = rs.rows().len();
-                            lines.push(format!("Rows returned: {actual_rows}"));
                         }
                     }
                 }
-                lines.push(format!(
-                    "Partitions scanned: {}",
-                    inner_stats.partitions_scanned
-                ));
-                lines.push(format!("Rows scanned: {}", inner_stats.rows_scanned));
+                partitions_scanned = inner_stats.partitions_scanned;
+                rows_scanned = inner_stats.rows_scanned;
                 elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+                let after = idx_scan_snapshot(engine, table.as_deref());
+                let mut used: Option<String> = None;
+                for ((name, b), (_, a)) in before.iter().zip(after.iter()) {
+                    if a > b {
+                        used = Some(name.clone());
+                        break;
+                    }
+                }
+                used.map_or(
+                    super::indexes::ExplainIndex::None,
+                    super::indexes::ExplainIndex::Scan,
+                )
+            } else if let (Some(t), LogicalPlan::Select(qp)) = (table.as_deref(), inner.as_ref()) {
+                match qp.as_ref() {
+                    crate::sql::plan::QueryPlan::Select(sel) => {
+                        let conjuncts = where_conjuncts(sel);
+                        super::indexes::explain_index_decision(
+                            engine,
+                            t,
+                            &sel.schema,
+                            &conjuncts,
+                            dict,
+                            now_ns,
+                        )
+                    }
+                    _ => super::indexes::ExplainIndex::None,
+                }
+            } else {
+                super::indexes::ExplainIndex::None
+            };
+
+            if !*json {
+                if let Some(line) = explain_index_line(&decision, table.as_deref().unwrap_or("")) {
+                    lines.push(line);
+                }
+            }
+            if *analyze {
+                lines.push(format!("Rows returned: {actual_rows}"));
+                lines.push(format!("Partitions scanned: {partitions_scanned}"));
+                lines.push(format!("Rows scanned: {rows_scanned}"));
                 lines.push(format!("Execution time: {elapsed_ms:.3} ms"));
             }
             let text = if *json {
-                super::explain_json::build(engine, inner, *analyze, actual_rows, elapsed_ms)
+                super::explain_json::build(
+                    engine,
+                    inner,
+                    *analyze,
+                    actual_rows,
+                    elapsed_ms,
+                    &decision,
+                )
             } else {
                 lines.join("\n")
             };
@@ -8179,38 +8229,35 @@ fn execute_drop_function(
     })
 }
 
-/// EXPLAIN (text format): the `Index Scan using ...` line when a
-/// registered index can bound the query's WHERE conjuncts on its
-/// leading column. Legacy single-table plans only.
-fn explain_index_line(
-    engine: &crate::Engine,
-    inner: &LogicalPlan,
-    dict: &SymSnapshot,
-    now_ns: i64,
-) -> Option<String> {
-    let LogicalPlan::Select(qp) = inner else {
-        return None;
-    };
-    let crate::sql::plan::QueryPlan::Select(sel) = qp.as_ref() else {
-        return None;
-    };
-    let table = sel.table.as_deref()?;
-    let conjuncts = where_conjuncts(sel);
-    for index in engine.indexes_for_table(table) {
-        if super::indexes::def_usable_for_explain(&index.def, &sel.schema, &conjuncts, dict, now_ns)
-        {
-            // Readiness is part of the plan text: while a
-            // background build is running the planner scans, and
-            // the plan says so instead of claiming an index scan.
-            let ready = engine.lookup_table(table).is_ok_and(|h| index.is_ready(&h));
-            return Some(if ready {
-                format!("Index Scan using {} on {} (ready)", index.def.name, table)
-            } else {
-                format!("Seq Scan on {table} (index {} building)", index.def.name)
-            });
+/// EXPLAIN (text format): the access-path line for the index decision
+/// shared with the executor ([`super::indexes::explain_index_decision`]
+/// for a plain EXPLAIN, measured `idx_scan` movement for ANALYZE).
+/// Never claims an index the executor declined to seek.
+fn explain_index_line(decision: &super::indexes::ExplainIndex, table: &str) -> Option<String> {
+    match decision {
+        super::indexes::ExplainIndex::Scan(name) => {
+            Some(format!("Index Scan using {name} on {table} (ready)"))
         }
+        super::indexes::ExplainIndex::Building(name) => {
+            Some(format!("Seq Scan on {table} (index {name} building)"))
+        }
+        super::indexes::ExplainIndex::None => None,
     }
-    None
+}
+
+/// Snapshot `(index name, idx_scan)` for a table in registration order.
+/// Compared before/after an EXPLAIN ANALYZE statement, the first delta
+/// pins the index whose seek actually happened (there is no per-node
+/// instrumentation, so the counter is the truthful runtime signal).
+fn idx_scan_snapshot(engine: &crate::Engine, table: Option<&str>) -> Vec<(String, u64)> {
+    match table {
+        Some(t) => engine
+            .indexes_for_table(t)
+            .into_iter()
+            .map(|i| (i.def.name.clone(), i.stats().0))
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 /// CREATE INDEX execution: mirrors [`execute_create_view`]
