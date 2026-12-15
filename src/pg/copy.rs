@@ -965,6 +965,9 @@ pub(crate) struct BinaryParser {
     buffer: Vec<u8>,
     header_parsed: bool,
     finished: bool,
+    /// 0xFF bytes of PostgreSQL's optional 4-byte (-1) file trailer
+    /// consumed after the 2-byte row terminator, across chunks.
+    trailer_bytes: u8,
 }
 
 impl CopyInState {
@@ -1002,6 +1005,7 @@ impl CopyInState {
                 buffer: Vec::new(),
                 header_parsed: false,
                 finished: false,
+                trailer_bytes: 0,
             }),
         };
         Ok(CopyInState {
@@ -1878,6 +1882,13 @@ impl CsvParser {
 
 const BINARY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\x00";
 
+/// Typmod sentinel marking a COPY-out `Symbol` column that actually
+/// carries INTERVAL results (`copy_out_column_defs`): binary COPY
+/// encodes those in PostgreSQL's 16-byte interval form
+/// (`time_us` i64 BE, days i32 BE, months i32 BE); text formats keep
+/// the PostgreSQL interval text.
+pub(crate) const OUT_INTERVAL_TYPMOD: i32 = -1186;
+
 fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar<'a>, ErrorInfo> {
     match def.ty {
         ColumnType::Bool => {
@@ -1961,6 +1972,16 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
             Ok(RawScalar::Float(v))
         }
         ColumnType::Timestamp => {
+            // Binary DATE is PostgreSQL's signed 4-byte day count
+            // (days since 2000-01-01); accept it for DATE columns
+            // (the legacy 8-byte µs form stays accepted too).
+            if def.is_date() && bytes.len() == 4 {
+                let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let ns = crate::sql::value::pg_days_to_date_ns(days).map_err(|_| {
+                    data_err(format!("date out of range for column {:?}", def.name))
+                })?;
+                return Ok(RawScalar::Timestamp(ns));
+            }
             if bytes.len() != 8 {
                 return Err(data_err(format!(
                     "invalid binary timestamp for column {:?}",
@@ -2013,7 +2034,12 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
 impl BinaryParser {
     fn feed(&mut self, data: &[u8], state: &mut CopyInState) -> Result<(), ErrorInfo> {
         if self.finished {
-            return if data.is_empty() {
+            // PostgreSQL appends a 4-byte -1 file trailer after the
+            // 2-byte row terminator; accept it (possibly split across
+            // CopyData messages), but nothing beyond it.
+            let total = self.trailer_bytes as usize + data.len();
+            return if total <= 4 && data.iter().all(|&b| b == 0xFF) {
+                self.trailer_bytes = total as u8;
                 Ok(())
             } else {
                 Err(after_eof_err())
@@ -2080,12 +2106,15 @@ impl BinaryParser {
             let nfields = i16::from_be_bytes([self.buffer[pos], self.buffer[pos + 1]]);
             if nfields == -1 {
                 self.finished = true;
-                // Anything buffered past the trailer (e.g. a whole
-                // second header+rows+trailer in one CopyData) is
-                // data after EOF — never silent data loss.
-                let extra = self.buffer.len() > pos + 2;
+                // PostgreSQL's optional 4-byte -1 file trailer may
+                // follow in this same chunk; anything past it (e.g. a
+                // whole second header+rows+trailer in one CopyData)
+                // is data after EOF — never silent data loss.
+                let extra = &self.buffer[pos + 2..];
+                let ok = extra.len() <= 4 && extra.iter().all(|&b| b == 0xFF);
+                self.trailer_bytes = extra.len() as u8;
                 self.buffer.clear();
-                return if extra { Err(after_eof_err()) } else { Ok(()) };
+                return if ok { Ok(()) } else { Err(after_eof_err()) };
             }
             if nfields < 0 {
                 self.buffer.drain(..pos);
@@ -2289,6 +2318,15 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
             // rather than a bogus 8-byte timestamp of zero.
             if let Value::Date(ns) = value {
                 out.extend_from_slice(&crate::sql::value::date_to_pg_days(*ns).to_be_bytes());
+            } else if def.is_date() {
+                // A DATE storage column whose value arrives as a
+                // plain timestamp still encodes as the 4-byte day
+                // count, exactly like the Value::Date case above.
+                let ns = match value {
+                    Value::Timestamp(ns) | Value::TimestampTz(ns) => *ns,
+                    _ => 0,
+                };
+                out.extend_from_slice(&crate::sql::value::date_to_pg_days(ns).to_be_bytes());
             } else if def.is_time() {
                 // COPY binary TIME: microseconds since midnight.
                 let us = match value {
@@ -2309,6 +2347,18 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
             }
         }
         ColumnType::Symbol => {
+            if def.typmod == OUT_INTERVAL_TYPMOD {
+                if let Value::Interval(iv) = value {
+                    // PostgreSQL binary interval: time (µs) i64 BE,
+                    // then days i32 BE, then months i32 BE.
+                    out.extend_from_slice(&(iv.ns.div_euclid(1_000)).to_be_bytes());
+                    out.extend_from_slice(&(iv.days as i32).to_be_bytes());
+                    out.extend_from_slice(&(iv.months as i32).to_be_bytes());
+                    let len = (out.len() - start - 4) as i32;
+                    out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+                    return;
+                }
+            }
             if let Some(text) = value.to_text() {
                 out.extend_from_slice(text.as_bytes());
             }
@@ -2505,14 +2555,28 @@ fn encode_field_binary_rs(out: &mut Vec<u8>, def: &ColumnDef, col: &crate::Resul
             match v.get(i).copied().flatten() {
                 None => out.extend_from_slice(&(-1i32).to_be_bytes()),
                 Some(ns) => {
-                    let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
-                    out.extend_from_slice(&8i32.to_be_bytes());
-                    out.extend_from_slice(&us.to_be_bytes());
+                    if def.is_date() {
+                        // Binary DATE: 4-byte day count.
+                        out.extend_from_slice(&4i32.to_be_bytes());
+                        out.extend_from_slice(
+                            &crate::sql::value::date_to_pg_days(ns).to_be_bytes(),
+                        );
+                    } else if def.is_time() {
+                        // Binary TIME: µs since midnight, no epoch shift.
+                        out.extend_from_slice(&8i32.to_be_bytes());
+                        out.extend_from_slice(&(ns.div_euclid(1_000)).to_be_bytes());
+                    } else {
+                        let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
+                        out.extend_from_slice(&8i32.to_be_bytes());
+                        out.extend_from_slice(&us.to_be_bytes());
+                    }
                 }
             }
             return;
         }
-        (ColumnType::Symbol, RC::Text(_) | RC::Symbol { .. }) => {
+        (ColumnType::Symbol, RC::Text(_) | RC::Symbol { .. })
+            if def.typmod != OUT_INTERVAL_TYPMOD =>
+        {
             match col.as_text_at(i) {
                 Some(Some(s)) => {
                     out.extend_from_slice(&(s.len() as i32).to_be_bytes());
@@ -3716,6 +3780,39 @@ mod tests {
         state.feed(&engine, &binary_stream(&[(us, "AAPL", 1.5, 3)], false));
         assert_eq!(state.finish(&engine), 1);
         assert!(state.error.is_none(), "{:?}", state.error);
+    }
+
+    #[test]
+    fn binary_pg_file_trailer_is_accepted() {
+        // PostgreSQL writes a 4-byte -1 file trailer after the 2-byte
+        // row terminator (real drivers send both, sometimes split
+        // across CopyData messages); accept it, still reject junk.
+        let engine = fuzz_engine();
+        let us = 850_298_400_000_000i64;
+        let mut payload = binary_stream(&[(us, "AAPL", 1.5, 3)], true);
+        payload.extend_from_slice(&(-1i32).to_be_bytes());
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
+        state.feed(&engine, &payload);
+        assert_eq!(state.finish(&engine), 1);
+        assert!(state.error.is_none(), "{:?}", state.error);
+
+        // Split trailer across chunks: 2 bytes, then 2 bytes.
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT binary)",
+            100,
+        );
+        let mut first = binary_stream(&[(us, "AAPL", 1.5, 3)], true);
+        first.extend_from_slice(&[0xFF, 0xFF]);
+        state.feed(&engine, &first);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        state.feed(&engine, &[0xFF, 0xFF]);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(state.finish(&engine), 1);
     }
 
     #[test]
