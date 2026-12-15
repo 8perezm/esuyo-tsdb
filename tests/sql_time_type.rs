@@ -216,3 +216,75 @@ fn time_column_updates_and_patch_overlay() {
     let d2 = Engine::open(dir.path()).expect("reopen disk engine");
     assert_eq!(one(&d2, "SELECT t FROM tt WHERE v = 2"), "08:15:00.000000");
 }
+
+#[test]
+fn time_240000_is_distinct_maximum_value() {
+    // Defect #16: TIME '24:00:00' parses as the distinct range
+    // maximum (PG), not wrapped to 00:00:00. Arithmetic on it still
+    // wraps modulo 24h, as in PG.
+    let e = Engine::in_memory();
+    for (sql, want) in [
+        ("SELECT TIME '24:00:00'", "24:00:00.000000"),
+        ("SELECT '24:00:00'::time", "24:00:00.000000"),
+        ("SELECT DISTINCT '24:00:00'::time", "24:00:00.000000"),
+        ("SELECT extract(hour FROM '24:00:00'::time)", "24"),
+        // A genuine timestamp at midnight still casts to 00:00:00;
+        // only the parsed TIME maximum is distinct.
+        (
+            "SELECT '1970-01-02 00:00:00'::timestamp::time",
+            "00:00:00.000000",
+        ),
+        ("SELECT extract(hour FROM TIME '24:00:00')", "24"),
+        ("SELECT extract(minute FROM TIME '24:00:00')", "0"),
+        ("SELECT TIME '24:00:00' > TIME '23:59:59'", "t"),
+        ("SELECT TIME '24:00:00' = TIME '00:00:00'", "f"),
+        ("SELECT TIME '24:00:00' >= TIME '24:00:00'", "t"),
+        // Arithmetic wraps at parse-distinct maximum, PG-style.
+        (
+            "SELECT TIME '24:00:00' + interval '0 seconds'",
+            "00:00:00.000000",
+        ),
+        (
+            "SELECT TIME '24:00:00' + interval '1 second'",
+            "00:00:01.000000",
+        ),
+        (
+            "SELECT TIME '23:59:59' + interval '1 second'",
+            "00:00:00.000000",
+        ),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+    }
+    // Only exactly 24:00:00 (with zero sub-hour fields) is allowed.
+    for bad in ["SELECT TIME '24:00:01'", "SELECT TIME '24:01:00'"] {
+        assert!(e.execute(bad).is_err(), "{bad} must fail");
+    }
+    // Stored TIME columns keep the 24:00:00 value through a disk
+    // round trip, including extract (vector path) on the second
+    // partition.
+    let dir = tempdir().expect("tempdir");
+    let d = Engine::open(dir.path()).expect("open disk engine");
+    ok(&d, "CREATE TABLE t24 (ts TIMESTAMP, t TIME, v LONG)");
+    ok(
+        &d,
+        "INSERT INTO t24 VALUES \
+         ('2024-01-01 00:00:00', '24:00:00', 1), \
+         ('2024-02-01 00:00:00', '24:00:00', 2)",
+    );
+    assert_eq!(one(&d, "SELECT t FROM t24 WHERE v = 1"), "24:00:00.000000");
+    assert_eq!(
+        one(&d, "SELECT extract(hour FROM t) FROM t24 WHERE v = 2"),
+        "24"
+    );
+    assert_eq!(
+        rows(&d, "SELECT v FROM t24 WHERE t > TIME '23:59:59' ORDER BY v"),
+        vec![row(&[Some("1")]), row(&[Some("2")])]
+    );
+    drop(d);
+    let d2 = Engine::open(dir.path()).expect("reopen disk engine");
+    assert_eq!(one(&d2, "SELECT t FROM t24 WHERE v = 1"), "24:00:00.000000");
+    assert_eq!(
+        one(&d2, "SELECT extract(hour FROM t) FROM t24 WHERE v = 2"),
+        "24"
+    );
+}

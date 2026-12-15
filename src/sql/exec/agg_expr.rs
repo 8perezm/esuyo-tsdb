@@ -166,8 +166,17 @@ pub(crate) fn shape_ok(e: &Expr) -> bool {
             matches!(op, UnaryOp::Minus | UnaryOp::Plus) && numeric_ish(*ty) && shape_ok(expr)
         }
         Expr::Binary {
-            op, left, right, ..
+            op,
+            left,
+            right,
+            ty,
+            ..
         } => {
+            // The result type must be one `compile` can build, as
+            // for Unary above: INTERVAL results (e.g. TIMESTAMP -
+            // TIMESTAMP) have no typed-slice vector form, so the
+            // aggregate must stay on the generic eval_expr path
+            // instead of being admitted here and dropped as NULL.
             matches!(
                 op,
                 BinaryOp::Plus
@@ -175,7 +184,8 @@ pub(crate) fn shape_ok(e: &Expr) -> bool {
                     | BinaryOp::Multiply
                     | BinaryOp::Divide
                     | BinaryOp::Modulo
-            ) && shape_ok(left)
+            ) && numeric_ish(*ty)
+                && shape_ok(left)
                 && shape_ok(right)
         }
         _ => false,

@@ -6469,7 +6469,11 @@ fn plan_window_time(
         };
         let planned = planner.plan(&ast, false)?;
         match planned.ty() {
-            SqlType::Timestamp | SqlType::Long | SqlType::Null => {}
+            SqlType::Timestamp
+            | SqlType::TimestampTz
+            | SqlType::Date
+            | SqlType::Long
+            | SqlType::Null => {}
             other => {
                 return type_error(format!(
                     "WINDOW JOIN TIME {side} expression must be a timestamp, got {other}"
@@ -6479,7 +6483,12 @@ fn plan_window_time(
         Ok(planned)
     } else {
         cols.iter()
-            .position(|c| c.ty == SqlType::Timestamp)
+            .position(|c| {
+                matches!(
+                    c.ty,
+                    SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+                )
+            })
             .map(|idx| Expr::Column {
                 idx,
                 name: cols[idx].name.clone(),
@@ -7101,7 +7110,10 @@ fn plan_select_inner(
         None => None,
         Some(spec) => {
             let ts_idx = resolve_named_column(&columns, &spec.ts_col)?;
-            if columns[ts_idx].ty != SqlType::Timestamp {
+            if !matches!(
+                columns[ts_idx].ty,
+                SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+            ) {
                 return type_error(format!(
                     "LATEST ON column {:?} is not a timestamp column (type {})",
                     spec.ts_col, columns[ts_idx].ty
@@ -9335,7 +9347,10 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
         // `timestamp +/- interval` case is folded to a nanosecond LONG by
         // `plan_op` before reaching here and stays supported.
         return match (op, left, right) {
-            (BinaryOp::Minus, SqlType::Timestamp, SqlType::Timestamp) => Ok(SqlType::Long),
+            // PostgreSQL: `timestamp - timestamp` is an `interval`
+            // (trunc-toward-zero days + same-sign time), as with
+            // `timestamptz - timestamptz`.
+            (BinaryOp::Minus, SqlType::Timestamp, SqlType::Timestamp) => Ok(SqlType::Interval),
             (BinaryOp::Plus, SqlType::Timestamp, SqlType::Null)
             | (BinaryOp::Minus, SqlType::Timestamp, SqlType::Null)
             | (BinaryOp::Plus, SqlType::Null, SqlType::Timestamp)

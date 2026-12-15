@@ -174,6 +174,30 @@ impl SqlType {
         }
     }
 
+    /// The PostgreSQL type name `pg_typeof` reports for this SQL
+    /// type (e.g. `TIME` → `time without time zone`, `DATE` →
+    /// `date`). `Symbol` columns surface as `text`, matching their
+    /// result-set representation.
+    pub fn pg_typeof_name(self) -> &'static str {
+        match self {
+            SqlType::Bool => "boolean",
+            SqlType::Short => "smallint",
+            SqlType::Int => "integer",
+            SqlType::Long => "bigint",
+            SqlType::Real => "real",
+            SqlType::Float => "double precision",
+            SqlType::Symbol | SqlType::Text => "text",
+            SqlType::Timestamp => "timestamp without time zone",
+            SqlType::Date => "date",
+            SqlType::Time => "time without time zone",
+            SqlType::TimestampTz => "timestamp with time zone",
+            SqlType::Interval => "interval",
+            SqlType::Numeric(_) => "numeric",
+            SqlType::Uuid => "uuid",
+            SqlType::Null => "unknown",
+        }
+    }
+
     /// Whether this is one of the numeric types.
     pub fn is_numeric(self) -> bool {
         matches!(
@@ -1070,9 +1094,22 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
         },
         ResultColumn::Time(v) => match value {
             Value::Null => v.push(None),
-            Value::Time(x) => v.push(Some(x.rem_euclid(NS_PER_DAY))),
+            // Preserve the distinct parsed 24:00:00 value (PG).
+            Value::Time(x) => v.push(Some(if x == NS_PER_DAY {
+                x
+            } else {
+                x.rem_euclid(NS_PER_DAY)
+            })),
+            // `TimestampVec` erases the TIME tag, so a
+            // `Timestamp(NS_PER_DAY)` arriving here (e.g. via
+            // DISTINCT/ORDER BY row materialisation of a TIME
+            // vector) is the preserved 24:00 case; genuine
+            // timestamp->time casts already wrapped to
+            // `Value::Time(0)` at the scalar cast stage.
             Value::Timestamp(ns) => v.push(if ns == i64::MIN {
                 None
+            } else if ns == NS_PER_DAY {
+                Some(ns)
             } else {
                 Some(ns.rem_euclid(NS_PER_DAY))
             }),
@@ -1742,7 +1779,13 @@ pub(crate) fn format_time_ns(ns: i64) -> String {
 
 /// [`format_time_ns`] with an explicit fractional-digit count.
 pub(crate) fn format_time_ns_precision(ns_in: i64, digits: usize) -> String {
-    let ns = ns_in.rem_euclid(NS_PER_DAY);
+    // PostgreSQL keeps the parsed value 24:00:00 distinct (it is the
+    // maximum TIME); only arithmetic wraps it. Preserve exactly-24h.
+    let ns = if ns_in == NS_PER_DAY {
+        ns_in
+    } else {
+        ns_in.rem_euclid(NS_PER_DAY)
+    };
     let secs = ns / NS_PER_SECOND;
     let sub = ns % NS_PER_SECOND;
     let base = format!(
@@ -1836,7 +1879,10 @@ pub(crate) fn parse_time_ns(text: &str) -> Result<i64> {
             hour = 0;
         }
     } else if !(0..24).contains(&hour) {
-        // PostgreSQL also accepts 24:00:00 as midnight.
+        // PostgreSQL accepts 24:00:00 as a distinct parsed value
+        // (the maximum TIME); it is not wrapped here — only
+        // arithmetic wraps. Keep hour = 24 so the stored value is
+        // exactly NS_PER_DAY.
         if !(hour == 24
             && minute == 0
             && second == 0
@@ -1844,7 +1890,6 @@ pub(crate) fn parse_time_ns(text: &str) -> Result<i64> {
         {
             return Err(invalid());
         }
-        hour = 0;
     }
     let mut sub_ns: i64 = 0;
     if let Some(frac) = frac_s {
@@ -1951,6 +1996,8 @@ pub(crate) fn pg_days_to_date_ns(days: i32) -> Result<i64> {
 pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
     let unit = unit.trim().to_ascii_lowercase();
     match unit.as_str() {
+        "microsecond" | "microseconds" => Ok(ns - ns.rem_euclid(1_000)),
+        "millisecond" | "milliseconds" => Ok(ns - ns.rem_euclid(1_000_000)),
         "second" | "seconds" => Ok(ns - ns.rem_euclid(NS_PER_SECOND)),
         "minute" | "minutes" => Ok(ns - ns.rem_euclid(60 * NS_PER_SECOND)),
         "hour" | "hours" => Ok(ns - ns.rem_euclid(3600 * NS_PER_SECOND)),
@@ -1971,9 +2018,23 @@ pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
             };
             Ok(days_from_civil(ty, tm, 1).saturating_mul(NS_PER_DAY))
         }
+        // PostgreSQL decade/century/millennium: truncate the year to
+        // the start of the period containing it. Centuries and
+        // millennia are 1-based (2001–2100 is the 21st century), so
+        // the boundary year is `floor((year-1)/span)*span + 1`.
+        "decade" | "decades" | "century" | "centuries" | "millennium" | "millennia" => {
+            let (year, _, _) = civil_from_days(ns.div_euclid(NS_PER_DAY));
+            let ty = match unit.as_str() {
+                "decade" | "decades" => year.div_euclid(10).saturating_mul(10),
+                "century" | "centuries" => (year - 1).div_euclid(100).saturating_mul(100) + 1,
+                _ => (year - 1).div_euclid(1_000).saturating_mul(1_000) + 1,
+            };
+            Ok(days_from_civil(ty, 1, 1).saturating_mul(NS_PER_DAY))
+        }
         other => Err(Error::Unsupported(format!(
             "date_trunc unit {other:?} \
-             (supported: second, minute, hour, day, week, month, quarter, year)"
+             (supported: microsecond, millisecond, second, minute, hour, day, week, \
+              month, quarter, year, decade, century, millennium)"
         ))),
     }
 }
@@ -2116,6 +2177,18 @@ impl ExtractPart {
             ExtractPart::Quarter => (i64::from(split_ns(ns).1) - 1) / 3 + 1,
             ExtractPart::Milliseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000_000,
             ExtractPart::Microseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000,
+        }
+    }
+
+    /// Like [`apply`](Self::apply) for a `TIME` value: the distinct
+    /// parsed `24:00:00` (ns = one day) extracts hour 24, as in PG,
+    /// instead of wrapping to hour 0.
+    #[inline]
+    pub(crate) fn apply_time(self, ns: i64) -> i64 {
+        if ns == NS_PER_DAY && self == ExtractPart::Hour {
+            24
+        } else {
+            self.apply(ns)
         }
     }
 }
@@ -2352,7 +2425,20 @@ mod tests {
                 "date_trunc({unit:?}, {input:?})"
             );
         }
-        assert!(date_trunc_ns("decade", ns).is_err());
+        // decade/century/millennium and sub-second units (2026-12-11 in `ns`).
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("decade", ns).expect("decade")),
+            "2020-01-01 00:00:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("century", ns).expect("century")),
+            "2001-01-01 00:00:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("millennium", ns).expect("millennium")),
+            "2001-01-01 00:00:00.000000"
+        );
+        assert!(date_trunc_ns("fortnight", ns).is_err());
         assert_eq!(extract_part_ns("year", ns).expect("year"), 2026);
         assert_eq!(extract_part_ns("month", ns).expect("month"), 12);
         assert_eq!(extract_part_ns("day", ns).expect("day"), 11);

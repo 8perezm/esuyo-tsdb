@@ -336,7 +336,13 @@ that, the engine understands PostgreSQL time zones and the
   `time zone "X" not recognized` (SQLSTATE `22023`). Zone names are
   accepted case-insensitively (`america/new_york`), plus `UTC`/`GMT`,
   POSIX names such as `EST5EDT`, `Etc/GMT+5`, and fixed offsets such as
-  `+05:30`, `-0500` or `+05`.
+  `+05:30`, `-0500` or `+05`. Names with surrounding whitespace are
+  refused (`22023`), as in PostgreSQL. The classic abbreviations are
+  resolved as fixed offsets before any IANA lookup, again as in
+  PostgreSQL (`CET` is always `+01`, `EDT` is `-04`, even in July);
+  `Factory` is the fixed-zero zone. One deliberate deviation:
+  `localtime` is **not** mapped to the host zone (there is no host
+  tzdata by design) and is refused with `22023` like any unknown name.
 - **`AT TIME ZONE` / `timezone(zone, ts)` both directions.** A wall
   `TIMESTAMP` yields a `TIMESTAMPTZ` instant; a `TIMESTAMPTZ` yields the
   wall reading in that zone. DST edges follow PostgreSQL: a nonexistent
@@ -344,7 +350,12 @@ that, the engine understands PostgreSQL time zones and the
   and an ambiguous wall time (fall-back overlap) resolves to its first
   occurrence (the pre-transition offset). Conversions are verified
   against Python `zoneinfo` for every zone and transition through 2100
-  (`tests/tz_transitions.txt`, `scripts/gen_tz_vectors.py`).
+  (`tests/tz_transitions.txt`, `scripts/gen_tz_vectors.py`). The rules
+  also continue past the compiled table's last year (2099): instants
+  from 2100 on are mapped onto the latest calendar-identical year
+  inside the table, so DST keeps recurring instead of freezing —
+  verified monthly for 2100–2200 across 30 zones
+  (`tests/tz_2100_offsets.txt`).
 
 ```sql
 SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York';
@@ -356,8 +367,14 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
 ```
 
 - **`SET TIME ZONE` / `SET timezone = 'zone'`** sets the per-session
-  zone (default UTC). `SHOW TIME ZONE` / `SHOW timezone` report it and
-  `RESET TIME ZONE` restores UTC. The session zone controls how
+  zone (default UTC). `SHOW TIME ZONE` / `SHOW timezone` report it
+  (in canonical form, e.g. `Asia/Kolkata`) and `RESET TIME ZONE`
+  restores UTC. As in PostgreSQL the setting is transactional:
+  `ROLLBACK` (or committing a failed block, or rolling back to a
+  savepoint) restores the value from `BEGIN`/the savepoint, while a
+  successful `COMMIT` keeps it. The interval form
+  `SET TIME ZONE INTERVAL '5 hours'` is also accepted (whole seconds
+  only, no months, within ±16 h) and shows as `+05`. The session zone controls how
   `TIMESTAMPTZ` values render, how offset-less `TIMESTAMPTZ` input is
   read, `extract(...)`/`date_part(...)` on `TIMESTAMPTZ`/`TIME`, and the
   two-argument `date_trunc` on a `TIMESTAMPTZ`. Invalid zones are
@@ -378,19 +395,30 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   separate `TIMETZ` type: an offset suffix on `TIME` input is ignored.
 - **`date_trunc(unit, ts, zone)`** (three-argument form) truncates in
   the named zone and returns a `TIMESTAMPTZ`; on a plain `TIMESTAMP`
-  the zone has no effect (wall truncation), as an allowed extension.
+  the zone is validated (an unknown zone is refused with `22023`, as
+  in PostgreSQL) but otherwise has no effect (wall truncation), as an
+  allowed extension.
 - **Intervals are real calendar values** (months + days + time, like
   PostgreSQL), not a nanosecond count. `interval '1 month'` added to a
   timestamp advances the calendar month with month-end clamping
   (`2024-01-31 + interval '1 month'` → `2024-02-29`), `interval *
-  number` and `number * interval` scale all three fields, and
+  number` and `number * interval` scale all three fields with the
+  PostgreSQL fractional spill (a fraction of a month becomes days at
+  30 days/month, a fraction of a day becomes time, and the time part
+  rounds to the nearest microsecond: `interval '1 day'/3` →
+  `08:00:00`, `interval '1 month'*0.5` → `15 days`), and
   `justify_days`/`justify_hours`/`justify_minutes`/`justify_interval`
   normalize signs and over-long fields the PostgreSQL way
-  (`justify_days(interval '-45 days')` → `-1 mon -15 days`;
+  (`justify_interval(interval '1 mon -3 hours')` → `29 days 21:00:00`;
+  `justify_interval(interval '3000 hours')` → `4 mons 5 days`;
   `justify_minutes` is the identity because the time field already
-  renders as hours). `extract(field FROM interval)` works, and
-  `TIMESTAMPTZ - TIMESTAMPTZ` splits into whole days plus a same-sign
-  time remainder. `INTERVAL` columns are **not** supported — `CREATE
+  renders as hours). Literal spellings include ISO 8601
+  (`P1Y2M3DT4H5M6.789S`, `P1W`), the SQL-standard `Y-M` form
+  (`'1-2'` → `1 year 2 mons`), a leading `@`, trailing `ago`, and
+  fractional/`decade`/`century`/`millennium` units.
+  `extract(field FROM interval)` works, and `TIMESTAMP - TIMESTAMP`
+  (like `TIMESTAMPTZ - TIMESTAMPTZ`) returns an `interval` of whole
+  days plus a same-sign time remainder. `INTERVAL` columns are **not** supported — `CREATE
   TABLE` refuses them; intervals are expression values only.
 
 See [Limits](#limits-and-differences-from-postgresql) for the remaining
@@ -1135,9 +1163,14 @@ local clock instead of UTC — for `SAMPLE BY 1d TIME ZONE
 'America/New_York'` the local day of 2024-03-10 is a 23-hour bucket
 (05:00Z–04:00Z) and 2024-11-03 is a 25-hour bucket. Bucket labels remain
 the bucket-start instant as a plain (UTC) timestamp, exactly as without
-the clause. Zoned `SAMPLE BY` always uses the generic path, so it is
-slower than the UTC fast paths; an unknown zone is refused with
-`22023`.
+the clause. The repeated fall-back hour produces two distinct buckets
+labelled by their start instants (the EDT and EST occurrences of
+01:00), `FILL` steps over the zone's real boundaries (so the 23-hour
+spring day is emitted as a bucket and the repeated hour is
+synthesised when empty), and with `ALIGN TO FIRST OBSERVATION` the
+buckets are spaced in absolute time from the anchor instant. Zoned
+`SAMPLE BY` always uses the generic path, so it is slower than the UTC
+fast paths; an unknown zone is refused with `22023`.
 
 Rules the planner enforces: the table needs a designated timestamp
 column; an explicit `GROUP BY` with `SAMPLE BY` is unsupported; the
@@ -2175,8 +2208,9 @@ each verified against the code/tests on this branch:
   **columns** are refused at `CREATE TABLE`. See
   [Time zones, TIMESTAMPTZ, TIME and intervals](#time-zones-timestamptz-time-and-intervals)
   for zone semantics and the accepted deviations:
-  `date_trunc(unit, plain_timestamp, zone)` ignores the zone,
-  `timezone(zone, time)` returns the time-of-day unchanged, `TIMETZ`
+  `date_trunc(unit, plain_timestamp, zone)` validates the zone but
+  otherwise ignores it, `localtime` is refused (no host tzdata by
+  design), `timezone(zone, time)` returns the time-of-day unchanged, `TIMETZ`
   input offsets are ignored, and inserting a `TIMESTAMPTZ` value into a
   plain `TIMESTAMP` column stores the instant nanoseconds unchanged on
   some paths instead of converting to the session wall reading.

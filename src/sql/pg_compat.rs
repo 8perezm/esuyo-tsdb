@@ -59,6 +59,8 @@ const OID_BPCHAR: u32 = 1042;
 const OID_TIMESTAMP: u32 = 1114;
 const OID_TIMESTAMPTZ: u32 = 1184;
 const OID_DATE: u32 = 1082;
+const OID_TIME: u32 = 1083;
+const OID_INTERVAL: u32 = 1186;
 const OID_NUMERIC: u32 = 1700;
 const OID_UUID: u32 = 2950;
 
@@ -455,7 +457,13 @@ fn dummy_value(oid: Option<u32>) -> Value {
         Some(OID_BOOL) => Value::Bool(false),
         Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID) => Value::Long(0),
         Some(OID_FLOAT4) | Some(OID_FLOAT8) => Value::Float(0.0),
-        Some(OID_TIMESTAMP) | Some(OID_TIMESTAMPTZ) => Value::Timestamp(0),
+        Some(OID_TIMESTAMP) => Value::Timestamp(0),
+        // A timestamptz hint must dummy-plan as timestamptz, or
+        // Describe reports OID 1114 for `SELECT $1` and drivers
+        // decode the result as a naive timestamp (defect #8).
+        Some(OID_TIMESTAMPTZ) => Value::TimestampTz(0),
+        Some(OID_TIME) => Value::Time(0),
+        Some(OID_INTERVAL) => Value::Interval(crate::sql::tz::PgInterval::ZERO),
         Some(OID_DATE) => Value::Date(0),
         Some(OID_TEXT) | Some(OID_VARCHAR) | Some(OID_BPCHAR) | Some(19) => {
             Value::Text(String::new())
@@ -594,7 +602,13 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
             }
         }
         Value::Text(s) => {
-            if is_ts_oid(hint) {
+            if hint == Some(OID_TIMESTAMPTZ) {
+                sast::Expr::TypedString(sast::TypedString {
+                    data_type: sast::DataType::Timestamp(None, sast::TimezoneInfo::WithTimeZone),
+                    value: sast::Value::SingleQuotedString(s.clone()).into(),
+                    uses_odbc_syntax: false,
+                })
+            } else if is_ts_oid(hint) {
                 sast::Expr::TypedString(sast::TypedString {
                     data_type: sast::DataType::Timestamp(None, sast::TimezoneInfo::None),
                     value: sast::Value::SingleQuotedString(s.clone()).into(),
@@ -7536,6 +7550,47 @@ mod tests {
         assert!(e
             .execute_params("SELECT $1, $2", &[Value::Long(1)])
             .is_err());
+    }
+
+    #[test]
+    fn prepare_typed_temporal_hints_keep_types() {
+        // Defect #8: a timestamptz OID hint must dummy-plan as
+        // timestamptz so Describe reports OID 1184 (not 1114) and
+        // drivers decode an aware value. TIME/INTERVAL hints dummy
+        // as their own types for the same reason.
+        let e = crate::Engine::in_memory();
+        for (oid, want) in [
+            (OID_TIMESTAMPTZ, SqlType::TimestampTz),
+            (OID_TIMESTAMP, SqlType::Timestamp),
+            (OID_TIME, SqlType::Time),
+            (OID_INTERVAL, SqlType::Interval),
+            (OID_DATE, SqlType::Date),
+        ] {
+            let p = e
+                .prepare_typed("SELECT $1", &[Some(oid)])
+                .expect("prepare typed");
+            assert_eq!(p.result_columns.len(), 1, "oid {oid}");
+            assert_eq!(p.result_columns[0].ty, want, "oid {oid}");
+        }
+        // Text execution under a timestamptz hint yields a
+        // timestamptz-typed result at the right instant.
+        let r = e
+            .execute_params_typed(
+                "SELECT $1",
+                &[Value::Text("2024-01-15 12:00:00+05:30".into())],
+                &[Some(OID_TIMESTAMPTZ)],
+            )
+            .expect("exec aware text param");
+        match r {
+            QueryResult::Rows(rs) => {
+                assert_eq!(rs.column_types, vec![SqlType::TimestampTz]);
+                assert_eq!(
+                    rs.to_text_rows(),
+                    vec![vec![Some("2024-01-15 06:30:00.000000+00".into())]]
+                );
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
     }
 
     #[test]

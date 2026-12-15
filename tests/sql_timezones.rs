@@ -429,3 +429,680 @@ fn timestamptz_column_updates_and_patch_overlay() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review-tz defect regressions (docs/review-tz.md in the review tree).
+// Each test names the defect it pins.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dst_rules_continue_past_2099() {
+    // Defect #1: offsets froze at the end-2099 value for every year
+    // >= 2100. Spot checks either side of the boundary first (UTC
+    // session), then the full monthly zoneinfo vector table
+    // (tests/tz_2100_offsets.txt: 30 zones x every month 2100..=2200
+    // at the 15th 12:00 UTC, offsets from Python zoneinfo).
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'UTC'");
+    for (sql, want) in [
+        (
+            "SELECT TIMESTAMP '2099-06-15 12:00:00' AT TIME ZONE 'America/New_York'",
+            "2099-06-15 16:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2100-06-15 12:00:00' AT TIME ZONE 'America/New_York'",
+            "2100-06-15 16:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2100-01-15 12:00:00' AT TIME ZONE 'America/New_York'",
+            "2100-01-15 17:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2100-06-15 12:00:00' AT TIME ZONE 'Europe/London'",
+            "2100-06-15 11:00:00.000000+00",
+        ),
+        // Lord Howe: +11:00 DST in January, +10:30 standard in July.
+        (
+            "SELECT TIMESTAMP '2100-01-15 12:00:00' AT TIME ZONE 'Australia/Lord_Howe'",
+            "2100-01-15 01:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2100-07-15 12:00:00' AT TIME ZONE 'Australia/Lord_Howe'",
+            "2100-07-15 01:30:00.000000+00",
+        ),
+        // Chatham: +13:45 DST in January.
+        (
+            "SELECT TIMESTAMP '2100-01-15 12:00:00' AT TIME ZONE 'Pacific/Chatham'",
+            "2100-01-14 22:15:00.000000+00",
+        ),
+        // 2200 stays on the recurring rules too.
+        (
+            "SELECT TIMESTAMP '2200-06-15 12:00:00' AT TIME ZONE 'America/New_York'",
+            "2200-06-15 16:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2200-01-15 12:00:00' AT TIME ZONE 'Europe/London'",
+            "2200-01-15 12:00:00.000000+00",
+        ),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+    }
+
+    let data = include_str!("tz_2100_offsets.txt");
+    let mut zones_checked = 0;
+    for line in data.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (zone, offs) = line.split_once('\t').expect("vector line has a tab");
+        let expected: Vec<i64> = offs
+            .split(',')
+            .map(|s| s.trim().parse().expect("vector offset"))
+            .collect();
+        assert_eq!(expected.len(), 101 * 12, "{zone} vector length");
+        ok(&e, &format!("SET TIME ZONE '{zone}'"));
+        let mut idx = 0;
+        for year in 2100..=2200 {
+            let cols: Vec<String> = (1..=12)
+                .map(|m| {
+                    format!("extract(timezone FROM TIMESTAMPTZ '{year}-{m:02}-15 12:00:00+00')")
+                })
+                .collect();
+            let got = rows(&e, &format!("SELECT {}", cols.join(", ")));
+            for m in 1..=12 {
+                assert_eq!(
+                    got[0][m - 1].as_deref(),
+                    Some(expected[idx].to_string()).as_deref(),
+                    "{zone} {year}-{m:02}-15 12:00Z offset"
+                );
+                idx += 1;
+            }
+        }
+        zones_checked += 1;
+    }
+    assert_eq!(zones_checked, 30, "vector table covers 30 zones");
+    ok(&e, "SET TIME ZONE 'UTC'");
+}
+
+fn seed_mp(e: &Engine, clustered: bool) {
+    // SEAL requires a CLUSTER BY column; the disk variant seals both
+    // dates to force the sealed-partition scan paths.
+    let cluster = if clustered { " CLUSTER BY (sym)" } else { "" };
+    ok(
+        e,
+        &format!("CREATE TABLE mp (ts TIMESTAMP, tz TIMESTAMPTZ, sym SYMBOL, px DOUBLE){cluster}"),
+    );
+    ok(
+        e,
+        "INSERT INTO mp VALUES \
+         ('2024-11-03 05:30:00', TIMESTAMPTZ '2024-11-03 05:30:00+00', 'A', 2), \
+         ('2024-02-10 05:30:00', TIMESTAMPTZ '2024-02-10 05:30:00+00', 'A', 4)",
+    );
+}
+
+fn assert_mp_session_zone(e: &Engine) {
+    ok(e, "SET TIME ZONE 'America/New_York'");
+    // Defect #2: scans spanning both day partitions (no pruning on
+    // the designated column) must evaluate TIMESTAMPTZ columns in
+    // the session zone, exactly like the pruned single-partition
+    // forms.
+    assert_eq!(
+        one(e, "SELECT (tz)::text FROM mp WHERE px = 2"),
+        "2024-11-03 01:30:00.000000-04"
+    );
+    assert_eq!(
+        one(e, "SELECT extract(hour FROM tz) FROM mp WHERE px = 2"),
+        "1"
+    );
+    assert_eq!(
+        one(
+            e,
+            "SELECT (date_trunc('day', tz))::text FROM mp WHERE px = 2"
+        ),
+        "2024-11-03 00:00:00.000000-04"
+    );
+    assert_eq!(
+        one(
+            e,
+            "SELECT COUNT(*) FROM mp WHERE (tz)::text LIKE '2024-11-03 01:%'"
+        ),
+        "1"
+    );
+    // The February partition (EST) renders too.
+    assert_eq!(
+        one(e, "SELECT (tz)::text FROM mp WHERE px = 4"),
+        "2024-02-10 00:30:00.000000-05"
+    );
+    assert_eq!(
+        one(e, "SELECT extract(hour FROM tz) FROM mp WHERE px = 4"),
+        "0"
+    );
+    ok(e, "SET TIME ZONE 'UTC'");
+    // And the stored instants are untouched by display zone games.
+    assert_eq!(
+        one(e, "SELECT (tz)::text FROM mp WHERE px = 2"),
+        "2024-11-03 05:30:00.000000+00"
+    );
+}
+
+#[test]
+fn multi_partition_scan_uses_session_zone_memory() {
+    let e = Engine::in_memory();
+    seed_mp(&e, false);
+    assert_mp_session_zone(&e);
+}
+
+#[test]
+fn multi_partition_scan_uses_session_zone_disk() {
+    let dir = tempdir().expect("tempdir");
+    let e = Engine::open(dir.path()).expect("open disk engine");
+    seed_mp(&e, true);
+    ok(&e, "SEAL TABLE mp FOR DATE '2024-11-03'");
+    ok(&e, "SEAL TABLE mp FOR DATE '2024-02-10'");
+    assert_mp_session_zone(&e);
+}
+
+#[test]
+fn sample_by_fall_back_repeated_hour_not_merged() {
+    // Defect #3: 2024-11-03 America/New_York repeats 01:00-02:00
+    // (EDT then EST). Rows every 30 min, 04:00Z..08:30Z, must make
+    // two distinct 01:00 buckets labelled by start instant.
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE sb (ts TIMESTAMP, sym SYMBOL, px DOUBLE)");
+    ok(
+        &e,
+        "INSERT INTO sb VALUES \
+         ('2024-11-03 04:00:00','A',1),('2024-11-03 04:30:00','A',1),\
+         ('2024-11-03 05:00:00','A',1),('2024-11-03 05:30:00','A',1),\
+         ('2024-11-03 06:00:00','A',1),('2024-11-03 06:30:00','A',1),\
+         ('2024-11-03 07:00:00','A',1),('2024-11-03 07:30:00','A',1),\
+         ('2024-11-03 08:00:00','A',1),('2024-11-03 08:30:00','A',1)",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts, COUNT(*) FROM sb SAMPLE BY 1h TIME ZONE 'America/New_York' ORDER BY ts"
+        ),
+        vec![
+            row(&[Some("2024-11-03 04:00:00.000000"), Some("2")]),
+            row(&[Some("2024-11-03 05:00:00.000000"), Some("2")]),
+            row(&[Some("2024-11-03 06:00:00.000000"), Some("2")]),
+            row(&[Some("2024-11-03 07:00:00.000000"), Some("2")]),
+            row(&[Some("2024-11-03 08:00:00.000000"), Some("2")]),
+        ]
+    );
+    // Sub-hour buckets split the repeated hour the same way.
+    let got = rows(
+        &e,
+        "SELECT ts, COUNT(*) FROM sb SAMPLE BY 30m TIME ZONE 'America/New_York' ORDER BY ts",
+    );
+    assert_eq!(got.len(), 10, "30m fall buckets: {got:?}");
+    assert!(got.iter().all(|r| r[1].as_deref() == Some("1")), "{got:?}");
+    assert_eq!(got[2][0].as_deref(), Some("2024-11-03 05:00:00.000000"));
+    assert_eq!(got[4][0].as_deref(), Some("2024-11-03 06:00:00.000000"));
+
+    // FILL across the repeated hour: rows only in the first 01:00
+    // (05:30Z) and the 02:00 EST bucket (07:30Z); the synthesised
+    // bucket is the second 01:00, labelled 06:00Z.
+    ok(&e, "CREATE TABLE fh (ts TIMESTAMP, px LONG)");
+    ok(
+        &e,
+        "INSERT INTO fh VALUES ('2024-11-03 05:30:00', 0), ('2024-11-03 07:30:00', 10)",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts, SUM(px), COUNT(*) FROM fh \
+             SAMPLE BY 1h TIME ZONE 'America/New_York' FILL(NULL) ORDER BY ts"
+        ),
+        vec![
+            row(&[Some("2024-11-03 05:00:00.000000"), Some("0"), Some("1")]),
+            row(&[Some("2024-11-03 06:00:00.000000"), None, Some("0")]),
+            row(&[Some("2024-11-03 07:00:00.000000"), Some("10"), Some("1")]),
+        ]
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts, SUM(px) FROM fh \
+             SAMPLE BY 1h TIME ZONE 'America/New_York' FILL(LINEAR) ORDER BY ts"
+        ),
+        vec![
+            row(&[Some("2024-11-03 05:00:00.000000"), Some("0")]),
+            row(&[Some("2024-11-03 06:00:00.000000"), Some("5")]),
+            row(&[Some("2024-11-03 07:00:00.000000"), Some("10")]),
+        ]
+    );
+}
+
+#[test]
+fn sample_by_spring_forward_fill_keeps_short_day() {
+    // Defect #4: the 23-hour local day 2024-03-10 in New York must
+    // appear as a FILL bucket between Mar 9 and Mar 11.
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE sp (ts TIMESTAMP, sym SYMBOL, px LONG)");
+    ok(
+        &e,
+        "INSERT INTO sp VALUES ('2024-03-09 17:00:00','A',1), ('2024-03-11 16:00:00','A',3)",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts, SUM(px), COUNT(*) FROM sp \
+             SAMPLE BY 1d TIME ZONE 'America/New_York' FILL(NULL) ORDER BY ts"
+        ),
+        vec![
+            row(&[Some("2024-03-09 05:00:00.000000"), Some("1"), Some("1")]),
+            row(&[Some("2024-03-10 05:00:00.000000"), None, Some("0")]),
+            row(&[Some("2024-03-11 04:00:00.000000"), Some("3"), Some("1")]),
+        ]
+    );
+    // LINEAR interpolates in bucket steps: the missing day is the
+    // midpoint (step 1 of 2), not step 1 of (47h / 24h truncated).
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts, SUM(px) FROM sp \
+             SAMPLE BY 1d TIME ZONE 'America/New_York' FILL(LINEAR) ORDER BY ts"
+        ),
+        vec![
+            row(&[Some("2024-03-09 05:00:00.000000"), Some("1")]),
+            row(&[Some("2024-03-10 05:00:00.000000"), Some("2")]),
+            row(&[Some("2024-03-11 04:00:00.000000"), Some("3")]),
+        ]
+    );
+    // Hourly buckets across the spring gap synthesise exactly one
+    // bucket for the 03:00 EDT hour — no phantom 02:00 bucket.
+    ok(&e, "CREATE TABLE sph (ts TIMESTAMP, px LONG)");
+    ok(
+        &e,
+        "INSERT INTO sph VALUES ('2024-03-10 06:30:00', 2), ('2024-03-10 08:30:00', 4)",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts, SUM(px), COUNT(*) FROM sph \
+             SAMPLE BY 1h TIME ZONE 'America/New_York' FILL(NULL) ORDER BY ts"
+        ),
+        vec![
+            row(&[Some("2024-03-10 06:00:00.000000"), Some("2"), Some("1")]),
+            row(&[Some("2024-03-10 07:00:00.000000"), None, Some("0")]),
+            row(&[Some("2024-03-10 08:00:00.000000"), Some("4"), Some("1")]),
+        ]
+    );
+}
+
+#[test]
+fn sample_by_align_first_with_zone_uses_absolute_spacing() {
+    // Defect #7: ALIGN TO FIRST OBSERVATION + TIME ZONE buckets in
+    // absolute instant space from the anchor (05:35Z), so the
+    // spring-forward hour does not shift later buckets.
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE al (ts TIMESTAMP, px LONG)");
+    ok(
+        &e,
+        "INSERT INTO al VALUES \
+         ('2024-03-10 05:35:00',1),('2024-03-10 06:05:00',1),\
+         ('2024-03-10 06:35:00',1),('2024-03-10 07:05:00',1),\
+         ('2024-03-10 07:35:00',1)",
+    );
+    let want = vec![
+        row(&[Some("2024-03-10 05:35:00.000000"), Some("2")]),
+        row(&[Some("2024-03-10 06:35:00.000000"), Some("2")]),
+        row(&[Some("2024-03-10 07:35:00.000000"), Some("1")]),
+    ];
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts, COUNT(*) FROM al \
+             SAMPLE BY 1h ALIGN TO FIRST OBSERVATION TIME ZONE 'America/New_York' ORDER BY ts"
+        ),
+        want
+    );
+    // The non-zoned align-first form agrees (regression guard).
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts, COUNT(*) FROM al \
+             SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts"
+        ),
+        want
+    );
+}
+
+#[test]
+fn date_trunc_extended_units() {
+    // Defect #12: microseconds/milliseconds/decade/century/millennium.
+    let e = Engine::in_memory();
+    for (sql, want) in [
+        (
+            "SELECT date_trunc('milliseconds', TIMESTAMP '2024-01-15 12:00:00.123456')",
+            "2024-01-15 12:00:00.123000",
+        ),
+        (
+            "SELECT date_trunc('microseconds', TIMESTAMP '2024-01-15 12:00:00.123456')",
+            "2024-01-15 12:00:00.123456",
+        ),
+        (
+            "SELECT date_trunc('millisecond', TIMESTAMP '2024-01-15 12:00:00.123999')",
+            "2024-01-15 12:00:00.123000",
+        ),
+        (
+            "SELECT date_trunc('decade', TIMESTAMP '2024-01-15 12:00:00')",
+            "2020-01-01 00:00:00.000000",
+        ),
+        (
+            "SELECT date_trunc('century', TIMESTAMP '2024-01-15 12:00:00')",
+            "2001-01-01 00:00:00.000000",
+        ),
+        (
+            "SELECT date_trunc('millennium', TIMESTAMP '2024-01-15 12:00:00')",
+            "2001-01-01 00:00:00.000000",
+        ),
+        (
+            "SELECT date_trunc('decades', TIMESTAMP '1999-06-15 12:00:00')",
+            "1990-01-01 00:00:00.000000",
+        ),
+        (
+            "SELECT date_trunc('milliseconds', TIMESTAMPTZ '2024-01-15 17:00:00.123456+00')",
+            "2024-01-15 17:00:00.123000+00",
+        ),
+        // Zoned decade start: 2020-01-01 00:00 EST = 05:00Z.
+        (
+            "SELECT date_trunc('decade', TIMESTAMPTZ '2024-01-15 17:30:00+00', 'America/New_York')",
+            "2020-01-01 05:00:00.000000+00",
+        ),
+        (
+            "SELECT date_trunc('centuries', TIMESTAMPTZ '2024-01-15 17:30:00+00')",
+            "2001-01-01 00:00:00.000000+00",
+        ),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+    }
+    // Bad zone is an error on plain TIMESTAMP too (documented
+    // extension: zone validates even though it has no effect).
+    let err = e
+        .execute("SELECT date_trunc('day', TIMESTAMP '2024-01-15 12:00:00', 'No/Such_Zone')")
+        .expect_err("bad zone on plain timestamp must fail");
+    assert!(err.to_string().contains("not recognized"), "{err}");
+    let err = e
+        .execute("SELECT date_trunc('day', TIMESTAMPTZ '2024-01-15 12:00:00+00', 'No/Such_Zone')")
+        .expect_err("bad zone on timestamptz must fail");
+    assert!(err.to_string().contains("not recognized"), "{err}");
+    // Unknown unit still fails.
+    assert!(e
+        .execute("SELECT date_trunc('fortnight', TIMESTAMP '2024-01-15 12:00:00')")
+        .is_err());
+}
+
+#[test]
+fn extract_timezone_hour_and_minute() {
+    // Defect #13: timezone_hour / timezone_minute of the session
+    // offset (truncation toward zero for negative offsets).
+    let e = Engine::in_memory();
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(timezone_hour FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "0"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(timezone_minute FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "0"
+    );
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(timezone_hour FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "-4"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(timezone_minute FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "0"
+    );
+    ok(&e, "SET TIME ZONE 'Asia/Kolkata'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(timezone_hour FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "5"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(timezone_minute FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "30"
+    );
+    ok(&e, "SET TIME ZONE 'Asia/Kathmandu'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_part('timezone_hour', TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "5"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_part('timezone_minute', TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "45"
+    );
+    // Negative half-hour offset (St John's DST = -02:30): trunc
+    // toward zero, so hour -2 and minute -30.
+    ok(&e, "SET TIME ZONE 'America/St_Johns'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(timezone_hour FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "-2"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(timezone_minute FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "-30"
+    );
+    ok(&e, "SET TIME ZONE 'UTC'");
+}
+
+#[test]
+fn pg_typeof_temporal_types() {
+    // Defect #14: pg_typeof answered from the planned type.
+    let e = Engine::in_memory();
+    for (sql, want) in [
+        (
+            "SELECT pg_typeof(TIME '06:00:00')",
+            "time without time zone",
+        ),
+        (
+            "SELECT pg_typeof('06:00:00'::time)",
+            "time without time zone",
+        ),
+        (
+            "SELECT pg_typeof(TIMESTAMPTZ '2024-01-15 12:00:00+00')",
+            "timestamp with time zone",
+        ),
+        (
+            "SELECT pg_typeof('2024-01-15'::timestamptz)",
+            "timestamp with time zone",
+        ),
+        ("SELECT pg_typeof(DATE '2024-01-15')", "date"),
+        ("SELECT pg_typeof('2024-01-15'::date)", "date"),
+        (
+            "SELECT pg_typeof(TIMESTAMP '2024-01-15 12:00:00')",
+            "timestamp without time zone",
+        ),
+        ("SELECT pg_typeof(interval '1 day')", "interval"),
+        ("SELECT pg_typeof(NULL)", "unknown"),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+    }
+    // Column-typed arguments keep their declared types.
+    ok(
+        &e,
+        "CREATE TABLE tt14 (ts TIMESTAMP, t TIME, z TIMESTAMPTZ, d DATE)",
+    );
+    ok(
+        &e,
+        "INSERT INTO tt14 VALUES ('2024-01-15 00:00:00', '06:00:00', '2024-01-15 12:00:00+00', '2024-01-15')",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT pg_typeof(t), pg_typeof(z), pg_typeof(d), pg_typeof(ts) FROM tt14"
+        ),
+        vec![row(&[
+            Some("time without time zone"),
+            Some("timestamp with time zone"),
+            Some("date"),
+            Some("timestamp without time zone"),
+        ])]
+    );
+}
+
+#[test]
+fn zone_abbreviations_aliases_and_whitespace() {
+    // Defects #15/#21: PG abbreviations are fixed offsets (checked
+    // before IANA names), link names resolve, padded names fail,
+    // Factory is offset 0, localtime stays rejected (no OS tzdata
+    // by design — see USER-GUIDE).
+    let e = Engine::in_memory();
+    for (sql, want) in [
+        // CET is fixed +01 even in July (IANA Europe/CET would be
+        // CEST +02 -> 10:00Z here).
+        (
+            "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'CET'",
+            "2024-07-15 11:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'EDT'",
+            "2024-01-15 16:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'EST'",
+            "2024-07-15 17:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'BST'",
+            "2024-07-15 11:00:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'IST'",
+            "2024-07-15 06:30:00.000000+00",
+        ),
+        // Link names chrono-tz spells differently.
+        (
+            "SELECT TIMESTAMP '2024-06-15 12:00:00' AT TIME ZONE 'Pacific/Chatham_Islands'",
+            "2024-06-14 23:15:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'Pacific/Chatham_Islands'",
+            "2024-01-14 22:15:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'Asia/Calcutta'",
+            "2024-01-15 06:30:00.000000+00",
+        ),
+        (
+            "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'Factory'",
+            "2024-07-15 12:00:00.000000+00",
+        ),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+    }
+    for bad in [
+        "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE ' America/New_York'",
+        "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York '",
+        "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'localtime'",
+    ] {
+        let err = e.execute(bad).expect_err("must reject");
+        assert!(err.to_string().contains("not recognized"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn asof_and_latest_on_timestamptz_designated() {
+    // Defect #18: TIMESTAMPTZ-designated tables work in ASOF JOIN
+    // and LATEST ON like plain TIMESTAMP ones.
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE alz (tz TIMESTAMPTZ, sym SYMBOL, px LONG)");
+    ok(
+        &e,
+        "INSERT INTO alz VALUES \
+         ('2024-01-15 10:00:00+00','A',1), ('2024-01-15 11:00:00+00','A',2)",
+    );
+    ok(
+        &e,
+        "CREATE TABLE arz (tz TIMESTAMPTZ, sym SYMBOL, bid LONG)",
+    );
+    ok(
+        &e,
+        "INSERT INTO arz VALUES \
+         ('2024-01-15 09:00:00+00','A',10), ('2024-01-15 10:30:00+00','A',20)",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT t.px, q.bid FROM alz t ASOF JOIN arz q ON t.sym = q.sym ORDER BY t.px"
+        ),
+        vec![row(&[Some("1"), Some("10")]), row(&[Some("2"), Some("20")])]
+    );
+    assert_eq!(
+        rows(&e, "SELECT tz, px FROM alz LATEST ON tz PARTITION BY sym"),
+        vec![row(&[Some("2024-01-15 11:00:00.000000+00"), Some("2")])]
+    );
+    // Non-timestamp LATEST ON columns still fail.
+    assert!(e
+        .execute("SELECT tz, px FROM alz LATEST ON px PARTITION BY sym")
+        .is_err());
+}
+
+#[test]
+fn set_time_zone_interval_form_and_canonical_show() {
+    // Defect #20 (embedded half; transactional rollback is pgwire
+    // session state, covered in src/pg/mod.rs unit tests and
+    // tests/pg_protocol.rs): canonical SHOW spelling and the
+    // INTERVAL form.
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'asia/kolkata'");
+    assert_eq!(one(&e, "SHOW TIME ZONE"), "Asia/Kolkata");
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
+        "2024-01-15 17:30:00.000000+05:30"
+    );
+    ok(&e, "SET TIME ZONE INTERVAL '5 hours'");
+    assert_eq!(one(&e, "SHOW TIME ZONE"), "+05");
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
+        "2024-01-15 17:00:00.000000+05"
+    );
+    ok(&e, "SET TIME ZONE INTERVAL '-5 hours -30 minutes'");
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
+        "2024-01-15 06:30:00.000000-05:30"
+    );
+    // Months and out-of-range offsets are refused, leaving the
+    // previous zone in place.
+    assert!(e.execute("SET TIME ZONE INTERVAL '1 month'").is_err());
+    assert!(e.execute("SET TIME ZONE INTERVAL '20 hours'").is_err());
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
+        "2024-01-15 06:30:00.000000-05:30"
+    );
+    ok(&e, "RESET TIME ZONE");
+}

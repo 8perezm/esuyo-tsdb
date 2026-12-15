@@ -810,6 +810,13 @@ struct SessionState {
     /// rows (they were never landed, so this is a pure buffer drop).
     engine: Option<Arc<Engine>>,
     params: HashMap<String, String>,
+    /// `params` snapshot taken at BEGIN: PostgreSQL `SET` is
+    /// transactional, so ROLLBACK (including COMMIT of a failed
+    /// block) restores it. Cleared on COMMIT.
+    tx_params_snapshot: Option<HashMap<String, String>>,
+    /// Per-savepoint `params` snapshots (name, snapshot), in
+    /// SAVEPOINT order; ROLLBACK TO restores the named one.
+    savepoint_params: Vec<(String, HashMap<String, String>)>,
     wrote_in_tx: bool,
     copy_in: Option<CopyInState>,
     /// Deferred executemany INSERT parameter sets (Phase 7b
@@ -902,6 +909,22 @@ fn lock_session(state: &std::sync::Mutex<SessionState>) -> std::sync::MutexGuard
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+/// End-of-transaction parameter handling: with `restore`, session
+/// params revert to the BEGIN snapshot (PostgreSQL transactional
+/// `SET`); otherwise the snapshot is dropped and the in-block
+/// values stand. Savepoint snapshots never survive the block.
+fn end_tx_params(session: &std::sync::Mutex<SessionState>, restore: bool) {
+    let mut guard = lock_session(session);
+    if restore {
+        if let Some(snap) = guard.tx_params_snapshot.take() {
+            guard.params = snap;
+        }
+    } else {
+        guard.tx_params_snapshot = None;
+    }
+    guard.savepoint_params.clear();
 }
 
 impl Drop for SessionState {
@@ -2310,7 +2333,14 @@ fn infer_text_value(text: &str) -> Value {
         _ => {}
     }
     if let Ok(ns) = crate::sql::value::parse_timestamp_ns(text) {
-        return Value::Timestamp(ns);
+        // An explicit offset/`Z` designator makes it a
+        // timestamptz (what drivers send for aware datetimes);
+        // an offset-less text stays a plain timestamp.
+        return if crate::sql::value::text_has_zone_offset(text) {
+            Value::TimestampTz(ns)
+        } else {
+            Value::Timestamp(ns)
+        };
     }
     Value::Text(text.to_string())
 }
@@ -3826,18 +3856,28 @@ where
                 format!("{word} is not supported by esuyo-tsdb"),
             )));
         }
-        SessionCmd::Set(pairs) => {
+        SessionCmd::Set(mut pairs) => {
             // Validate the time zone eagerly (PostgreSQL rejects an
-            // unknown zone at SET time with 22023).
-            for (name, value) in &pairs {
-                if name == "timezone"
-                    && !value.eq_ignore_ascii_case("DEFAULT")
-                    && crate::sql::tz::parse_zone(value).is_err()
-                {
-                    return Response::Error(Box::new(err_info(
-                        "22023",
-                        crate::sql::tz::zone_error(value).to_string(),
-                    )));
+            // unknown zone at SET time with 22023). Accept the
+            // `INTERVAL '5 hours'` form as a fixed offset, and store
+            // the canonical zone name so SHOW echoes PG spelling
+            // (`asia/kolkata` -> `Asia/Kolkata`).
+            for (name, value) in &mut pairs {
+                if name == "timezone" && !value.eq_ignore_ascii_case("DEFAULT") {
+                    if let Some(offset_name) = crate::sql::tz::zone_name_from_interval_text(value) {
+                        *value = offset_name;
+                    }
+                    match crate::sql::tz::parse_zone(value) {
+                        Ok(zone) => {
+                            *value = crate::sql::tz::canonical_zone_name(zone);
+                        }
+                        Err(_) => {
+                            return Response::Error(Box::new(err_info(
+                                "22023",
+                                crate::sql::tz::zone_error(value).to_string(),
+                            )));
+                        }
+                    }
                 }
             }
             let mut guard = lock_session(&session);
@@ -3921,7 +3961,11 @@ where
                 // Open the engine-side staging buffer for this
                 // session (TRANSACTIONS.md). Writes now stage
                 // invisibly until COMMIT.
-                let sid = lock_session(&session).seq_session_id;
+                let mut guard = lock_session(&session);
+                let sid = guard.seq_session_id;
+                guard.tx_params_snapshot = Some(guard.params.clone());
+                guard.savepoint_params.clear();
+                drop(guard);
                 inner.engine.explicit_tx_begin(sid);
             }
             return Response::TransactionStart(Tag::new("BEGIN"));
@@ -3931,6 +3975,7 @@ where
             if tx_status == TransactionStatus::Idle {
                 send_notice(client, "25001", "there is no transaction in progress").await;
                 lock_session(&session).wrote_in_tx = false;
+                end_tx_params(&session, false);
                 return Response::TransactionEnd(Tag::new("COMMIT"));
             }
             if tx_status == TransactionStatus::Error {
@@ -3941,6 +3986,9 @@ where
                 // the ROLLBACK command tag.
                 let effects = inner.engine.explicit_tx_rollback(sid);
                 lock_session(&session).wrote_in_tx = false;
+                // COMMIT of a failed block rolled everything back,
+                // transactional SETs included.
+                end_tx_params(&session, true);
                 if !effects.is_empty() {
                     send_notice(
                         client,
@@ -3970,6 +4018,9 @@ where
             .await;
             arming.abort();
             lock_session(&session).wrote_in_tx = false;
+            if matches!(outcome, Ok(Ok(_))) {
+                end_tx_params(&session, false);
+            }
             return match outcome {
                 Ok(Ok(_rows)) => Response::TransactionEnd(Tag::new("COMMIT")),
                 Ok(Err(e)) => {
@@ -3997,6 +4048,8 @@ where
             let sid = lock_session(&session).seq_session_id;
             let effects = inner.engine.explicit_tx_rollback(sid);
             lock_session(&session).wrote_in_tx = false;
+            // Transactional SET: revert params to the BEGIN snapshot.
+            end_tx_params(&session, true);
             if tx_status == TransactionStatus::Idle {
                 send_notice(client, "25001", "there is no transaction in progress").await;
             } else if !effects.is_empty() {
@@ -4026,7 +4079,15 @@ where
             }
             let sid = lock_session(&session).seq_session_id;
             return match inner.engine.explicit_tx_savepoint(sid, &name) {
-                Ok(()) => Response::Execution(Tag::new("SAVEPOINT")),
+                Ok(()) => {
+                    let mut guard = lock_session(&session);
+                    guard
+                        .savepoint_params
+                        .retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                    let snap = guard.params.clone();
+                    guard.savepoint_params.push((name, snap));
+                    Response::Execution(Tag::new("SAVEPOINT"))
+                }
                 Err(e) => Response::Error(Box::new(map_engine_error(&e))),
             };
         }
@@ -4039,7 +4100,17 @@ where
             }
             let sid = lock_session(&session).seq_session_id;
             return match inner.engine.explicit_tx_release_savepoint(sid, &name) {
-                Ok(()) => Response::Execution(Tag::new("RELEASE")),
+                Ok(()) => {
+                    let mut guard = lock_session(&session);
+                    if let Some(pos) = guard
+                        .savepoint_params
+                        .iter()
+                        .rposition(|(n, _)| n.eq_ignore_ascii_case(&name))
+                    {
+                        guard.savepoint_params.truncate(pos);
+                    }
+                    Response::Execution(Tag::new("RELEASE"))
+                }
                 Err(e) => Response::Error(Box::new(map_engine_error(&e))),
             };
         }
@@ -4054,6 +4125,17 @@ where
             let sid = lock_session(&session).seq_session_id;
             return match inner.engine.explicit_tx_rollback_to_savepoint(sid, &name) {
                 Ok(()) => {
+                    // Transactional SETs after the savepoint revert too.
+                    let mut guard = lock_session(&session);
+                    if let Some(pos) = guard
+                        .savepoint_params
+                        .iter()
+                        .rposition(|(n, _)| n.eq_ignore_ascii_case(&name))
+                    {
+                        let snap = guard.savepoint_params[pos].1.clone();
+                        guard.params = snap;
+                        guard.savepoint_params.truncate(pos + 1);
+                    }
                     if was_error {
                         // As in PostgreSQL, rolling back to a
                         // savepoint clears the aborted state (back
@@ -4089,6 +4171,8 @@ where
             {
                 let mut guard = lock_session(&session);
                 guard.params.clear();
+                guard.tx_params_snapshot = None;
+                guard.savepoint_params.clear();
                 guard.wrote_in_tx = false;
             }
             if let Some(mem) = client
@@ -4741,6 +4825,7 @@ where
             arming,
             metrics,
             resolve_timestamp_precision(&session),
+            resolve_session_zone_name(&session),
         );
         let first = stream.next().await;
         let empty_header = first.as_ref().and_then(|item| match item {
@@ -4786,13 +4871,21 @@ where
     .await;
     let response = match result {
         Ok(QueryResult::Rows(rs)) => {
-            match copy::encode_copy_out_rs_precision(
-                &spec,
-                &defs,
-                &rs,
-                Some(&arming.token),
-                resolve_timestamp_precision(&session),
-            ) {
+            // TIMESTAMPTZ text renders in the session zone. The
+            // guard is scoped to the synchronous encode only: it
+            // must never span an await (the task may migrate to
+            // another worker thread, stranding the thread-local).
+            let encoded = {
+                let _zone_guard = crate::sql::tz::enter_zone(&resolve_session_zone_name(&session));
+                copy::encode_copy_out_rs_precision(
+                    &spec,
+                    &defs,
+                    &rs,
+                    Some(&arming.token),
+                    resolve_timestamp_precision(&session),
+                )
+            };
+            match encoded {
                 Ok(mut chunks) => {
                     // The encoder emits the header on its own only for a
                     // zero-row COPY. Detect that case and write the whole
@@ -4868,7 +4961,12 @@ impl CopyHandler for EsuyoCopyHandler {
         }
         let engine = self.inner.engine.clone();
         let bytes = data.data;
+        // Offset-less TIMESTAMPTZ text decodes in the session zone
+        // (PostgreSQL): enter it on the blocking thread, whose
+        // thread-local would otherwise silently default to UTC.
+        let zone_name = resolve_session_zone_name(&session);
         let joined = tokio::task::spawn_blocking(move || {
+            let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
             state.feed(&engine, &bytes);
             state
         })
@@ -4904,7 +5002,9 @@ impl CopyHandler for EsuyoCopyHandler {
             ))));
         };
         let engine = self.inner.engine.clone();
+        let zone_name = resolve_session_zone_name(&session);
         let joined = tokio::task::spawn_blocking(move || {
+            let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
             let committed = state.finish(&engine);
             (state, committed)
         })
@@ -7040,6 +7140,12 @@ mod tests {
             decode_binary(1114, &us.to_be_bytes()).ok(),
             Some(Value::Timestamp(PG_EPOCH_US * 1000))
         );
+        // Defect #8: OID 1184 binary decodes as timestamptz, not a
+        // plain timestamp.
+        assert_eq!(
+            decode_binary(1184, &us.to_be_bytes()).ok(),
+            Some(Value::TimestampTz(PG_EPOCH_US * 1000))
+        );
         assert!(decode_binary(20, &[1, 2]).is_err());
     }
 
@@ -7108,6 +7214,24 @@ mod tests {
             infer_text_value("2026-12-11 10:00:00"),
             Value::Timestamp(_)
         ));
+        // Defect #8: text carrying an explicit offset/`Z` (what
+        // drivers send for aware datetimes) infers timestamptz so
+        // the value keeps its type end-to-end.
+        assert!(matches!(
+            infer_text_value("2024-01-15 12:00:00+05:30"),
+            Value::TimestampTz(_)
+        ));
+        assert!(matches!(
+            infer_text_value("2024-01-15T12:00:00Z"),
+            Value::TimestampTz(_)
+        ));
+        assert_eq!(
+            infer_text_value("2024-01-15 12:00:00+05:30"),
+            Value::TimestampTz(
+                crate::sql::value::parse_timestamp_ns("2024-01-15 12:00:00+05:30")
+                    .expect("aware text parses")
+            )
+        );
         assert_eq!(decode_text(Some(23), "7").ok(), Some(Value::Long(7)));
         assert!(decode_text(Some(23), "nope").is_err());
         // N5 (D4): untyped decimal/exponent text infers numeric, while
@@ -7134,6 +7258,62 @@ mod tests {
             )),
             "typed numeric text param stays numeric"
         );
+    }
+
+    /// Defect #20: `SET` inside a transaction block is
+    /// transactional — ROLLBACK (and COMMIT of a failed block)
+    /// restore the BEGIN-time params, successful COMMIT keeps the
+    /// in-block values.
+    #[test]
+    fn tx_params_restore_on_rollback_keep_on_commit() {
+        let engine = Arc::new(Engine::in_memory());
+        let client = FailingClient::new();
+        let session = session_state(&client, &engine);
+        let tz = || {
+            lock_session(&session)
+                .params
+                .get("timezone")
+                .cloned()
+                .unwrap_or_default()
+        };
+        {
+            let mut g = lock_session(&session);
+            g.params.insert("timezone".to_string(), "UTC".to_string());
+            g.tx_params_snapshot = Some(g.params.clone());
+            g.params
+                .insert("timezone".to_string(), "America/New_York".to_string());
+            let params_now = g.params.clone();
+            g.savepoint_params.push(("s1".to_string(), params_now));
+        }
+        assert_eq!(tz(), "America/New_York");
+        end_tx_params(&session, true);
+        assert_eq!(tz(), "UTC", "rollback restores BEGIN-time SET values");
+        {
+            let g = lock_session(&session);
+            assert!(g.tx_params_snapshot.is_none());
+            assert!(g.savepoint_params.is_empty());
+        }
+        // Successful COMMIT: in-block value stands, snapshot dropped.
+        {
+            let mut g = lock_session(&session);
+            g.tx_params_snapshot = Some(g.params.clone());
+            g.params
+                .insert("timezone".to_string(), "Asia/Kolkata".to_string());
+        }
+        end_tx_params(&session, false);
+        assert_eq!(tz(), "Asia/Kolkata");
+        assert!(lock_session(&session).tx_params_snapshot.is_none());
+        // DISCARD ALL clears both snapshots (handler clears fields
+        // directly; assert the state shape it relies on).
+        {
+            let mut g = lock_session(&session);
+            g.tx_params_snapshot = Some(g.params.clone());
+            let params_now = g.params.clone();
+            g.savepoint_params.push(("s1".to_string(), params_now));
+            g.tx_params_snapshot = None;
+            g.savepoint_params.clear();
+        }
+        assert_eq!(tz(), "Asia/Kolkata");
     }
 
     #[test]

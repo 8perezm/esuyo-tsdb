@@ -202,7 +202,9 @@ fn encode_component(out: &mut Vec<u8>, v: &Value) {
         Value::Date(ns) => push_tagged(out, 8, &ns.to_le_bytes()),
         Value::Time(ns) => push_tagged(out, 9, &ns.to_le_bytes()),
         Value::TimestampTz(ns) => push_tagged(out, 10, &ns.to_le_bytes()),
-        Value::Interval(iv) => push_tagged(out, 11, crate::sql::tz::format_interval_pg(*iv).as_bytes()),
+        Value::Interval(iv) => {
+            push_tagged(out, 11, crate::sql::tz::format_interval_pg(*iv).as_bytes())
+        }
         Value::Numeric(d) => push_tagged(out, 6, decimal_key_string(d).as_bytes()),
         Value::Uuid(u) => push_tagged(out, 7, u.as_bytes()),
     }
@@ -903,7 +905,10 @@ pub(crate) fn value_sql_literal(v: &Value) -> String {
             format!("DATE '{}'", crate::sql::value::format_date_ns(*ns))
         }
         Value::Time(ns) => {
-            format!("TIME '{}'", crate::sql::value::format_time_ns_precision(*ns, 9))
+            format!(
+                "TIME '{}'",
+                crate::sql::value::format_time_ns_precision(*ns, 9)
+            )
         }
         Value::TimestampTz(ns) => format!(
             "TIMESTAMPTZ '{}'",

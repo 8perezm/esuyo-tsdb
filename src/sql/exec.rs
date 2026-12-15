@@ -3810,7 +3810,16 @@ fn execute_delete(
             if seq_sensitive {
                 tasks.iter().map(scan_one).collect()
             } else {
-                tasks.par_iter().map(scan_one).collect()
+                {
+                    let zone = super::tz::current_zone();
+                    tasks
+                        .par_iter()
+                        .map(|t| {
+                            let _zone_guard = super::tz::enter_zone_value(zone);
+                            scan_one(t)
+                        })
+                        .collect()
+                }
             }
         };
         let chunk_hits = match scan_pool {
@@ -5950,7 +5959,16 @@ fn execute_update(
         )
     };
     let scans: Vec<Result<Option<UpdatePartitionScan>>> = if parallel_parts {
-        let run = || parts.par_iter().map(scan_part).collect::<Vec<_>>();
+        let zone = super::tz::current_zone();
+        let run = || {
+            parts
+                .par_iter()
+                .map(|part| {
+                    let _zone_guard = super::tz::enter_zone_value(zone);
+                    scan_part(part)
+                })
+                .collect::<Vec<_>>()
+        };
         match delete_scan_pool_for_statement().0 {
             Some(pool) => pool.install(run),
             None => run(),
@@ -15203,6 +15221,11 @@ fn numeric_typed_ok(def: &AggregateDef) -> bool {
         // UUID aggregates to the generic Value path, which sees the real
         // values through `ScalarRef::Uuid` / `KeyVal::Uuid`.
         Some(SqlType::Uuid) => false,
+        // INTERVAL has no typed-slice accumulator (fresh_acc would
+        // default to MinMaxI and silently drop interval values, e.g.
+        // `max(ts - ts)` after TIMESTAMP-TIMESTAMP became interval):
+        // route to the generic Value path like UUID above.
+        Some(SqlType::Interval) => false,
         Some(SqlType::Numeric(_)) => match def.func {
             AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
                 matches!(def.arg, Some(Expr::Column { .. })) && numeric_agg_scale(def).is_some()
@@ -21965,10 +21988,12 @@ pub fn execute_select<'a>(
                         deleted: partition.deleted_state().cloned(),
                     });
                 }
+                let zone = super::tz::current_zone();
                 let (mut sels, mut sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
                     .par_iter()
                     .zip(scanned_dates.par_iter())
                     .map(|(source, date)| {
+                        let _zone_guard = super::tz::enter_zone_value(zone);
                         attr_selection(
                             &handle,
                             *date,
@@ -22342,9 +22367,13 @@ fn run_select<'a>(
         }
     };
 
+    let zone = super::tz::current_zone();
     let outputs: Vec<TaskOutput> = tasks
         .par_iter()
-        .map(run_task)
+        .map(|task| {
+            let _zone_guard = super::tz::enter_zone_value(zone);
+            run_task(task)
+        })
         .map(|out| {
             let out = out?;
             if !charge_upfront {
@@ -22439,9 +22468,11 @@ fn merge_typed_dense_sym(
                 slot_refs[slot].push(((ci as u64) << 32) | base as u64);
             }
         }
+        let zone = super::tz::current_zone();
         order
             .par_iter()
             .map(|&slot| -> Result<(u32, Vec<Acc>)> {
+                let _zone_guard = super::tz::enter_zone_value(zone);
                 let mut accs: Vec<Acc> = defs.iter().map(fresh_acc).collect();
                 for &packed in &slot_refs[slot as usize] {
                     let ci = (packed >> 32) as usize;
@@ -23379,9 +23410,11 @@ fn run_plan_over_relation(
     }
     let prof = exec_profile_enabled();
     let t_chunks = prof.then(std::time::Instant::now);
+    let zone = super::tz::current_zone();
     let outputs: Vec<TaskOutput> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel)?;
             let chunk = relation_chunk(rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
@@ -26430,6 +26463,115 @@ fn bucket_start_ns(ts: i64, interval: i64, anchor: i64) -> i64 {
     )
 }
 
+/// Zoned `SAMPLE BY` bucket label for instant `ts`: the largest
+/// bucket-boundary instant at or before `ts`. Boundaries are the
+/// instants whose wall reading sits on the interval grid (epoch
+/// anchored in wall space), plus the transition instant itself when
+/// the grid wall falls inside a spring-forward gap. Occurrence
+/// aware: in the repeated fall-back hour the same grid wall occurs
+/// twice, and rows in the second occurrence label to the second
+/// occurrence's start instant instead of merging into the first
+/// (defect #3).
+fn zoned_bucket_label(zone: &crate::sql::tz::Zone, ts: i64, interval: i64) -> i64 {
+    let wall = zone.utc_to_wall(ts);
+    let pb = bucket_start_ns(wall, interval, 0);
+    let cands = zone.wall_candidates(pb);
+    if let Some(&c) = cands.iter().rev().find(|&&c| c <= ts) {
+        return c;
+    }
+    if !cands.is_empty() {
+        // Every occurrence starts after `ts` (should not happen for
+        // a wall bucket containing `ts`); fold-0 is the least-wrong
+        // label.
+        return cands[0];
+    }
+    // Grid wall inside a spring-forward gap: the bucket starts at
+    // the transition instant, where the wall jumps past the gap.
+    zone.gap_boundary_instant(pb)
+}
+
+/// Every zoned bucket-boundary instant for grid walls in
+/// `wall_lo..=wall_hi` (step `interval`), sorted and deduplicated.
+/// A gap grid wall contributes the transition instant (which may
+/// coincide with the next wall's occurrence — deduplicated).
+fn zoned_boundary_instants(
+    zone: &crate::sql::tz::Zone,
+    wall_lo: i64,
+    wall_hi: i64,
+    interval: i64,
+) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut w = wall_lo;
+    loop {
+        let cands = zone.wall_candidates(w);
+        if cands.is_empty() {
+            out.push(zone.gap_boundary_instant(w));
+        } else {
+            out.extend(cands);
+        }
+        if w >= wall_hi {
+            break;
+        }
+        match w.checked_add(interval) {
+            Some(next) if next > w => w = next,
+            _ => break,
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Zoned bucket-boundary instants strictly between labels `a` and
+/// `b` (the buckets `FILL` must synthesise between two observed
+/// buckets). Walks grid walls from one step before `a`'s wall bucket
+/// to one step after `b`'s, so gap-transition labels (whose wall is
+/// past the gap) and repeated fall-back walls are both covered.
+fn zoned_boundaries_between(
+    zone: &crate::sql::tz::Zone,
+    a: i64,
+    b: i64,
+    interval: i64,
+) -> Vec<i64> {
+    if b <= a {
+        return Vec::new();
+    }
+    let wall_lo = bucket_start_ns(zone.utc_to_wall(a), interval, 0).saturating_sub(interval);
+    let wall_hi = bucket_start_ns(zone.utc_to_wall(b), interval, 0).saturating_add(interval);
+    zoned_boundary_instants(zone, wall_lo, wall_hi, interval)
+        .into_iter()
+        .filter(|&x| x > a && x < b)
+        .collect()
+}
+
+/// Number of zoned bucket steps from label `a` to label `b` (the
+/// count of boundary instants in `(a, b]`). Wall-space: a 47-hour
+/// spring-forward span over a 1-day grid is 2 steps, and the
+/// fall-back repeated hour counts as its own step (defects #3/#4).
+/// Returns `None` when the walk would exceed `cap` wall steps plus
+/// a per-day slack for repeated walls, so absurd ranges error out
+/// instead of enumerating forever.
+fn zoned_steps_between(
+    zone: &crate::sql::tz::Zone,
+    a: i64,
+    b: i64,
+    interval: i64,
+    cap: i64,
+) -> Option<i128> {
+    if b <= a {
+        return Some(0);
+    }
+    let wall_lo = bucket_start_ns(zone.utc_to_wall(a), interval, 0).saturating_sub(interval);
+    let wall_hi = bucket_start_ns(zone.utc_to_wall(b), interval, 0).saturating_add(interval);
+    let walk_steps = (i128::from(wall_hi) - i128::from(wall_lo)) / i128::from(interval) + 1;
+    let day_slack = (i128::from(b) - i128::from(a)) / i128::from(crate::sql::value::NS_PER_DAY) + 2;
+    if walk_steps > i128::from(cap) + 4 * day_slack + 4 {
+        return None;
+    }
+    let bounds = zoned_boundary_instants(zone, wall_lo, wall_hi, interval);
+    Some(bounds.iter().filter(|&&x| x > a && x <= b).count() as i128)
+}
+
 /// LINEAR-fill interpolation between two `Numeric` anchors (task
 /// N3: `sum(bigint)`/numeric aggregates return `Numeric`, so they
 /// must interpolate like `Long` aggregates did). Exact i128
@@ -26476,6 +26618,20 @@ fn apply_sample_fill(
     if matches!(sample.fill, FillSpec::None) || rows.is_empty() {
         return Ok(rows);
     }
+    // Zoned (non-align-first) fills step in wall space: the labels
+    // between two observed buckets are the zone's bucket boundaries,
+    // whose instant spacing is 23 h/25 h across DST changes, not
+    // `interval_ns` (defects #3/#4). Align-first buckets are spaced
+    // in instant space even with a zone, so they keep the plain
+    // stepping below.
+    let fill_zone: Option<crate::sql::tz::Zone> = if sample.align_first {
+        None
+    } else {
+        sample
+            .zone
+            .as_deref()
+            .and_then(|n| crate::sql::tz::parse_zone(n).ok())
+    };
     let nkeys = sample.key_cols.len();
     let agg_off = 1 + nkeys;
     let mut group_order: Vec<Vec<KeyVal>> = Vec::new();
@@ -26509,7 +26665,17 @@ fn apply_sample_fill(
         let first_ts = value_to_ts(grows[0].first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
         let last_ts =
             value_to_ts(grows[grows.len() - 1].first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
-        let total_steps = (last_ts as i128 - first_ts as i128) / sample.interval_ns as i128 + 1;
+        let total_steps = match fill_zone {
+            Some(z) => {
+                match zoned_steps_between(&z, first_ts, last_ts, sample.interval_ns, 5_000_000) {
+                    // `None` = absurd range: report it exactly like the
+                    // over-cap arithmetic total below.
+                    Some(steps) => steps + 1,
+                    None => i128::MAX,
+                }
+            }
+            None => (last_ts as i128 - first_ts as i128) / sample.interval_ns as i128 + 1,
+        };
         if total_steps > 5_000_000 {
             return Err(Error::Unsupported(
                 "SAMPLE BY FILL would generate more than 5000000 buckets".to_string(),
@@ -26556,11 +26722,17 @@ fn apply_sample_fill(
                     .collect()
             })
             .collect();
+        // Cache for zoned LINEAR step counts between anchor pairs
+        // (segment base offsets repeat for every filled bucket).
+        let zoned_step_cache: std::cell::RefCell<std::collections::HashMap<(i64, i64), i128>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
         let fill_agg = |prev: &[Value],
                         _next: &[Value],
-                        _step: i128,
-                        _total: i128,
-                        bucket: i64|
+                        step: i128,
+                        total: i128,
+                        bucket: i64,
+                        seg_pb: i64,
+                        seg_nb: i64|
          -> Vec<Value> {
             match &sample.fill {
                 FillSpec::Null => aggregates
@@ -26594,10 +26766,48 @@ fn apply_sample_fill(
                         let next_anchor = anchors.iter().find(|(ab, _)| *ab > bucket);
                         match (prev_anchor, next_anchor) {
                             (Some((pa_b, pa_v)), Some((na_b, na_v))) => {
-                                let step_a = (i128::from(bucket) - i128::from(*pa_b))
-                                    / i128::from(sample.interval_ns);
-                                let total_a = (i128::from(*na_b) - i128::from(*pa_b))
-                                    / i128::from(sample.interval_ns);
+                                // Steps are counted in bucket steps
+                                // between the anchors. Zoned: boundary
+                                // counts (23 h/25 h days, repeated
+                                // fall-back hour), composed from the
+                                // segment ends so the per-bucket walk
+                                // is only over the (usually zero-length)
+                                // anchor-to-segment bases. Plain: exact
+                                // instant division, as before.
+                                let (step_a, total_a) = match fill_zone {
+                                    Some(z) => {
+                                        let mut cache = zoned_step_cache.borrow_mut();
+                                        let pre =
+                                            *cache.entry((*pa_b, seg_pb)).or_insert_with(|| {
+                                                zoned_steps_between(
+                                                    &z,
+                                                    *pa_b,
+                                                    seg_pb,
+                                                    sample.interval_ns,
+                                                    i64::MAX / 2,
+                                                )
+                                                .unwrap_or(0)
+                                            });
+                                        let post =
+                                            *cache.entry((seg_nb, *na_b)).or_insert_with(|| {
+                                                zoned_steps_between(
+                                                    &z,
+                                                    seg_nb,
+                                                    *na_b,
+                                                    sample.interval_ns,
+                                                    i64::MAX / 2,
+                                                )
+                                                .unwrap_or(0)
+                                            });
+                                        (pre + step, pre + total + post)
+                                    }
+                                    None => (
+                                        (i128::from(bucket) - i128::from(*pa_b))
+                                            / i128::from(sample.interval_ns),
+                                        (i128::from(*na_b) - i128::from(*pa_b))
+                                            / i128::from(sample.interval_ns),
+                                    ),
+                                };
                                 match (pa_v, na_v) {
                                     (Value::Long(a), Value::Long(b)) => {
                                         let adj = div_round_i128(
@@ -26667,14 +26877,37 @@ fn apply_sample_fill(
                 let next_row = &grows[seg];
                 let pb = value_to_ts(prev_row.first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
                 let nb = value_to_ts(next_row.first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
-                let total = ((nb as i128 - pb as i128) / sample.interval_ns as i128).max(0);
                 let prev_agg: Vec<Value> = prev_row.get(agg_off..).unwrap_or(&[]).to_vec();
                 let next_agg: Vec<Value> = next_row.get(agg_off..).unwrap_or(&[]).to_vec();
-                let mut s: i128 = 1;
-                while s < total {
-                    let b = pb.saturating_add((s as i64).saturating_mul(sample.interval_ns));
-                    out.push(make_row(b, fill_agg(&prev_agg, &next_agg, s, total, b)));
-                    s += 1;
+                match fill_zone {
+                    Some(z) => {
+                        // Wall-space stepping: enumerate the zone's
+                        // bucket boundaries between the observed
+                        // labels (23 h spring day, repeated fall-back
+                        // hour) instead of dividing instants.
+                        let labels = zoned_boundaries_between(&z, pb, nb, sample.interval_ns);
+                        let total = labels.len() as i128 + 1;
+                        for (idx, b) in labels.into_iter().enumerate() {
+                            let s = idx as i128 + 1;
+                            out.push(make_row(
+                                b,
+                                fill_agg(&prev_agg, &next_agg, s, total, b, pb, nb),
+                            ));
+                        }
+                    }
+                    None => {
+                        let total = ((nb as i128 - pb as i128) / sample.interval_ns as i128).max(0);
+                        let mut s: i128 = 1;
+                        while s < total {
+                            let b =
+                                pb.saturating_add((s as i64).saturating_mul(sample.interval_ns));
+                            out.push(make_row(
+                                b,
+                                fill_agg(&prev_agg, &next_agg, s, total, b, pb, nb),
+                            ));
+                            s += 1;
+                        }
+                    }
                 }
             }
             out.push(grows[seg].clone());
@@ -27033,9 +27266,13 @@ fn finish_sample_by(
             let slice = &filled_rows[start..end];
             let tys = out_plan.output_types();
             let cols: Option<Vec<ResultColumn>> = if slice.len() >= 16_384 {
+                let zone = super::tz::current_zone();
                 (0..prefs.len())
                     .into_par_iter()
-                    .map(|i| build_sample_column(slice, pos_of(prefs[i]), tys[i]))
+                    .map(|i| {
+                        let _zone_guard = super::tz::enter_zone_value(zone);
+                        build_sample_column(slice, pos_of(prefs[i]), tys[i])
+                    })
                     .collect()
             } else {
                 prefs
@@ -28188,9 +28425,11 @@ fn try_sample_by_parted(
     let interval = sample.interval_ns;
     let null_slot = |pi: &crate::attributes::PartedIndex| pi.num_symbols();
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let per_slice: Vec<Vec<Value>> = match work
         .par_iter()
         .map(|w| -> Result<Vec<Vec<Value>>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             let source = &sources[w.source];
             let pi = &parteds[w.source];
@@ -28698,9 +28937,11 @@ fn try_sample_by_streaming(
     // are byte-identical to the serial emission order. Slot states
     // are stamp-activated and reset in place on activation, avoiding
     // a Vec<AggState> alloc/drop per (bucket, symbol).
+    let zone = super::tz::current_zone();
     let outcomes: Vec<Result<Option<Vec<Vec<Value>>>>> = segments
         .par_iter()
         .map(|seg| -> Result<Option<Vec<Vec<Value>>>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token_stream.as_deref())?;
             let source = &sources[seg.source_idx];
             let info = &infos[seg.source_idx];
@@ -28969,18 +29210,15 @@ fn execute_sample_by(
                     0
                 };
                 buckets.push(match sample_zone {
-                    Some(zone) => {
-                        let wall_anchor = if sample.align_first {
-                            zone.utc_to_wall(anchor)
-                        } else {
-                            0
-                        };
-                        zone.wall_to_utc(bucket_start_ns(
-                            zone.utc_to_wall(ts),
-                            sample.interval_ns,
-                            wall_anchor,
-                        ))
+                    // ALIGN TO FIRST OBSERVATION with a zone buckets
+                    // in absolute instant space from the anchor
+                    // instant (the non-zoned align-first rule): a
+                    // wall-space grid mis-buckets rows after a
+                    // spring-forward gap (defect #7).
+                    Some(_) if sample.align_first => {
+                        bucket_start_ns(ts, sample.interval_ns, anchor)
                     }
+                    Some(zone) => zoned_bucket_label(&zone, ts, sample.interval_ns),
                     None => bucket_start_ns(ts, sample.interval_ns, anchor),
                 });
             }
@@ -33432,7 +33670,7 @@ fn decompose_asof(
     }
     let designated = |cols: &[CombinedColumn], off: usize, side: &str| -> Result<Expr> {
         cols.iter()
-            .position(|c| c.ty == SqlType::Timestamp)
+            .position(|c| matches!(c.ty, SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date))
             .map(|idx| Expr::Column {
                 idx: idx + off,
                 name: cols[idx].name.clone(),
@@ -33454,7 +33692,11 @@ fn decompose_asof(
     };
     for (e, side) in [(&left_time, "left"), (&right_time, "right")] {
         match e.ty() {
-            SqlType::Timestamp | SqlType::Long | SqlType::Null => {}
+            SqlType::Timestamp
+            | SqlType::TimestampTz
+            | SqlType::Date
+            | SqlType::Long
+            | SqlType::Null => {}
             other => {
                 return Err(Error::TypeError(format!(
                     "ASOF JOIN {side} time expression must be a timestamp, got {other}"
@@ -33711,9 +33953,11 @@ fn execute_asof_join(
     };
 
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let results: Vec<(Option<usize>, u64)> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<(Option<usize>, u64)> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             let mut examined: u64 = 0;
             let Some(lt) = left_times.get(i).copied().flatten() else {
@@ -34816,11 +35060,13 @@ fn execute_window_join(
     // thread count cannot change them.
     let cancel_token = stats.cancel_token.clone();
     let defs: &[AggregateDef] = &plan.aggregates;
+    let zone = super::tz::current_zone();
     let per_group: Vec<Vec<(usize, Vec<Value>)>> = groups
         .into_values()
         .collect::<Vec<WGroup>>()
         .into_par_iter()
         .map(|g| {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             sweep_window_group(
                 &g,
                 w,
@@ -34912,9 +35158,11 @@ fn try_build_window_join_columns<'s>(
 
     // Kept row indexes (HAVING filter), in left-relation order.
     let cancel = stats.cancel_token();
+    let zone = super::tz::current_zone();
     let kept_opts: Vec<Option<u32>> = match (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<u32>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -35127,9 +35375,11 @@ fn finish_window_join<'s>(
         return result;
     }
     let cancel = stats.cancel_token();
+    let zone = super::tz::current_zone();
     let mut entries: Vec<Entry> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<Entry>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -35714,9 +35964,11 @@ fn wj_transpose_part(
         .as_u32s();
     let rows = part.ts.len.min(syms.len());
     let nchunks = rows.div_ceil(CHUNK_ROWS);
+    let zone = super::tz::current_zone();
     let per_chunk: Vec<Vec<WjPart>> = (0..nchunks)
         .into_par_iter()
         .map(|ci| -> Result<Vec<WjPart>> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel)?;
             let start = ci * CHUNK_ROWS;
             let end = (start + CHUNK_ROWS).min(rows);
@@ -36850,9 +37102,11 @@ fn try_window_join_direct(
     let cancel_token = stats.cancel_token.clone();
     let defs: &[AggregateDef] = &plan.aggregates;
     let nslots = slots.len();
+    let zone = super::tz::current_zone();
     let per_key: Vec<WjKeyOut> = match distinct
         .par_iter()
         .map(|&sid| -> Result<WjKeyOut> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             let seg_slice = &flat[offsets[sid as usize]..offsets[sid as usize + 1]];
             let mut segs: Vec<WjSeg> = Vec::with_capacity(parts.len());
             for (pi, part) in parts.iter().enumerate() {
@@ -37299,9 +37553,11 @@ fn try_asof_direct(
             start = end;
         }
         let cancel_token = stats.cancel_token.clone();
+        let zone = super::tz::current_zone();
         let chunked: Vec<AsofMatchChunk> = match ranges
             .par_iter()
             .map(|range| -> Result<AsofMatchChunk> {
+                let _zone_guard = super::tz::enter_zone_value(zone);
                 check_token(cancel_token.as_deref())?;
                 let mut cursors: Vec<Option<AsofCursor>> = vec![None; dict.len()];
                 let mut out: AsofMatchChunk = Vec::with_capacity(range.end - range.start);
@@ -37357,9 +37613,11 @@ fn try_asof_direct(
         };
         chunked.into_iter().flatten().collect()
     } else {
+        let zone = super::tz::current_zone();
         match (0..left_rel.len)
             .into_par_iter()
             .map(|i| -> Result<(Option<(usize, usize)>, u64)> {
+                let _zone_guard = super::tz::enter_zone_value(zone);
                 check_token(cancel_token.as_deref())?;
                 let mut examined: u64 = 0;
                 let mut found: Option<(usize, usize)> = None;
@@ -37918,9 +38176,11 @@ fn try_execute_join_streaming(
     };
     let is_left_join = *join_type == JoinType::Left;
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let outputs = tasks
         .par_iter()
         .map(|task| {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             stream_join_task(
                 &sources[task.source],
@@ -38740,9 +39000,11 @@ fn try_execute_asof_streaming_agg(
         start = end;
     }
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let chunk_out = ranges
         .par_iter()
         .map(|range| -> Result<(TaskOutput, u64)> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             let left_chunk = relation_chunk(&left_rel, range.clone(), dict_ref, now_ns);
             let chunk_len = left_chunk.len;
@@ -39016,9 +39278,11 @@ fn execute_select_complex(
     let prof = exec_profile_enabled();
     let t_chunks = prof.then(std::time::Instant::now);
     let cancel_token = stats.cancel_token.clone();
+    let zone = super::tz::current_zone();
     let outputs: Vec<TaskOutput> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
+            let _zone_guard = super::tz::enter_zone_value(zone);
             check_token(cancel_token.as_deref())?;
             let chunk = relation_chunk(&rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {

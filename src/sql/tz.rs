@@ -55,10 +55,7 @@ impl Zone {
     pub fn offset_at(&self, ns: i64) -> i32 {
         match *self {
             Zone::Fixed(off) => off,
-            Zone::Named(tz) => {
-                let dt = DateTime::<Utc>::from_timestamp_nanos(ns).with_timezone(&tz);
-                dt.offset().fix().local_minus_utc()
-            }
+            Zone::Named(tz) => tz_offset_at(tz, ns),
         }
     }
 
@@ -66,13 +63,7 @@ impl Zone {
     pub fn utc_to_wall(&self, ns: i64) -> i64 {
         match *self {
             Zone::Fixed(off) => ns.saturating_add(i64::from(off) * 1_000_000_000),
-            Zone::Named(tz) => {
-                let dt = DateTime::<Utc>::from_timestamp_nanos(ns).with_timezone(&tz);
-                dt.naive_local()
-                    .and_utc()
-                    .timestamp_nanos_opt()
-                    .unwrap_or(i64::MAX)
-            }
+            Zone::Named(tz) => ns.saturating_add(i64::from(tz_offset_at(tz, ns)) * 1_000_000_000),
         }
     }
 
@@ -84,9 +75,116 @@ impl Zone {
             Zone::Named(tz) => named_wall_to_utc(tz, wall_ns),
         }
     }
+
+    /// Every instant whose wall reading is exactly `wall_ns`, sorted
+    /// ascending: one for ordinary wall times, two inside a fall-back
+    /// overlap, none inside a spring-forward gap. Used for zoned
+    /// `SAMPLE BY` bucket boundaries, where the repeated fall-back
+    /// hour must stay two distinct buckets labelled by their start
+    /// instants.
+    pub fn wall_candidates(&self, wall_ns: i64) -> Vec<i64> {
+        match *self {
+            Zone::Fixed(off) => {
+                vec![wall_ns.saturating_sub(i64::from(off) * 1_000_000_000)]
+            }
+            Zone::Named(tz) => named_wall_candidates(tz, wall_ns),
+        }
+    }
+
+    /// First instant whose wall reading is at or after `wall_ns`,
+    /// for a `wall_ns` inside a spring-forward gap: that is the
+    /// transition instant, where the wall clock jumps past the gap.
+    /// (For ordinary wall times this is just the round-tripping
+    /// instant; callers use it only for gap walls.) The wall reading
+    /// is monotonic over the ±2 day window around a spring
+    /// transition, so a binary search finds it.
+    pub fn gap_boundary_instant(&self, wall_ns: i64) -> i64 {
+        let approx = self.wall_to_utc(wall_ns);
+        let mut lo = approx.saturating_sub(2 * DAY_NS);
+        let mut hi = approx.saturating_add(2 * DAY_NS);
+        // Invariant: wall(lo) < wall_ns <= wall(hi) (checked by
+        // construction for the offsets tzdata can produce; the
+        // search degrades to the fold-0 instant if not).
+        if self.utc_to_wall(lo) >= wall_ns || self.utc_to_wall(hi) < wall_ns {
+            return approx;
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.utc_to_wall(mid) >= wall_ns {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
 }
 
 const DAY_NS: i64 = NS_PER_DAY;
+
+/// First instant year the compiled-in tzdata table does not cover:
+/// `chrono-tz` transitions end at 2099, after which the table would
+/// freeze the end-2099 offset forever. For instants from 2100 on we
+/// apply the zone's recurring rule by mapping the instant to an
+/// equivalent year inside 2000..=2099 with the identical calendar
+/// (same weekday of Jan 1 and same leap flag — the Gregorian
+/// calendar, and therefore every nth/last-weekday DST rule, repeats
+/// exactly for such years). Verified against Python `zoneinfo` for
+/// every month of every year to 2200 (30 zones) in
+/// `tests/sql_timezones.rs`-adjacent unit tests.
+const TZ_TABLE_LAST_YEAR: i64 = 2099;
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+/// Weekday of Jan 1 of `year`, Sunday = 0. Day 0 (1970-01-01) was a
+/// Thursday (= 4 with Sunday = 0).
+fn jan1_weekday(year: i64) -> i64 {
+    let days = crate::sql::value::days_from_civil(year, 1, 1);
+    (days + 4).rem_euclid(7)
+}
+
+/// A year in 2000..=2099 whose calendar is identical to `year`'s
+/// (same Jan-1 weekday and leap flag). The 28-year Gregorian cycle
+/// inside 2000..=2099 covers every such class, so one always exists
+/// for the years we map (asserted in tests for 2100..=2600).
+///
+/// The search runs *down* from 2099 so the match is the latest
+/// equivalent year: every calendar class recurs within 28 years
+/// inside 2001..=2099, so the result is ≥ 2072 and therefore falls
+/// under each zone's modern recurring rules. (Searching up from
+/// 2000 could land in a superseded rule era — e.g. pre-2007 US DST
+/// starting in April instead of the second Sunday of March.)
+fn equivalent_year(year: i64) -> i64 {
+    let wd = jan1_weekday(year);
+    let leap = is_leap_year(year);
+    (2000..=2099)
+        .rev()
+        .find(|&y| is_leap_year(y) == leap && jan1_weekday(y) == wd)
+        .unwrap_or(year)
+}
+
+/// Map an instant in year ≥ 2100 to the same month/day/time in the
+/// equivalent in-table year; in-range instants are unchanged.
+fn mapped_instant_ns(ns: i64) -> i64 {
+    let (year, month, day, hour, minute, second, sub) = crate::sql::value::split_ns_pub(ns);
+    if year <= TZ_TABLE_LAST_YEAR {
+        return ns;
+    }
+    let ey = equivalent_year(year);
+    let days = crate::sql::value::days_from_civil(ey, i64::from(month), i64::from(day));
+    let secs = days
+        .saturating_mul(86_400)
+        .saturating_add(hour * 3600 + minute * 60 + second);
+    secs.saturating_mul(1_000_000_000).saturating_add(sub)
+}
+
+/// `chrono-tz` offset at `ns`, with the ≥2100 recurring-rule mapping.
+fn tz_offset_at(tz: chrono_tz::Tz, ns: i64) -> i32 {
+    let dt = DateTime::<Utc>::from_timestamp_nanos(mapped_instant_ns(ns)).with_timezone(&tz);
+    dt.offset().fix().local_minus_utc()
+}
 
 /// Sampled-probe resolution for a named zone. Candidate offsets are
 /// sampled around the wall time; any candidate that round-trips is a
@@ -94,13 +192,9 @@ const DAY_NS: i64 = NS_PER_DAY;
 /// the earlier instant wins). When none round-trips the wall time is
 /// in a gap, and PostgreSQL uses the pre-transition offset.
 fn named_wall_to_utc(tz: chrono_tz::Tz, wall_ns: i64) -> i64 {
-    let offset_at = |instant_ns: i64| -> i32 {
-        DateTime::<Utc>::from_timestamp_nanos(instant_ns)
-            .with_timezone(&tz)
-            .offset()
-            .fix()
-            .local_minus_utc()
-    };
+    // Probe through the ≥2100-aware Zone methods so wall times past
+    // the compiled table resolve by the recurring rule too.
+    let zone = Zone::Named(tz);
     let probes: [i64; 9] = [
         -3 * DAY_NS,
         -DAY_NS,
@@ -115,16 +209,10 @@ fn named_wall_to_utc(tz: chrono_tz::Tz, wall_ns: i64) -> i64 {
     let mut best: Option<i64> = None;
     let mut max_off: i32 = i32::MIN;
     for p in probes.iter() {
-        let off = offset_at(wall_ns.saturating_add(*p));
+        let off = zone.offset_at(wall_ns.saturating_add(*p));
         max_off = max_off.max(off);
         let cand = wall_ns - i64::from(off) * 1_000_000_000;
-        let wall_back = DateTime::<Utc>::from_timestamp_nanos(cand)
-            .with_timezone(&tz)
-            .naive_local()
-            .and_utc()
-            .timestamp_nanos_opt()
-            .unwrap_or(i64::MAX);
-        if wall_back == wall_ns {
+        if zone.utc_to_wall(cand) == wall_ns {
             best = Some(match best {
                 Some(b) => b.min(cand),
                 None => cand,
@@ -137,8 +225,37 @@ fn named_wall_to_utc(tz: chrono_tz::Tz, wall_ns: i64) -> i64 {
     // Gap: use the offset in effect just before the transition. The
     // earliest candidate instant (`wall - max_off`) precedes the
     // transition, so the offset there is the pre-transition offset.
-    let pre = offset_at(wall_ns - i64::from(max_off) * 1_000_000_000 - 1_000_000_000);
+    let pre = zone.offset_at(wall_ns - i64::from(max_off) * 1_000_000_000 - 1_000_000_000);
     wall_ns - i64::from(pre) * 1_000_000_000
+}
+
+/// All round-tripping instants for `wall_ns` in a named zone (see
+/// [`Zone::wall_candidates`]): the same sampled-probe scan
+/// [`named_wall_to_utc`] uses, collecting every distinct candidate
+/// instead of only the earliest.
+fn named_wall_candidates(tz: chrono_tz::Tz, wall_ns: i64) -> Vec<i64> {
+    let zone = Zone::Named(tz);
+    let probes: [i64; 9] = [
+        -3 * DAY_NS,
+        -DAY_NS,
+        -12 * 3_600_000_000_000,
+        -2 * 3_600_000_000_000,
+        0,
+        2 * 3_600_000_000_000,
+        12 * 3_600_000_000_000,
+        DAY_NS,
+        3 * DAY_NS,
+    ];
+    let mut out: Vec<i64> = Vec::new();
+    for p in probes.iter() {
+        let off = zone.offset_at(wall_ns.saturating_add(*p));
+        let cand = wall_ns.saturating_sub(i64::from(off) * 1_000_000_000);
+        if zone.utc_to_wall(cand) == wall_ns && !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// Error for an unrecognized zone: PostgreSQL raises
@@ -149,15 +266,218 @@ pub fn zone_error(name: &str) -> Error {
     Error::TypeError(format!("time zone {name:?} not recognized"))
 }
 
+/// PostgreSQL timezone abbreviations, resolved as *fixed* offsets
+/// (as in PG: `CET` is always +01, never the DST-aware Europe/CET
+/// zone). Offsets are the tzdb abbreviation values PG ships. This
+/// table is checked before IANA zone names, matching PG precedence
+/// for names that are both (`CET`, `WET`, `EST`, …).
+const ZONE_ABBREVIATIONS: &[(&str, i32)] = &[
+    ("ACDT", 10 * 3600 + 1800),
+    ("ACST", 9 * 3600 + 1800),
+    ("ACT", -5 * 3600),
+    ("ADT", -3 * 3600),
+    ("AEST", 10 * 3600),
+    ("AEDT", 11 * 3600),
+    ("AKDT", -8 * 3600),
+    ("AKST", -9 * 3600),
+    ("ALMT", 6 * 3600),
+    ("AMST", -4 * 3600),
+    ("AMT", -4 * 3600),
+    ("ART", -3 * 3600),
+    ("AST", -4 * 3600),
+    ("AWST", 8 * 3600),
+    ("AZOT", -3600),
+    ("AZT", 4 * 3600),
+    ("BDT", 6 * 3600),
+    ("BIOT", 6 * 3600),
+    ("BIT", -12 * 3600),
+    ("BOT", -4 * 3600),
+    ("BRST", -3 * 3600),
+    ("BRT", -3 * 3600),
+    ("BST", 3600),
+    ("BTT", 6 * 3600),
+    ("CAT", 2 * 3600),
+    ("CCT", 6 * 3600 + 1800),
+    ("CDT", -5 * 3600),
+    ("CEST", 2 * 3600),
+    ("CET", 3600),
+    ("CHADT", 12 * 3600 + 2700),
+    ("CHAST", 12 * 3600 + 2700),
+    ("CHOT", 8 * 3600),
+    ("CHST", 10 * 3600),
+    ("CHUT", 10 * 3600),
+    ("CIT", 7 * 3600),
+    ("CKT", -10 * 3600),
+    ("CLST", -3 * 3600),
+    ("CLT", -4 * 3600),
+    ("COST", -4 * 3600),
+    ("COT", -5 * 3600),
+    ("CST", -6 * 3600),
+    ("CVT", -3600),
+    ("CWST", 8 * 3600),
+    ("CXT", 7 * 3600),
+    ("DAVT", 7 * 3600),
+    ("DDUT", 11 * 3600),
+    ("DFT", 3600),
+    ("EASST", -5 * 3600),
+    ("EAST", -6 * 3600),
+    ("EAT", 3 * 3600),
+    ("ECT", -5 * 3600),
+    ("EDT", -4 * 3600),
+    ("EEST", 3 * 3600),
+    ("EET", 2 * 3600),
+    ("EGST", 0),
+    ("EGT", -3600),
+    ("EIT", 9 * 3600),
+    ("EST", -5 * 3600),
+    ("FET", 3 * 3600),
+    ("FJT", 12 * 3600),
+    ("FKST", -3 * 3600),
+    ("FKT", -4 * 3600),
+    ("FNT", -2 * 3600),
+    ("GALT", -6 * 3600),
+    ("GAMT", -9 * 3600),
+    ("GET", 4 * 3600),
+    ("GFT", -3 * 3600),
+    ("GILT", 12 * 3600),
+    ("GIT", -6 * 3600),
+    ("GST", 4 * 3600),
+    ("HADT", -9 * 3600),
+    ("HAEC", 2 * 3600),
+    ("HAST", -10 * 3600),
+    ("HKT", 8 * 3600),
+    ("HMT", 5 * 3600),
+    ("HOVST", 8 * 3600),
+    ("HOVT", 7 * 3600),
+    ("ICT", 7 * 3600),
+    ("IDT", 3 * 3600),
+    ("IRDT", 4 * 3600 + 1800),
+    ("IRKT", 8 * 3600),
+    ("IRST", 3 * 3600 + 1800),
+    ("IST", 5 * 3600 + 1800),
+    ("JST", 9 * 3600),
+    ("KGT", 6 * 3600),
+    ("KRAT", 7 * 3600),
+    ("KRET", 6 * 3600 + 1800),
+    ("KST", 9 * 3600),
+    ("LHST", 10 * 3600 + 1800),
+    ("LINT", 14 * 3600),
+    ("MAGT", 11 * 3600),
+    ("MAWT", 5 * 3600),
+    ("MDT", -6 * 3600),
+    ("MET", 3600),
+    ("MEST", 2 * 3600),
+    ("MHT", 12 * 3600),
+    ("MIST", 11 * 3600),
+    ("MIT", -(9 * 3600 + 1800)),
+    ("MMT", 6 * 3600 + 1800),
+    ("MSK", 3 * 3600),
+    ("MST", -7 * 3600),
+    ("MUT", 4 * 3600),
+    ("MVT", 5 * 3600),
+    ("MYT", 8 * 3600),
+    ("NCT", 11 * 3600),
+    ("NDT", -(2 * 3600 + 1800)),
+    ("NFT", -(3 * 3600 + 1800)),
+    ("NOVT", 7 * 3600),
+    ("NPT", 5 * 3600 + 2700),
+    ("NST", -(3 * 3600 + 1800)),
+    ("NUT", -11 * 3600),
+    ("NZDT", 13 * 3600),
+    ("NZST", 12 * 3600),
+    ("OMST", 6 * 3600),
+    ("ORAT", 5 * 3600),
+    ("PDT", -7 * 3600),
+    ("PET", -5 * 3600),
+    ("PETT", 12 * 3600),
+    ("PGT", 10 * 3600),
+    ("PHOT", 13 * 3600),
+    ("PHT", 8 * 3600),
+    ("PKT", 5 * 3600),
+    ("PMDT", -2 * 3600),
+    ("PMST", -3 * 3600),
+    ("PONT", 11 * 3600),
+    ("PST", -8 * 3600),
+    ("RET", 4 * 3600),
+    ("ROTT", -3 * 3600),
+    ("SAKT", 11 * 3600),
+    ("SAMT", 4 * 3600),
+    ("SAST", 2 * 3600),
+    ("SBT", 11 * 3600),
+    ("SCT", 4 * 3600),
+    ("SDT", -10 * 3600),
+    ("SGT", 8 * 3600),
+    ("SLST", 5 * 3600 + 1800),
+    ("SRET", 11 * 3600),
+    ("SRT", -3 * 3600),
+    ("SST", -11 * 3600),
+    ("SYOT", 3 * 3600),
+    ("TAHT", -10 * 3600),
+    ("TFT", 5 * 3600),
+    ("TJT", 5 * 3600),
+    ("TKT", 13 * 3600),
+    ("TLT", 9 * 3600),
+    ("TMT", 5 * 3600),
+    ("TOT", 13 * 3600),
+    ("TRT", -3 * 3600),
+    ("TVT", 12 * 3600),
+    ("ULAST", 9 * 3600),
+    ("ULAT", 8 * 3600),
+    ("UYST", -2 * 3600),
+    ("UYT", -3 * 3600),
+    ("UZT", 5 * 3600),
+    ("VET", -4 * 3600),
+    ("VLAT", 10 * 3600),
+    ("VOLT", 4 * 3600),
+    ("VOST", 6 * 3600),
+    ("VUT", 11 * 3600),
+    ("WAKT", 12 * 3600),
+    ("WAST", 2 * 3600),
+    ("WAT", 3600),
+    ("WEST", 3600),
+    ("WET", 0),
+    ("WIT", 7 * 3600),
+    ("WST", 13 * 3600),
+];
+
+/// IANA link names `chrono-tz` does not carry by that spelling,
+/// mapped to the canonical zone. (PG accepts all tzdb link names;
+/// `localtime` is deliberately *not* mapped — it names the host's
+/// zone file, and this engine has no OS tzdata by design. See
+/// USER-GUIDE.)
+const ZONE_ALIASES: &[(&str, chrono_tz::Tz)] = &[
+    ("Pacific/Chatham_Islands", chrono_tz::Tz::Pacific__Chatham),
+    ("Asia/Calcutta", chrono_tz::Tz::Asia__Kolkata),
+];
+
+/// Canonical display name of a zone, as PostgreSQL's `SHOW TIME
+/// ZONE` reports it: the IANA name, or a fixed `±HH[:MM]` offset.
+pub fn canonical_zone_name(zone: Zone) -> String {
+    match zone {
+        Zone::Named(tz) => tz.to_string(),
+        Zone::Fixed(off) => format_offset(off),
+    }
+}
+
 /// Parse a zone name the way PostgreSQL accepts one: an IANA name
 /// (`America/New_York`, `Europe/London`, `Etc/GMT+5`), `UTC`/`GMT`,
-/// POSIX-style names present in the IANA database (`EST5EDT`), or a
-/// fixed offset (`+05:30`, `-0500`, `+05`). Surrounding quotes are
-/// stripped.
+/// POSIX-style names present in the IANA database (`EST5EDT`), a
+/// fixed offset (`+05:30`, `-0500`, `+05`), a timezone abbreviation
+/// (fixed offset, checked before IANA names, as in PG), or an IANA
+/// link name `chrono-tz` spells differently. Names with surrounding
+/// whitespace are refused, as in PG. One pair of surrounding quotes
+/// (from callers that pass SQL-literal text) is stripped.
 pub fn parse_zone(name: &str) -> Result<Zone> {
-    let raw = name.trim().trim_matches(|c| c == '\'' || c == '"');
-    let raw = raw.trim();
-    if raw.is_empty() {
+    let bytes = name.as_bytes();
+    let raw = if bytes.len() >= 2
+        && ((bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+            || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'))
+    {
+        &name[1..name.len() - 1]
+    } else {
+        name
+    };
+    if raw.is_empty() || raw != raw.trim() {
         return Err(zone_error(name));
     }
     let upper = raw.to_ascii_uppercase();
@@ -166,6 +486,21 @@ pub fn parse_zone(name: &str) -> Result<Zone> {
         "UTC" | "GMT" | "Z" | "Etc/UTC" | "Etc/GMT" | "UNIVERSAL" | "ZULU"
     ) {
         return Ok(Zone::utc());
+    }
+    if upper == "FACTORY" {
+        return Ok(Zone::Fixed(0));
+    }
+    // Abbreviations (fixed offsets) take precedence over IANA names,
+    // as in PostgreSQL.
+    if raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        if let Some(&(_, off)) = ZONE_ABBREVIATIONS.iter().find(|(a, _)| *a == upper) {
+            return Ok(Zone::Fixed(off));
+        }
+    }
+    for &(alias, tz) in ZONE_ALIASES {
+        if alias.eq_ignore_ascii_case(raw) {
+            return Ok(Zone::Named(tz));
+        }
     }
     if let Ok(tz) = chrono_tz::Tz::from_str(raw) {
         return Ok(Zone::Named(tz));
@@ -230,6 +565,11 @@ thread_local! {
     static SESSION_ZONE_NAME: RefCell<String> = RefCell::new("UTC".to_string());
     static SESSION_ZONE_CACHE: std::cell::Cell<Option<(Zone, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// Parsed zone mirroring `SESSION_ZONE_NAME` (kept in sync by
+    /// every mutation site). Lets parallel-task entry compare
+    /// without allocating, and `current_zone` skip the name parse.
+    static SESSION_ZONE_VALUE: std::cell::Cell<Option<Zone>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The session zone name as last set (default `UTC`).
@@ -239,6 +579,9 @@ pub fn current_zone_name() -> String {
 
 /// The session zone.
 pub fn current_zone() -> Zone {
+    if let Some(zone) = SESSION_ZONE_VALUE.with(|v| v.get()) {
+        return zone;
+    }
     // Zones are Copy; cache the parse keyed by the name's hash so the
     // hot path stays cheap and allocation-free for the common case.
     let name = current_zone_name();
@@ -252,34 +595,38 @@ pub fn current_zone() -> Zone {
     }
     let zone = parse_zone(&name).unwrap_or_else(|_| Zone::utc());
     SESSION_ZONE_CACHE.with(|c| c.set(Some((zone, key))));
+    SESSION_ZONE_VALUE.with(|v| v.set(Some(zone)));
     zone
 }
 
 /// Set the session zone (validating first). Used by the embedded
 /// `SET TIME ZONE` statement handling.
 pub fn set_current_zone(name: &str) -> Result<()> {
-    parse_zone(name)?;
-    SESSION_ZONE_NAME.with(|z| {
-        *z.borrow_mut() = name
-            .trim()
-            .trim_matches(|c| c == '\'' || c == '"')
-            .to_string()
-    });
+    // Store the canonical name so SHOW echoes PG-style spelling
+    // (`asia/kolkata` → `Asia/Kolkata`, `+05` → `+05`).
+    let zone = parse_zone(name)?;
+    let canonical = canonical_zone_name(zone);
+    SESSION_ZONE_NAME.with(|z| *z.borrow_mut() = canonical);
     SESSION_ZONE_CACHE.with(|c| c.set(None));
+    SESSION_ZONE_VALUE.with(|v| v.set(Some(zone)));
     Ok(())
 }
 
 /// RAII guard entering a session zone on this thread (the pgwire
 /// server wraps each blocking engine call in it).
 pub struct ZoneGuard {
-    prev: String,
+    prev: Option<String>,
+    prev_value: Option<Zone>,
 }
 
 impl Drop for ZoneGuard {
     fn drop(&mut self) {
-        let prev = std::mem::replace(&mut self.prev, "UTC".to_string());
+        let Some(prev) = self.prev.take() else {
+            return;
+        };
         SESSION_ZONE_NAME.with(|z| *z.borrow_mut() = prev);
         SESSION_ZONE_CACHE.with(|c| c.set(None));
+        SESSION_ZONE_VALUE.with(|v| v.set(self.prev_value.take()));
     }
 }
 
@@ -287,8 +634,31 @@ impl Drop for ZoneGuard {
 pub fn enter_zone(name: &str) -> ZoneGuard {
     let prev =
         SESSION_ZONE_NAME.with(|z| std::mem::replace(&mut *z.borrow_mut(), name.to_string()));
+    let prev_value = SESSION_ZONE_VALUE.with(|v| v.get());
     SESSION_ZONE_CACHE.with(|c| c.set(None));
-    ZoneGuard { prev }
+    SESSION_ZONE_VALUE.with(|v| v.set(parse_zone(name).ok()));
+    ZoneGuard {
+        prev: Some(prev),
+        prev_value,
+    }
+}
+
+/// Enter an already-parsed [`Zone`] on this thread until drop.
+/// Parallel (rayon) task closures capture the query's zone at
+/// dispatch time and enter it like this, because pool threads do
+/// not inherit the dispatching thread's thread-local session zone
+/// (multi-partition scans silently fell back to UTC otherwise).
+/// No-op (and allocation-free) when this thread already has the
+/// zone entered, which is the common case for back-to-back tasks
+/// of one query on one pool thread.
+pub fn enter_zone_value(zone: Zone) -> ZoneGuard {
+    if SESSION_ZONE_VALUE.with(|v| v.get()) == Some(zone) {
+        return ZoneGuard {
+            prev: None,
+            prev_value: None,
+        };
+    }
+    enter_zone(&canonical_zone_name(zone))
 }
 
 // ---------------------------------------------------------------------------
@@ -312,6 +682,11 @@ pub fn extract_from_instant(field: &str, instant_ns: i64, zone: Zone) -> Result<
     let f = field.trim().to_ascii_lowercase();
     match f.as_str() {
         "timezone" => Ok(i64::from(zone.offset_at(instant_ns))),
+        // PostgreSQL truncates toward zero for both parts (C `%`/`/`).
+        "timezone_hour" | "timezone_hours" => Ok(i64::from(zone.offset_at(instant_ns) / 3600)),
+        "timezone_minute" | "timezone_minutes" => {
+            Ok(i64::from((zone.offset_at(instant_ns) % 3600) / 60))
+        }
         "epoch" => Ok(instant_ns / 1_000_000_000),
         _ => {
             let wall = zone.utc_to_wall(instant_ns);
@@ -408,26 +783,44 @@ impl PgInterval {
         })
     }
 
-    /// Scale by a factor (PostgreSQL `interval * float8`): each
-    /// field is scaled and rounded to the nearest integer (the time
-    /// field to the nearest nanosecond here; PostgreSQL rounds to
-    /// microseconds). `None` on overflow/non-finite results.
+    /// Scale by a factor (PostgreSQL `interval * float8` /
+    /// `interval / float8`): the fractional part of each field
+    /// spills into the next smaller field (1 mon = 30 days,
+    /// 1 day = 24 h) instead of being truncated or rounded away,
+    /// and the time field rounds to the nearest microsecond, as in
+    /// PG (whose time field is microsecond-resolution). Examples:
+    /// `1 month * 0.5 = 15 days`, `1 day / 3 = 08:00:00`,
+    /// `1 microsecond * 1.5 = 00:00:00.000002`. `None` on
+    /// overflow/non-finite results.
     pub fn scale(self, factor: f64) -> Option<PgInterval> {
         if !factor.is_finite() {
             return None;
         }
-        let r = |v: i64| -> Option<i64> {
-            let x = v as f64 * factor;
-            if !x.is_finite() || x >= 9.223372036854776e18 || x < -9.223372036854776e18 {
-                None
-            } else {
-                Some(x.round() as i64)
-            }
-        };
+        let fits = |x: f64| x.is_finite() && x.abs() < 9.0e18;
+        // Months: integer part stays, fraction becomes days.
+        let months_f = self.months as f64 * factor;
+        if !fits(months_f) {
+            return None;
+        }
+        let months = months_f.trunc();
+        let days_f = self.days as f64 * factor + (months_f - months) * 30.0;
+        if !fits(days_f) {
+            return None;
+        }
+        let days = days_f.trunc();
+        let ns_f = self.ns as f64 * factor + (days_f - days) * (NS_PER_DAY as f64);
+        if !fits(ns_f) {
+            return None;
+        }
+        // Round the time field to the nearest microsecond (PG).
+        let ns = (ns_f / 1_000.0).round() * 1_000.0;
+        if !fits(ns) {
+            return None;
+        }
         Some(PgInterval {
-            months: r(self.months)?,
-            days: r(self.days)?,
-            ns: r(self.ns)?,
+            months: months as i64,
+            days: days as i64,
+            ns: ns as i64,
         })
     }
 
@@ -445,17 +838,187 @@ impl PgInterval {
     }
 }
 
+/// Fractional-spill accumulator for interval parsing: calendar
+/// fields accumulate as `f64` so fractional years/months/weeks/days
+/// spill into smaller fields exactly as PostgreSQL does
+/// (`1.5 days` = 1 day 12 h, `0.5 months` = 15 days).
+#[derive(Default)]
+struct IntervalAcc {
+    months: f64,
+    days: f64,
+    ns: i64,
+}
+
+fn spill_interval(acc: &IntervalAcc) -> Option<PgInterval> {
+    let in_range = |x: f64| x.is_finite() && x.abs() < 9.0e18;
+    if !in_range(acc.months) || !in_range(acc.days) {
+        return None;
+    }
+    let months = acc.months.trunc();
+    let days2 = acc.days + (acc.months - months) * 30.0;
+    if !in_range(days2) {
+        return None;
+    }
+    let days = days2.trunc();
+    let ns_f = acc.ns as f64 + (days2 - days) * NS_PER_DAY as f64;
+    if !in_range(ns_f) {
+        return None;
+    }
+    Some(PgInterval {
+        months: months as i64,
+        days: days as i64,
+        ns: ns_f.round() as i64,
+    })
+}
+
+/// ISO 8601 duration (`P1Y2M3DT4H5M6.789S`, `P1W`, optional leading
+/// sign), as PostgreSQL accepts.
+fn parse_iso8601(s: &str) -> Option<PgInterval> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut sign = 1.0f64;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        if bytes[i] == b'-' {
+            sign = -1.0;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'p' {
+        return None;
+    }
+    i += 1;
+    let mut acc = IntervalAcc::default();
+    let mut in_time = false;
+    let mut any = false;
+    while i < bytes.len() {
+        if bytes[i] == b't' {
+            if in_time {
+                return None;
+            }
+            in_time = true;
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut seen_dot = false;
+        let mut seen_digit = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && !seen_dot)) {
+            seen_dot = seen_dot || bytes[i] == b'.';
+            seen_digit = seen_digit || bytes[i].is_ascii_digit();
+            i += 1;
+        }
+        if !seen_digit || i >= bytes.len() {
+            return None;
+        }
+        let v: f64 = s[start..i].parse().ok()?;
+        let unit = bytes[i] as char;
+        i += 1;
+        let sv = sign * v;
+        const SEC: f64 = 1_000_000_000.0;
+        match (in_time, unit) {
+            (false, 'y') => acc.months += sv * 12.0,
+            (false, 'm') => acc.months += sv,
+            (false, 'w') => acc.days += sv * 7.0,
+            (false, 'd') => acc.days += sv,
+            (true, 'h') => acc.ns = acc.ns.checked_add((sv * 3600.0 * SEC).round() as i64)?,
+            (true, 'm') => acc.ns = acc.ns.checked_add((sv * 60.0 * SEC).round() as i64)?,
+            (true, 's') => acc.ns = acc.ns.checked_add((sv * SEC).round() as i64)?,
+            _ => return None,
+        }
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    spill_interval(&acc)
+}
+
+/// SQL-standard year-month(-day) prefix of `s` (`1-2`, `-1-2`,
+/// `1-2-3`): returns the interval and the byte length consumed.
+/// A leading sign applies to every field, as in PostgreSQL
+/// (`'-1-2'` = −1 year −2 mons).
+fn parse_ymd_prefix(s: &str) -> Option<(PgInterval, usize)> {
+    let token = s.split_whitespace().next()?;
+    let (sign, body) = if let Some(rest) = token.strip_prefix('-') {
+        (-1i64, rest)
+    } else if let Some(rest) = token.strip_prefix('+') {
+        (1i64, rest)
+    } else {
+        (1i64, token)
+    };
+    let parts: Vec<&str> = body.split('-').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    if !parts[0].bytes().all(|b| b.is_ascii_digit()) || parts[0].is_empty() {
+        return None;
+    }
+    let years: i64 = parts[0].parse().ok()?;
+    let months_part: i64 = parts[1].parse().ok()?;
+    if !parts[1].bytes().all(|b| b.is_ascii_digit()) || parts[1].is_empty() {
+        return None;
+    }
+    let days_part: i64 = if parts.len() == 3 {
+        if !parts[2].bytes().all(|b| b.is_ascii_digit()) || parts[2].is_empty() {
+            return None;
+        }
+        parts[2].parse().ok()?
+    } else {
+        0
+    };
+    Some((
+        PgInterval {
+            months: sign.checked_mul(years.checked_mul(12)?.checked_add(months_part)?)?,
+            days: sign.checked_mul(days_part)?,
+            ns: 0,
+        },
+        token.len(),
+    ))
+}
+
 /// Parse a PostgreSQL interval literal's text into a [`PgInterval`].
 /// Accepts the forms clients send (`'1 year 2 months 3 days 04:05:06'`,
 /// `'1 day -2 hours'`, `'60 seconds'`, `'01:30:00'`, `'1h30m'`,
-/// fractional seconds and sub-second units). Month/year/week/day
-/// fields must be integral (fractional calendar fields are refused
-/// rather than approximated).
+/// fractional seconds and sub-second units, fractional calendar
+/// units with spill (`'1.5 days'`), ISO 8601 durations, SQL-standard
+/// `'1-2'` year-month forms, a leading `@` and a trailing `ago`).
 pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
     let lowered = text.trim().to_ascii_lowercase();
     if lowered.is_empty() {
         return None;
     }
+    // PostgreSQL permits a leading '@' and a trailing 'ago', which
+    // negates the whole interval.
+    let stripped = lowered.trim_start_matches('@').trim();
+    let (stripped, ago) = match stripped.strip_suffix(" ago") {
+        Some(rest) => (rest.trim_end(), true),
+        None => (stripped, false),
+    };
+    let finish = |iv: PgInterval| if ago { iv.negated() } else { iv };
+    // ISO 8601 duration form.
+    {
+        let body = stripped
+            .strip_prefix('-')
+            .or_else(|| stripped.strip_prefix('+'))
+            .unwrap_or(stripped);
+        if body.starts_with('p') {
+            return parse_iso8601(stripped).map(finish);
+        }
+    }
+    // SQL-standard `Y-M[-D]` form (optionally followed by a time part).
+    if let Some((ymd, consumed)) = parse_ymd_prefix(stripped) {
+        let rest = stripped[consumed..].trim();
+        if rest.is_empty() {
+            return Some(finish(ymd));
+        }
+        let tail = parse_interval_full(rest)?;
+        return Some(finish(PgInterval {
+            months: ymd.months.checked_add(tail.months)?,
+            days: ymd.days.checked_add(tail.days)?,
+            ns: ymd.ns.checked_add(tail.ns)?,
+        }));
+    }
+    let lowered = stripped;
     // Clock form `[days ]HH:MM:SS[.fff]` (optionally signed whole).
     if lowered.contains(':') && !lowered.contains(|c: char| c.is_ascii_alphabetic()) {
         let (sign, s) = if let Some(rest) = lowered.strip_prefix('-') {
@@ -463,7 +1026,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
         } else if let Some(rest) = lowered.strip_prefix('+') {
             (1i64, rest.trim())
         } else {
-            (1i64, lowered.as_str())
+            (1i64, lowered)
         };
         let mut parts = s.split_whitespace();
         let first = parts.next()?;
@@ -488,14 +1051,14 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             .checked_mul(3_600_000_000_000)?
             .checked_add(m.checked_mul(60_000_000_000)?)?
             .checked_add(sec_i.checked_mul(1_000_000_000)?.checked_add(frac_ns)?)?;
-        return Some(PgInterval {
+        return Some(finish(PgInterval {
             months: 0,
             days: sign.checked_mul(days)?,
             ns: sign.checked_mul(ns)?,
-        });
+        }));
     }
     let bytes = lowered.as_bytes();
-    let mut out = PgInterval::ZERO;
+    let mut acc = IntervalAcc::default();
     let mut saw_any = false;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -561,16 +1124,20 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
                 .checked_mul(3_600_000_000_000)?
                 .checked_add(m.checked_mul(60_000_000_000)?)?
                 .checked_add(sec_i.checked_mul(1_000_000_000)?.checked_add(frac_ns)?)?;
-            out.ns = out.ns.checked_add(sign.checked_mul(ns)?)?;
+            acc.ns = acc.ns.checked_add(sign.checked_mul(ns)?)?;
             saw_any = true;
             continue;
         }
-        if !add_field(&mut out, sign, num_text, unit)? {
+        if !add_field(&mut acc, sign, num_text, unit)? {
             return None;
         }
         saw_any = true;
     }
-    saw_any.then_some(out)
+    if saw_any {
+        spill_interval(&acc).map(finish)
+    } else {
+        None
+    }
 }
 
 /// Split `SS[.fff]` into (whole seconds, fractional nanoseconds).
@@ -597,96 +1164,56 @@ fn parse_sec_frac(s: &str) -> Option<(i64, i64)> {
     Some((sec, ns))
 }
 
-/// Add one `sign * number unit` field into `out`. Returns
-/// `Ok(false)` for an unrecognized unit (caller refuses the whole
-/// literal), `Err` never happens today.
-fn add_field(out: &mut PgInterval, sign: i64, num_text: &str, unit: &str) -> Option<bool> {
+/// Add one `sign * number unit` field into `acc`. Calendar units
+/// may be fractional; their fractions spill in
+/// [`spill_interval`]. Returns `Some(false)` for an unrecognized
+/// unit and `None` on overflow (caller refuses the whole literal).
+fn add_field(acc: &mut IntervalAcc, sign: i64, num_text: &str, unit: &str) -> Option<bool> {
     const SEC: i64 = 1_000_000_000;
-    let integral = |t: &str| -> Option<i64> {
-        // Calendar fields must be whole numbers; a trailing `.0` is
-        // accepted (`1.0 days`).
-        let v: f64 = t.parse().ok()?;
-        if v == v.trunc() && v.is_finite() && v.abs() < 9.0e18 {
-            Some(v as i64)
-        } else {
-            None
-        }
-    };
-    let fractional_ns = |t: &str, unit_ns: i64| -> Option<i64> {
-        let v: f64 = t.parse().ok()?;
-        let x = v * unit_ns as f64;
+    let v: f64 = num_text.parse().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    let sv = sign as f64 * v;
+    let add_ns = |acc: &mut IntervalAcc, unit_ns: i64| -> Option<()> {
+        let x = sv * unit_ns as f64;
         if !x.is_finite() || x.abs() >= 9.0e18 {
-            None
-        } else {
-            Some(x.round() as i64)
+            return None;
         }
-    };
-    let add = |slot: &mut i64, v: i64| -> Option<()> {
-        *slot = slot.checked_add(sign.checked_mul(v)?)?;
+        acc.ns = acc.ns.checked_add(x.round() as i64)?;
         Some(())
     };
     match unit {
         "" => {
             // Bare number: seconds (PostgreSQL).
-            add(&mut out.ns, fractional_ns(num_text, SEC)?)?;
+            add_ns(acc, SEC)?;
         }
-        "y" | "yr" | "yrs" | "year" | "years" => {
-            add(&mut out.months, integral(num_text)?.checked_mul(12)?)?;
-        }
-        "mon" | "mons" | "month" | "months" => {
-            add(&mut out.months, integral(num_text)?)?;
-        }
-        "w" | "week" | "weeks" => {
-            add(&mut out.days, integral(num_text)?.checked_mul(7)?)?;
-        }
-        "d" | "day" | "days" => {
-            add(&mut out.days, integral(num_text)?)?;
-        }
-        "h" | "hr" | "hrs" | "hour" | "hours" => {
-            add(&mut out.ns, fractional_ns(num_text, 3_600 * SEC)?)?;
-        }
-        "m" | "min" | "mins" | "minute" | "minutes" => {
-            add(&mut out.ns, fractional_ns(num_text, 60 * SEC)?)?;
-        }
-        "s" | "sec" | "secs" | "second" | "seconds" => {
-            add(&mut out.ns, fractional_ns(num_text, SEC)?)?;
-        }
-        "ms" | "millisecond" | "milliseconds" => {
-            add(&mut out.ns, fractional_ns(num_text, 1_000_000)?)?;
-        }
-        "us" | "µs" | "microsecond" | "microseconds" => {
-            add(&mut out.ns, fractional_ns(num_text, 1_000)?)?;
-        }
+        "y" | "yr" | "yrs" | "year" | "years" => acc.months += sv * 12.0,
+        "decade" | "decades" => acc.months += sv * 120.0,
+        "century" | "centuries" => acc.months += sv * 1200.0,
+        "millennium" | "millennia" => acc.months += sv * 12000.0,
+        "mon" | "mons" | "month" | "months" => acc.months += sv,
+        "w" | "week" | "weeks" => acc.days += sv * 7.0,
+        "d" | "day" | "days" => acc.days += sv,
+        "h" | "hr" | "hrs" | "hour" | "hours" => add_ns(acc, 3_600 * SEC)?,
+        "m" | "min" | "mins" | "minute" | "minutes" => add_ns(acc, 60 * SEC)?,
+        "s" | "sec" | "secs" | "second" | "seconds" => add_ns(acc, SEC)?,
+        "ms" | "millisecond" | "milliseconds" => add_ns(acc, 1_000_000)?,
+        "us" | "µs" | "microsecond" | "microseconds" => add_ns(acc, 1_000)?,
         _ => return Some(false),
     }
     Some(true)
 }
 
 /// PostgreSQL `justify_days`: fold whole 30-day groups from the day
-/// field into the month field (sign-aware: PostgreSQL adjusts using
-/// the month field's sign for mixed-sign intervals; same-sign and
-/// zero-month intervals — the overwhelmingly common shapes — are
-/// exact here, and mixed signs follow PostgreSQL's rule that the
-/// adjustment takes the sign of `months`).
+/// field into the month field, truncating toward zero (PG:
+/// `justify_days('1 mon -45 days')` folds −45 d to −1 mon −15 d,
+/// which then cancels the month inside `justify_interval`).
 pub fn justify_days(iv: PgInterval) -> PgInterval {
     let adj = iv.days / 30;
-    let extra = if adj != 0 && iv.months != 0 && (adj < 0) != (iv.months < 0) {
-        // PostgreSQL: when days and months disagree in sign, the
-        // fold goes the other way so the remainder keeps the
-        // months' sign.
-        if iv.days > 0 && iv.months < 0 {
-            (iv.days + 29) / 30
-        } else if iv.days < 0 && iv.months > 0 {
-            -((-iv.days + 29) / 30)
-        } else {
-            adj
-        }
-    } else {
-        adj
-    };
     PgInterval {
-        months: iv.months.saturating_add(extra),
-        days: iv.days - extra * 30,
+        months: iv.months.saturating_add(adj),
+        days: iv.days - adj * 30,
         ns: iv.ns,
     }
 }
@@ -713,10 +1240,51 @@ pub fn justify_minutes(iv: PgInterval) -> PgInterval {
     iv
 }
 
-/// PostgreSQL `justify_interval`: justify_days, then justify_hours,
-/// then justify_minutes (in that order).
+/// PostgreSQL `justify_interval`: justify hours into days first,
+/// then days into months, then borrow across fields until months,
+/// days and time all share one sign (PG `interval_justify` sign
+/// adjustment): a month lends 30 days, a day lends 24 hours.
+/// Examples: `'1 mon -3 hours'` → `29 days 21:00:00`;
+/// `'3000 hours'` → `4 mons 5 days`; `'1 mon -45 days'` → `-15 days`.
 pub fn justify_interval(iv: PgInterval) -> PgInterval {
-    justify_minutes(justify_hours(justify_days(iv)))
+    let mut iv = justify_days(justify_hours(iv));
+    loop {
+        let mut changed = false;
+        while iv.months > 0 && iv.days < 0 {
+            iv.months -= 1;
+            iv.days += 30;
+            changed = true;
+        }
+        while iv.months < 0 && iv.days > 0 {
+            iv.months += 1;
+            iv.days -= 30;
+            changed = true;
+        }
+        while iv.days > 0 && iv.ns < 0 {
+            iv.days -= 1;
+            iv.ns += NS_PER_DAY;
+            changed = true;
+        }
+        while iv.days < 0 && iv.ns > 0 {
+            iv.days += 1;
+            iv.ns -= NS_PER_DAY;
+            changed = true;
+        }
+        while iv.months > 0 && iv.ns < 0 {
+            iv.months -= 1;
+            iv.days += 30;
+            changed = true;
+        }
+        while iv.months < 0 && iv.ns > 0 {
+            iv.months += 1;
+            iv.days -= 30;
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    iv
 }
 
 /// Add an interval to a wall time (plain `TIMESTAMP`/`DATE`
@@ -765,6 +1333,38 @@ pub fn format_offset(off_secs: i32) -> String {
     } else {
         format!("{sign}{h:02}")
     }
+}
+
+/// Fixed-offset zone name for `SET TIME ZONE INTERVAL '...'` (the
+/// PostgreSQL interval form): the interval must be a whole-second
+/// time/days value (no months) within ±16 h. Returns the canonical
+/// `±HH[:MM]` name, or `None` if `text` is not that form / is out of
+/// range. `text` may be the raw remainder (`INTERVAL '5 hours'`) or
+/// the already-unquoted literal.
+pub fn zone_name_from_interval_text(text: &str) -> Option<String> {
+    let t = text.trim().trim_end_matches(';').trim();
+    // Only the keyword form (`INTERVAL '5 hours'`) qualifies: a bare
+    // string such as `'5 hours'` is a zone *name* PostgreSQL rejects,
+    // and `+05` must not be re-read as a 5-second interval.
+    let t = if t.len() >= 8 && t[..8].eq_ignore_ascii_case("interval") {
+        let rest = t[8..].trim_start().strip_prefix('\'')?;
+        rest.strip_suffix('\'')?
+    } else {
+        return None;
+    };
+    let iv = parse_interval_full(t)?;
+    if iv.months != 0 {
+        return None;
+    }
+    let total_ns = iv.days.checked_mul(NS_PER_DAY)?.checked_add(iv.ns)?;
+    if total_ns % 1_000_000_000 != 0 {
+        return None;
+    }
+    let secs = total_ns / 1_000_000_000;
+    if !(-16 * 3600..16 * 3600).contains(&secs) {
+        return None;
+    }
+    Some(format_offset(secs as i32))
 }
 
 /// Render an interval the PostgreSQL way (`1 year 2 mons 3 days
@@ -938,7 +1538,16 @@ mod tests {
                 ns: 2 * 3_600_000_000_000
             })
         );
-        assert_eq!(parse_interval_full("1.5 days"), None);
+        // Fractional calendar units spill into days/time (PG, #11):
+        // 1.5 days = 1 day + 12 hours.
+        assert_eq!(
+            parse_interval_full("1.5 days"),
+            Some(PgInterval {
+                months: 0,
+                days: 1,
+                ns: 43_200_000_000_000
+            })
+        );
         // Jan 31 + 1 month clamps to Feb 28 (2023, non-leap).
         let jan31 = parse_timestamp_ns("2023-01-31 10:00:00").expect("ts");
         let out = add_interval_to_wall(
@@ -1018,6 +1627,16 @@ mod tests {
                 before_s.parse().expect("before secs"),
                 after_s.parse().expect("after secs"),
             );
+            // PostgreSQL resolves timezone *abbreviations* as fixed
+            // offsets before IANA names (defect #15), so the IANA
+            // zones CET/EET/MET/WET — whose Python-`zoneinfo` vectors
+            // carry DST — intentionally do not describe what
+            // `parse_zone` returns for those names. Their fixed-offset
+            // behaviour is covered by the abbreviations tests instead.
+            if matches!(name, "CET" | "EET" | "MET" | "WET") {
+                checked += 1;
+                continue;
+            }
             let zone = match &cached {
                 Some((n, z)) if n == name => *z,
                 _ => {
@@ -1079,5 +1698,13 @@ mod tests {
         assert!(parse_zone("No/Such_Zone").is_err());
         assert_eq!(parse_zone("+05:30").expect("off"), Zone::Fixed(19_800));
         assert_eq!(parse_zone("-0500").expect("off"), Zone::Fixed(-18_000));
+        // Abbreviations are fixed offsets with precedence over the
+        // IANA zones of the same name (PG, defect #15); `Factory` is
+        // fixed zero, and surrounding whitespace is refused (#21).
+        assert_eq!(parse_zone("CET").expect("cet"), Zone::Fixed(3600));
+        assert_eq!(parse_zone("EDT").expect("edt"), Zone::Fixed(-14_400));
+        assert_eq!(parse_zone("Factory").expect("factory"), Zone::Fixed(0));
+        assert!(parse_zone(" America/New_York").is_err());
+        assert!(parse_zone("America/New_York ").is_err());
     }
 }

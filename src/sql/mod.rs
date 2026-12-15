@@ -1074,6 +1074,9 @@ impl Engine {
             let name = value.trim().trim_matches(|c| c == '\'' || c == '"');
             if name.eq_ignore_ascii_case("default") {
                 tz::set_current_zone("UTC")?;
+            } else if let Some(offset_name) = tz::zone_name_from_interval_text(value) {
+                // `SET TIME ZONE INTERVAL '5 hours'` (PostgreSQL form).
+                tz::set_current_zone(&offset_name)?;
             } else {
                 tz::set_current_zone(name)?;
             }
