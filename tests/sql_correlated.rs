@@ -471,7 +471,10 @@ fn lateral_aggregate_empty_group_keeps_outer_row() {
     assert_eq!(rows[0][1], Value::Long(2));
     assert_eq!(rows[0][2], Value::Long(2));
     assert_eq!(fval(&rows[0][3]), Some(20.0));
-    assert!(!matches!(rows[0][4], Value::Null), "sum over a non-empty group");
+    assert!(
+        !matches!(rows[0][4], Value::Null),
+        "sum over a non-empty group"
+    );
     assert_eq!(id_of(&rows[1][0]), 2);
     assert_eq!(rows[1][1], Value::Long(0), "count(*) on empty group");
     assert_eq!(rows[1][2], Value::Long(0), "count(v) on empty group");

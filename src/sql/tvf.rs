@@ -3411,7 +3411,10 @@ fn plan_lateral_derived(
         // the derived table (D1).
         let mut empty_expr = e2.clone();
         if zero_counts_in(&mut empty_expr) {
-            if let sast::SelectItem::ExprWithAlias { alias: out_alias, .. } = item {
+            if let sast::SelectItem::ExprWithAlias {
+                alias: out_alias, ..
+            } = item
+            {
                 count_fixes.push((out_alias.value.clone(), empty_expr));
             }
         }
