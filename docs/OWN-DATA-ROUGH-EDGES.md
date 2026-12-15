@@ -3,7 +3,9 @@
 Ordered by how badly a new user would be hurt. All observations are from
 real runs of the built `esuyo-server` on 2026-12-15 with psycopg 3.3.10;
 no server source code was changed. "Mitigation" is what
-`scripts/load_csv.py` does about it.
+`scripts/load_csv.py` does about it. Items #14–#16 were found while verifying
+the 10M-row example in `examples/` on the same tree; they are product bugs,
+not loader mitigations.
 
 ## 1. `COPY ... WITH (FORMAT csv, NULL 'x')` silently changes the delimiter to TAB
 
@@ -136,6 +138,63 @@ compare results to a spreadsheet.
   open unless stdin/stdout/stderr are all redirected; use
   `nohup ... > log 2>&1 < /dev/null &`.
 
+## 14. `LATEST ON` returns NULL for projected NUMERIC columns
+
+Minimal repro (verified on 2026-12-15 with `scripts/load_csv.py` output and a
+manually created table):
+
+```sql
+CREATE TABLE p (ts TIMESTAMP, sym SYMBOL, px NUMERIC, qty BIGINT);
+INSERT INTO p VALUES ('2026-12-11 09:30:00','AAPL',100.0,10),
+                     ('2026-12-11 10:00:00','AAPL',110.0,20);
+SELECT sym, ts, px, qty FROM p LATEST ON ts PARTITION BY sym;
+-- -> ('AAPL', 2026-12-11 10:00:00, NULL, 20)   <-- px should be 110
+SELECT sym, ts, px, qty FROM p ORDER BY ts DESC LIMIT 1;
+-- -> ('AAPL', 2026-12-11 10:00:00, 110, 20)    <-- data is present
+```
+
+The same query with `px DOUBLE` returns the correct price. This hits the
+default CSV loader directly because it infers decimal prices as unconstrained
+`NUMERIC`, so the recommended "last trade by symbol" query silently loses the
+price. **Mitigation:** declare tick prices as `DOUBLE` (`--ddl` or
+`examples/load_ticks.py`), or re-query the winning `(sym, ts)` rows.
+
+## 15. `PRIMARY KEY` + `CLUSTER BY` on one table hangs on INSERT and wedges the server
+
+Minimal repro (clean data directory, release build):
+
+```sql
+CREATE TABLE kc (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG,
+                 PRIMARY KEY (sym, ts)) CLUSTER BY (sym);
+INSERT INTO kc VALUES ('2026-01-05 09:30:00','AAPL',100.0,10);
+-- client hangs; no response after 12 s
+```
+
+`CREATE TABLE` succeeds, the first `INSERT` never returns, and subsequent DDL
+(including `CREATE TABLE` on unrelated tables) also hangs until the server is
+restarted. Killing the client does not release the lock. A keyed table
+**without** `CLUSTER BY` accepts `INSERT ... ON CONFLICT (sym, ts) DO UPDATE`
+normally; a `CLUSTER BY` table **without** a key accepts `INSERT`, `SEAL` and
+`COMPRESS` normally. **Mitigation:** choose one of the two layouts; restart the
+server to clear the stuck state.
+
+## 16. `FILL` bucket range interacts oddly with `WHERE`
+
+On the 10-day generated dataset, this query returned 3,376 rows (422 buckets
+per symbol) although the `WHERE` selects roughly five days and a 15-minute
+bucket grid would suggest far fewer:
+
+```sql
+SELECT ts, sym, avg(px), count(*)
+FROM trades WHERE ts < '2026-01-10' SAMPLE BY 15m FILL(NULL)
+ORDER BY ts, sym;
+```
+
+README states FILL generates buckets between a key's first and last observed
+bucket; the interaction with a filter is not documented and may use a wider
+range than the filtered rows. Treat FILL row counts as data-dependent and
+verify them rather than assuming the filter bounds the buckets.
+
 ## What worked cleanly
 
 Unsorted timestamps load correctly into daily partitions; BOM (`utf-8-sig`),
@@ -143,4 +202,6 @@ CRLF, quoted commas, doubled quotes and `HEADER true` all work; the
 explicit-column-list COPY form is reliable; COPY is genuinely atomic (a bad
 row left zero rows in `SELECT count(*)`); backup/restore verify sizes and
 CRC32C; and the ten query shapes (VWAP, SAMPLE BY including FILL, LATEST ON,
-ASOF JOIN, WINDOW JOIN) all ran as documented.
+ASOF JOIN, WINDOW JOIN) all ran — with the `LATEST ON` projection caveat in
+#14. The 10M-row example also confirmed `SEAL`/`COMPRESS` on a plain
+`CLUSTER BY` table and targeted keyed upserts.

@@ -24103,6 +24103,29 @@ enum TaskOutput {
     Typed(TypedChunk),
 }
 
+/// Approximate retained bytes of one value buffered by a collecting
+/// aggregate. `median` and the ordered-set percentiles keep one `Value`
+/// per non-NULL input row (rather than a fixed-size accumulator), so a
+/// single-group query over a large table must charge that collection to
+/// the statement's memory budget — otherwise it ignores
+/// `esuyo_query_memory_limit` and can exhaust the server (review F1).
+/// 48 bytes is conservative: `Value` is at most 32 bytes inline and
+/// `Vec` growth/heap overhead is not otherwise counted.
+const COLLECTED_VALUE_BYTES: u64 = 48;
+
+/// Retained bytes buffered by a collecting aggregate state. Only the
+/// value-buffering aggregates are counted here; fixed-size accumulators
+/// (sum/avg/count/welford) are already covered by the per-group charge.
+fn collected_state_bytes(state: &AggState) -> u64 {
+    match &state.kind {
+        AggKind::Median(vals) => (vals.len() as u64).saturating_mul(COLLECTED_VALUE_BYTES),
+        AggKind::Financial(super::financial::FinAggState::Percentile { values, .. }) => {
+            (values.len() as u64).saturating_mul(COLLECTED_VALUE_BYTES)
+        }
+        _ => 0,
+    }
+}
+
 /// Rough retained bytes of one column, for the memory guard. Fixed
 /// per-cell costs are used for text (no per-row string scan) — the
 /// guard is deliberately conservative, not an allocator trace.
@@ -24144,7 +24167,17 @@ impl TaskOutput {
             TaskOutput::Direct(c) => (c.keys.len() as u64)
                 .saturating_mul(16)
                 .saturating_add(c.cols.iter().map(estimated_column_bytes).sum()),
-            TaskOutput::Agg(c) => (c.groups.len() as u64).saturating_mul(512),
+            // A group is not a fixed 512 bytes when one of its
+            // aggregates collects every input value (median,
+            // percentile_*). Charge those buffers too, otherwise a
+            // one-group median over 20M rows bypasses the budget.
+            TaskOutput::Agg(c) => {
+                c.groups
+                    .values()
+                    .fold((c.groups.len() as u64).saturating_mul(512), |acc, g| {
+                        acc.saturating_add(g.states.iter().map(collected_state_bytes).sum::<u64>())
+                    })
+            }
             // A typed group carries key values plus one accumulator per
             // aggregate. Calibrated against the baseline measurements:
             // 256 per meta and per accumulator keeps a 1M-group result
@@ -24397,6 +24430,13 @@ struct OsCollector {
     gi: Vec<Vec<i64>>,
     present: Vec<bool>,
     order: Vec<u32>,
+    /// Number of values collected so far, and how many of those have
+    /// been charged to the statement budget. The direct order-statistic
+    /// path buffers one raw scalar per input row, so without these
+    /// charges a single-group median over a large table bypasses
+    /// `esuyo_query_memory_limit` (review F1).
+    collected: u64,
+    charged: u64,
 }
 
 impl OsCollector {
@@ -24409,6 +24449,8 @@ impl OsCollector {
             gi: Vec::new(),
             present: Vec::new(),
             order: Vec::new(),
+            collected: 0,
+            charged: 0,
         };
         if grouped {
             c.present = vec![false; nslots];
@@ -24427,7 +24469,20 @@ impl OsCollector {
         }
     }
 
+    /// Charge any values collected since the last call to the current
+    /// statement's budget. Called at chunk boundaries while scanning so
+    /// an oversized collection is rejected before it can grow unbounded.
+    fn charge_budget(&mut self) -> Result<()> {
+        let new = self.collected.saturating_sub(self.charged);
+        if new > 0 {
+            crate::sql::mem_budget::charge(new.saturating_mul(COLLECTED_VALUE_BYTES))?;
+            self.charged = self.collected;
+        }
+        Ok(())
+    }
+
     fn emit(&mut self, slot: Option<u32>, v: OsVal) {
+        self.collected += 1;
         match v {
             OsVal::F(x) => {
                 if self.grouped {
@@ -24721,6 +24776,7 @@ fn try_order_stats_direct<'a>(
                 for (n, &p) in positions.iter().enumerate() {
                     if n & (CHUNK_ROWS - 1) == 0 && n > 0 {
                         stats.check_cancel()?;
+                        col.charge_budget()?;
                     }
                     let pos = p as usize;
                     if deleted.is_some_and(|d| d.is_deleted(pos)) {
@@ -24756,6 +24812,7 @@ fn try_order_stats_direct<'a>(
                     let mut start = range.start;
                     while start < range.end {
                         stats.check_cancel()?;
+                        col.charge_budget()?;
                         let end = (start + CHUNK_ROWS).min(range.end);
                         let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
                         let arg_slice: ColumnSlice<'_> =
@@ -24806,6 +24863,8 @@ fn try_order_stats_direct<'a>(
             }
         }
     }
+    // Charge any tail values since the last chunk boundary.
+    col.charge_budget()?;
     let mut entries: Vec<Entry> = Vec::new();
     if grouped {
         for slot in std::mem::take(&mut col.order) {
@@ -26814,6 +26873,11 @@ enum WVal {
     B(bool),
     S(u32),
     T(i64),
+    /// Exact decimal result `(coefficient, display scale)` for numeric
+    /// window sums/averages over integer inputs. `Decimal` is not
+    /// `Copy`, so its two `i128`/`i16` parts ride in a `Copy` scalar
+    /// through the typed window kernels; the numeric sink rebuilds it.
+    D(i128, i16),
 }
 
 fn win_set(out: &mut RelCol, row: usize, v: WVal) {
@@ -26869,6 +26933,7 @@ fn win_set(out: &mut RelCol, row: usize, v: WVal) {
                 *slot = match v {
                     WVal::I(x) => Some(Decimal::from_i64(x)),
                     WVal::F(x) => Some(Decimal::from_f64(x)),
+                    WVal::D(m, s) => Some(Decimal::from_coeff16(m, i32::from(s))),
                     _ => None,
                 };
             }
@@ -27531,20 +27596,17 @@ fn compute_window_column_fast(
         None => None,
         Some(d) => Some(WinCol::from_rel(rel, win_plain_column(d)?)?),
     };
-    // Numeric-result windows (sum/avg over bigint arguments, task
-    // N3 §11.4) run the typed kernels only for the shapes whose
-    // generic arithmetic they reproduce exactly: `sum` over an
-    // integer argument uses the same checked-i128 prefix sums with
-    // i64-clamped finals as the generic Value kernel (whose clamped
-    // `Long` values convert to `Numeric` in `relcol_from_values`
-    // exactly as `win_set`'s Numeric arm converts the clamped
-    // `WVal::I`), and `avg` over an integer argument uses the same
-    // f64 prefix-sum/count finals (converted via
-    // `Decimal::from_f64` on both paths). Everything else with a
-    // numeric result — numeric arguments (already declined via
-    // `WinCol::from_rel`), float/timestamp arguments, and the
-    // financial `Moving` functions — keeps declining to the generic
-    // path, which finalizes those with exact `Decimal` arithmetic.
+    // Numeric-result windows (`sum(bigint)` / `avg(integer)`) run the
+    // typed kernels for plain integer arguments and finalize them to
+    // exact numerics: `sum` widens its accumulator to i128 and emits
+    // `Decimal::from_i128` (matching scalar `sum(bigint)`, never
+    // i64-clamped), and `avg` divides the exact i128 sum by the count
+    // with `Decimal::div` (matching scalar `avg(integer)`: scale 16,
+    // e.g. 1.5000000000000000). `WVal::D` carries the exact coefficient
+    // through the typed kernels, keeping them fast. Everything else
+    // with a numeric result — numeric arguments (declined via
+    // `WinCol::from_rel`), float/timestamp arguments, and the financial
+    // `Moving` functions — keeps declining to the generic path.
     if matches!(def.ty, SqlType::Numeric(_))
         && !matches!(
             (&def.func, &arg_col),
@@ -28223,6 +28285,7 @@ fn compute_window_column_fast(
                         *slot = match v {
                             WVal::I(x) => Some(Decimal::from_i64(x)),
                             WVal::F(x) => Some(Decimal::from_f64(x)),
+                            WVal::D(m, s) => Some(Decimal::from_coeff16(m, i32::from(s))),
                             _ => None,
                         };
                     },
@@ -28723,11 +28786,20 @@ fn compute_window_column_fast(
                         let v = match frame_range(pos) {
                             Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
                                 let s = pref[r + 1] - pref[l];
-                                WVal::I(i64::try_from(s).unwrap_or(if s > 0 {
-                                    i64::MAX
+                                if matches!(def.ty, SqlType::Numeric(_)) {
+                                    // sum(bigint) → exact numeric: the
+                                    // i128 prefix is the PostgreSQL result,
+                                    // never clamped to i64 (review item 3).
+                                    WVal::D(s, 0)
                                 } else {
-                                    i64::MIN
-                                }))
+                                    // sum(int)/sum(short) → bigint; the
+                                    // accumulator already fits in i64.
+                                    WVal::I(i64::try_from(s).unwrap_or(if s > 0 {
+                                        i64::MAX
+                                    } else {
+                                        i64::MIN
+                                    }))
+                                }
                             }
                             _ => WVal::Null,
                         };
@@ -28738,35 +28810,77 @@ fn compute_window_column_fast(
                     let Some(arg) = &arg_col else {
                         return None;
                     };
-                    let mut pref = vec![CompensatedSum::default(); m + 1];
-                    let mut cnt = vec![0u64; m + 1];
-                    for (i, &row) in sorted.iter().enumerate() {
-                        if cancelled_at(i) {
-                            return None;
-                        }
-                        let (v, c) = arg.num_f64(row as usize);
-                        pref[i + 1] = pref[i];
-                        cnt[i + 1] = cnt[i] + c;
-                        if c > 0 {
-                            pref[i + 1].push(v);
-                        }
-                    }
-                    for pos in 0..m {
-                        if cancelled_at(pos) {
-                            return None;
-                        }
-                        let v = match frame_range(pos) {
-                            Some((l, r)) => {
-                                let c = cnt[r + 1] - cnt[l];
-                                if c > 0 {
-                                    WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64)
-                                } else {
-                                    WVal::Null
-                                }
+                    if matches!(def.ty, SqlType::Numeric(_)) {
+                        // avg(integer) → exact numeric, matching the
+                        // scalar AVG kernel: i128 prefix sums divided
+                        // with Decimal::div (scale 16). `WVal::D` keeps
+                        // the typed kernel fast; a coefficient too wide
+                        // for i128 declines to the generic path.
+                        let mut pref = vec![0i128; m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for (i, &row) in sorted.iter().enumerate() {
+                            if cancelled_at(i) {
+                                return None;
                             }
-                            None => WVal::Null,
-                        };
-                        emit(pos, v);
+                            let (v, c) = arg.num_i128(row as usize);
+                            pref[i + 1] = pref[i] + v;
+                            cnt[i + 1] = cnt[i] + c;
+                        }
+                        for pos in 0..m {
+                            if cancelled_at(pos) {
+                                return None;
+                            }
+                            let v = match frame_range(pos) {
+                                Some((l, r)) => {
+                                    let c = cnt[r + 1] - cnt[l];
+                                    if c > 0 {
+                                        let d = Decimal::from_i128(pref[r + 1] - pref[l])
+                                            .div(&Decimal::from_u64(c))
+                                            .ok()?;
+                                        WVal::D(d.coeff_i128()?, d.scale() as i16)
+                                    } else {
+                                        WVal::Null
+                                    }
+                                }
+                                None => WVal::Null,
+                            };
+                            emit(pos, v);
+                        }
+                    } else {
+                        // avg(float) / avg(int) with a float result keep
+                        // the compensated f64 prefix path unchanged.
+                        let mut pref = vec![CompensatedSum::default(); m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for (i, &row) in sorted.iter().enumerate() {
+                            if cancelled_at(i) {
+                                return None;
+                            }
+                            let (v, c) = arg.num_f64(row as usize);
+                            pref[i + 1] = pref[i];
+                            cnt[i + 1] = cnt[i] + c;
+                            if c > 0 {
+                                pref[i + 1].push(v);
+                            }
+                        }
+                        for pos in 0..m {
+                            if cancelled_at(pos) {
+                                return None;
+                            }
+                            let v = match frame_range(pos) {
+                                Some((l, r)) => {
+                                    let c = cnt[r + 1] - cnt[l];
+                                    if c > 0 {
+                                        WVal::F(
+                                            CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64,
+                                        )
+                                    } else {
+                                        WVal::Null
+                                    }
+                                }
+                                None => WVal::Null,
+                            };
+                            emit(pos, v);
+                        }
                     }
                 }
                 AggFunc::Min | AggFunc::Max => {
@@ -29666,10 +29780,10 @@ fn compute_window_columns_generic(
                         }
                     }
                     AggFunc::Sum => {
-                        // Numeric-argument windows only: `def.ty` is
-                        // also Numeric for `sum(bigint)`, whose legacy
-                        // window path (and text rendering) is pinned by
-                        // `tests/q11_window.rs` and must not change here.
+                        // Exact-decimal numeric-argument windows; the
+                        // integer-argument branch below widens to i128
+                        // and finalizes to numeric for `sum(bigint)`
+                        // (matching scalar SUM, never i64-clamped).
                         if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
                             || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_)))
                         {
@@ -29698,11 +29812,15 @@ fn compute_window_columns_generic(
                                 result[row] = match frame_range(pos) {
                                     Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
                                         let s = pref[r + 1] - pref[l];
-                                        Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
-                                            i64::MAX
+                                        if matches!(def.ty, SqlType::Numeric(_)) {
+                                            Value::Numeric(Decimal::from_i128(s))
                                         } else {
-                                            i64::MIN
-                                        }))
+                                            Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
+                                                i64::MAX
+                                            } else {
+                                                i64::MIN
+                                            }))
+                                        }
                                     }
                                     _ => Value::Null,
                                 };
@@ -29718,6 +29836,43 @@ fn compute_window_columns_generic(
                         let frames: Vec<Option<(usize, usize)>> =
                             (0..m).map(&frame_range).collect();
                         window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, true)?;
+                    }
+                    AggFunc::Avg if matches!(def.ty, SqlType::Numeric(_)) => {
+                        // avg(integer) → exact numeric, matching scalar
+                        // AVG (Decimal division, scale 16).
+                        let mut pref = vec![0i128; m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for (i, &row) in sorted.iter().enumerate() {
+                            if i & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            let (v, c) = match &arg_vals[row] {
+                                Value::Long(x) => (i128::from(*x), 1u64),
+                                Value::Float(f) => (*f as i128, 1u64),
+                                _ => (0i128, 0u64),
+                            };
+                            pref[i + 1] = pref[i] + v;
+                            cnt[i + 1] = cnt[i] + c;
+                        }
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = match frame_range(pos) {
+                                Some((l, r)) => {
+                                    let c = cnt[r + 1] - cnt[l];
+                                    if c > 0 {
+                                        Value::Numeric(
+                                            Decimal::from_i128(pref[r + 1] - pref[l])
+                                                .div(&Decimal::from_u64(c))?,
+                                        )
+                                    } else {
+                                        Value::Null
+                                    }
+                                }
+                                None => Value::Null,
+                            };
+                        }
                     }
                     AggFunc::Avg => {
                         let mut pref = vec![CompensatedSum::default(); m + 1];
@@ -34679,6 +34834,7 @@ fn rewrite_source(
             output,
             tolerance_ns,
             strict,
+            allow_following_asof,
             window,
         } => SourcePlan::Join {
             left: Box::new(rewrite_source(engine, left, dict, now_ns, stats)?),
@@ -34692,6 +34848,7 @@ fn rewrite_source(
             output: output.clone(),
             tolerance_ns: *tolerance_ns,
             strict: *strict,
+            allow_following_asof: *allow_following_asof,
             window: match window {
                 Some(w) => Some(WindowJoinPlan {
                     lo_offset_ns: w.lo_offset_ns,
@@ -35992,6 +36149,7 @@ fn execute_source(
             output,
             tolerance_ns,
             strict,
+            allow_following_asof,
             window: _,
         } => {
             if *join_type == JoinType::Window {
@@ -36010,6 +36168,7 @@ fn execute_source(
                     on.as_ref(),
                     *tolerance_ns,
                     *strict,
+                    *allow_following_asof,
                     needed,
                     preds,
                     dict,
@@ -38155,8 +38314,13 @@ struct AsofDecomp {
     left_time: Expr,
     /// Right time expression.
     right_time: Expr,
-    /// The time comparison was strict (`right < left`).
+    /// The time comparison was strict (`right < left` preceding, or
+    /// `right > left` following).
     strict_op: bool,
+    /// Following lookup (`right_ts >= left_ts`, earliest row at or
+    /// after) instead of the default preceding (`right_ts <=
+    /// left_ts`, latest row at or before).
+    following: bool,
     /// Remaining conjuncts (must hold for a candidate right row).
     residuals: Vec<Expr>,
 }
@@ -38166,9 +38330,10 @@ fn decompose_asof(
     lwidth: usize,
     left_out: &[CombinedColumn],
     right_out: &[CombinedColumn],
+    allow_following: bool,
 ) -> Result<AsofDecomp> {
     let mut keys: Vec<(Expr, Expr)> = Vec::new();
-    let mut time: Option<(Expr, Expr, bool)> = None;
+    let mut time: Option<(Expr, Expr, bool, bool)> = None;
     let mut residuals: Vec<Expr> = Vec::new();
     let side_of = |e: &Expr| -> (bool, bool) {
         // (references only left columns, references only right columns)
@@ -38203,25 +38368,50 @@ fn decompose_asof(
                             }
                         }
                         BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                            // `(strict, left_is_a, following)`: every
+                            // side-separated comparison is either a
+                            // preceding lookup (`right_ts <= left_ts`,
+                            // latest at/before) or a following one
+                            // (`right_ts >= left_ts`, earliest at/after).
                             let candidate = if has_a && has_b && l_only_a && r_only_b {
-                                // left <op> right: need right <= left.
+                                // left <op> right.
                                 match op {
-                                    BinaryOp::Gt => Some((true, true)),
-                                    BinaryOp::GtEq => Some((false, true)),
+                                    BinaryOp::Gt => Some((true, true, false)),
+                                    BinaryOp::GtEq => Some((false, true, false)),
+                                    BinaryOp::Lt => Some((true, true, true)),
+                                    BinaryOp::LtEq => Some((false, true, true)),
                                     _ => None,
                                 }
                             } else if has_a && has_b && r_only_a && l_only_b {
-                                // right <op> left: need right <= left.
+                                // right <op> left.
                                 match op {
-                                    BinaryOp::Lt => Some((true, false)),
-                                    BinaryOp::LtEq => Some((false, false)),
+                                    BinaryOp::Lt => Some((true, false, false)),
+                                    BinaryOp::LtEq => Some((false, false, false)),
+                                    BinaryOp::Gt => Some((true, false, true)),
+                                    BinaryOp::GtEq => Some((false, false, true)),
                                     _ => None,
                                 }
                             } else {
                                 None
                             };
+                            // Following comparisons are only
+                            // decomposed for synthesized (decorrelated)
+                            // ASOF joins; hand-written ones keep the
+                            // pre-existing refusal.
+                            if let Some((_, _, true)) = candidate {
+                                if !allow_following {
+                                    return Err(Error::Unsupported(
+                                        "ASOF JOIN time comparison must be \
+                                         preceding (right timestamp <= left \
+                                         timestamp); a following comparison \
+                                         is only supported for decorrelated \
+                                         subqueries"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
                             match candidate {
-                                Some((strict, left_is_a)) => {
+                                Some((strict, left_is_a, following)) => {
                                     if time.is_some() {
                                         return Err(Error::Unsupported(
                                             "ASOF JOIN with multiple time comparisons is not supported"
@@ -38233,17 +38423,9 @@ fn decompose_asof(
                                     } else {
                                         ((**right).clone(), (**left).clone())
                                     };
-                                    time = Some((le, re, strict));
+                                    time = Some((le, re, strict, following));
                                 }
                                 None => {
-                                    if (has_a && has_b && l_only_a && r_only_b)
-                                        || (has_a && has_b && r_only_a && l_only_b)
-                                    {
-                                        return Err(Error::Unsupported(
-                                            "ASOF JOIN time comparison must be of the form right_ts <= left_ts (e.g. t.ts >= q.ts)"
-                                                .to_string(),
-                                        ));
-                                    }
                                     residuals.push(conj.clone());
                                 }
                             }
@@ -38269,11 +38451,12 @@ fn decompose_asof(
                 ))
             })
     };
-    let (left_time, right_time, strict_op) = match time {
-        Some((l, r, s)) => (l, r, s),
+    let (left_time, right_time, strict_op, following) = match time {
+        Some((l, r, s, f)) => (l, r, s, f),
         None => (
             designated(left_out, 0, "left")?,
             designated(right_out, lwidth, "right")?,
+            false,
             false,
         ),
     };
@@ -38296,6 +38479,7 @@ fn decompose_asof(
         left_time,
         right_time,
         strict_op,
+        following,
         residuals,
     })
 }
@@ -38308,6 +38492,7 @@ fn execute_asof_join(
     on: Option<&Expr>,
     tolerance_ns: Option<i64>,
     strict: bool,
+    allow_following: bool,
     needed: &std::collections::HashSet<usize>,
     preds: &[Expr],
     dict: &Arc<SymSnapshot>,
@@ -38319,7 +38504,7 @@ fn execute_asof_join(
     let right_out = source_output_columns(engine, right)?;
     let lwidth = left_out.len();
     let rwidth = right_out.len();
-    let decomp = decompose_asof(on, lwidth, &left_out, &right_out)?;
+    let decomp = decompose_asof(on, lwidth, &left_out, &right_out, allow_following)?;
     let effective_strict = strict || decomp.strict_op;
 
     // Needed positions per side (+ key/time/residual columns).
@@ -38369,8 +38554,9 @@ fn execute_asof_join(
 
     // Direct on-disk/in-memory path: binary search the right side's
     // grouped index (or whole sorted partition) without materialising
-    // the right table.
-    if decomp.residuals.is_empty() {
+    // the right table. (Following lookups always take the
+    // materialised path below.)
+    if decomp.residuals.is_empty() && !decomp.following {
         if let SourcePlan::Table { name, .. } = right {
             if let Some(result) = try_asof_direct(
                 engine,
@@ -38558,6 +38744,31 @@ fn execute_asof_join(
             };
             if !times.is_empty() {
                 examined += u64::from((times.len() as u64).ilog2()) + 1;
+            }
+            if decomp.following {
+                // Earliest right row at/after the left time (strict:
+                // strictly after), walking forward past residuals.
+                let lb = if effective_strict {
+                    times.partition_point(|&t| t <= lt)
+                } else {
+                    times.partition_point(|&t| t < lt)
+                };
+                let mut cand = lb;
+                while cand < times.len() {
+                    examined += 1;
+                    let t = times[cand];
+                    if let Some(tol) = tolerance_ns {
+                        if t - lt > tol {
+                            return Ok((None, examined));
+                        }
+                    }
+                    let rj = rows[cand];
+                    if check_residuals(i, rj)? {
+                        return Ok((Some(rj), examined));
+                    }
+                    cand += 1;
+                }
+                return Ok((None, examined));
             }
             let ub = if effective_strict {
                 times.partition_point(|&t| t < lt)
@@ -43254,6 +43465,7 @@ fn try_execute_asof_streaming_agg(
         output,
         tolerance_ns,
         strict,
+        allow_following_asof: _,
         window: _,
     } = source.as_ref()
     else {
@@ -43279,11 +43491,11 @@ fn try_execute_asof_streaming_agg(
     if output.len() != lwidth + rwidth || plan.columns.len() != lwidth + rwidth {
         return None;
     }
-    let decomp = match decompose_asof(on.as_ref(), lwidth, &left_out, &right_out) {
+    let decomp = match decompose_asof(on.as_ref(), lwidth, &left_out, &right_out, false) {
         Ok(d) => d,
         Err(_) => return None,
     };
-    if !decomp.residuals.is_empty() {
+    if !decomp.residuals.is_empty() || decomp.following {
         return None;
     }
     let effective_strict = *strict || decomp.strict_op;

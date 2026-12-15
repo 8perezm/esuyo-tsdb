@@ -624,15 +624,15 @@ fn count_distinct_tuple_matches_model_and_hand_cases() {
 fn refused_correlated_shapes_stay_errors() {
     let e = Engine::in_memory();
     setup_model(&e);
-    // Non-aggregate correlated scalar subquery: PostgreSQL would raise
-    // a cardinality error on multiple rows; a join cannot reproduce
-    // that, so it stays refused.
+    // Non-aggregate correlated scalar subquery: PostgreSQL raises a
+    // cardinality error (21000) on multiple rows; decorrelation
+    // reproduces it exactly (see `plan_scalar_cardinality`).
     let err = e
         .execute("SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym) FROM trades t")
-        .expect_err("non-aggregate correlated scalar must be refused");
+        .expect_err("non-aggregate correlated scalar must raise cardinality error");
     assert!(
-        matches!(err, Error::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
+        matches!(&err, Error::TypeError(m) if m.contains("more than one row returned by a subquery")),
+        "expected cardinality TypeError, got {err:?}"
     );
     // Correlated = ANY in the projection is supported (exact
     // three-valued membership via per-key joins); covered by

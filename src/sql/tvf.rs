@@ -59,9 +59,10 @@
 //!   derived table groups by the equality keys, so there is exactly
 //!   one row per key. A bare `count(...)` projection is coalesced to
 //!   `0` when no group matches (PostgreSQL's empty-set aggregate).
-//!   Non-aggregate scalar subqueries are *not* rewritten: PostgreSQL
-//!   raises a cardinality error on multiple rows, which a join cannot
-//!   reproduce.
+//!   Non-aggregate scalar subqueries without `LIMIT` are rewritten
+//!   with a per-key `count(*)` guard (see `plan_scalar_cardinality`):
+//!   zero rows -> NULL, one row -> its value, more -> PostgreSQL's
+//!   cardinality error (21000) raised by a `CASE` arm.
 //! * `x [NOT] IN (SELECT ...)` and the equivalent `= ANY` /
 //!   `<> ALL` forms in a top-level `WHERE` conjunct: `IN` becomes an
 //!   existence join whose `ON` also equates the value column (at most
@@ -74,6 +75,38 @@
 //!   becomes an exactly-equivalent `CASE` (see `any_all_case`).
 //!   `= ANY` / `<> ALL` in general positions are refused when
 //!   correlated (min/max summaries cannot decide equality membership).
+//! * Non-aggregate scalar subqueries with `LIMIT 1` (any offset): a
+//!   `row_number()` window partitioned by the correlation keys
+//!   (hash-join decorrelation). The as-of shapes become genuine ASOF
+//!   joins against a derived table (see `plan_scalar_limit1`):
+//!   preceding `q.ts <= t.ts ORDER BY q.ts DESC LIMIT 1` and following
+//!   (reverse as-of) `q.ts >= t.ts ORDER BY q.ts ASC LIMIT 1`.
+//!   `LIMIT n > 1` is *not* a first-row lookup: as in PostgreSQL a
+//!   scalar subquery returning more than one row raises `21000`, so
+//!   it is handled by the cardinality planner (`plan_scalar_cardinality`)
+//!   with or without an ORDER BY (see D3 in `docs/review-correlated.md`).
+//! * `EXISTS` accepts a *single* mixed comparison conjunct
+//!   (`q.bid > t.px`, `q.bid <> t.px`): the inner side is aggregated
+//!   extremally per key and the comparison moves to the join `ON`.
+//!   Two or more non-equality mixed conjuncts cannot be decided from
+//!   independent per-column extrema (different inner rows could satisfy
+//!   each one), so they are refused with `0A000` rather than answering
+//!   wrongly (see D2 in `docs/review-correlated.md`).
+//! * Correlated subqueries in `HAVING`, `ORDER BY` and inner
+//!   `JOIN ... ON` decorrelate like the SELECT-list/WHERE positions
+//!   (grouped outer selects require the correlation keys in
+//!   `GROUP BY`). For a `JOIN ON`, the decorrelated conjunct moves
+//!   to `WHERE` (exact for inner joins; outer-join ON conditions
+//!   keep their refusal).
+//! * `LATERAL` derived tables referencing preceding FROM items
+//!   become decorrelated joins (comma and `JOIN` laterals are inner
+//!   joins on the keys; `LEFT JOIN LATERAL` stays a left join),
+//!   including per-row `ORDER BY ... LIMIT` via the same window
+//!   ranking (see `plan_lateral_derived`). An ungrouped aggregate
+//!   projection is the exception: it always yields exactly one row
+//!   even over an empty group, so the decorrelated join is a LEFT join
+//!   and a bare `count(...)` is coalesced to `0` on the null-extended
+//!   row (see D1 in `docs/review-correlated.md`).
 //!
 //! The pg_compat catalog-only rewrite that remains after this pass
 //! keeps its older, uniqueness-assuming behaviour for virtual-catalog
@@ -1591,8 +1624,23 @@ struct CorrInfo {
     pairs: Vec<(sast::Expr, sast::Expr)>, // (inner, outer)
     inner_only: Vec<sast::Expr>,
     outer_only: Vec<sast::Expr>,
+    /// Mixed comparison conjuncts `<inner> <op> <outer>` (or the
+    /// swapped form): the inner side is projected as `__m{k}` in the
+    /// derived table and the comparison moves to the join `ON`.
+    /// Only exact for ungrouped derived tables (EXISTS, LIMIT 1
+    /// scalars); grouped planners decline when this is non-empty.
+    mixed: Vec<MixedCond>,
     inner_grouped: bool,
     inner_having: bool,
+}
+
+#[derive(Clone)]
+struct MixedCond {
+    inner: sast::Expr,
+    op: sast::BinaryOperator,
+    outer: sast::Expr,
+    /// `true` when the original conjunct was `<inner> <op> <outer>`.
+    inner_is_left: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1703,6 +1751,7 @@ fn analyze_corr(
     let mut pairs = Vec::new();
     let mut inner_only = Vec::new();
     let mut outer_only = Vec::new();
+    let mut mixed = Vec::new();
     for c in &conjuncts {
         let c = strip_nested(c).clone();
         match &c {
@@ -1724,6 +1773,40 @@ fn analyze_corr(
                     _ => return None,
                 }
             }
+            sast::Expr::BinaryOp { left, op, right }
+                if matches!(
+                    op,
+                    sast::BinaryOperator::Lt
+                        | sast::BinaryOperator::LtEq
+                        | sast::BinaryOperator::Gt
+                        | sast::BinaryOperator::GtEq
+                        | sast::BinaryOperator::NotEq
+                ) && !contains_subquery(&c) =>
+            {
+                use SideClass::{Const, Inner, Outer};
+                match (
+                    side_class(left, &inner_aliases, outer),
+                    side_class(right, &inner_aliases, outer),
+                ) {
+                    (Inner, Outer) => mixed.push(MixedCond {
+                        inner: (**left).clone(),
+                        op: op.clone(),
+                        outer: (**right).clone(),
+                        inner_is_left: true,
+                    }),
+                    (Outer, Inner) => mixed.push(MixedCond {
+                        inner: (**right).clone(),
+                        op: op.clone(),
+                        outer: (**left).clone(),
+                        inner_is_left: false,
+                    }),
+                    (Inner, Inner) | (Inner, Const) | (Const, Inner) | (Const, Const) => {
+                        inner_only.push(c.clone())
+                    }
+                    (Outer, Outer) | (Outer, Const) | (Const, Outer) => outer_only.push(c.clone()),
+                    _ => return None,
+                }
+            }
             _ => match side_class(&c, &inner_aliases, outer) {
                 SideClass::Inner | SideClass::Const => inner_only.push(c.clone()),
                 SideClass::Outer => outer_only.push(c.clone()),
@@ -1731,7 +1814,7 @@ fn analyze_corr(
             },
         }
     }
-    if pairs.is_empty() && outer_only.is_empty() {
+    if pairs.is_empty() && outer_only.is_empty() && mixed.is_empty() {
         // Uncorrelated (or correlated only in ways we refuse): the
         // planner's own subquery handling / error stays in charge.
         return None;
@@ -1740,6 +1823,7 @@ fn analyze_corr(
         pairs,
         inner_only,
         outer_only,
+        mixed,
         inner_grouped: grouped(inner_sel),
         inner_having: inner_sel.having.is_some(),
     })
@@ -1788,11 +1872,47 @@ struct JoinSpec {
     derived: sast::Query,
     alias: String,
     on: sast::Expr,
+    /// Emit an ASOF join (the `on` expression is the match condition:
+    /// equality keys plus one `right_ts <= left_ts` comparison) instead
+    /// of a LEFT JOIN. Used by the as-of LIMIT 1 scalar planner.
+    asof: bool,
 }
 
 struct CorrOut {
     joins: Vec<JoinSpec>,
     replacement: sast::Expr,
+    /// Extra GROUP BY expressions to append when the replacement is
+    /// applied in HAVING / ORDER BY of a grouped outer select (the
+    /// derived columns, functionally determined by the group keys).
+    group_by_extra: Vec<sast::Expr>,
+}
+
+impl CorrOut {
+    fn new(joins: Vec<JoinSpec>, replacement: sast::Expr) -> Self {
+        CorrOut {
+            joins,
+            replacement,
+            group_by_extra: Vec::new(),
+        }
+    }
+    /// Derived-alias compound columns referenced by `expr`.
+    fn derived_refs(expr: &sast::Expr, aliases: &[String]) -> Vec<sast::Expr> {
+        let mut out: Vec<sast::Expr> = Vec::new();
+        let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
+            if let sast::Expr::CompoundIdentifier(parts) = e {
+                if parts.len() == 2
+                    && aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&parts[0].value))
+                    && !out.contains(e)
+                {
+                    out.push(e.clone());
+                }
+            }
+            Ok(())
+        });
+        out
+    }
 }
 
 fn fresh_alias(outer: &HashSet<String>, inner: &HashSet<String>) -> String {
@@ -1826,8 +1946,179 @@ fn on_for_pairs(alias: &str, info: &CorrInfo) -> sast::Expr {
             outer_e.clone(),
         ));
     }
+    for (k, m) in info.mixed.iter().enumerate() {
+        let col = compound(alias, &format!("__m{k}"));
+        parts.push(if m.inner_is_left {
+            binop(col, m.op.clone(), m.outer.clone())
+        } else {
+            binop(m.outer.clone(), m.op.clone(), col)
+        });
+    }
     parts.extend(info.outer_only.iter().cloned());
     corr_and_of(parts).unwrap_or_else(|| bool_lit(true))
+}
+
+/// Projection of the mixed inner expressions as `__m{k}` columns.
+fn mixed_projection(info: &CorrInfo) -> Vec<sast::SelectItem> {
+    info.mixed
+        .iter()
+        .enumerate()
+        .map(|(k, m)| proj_as(m.inner.clone(), &format!("__m{k}")))
+        .collect()
+}
+
+/// Build a `row_number() OVER (PARTITION BY <parts> ORDER BY <orders>)`
+/// call node by parsing a generated fragment (robust across
+/// sqlparser shapes). `orders` are `(expr, desc, nulls_first)`.
+fn row_number_call(
+    partition_by: &[sast::Expr],
+    orders: &[(sast::Expr, bool, Option<bool>)],
+) -> Option<sast::Expr> {
+    let mut spec: Vec<String> = Vec::new();
+    if !partition_by.is_empty() {
+        spec.push(format!(
+            "PARTITION BY {}",
+            partition_by
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !orders.is_empty() {
+        let items: Vec<String> = orders
+            .iter()
+            .map(|(e, desc, nf)| {
+                let mut s = e.to_string();
+                s.push_str(if *desc { " DESC" } else { " ASC" });
+                match nf {
+                    Some(true) => s.push_str(" NULLS FIRST"),
+                    Some(false) => s.push_str(" NULLS LAST"),
+                    None => {}
+                }
+                s
+            })
+            .collect();
+        spec.push(format!("ORDER BY {}", items.join(", ")));
+    }
+    let sql = format!("SELECT row_number() OVER ({}) AS __rn", spec.join(" "));
+    let dialect = GenericDialect {};
+    let parsed = Parser::parse_sql(&dialect, &sql).ok()?;
+    if let Some(sast::Statement::Query(q)) = parsed.into_iter().next() {
+        if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+            if let Some(sast::SelectItem::ExprWithAlias { expr, .. }) = sel.projection.first() {
+                return Some(expr.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Wrap a derived table carrying a `__rn` row_number column in
+/// `SELECT * FROM (...) __rnw WHERE __rnw.__rn = <rank>`, so the
+/// *derived side itself* materialises only the ranked row(s)
+/// (one per partition). Without the wrapper the outer join's
+/// `__rn = <rank>` conjunct is a residual filter evaluated for
+/// every same-key candidate pair — O(outer × group-size) probes
+/// (measured quadratic at 1M×1M). Same pattern as the LATERAL
+/// decorrelation below. `None` declines so callers can fall back
+/// to the unfiltered derived + ON-conjunct form.
+fn wrap_rank_filter(derived: sast::Query, rank: i64) -> Option<sast::Query> {
+    let wrap_alias = "__rnw";
+    let mut outer_sel: sast::Select = match Parser::parse_sql(
+        &GenericDialect {},
+        &format!(
+            "SELECT * FROM (SELECT 1 AS __rn) {wrap_alias} \
+             WHERE {wrap_alias}.__rn > 0 AND {wrap_alias}.__rn <= 1"
+        ),
+    )
+    .ok()?
+    .into_iter()
+    .next()?
+    {
+        sast::Statement::Query(qq) => match *qq.body {
+            sast::SetExpr::Select(s) => *s,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    outer_sel.from = vec![sast::TableWithJoins {
+        relation: sast::TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(derived),
+            alias: Some(sast::TableAlias {
+                explicit: false,
+                name: ident(wrap_alias),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
+    }];
+    outer_sel.selection = Some(binop(
+        compound(wrap_alias, "__rn"),
+        sast::BinaryOperator::Eq,
+        long_lit(rank),
+    ));
+    Some(sast::Query {
+        with: None,
+        body: Box::new(sast::SetExpr::Select(Box::new(outer_sel))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    })
+}
+
+/// Build a `<NAME>(<arg>)` aggregate call node by parsing a
+/// generated fragment (same robust-across-shapes trick as
+/// `row_number_call`).
+fn agg_call(name: &str, arg: &sast::Expr) -> Option<sast::Expr> {
+    let sql = format!("SELECT {name}({arg}) AS __a");
+    let dialect = GenericDialect {};
+    let parsed = Parser::parse_sql(&dialect, &sql).ok()?;
+    if let Some(sast::Statement::Query(q)) = parsed.into_iter().next() {
+        if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+            if let Some(sast::SelectItem::ExprWithAlias { expr, .. }) = sel.projection.first() {
+                return Some(expr.clone());
+            }
+        }
+    }
+    None
+}
+
+/// `count(*)` call node (parse-helper like `agg_call`).
+fn count_star_call() -> Option<sast::Expr> {
+    let dialect = GenericDialect {};
+    let parsed = Parser::parse_sql(&dialect, "SELECT count(*) AS __a").ok()?;
+    if let Some(sast::Statement::Query(q)) = parsed.into_iter().next() {
+        if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+            if let Some(sast::SelectItem::ExprWithAlias { expr, .. }) = sel.projection.first() {
+                return Some(expr.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Zero-argument call node `<name>()` (parse-helper like `agg_call`).
+fn zero_arg_call(name: &str) -> Option<sast::Expr> {
+    let sql = format!("SELECT {name}() AS __a");
+    let dialect = GenericDialect {};
+    let parsed = Parser::parse_sql(&dialect, &sql).ok()?;
+    if let Some(sast::Statement::Query(q)) = parsed.into_iter().next() {
+        if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+            if let Some(sast::SelectItem::ExprWithAlias { expr, .. }) = sel.projection.first() {
+                return Some(expr.clone());
+            }
+        }
+    }
+    None
 }
 
 fn key_projection(info: &CorrInfo) -> Vec<sast::SelectItem> {
@@ -1838,24 +2129,51 @@ fn key_projection(info: &CorrInfo) -> Vec<sast::SelectItem> {
         .collect()
 }
 
+fn join_from_spec(j: JoinSpec) -> sast::Join {
+    sast::Join {
+        relation: sast::TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(j.derived),
+            alias: Some(sast::TableAlias {
+                explicit: false,
+                name: ident(&j.alias),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        },
+        global: false,
+        join_operator: if j.asof {
+            sast::JoinOperator::AsOf {
+                match_condition: j.on,
+                constraint: sast::JoinConstraint::None,
+            }
+        } else {
+            sast::JoinOperator::Left(sast::JoinConstraint::On(j.on))
+        },
+    }
+}
+
 fn push_joins(sel: &mut sast::Select, joins: Vec<JoinSpec>) {
     if let Some(first) = sel.from.first_mut() {
         for j in joins {
-            first.joins.push(sast::Join {
-                relation: sast::TableFactor::Derived {
-                    lateral: false,
-                    subquery: Box::new(j.derived),
-                    alias: Some(sast::TableAlias {
-                        explicit: false,
-                        name: ident(&j.alias),
-                        columns: Vec::new(),
-                        at: None,
-                    }),
-                    sample: None,
-                },
-                global: false,
-                join_operator: sast::JoinOperator::Left(sast::JoinConstraint::On(j.on)),
-            });
+            first.joins.push(join_from_spec(j));
+        }
+    }
+}
+
+/// Append derived-column GROUP BY extras (HAVING / ORDER BY of a
+/// grouped select) so grouped validation sees the replacement's
+/// columns as group expressions.
+fn append_group_extras(sel: &mut sast::Select, extras: Vec<sast::Expr>) {
+    if extras.is_empty() {
+        return;
+    }
+    if let sast::GroupByExpr::Expressions(exprs, _) = &mut sel.group_by {
+        for e in extras {
+            if !exprs.iter().any(|x| x == &e) {
+                exprs.push(e);
+            }
         }
     }
 }
@@ -1991,6 +2309,40 @@ fn any_all_case(
 enum Pos {
     Where,
     Proj,
+    Having,
+    OrderBy,
+    JoinOn,
+}
+
+impl Pos {
+    /// Whether this position may be decorrelated in `sel` at all
+    /// (before looking at the correlation info).
+    fn allowed(self, sel: &sast::Select) -> bool {
+        match self {
+            Pos::Proj => outer_nonagg(sel),
+            Pos::Where | Pos::JoinOn => true,
+            // HAVING / ORDER BY of a grouped select are handled by
+            // the group-by-extra mechanism (see `grouped_ok`).
+            Pos::Having | Pos::OrderBy => true,
+        }
+    }
+}
+
+/// For HAVING / ORDER BY in a grouped outer select: every equality
+/// correlation's outer expression must already be a GROUP BY
+/// expression (the PostgreSQL validity condition), so the derived
+/// value is functionally determined per group.
+fn grouped_ok(sel: &sast::Select, info: &CorrInfo) -> bool {
+    if !grouped(sel) {
+        return true;
+    }
+    let texts: Vec<String> = match &sel.group_by {
+        sast::GroupByExpr::Expressions(exprs, _) => exprs.iter().map(|e| e.to_string()).collect(),
+        _ => return false,
+    };
+    info.pairs
+        .iter()
+        .all(|(_, o)| texts.iter().any(|t| t == &o.to_string()))
 }
 
 fn plan_exists(
@@ -2002,29 +2354,137 @@ fn plan_exists(
     let sast::Expr::Exists { subquery, negated } = cand else {
         return None;
     };
-    if pos == Pos::Proj && !outer_nonagg(sel) {
+    if !pos.allowed(sel) {
         return None;
     }
     let info = analyze_corr(subquery, outer, false)?;
+    // The extremal per-key summaries below are exact only for ONE
+    // non-equality conjunct: `MAX(i) > o` iff some inner row exceeds
+    // `o`. Two mixed conjuncts on different inner columns can be met
+    // by different inner rows (e.g. `i.v > o.v AND i.d < o.d` where
+    // one row has `v = NULL` and another `d = NULL`), so combining
+    // independent MIN/MAX summaries would silently answer TRUE where
+    // PostgreSQL answers FALSE. Decline instead: the post-pass refuses
+    // with 0A000, which is safe (D2 in docs/review-correlated.md).
+    if info.mixed.len() > 1 {
+        return None;
+    }
+    if !grouped_ok(sel, &info) {
+        return None;
+    }
     if info.inner_grouped || info.inner_having {
         return None;
     }
     let inner_aliases = inner_aliases_of(subquery);
     let alias = fresh_alias(outer, &inner_aliases);
-    let mut proj = key_projection(&info);
-    proj.push(proj_as(long_lit(1), "__m"));
-    let derived = build_derived(subquery, &info, proj, true, false, false);
-    let on = on_for_pairs(&alias, &info);
+    // Mixed conjuncts: the any-match semantics of EXISTS need ONE
+    // derived row per key, so the inner side of each mixed
+    // comparison is aggregated extremally (MAX for `inner >|>= outer`,
+    // MIN for `inner <|<= outer`); `exists i: i > o` iff `MAX(i) > o`.
+    // Projecting the raw inner values instead would let several
+    // inner rows match and duplicate the outer row. `inner <> outer`
+    // is decided by both extrema (`MIN(i) <> o OR MAX(i) <> o` iff
+    // some row differs). Equality mixed conjuncts do not arise here
+    // (`analyze_corr` routes equalities to key pairs); declined
+    // defensively if one ever appears.
+    use sast::BinaryOperator as B;
+    let eff_of = |m: &MixedCond| -> B {
+        if m.inner_is_left {
+            m.op.clone()
+        } else {
+            match m.op {
+                B::Gt => B::Lt,
+                B::GtEq => B::LtEq,
+                B::Lt => B::Gt,
+                B::LtEq => B::GtEq,
+                ref o => o.clone(),
+            }
+        }
+    };
+    let mut mixed_noteq = false;
+    let derived = if info.mixed.is_empty() {
+        let mut proj = key_projection(&info);
+        proj.push(proj_as(long_lit(1), "__m"));
+        build_derived(subquery, &info, proj, true, false, false)
+    } else {
+        let mut proj = key_projection(&info);
+        for (k, m) in info.mixed.iter().enumerate() {
+            match eff_of(m) {
+                B::Gt | B::GtEq => {
+                    proj.push(proj_as(agg_call("MAX", &m.inner)?, &format!("__m{k}")));
+                }
+                B::Lt | B::LtEq => {
+                    proj.push(proj_as(agg_call("MIN", &m.inner)?, &format!("__m{k}")));
+                }
+                B::NotEq => {
+                    mixed_noteq = true;
+                    proj.push(proj_as(agg_call("MIN", &m.inner)?, &format!("__m{k}")));
+                    proj.push(proj_as(agg_call("MAX", &m.inner)?, &format!("__m{k}x")));
+                }
+                _ => return None,
+            }
+        }
+        proj.push(proj_as(long_lit(1), "__m"));
+        build_derived(subquery, &info, proj, false, true, false)
+    };
+    let on = if mixed_noteq {
+        // `on_for_pairs` cannot express the two-column `<>` test, so
+        // the ON is built here; other mixed conjuncts keep the
+        // single-column form.
+        let mut parts: Vec<sast::Expr> = Vec::new();
+        for (k, (_, outer_e)) in info.pairs.iter().enumerate() {
+            parts.push(binop(
+                compound(&alias, &format!("__k{k}")),
+                B::Eq,
+                outer_e.clone(),
+            ));
+        }
+        for (k, m) in info.mixed.iter().enumerate() {
+            if eff_of(m) == B::NotEq {
+                let lo = binop(
+                    compound(&alias, &format!("__m{k}")),
+                    B::NotEq,
+                    m.outer.clone(),
+                );
+                let hi = binop(
+                    compound(&alias, &format!("__m{k}x")),
+                    B::NotEq,
+                    m.outer.clone(),
+                );
+                parts.push(binop(lo, B::Or, hi));
+            } else {
+                let col = compound(&alias, &format!("__m{k}"));
+                parts.push(if m.inner_is_left {
+                    binop(col, m.op.clone(), m.outer.clone())
+                } else {
+                    binop(m.outer.clone(), m.op.clone(), col)
+                });
+            }
+        }
+        parts.extend(info.outer_only.iter().cloned());
+        corr_and_of(parts).unwrap_or_else(|| bool_lit(true))
+    } else {
+        on_for_pairs(&alias, &info)
+    };
     let marker = compound(&alias, "__m");
     let replacement = if *negated {
         is_null(marker)
     } else {
         is_not_null(marker)
     };
-    Some(CorrOut {
-        joins: vec![JoinSpec { derived, alias, on }],
+    let mut out = CorrOut::new(
+        vec![JoinSpec {
+            derived,
+            alias: alias.clone(),
+            on,
+            asof: false,
+        }],
         replacement,
-    })
+    );
+    if matches!(pos, Pos::Having | Pos::OrderBy) && grouped(sel) {
+        out.group_by_extra = CorrOut::derived_refs(&out.replacement, &[alias]);
+    }
+    Some(out)
 }
 
 fn plan_scalar(
@@ -2036,11 +2496,14 @@ fn plan_scalar(
     let sast::Expr::Subquery(q) = cand else {
         return None;
     };
-    if pos == Pos::Proj && !outer_nonagg(sel) {
+    if !pos.allowed(sel) {
         return None;
     }
     let info = analyze_corr(q, outer, true)?;
-    if info.inner_grouped {
+    if !grouped_ok(sel, &info) {
+        return None;
+    }
+    if info.inner_grouped || !info.mixed.is_empty() {
         return None;
     }
     let inner_sel = inner_select(q)?;
@@ -2075,10 +2538,19 @@ fn plan_scalar(
     } else {
         out_col
     };
-    Some(CorrOut {
-        joins: vec![JoinSpec { derived, alias, on }],
+    let mut out = CorrOut::new(
+        vec![JoinSpec {
+            derived,
+            alias: alias.clone(),
+            on,
+            asof: false,
+        }],
         replacement,
-    })
+    );
+    if matches!(pos, Pos::Having | Pos::OrderBy) && grouped(sel) {
+        out.group_by_extra = CorrOut::derived_refs(&out.replacement, &[alias]);
+    }
+    Some(out)
 }
 
 /// Two-level correlated scalar decorrelation (review F5): the middle
@@ -2104,6 +2576,104 @@ fn plan_scalar(
 /// group row for keys with no inner rows). Anything else is declined
 /// here and refused with a clear message by the post-pass in
 /// `rewrite` (never a misleading unknown-column error).
+/// Non-aggregate correlated scalar subquery without LIMIT:
+/// PostgreSQL returns the single row's projected value, NULL on
+/// zero rows, and raises 21000 ("more than one row returned by a
+/// subquery used as an expression") on more than one. Decorrelated
+/// exactly as a per-key grouped derived carrying `count(*)` and
+/// the value (via `max`, exact when the count is one) with the
+/// replacement `CASE WHEN __cnt > 1 THEN pg_cardinality_error()
+/// ELSE __o END` — the error helper only fires for rows whose
+/// count exceeds one (CASE per-row fallback gives the short-circuit
+/// semantics). Shapes with mixed (non-equality) correlation, inner
+/// GROUP BY or aggregates/windows in the projection are declined.
+/// `LIMIT 1` (any offset) belongs to `plan_scalar_limit1`; `LIMIT n >
+/// 1` with an OFFSET needs a ranked row and is declined, while
+/// `LIMIT n > 1` with offset 0 is handled here by counting rows:
+/// when at most one row qualifies the limit cannot change the value,
+/// and when more qualify PostgreSQL raises 21000 regardless of `n`
+/// (with or without ORDER BY — D3 in docs/review-correlated.md).
+fn plan_scalar_cardinality(
+    cand: &sast::Expr,
+    sel: &sast::Select,
+    outer: &HashSet<String>,
+    pos: Pos,
+) -> Option<CorrOut> {
+    let sast::Expr::Subquery(q) = cand else {
+        return None;
+    };
+    if !pos.allowed(sel) {
+        return None;
+    }
+    if let Some((limit, offset)) = limit_offset_info(q) {
+        if limit == 1 || offset != 0 {
+            // LIMIT 1 (any offset) is the first-row/as-of shape; a
+            // non-zero OFFSET with n > 1 would need the ranked row.
+            return None;
+        }
+        // LIMIT n > 1, offset 0: the LIMIT only matters when more
+        // than one row qualifies, which is exactly when PostgreSQL
+        // raises 21000. Drop it below so the derived counts all
+        // matching rows (with or without ORDER BY).
+    } else if q.limit_clause.is_some() || q.fetch.is_some() {
+        return None;
+    }
+    let mut q_wo = q.clone();
+    q_wo.order_by = None;
+    q_wo.limit_clause = None;
+    q_wo.fetch = None;
+    let info = analyze_corr(&q_wo, outer, true)?;
+    if !grouped_ok(sel, &info) {
+        return None;
+    }
+    if info.inner_grouped || !info.mixed.is_empty() {
+        return None;
+    }
+    let inner_sel = inner_select(&q_wo)?;
+    if let Some(having) = &inner_sel.having {
+        if has_outer_qualified(having, outer) || contains_subquery(having) {
+            return None;
+        }
+    }
+    let projection = single_proj_expr(inner_sel)?;
+    if has_outer_qualified(&projection, outer) || contains_subquery(&projection) {
+        return None;
+    }
+    let (agg, win) = agg_window_flags(&projection);
+    if agg || win {
+        return None;
+    }
+    let inner_aliases = inner_aliases_of(&q_wo);
+    let alias = fresh_alias(outer, &inner_aliases);
+    let mut proj = key_projection(&info);
+    proj.push(proj_as(count_star_call()?, "__cnt"));
+    proj.push(proj_as(agg_call("max", &projection)?, "__o"));
+    let derived = build_derived(&q_wo, &info, proj, false, true, true);
+    let on = on_for_pairs(&alias, &info);
+    let cnt_col = compound(&alias, "__cnt");
+    let out_col = compound(&alias, "__o");
+    let replacement = case_expr(
+        vec![(
+            binop(cnt_col, sast::BinaryOperator::Gt, long_lit(1)),
+            zero_arg_call("pg_cardinality_error")?,
+        )],
+        out_col,
+    );
+    let mut out = CorrOut::new(
+        vec![JoinSpec {
+            derived,
+            alias: alias.clone(),
+            on,
+            asof: false,
+        }],
+        replacement,
+    );
+    if matches!(pos, Pos::Having | Pos::OrderBy) && grouped(sel) {
+        out.group_by_extra = CorrOut::derived_refs(&out.replacement, &[alias]);
+    }
+    Some(out)
+}
+
 fn plan_scalar_skip_level(
     cand: &sast::Expr,
     sel: &sast::Select,
@@ -2113,7 +2683,7 @@ fn plan_scalar_skip_level(
     let sast::Expr::Subquery(q_mid) = cand else {
         return None;
     };
-    if pos == Pos::Proj && !outer_nonagg(sel) {
+    if !pos.allowed(sel) {
         return None;
     }
     let inner_sel = inner_select(q_mid)?;
@@ -2188,6 +2758,7 @@ fn plan_scalar_skip_level(
             let info_s = analyze_corr(s_q, outer, true)?;
             if info_s.inner_grouped
                 || info_s.inner_having
+                || !info_s.mixed.is_empty()
                 || !info_s.outer_only.is_empty()
                 || info_s.inner_only.iter().any(contains_subquery)
                 || info_s
@@ -2285,6 +2856,7 @@ fn plan_scalar_skip_level(
         pairs,
         inner_only,
         outer_only,
+        mixed: Vec::new(),
         inner_grouped: false,
         inner_having: false,
     };
@@ -2348,14 +2920,634 @@ fn plan_scalar_skip_level(
     } else {
         out_col
     };
-    Some(CorrOut {
-        joins: vec![JoinSpec {
+    let mut out = CorrOut::new(
+        vec![JoinSpec {
             derived: derived_mid,
-            alias,
+            alias: alias.clone(),
             on,
+            asof: false,
         }],
         replacement,
+    );
+    if matches!(pos, Pos::Having | Pos::OrderBy) && grouped(sel) {
+        out.group_by_extra = CorrOut::derived_refs(&out.replacement, &[alias]);
+    }
+    Some(out)
+}
+
+fn const_int_expr(e: &sast::Expr) -> Option<i64> {
+    match strip_nested(e) {
+        sast::Expr::Value(v) => match &v.value {
+            sast::Value::Number(s, _) => s.parse::<i64>().ok(),
+            _ => None,
+        },
+        sast::Expr::UnaryOp {
+            op: sast::UnaryOperator::Minus,
+            expr: inner,
+        } => const_int_expr(inner).map(|v| -v),
+        _ => None,
+    }
+}
+
+/// `(limit, offset)` when the query has `LIMIT 1` (or FETCH FIRST 1)
+/// with a constant offset; `None` otherwise.
+fn limit_offset_info(q: &sast::Query) -> Option<(i64, i64)> {
+    let mut limit: Option<i64> = None;
+    let mut offset: i64 = 0;
+    if let Some(fetch) = &q.fetch {
+        if fetch.with_ties || fetch.percent {
+            return None;
+        }
+        limit = match &fetch.quantity {
+            Some(e) => const_int_expr(e),
+            None => Some(1),
+        };
+    }
+    match &q.limit_clause {
+        Some(sast::LimitClause::LimitOffset {
+            limit: l,
+            offset: o,
+            limit_by,
+        }) => {
+            if !limit_by.is_empty() {
+                return None;
+            }
+            if let Some(le) = l {
+                let v = const_int_expr(le)?;
+                if limit.is_some() && limit != Some(v) {
+                    return None;
+                }
+                limit = Some(v);
+            }
+            if let Some(off) = o {
+                offset = const_int_expr(&off.value)?;
+            }
+        }
+        Some(_) => return None,
+        None => {}
+    }
+    match limit {
+        Some(v) if v >= 1 && offset >= 0 => Some((v, offset)),
+        _ => None,
+    }
+}
+
+/// `(expr, desc, nulls_first)` for each ORDER BY item, or `None` for
+/// non-expression orderings.
+fn order_items_of(q: &sast::Query) -> Option<Vec<(sast::Expr, bool, Option<bool>)>> {
+    let order = q.order_by.as_ref()?;
+    match &order.kind {
+        sast::OrderByKind::Expressions(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if item.with_fill.is_some() {
+                    return None;
+                }
+                let desc = matches!(item.options.sort, Some(sast::OrderBySort::Desc));
+                if matches!(item.options.sort, Some(sast::OrderBySort::Using(_))) {
+                    return None;
+                }
+                out.push((item.expr.clone(), desc, item.options.nulls_first));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Non-aggregate correlated scalar subquery with `LIMIT 1` (any
+/// offset, optionally with `ORDER BY ... LIMIT 1`): decorrelated either
+/// by a `row_number()` window partitioned by the correlation keys (the
+/// general shape, executed as a hash join over the inner rows), or —
+/// for the as-of shape `q.ts <= t.ts ORDER BY q.ts DESC LIMIT 1` —
+/// by a genuine ASOF join against a derived table carrying the keys,
+/// the value and the bound column, which the executor answers with
+/// its sorted as-of lookup rather than a nested loop. `LIMIT n > 1`
+/// is declined here (it can return more than one row): PostgreSQL
+/// raises 21000 in that case, handled by `plan_scalar_cardinality`.
+fn plan_scalar_limit1(
+    cand: &sast::Expr,
+    sel: &sast::Select,
+    outer: &HashSet<String>,
+    pos: Pos,
+) -> Option<CorrOut> {
+    let sast::Expr::Subquery(q) = cand else {
+        return None;
+    };
+    if !pos.allowed(sel) {
+        return None;
+    }
+    let (limit, offset) = limit_offset_info(q)?;
+    // `LIMIT 1` (any offset) keeps the classic first-row/as-of
+    // lowering. `LIMIT n > 1` with or without ORDER BY is NOT a
+    // first-row lookup: a scalar subquery that would return more
+    // than one row must raise PostgreSQL's 21000 (D3). Decline so
+    // `plan_scalar_cardinality` owns it; the old "LIMIT n with
+    // ORDER BY = first row" behaviour was a wrong answer.
+    if limit > 1 {
+        return None;
+    }
+    let inner_sel = inner_select(q)?;
+    if grouped(inner_sel) || inner_sel.having.is_some() {
+        return None;
+    }
+    let projection = single_proj_expr(inner_sel)?;
+    if has_outer_qualified(&projection, outer) || contains_subquery(&projection) {
+        return None;
+    }
+    let (agg, win) = agg_window_flags(&projection);
+    if agg || win {
+        return None;
+    }
+    let orders: Vec<(sast::Expr, bool, Option<bool>)> = match &q.order_by {
+        None => Vec::new(),
+        Some(_) => order_items_of(q)?,
+    };
+    for (e, _, _) in &orders {
+        if has_outer_qualified(e, outer) || contains_subquery(e) {
+            return None;
+        }
+        let (a, w) = agg_window_flags(e);
+        if a || w {
+            return None;
+        }
+    }
+    let mut q_wo = q.clone();
+    q_wo.order_by = None;
+    q_wo.limit_clause = None;
+    q_wo.fetch = None;
+    let info = analyze_corr(&q_wo, outer, true)?;
+    if info.inner_grouped || info.inner_having || !grouped_ok(sel, &info) {
+        return None;
+    }
+    let inner_aliases = inner_aliases_of(&q_wo);
+    let alias = fresh_alias(outer, &inner_aliases);
+    let alias_req = alias.clone();
+    let finish = |mut out: CorrOut| {
+        if matches!(pos, Pos::Having | Pos::OrderBy) && grouped(sel) {
+            out.group_by_extra =
+                CorrOut::derived_refs(&out.replacement, std::slice::from_ref(&alias_req));
+        }
+        Some(out)
+    };
+
+    if info.mixed.is_empty() {
+        // Window shape: one derived row per key carries rank 1.
+        let partition: Vec<sast::Expr> = info.pairs.iter().map(|(i, _)| i.clone()).collect();
+        let rn = row_number_call(&partition, &orders)?;
+        let mut proj = key_projection(&info);
+        proj.push(proj_as(projection.clone(), "__o"));
+        proj.push(proj_as(rn, "__rn"));
+        let inner_derived = build_derived(&q_wo, &info, proj, false, false, false);
+        // Filter `__rn = offset+1` inside the derived wrapper so
+        // the join probes one row per key (see `wrap_rank_filter`);
+        // fall back to the ON-conjunct form if wrapping fails.
+        let on_keys = on_for_pairs(&alias, &info);
+        let (derived, on) = match wrap_rank_filter(inner_derived.clone(), offset + 1) {
+            Some(d) => (d, on_keys),
+            None => (
+                inner_derived,
+                and2(
+                    on_keys,
+                    binop(
+                        compound(&alias, "__rn"),
+                        sast::BinaryOperator::Eq,
+                        long_lit(offset + 1),
+                    ),
+                ),
+            ),
+        };
+        let repl = compound(&alias, "__o");
+        return finish(CorrOut::new(
+            vec![JoinSpec {
+                derived,
+                alias,
+                on,
+                asof: false,
+            }],
+            repl,
+        ));
+    }
+
+    // As-of shapes: single mixed bound. Preceding = latest row
+    // at/before (or strictly before) the outer bound, ORDER BY the
+    // bound column DESC; following (reverse as-of) = earliest row
+    // at/after (or strictly after), ORDER BY the bound column ASC,
+    // served by the executor's following-ASOF search.
+    if info.mixed.len() != 1 || offset != 0 {
+        return None;
+    }
+    let m = &info.mixed[0];
+    use sast::BinaryOperator as B;
+    let (following, strict) = match (m.inner_is_left, &m.op) {
+        (true, B::LtEq) => (false, false),
+        (true, B::Lt) => (false, true),
+        (false, B::GtEq) => (false, false),
+        (false, B::Gt) => (false, true),
+        (true, B::GtEq) => (true, false),
+        (true, B::Gt) => (true, true),
+        (false, B::LtEq) => (true, false),
+        (false, B::Lt) => (true, true),
+        _ => return None,
+    };
+    if orders.len() > 1 {
+        return None;
+    }
+    if let Some((ord_e, desc, _)) = orders.first() {
+        // Preceding needs DESC, following needs ASC.
+        if *desc == following
+            || strip_nested(ord_e).to_string() != strip_nested(&m.inner).to_string()
+        {
+            return None;
+        }
+    }
+    // A synthesized ASOF join consumes a ts-cursor slot; decline when
+    // the outer select already has ASOF/LT/WINDOW joins whose specs
+    // would be misaligned.
+    let sel_text = sel.to_string().to_ascii_uppercase();
+    if sel_text.contains("ASOF") || sel_text.contains("LT JOIN") || sel_text.contains("WINDOW JOIN")
+    {
+        return None;
+    }
+    let mut proj = key_projection(&info);
+    proj.push(proj_as(projection.clone(), "__o"));
+    proj.push(proj_as(m.inner.clone(), "__b"));
+    let derived = build_derived(&q_wo, &info, proj, false, false, false);
+    let mut parts: Vec<sast::Expr> = Vec::new();
+    for (k, (_, outer_e)) in info.pairs.iter().enumerate() {
+        parts.push(binop(
+            compound(&alias, &format!("__k{k}")),
+            B::Eq,
+            outer_e.clone(),
+        ));
+    }
+    let cmp = if strict { B::Gt } else { B::GtEq };
+    parts.push(if following {
+        // `right_ts >= left_ts` — executor following-ASOF form.
+        binop(compound(&alias, "__b"), cmp, m.outer.clone())
+    } else {
+        // `left_ts >= right_ts` — executor preceding-ASOF form.
+        binop(m.outer.clone(), cmp, compound(&alias, "__b"))
+    });
+    parts.extend(info.outer_only.iter().cloned());
+    let on = corr_and_of(parts).unwrap_or_else(|| bool_lit(true));
+    let repl = compound(&alias, "__o");
+    finish(CorrOut::new(
+        vec![JoinSpec {
+            derived,
+            alias,
+            on,
+            asof: true,
+        }],
+        repl,
+    ))
+}
+
+/// Replace every node structurally equal to `target`.
+fn replace_all_eq(expr: &mut sast::Expr, target: &sast::Expr, replacement: &sast::Expr) -> bool {
+    let mut done = false;
+    let _ = walk_expr_mut(expr, &mut |e: &mut sast::Expr| {
+        if *e == *target {
+            *e = replacement.clone();
+            done = true;
+        }
+        Ok(())
+    });
+    done
+}
+
+/// `(limit, offset)` for a constant LIMIT/FETCH clause; `None` when
+/// absent or non-constant.
+fn const_limit_offset(q: &sast::Query) -> Option<(i64, i64)> {
+    let mut limit: Option<i64> = None;
+    let mut offset: i64 = 0;
+    if let Some(fetch) = &q.fetch {
+        if fetch.with_ties || fetch.percent {
+            return None;
+        }
+        limit = match &fetch.quantity {
+            Some(e) => const_int_expr(e),
+            None => Some(1),
+        };
+    }
+    match &q.limit_clause {
+        Some(sast::LimitClause::LimitOffset {
+            limit: l,
+            offset: o,
+            limit_by,
+        }) => {
+            if !limit_by.is_empty() {
+                return None;
+            }
+            if let Some(le) = l {
+                let v = const_int_expr(le)?;
+                if limit.is_some() && limit != Some(v) {
+                    return None;
+                }
+                limit = Some(v);
+            }
+            if let Some(off) = o {
+                offset = const_int_expr(&off.value)?;
+            }
+        }
+        Some(_) => return None,
+        None => {}
+    }
+    let limit = limit?;
+    if limit < 0 || offset < 0 {
+        return None;
+    }
+    Some((limit, offset))
+}
+
+/// Replace every bare `count(...)` in `expr` with the literal `0`,
+/// returning whether anything changed. This yields the value an
+/// aggregate projection must take on an empty group (D1): `count(*)+1`
+/// becomes `0+1` = 1, a bare `count(*)` becomes 0. `walk_expr_mut` is
+/// post-order, so replacements are not visited again.
+fn zero_counts_in(expr: &mut sast::Expr) -> bool {
+    let mut found = false;
+    let _ = walk_expr_mut(expr, &mut |e: &mut sast::Expr| {
+        if let sast::Expr::Function(f) = e {
+            if f.over.is_none() && obj_last(&f.name) == "count" {
+                *e = long_lit(0);
+                found = true;
+            }
+        }
+        Ok(())
+    });
+    found
+}
+
+struct LateralPlan {
+    derived: sast::Query,
+    on: sast::Expr,
+    /// An ungrouped aggregate subquery always produces one row even
+    /// for an empty group, so its decorrelated join must be a LEFT join.
+    left_join: bool,
+    /// Output columns that are bare counts (or contain them) and the
+    /// value they take on the null-extended row, e.g. `("c", 0)`.
+    count_fixes: Vec<(String, sast::Expr)>,
+}
+
+/// Replace structurally equal `target` nodes in this select's own
+/// expressions (projection / WHERE / HAVING / GROUP BY / join ON), but
+/// not inside derived subqueries. Used to coalesce a LATERAL aggregate's
+/// count columns on the null-extended row created by its LEFT join.
+fn replace_in_select(sel: &mut sast::Select, target: &sast::Expr, replacement: &sast::Expr) {
+    let mut exprs: Vec<&mut sast::Expr> = Vec::new();
+    for item in &mut sel.projection {
+        match item {
+            sast::SelectItem::UnnamedExpr(e) | sast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                exprs.push(e)
+            }
+            _ => {}
+        }
+    }
+    if let Some(e) = &mut sel.selection {
+        exprs.push(e);
+    }
+    if let Some(e) = &mut sel.having {
+        exprs.push(e);
+    }
+    if let sast::GroupByExpr::Expressions(v, _) = &mut sel.group_by {
+        for e in v {
+            exprs.push(e);
+        }
+    }
+    for twj in &mut sel.from {
+        for j in &mut twj.joins {
+            let c = match &mut j.join_operator {
+                sast::JoinOperator::Inner(c)
+                | sast::JoinOperator::Join(c)
+                | sast::JoinOperator::CrossJoin(c)
+                | sast::JoinOperator::Left(c)
+                | sast::JoinOperator::LeftOuter(c) => Some(c),
+                _ => None,
+            };
+            if let Some(sast::JoinConstraint::On(e)) = c {
+                exprs.push(e);
+            }
+        }
+    }
+    for e in exprs {
+        replace_all_eq(e, target, replacement);
+    }
+}
+
+/// Decorrelate one `LATERAL (<subquery>)` factor against the aliases
+/// preceding it. On success returns the derived query to join, its ON
+/// condition, and the aggregate empty-group information (D1).
+/// Uncorrelated laterals return the query unchanged with `ON true`
+/// (the caller just drops the LATERAL marker).
+fn plan_lateral_derived(
+    q: &sast::Query,
+    alias: &str,
+    preceding: &HashSet<String>,
+) -> Option<LateralPlan> {
+    let inner_sel = inner_select(q)?;
+    if !inner_sel.lateral_views.is_empty() {
+        return None;
+    }
+    // Uncorrelated: not a single outer reference at its own level.
+    let mut q_wo = q.clone();
+    q_wo.order_by = None;
+    q_wo.limit_clause = None;
+    q_wo.fetch = None;
+    let info = match analyze_corr(&q_wo, preceding, true) {
+        Some(info) => info,
+        None => {
+            // Correlated only in ways analyze_corr refuses (or not at
+            // all): if the query has no preceding-alias reference at
+            // its own level, it is uncorrelated and safe as-is.
+            let text = own_level_refs_query(q);
+            if text.iter().any(|a| preceding.contains(a)) {
+                return None;
+            }
+            return Some(LateralPlan {
+                derived: q.clone(),
+                on: bool_lit(true),
+                left_join: false,
+                count_fixes: Vec::new(),
+            });
+        }
+    };
+    if info.inner_grouped || info.inner_having {
+        return None;
+    }
+    if alias.is_empty() {
+        return None;
+    }
+    // Projection: outer equality expressions become their inner
+    // counterparts (equal on every joined row); anything else outer
+    // declines.
+    let mut proj: Vec<sast::SelectItem> = Vec::new();
+    let mut has_agg = false;
+    let mut count_fixes: Vec<(String, sast::Expr)> = Vec::new();
+    for item in &inner_sel.projection {
+        let expr = match item {
+            sast::SelectItem::UnnamedExpr(e) => e.clone(),
+            sast::SelectItem::ExprWithAlias { expr, .. } => expr.clone(),
+            _ => return None,
+        };
+        if contains_subquery(&expr) {
+            return None;
+        }
+        let (agg, win) = agg_window_flags(&expr);
+        if win {
+            return None;
+        }
+        has_agg |= agg;
+        let mut e2 = expr;
+        for (inner_e, outer_e) in &info.pairs {
+            replace_all_eq(&mut e2, outer_e, inner_e);
+        }
+        if has_outer_qualified(&e2, preceding) {
+            return None;
+        }
+        // Empty-group value of this column: counts become 0, so
+        // `count(*)+1` becomes 1. Applied at the outer level because
+        // the null-extended row is created by the LEFT join, outside
+        // the derived table (D1).
+        let mut empty_expr = e2.clone();
+        if zero_counts_in(&mut empty_expr) {
+            if let sast::SelectItem::ExprWithAlias {
+                alias: out_alias, ..
+            } = item
+            {
+                count_fixes.push((out_alias.value.clone(), empty_expr));
+            }
+        }
+        proj.push(match item {
+            sast::SelectItem::ExprWithAlias { alias, .. } => sast::SelectItem::ExprWithAlias {
+                expr: e2,
+                alias: alias.clone(),
+            },
+            _ => sast::SelectItem::UnnamedExpr(e2),
+        });
+    }
+    if has_agg && !info.mixed.is_empty() {
+        return None;
+    }
+    proj.extend(key_projection(&info));
+    proj.extend(mixed_projection(&info));
+
+    // ORDER BY / LIMIT inside the lateral subquery apply per
+    // preceding row: a row_number() window partitioned by the keys
+    // reproduces the per-group ranking after decorrelation.
+    let limit_off = const_limit_offset(q);
+    let orders: Vec<(sast::Expr, bool, Option<bool>)> = match &q.order_by {
+        None => Vec::new(),
+        Some(_) => order_items_of(q)?,
+    };
+    let mut orders2: Vec<(sast::Expr, bool, Option<bool>)> = Vec::new();
+    for (e, desc, nf) in orders {
+        if contains_subquery(&e) {
+            return None;
+        }
+        let (a, w) = agg_window_flags(&e);
+        if a || w {
+            return None;
+        }
+        let mut e2 = e;
+        for (inner_e, outer_e) in &info.pairs {
+            replace_all_eq(&mut e2, outer_e, inner_e);
+        }
+        if has_outer_qualified(&e2, preceding) {
+            return None;
+        }
+        orders2.push((e2, desc, nf));
+    }
+
+    let distinct = matches!(inner_sel.distinct, Some(sast::Distinct::Distinct));
+    let derived = if let Some((limit, offset)) = limit_off {
+        if has_agg {
+            return None;
+        }
+        let partition: Vec<sast::Expr> = info.pairs.iter().map(|(i, _)| i.clone()).collect();
+        let rn = row_number_call(&partition, &orders2)?;
+        let mut proj_rn = proj.clone();
+        proj_rn.push(proj_as(rn, "__rn"));
+        let inner_derived = build_derived(&q_wo, &info, proj_rn, distinct, false, false);
+        let wrap_alias = "__latw";
+        let mut outer_sel: sast::Select = match Parser::parse_sql(
+            &GenericDialect {},
+            &format!(
+                "SELECT * FROM (SELECT 1 AS __rn) {wrap_alias} \
+                 WHERE {wrap_alias}.__rn > 0 AND {wrap_alias}.__rn <= 1"
+            ),
+        )
+        .ok()?
+        .into_iter()
+        .next()?
+        {
+            sast::Statement::Query(qq) => match *qq.body {
+                sast::SetExpr::Select(s) => *s,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        outer_sel.from = vec![sast::TableWithJoins {
+            relation: sast::TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(inner_derived),
+                alias: Some(sast::TableAlias {
+                    explicit: false,
+                    name: ident(wrap_alias),
+                    columns: Vec::new(),
+                    at: None,
+                }),
+                sample: None,
+            },
+            joins: Vec::new(),
+        }];
+        outer_sel.selection = Some(and2(
+            binop(
+                compound(wrap_alias, "__rn"),
+                sast::BinaryOperator::Gt,
+                long_lit(offset),
+            ),
+            binop(
+                compound(wrap_alias, "__rn"),
+                sast::BinaryOperator::LtEq,
+                long_lit(offset + limit),
+            ),
+        ));
+        sast::Query {
+            with: None,
+            body: Box::new(sast::SetExpr::Select(Box::new(outer_sel))),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        }
+    } else {
+        build_derived(&q_wo, &info, proj, distinct, has_agg, false)
+    };
+    let on = on_for_pairs(alias, &info);
+    Some(LateralPlan {
+        derived,
+        on,
+        left_join: has_agg,
+        count_fixes,
     })
+}
+
+/// Alias names of one table factor (via a synthetic TWJ).
+fn factor_aliases(tf: &sast::TableFactor) -> HashSet<String> {
+    let mut out = HashSet::new();
+    // Note: SRF factors name their column after the function when
+    // unaliased; corr_aliases_of_tf handles the aliased case.
+    let twj = sast::TableWithJoins {
+        relation: tf.clone(),
+        joins: Vec::new(),
+    };
+    corr_aliases_of_twj(&twj, &mut out);
+    out
 }
 
 fn plan_any_corr(
@@ -2394,7 +3586,7 @@ fn plan_any_corr(
     if !matches!(op, B::Gt | B::GtEq | B::Lt | B::LtEq | B::NotEq | B::Eq) {
         return None;
     }
-    if pos == Pos::Proj && !outer_nonagg(sel) {
+    if !pos.allowed(sel) {
         return None;
     }
     let info = analyze_corr(q, outer, false)?;
@@ -2408,6 +3600,9 @@ fn plan_any_corr(
     }
     let inner_aliases = inner_aliases_of(q);
     let alias = fresh_alias(outer, &inner_aliases);
+    if !info.mixed.is_empty() || !grouped_ok(sel, &info) {
+        return None;
+    }
     let mut proj = key_projection(&info);
     proj.push(proj_as(call("min", vec![v.clone()]), "__mn"));
     proj.push(proj_as(call("max", vec![v.clone()]), "__mx"));
@@ -2424,10 +3619,19 @@ fn plan_any_corr(
         empty: is_null(compound(&alias, "__m")),
     };
     let replacement = any_all_case(op, quant_any, &left, &summaries);
-    Some(CorrOut {
-        joins: vec![JoinSpec { derived, alias, on }],
+    let mut out = CorrOut::new(
+        vec![JoinSpec {
+            derived,
+            alias: alias.clone(),
+            on,
+            asof: false,
+        }],
         replacement,
-    })
+    );
+    if matches!(pos, Pos::Having | Pos::OrderBy) && grouped(sel) {
+        out.group_by_extra = CorrOut::derived_refs(&out.replacement, &[alias]);
+    }
+    Some(out)
 }
 
 fn plan_in_like(
@@ -2449,6 +3653,9 @@ fn plan_in_like(
     let inner_sel = inner_select(q)?;
     let v = single_proj_expr(inner_sel)?;
     if has_outer_qualified(&v, outer) || contains_subquery(&v) {
+        return None;
+    }
+    if !info.mixed.is_empty() {
         return None;
     }
     let inner_aliases = inner_aliases_of(q);
@@ -2511,21 +3718,23 @@ fn plan_in_like(
         ],
         bool_lit(on_empty),
     );
-    Some(CorrOut {
-        joins: vec![
+    Some(CorrOut::new(
+        vec![
             JoinSpec {
                 derived: derived_a,
                 alias: alias_a,
                 on: on_a,
+                asof: false,
             },
             JoinSpec {
                 derived: derived_b,
                 alias: alias_b,
                 on: on_b,
+                asof: false,
             },
         ],
         replacement,
-    })
+    ))
 }
 
 fn plan_where_in_like(conjunct: &sast::Expr, outer: &HashSet<String>) -> Option<CorrOut> {
@@ -2565,7 +3774,7 @@ fn plan_in_like_expr(
     pos: Pos,
 ) -> Option<CorrOut> {
     use sast::BinaryOperator as B;
-    if pos == Pos::Proj && !outer_nonagg(sel) {
+    if !pos.allowed(sel) {
         return None;
     }
     match strip_nested(cand) {
@@ -2689,6 +3898,36 @@ fn summary_scalars(q: &sast::Query) -> Option<SummaryRefs> {
     })
 }
 
+/// `(left, op, is_any, elements)` for `<left> <op> ANY|ALL(<array>)`
+/// whose right side is an `ARRAY[...]` literal or a constant array
+/// (`'{1,2}'::int[]`); `None` for subquery/column right sides.
+fn extracted_array_rhs(
+    e: &sast::Expr,
+) -> Option<(sast::Expr, sast::BinaryOperator, bool, Vec<sast::Expr>)> {
+    let (left, op, any, right) = match e {
+        sast::Expr::AnyOp {
+            left,
+            compare_op,
+            right,
+            ..
+        } => ((**left).clone(), compare_op.clone(), true, right.as_ref()),
+        sast::Expr::AllOp {
+            left,
+            compare_op,
+            right,
+        } => ((**left).clone(), compare_op.clone(), false, right.as_ref()),
+        _ => return None,
+    };
+    let elems = match strip_nested(right) {
+        sast::Expr::Array(arr) => arr.elem.clone(),
+        other => match eval_const(other)? {
+            ConstVal::Array(vals) => vals.iter().map(const_to_expr).collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        },
+    };
+    Some((left, op, any, elems))
+}
+
 fn transform_any_uncorr_in_expr(expr: &mut sast::Expr, corr_aliases: &HashSet<String>) {
     use sast::BinaryOperator as B;
     let _ = walk_expr_mut(expr, &mut |e: &mut sast::Expr| {
@@ -2718,7 +3957,38 @@ fn transform_any_uncorr_in_expr(expr: &mut sast::Expr, corr_aliases: &HashSet<St
             )),
             _ => None,
         };
-        let Some((left, op, quant_any, Some(q))) = extracted else {
+        let Some((left, op, quant_any, Some(q))) = extracted.clone() else {
+            // Not a subquery right side: an ARRAY[...] literal (or a
+            // constant array text cast) folds to an OR/AND chain of
+            // the comparison, which reproduces PostgreSQL's
+            // three-valued ANY/ALL exactly (empty array -> the
+            // identity FALSE/TRUE).
+            if let Some((l, o, any, elems)) = extracted_array_rhs(&*e) {
+                if !matches!(
+                    o,
+                    sast::BinaryOperator::Eq
+                        | sast::BinaryOperator::NotEq
+                        | sast::BinaryOperator::Gt
+                        | sast::BinaryOperator::GtEq
+                        | sast::BinaryOperator::Lt
+                        | sast::BinaryOperator::LtEq
+                ) {
+                    return Ok(());
+                }
+                if contains_subquery(&l) {
+                    return Ok(());
+                }
+                *e = if elems.is_empty() {
+                    bool_lit(!any)
+                } else {
+                    let joiner = if any { B::Or } else { B::And };
+                    let mut it = elems.into_iter();
+                    let first = binop(l.clone(), o.clone(), it.next().expect("non-empty"));
+                    it.fold(first, |acc, elem| {
+                        binop(acc, joiner.clone(), binop(l.clone(), o.clone(), elem))
+                    })
+                };
+            }
             return Ok(());
         };
         // Correlated to this (or an enclosing) select: leave for the
@@ -2775,6 +4045,11 @@ impl Rewriter {
             }
         }
         self.process_set_expr(&mut q.body, enclosing)?;
+        if let sast::SetExpr::Select(sel) = q.body.as_mut() {
+            if let Some(order) = &mut q.order_by {
+                self.decorrelate_order_by(sel, order)?;
+            }
+        }
         if let Some(order) = &mut q.order_by {
             let aliases = match q.body.as_ref() {
                 sast::SetExpr::Select(sel) => {
@@ -2819,7 +4094,209 @@ impl Rewriter {
         }
     }
 
+    /// One LATERAL derived-table decorrelation step; `true` when a
+    /// factor was rewritten (indices may have shifted).
+    fn lateral_step(&self, sel: &mut sast::Select, enclosing: &HashSet<String>) -> bool {
+        fn lateral_derived(tf: &sast::TableFactor) -> Option<(&sast::Query, String)> {
+            match tf {
+                sast::TableFactor::Derived {
+                    lateral: true,
+                    subquery,
+                    alias,
+                    ..
+                } => Some((
+                    subquery.as_ref(),
+                    alias
+                        .as_ref()
+                        .map(|a| a.name.value.clone())
+                        .unwrap_or_default(),
+                )),
+                _ => None,
+            }
+        }
+        fn derived_factor(q: sast::Query, alias: &Option<sast::TableAlias>) -> sast::TableFactor {
+            sast::TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(q),
+                alias: alias.clone(),
+                sample: None,
+            }
+        }
+        // JOIN-position laterals first (any TWJ), then the
+        // second-from-item comma lateral.
+        for ti in 0..sel.from.len() {
+            let mut preceding = enclosing.clone();
+            for prev in &sel.from[..ti] {
+                corr_aliases_of_twj(prev, &mut preceding);
+            }
+            let mut within = {
+                let mut w = preceding.clone();
+                w.extend(factor_aliases(&sel.from[ti].relation));
+                w
+            };
+            // Relation-position lateral of the second comma item:
+            // moved into the first item's join list.
+            if ti == 1 {
+                if let Some((q, alias_name)) = lateral_derived(&sel.from[ti].relation) {
+                    let q = q.clone();
+                    if let Some(plan) = plan_lateral_derived(&q, &alias_name, &preceding) {
+                        let LateralPlan {
+                            derived,
+                            on,
+                            left_join: needs_left,
+                            count_fixes,
+                        } = plan;
+                        let orig_alias = match &sel.from[ti].relation {
+                            sast::TableFactor::Derived { alias, .. } => alias.clone(),
+                            _ => None,
+                        };
+                        let mut twj = sel.from.remove(ti);
+                        let moved_joins = std::mem::take(&mut twj.joins);
+                        // An ungrouped aggregate lateral yields one row
+                        // even on an empty group, so a LEFT join (not an
+                        // inner join) keeps the outer row (D1).
+                        let join_op = if needs_left {
+                            sast::JoinOperator::Left(sast::JoinConstraint::On(on))
+                        } else {
+                            sast::JoinOperator::Inner(sast::JoinConstraint::On(on))
+                        };
+                        sel.from[0].joins.push(sast::Join {
+                            relation: derived_factor(derived, &orig_alias),
+                            global: false,
+                            join_operator: join_op,
+                        });
+                        sel.from[0].joins.extend(moved_joins);
+                        for (col, empty) in &count_fixes {
+                            let ref_e = compound(&alias_name, col);
+                            let repl = case_expr(
+                                vec![(is_null(ref_e.clone()), empty.clone())],
+                                ref_e.clone(),
+                            );
+                            replace_in_select(sel, &ref_e, &repl);
+                        }
+                        return true;
+                    }
+                }
+            }
+            for ji in 0..sel.from[ti].joins.len() {
+                let join = &sel.from[ti].joins[ji];
+                if let Some((q, alias_name)) = lateral_derived(&join.relation) {
+                    let q = q.clone();
+                    // Operator shapes we can lower.
+                    let orig_cond: Option<sast::Expr> = match &join.join_operator {
+                        sast::JoinOperator::Inner(c)
+                        | sast::JoinOperator::Join(c)
+                        | sast::JoinOperator::Left(c)
+                        | sast::JoinOperator::LeftOuter(c)
+                        | sast::JoinOperator::CrossJoin(c) => match c {
+                            sast::JoinConstraint::On(e) => Some(e.clone()),
+                            sast::JoinConstraint::None => None,
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    let left_side = matches!(
+                        join.join_operator,
+                        sast::JoinOperator::Left(_) | sast::JoinOperator::LeftOuter(_)
+                    );
+                    if let Some(plan) = plan_lateral_derived(&q, &alias_name, &within) {
+                        let LateralPlan {
+                            derived,
+                            on,
+                            left_join: needs_left,
+                            count_fixes,
+                        } = plan;
+                        let orig_alias = match &sel.from[ti].joins[ji].relation {
+                            sast::TableFactor::Derived { alias, .. } => alias.clone(),
+                            _ => None,
+                        };
+                        let combined_on = match &orig_cond {
+                            Some(c) => and2(on.clone(), c.clone()),
+                            None => on.clone(),
+                        };
+                        // An aggregate lateral becomes a LEFT join so
+                        // an empty inner group still yields the
+                        // aggregate's one row (D1). For an inner
+                        // `JOIN LATERAL ... ON <cond>` the original ON
+                        // must filter *after* that LEFT join (ON ≡
+                        // WHERE for an inner join); leaving it in the
+                        // LEFT ON would wrongly keep a null-extended
+                        // row when <cond> is true on NULLs. A genuine
+                        // `LEFT JOIN LATERAL` keeps its ON as-is.
+                        let (final_on, where_filter) = if needs_left && !left_side {
+                            (on, orig_cond)
+                        } else {
+                            (combined_on, None)
+                        };
+                        let join_op = if left_side || needs_left {
+                            sast::JoinOperator::Left(sast::JoinConstraint::On(final_on))
+                        } else {
+                            sast::JoinOperator::Inner(sast::JoinConstraint::On(final_on))
+                        };
+                        let j = &mut sel.from[ti].joins[ji];
+                        j.relation = derived_factor(derived, &orig_alias);
+                        j.join_operator = join_op;
+                        if let Some(f) = where_filter {
+                            sel.selection = Some(match sel.selection.take() {
+                                Some(w) => and2(w, f),
+                                None => f,
+                            });
+                        }
+                        for (col, empty) in &count_fixes {
+                            let ref_e = compound(&alias_name, col);
+                            let repl = case_expr(
+                                vec![(is_null(ref_e.clone()), empty.clone())],
+                                ref_e.clone(),
+                            );
+                            replace_in_select(sel, &ref_e, &repl);
+                        }
+                        return true;
+                    }
+                }
+                within.extend(factor_aliases(&sel.from[ti].joins[ji].relation));
+            }
+            // First-item relation lateral correlated only to the
+            // enclosing query: only the uncorrelated lowering (drop
+            // the marker) is possible here.
+            if ti == 0 {
+                if let Some((q, alias_name)) = lateral_derived(&sel.from[0].relation) {
+                    let q = q.clone();
+                    if let Some(plan) = plan_lateral_derived(&q, &alias_name, enclosing) {
+                        if plan.on == bool_lit(true) {
+                            let orig_alias = match &sel.from[0].relation {
+                                sast::TableFactor::Derived { alias, .. } => alias.clone(),
+                                _ => None,
+                            };
+                            sel.from[0].relation = derived_factor(plan.derived, &orig_alias);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn transform_lateral_select(
+        &self,
+        sel: &mut sast::Select,
+        enclosing: &HashSet<String>,
+    ) -> Result<()> {
+        if sel.from.is_empty() || has_wildcard(sel) {
+            return Ok(());
+        }
+        for _ in 0..32 {
+            if !self.lateral_step(sel, enclosing) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn process_select(&self, sel: &mut sast::Select, enclosing: &HashSet<String>) -> Result<()> {
+        // 0. LATERAL derived tables referencing preceding FROM items
+        //    become decorrelated joins.
+        self.transform_lateral_select(sel, enclosing)?;
         // 1. Recurse into existing FROM subqueries / join conditions.
         let pre_aliases = sel_aliases(sel);
         let mut inside = pre_aliases.clone();
@@ -2873,7 +4350,10 @@ impl Rewriter {
         for j in tfj.joins.iter_mut() {
             self.recurse_factor(&mut j.relation, ctx)?;
             if let sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::Join(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::CrossJoin(sast::JoinConstraint::On(e))
             | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
             | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
             | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) = &mut j.join_operator
             {
@@ -3428,6 +4908,7 @@ impl Rewriter {
             let mut applied = false;
             for (pos, field_exprs) in [
                 (Pos::Where, FieldExprs::Selection),
+                (Pos::Having, FieldExprs::Having),
                 (Pos::Proj, FieldExprs::Projection),
             ] {
                 if applied {
@@ -3440,6 +4921,10 @@ impl Rewriter {
                 let planned: Option<(sast::Expr, CorrOut)> = {
                     let exprs: Vec<&sast::Expr> = match field_exprs {
                         FieldExprs::Selection => match &sel.selection {
+                            Some(e) => vec![e],
+                            None => Vec::new(),
+                        },
+                        FieldExprs::Having => match &sel.having {
                             Some(e) => vec![e],
                             None => Vec::new(),
                         },
@@ -3471,6 +4956,10 @@ impl Rewriter {
                             Some(e) => replace_first_eq(e, &cand, &out.replacement),
                             None => false,
                         },
+                        FieldExprs::Having => match &mut sel.having {
+                            Some(e) => replace_first_eq(e, &cand, &out.replacement),
+                            None => false,
+                        },
                         FieldExprs::Projection => {
                             let mut done = false;
                             for item in sel.projection.iter_mut() {
@@ -3487,6 +4976,7 @@ impl Rewriter {
                         }
                     };
                     if replaced {
+                        append_group_extras(sel, out.group_by_extra.clone());
                         push_joins(sel, out.joins);
                         applied = true;
                         break;
@@ -3496,7 +4986,139 @@ impl Rewriter {
             if applied {
                 continue;
             }
+            // 3. Correlated subqueries in inner JOIN ... ON
+            //    conditions. The derived join is inserted immediately
+            //    after the join whose ON it decorrelates (so its ON
+            //    can reference everything in scope there), and the
+            //    decorrelated conjunct moves from ON to WHERE: a
+            //    join's ON is planned before the inserted derived
+            //    join exists, and ON -> WHERE is exact for inner
+            //    joins. Outer joins keep their refusal (ON filtering
+            //    of null-extended rows cannot move to WHERE).
+            //    Note: plain `JOIN` parses as `JoinOperator::Join`
+            //    (not `Inner`) in sqlparser — include every
+            //    inner-family variant or plain JOINs are skipped.
+            let mut join_applied = false;
+            'joins: for ti in 0..sel.from.len() {
+                for ji in 0..sel.from[ti].joins.len() {
+                    let is_inner = matches!(
+                        sel.from[ti].joins[ji].join_operator,
+                        sast::JoinOperator::Inner(_)
+                            | sast::JoinOperator::Join(_)
+                            | sast::JoinOperator::CrossJoin(_)
+                    );
+                    if !is_inner {
+                        continue;
+                    }
+                    // Clone the ON expression so the planners can
+                    // borrow the whole select while the FROM clause
+                    // is only read through indices.
+                    let on_clone = match &sel.from[ti].joins[ji].join_operator {
+                        sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+                        | sast::JoinOperator::Join(sast::JoinConstraint::On(e))
+                        | sast::JoinOperator::CrossJoin(sast::JoinConstraint::On(e)) => e.clone(),
+                        _ => continue,
+                    };
+                    let planned_on = try_field_planners(&on_clone, sel, &outer, Pos::JoinOn);
+                    if let Some((cand, out)) = planned_on {
+                        let mut conjuncts: Vec<sast::Expr> = Vec::new();
+                        corr_split_and(&on_clone, &mut conjuncts);
+                        let idx = conjuncts.iter().position(|c| {
+                            let mut found = false;
+                            let _ = walk_expr_read(c, &mut |e: &sast::Expr| {
+                                if e == &cand {
+                                    found = true;
+                                }
+                                Ok(())
+                            });
+                            found
+                        });
+                        if let Some(idx) = idx {
+                            let mut moved = conjuncts.remove(idx);
+                            if !replace_first_eq(&mut moved, &cand, &out.replacement) {
+                                continue;
+                            }
+                            let new_constraint = match corr_and_of(conjuncts) {
+                                Some(e) => sast::JoinConstraint::On(e),
+                                None => sast::JoinConstraint::None,
+                            };
+                            {
+                                let twj = &mut sel.from[ti];
+                                match &mut twj.joins[ji].join_operator {
+                                    sast::JoinOperator::Inner(c)
+                                    | sast::JoinOperator::Join(c)
+                                    | sast::JoinOperator::CrossJoin(c) => *c = new_constraint,
+                                    _ => unreachable!("inner join checked above"),
+                                }
+                                for (k, spec) in out.joins.into_iter().enumerate() {
+                                    twj.joins.insert(ji + 1 + k, join_from_spec(spec));
+                                }
+                            }
+                            sel.selection = Some(match sel.selection.take() {
+                                Some(w) => and2(w, moved),
+                                None => moved,
+                            });
+                            join_applied = true;
+                            break 'joins;
+                        }
+                    }
+                }
+            }
+            if join_applied {
+                continue;
+            }
             break;
+        }
+        Ok(())
+    }
+
+    /// Decorrelate correlated subqueries in this query's ORDER BY
+    /// (the ORDER BY lives on the `Query`, the joins on its body
+    /// select).
+    fn decorrelate_order_by(
+        &self,
+        sel: &mut sast::Select,
+        order_by: &mut sast::OrderBy,
+    ) -> Result<()> {
+        if sel.from.is_empty() || has_wildcard(sel) {
+            return Ok(());
+        }
+        for _ in 0..32 {
+            let outer = sel_aliases(sel);
+            let items: Vec<sast::Expr> = match &order_by.kind {
+                sast::OrderByKind::Expressions(items) => {
+                    items.iter().map(|i| i.expr.clone()).collect()
+                }
+                _ => return Ok(()),
+            };
+            let mut applied = false;
+            for cand_expr in &items {
+                if let Some((cand, out)) = try_field_planners(cand_expr, sel, &outer, Pos::OrderBy)
+                {
+                    let done = match &mut order_by.kind {
+                        sast::OrderByKind::Expressions(items) => {
+                            let mut done = false;
+                            for item in items.iter_mut() {
+                                if !done {
+                                    done =
+                                        replace_first_eq(&mut item.expr, &cand, &out.replacement);
+                                }
+                            }
+                            done
+                        }
+                        _ => false,
+                    };
+                    if done {
+                        append_group_extras(sel, out.group_by_extra.clone());
+                        push_joins(sel, out.joins);
+                        applied = true;
+                        break;
+                    }
+                }
+            }
+            if !applied {
+                break;
+            }
         }
         Ok(())
     }
@@ -3506,6 +5128,7 @@ impl Rewriter {
 enum FieldExprs {
     Selection,
     Projection,
+    Having,
 }
 
 fn try_field_planners(
@@ -3558,6 +5181,9 @@ fn try_field_planners(
         if !any_rights.is_empty() && any_rights.contains(&cand.to_string()) {
             continue;
         }
+        if let Some(out) = plan_scalar_limit1(&cand, sel, outer, pos) {
+            return Some((cand, out));
+        }
         // Two-level correlated scalar first: `plan_scalar` would
         // happily decorrelate the middle query alone and strand the
         // innermost subquery (still referencing the outer alias)
@@ -3567,6 +5193,11 @@ fn try_field_planners(
             return Some((cand, out));
         }
         if let Some(out) = plan_scalar(&cand, sel, outer, pos) {
+            return Some((cand, out));
+        }
+        // Non-aggregate scalar without LIMIT: exactly one value or
+        // the PostgreSQL cardinality error (21000).
+        if let Some(out) = plan_scalar_cardinality(&cand, sel, outer, pos) {
             return Some((cand, out));
         }
     }
@@ -3731,7 +5362,10 @@ fn transform_any_uncorr_select(
     for tfj in sel.from.iter_mut() {
         for j in tfj.joins.iter_mut() {
             if let sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::Join(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::CrossJoin(sast::JoinConstraint::On(e))
             | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
             | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
             | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) = &mut j.join_operator
             {
