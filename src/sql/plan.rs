@@ -25,6 +25,7 @@ use crate::types::{
 };
 
 use super::expr::{AggFunc, BinaryOp, Expr, UnaryOp};
+use super::ext_agg::ExtAggFunc;
 use super::ts_syntax::{AlterSpec, AlterSpecAction, FillSpec, SharedTsCursor, TsCursor};
 use super::value::{parse_timestamp_ns, SqlType, Value};
 
@@ -7753,6 +7754,9 @@ impl<'a> ExprPlanner<'a> {
             if agg.is_financial() {
                 return self.plan_financial_aggregate(agg, &arg_asts, &[]);
             }
+            if let AggFunc::Ext(ext) = agg {
+                return self.plan_ext_aggregate(ext, &arg_asts, distinct);
+            }
             return self.plan_aggregate(agg, &arg_asts, distinct);
         }
         if !f.within_group.is_empty() {
@@ -8132,6 +8136,136 @@ impl<'a> ExprPlanner<'a> {
         }))
     }
 
+    /// Plan the extension aggregates defined in `sql::ext_agg`. They are
+    /// collecting aggregates: the two operands (where present) stay on
+    /// the `AggregateDef` just like the financial kernels, so the generic
+    /// executor can evaluate them beside the primary argument.
+    fn plan_ext_aggregate(
+        &mut self,
+        func: ExtAggFunc,
+        arg_asts: &[sast::FunctionArg],
+        distinct: bool,
+    ) -> Result<Expr> {
+        let name = func.as_str();
+        if distinct {
+            return unsupported(format!("{name} (DISTINCT ...)"));
+        }
+        let expr_arg = |planner: &mut Self, ast: &sast::FunctionArg| -> Result<Expr> {
+            match ast {
+                sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                    planner.plan(e, false)
+                }
+                _ => type_error(format!("{name} expects expression arguments")),
+            }
+        };
+        if arg_asts.len() != func.argc() {
+            return type_error(format!(
+                "{name} expects exactly {} argument(s)",
+                func.argc()
+            ));
+        }
+        let first = expr_arg(self, &arg_asts[0])?;
+        let second = if func.argc() == 2 {
+            Some(expr_arg(self, &arg_asts[1])?)
+        } else {
+            None
+        };
+        let ty = match func {
+            ExtAggFunc::BoolAnd | ExtAggFunc::BoolOr => {
+                require_bool(first.ty(), name)?;
+                SqlType::Bool
+            }
+            ExtAggFunc::CountIf => {
+                require_bool(first.ty(), name)?;
+                // count_if(cond) is planned as count(CASE WHEN cond THEN 1 END):
+                // the CASE yields NULL for false/NULL conditions, so the
+                // ordinary COUNT kernel counts exactly the true rows in
+                // every execution mode (plain, GROUP BY, SAMPLE BY, parallel).
+                let case = Expr::Case {
+                    operand: None,
+                    whens: vec![(first, Expr::Literal(Value::Long(1)))],
+                    else_result: None,
+                    ty: SqlType::Long,
+                };
+                return Ok(self.register_aggregate(AggregateDef {
+                    func: AggFunc::Count,
+                    arg: Some(case),
+                    extra_args: Vec::new(),
+                    delim: None,
+                    distinct: false,
+                    star: false,
+                    ty: SqlType::Long,
+                }));
+            }
+            ExtAggFunc::MaxBy | ExtAggFunc::MinBy => first.ty(),
+            ExtAggFunc::Mode => first.ty(),
+            ExtAggFunc::Product => {
+                require_numeric(first.ty(), name)?;
+                // Product grows much faster than sum: keep integer inputs
+                // exact instead of truncating an overflowing bigint result.
+                if matches!(
+                    first.ty(),
+                    SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null
+                ) {
+                    SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
+                } else {
+                    first.ty()
+                }
+            }
+            ExtAggFunc::Twap => {
+                // `twap(ts, px)`: first operand is the timestamp,
+                // second the (numeric) price.
+                let price = second.as_ref().expect("twap has two arguments");
+                require_numeric(price.ty(), name)?;
+                if !matches!(first.ty(), SqlType::Timestamp | SqlType::Long) {
+                    return type_error(format!(
+                        "twap requires a timestamp first argument, got {}",
+                        first.ty()
+                    ));
+                }
+                avg_result_ty(price.ty())
+            }
+            ExtAggFunc::RegrSlope
+            | ExtAggFunc::RegrIntercept
+            | ExtAggFunc::RegrCount
+            | ExtAggFunc::RegrAvgx
+            | ExtAggFunc::RegrAvgy
+            | ExtAggFunc::RegrSxx
+            | ExtAggFunc::RegrSyy
+            | ExtAggFunc::RegrSxy
+            | ExtAggFunc::RegrR2 => {
+                let y = &first;
+                let x = second.as_ref().expect("regr has two arguments");
+                require_numeric(y.ty(), name)?;
+                require_numeric(x.ty(), name)?;
+                if func == ExtAggFunc::RegrCount {
+                    SqlType::Long
+                } else {
+                    SqlType::Float
+                }
+            }
+            ExtAggFunc::Skewness | ExtAggFunc::Kurtosis => {
+                require_numeric(first.ty(), name)?;
+                SqlType::Float
+            }
+            ExtAggFunc::BitAnd | ExtAggFunc::BitOr => {
+                if !first.ty().is_integer() {
+                    return type_error(format!("{name} requires an integer argument"));
+                }
+                first.ty()
+            }
+        };
+        Ok(self.register_aggregate(AggregateDef {
+            func: AggFunc::Ext(func),
+            arg: Some(first),
+            extra_args: second.into_iter().collect(),
+            delim: None,
+            distinct: false,
+            star: false,
+            ty,
+        }))
+    }
+
     /// Plan the ordered-set (`percentile_* ... WITHIN GROUP`) and
     /// two-operand weighted aggregates. Both keep their extra operands
     /// on the `AggregateDef` so the executor can evaluate them beside
@@ -8367,9 +8501,10 @@ impl<'a> ExprPlanner<'a> {
             | AggFunc::WeightedSum
             | AggFunc::CovarSamp
             | AggFunc::CovarPop
-            | AggFunc::Corr => {
+            | AggFunc::Corr
+            | AggFunc::Ext(_) => {
                 return Err(Error::Unsupported(
-                    "financial aggregate reached the generic planner".into(),
+                    "special aggregate reached the generic planner".into(),
                 ))
             }
         };

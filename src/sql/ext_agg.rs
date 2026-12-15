@@ -1,0 +1,940 @@
+//! Extension aggregates that are not part of the original financial kernel
+//! set: boolean reduction (`bool_and`/`bool_or`/`every`), keyed extrema
+//! (`max_by`/`min_by`), `mode`, `product`, `twap`, the `regr_*` family,
+//! `skewness`/`kurtosis` and `bit_and`/`bit_or`.
+//!
+//! These are "collecting" aggregates: the executor's generic path feeds
+//! them one typed `Value` per argument per row and merges per-chunk states
+//! in task order. Every state here is associative and commutative (ties
+//! are broken by comparing values, never by arrival order), so a query
+//! returns the same answer at every rayon thread count and under any
+//! partitioning. NULL inputs are skipped (PostgreSQL convention); an
+//! empty group returns NULL except for `count_if`/`regr_count` (0).
+//!
+//! Conventions (also documented in docs/USER-GUIDE.md):
+//! * `bool_and`/`every` = true iff every non-NULL input is true;
+//!   `bool_or` = true iff at least one non-NULL input is true.
+//! * `max_by(v, k)` / `min_by(v, k)` return `v` from the row with the
+//!   largest / smallest key `k`; equal keys pick the smallest `v`.
+//! * `twap(ts, px)` uses the *piecewise-constant, previous-observation*
+//!   convention: after sorting by `ts`, each price `p_i` is weighted by
+//!   `t_i - t_{i-1}` (the first price has weight zero), so
+//!   `twap = Σ(t_i-t_{i-1})*p_i / Σ(t_i-t_{i-1})`. When all timestamps
+//!   are equal the price at the greatest timestamp (smallest value on a
+//!   tie) is returned. Prices are accumulated with exact `Decimal`
+//!   arithmetic when the price argument is NUMERIC.
+//! * `regr_*` follow PostgreSQL's `(Y, X)` argument order: the **first**
+//!   argument is the dependent variable Y, the **second** the independent
+//!   variable X. `regr_slope = cov(X,Y)/var_pop(X)`.
+//! * `skewness` is the population moment coefficient `m3/m2^(3/2)`;
+//!   `kurtosis` is *excess* kurtosis `m4/m2^2 - 3`. NULL when the
+//!   required higher moment is undefined (n < 3 / n < 4 or m2 == 0).
+
+use std::collections::HashMap;
+use std::hash::Hash;
+
+use crate::decimal::Decimal;
+use crate::error::{Error, Result};
+
+use super::catalog::SymSnapshot;
+use super::expr::compare_values;
+use super::mem_budget::charge;
+use super::plan::AggregateDef;
+use super::value::{SqlType, Value};
+
+/// The function carried by [`super::expr::AggFunc::Ext`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ExtAggFunc {
+    BoolAnd,
+    BoolOr,
+    CountIf,
+    MaxBy,
+    MinBy,
+    Mode,
+    Product,
+    Twap,
+    RegrSlope,
+    RegrIntercept,
+    RegrCount,
+    RegrAvgx,
+    RegrAvgy,
+    RegrSxx,
+    RegrSyy,
+    RegrSxy,
+    RegrR2,
+    Skewness,
+    Kurtosis,
+    BitAnd,
+    BitOr,
+}
+
+impl ExtAggFunc {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ExtAggFunc::BoolAnd => "bool_and",
+            ExtAggFunc::BoolOr => "bool_or",
+            ExtAggFunc::CountIf => "count_if",
+            ExtAggFunc::MaxBy => "max_by",
+            ExtAggFunc::MinBy => "min_by",
+            ExtAggFunc::Mode => "mode",
+            ExtAggFunc::Product => "product",
+            ExtAggFunc::Twap => "twap",
+            ExtAggFunc::RegrSlope => "regr_slope",
+            ExtAggFunc::RegrIntercept => "regr_intercept",
+            ExtAggFunc::RegrCount => "regr_count",
+            ExtAggFunc::RegrAvgx => "regr_avgx",
+            ExtAggFunc::RegrAvgy => "regr_avgy",
+            ExtAggFunc::RegrSxx => "regr_sxx",
+            ExtAggFunc::RegrSyy => "regr_syy",
+            ExtAggFunc::RegrSxy => "regr_sxy",
+            ExtAggFunc::RegrR2 => "regr_r2",
+            ExtAggFunc::Skewness => "skewness",
+            ExtAggFunc::Kurtosis => "kurtosis",
+            ExtAggFunc::BitAnd => "bit_and",
+            ExtAggFunc::BitOr => "bit_or",
+        }
+    }
+
+    /// Resolve a lower-cased function name. `every` is the SQL-standard
+    /// alias of `bool_and`, `arg_max`/`arg_min` the kdb-style aliases of
+    /// `max_by`/`min_by`, and `prd` the kdb alias of `product`.
+    /// `weighted_avg` is an alias of the existing `wavg` and is handled
+    /// in `AggFunc::from_name`, not here.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "bool_and" | "every" => ExtAggFunc::BoolAnd,
+            "bool_or" => ExtAggFunc::BoolOr,
+            "count_if" => ExtAggFunc::CountIf,
+            "max_by" | "arg_max" => ExtAggFunc::MaxBy,
+            "min_by" | "arg_min" => ExtAggFunc::MinBy,
+            "mode" => ExtAggFunc::Mode,
+            "product" | "prd" => ExtAggFunc::Product,
+            "twap" => ExtAggFunc::Twap,
+            "regr_slope" => ExtAggFunc::RegrSlope,
+            "regr_intercept" => ExtAggFunc::RegrIntercept,
+            "regr_count" => ExtAggFunc::RegrCount,
+            "regr_avgx" => ExtAggFunc::RegrAvgx,
+            "regr_avgy" => ExtAggFunc::RegrAvgy,
+            "regr_sxx" => ExtAggFunc::RegrSxx,
+            "regr_syy" => ExtAggFunc::RegrSyy,
+            "regr_sxy" => ExtAggFunc::RegrSxy,
+            "regr_r2" => ExtAggFunc::RegrR2,
+            "skewness" => ExtAggFunc::Skewness,
+            "kurtosis" => ExtAggFunc::Kurtosis,
+            "bit_and" => ExtAggFunc::BitAnd,
+            "bit_or" => ExtAggFunc::BitOr,
+            _ => return None,
+        })
+    }
+
+    /// Number of SQL arguments (all of these are fixed-arity).
+    pub(crate) fn argc(self) -> usize {
+        match self {
+            ExtAggFunc::MaxBy
+            | ExtAggFunc::MinBy
+            | ExtAggFunc::Twap
+            | ExtAggFunc::RegrSlope
+            | ExtAggFunc::RegrIntercept
+            | ExtAggFunc::RegrCount
+            | ExtAggFunc::RegrAvgx
+            | ExtAggFunc::RegrAvgy
+            | ExtAggFunc::RegrSxx
+            | ExtAggFunc::RegrSyy
+            | ExtAggFunc::RegrSxy
+            | ExtAggFunc::RegrR2 => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Hashable key for `mode`'s frequency map. Mirrors the executor's
+/// `KeyVal` but lives here so it can be used from this module.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ModeKey {
+    Bool(bool),
+    Long(i64),
+    Float(u64),
+    Text(String),
+    Timestamp(i64),
+    Numeric(String),
+    Uuid(crate::uuid::Uuid),
+}
+
+impl ModeKey {
+    fn of(v: &Value) -> Option<Self> {
+        Some(match v {
+            Value::Null => return None,
+            Value::Bool(b) => ModeKey::Bool(*b),
+            Value::Long(x) => ModeKey::Long(*x),
+            Value::Float(f) => ModeKey::Float(if *f == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                f.to_bits()
+            }),
+            Value::Text(s) => ModeKey::Text(s.clone()),
+            Value::Timestamp(ns) => ModeKey::Timestamp(*ns),
+            Value::Numeric(d) => ModeKey::Numeric(d.canonical_key()),
+            Value::Uuid(u) => ModeKey::Uuid(*u),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum ExtAggState {
+    /// `bool_and` / `bool_or`.
+    Bool {
+        n: u64,
+        any_true: bool,
+        any_false: bool,
+        is_and: bool,
+    },
+    /// `max_by` / `min_by`: best (value, key) pair so far.
+    ByKey {
+        value: Option<Value>,
+        key: Option<Value>,
+        want_max: bool,
+    },
+    /// `mode`: value -> frequency.
+    Mode(HashMap<ModeKey, (u64, Value)>),
+    /// Exact decimal product (NUMERIC inputs).
+    ProductDec(Option<Decimal>),
+    /// i128 product (integer inputs).
+    ProductInt(Option<i128>),
+    /// f64 product (real/double inputs).
+    ProductFloat(Option<f64>),
+    /// `twap`: collected (timestamp ns, price) pairs.
+    Twap(Vec<(i64, Value)>),
+    /// Shifted power sums for skewness / kurtosis.
+    Moments4 {
+        n: u64,
+        shift: f64,
+        s1: f64,
+        s2: f64,
+        s3: f64,
+        s4: f64,
+    },
+    /// `(Y, X)` moment state for the `regr_*` family, with shifted
+    /// cross-products so values around a large offset keep precision.
+    Regr {
+        n: u64,
+        shift_x: f64,
+        shift_y: f64,
+        sx: f64,
+        sy: f64,
+        sxx: f64,
+        syy: f64,
+        sxy: f64,
+    },
+    /// `bit_and` / `bit_or` over integer inputs.
+    Bits { acc: Option<i128>, is_and: bool },
+}
+
+impl ExtAggState {
+    pub(crate) fn new(func: ExtAggFunc, def: &AggregateDef) -> Self {
+        match func {
+            ExtAggFunc::BoolAnd | ExtAggFunc::BoolOr => ExtAggState::Bool {
+                n: 0,
+                any_true: false,
+                any_false: false,
+                is_and: func == ExtAggFunc::BoolAnd,
+            },
+            ExtAggFunc::MaxBy | ExtAggFunc::MinBy => ExtAggState::ByKey {
+                value: None,
+                key: None,
+                want_max: func == ExtAggFunc::MaxBy,
+            },
+            ExtAggFunc::CountIf => {
+                // The planner rewrites count_if into count(CASE ...),
+                // never reaching this state; keep a reachable default.
+                ExtAggState::Bool {
+                    n: 0,
+                    any_true: false,
+                    any_false: false,
+                    is_and: true,
+                }
+            }
+            ExtAggFunc::Mode => ExtAggState::Mode(HashMap::new()),
+            ExtAggFunc::Product => match def.ty {
+                SqlType::Numeric(_) => ExtAggState::ProductDec(None),
+                SqlType::Float | SqlType::Real => ExtAggState::ProductFloat(None),
+                _ => ExtAggState::ProductInt(None),
+            },
+            ExtAggFunc::Twap => ExtAggState::Twap(Vec::new()),
+            ExtAggFunc::Skewness | ExtAggFunc::Kurtosis => ExtAggState::Moments4 {
+                n: 0,
+                shift: 0.0,
+                s1: 0.0,
+                s2: 0.0,
+                s3: 0.0,
+                s4: 0.0,
+            },
+            ExtAggFunc::RegrSlope
+            | ExtAggFunc::RegrIntercept
+            | ExtAggFunc::RegrCount
+            | ExtAggFunc::RegrAvgx
+            | ExtAggFunc::RegrAvgy
+            | ExtAggFunc::RegrSxx
+            | ExtAggFunc::RegrSyy
+            | ExtAggFunc::RegrSxy
+            | ExtAggFunc::RegrR2 => ExtAggState::Regr {
+                n: 0,
+                shift_x: 0.0,
+                shift_y: 0.0,
+                sx: 0.0,
+                sy: 0.0,
+                sxx: 0.0,
+                syy: 0.0,
+                sxy: 0.0,
+            },
+            ExtAggFunc::BitAnd | ExtAggFunc::BitOr => ExtAggState::Bits {
+                acc: None,
+                is_and: func == ExtAggFunc::BitAnd,
+            },
+        }
+    }
+
+    /// Add one row. `args[0]` is the primary SQL argument; `args[1]` the
+    /// second operand (key / price / X), where applicable.
+    pub(crate) fn update(&mut self, args: &[Option<&Value>], dict: &SymSnapshot) -> Result<()> {
+        let first = args.first().copied().flatten();
+        let second = args.get(1).copied().flatten();
+        match self {
+            ExtAggState::Bool {
+                n,
+                any_true,
+                any_false,
+                ..
+            } => {
+                let Some(v) = first else { return Ok(()) };
+                match v {
+                    Value::Bool(true) => *any_true = true,
+                    Value::Bool(false) => *any_false = true,
+                    Value::Null => return Ok(()),
+                    _ => {
+                        return Err(Error::TypeError(format!(
+                            "{} requires a boolean argument",
+                            "bool_and/bool_or"
+                        )))
+                    }
+                }
+                *n += 1;
+            }
+            ExtAggState::ByKey {
+                value,
+                key,
+                want_max,
+            } => {
+                let (Some(v), Some(k)) = (first, second) else {
+                    return Ok(());
+                };
+                if v.is_null() || k.is_null() {
+                    return Ok(());
+                }
+                let replace = match (value.as_ref(), key.as_ref()) {
+                    (Some(bv), Some(bk)) => {
+                        let ord = compare_values(k, bk, dict);
+                        let better = if *want_max {
+                            ord == std::cmp::Ordering::Greater
+                        } else {
+                            ord == std::cmp::Ordering::Less
+                        };
+                        // A tie is resolved by the value so partial
+                        // states merge identically in any task order.
+                        better
+                            || (ord == std::cmp::Ordering::Equal
+                                && compare_values(v, bv, dict) == std::cmp::Ordering::Less)
+                    }
+                    _ => true,
+                };
+                if replace {
+                    *value = Some(v.clone());
+                    *key = Some(k.clone());
+                }
+            }
+            ExtAggState::Mode(counts) => {
+                let Some(v) = first else { return Ok(()) };
+                let Some(key) = ModeKey::of(v) else {
+                    return Ok(());
+                };
+                match counts.get_mut(&key) {
+                    Some((n, _)) => *n += 1,
+                    None => {
+                        charge(96)?;
+                        counts.insert(key, (1, v.clone()));
+                    }
+                }
+            }
+            ExtAggState::ProductDec(product) => {
+                let Some(v) = first else { return Ok(()) };
+                if v.is_null() {
+                    return Ok(());
+                }
+                let d = as_decimal(v)?;
+                if d.is_special() {
+                    return Ok(());
+                }
+                *product = Some(match product.take() {
+                    None => d,
+                    Some(p) => p.mul(&d)?,
+                });
+            }
+            ExtAggState::ProductInt(product) => {
+                let Some(v) = first else { return Ok(()) };
+                if v.is_null() {
+                    return Ok(());
+                }
+                let x = as_i128(v)?;
+                *product = Some(product.map_or(x, |p| p.saturating_mul(x)));
+            }
+            ExtAggState::ProductFloat(product) => {
+                let Some(v) = first else { return Ok(()) };
+                if v.is_null() {
+                    return Ok(());
+                }
+                let x = as_f64(v)?;
+                if x.is_nan() {
+                    return Ok(());
+                }
+                *product = Some(product.map_or(x, |p| p * x));
+            }
+            ExtAggState::Twap(pairs) => {
+                let (Some(ts), Some(px)) = (first, second) else {
+                    return Ok(());
+                };
+                if ts.is_null() || px.is_null() {
+                    return Ok(());
+                }
+                let ns = match ts {
+                    Value::Timestamp(ns) => *ns,
+                    Value::Long(ns) => *ns,
+                    _ => {
+                        return Err(Error::TypeError(
+                            "twap requires a timestamp first argument".into(),
+                        ))
+                    }
+                };
+                charge(32)?;
+                pairs.push((ns, px.clone()));
+            }
+            ExtAggState::Moments4 {
+                n,
+                shift,
+                s1,
+                s2,
+                s3,
+                s4,
+            } => {
+                let Some(v) = first else { return Ok(()) };
+                if v.is_null() {
+                    return Ok(());
+                }
+                let x = as_f64(v)?;
+                if !x.is_finite() {
+                    return Ok(());
+                }
+                if *n == 0 {
+                    *shift = x;
+                }
+                let d = x - *shift;
+                let d2 = d * d;
+                let d3 = d2 * d;
+                *n += 1;
+                *s1 += d;
+                *s2 += d2;
+                *s3 += d3;
+                *s4 += d3 * d;
+            }
+            ExtAggState::Regr {
+                n,
+                shift_x,
+                shift_y,
+                sx,
+                sy,
+                sxx,
+                syy,
+                sxy,
+            } => {
+                // PostgreSQL argument order is regr_*(Y, X): the first
+                // SQL argument is Y (dependent), the second is X.
+                let (Some(yv), Some(xv)) = (first, second) else {
+                    return Ok(());
+                };
+                if yv.is_null() || xv.is_null() {
+                    return Ok(());
+                }
+                let x = as_f64(xv)?;
+                let y = as_f64(yv)?;
+                if !x.is_finite() || !y.is_finite() {
+                    return Ok(());
+                }
+                if *n == 0 {
+                    *shift_x = x;
+                    *shift_y = y;
+                }
+                let dx = x - *shift_x;
+                let dy = y - *shift_y;
+                *n += 1;
+                *sx += dx;
+                *sy += dy;
+                *sxx += dx * dx;
+                *syy += dy * dy;
+                *sxy += dx * dy;
+            }
+            ExtAggState::Bits { acc, is_and } => {
+                let Some(v) = first else { return Ok(()) };
+                if v.is_null() {
+                    return Ok(());
+                }
+                let x = as_i128(v)?;
+                *acc = Some(match acc.take() {
+                    None => x,
+                    Some(a) if *is_and => a & x,
+                    Some(a) => a | x,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn merge(&mut self, other: ExtAggState, dict: &SymSnapshot) -> Result<()> {
+        match (self, other) {
+            (
+                ExtAggState::Bool {
+                    n,
+                    any_true,
+                    any_false,
+                    ..
+                },
+                ExtAggState::Bool {
+                    n: on,
+                    any_true: ot,
+                    any_false: of,
+                    ..
+                },
+            ) => {
+                *n += on;
+                *any_true |= ot;
+                *any_false |= of;
+            }
+            (
+                ExtAggState::ByKey {
+                    value,
+                    key,
+                    want_max,
+                },
+                ExtAggState::ByKey {
+                    value: ov, key: ok, ..
+                },
+            ) => {
+                if let (Some(bv), Some(bk), Some(v), Some(k)) =
+                    (value.as_ref(), key.as_ref(), ov.as_ref(), ok.as_ref())
+                {
+                    let ord = compare_values(k, bk, dict);
+                    let better = if *want_max {
+                        ord == std::cmp::Ordering::Greater
+                    } else {
+                        ord == std::cmp::Ordering::Less
+                    };
+                    if better
+                        || (ord == std::cmp::Ordering::Equal
+                            && compare_values(v, bv, dict) == std::cmp::Ordering::Less)
+                    {
+                        *value = Some(v.clone());
+                        *key = Some(k.clone());
+                    }
+                } else if value.is_none() {
+                    *value = ov;
+                    *key = ok;
+                }
+            }
+            (ExtAggState::Mode(dst), ExtAggState::Mode(src)) => {
+                for (k, (on, ov)) in src {
+                    match dst.get_mut(&k) {
+                        Some((n, _)) => *n += on,
+                        None => {
+                            dst.insert(k, (on, ov));
+                        }
+                    }
+                }
+            }
+            (ExtAggState::ProductDec(dst), ExtAggState::ProductDec(src)) => {
+                *dst = match (dst.take(), src) {
+                    (None, o) | (o, None) => o,
+                    (Some(a), Some(b)) => Some(a.mul(&b)?),
+                };
+            }
+            (ExtAggState::ProductInt(dst), ExtAggState::ProductInt(src)) => {
+                *dst = match (dst.take(), src) {
+                    (None, o) | (o, None) => o,
+                    (Some(a), Some(b)) => Some(a.saturating_mul(b)),
+                };
+            }
+            (ExtAggState::ProductFloat(dst), ExtAggState::ProductFloat(src)) => {
+                *dst = match (dst.take(), src) {
+                    (None, o) | (o, None) => o,
+                    (Some(a), Some(b)) => Some(a * b),
+                };
+            }
+            (ExtAggState::Twap(dst), ExtAggState::Twap(mut src)) => {
+                charge((src.len() as u64).saturating_mul(32))?;
+                dst.append(&mut src);
+            }
+            (
+                ExtAggState::Moments4 {
+                    n,
+                    shift,
+                    s1,
+                    s2,
+                    s3,
+                    s4,
+                },
+                ExtAggState::Moments4 {
+                    n: on,
+                    shift: os,
+                    s1: o1,
+                    s2: o2,
+                    s3: o3,
+                    s4: o4,
+                },
+            ) => {
+                if on == 0 {
+                    return Ok(());
+                }
+                if *n == 0 {
+                    *n = on;
+                    *shift = os;
+                    *s1 = o1;
+                    *s2 = o2;
+                    *s3 = o3;
+                    *s4 = o4;
+                    return Ok(());
+                }
+                let d = os - *shift;
+                let d2 = d * d;
+                let d3 = d2 * d;
+                let d4 = d3 * d;
+                *s4 += o4 + 4.0 * d * o3 + 6.0 * d2 * o2 + 4.0 * d3 * o1 + on as f64 * d4;
+                *s3 += o3 + 3.0 * d * o2 + 3.0 * d2 * o1 + on as f64 * d3;
+                *s2 += o2 + 2.0 * d * o1 + on as f64 * d2;
+                *s1 += o1 + on as f64 * d;
+                *n += on;
+            }
+            (
+                ExtAggState::Regr {
+                    n,
+                    shift_x,
+                    shift_y,
+                    sx,
+                    sy,
+                    sxx,
+                    syy,
+                    sxy,
+                },
+                ExtAggState::Regr {
+                    n: on,
+                    shift_x: osx,
+                    shift_y: osy,
+                    sx: os,
+                    sy: ot,
+                    sxx: oss,
+                    syy: ott,
+                    sxy: ost,
+                },
+            ) => {
+                if on == 0 {
+                    return Ok(());
+                }
+                if *n == 0 {
+                    *n = on;
+                    *shift_x = osx;
+                    *shift_y = osy;
+                    *sx = os;
+                    *sy = ot;
+                    *sxx = oss;
+                    *syy = ott;
+                    *sxy = ost;
+                    return Ok(());
+                }
+                let dx = osx - *shift_x;
+                let dy = osy - *shift_y;
+                let bn = on as f64;
+                *sxy += ost + dx * ot + dy * os + bn * dx * dy;
+                *sxx += oss + 2.0 * dx * os + bn * dx * dx;
+                *syy += ott + 2.0 * dy * ot + bn * dy * dy;
+                *sx += os + bn * dx;
+                *sy += ot + bn * dy;
+                *n += on;
+            }
+            (ExtAggState::Bits { acc, is_and }, ExtAggState::Bits { acc: oa, .. }) => {
+                *acc = match (acc.take(), oa) {
+                    (None, o) | (o, None) => o,
+                    (Some(a), Some(b)) if *is_and => Some(a & b),
+                    (Some(a), Some(b)) => Some(a | b),
+                };
+            }
+            _ => {
+                return Err(Error::TypeError(
+                    "extension aggregate state kind mismatch while merging".into(),
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finalize(
+        &self,
+        func: ExtAggFunc,
+        def: &AggregateDef,
+        dict: &SymSnapshot,
+    ) -> Result<Value> {
+        match self {
+            ExtAggState::Bool {
+                n,
+                any_true,
+                any_false,
+                is_and,
+            } => {
+                if *n == 0 {
+                    Ok(Value::Null)
+                } else if *is_and {
+                    Ok(Value::Bool(!*any_false))
+                } else {
+                    Ok(Value::Bool(*any_true))
+                }
+            }
+            ExtAggState::ByKey { value, .. } => Ok(value.clone().unwrap_or(Value::Null)),
+            ExtAggState::Mode(counts) => {
+                let mut best: Option<(&Value, u64)> = None;
+                for (cnt, val) in counts.values() {
+                    let replace = match best {
+                        None => true,
+                        Some((bv, bn)) => {
+                            *cnt > bn
+                                || (*cnt == bn
+                                    && compare_values(val, bv, dict) == std::cmp::Ordering::Less)
+                        }
+                    };
+                    if replace {
+                        best = Some((val, *cnt));
+                    }
+                }
+                Ok(best.map_or(Value::Null, |(v, _)| v.clone()))
+            }
+            ExtAggState::ProductDec(p) => Ok(p
+                .as_ref()
+                .map_or(Value::Null, |d| Value::Numeric(d.clone()))),
+            ExtAggState::ProductInt(p) => Ok(match p {
+                None => Value::Null,
+                Some(v) if matches!(def.ty, SqlType::Numeric(_)) => {
+                    Value::Numeric(Decimal::from_i128(*v))
+                }
+                Some(v) => Value::Long(*v as i64),
+            }),
+            ExtAggState::ProductFloat(p) => Ok(p.map_or(Value::Null, float_value)),
+            ExtAggState::Twap(pairs) => finalize_twap(pairs, def, dict),
+            ExtAggState::Moments4 {
+                n, s1, s2, s3, s4, ..
+            } => {
+                if *n == 0 {
+                    return Ok(Value::Null);
+                }
+                let nf = *n as f64;
+                let mean = *s1 / nf;
+                let m2 = (*s2 / nf - mean * mean).max(0.0);
+                if m2 == 0.0 || !m2.is_finite() {
+                    return Ok(Value::Null);
+                }
+                let m3 = *s3 / nf - 3.0 * mean * (*s2 / nf) + 2.0 * mean * mean * mean;
+                let m4 = *s4 / nf - 4.0 * mean * (*s3 / nf) + 6.0 * mean * mean * (*s2 / nf)
+                    - 3.0 * mean.powi(4);
+                let value = match func {
+                    ExtAggFunc::Skewness if *n >= 3 => m3 / (m2 * m2.sqrt()),
+                    ExtAggFunc::Kurtosis if *n >= 4 => m4 / (m2 * m2) - 3.0,
+                    _ => return Ok(Value::Null),
+                };
+                Ok(float_value(value))
+            }
+            ExtAggState::Regr {
+                n,
+                shift_x,
+                shift_y,
+                sx,
+                sy,
+                sxx,
+                syy,
+                sxy,
+            } => {
+                // regr_count is 0 on an empty group, like count(col).
+                if func == ExtAggFunc::RegrCount {
+                    return Ok(Value::Long(*n as i64));
+                }
+                if *n == 0 {
+                    return Ok(Value::Null);
+                }
+                let nf = *n as f64;
+                // Centered sums are invariant to the shift used during
+                // accumulation.
+                let cxx = (*sxx - *sx * *sx / nf).max(0.0);
+                let cyy = (*syy - *sy * *sy / nf).max(0.0);
+                let cxy = *sxy - *sx * *sy / nf;
+                Ok(match func {
+                    ExtAggFunc::RegrCount => Value::Long(*n as i64),
+                    // `sx`/`sy` are sums of deviations from the shift:
+                    // restore the shift before reporting a mean.
+                    ExtAggFunc::RegrAvgx => float_value(*shift_x + *sx / nf),
+                    ExtAggFunc::RegrAvgy => float_value(*shift_y + *sy / nf),
+                    ExtAggFunc::RegrSxx => float_value(cxx),
+                    ExtAggFunc::RegrSyy => float_value(cyy),
+                    ExtAggFunc::RegrSxy => float_value(cxy),
+                    ExtAggFunc::RegrSlope | ExtAggFunc::RegrIntercept => {
+                        if *n < 2 || cxx == 0.0 {
+                            Value::Null
+                        } else {
+                            let slope = cxy / cxx;
+                            let value = if func == ExtAggFunc::RegrSlope {
+                                slope
+                            } else {
+                                let mx = *shift_x + *sx / nf;
+                                let my = *shift_y + *sy / nf;
+                                my - slope * mx
+                            };
+                            float_value(value)
+                        }
+                    }
+                    ExtAggFunc::RegrR2 => {
+                        if cxx == 0.0 {
+                            Value::Null
+                        } else if cyy == 0.0 {
+                            Value::Float(1.0)
+                        } else {
+                            let r = cxy / (cxx * cyy).sqrt();
+                            float_value(r.clamp(-1.0, 1.0).powi(2))
+                        }
+                    }
+                    _ => Value::Null,
+                })
+            }
+            ExtAggState::Bits { acc, .. } => Ok(match acc {
+                None => Value::Null,
+                Some(v) if matches!(def.ty, SqlType::Numeric(_)) => {
+                    Value::Numeric(Decimal::from_i128(*v))
+                }
+                Some(v) => Value::Long(*v as i64),
+            }),
+        }
+    }
+}
+
+fn finalize_twap(pairs: &[(i64, Value)], def: &AggregateDef, dict: &SymSnapshot) -> Result<Value> {
+    if pairs.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut sorted: Vec<(i64, &Value)> = pairs.iter().map(|(t, v)| (*t, v)).collect();
+    sorted.sort_by_key(|a| a.0);
+    let numeric = matches!(def.ty, SqlType::Numeric(_));
+    if numeric {
+        let mut weighted: Option<Decimal> = None;
+        let mut total: i128 = 0;
+        for w in sorted.windows(2) {
+            let delta = (w[1].0 as i128) - (w[0].0 as i128);
+            if delta <= 0 {
+                continue;
+            }
+            let px = as_decimal(w[0].1)?;
+            if px.is_special() {
+                continue;
+            }
+            weighted = Some(match weighted.take() {
+                None => px.mul(&Decimal::from_i128(delta))?,
+                Some(s) => s.add(&px.mul(&Decimal::from_i128(delta))?)?,
+            });
+            total += delta;
+        }
+        if total == 0 {
+            return Ok(tie_price(&sorted, dict));
+        }
+        let d = weighted.unwrap_or_else(|| Decimal::zero(0));
+        Ok(Value::Numeric(d.div(&Decimal::from_i128(total))?))
+    } else {
+        let mut weighted = 0.0f64;
+        let mut total = 0.0f64;
+        for w in sorted.windows(2) {
+            let delta = (w[1].0 as f64) - (w[0].0 as f64);
+            if delta <= 0.0 {
+                continue;
+            }
+            let px = as_f64(w[0].1)?;
+            if px.is_nan() {
+                continue;
+            }
+            weighted += px * delta;
+            total += delta;
+        }
+        if total == 0.0 {
+            return Ok(tie_price(&sorted, dict));
+        }
+        Ok(float_value(weighted / total))
+    }
+}
+
+/// Price to return when every timestamp is equal (zero total weight):
+/// the value at the greatest timestamp, smallest value on a tie, so the
+/// result is independent of task order.
+fn tie_price(sorted: &[(i64, &Value)], dict: &SymSnapshot) -> Value {
+    let Some(max_ts) = sorted.iter().map(|(t, _)| *t).max() else {
+        return Value::Null;
+    };
+    let mut best: Option<&Value> = None;
+    for (t, v) in sorted {
+        if *t == max_ts
+            && best.is_none_or(|b| compare_values(v, b, dict) == std::cmp::Ordering::Less)
+        {
+            best = Some(v);
+        }
+    }
+    best.map_or(Value::Null, |v| v.clone())
+}
+
+fn float_value(f: f64) -> Value {
+    if f.is_nan() || f.is_infinite() {
+        Value::Null
+    } else {
+        Value::Float(f)
+    }
+}
+
+fn as_f64(v: &Value) -> Result<f64> {
+    Ok(match v {
+        Value::Long(x) => *x as f64,
+        Value::Float(x) => *x,
+        Value::Numeric(d) => d.to_f64(),
+        Value::Timestamp(ns) => *ns as f64,
+        _ => return Err(Error::TypeError("expected a numeric value".into())),
+    })
+}
+
+fn as_decimal(v: &Value) -> Result<Decimal> {
+    Ok(match v {
+        Value::Long(x) => Decimal::from_i64(*x),
+        Value::Float(x) => Decimal::from_f64(*x),
+        Value::Numeric(d) => d.clone(),
+        _ => return Err(Error::TypeError("expected a numeric value".into())),
+    })
+}
+
+fn as_i128(v: &Value) -> Result<i128> {
+    Ok(match v {
+        Value::Long(x) => i128::from(*x),
+        Value::Numeric(d) => {
+            let f = d.to_f64();
+            if !f.is_finite() {
+                return Err(Error::TypeError(
+                    "integer aggregate got a non-integer value".into(),
+                ));
+            }
+            f.trunc() as i128
+        }
+        Value::Float(x) => x.trunc() as i128,
+        _ => return Err(Error::TypeError("expected an integer value".into())),
+    })
+}
