@@ -818,7 +818,12 @@ fn update_racing_parked_vacuum_build_settles() {
     seed_many(&e, 100);
     ok(&e, "DELETE FROM t WHERE n < 50");
 
-    esuyo_tsdb::bg_vacuum::set_pause(2);
+    // Scope the pause to this engine's partitions: the hook state is
+    // process-global, and other tests in this binary run their own
+    // vacuums. Unscoped, those foreign vacuums park at the hook and
+    // satisfy `wait_pause` before this test's vacuum is parked, so the
+    // UPDATE barrier check below races with them.
+    esuyo_tsdb::bg_vacuum::set_pause_for_root(2, e.root());
     let vac = {
         let e = Arc::clone(&e);
         std::thread::spawn(move || {

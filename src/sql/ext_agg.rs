@@ -106,6 +106,43 @@ impl ExtAggFunc {
         }
     }
 
+    /// Every name (canonical and alias spellings) that
+    /// [`ExtAggFunc::from_name`] resolves (review N3 registry).
+    #[allow(dead_code)] // registry API (review N3); used via AggFunc::all_names
+    pub(crate) fn all_names() -> Vec<&'static str> {
+        vec![
+            "bool_and",
+            "every",
+            "bool_or",
+            "count_if",
+            "max_by",
+            "arg_max",
+            "min_by",
+            "arg_min",
+            "mode",
+            "product",
+            "prd",
+            "twap",
+            "regr_slope",
+            "regr_intercept",
+            "regr_count",
+            "regr_avgx",
+            "regr_avgy",
+            "regr_sxx",
+            "regr_syy",
+            "regr_sxy",
+            "regr_r2",
+            "skewness",
+            "kurtosis",
+            "bit_and",
+            "bit_or",
+            "json_agg",
+            "jsonb_agg",
+            "json_object_agg",
+            "jsonb_object_agg",
+        ]
+    }
+
     /// Resolve a lower-cased function name. `every` is the SQL-standard
     /// alias of `bool_and`, `arg_max`/`arg_min` the kdb-style aliases of
     /// `max_by`/`min_by`, and `prd` the kdb alias of `product`.

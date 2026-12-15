@@ -581,6 +581,14 @@ pub(crate) fn substitute_excluded(expr: &Expr, offset: usize, replacement: &[Val
             right: Box::new(substitute_excluded(right, offset, replacement)),
             negated: *negated,
         },
+        Expr::StrictNull { args, body, ty } => Expr::StrictNull {
+            args: args
+                .iter()
+                .map(|a| substitute_excluded(a, offset, replacement))
+                .collect(),
+            body: Box::new(substitute_excluded(body, offset, replacement)),
+            ty: *ty,
+        },
         Expr::ScalarSubquery { .. } | Expr::Exists { .. } => expr.clone(),
         Expr::InSubquery {
             expr,

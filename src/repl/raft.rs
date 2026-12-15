@@ -1328,7 +1328,15 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 }
                 if let Some(e) = failure {
                     if wal.last_seq() > prev_last {
-                        let _ = wal.truncate_after(prev_last);
+                        // F4: never swallow a truncate error here. The
+                        // WAL must not be left in a partially truncated
+                        // state while the original error is returned as
+                        // if the cleanup succeeded.
+                        if let Err(te) = wal.truncate_after(prev_last) {
+                            return Err(Error::Io(std::io::Error::other(format!(
+                                "raft log truncate cleanup failed: {te}; original failure: {e}"
+                            ))));
+                        }
                     }
                     return Err(e);
                 }
