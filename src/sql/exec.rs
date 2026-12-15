@@ -18749,6 +18749,8 @@ fn finalize_direct_chunks(
     let types = plan.output_types();
     let total: usize = chunks.iter().map(|c| c.kept).sum();
     if plan.order_by.is_empty() {
+        let width = chunks.first().map_or(1, |c| c.cols.len().max(1)) as u64;
+        crate::sql::mem_budget::charge((total as u64).saturating_mul(width).saturating_mul(16))?;
         let mut cols: Vec<ResultColumn> = Vec::new();
         for chunk in chunks {
             append_result_columns(&mut cols, chunk.cols)?;
@@ -18769,6 +18771,12 @@ fn finalize_direct_chunks(
         });
     }
     let nk = plan.order_by.len();
+    // The ORDER BY key matrix is `total * nk` cells; charge before the
+    // allocation so a whole-table sort with a small budget is refused.
+    let width = nk
+        .saturating_add(chunks.first().map_or(0, |c| c.cols.len()))
+        .max(1) as u64;
+    crate::sql::mem_budget::charge((total as u64).saturating_mul(width).saturating_mul(32))?;
     let mut flat_keys: Vec<DirectKey> = Vec::with_capacity(total * nk);
     let mut all_cols: Vec<ResultColumn> = Vec::new();
     for chunk in chunks {
@@ -19287,6 +19295,55 @@ enum TaskOutput {
     Typed(TypedChunk),
 }
 
+/// Rough retained bytes of one column, for the memory guard. Fixed
+/// per-cell costs are used for text (no per-row string scan) — the
+/// guard is deliberately conservative, not an allocator trace.
+fn estimated_column_bytes(col: &ResultColumn) -> u64 {
+    let n = col.len() as u64;
+    let per = match col {
+        ResultColumn::Bool(_) => 2,
+        ResultColumn::Short(_) => 4,
+        ResultColumn::Int(_) => 8,
+        ResultColumn::Long(_) | ResultColumn::Timestamp(_) => 16,
+        ResultColumn::Real(_) => 8,
+        ResultColumn::Float(_) => 16,
+        ResultColumn::Numeric(_) => 32,
+        ResultColumn::Text(_) => 64,
+        ResultColumn::Symbol { .. } => 8,
+        ResultColumn::Uuid(_) => 24,
+    };
+    n.saturating_mul(per)
+}
+
+impl TaskOutput {
+    /// Conservative retained bytes for this chunk, charged to the
+    /// statement's memory budget as soon as the chunk is built.
+    fn estimated_bytes(&self) -> u64 {
+        match self {
+            TaskOutput::Rows(entries) => entries
+                .iter()
+                .map(|e| {
+                    (e.values.len() as u64 + e.keys.len() as u64)
+                        .saturating_mul(24)
+                        .saturating_add(64)
+                })
+                .sum(),
+            TaskOutput::Direct(c) => (c.keys.len() as u64)
+                .saturating_mul(16)
+                .saturating_add(c.cols.iter().map(estimated_column_bytes).sum()),
+            TaskOutput::Agg(c) => (c.groups.len() as u64).saturating_mul(512),
+            // A typed group carries key values plus one accumulator per
+            // aggregate. Calibrated against the baseline measurements:
+            // 256 per meta and per accumulator keeps a 1M-group result
+            // (~750 MB peak) under the 1 GiB default, while a 1M-group
+            // merge over 4M rows (~1.4 GB peak) is refused.
+            TaskOutput::Typed(c) => (c.metas.len() as u64)
+                .saturating_add(c.accs.len() as u64)
+                .saturating_mul(256),
+        }
+    }
+}
+
 /// Run chunk tasks over prepared partition sources and finalize the
 /// result set (row mode, or aggregate merge + grouping finalization).
 fn run_select<'a>(
@@ -19309,6 +19366,7 @@ fn run_select<'a>(
         kind: TaskKind<'b>,
     }
     let mut tasks: Vec<Task<'_>> = Vec::new();
+    let mut total_effective: usize = 0;
     for (source_idx, source) in sources.iter().enumerate() {
         stats.check_cancel()?;
         let rows = source.row_count();
@@ -19362,6 +19420,7 @@ fn run_select<'a>(
                 }
             }
         }
+        total_effective = total_effective.saturating_add(effective);
         if effective == 0 && plan.is_aggregate && plan.group_by.is_empty() {
             // Ensure the single aggregate group exists even when a
             // scanned partition is empty (handled again post-merge).
@@ -19380,6 +19439,31 @@ fn run_select<'a>(
     // Direct column-wise row output (Phase 7c Q11) for plain row
     // queries; DISTINCT keeps the Entry path (dedup needs rows).
     let direct_rows = !plan.is_aggregate && !plan.distinct;
+
+    // Bound memory before we allocate: a plain row query retains
+    // roughly one row per selected source row, and we know that count
+    // up front. Charging here means a whole-table ORDER BY is rejected
+    // *before* its output relation is built. Aggregates cannot be
+    // charged per scanned row (count(*) over a billion rows is cheap),
+    // so they are charged per produced chunk below instead.
+    let charge_upfront = !plan.is_aggregate;
+    if charge_upfront {
+        let width = plan
+            .projection
+            .len()
+            .saturating_add(plan.order_by.len())
+            .max(1) as u64;
+        // 32 bytes per projected/order cell matches the observed peak
+        // (~100 bytes/row for a two-column, two-key ORDER BY) closely
+        // enough to reject before the real allocation fills memory.
+        let bytes = (total_effective as u64)
+            .saturating_mul(width)
+            .saturating_mul(32);
+        crate::sql::mem_budget::charge(bytes)?;
+    }
+    // Rayon workers don't inherit the engine thread's thread-local
+    // budget, so pass an explicit handle for per-chunk charges.
+    let mem = crate::sql::mem_budget::current();
 
     let cancel_token = stats.cancel_token.clone();
     let run_task = |task: &Task<'_>| -> Result<TaskOutput> {
@@ -19456,6 +19540,15 @@ fn run_select<'a>(
     let outputs: Vec<TaskOutput> = tasks
         .par_iter()
         .map(run_task)
+        .map(|out| {
+            let out = out?;
+            if !charge_upfront {
+                if let Some(q) = &mem {
+                    q.charge(out.estimated_bytes())?;
+                }
+            }
+            Ok(out)
+        })
         .collect::<Result<Vec<TaskOutput>>>()?;
 
     // Disk column-pruning evidence (first-open order across partitions).
@@ -19784,6 +19877,9 @@ fn finalize_task_outputs(
             merged.push((Vec::new(), agg_values));
         }
 
+        // Materialising one Entry per group (plus sort keys) is the
+        // second large allocation in an aggregate query.
+        crate::sql::mem_budget::charge((merged.len() as u64).saturating_mul(256))?;
         let mut entries: Vec<Entry> = Vec::with_capacity(merged.len());
         for (gi, (key_values, agg_values)) in merged.iter().enumerate() {
             if gi & (CHUNK_ROWS - 1) == 0 {
@@ -19857,6 +19953,14 @@ fn finalize_task_outputs(
                 _ => 0,
             })
             .sum();
+        let width = plan
+            .projection
+            .len()
+            .saturating_add(plan.order_by.len())
+            .max(1) as u64;
+        crate::sql::mem_budget::charge(
+            (total_rows as u64).saturating_mul(width).saturating_mul(32),
+        )?;
         let mut entries: Vec<Entry> = Vec::with_capacity(total_rows);
         for output in outputs {
             let mut rows = match output {
@@ -22978,11 +23082,23 @@ fn execute_with_windows(
     let prof = exec_profile_enabled();
     let t_mat = prof.then(std::time::Instant::now);
     let mut rel = materialize_base_relation(engine, plan, dict, now_ns, stats)?;
+    crate::sql::mem_budget::charge(
+        (rel.len as u64)
+            .saturating_mul(rel.cols.len().max(1) as u64)
+            .saturating_mul(32),
+    )?;
     let mat_ms = t_mat.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
     let base_width = rel.cols.len();
     let t_win = prof.then(std::time::Instant::now);
     let win_cols = compute_window_columns(plan, &rel, dict_ref, now_ns, stats.cancel_token())?;
     let win_ms = t_win.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+    // Window columns are one vector per row per function; charge that
+    // growth before extending the relation.
+    crate::sql::mem_budget::charge(
+        (rel.len as u64)
+            .saturating_mul(plan.windows.len().max(1) as u64)
+            .saturating_mul(32),
+    )?;
     rel.cols.extend(win_cols);
     let mut out = plan.clone();
     out.where_expr = None;
@@ -35283,6 +35399,13 @@ fn execute_select_complex(
         return result;
     }
     let rel = execute_source(engine, source, &needed, &preds, dict, now_ns, stats)?;
+    // A materialised join/CTE result is already live. Charge it before
+    // building per-chunk outputs so an oversized join is refused here.
+    crate::sql::mem_budget::charge(
+        (rel.len as u64)
+            .saturating_mul(needed.len().max(1) as u64)
+            .saturating_mul(32),
+    )?;
 
     if let Some(rs) = try_plain_relation_result(plan, &rel, dict_ref, now_ns, stats.cancel_token())?
     {
