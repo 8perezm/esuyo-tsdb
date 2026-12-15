@@ -368,56 +368,10 @@ fn upper_lower_only(canon: &str) -> bool {
 /// Format tokens, longest first. Single-letter tokens match any
 /// case; multi-letter tokens need a valid case class.
 const TOKENS: &[&str] = &[
-    "MILLISECONDS",
-    "MONTH",
-    "SSSSS",
-    "Y,YYY",
-    "YYYY",
-    "IYYY",
-    "SSSS",
-    "HH24",
-    "HH12",
-    "A.M.",
-    "P.M.",
-    "YYY",
-    "IYY",
-    "DDD",
-    "MON",
-    "DAY",
-    "TZH",
-    "TZM",
-    "YY",
-    "MM",
-    "DD",
-    "HH",
-    "MI",
-    "SS",
-    "FF1",
-    "FF2",
-    "FF3",
-    "FF4",
-    "FF5",
-    "FF6",
-    "MS",
-    "US",
-    "AM",
-    "PM",
-    "TZ",
-    "OF",
-    "DY",
-    "RM",
-    "BC",
-    "CC",
-    "IW",
-    "WW",
-    "ID",
-    "IY",
-    "Y",
-    "I",
-    "D",
-    "Q",
-    "W",
-    "J",
+    "MONTH", "SSSSS", "Y,YYY", "YYYY", "IYYY", "SSSS", "HH24", "HH12", "A.M.", "P.M.", "YYY",
+    "IYY", "DDD", "MON", "DAY", "TZH", "TZM", "YY", "MM", "DD", "HH", "MI", "SS", "FF1", "FF2",
+    "FF3", "FF4", "FF5", "FF6", "MS", "US", "AM", "PM", "TZ", "OF", "DY", "RM", "BC", "CC", "IW",
+    "WW", "ID", "IY", "Y", "I", "D", "Q", "W", "J",
 ];
 
 fn match_token(bytes: &[u8], i: usize) -> Option<(&'static str, usize, PatCase)> {
@@ -493,6 +447,11 @@ pub(crate) fn to_char_temporal(kind: &TcKind, fmt: &str) -> Result<Value> {
         let Some((canon, len, case)) = match_token(bytes, tok_at) else {
             // Literal char after any consumed modifier (the
             // modifier stays consumed, as in PG: `FMfm` → `fm`).
+            // Trailing FM/FX modifier with no following token (`FX` alone
+            // is the empty string, not an internal error).
+            if tok_at >= bytes.len() {
+                break;
+            }
             let ch = fmt[tok_at..].chars().next().expect("non-empty slice");
             out.push(ch);
             i = tok_at + ch.len_utf8();
@@ -696,7 +655,7 @@ pub(crate) fn to_char_temporal(kind: &TcKind, fmt: &str) -> Result<Value> {
                 th_value = tm.sss_total;
                 out.push_str(&tm.sss_total.to_string());
             }
-            "MS" | "MILLISECONDS" => {
+            "MS" => {
                 th_value = tm.ms_comp;
                 out.push_str(&num(tm.ms_comp, 3));
             }

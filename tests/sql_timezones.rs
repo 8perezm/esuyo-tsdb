@@ -987,13 +987,11 @@ fn zone_abbreviations_aliases_and_whitespace() {
     // by design — see USER-GUIDE).
     let e = Engine::in_memory();
     for (sql, want) in [
-        // CET is also an IANA zone name (with DST rules), so the zone
-        // file wins over the +01 abbreviation: July is CEST (+02).
-        // Pure abbreviations with no zone file (EDT/BST/IST below)
-        // stay fixed offsets.
+        // F1: explicit 'CET' is the fixed +01 abbreviation, even in
+        // July (the DST-aware IANA zone only applies to SET TIME ZONE).
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'CET'",
-            "2024-07-15 10:00:00.000000+00",
+            "2024-07-15 11:00:00.000000+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'CET'",
@@ -1013,7 +1011,7 @@ fn zone_abbreviations_aliases_and_whitespace() {
         ),
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'IST'",
-            "2024-07-15 06:30:00.000000+00",
+            "2024-07-15 10:00:00.000000+00",
         ),
         // Link names chrono-tz spells differently.
         (
@@ -1038,7 +1036,7 @@ fn zone_abbreviations_aliases_and_whitespace() {
     for bad in [
         "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE ' America/New_York'",
         "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York '",
-        "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'localtime'",
+        "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'No/Such'",
     ] {
         let err = e.execute(bad).expect_err("must reject");
         assert!(err.to_string().contains("not recognized"), "{bad}: {err}");
@@ -2197,4 +2195,457 @@ fn tz4_r6_per_row_at_time_zone_column() {
             row(&[Some("2024-11-03 06:30:00.000000+00")]),
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Review round 5 (review-tz5) regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tz5_f1_explicit_abbreviations_vs_session_zone() {
+    // Explicit zone lookups check fixed PG abbreviations before IANA
+    // zone names, so CET/EET/WET/MET are fixed offsets even in July;
+    // SET TIME ZONE keeps the DST-aware IANA zone for those spellings.
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'UTC'");
+    for (zone, wall) in [
+        ("CET", "2024-06-15 13:00:00.000000"),
+        ("cet", "2024-06-15 13:00:00.000000"),
+        ("EET", "2024-06-15 14:00:00.000000"),
+        ("WET", "2024-06-15 12:00:00.000000"),
+        ("MET", "2024-06-15 13:00:00.000000"),
+    ] {
+        assert_eq!(
+            one(
+                &e,
+                &format!("SELECT TIMESTAMPTZ '2024-06-15 12:00:00+00' AT TIME ZONE '{zone}'")
+            ),
+            wall,
+            "explicit {zone}"
+        );
+    }
+    // The same spellings in a session zone are DST-aware.
+    ok(&e, "SET TIME ZONE 'CET'");
+    assert_eq!(one(&e, "SHOW TIME ZONE"), "CET");
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-06-15 12:00:00+00'"),
+        "2024-06-15 14:00:00.000000+02"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(timezone FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "7200"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMPTZ '2024-06-15 12:00:00+00', 'TZ OF HH24')"
+        ),
+        "CEST +02 14"
+    );
+    ok(&e, "RESET TIME ZONE");
+}
+
+#[test]
+fn tz5_f2_to_timestamp_overloads_return_timestamptz() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(&e, "SELECT pg_typeof(to_timestamp(0))::text"),
+        "timestamp with time zone"
+    );
+    assert_eq!(
+        one(&e, "SELECT to_timestamp(0)"),
+        "1969-12-31 19:00:00.000000-05"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT pg_typeof(to_timestamp('2024-06-15 12:00', 'YYYY-MM-DD HH24:MI'))::text"
+        ),
+        "timestamp with time zone"
+    );
+    // The 2-arg wall time is read in the session zone.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_timestamp('2024-06-15 12:00', 'YYYY-MM-DD HH24:MI')"
+        ),
+        "2024-06-15 12:00:00.000000-04"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_timestamp('2024-06-15 12:00', 'YYYY-MM-DD HH24:MI') \
+             AT TIME ZONE 'UTC'"
+        ),
+        "2024-06-15 16:00:00.000000"
+    );
+    ok(&e, "RESET TIME ZONE");
+}
+
+#[test]
+fn tz5_f3_tzdata_aliases_and_case_insensitive_names() {
+    let e = Engine::in_memory();
+    for (input, shown) in [
+        ("Zulu", "Zulu"),
+        ("zulu", "Zulu"),
+        ("Universal", "Universal"),
+        ("universal", "Universal"),
+        ("localtime", "localtime"),
+        ("posixrules", "posixrules"),
+    ] {
+        ok(&e, &format!("SET TIME ZONE '{input}'"));
+        assert_eq!(one(&e, "SHOW TIME ZONE"), shown, "SHOW for {input}");
+    }
+    ok(&e, "SET TIME ZONE 'zulu'");
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-06-15 12:00:00+00'"),
+        "2024-06-15 12:00:00.000000+00"
+    );
+    ok(&e, "SET TIME ZONE 'localtime'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT TIMESTAMPTZ '2024-06-15 12:00:00+00', \
+             extract(timezone FROM TIMESTAMPTZ '2024-06-15 12:00:00+00')"
+        ),
+        "2024-06-15 12:00:00.000000+00"
+    );
+    ok(&e, "SET TIME ZONE 'posixrules'");
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-06-15 12:00:00+00'"),
+        "2024-06-15 08:00:00.000000-04"
+    );
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
+        "2024-01-15 07:00:00.000000-05"
+    );
+    // `Z` is still refused as a session zone (PG 22023).
+    let err = e.execute("SET TIME ZONE 'Z'").expect_err("Z rejected");
+    assert!(err.to_string().contains("not recognized"), "{err}");
+    ok(&e, "RESET TIME ZONE");
+
+    // Explicit lookups accept Zulu/Universal/localtime/posixrules and Z,
+    // and all tzdata zone names case-insensitively.
+    for (zone, wall) in [
+        ("Zulu", "2024-06-15 12:00:00.000000"),
+        ("universal", "2024-06-15 12:00:00.000000"),
+        ("localtime", "2024-06-15 12:00:00.000000"),
+        ("posixrules", "2024-06-15 08:00:00.000000"),
+        ("Z", "2024-06-15 12:00:00.000000"),
+        ("america/new_york", "2024-06-15 08:00:00.000000"),
+    ] {
+        assert_eq!(
+            one(
+                &e,
+                &format!("SELECT TIMESTAMPTZ '2024-06-15 12:00:00+00' AT TIME ZONE '{zone}'")
+            ),
+            wall,
+            "explicit {zone}"
+        );
+    }
+    ok(&e, "SET TIME ZONE 'america/new_york'");
+    assert_eq!(one(&e, "SHOW TIME ZONE"), "America/New_York");
+    ok(&e, "RESET TIME ZONE");
+}
+
+#[test]
+fn tz5_f4_make_timestamptz() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'UTC'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT pg_typeof(make_timestamptz(2024, 1, 1, 0, 0, 0, 'UTC'))::text"
+        ),
+        "timestamp with time zone"
+    );
+    // Fall-back overlap resolves to the second (EST -05) occurrence.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT make_timestamptz(2024, 11, 3, 1, 30, 0, 'America/New_York') \
+             AT TIME ZONE 'UTC'"
+        ),
+        "2024-11-03 06:30:00.000000"
+    );
+    // Explicit `'CET'` is the fixed +01 abbreviation in both seasons.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT make_timestamptz(2024, 7, 1, 12, 0, 0, 'CET') AT TIME ZONE 'UTC'"
+        ),
+        "2024-07-01 11:00:00.000000"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT make_timestamptz(2024, 1, 1, 0, 0, 0, 'CET') AT TIME ZONE 'UTC'"
+        ),
+        "2023-12-31 23:00:00.000000"
+    );
+    // PG accepts '24:00:00' and second 60 as normalizing values.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT make_timestamptz(2024, 1, 1, 24, 0, 0, 'UTC') AT TIME ZONE 'UTC'"
+        ),
+        "2024-01-02 00:00:00.000000"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT make_timestamptz(2024, 1, 1, 0, 0, 60, 'UTC') AT TIME ZONE 'UTC'"
+        ),
+        "2024-01-01 00:01:00.000000"
+    );
+    // 'Z' is an explicit UTC abbreviation.
+    assert_eq!(
+        one(&e, "SELECT make_timestamptz(2024, 1, 1, 0, 0, 0, 'Z')"),
+        "2024-01-01 00:00:00.000000+00"
+    );
+    // Any NULL argument yields NULL.
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT make_timestamptz(NULL, 1, 1, 0, 0, 0, 'UTC'), \
+             make_timestamptz(2024, 1, 1, 0, 0, 0, NULL)"
+        ),
+        vec![row(&[None, None])]
+    );
+    // 6-arg form uses the session zone.
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(&e, "SELECT make_timestamptz(2024, 11, 3, 1, 30, 0)"),
+        "2024-11-03 01:30:00.000000-05"
+    );
+    assert_eq!(
+        one(&e, "SELECT make_timestamptz(2024, 7, 1, 12, 0, 0)"),
+        "2024-07-01 12:00:00.000000-04"
+    );
+    ok(&e, "RESET TIME ZONE");
+    // Validation errors carry PostgreSQL messages (mapped to 22008/22023).
+    for (sql, needle) in [
+        (
+            "SELECT make_timestamptz(2024, 2, 30, 0, 0, 0, 'UTC')",
+            "date field value out of range: 2024-02-30",
+        ),
+        (
+            "SELECT make_timestamptz(2024, 13, 1, 0, 0, 0, 'UTC')",
+            "date field value out of range: 2024-13-01",
+        ),
+        (
+            "SELECT make_timestamptz(0, 1, 1, 0, 0, 0, 'UTC')",
+            "date field value out of range: 0-01-01",
+        ),
+        (
+            "SELECT make_timestamptz(2024, 1, 1, 0, 60, 0, 'UTC')",
+            "time field value out of range: 0:60:00",
+        ),
+        (
+            "SELECT make_timestamptz(2024, 1, 1, 24, 1, 0, 'UTC')",
+            "time field value out of range: 24:01:00",
+        ),
+        (
+            "SELECT make_timestamptz(2024, 1, 1, 0, 0, 60.1, 'UTC')",
+            "time field value out of range: 0:00:60.1",
+        ),
+        (
+            "SELECT make_timestamptz(2024, 1, 1, 0, 0, 0, 'No/Such')",
+            "not recognized",
+        ),
+        (
+            "SELECT make_timestamptz(1600, 1, 1, 0, 0, 0, 'UTC')",
+            "timestamp out of range",
+        ),
+        (
+            "SELECT make_timestamptz(2300, 1, 1, 0, 0, 0, 'UTC')",
+            "timestamp out of range",
+        ),
+    ] {
+        let err = e.execute(sql).expect_err(sql).to_string();
+        assert!(err.contains(needle), "{sql}: {err}");
+    }
+}
+
+#[test]
+fn tz5_f5_out_of_range_timestamps_refuse_clearly() {
+    // The engine stores i64 nanoseconds (1677-09-21..2262-04-11);
+    // PG's wider BC/far-date range is documented as unsupported and
+    // reports a clear 22008 timestamp-out-of-range error.
+    let e = Engine::in_memory();
+    for sql in [
+        "SELECT TIMESTAMP '0001-01-01 00:00:00'",
+        "SELECT TIMESTAMP '0000-01-01 00:00:00'",
+        "SELECT TIMESTAMP '0044-06-15 12:00:00 BC'",
+        "SELECT TIMESTAMPTZ '0044-06-15 12:00:00 BC'",
+        "SELECT TIMESTAMP '1600-01-01 00:00:00'",
+        "SELECT TIMESTAMP '2300-01-01 00:00:00'",
+        "SELECT TIMESTAMP '9999-12-31 23:59:59'",
+        "SELECT make_timestamp(1600, 1, 1, 0, 0, 0)",
+        "SELECT make_timestamp(2300, 1, 1, 0, 0, 0)",
+    ] {
+        let err = e.execute(sql).expect_err(sql).to_string();
+        assert!(
+            err.contains("timestamp out of range"),
+            "{sql}: expected timestamp out of range, got {err}"
+        );
+    }
+    // make_timestamp uses PG field validation messages too.
+    for (sql, needle) in [
+        (
+            "SELECT make_timestamp(2024, 2, 30, 0, 0, 0)",
+            "date field value out of range: 2024-02-30",
+        ),
+        (
+            "SELECT make_timestamp(2024, 1, 1, 0, 60, 0)",
+            "time field value out of range: 0:60:00",
+        ),
+    ] {
+        let err = e.execute(sql).expect_err(sql).to_string();
+        assert!(err.contains(needle), "{sql}: {err}");
+    }
+}
+
+#[test]
+fn tz5_f8_julian_is_exact_numeric() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'UTC'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT pg_typeof(extract(julian FROM TIMESTAMP '2024-01-01'))::text"
+        ),
+        "numeric"
+    );
+    for (sql, want) in [
+        (
+            "SELECT extract(julian FROM DATE '2024-01-01')::text",
+            "2460311",
+        ),
+        (
+            "SELECT extract(julian FROM TIMESTAMP '2024-01-01 00:00:00')::text",
+            "2460311.0000000000000000000000000000",
+        ),
+        (
+            "SELECT extract(julian FROM TIMESTAMP '2024-01-01 12:00:00')::text",
+            "2460311.50000000000000000000",
+        ),
+        (
+            "SELECT extract(julian FROM TIMESTAMP '2024-01-01 01:02:03')::text",
+            "2460311.04309027777777777778",
+        ),
+        (
+            "SELECT extract(julian FROM TIMESTAMP '2024-01-01 12:00:00.123456')::text",
+            "2460311.50000142888888888889",
+        ),
+        (
+            "SELECT extract(julian FROM TIMESTAMPTZ '2024-11-03 05:30:00+00')::text",
+            "2460618.22916666666666666667",
+        ),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn tz5_f9_generate_series_24h_absolute_vs_day_calendar() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    let series = |sql: &str| -> Vec<String> {
+        rows(&e, sql)
+            .into_iter()
+            .map(|r| r[0].clone().unwrap())
+            .collect()
+    };
+    // Spring forward: 24 hours is an absolute duration (wall jumps 07->08);
+    // 1 day is a calendar day (wall stays 07 across the transition).
+    assert_eq!(
+        series(
+            "SELECT ts::text FROM generate_series(\
+             TIMESTAMPTZ '2024-03-09 12:00:00+00', \
+             TIMESTAMPTZ '2024-03-11 12:00:00+00', interval '24 hours') AS g(ts) ORDER BY 1"
+        ),
+        vec![
+            "2024-03-09 07:00:00.000000-05",
+            "2024-03-10 08:00:00.000000-04",
+            "2024-03-11 08:00:00.000000-04",
+        ]
+    );
+    // Fall back: 24 absolute hours visits all three instants including 07:00-05.
+    assert_eq!(
+        series(
+            "SELECT ts::text FROM generate_series(\
+             TIMESTAMPTZ '2024-11-01 12:00:00+00', \
+             TIMESTAMPTZ '2024-11-03 12:00:00+00', interval '24 hours') AS g(ts) ORDER BY 1"
+        ),
+        vec![
+            "2024-11-01 08:00:00.000000-04",
+            "2024-11-02 08:00:00.000000-04",
+            "2024-11-03 07:00:00.000000-05",
+        ]
+    );
+    assert_eq!(
+        series(
+            "SELECT ts::text FROM generate_series(\
+             TIMESTAMPTZ '2024-03-09 12:00:00+00', \
+             TIMESTAMPTZ '2024-03-11 12:00:00+00', interval '1 day') AS g(ts) ORDER BY 1"
+        ),
+        vec![
+            "2024-03-09 07:00:00.000000-05",
+            "2024-03-10 07:00:00.000000-04",
+            "2024-03-11 07:00:00.000000-04",
+        ]
+    );
+    assert_eq!(
+        series(
+            "SELECT ts::text FROM generate_series(\
+             TIMESTAMPTZ '2024-11-01 12:00:00+00', \
+             TIMESTAMPTZ '2024-11-03 12:00:00+00', interval '1 day') AS g(ts) ORDER BY 1"
+        ),
+        vec![
+            "2024-11-01 08:00:00.000000-04",
+            "2024-11-02 08:00:00.000000-04",
+        ]
+    );
+    // `+` keeps the same distinction; date_bin treats day-like strides as
+    // absolute 24 hours and refuses months/years (PG 0A000).
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (TIMESTAMPTZ '2024-03-10 06:00:00+00' + interval '24 hours')"
+        ),
+        "2024-03-11 02:00:00.000000-04"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (TIMESTAMPTZ '2024-03-10 06:00:00+00' + interval '1 day')"
+        ),
+        "2024-03-11 01:00:00.000000-04"
+    );
+    for stride in ["24 hours", "1 day"] {
+        assert_eq!(
+            one(
+                &e,
+                &format!(
+                    "SELECT date_bin('{stride}', TIMESTAMPTZ '2024-03-10 06:00:00+00', \
+                     TIMESTAMPTZ '2024-03-09 00:00:00+00')"
+                )
+            ),
+            "2024-03-09 19:00:00.000000-05",
+            "date_bin {stride}"
+        );
+    }
+    let err = e
+        .execute(
+            "SELECT date_bin('1 month', TIMESTAMPTZ '2024-03-10 06:00:00+00', \
+             TIMESTAMPTZ '2024-03-09 00:00:00+00')",
+        )
+        .expect_err("months refused");
+    assert!(err.to_string().contains("month"), "{err}");
+    ok(&e, "RESET TIME ZONE");
 }

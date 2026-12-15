@@ -484,7 +484,9 @@ impl Expr {
             Expr::Cast { target, .. } => *target,
             Expr::Function { ty, .. } => *ty,
             Expr::Extract { field, .. } => {
-                if extract_float_field(field, 0).is_some() {
+                if field.trim().eq_ignore_ascii_case("julian") {
+                    SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)
+                } else if extract_float_field(field, 0).is_some() {
                     SqlType::Float
                 } else {
                     SqlType::Long
@@ -2927,12 +2929,12 @@ pub fn apply_function_scalar(
                 let zone = match args.get(2).copied() {
                     Some(z) if !z.is_null() => {
                         let name = scalar_to_text_string(z, dict).unwrap_or_default();
-                        tz::parse_zone(&name)?
+                        tz::parse_zone_explicit(&name)?
                     }
                     _ => tz::current_zone(),
                 };
                 Ok(Value::TimestampTz(tz::date_trunc_in_zone(
-                    &unit_text, ns, zone,
+                    &unit_text, ns, &zone,
                 )?))
             } else if args.len() > 2 && !args[2].is_null() {
                 // date_trunc(unit, timestamp, zone): truncating a plain
@@ -2940,7 +2942,7 @@ pub fn apply_function_scalar(
                 // but an unrecognized zone is an error (22023), as in
                 // PostgreSQL, not silently ignored.
                 let name = scalar_to_text_string(args[2], dict).unwrap_or_default();
-                tz::parse_zone(&name)?;
+                tz::parse_zone_explicit(&name)?;
                 Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
             } else {
                 Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
@@ -2987,7 +2989,7 @@ pub fn apply_function_scalar(
             // Borrowed text view + cached parse (tz4/R6): this arm
             // runs per row; `parse_zone` itself caches by name.
             let zone_name = scalar_text_cow(zone_arg, dict).unwrap_or_default();
-            let zone = tz::parse_zone(&zone_name)?;
+            let zone = tz::parse_zone_explicit(&zone_name)?;
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             Ok(match ty {
                 // plain timestamp -> timestamptz: read wall in zone.
@@ -3052,7 +3054,12 @@ pub fn apply_function_scalar(
             } else {
                 ns
             };
-            if let Some(f) = extract_float_field(&field_text, float_ns) {
+            if field_text.trim().eq_ignore_ascii_case("julian") {
+                let date_only = matches!(arg_tys.get(1).copied(), Some(SqlType::Date));
+                Ok(Value::Numeric(super::value::pg_julian_numeric(
+                    float_ns, date_only,
+                )))
+            } else if let Some(f) = extract_float_field(&field_text, float_ns) {
                 Ok(float_value(f))
             } else if is_tstz {
                 // Covers timezone* and the calendar int fields in
@@ -3060,7 +3067,7 @@ pub fn apply_function_scalar(
                 Ok(Value::Long(tz::extract_from_instant(
                     &field_text,
                     ns,
-                    tz::current_zone(),
+                    &tz::current_zone(),
                 )?))
             } else if matches!(
                 field_text.trim().to_ascii_lowercase().as_str(),
@@ -3073,7 +3080,7 @@ pub fn apply_function_scalar(
                 Ok(Value::Long(tz::extract_from_instant(
                     &field_text,
                     ns,
-                    tz::current_zone(),
+                    &tz::current_zone(),
                 )?))
             } else {
                 Ok(Value::Long(extract_int_field(&field_text, ns)?))
@@ -3120,7 +3127,7 @@ pub fn apply_function_scalar(
                             | "timezone_minute"
                             | "timezone_minutes"
                     ) {
-                    tz::extract_from_instant(&field_text, ns, tz::current_zone())?
+                    tz::extract_from_instant(&field_text, ns, &tz::current_zone())?
                 } else {
                     extract_int_field(&field_text, ns)?
                 };
@@ -3159,7 +3166,7 @@ pub fn apply_function_scalar(
                     "to_timestamp({secs}) is out of timestamp range"
                 )));
             }
-            Ok(Value::Timestamp(ns_f as i64))
+            Ok(Value::TimestampTz(ns_f as i64))
         }
         "regex_match" | "regex_match_ci" | "regex_not_match" | "regex_not_match_ci" => {
             let text = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -6847,6 +6854,71 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             for a in args {
                 arg_vecs.push(eval_expr(a, chunk)?);
             }
+            // Vectorised AT TIME ZONE / timezone(zone, ts) with a
+            // constant zone and a timestamp column: parse the zone once
+            // per chunk and convert the slice directly (review tz5 perf:
+            // keep per-row AT TIME ZONE within the per-row budget).
+            if (name == "__at_time_zone" || name == "timezone")
+                && arg_vecs.len() == 2
+                && matches!(*ty, SqlType::Timestamp | SqlType::TimestampTz)
+            {
+                if let Vector::Const(Value::Text(zone_name)) = &arg_vecs[0] {
+                    let ts_vec = &arg_vecs[1];
+                    let non_null = match ts_vec {
+                        Vector::TimestampSlice(s) => s.iter().any(|&ns| ns != TIMESTAMP_NULL),
+                        Vector::TimestampVec(v) => v.iter().any(|v| v.is_some()),
+                        Vector::Const(v) => !v.is_null(),
+                        _ => false,
+                    };
+                    if non_null {
+                        let zone = tz::parse_zone_explicit(zone_name)?;
+                        let convert = |ns: i64| -> i64 {
+                            if *ty == SqlType::TimestampTz {
+                                zone.wall_to_utc(ns)
+                            } else {
+                                zone.utc_to_wall(ns)
+                            }
+                        };
+                        match ts_vec {
+                            Vector::TimestampSlice(slice) => {
+                                if *ty == SqlType::Timestamp {
+                                    return Ok(Vector::TimestampVec(
+                                        zone.utc_to_wall_slice(slice, TIMESTAMP_NULL),
+                                    ));
+                                }
+                                let mut out: Vec<Option<i64>> = Vec::with_capacity(chunk.len);
+                                for &ns in *slice {
+                                    if ns == TIMESTAMP_NULL {
+                                        out.push(None);
+                                    } else {
+                                        out.push(Some(convert(ns)));
+                                    }
+                                }
+                                return Ok(Vector::TimestampVec(out));
+                            }
+                            Vector::TimestampVec(vec) => {
+                                let mut out: Vec<Option<i64>> = Vec::with_capacity(chunk.len);
+                                for &ns in vec.iter().take(chunk.len) {
+                                    out.push(ns.map(convert));
+                                }
+                                while out.len() < chunk.len {
+                                    out.push(None);
+                                }
+                                return Ok(Vector::TimestampVec(out));
+                            }
+                            Vector::Const(Value::Timestamp(ns) | Value::TimestampTz(ns)) => {
+                                let converted = convert(*ns);
+                                let out = vec![Some(converted); chunk.len];
+                                return Ok(Vector::TimestampVec(out));
+                            }
+                            _ => {}
+                        }
+                    } else if matches!(ts_vec, Vector::TimestampSlice(_) | Vector::TimestampVec(_))
+                    {
+                        return Ok(Vector::TimestampVec(vec![None; chunk.len]));
+                    }
+                }
+            }
             let mut values = Vec::with_capacity(chunk.len);
             for i in 0..chunk.len {
                 let mut scalars: Vec<ScalarRef<'_>> = Vec::with_capacity(arg_vecs.len());
@@ -6900,6 +6972,20 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             }
             if child_ty == SqlType::TimestampTz {
                 let zone = tz::current_zone();
+                if field.trim().eq_ignore_ascii_case("julian") {
+                    let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        let s = arg.get_scalar(i, chunk.dict);
+                        if s.is_null() {
+                            out.push(None);
+                        } else {
+                            let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                            let wall = zone.utc_to_wall(ns);
+                            out.push(Some(super::value::pg_julian_numeric(wall, false)));
+                        }
+                    }
+                    return Ok(Vector::NumericVec(out));
+                }
                 if extract_float_field(field, 0).is_some()
                     && !field.trim().eq_ignore_ascii_case("timezone")
                 {
@@ -6926,10 +7012,24 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                         out.push(None);
                     } else {
                         let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                        out.push(Some(tz::extract_from_instant(field, ns, zone)?));
+                        out.push(Some(tz::extract_from_instant(field, ns, &zone)?));
                     }
                 }
                 return Ok(Vector::LongVec(out));
+            }
+            if field.trim().eq_ignore_ascii_case("julian") {
+                let date_only = child_ty == SqlType::Date;
+                let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
+                for i in 0..chunk.len {
+                    let s = arg.get_scalar(i, chunk.dict);
+                    if s.is_null() {
+                        out.push(None);
+                    } else {
+                        let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                        out.push(Some(super::value::pg_julian_numeric(ns, date_only)));
+                    }
+                }
+                return Ok(Vector::NumericVec(out));
             }
             if extract_float_field(field, 0).is_some() {
                 let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
@@ -7614,6 +7714,10 @@ pub fn eval_group_expr(
             }
             if expr.ty() == SqlType::TimestampTz {
                 let ns = scalar_to_timestamp(value_scalar(&v))?.unwrap_or(0);
+                if field.trim().eq_ignore_ascii_case("julian") {
+                    let wall = tz::current_zone().utc_to_wall(ns);
+                    return Ok(Value::Numeric(super::value::pg_julian_numeric(wall, false)));
+                }
                 if extract_float_field(field, 0).is_some()
                     && !field.trim().eq_ignore_ascii_case("timezone")
                 {
@@ -7627,7 +7731,14 @@ pub fn eval_group_expr(
                         None => Value::Null,
                     });
                 }
-                return tz::extract_from_instant(field, ns, tz::current_zone()).map(Value::Long);
+                return tz::extract_from_instant(field, ns, &tz::current_zone()).map(Value::Long);
+            }
+            if field.trim().eq_ignore_ascii_case("julian") {
+                let ns = scalar_to_timestamp(value_scalar(&v))?.unwrap_or(0);
+                let date_only = expr.ty() == SqlType::Date;
+                return Ok(Value::Numeric(super::value::pg_julian_numeric(
+                    ns, date_only,
+                )));
             }
             let scalars = [ScalarRef::Text(field), value_scalar(&v)];
             apply_function_scalar(

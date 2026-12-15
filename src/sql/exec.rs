@@ -3964,7 +3964,7 @@ fn execute_delete(
                     tasks
                         .par_iter()
                         .map(|t| {
-                            let _zone_guard = super::tz::enter_zone_value(zone);
+                            let _zone_guard = super::tz::enter_zone_value(&zone);
                             scan_one(t)
                         })
                         .collect()
@@ -6185,7 +6185,7 @@ fn execute_update(
             parts
                 .par_iter()
                 .map(|part| {
-                    let _zone_guard = super::tz::enter_zone_value(zone);
+                    let _zone_guard = super::tz::enter_zone_value(&zone);
                     scan_part(part)
                 })
                 .collect::<Vec<_>>()
@@ -23799,7 +23799,7 @@ pub fn execute_select<'a>(
                     .par_iter()
                     .zip(scanned_dates.par_iter())
                     .map(|(source, date)| {
-                        let _zone_guard = super::tz::enter_zone_value(zone);
+                        let _zone_guard = super::tz::enter_zone_value(&zone);
                         attr_selection(
                             &handle,
                             *date,
@@ -24916,7 +24916,7 @@ fn run_select<'a>(
     let outputs: Vec<TaskOutput> = tasks
         .par_iter()
         .map(|task| {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             run_task(task)
         })
         .map(|out| {
@@ -25017,7 +25017,7 @@ fn merge_typed_dense_sym(
         order
             .par_iter()
             .map(|&slot| -> Result<(u32, Vec<Acc>)> {
-                let _zone_guard = super::tz::enter_zone_value(zone);
+                let _zone_guard = super::tz::enter_zone_value(&zone);
                 let mut accs: Vec<Acc> = defs.iter().map(fresh_acc).collect();
                 for &packed in &slot_refs[slot as usize] {
                     let ci = (packed >> 32) as usize;
@@ -26285,7 +26285,7 @@ fn run_plan_over_relation(
     let outputs: Vec<TaskOutput> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel)?;
             let chunk = relation_chunk(rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
@@ -30025,9 +30025,9 @@ fn apply_sample_fill(
         let first_ts = value_to_ts(grows[0].first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
         let last_ts =
             value_to_ts(grows[grows.len() - 1].first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
-        let total_steps = match fill_zone {
+        let total_steps = match fill_zone.as_ref() {
             Some(z) => {
-                match zoned_steps_between(&z, first_ts, last_ts, sample.interval_ns, 5_000_000) {
+                match zoned_steps_between(z, first_ts, last_ts, sample.interval_ns, 5_000_000) {
                     // `None` = absurd range: report it exactly like the
                     // over-cap arithmetic total below.
                     Some(steps) => steps + 1,
@@ -30134,13 +30134,13 @@ fn apply_sample_fill(
                                 // is only over the (usually zero-length)
                                 // anchor-to-segment bases. Plain: exact
                                 // instant division, as before.
-                                let (step_a, total_a) = match fill_zone {
+                                let (step_a, total_a) = match fill_zone.as_ref() {
                                     Some(z) => {
                                         let mut cache = zoned_step_cache.borrow_mut();
                                         let pre =
                                             *cache.entry((*pa_b, seg_pb)).or_insert_with(|| {
                                                 zoned_steps_between(
-                                                    &z,
+                                                    z,
                                                     *pa_b,
                                                     seg_pb,
                                                     sample.interval_ns,
@@ -30151,7 +30151,7 @@ fn apply_sample_fill(
                                         let post =
                                             *cache.entry((seg_nb, *na_b)).or_insert_with(|| {
                                                 zoned_steps_between(
-                                                    &z,
+                                                    z,
                                                     seg_nb,
                                                     *na_b,
                                                     sample.interval_ns,
@@ -30239,13 +30239,13 @@ fn apply_sample_fill(
                 let nb = value_to_ts(next_row.first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
                 let prev_agg: Vec<Value> = prev_row.get(agg_off..).unwrap_or(&[]).to_vec();
                 let next_agg: Vec<Value> = next_row.get(agg_off..).unwrap_or(&[]).to_vec();
-                match fill_zone {
+                match fill_zone.as_ref() {
                     Some(z) => {
                         // Wall-space stepping: enumerate the zone's
                         // bucket boundaries between the observed
                         // labels (23 h spring day, repeated fall-back
                         // hour) instead of dividing instants.
-                        let labels = zoned_boundaries_between(&z, pb, nb, sample.interval_ns);
+                        let labels = zoned_boundaries_between(z, pb, nb, sample.interval_ns);
                         let total = labels.len() as i128 + 1;
                         for (idx, b) in labels.into_iter().enumerate() {
                             let s = idx as i128 + 1;
@@ -30635,7 +30635,7 @@ fn finish_sample_by(
                 (0..prefs.len())
                     .into_par_iter()
                     .map(|i| {
-                        let _zone_guard = super::tz::enter_zone_value(zone);
+                        let _zone_guard = super::tz::enter_zone_value(&zone);
                         build_sample_column(slice, pos_of(prefs[i]), tys[i])
                     })
                     .collect()
@@ -32107,7 +32107,7 @@ fn try_sample_by_parted(
     let per_slice: Vec<Vec<Value>> = match work
         .par_iter()
         .map(|w| -> Result<Vec<Vec<Value>>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             let source = &sources[w.source];
             let pi = &parteds[w.source];
@@ -32681,7 +32681,7 @@ fn try_sample_by_streaming(
     let outcomes: Vec<Result<Option<Vec<Vec<Value>>>>> = segments
         .par_iter()
         .map(|seg| -> Result<Option<Vec<Vec<Value>>>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token_stream.as_deref())?;
             let source = &sources[seg.source_idx];
             let info = &infos[seg.source_idx];
@@ -32939,7 +32939,7 @@ fn sample_by_materialized_rows(
                 } else {
                     0
                 };
-                buckets.push(match sample_zone {
+                buckets.push(match sample_zone.as_ref() {
                     // ALIGN TO FIRST OBSERVATION with a zone buckets
                     // in absolute instant space from the anchor
                     // instant (the non-zoned align-first rule): a
@@ -32948,7 +32948,7 @@ fn sample_by_materialized_rows(
                     Some(_) if sample.align_first => {
                         bucket_start_ns(ts, sample.interval_ns, anchor)
                     }
-                    Some(zone) => zoned_bucket_label(&zone, ts, sample.interval_ns),
+                    Some(zone) => zoned_bucket_label(zone, ts, sample.interval_ns),
                     None => bucket_start_ns(ts, sample.interval_ns, anchor),
                 });
             }
@@ -38284,7 +38284,7 @@ fn execute_asof_join(
     let results: Vec<(Option<usize>, u64)> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<(Option<usize>, u64)> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             let mut examined: u64 = 0;
             let Some(lt) = left_times.get(i).copied().flatten() else {
@@ -39403,7 +39403,7 @@ fn execute_window_join(
         .collect::<Vec<WGroup>>()
         .into_par_iter()
         .map(|g| {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             sweep_window_group(
                 &g,
                 w,
@@ -39499,7 +39499,7 @@ fn try_build_window_join_columns<'s>(
     let kept_opts: Vec<Option<u32>> = match (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<u32>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -39717,7 +39717,7 @@ fn finish_window_join<'s>(
     let mut entries: Vec<Entry> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<Entry>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -40307,7 +40307,7 @@ fn wj_transpose_part(
     let per_chunk: Vec<Vec<WjPart>> = (0..nchunks)
         .into_par_iter()
         .map(|ci| -> Result<Vec<WjPart>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel)?;
             let start = ci * CHUNK_ROWS;
             let end = (start + CHUNK_ROWS).min(rows);
@@ -41490,7 +41490,7 @@ fn try_window_join_direct(
     let per_key: Vec<WjKeyOut> = match distinct
         .par_iter()
         .map(|&sid| -> Result<WjKeyOut> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             let seg_slice = &flat[offsets[sid as usize]..offsets[sid as usize + 1]];
             let mut segs: Vec<WjSeg> = Vec::with_capacity(parts.len());
             for (pi, part) in parts.iter().enumerate() {
@@ -41941,7 +41941,7 @@ fn try_asof_direct(
         let chunked: Vec<AsofMatchChunk> = match ranges
             .par_iter()
             .map(|range| -> Result<AsofMatchChunk> {
-                let _zone_guard = super::tz::enter_zone_value(zone);
+                let _zone_guard = super::tz::enter_zone_value(&zone);
                 check_token(cancel_token.as_deref())?;
                 let mut cursors: Vec<Option<AsofCursor>> = vec![None; dict.len()];
                 let mut out: AsofMatchChunk = Vec::with_capacity(range.end - range.start);
@@ -42001,7 +42001,7 @@ fn try_asof_direct(
         match (0..left_rel.len)
             .into_par_iter()
             .map(|i| -> Result<(Option<(usize, usize)>, u64)> {
-                let _zone_guard = super::tz::enter_zone_value(zone);
+                let _zone_guard = super::tz::enter_zone_value(&zone);
                 check_token(cancel_token.as_deref())?;
                 let mut examined: u64 = 0;
                 let mut found: Option<(usize, usize)> = None;
@@ -42564,7 +42564,7 @@ fn try_execute_join_streaming(
     let outputs = tasks
         .par_iter()
         .map(|task| {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             stream_join_task(
                 &sources[task.source],
@@ -43388,7 +43388,7 @@ fn try_execute_asof_streaming_agg(
     let chunk_out = ranges
         .par_iter()
         .map(|range| -> Result<(TaskOutput, u64)> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             let left_chunk = relation_chunk(&left_rel, range.clone(), dict_ref, now_ns);
             let chunk_len = left_chunk.len;
@@ -43666,7 +43666,7 @@ fn execute_select_complex(
     let outputs: Vec<TaskOutput> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             let chunk = relation_chunk(&rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {

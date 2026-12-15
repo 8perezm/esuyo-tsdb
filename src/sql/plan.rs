@@ -2910,6 +2910,7 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "ltrim",
     "make_date",
     "make_timestamp",
+    "make_timestamptz",
     "mavg",
     "mcount",
     "md5",
@@ -3153,6 +3154,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "ltrim"
             | "make_date"
             | "make_timestamp"
+            | "make_timestamptz"
             | "mavg"
             | "mcount"
             | "mdev"
@@ -14584,10 +14586,11 @@ impl<'a> ExprPlanner<'a> {
                         SqlType::Long
                     }
                 } else if is_timestampish(arg_tys[1]) {
-                    // `julian` is float-valued (like epoch/second).
+                    // `julian` is numeric in PostgreSQL; epoch/second are
+                    // float8 and the rest are integer-valued.
                     let julian = matches!(args.first(), Some(Expr::Literal(Value::Text(s))) if s.trim().eq_ignore_ascii_case("julian"));
                     if julian {
-                        SqlType::Float
+                        SqlType::Numeric(NUMERIC_UNCONSTRAINED)
                     } else {
                         SqlType::Long
                     }
@@ -14767,7 +14770,7 @@ impl<'a> ExprPlanner<'a> {
                 } else {
                     require_numeric(arg_tys[0], name)?;
                 }
-                SqlType::Timestamp
+                SqlType::TimestampTz
             }
             "regex_match" | "regex_match_ci" | "regex_not_match" | "regex_not_match_ci" => {
                 arity((2, 2))?;
@@ -15213,6 +15216,19 @@ impl<'a> ExprPlanner<'a> {
                 }
                 require_numeric(arg_tys[5], name)?;
                 SqlType::Timestamp
+            }
+            "make_timestamptz" => {
+                arity((6, 7))?;
+                for ty in &arg_tys[..5] {
+                    if !ty.is_integer() && *ty != SqlType::Null {
+                        return type_error("make_timestamptz requires integer year..minute");
+                    }
+                }
+                require_numeric(arg_tys[5], name)?;
+                if arg_tys.len() == 7 && !is_textish(arg_tys[6]) && arg_tys[6] != SqlType::Null {
+                    return type_error("make_timestamptz zone must be text");
+                }
+                SqlType::TimestampTz
             }
             "make_interval" => {
                 // Positional form (named notation is reordered

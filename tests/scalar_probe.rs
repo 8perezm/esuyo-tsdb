@@ -238,7 +238,7 @@ fn time_construction_and_formatting() {
             &e,
             "SELECT to_timestamp('2026-12-11 10:20:30', 'YYYY-MM-DD HH24:MI:SS')"
         ),
-        "2026-12-11 10:20:30.000000"
+        "2026-12-11 10:20:30.000000+00"
     );
     assert_eq!(
         one(
@@ -259,10 +259,10 @@ fn time_construction_and_formatting() {
         ),
         "2027-01-01 00:00:00.000000"
     );
-    // The one-argument epoch form remains unchanged.
+    // Both to_timestamp overloads return timestamptz (F2).
     assert_eq!(
         one(&e, "SELECT to_timestamp(1796984430.123456)"),
-        "2026-12-11 10:20:30.123456"
+        "2026-12-11 10:20:30.123456+00"
     );
     let today = one(&e, "SELECT current_date");
     assert_eq!(today.len(), 10, "current_date must be a DATE: {today}");
@@ -545,4 +545,45 @@ async fn simple_and_extended_protocol_describe_types() {
     drop(client);
     task.abort();
     handle.shutdown().await;
+}
+
+#[test]
+fn tz5_f6_f7_to_char_fx_and_milliseconds() {
+    // F6: trailing FX is the empty string (no internal error); FXYYYY works.
+    let e = Engine::in_memory();
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMPTZ '2024-06-15 17:30:45+00', 'FX')"
+        ),
+        ""
+    );
+    assert_eq!(
+        one(&e, "SELECT to_char(TIMESTAMP '2024-06-15 17:30:45', 'FX')"),
+        ""
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMP '2024-06-15 17:30:45', 'FXYYYY')"
+        ),
+        "2024"
+    );
+    assert_eq!(one(&e, "SELECT to_char(DATE '2024-06-15', 'FX')"), "");
+    // F7: `MILLISECONDS` is not a PG token; greedy tokenization gives
+    // MI (minute 30) + literal "LL" + SS (second 45) + ... exactly as PG18.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMP '2024-06-15 13:30:45.123456', 'MILLISECONDS')"
+        ),
+        "30LL4SECON7S"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMP '2024-06-15 13:30:45.123456', 'MS')"
+        ),
+        "123"
+    );
 }

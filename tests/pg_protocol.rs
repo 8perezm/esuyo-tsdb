@@ -562,6 +562,22 @@ async fn simple_query_error_codes_and_connection_recovers() {
         ("SELECT * FROM no_such_table", "42P01"),            // undefined table
         ("SELECT nope FROM trades", "42703"),                // undefined column
         ("SELECT * FROM trades WHERE qty / 0 > 1", "22012"), // division by zero (if planned)
+        // review tz5 F4/F5: datetime range/field errors map to 22008.
+        (
+            "SELECT make_timestamptz(2024, 2, 30, 0, 0, 0, 'UTC')",
+            "22008",
+        ),
+        (
+            "SELECT make_timestamptz(2024, 1, 1, 0, 60, 0, 'UTC')",
+            "22008",
+        ),
+        (
+            "SELECT make_timestamptz(2024, 1, 1, 0, 0, 0, 'No/Such')",
+            "22023",
+        ),
+        ("SELECT TIMESTAMP '0001-01-01 00:00:00'", "22008"),
+        ("SELECT TIMESTAMP '0044-06-15 12:00:00 BC'", "22008"),
+        ("SELECT make_timestamp(1600, 1, 1, 0, 0, 0)", "22008"),
     ] {
         match client.simple_query(sql).await {
             Err(e) => {
@@ -1434,8 +1450,9 @@ async fn grafana_queries() {
         .expect("date_part");
     assert!((rows[0].get::<_, f64>(0) - epoch_1000).abs() < 1e-6);
     let rows = simple_text_rows(&mut client, "SELECT to_timestamp(0)").await;
-    // Text timestamps always carry six fractional digits (microseconds).
-    assert_eq!(rows[0][0].as_deref(), Some("1970-01-01 00:00:00.000000"));
+    // to_timestamp returns timestamptz (review tz5/F2): text timestamps
+    // carry six fractional digits (microseconds) plus the session offset.
+    assert_eq!(rows[0][0].as_deref(), Some("1970-01-01 00:00:00.000000+00"));
 
     // date_trunc form.
     let rows = client

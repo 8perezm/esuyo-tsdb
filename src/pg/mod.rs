@@ -1709,6 +1709,11 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::UnknownColumn(_) => "42703",
         EngineError::TableExists(_) => "42P07",
         EngineError::DivisionByZero => "22012",
+        EngineError::Overflow(msg)
+            if msg.contains("timestamp out of range") || msg.contains("date out of range") =>
+        {
+            "22008"
+        }
         EngineError::Overflow(_) => "22003",
         EngineError::Unsupported(_) => "0A000",
         EngineError::UndefinedFunction(_) => "42883",
@@ -1727,7 +1732,13 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
             "22P02"
         }
         EngineError::TypeError(msg) => {
-            if msg.contains("overflow") {
+            if msg.starts_with("timestamp out of range")
+                || msg.contains("date field value out of range")
+                || msg.contains("time field value out of range")
+            {
+                // PostgreSQL datetime_field_overflow / datetime_value_out_of_range.
+                "22008"
+            } else if msg.contains("overflow") {
                 "22003"
             } else if msg.contains("division by zero") {
                 "22012"
@@ -2153,7 +2164,7 @@ fn encode_row_bytes(
     let mut buf = BytesMut::with_capacity(row_capacity_hint(fields));
     for (idx, field) in fields.iter().enumerate() {
         let value = values.get(idx).unwrap_or(&Value::Null);
-        encode_field(&mut buf, value, field, digits, zone);
+        encode_field(&mut buf, value, field, digits, zone.clone());
     }
     DataRowOwned { data: buf }
 }
@@ -2317,15 +2328,15 @@ impl RowBatchStream {
         let fields = &self.fields;
         let hint = self.hint;
         let digits = self.digits;
-        let zone = self.zone;
+        let zone = self.zone.clone();
         let batch: Vec<BytesMut> = if end - self.idx >= ROW_BATCH_PARALLEL_MIN {
             (self.idx..end)
                 .into_par_iter()
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone).data)
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone.clone()).data)
                 .collect()
         } else {
             (self.idx..end)
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone).data)
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone.clone()).data)
                 .collect()
         };
         self.batch = batch;
@@ -2572,8 +2583,10 @@ fn encode_row_with_hint(
     let mut buf = BytesMut::with_capacity(hint);
     for (idx, field) in fields.iter().enumerate() {
         match rs.columns.get(idx) {
-            Some(col) => encode_field_from_column(&mut buf, col, row_idx, field, digits, zone),
-            None => encode_field(&mut buf, &Value::Null, field, digits, zone),
+            Some(col) => {
+                encode_field_from_column(&mut buf, col, row_idx, field, digits, zone.clone())
+            }
+            None => encode_field(&mut buf, &Value::Null, field, digits, zone.clone()),
         }
     }
     DataRowOwned { data: buf }
@@ -8608,6 +8621,32 @@ mod tests {
                 "step size must not be zero".to_string()
             )),
             "22023"
+        );
+        // review tz5 F4/F5: out-of-range datetime fields / timestamps are
+        // 22008 (datetime_field_overflow / datetime_value_out_of_range).
+        for msg in [
+            "timestamp out of range: \"0044-06-15 12:00:00 BC\" (supported range is 1677-09-21 to 2262-04-11)",
+            "date field value out of range: 2024-02-30",
+            "time field value out of range: 0:60:00",
+        ] {
+            assert_eq!(
+                code_of(&EngineError::TypeError(msg.to_string())),
+                "22008",
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            code_of(&EngineError::Overflow("timestamp out of range".to_string())),
+            "22008"
+        );
+        assert_eq!(
+            code_of(&EngineError::Overflow("date out of range".to_string())),
+            "22008"
+        );
+        assert_eq!(
+            code_of(&EngineError::Overflow("integer overflow".to_string())),
+            "22003",
+            "other overflows keep numeric_value_out_of_range"
         );
     }
 

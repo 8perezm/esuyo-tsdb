@@ -1684,6 +1684,23 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
         ))
     };
     let text = text.trim();
+    // PG supports BC dates (and years outside the i64-nanosecond
+    // timestamp range); this engine's range is 1677-09-21..2262-04-11,
+    // so refuse BC literals clearly as out of range (SQLSTATE 22008)
+    // rather than reporting invalid syntax.
+    let out_of_range = || {
+        Error::TypeError(format!(
+            "timestamp out of range: {text:?} (supported range is 1677-09-21 to 2262-04-11)"
+        ))
+    };
+    let bc_trimmed = text
+        .strip_suffix(" BC")
+        .or_else(|| text.strip_suffix(" bc"))
+        .or_else(|| text.strip_suffix(" Bc"))
+        .or_else(|| text.strip_suffix(" bC"));
+    if bc_trimmed.is_some() {
+        return Err(out_of_range());
+    }
     let text = text
         .strip_suffix('Z')
         .or_else(|| text.strip_suffix('z'))
@@ -1714,6 +1731,9 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
         .ok_or_else(invalid)?;
     if date_fields.next().is_some() || !(0..=9999).contains(&year) {
         return Err(invalid());
+    }
+    if year == 0 {
+        return Err(out_of_range());
     }
     let date = Date::new(year as u16, month as u8, day as u8).map_err(|_| invalid())?;
     let days = days_from_civil(
@@ -2152,6 +2172,11 @@ pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Re
     if let Some(sp) = trimmed.rfind(|c: char| c.is_whitespace()) {
         let (head, tok) = (&trimmed[..sp], trimmed[sp..].trim_start());
         if !head.is_empty() && !tok.is_empty() {
+            if tok.eq_ignore_ascii_case("BC") {
+                return Err(Error::TypeError(format!(
+                    "timestamp out of range: {trimmed:?} (supported range is 1677-09-21 to 2262-04-11)"
+                )));
+            }
             if let Some(off_ns) = parse_iso_offset_token_ns(tok) {
                 if let Ok(wall) = parse_timestamp_ns(head) {
                     return Ok(wall.saturating_sub(off_ns));
@@ -2164,7 +2189,7 @@ pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Re
                 && !text_has_zone_offset(head)
             {
                 if let Ok(wall) = parse_timestamp_ns(head) {
-                    let z = crate::sql::tz::parse_zone(tok)?;
+                    let z = crate::sql::tz::parse_zone_explicit(tok)?;
                     return Ok(z.wall_to_utc(wall));
                 }
             }
@@ -2343,6 +2368,77 @@ pub(crate) fn pg_julian(ns: i64) -> f64 {
     ns.div_euclid(NS_PER_DAY) as f64
         + 2_440_588.0
         + ns.rem_euclid(NS_PER_DAY) as f64 / NS_PER_DAY as f64
+}
+
+/// Exact PostgreSQL `extract(julian FROM ...)` numeric result.
+///
+/// PostgreSQL computes `numeric_add(date2j, numeric_div(time_usec,
+/// 86400000000))` where `select_div_scale` uses base-10000 digit
+/// groups and at least 16 significant digits. Reproduce that scale
+/// and rounding directly so the displayed numeric has the same
+/// fractional digits as PG 18 (28 for midnight, 20 or 24 depending
+/// on the leading digit of the time field). `date_only` returns the
+/// bare integer day (dscale 0), matching `extract(julian FROM date)`.
+pub(crate) fn pg_julian_numeric(ns: i64, date_only: bool) -> Decimal {
+    let day = ns.div_euclid(NS_PER_DAY) + 2_440_588;
+    if date_only {
+        return Decimal::from_i128(i128::from(day));
+    }
+    // PostgreSQL TIMESTAMP stores microseconds; the time-of-day
+    // numerator is the positive microsecond count within the day.
+    let rem_ns = ns.rem_euclid(NS_PER_DAY);
+    let time_usec = (rem_ns / 1_000) as i128;
+    const DENOM: i128 = 86_400_000_000; // SECS_PER_DAY * 1_000_000
+                                        // Base-10000 weight/first digit of the denominator 86400000000
+                                        // is weight 2, first digit 864. For the numerator, derive the
+                                        // leading group from its decimal digit count.
+    let digits = if time_usec == 0 {
+        0usize
+    } else {
+        time_usec.to_string().len()
+    };
+    let (weight1, firstdigit1) = if digits == 0 {
+        (0i32, 0i128)
+    } else {
+        let w = ((digits - 1) / 4) as i32;
+        let lead_len = (digits - 1) % 4 + 1;
+        let scale = 10i128.pow((digits - lead_len) as u32);
+        (w, time_usec / scale)
+    };
+    let mut qweight = weight1 - 2;
+    if firstdigit1 <= 864 {
+        qweight -= 1;
+    }
+    let rscale = (16 - qweight * 4).clamp(0, 28) as usize;
+    // Long division of time_usec / DENOM to rscale fractional digits,
+    // rounded half away from zero (PG numeric division rounding).
+    let mut rem = time_usec;
+    let mut frac: Vec<u8> = Vec::with_capacity(rscale);
+    for _ in 0..rscale {
+        rem *= 10;
+        let d = (rem / DENOM) as u8;
+        rem %= DENOM;
+        frac.push(b'0' + d);
+    }
+    let mut int_day = day;
+    if rem * 2 >= DENOM {
+        let mut carry = true;
+        for b in frac.iter_mut().rev() {
+            if *b == b'9' {
+                *b = b'0';
+            } else {
+                *b += 1;
+                carry = false;
+                break;
+            }
+        }
+        if carry {
+            int_day += 1;
+        }
+    }
+    let frac_str = std::str::from_utf8(&frac).unwrap_or("0");
+    let text = format!("{int_day}.{frac_str}");
+    Decimal::parse(&text).unwrap_or_else(|_| Decimal::from_i128(i128::from(int_day)))
 }
 
 impl ExtractPart {

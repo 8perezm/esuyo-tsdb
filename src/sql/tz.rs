@@ -49,20 +49,23 @@ use crate::error::{Error, Result};
 use crate::sql::value::{date_trunc_ns, ExtractPart, NS_PER_DAY};
 
 /// A resolved time zone: an IANA name or a fixed UTC offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Zone {
     /// Named IANA zone from the compiled-in database.
     Named(chrono_tz::Tz),
     /// Fixed offset from UTC, in seconds.
     Fixed(i32),
-    /// Interned POSIX TZ string (`UTC+3`, `+05:30`, `EST5EDT,…`):
-    /// index into the registry in [`posix_spec`]. The written POSIX
-    /// offset is inverted vs UTC, as in PostgreSQL.
-    Posix(u32),
+    /// POSIX TZ string (`UTC+3`, `+05:30`, `EST5EDT,…`) held inline
+    /// behind an `Arc` owned by this zone/session. The written POSIX
+    /// offset is inverted vs UTC, as in PostgreSQL. No global
+    /// interning: distinct zone strings never accumulate in process
+    /// memory (review tz5/F10).
+    Posix(std::sync::Arc<PosixSpec>),
 }
 
-/// One interned POSIX zone (review tz4/R2).
-struct PosixSpec {
+/// One resolved POSIX zone (review tz4/R2).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PosixSpec {
     /// Canonical display name (`SHOW TIME ZONE`): for abbreviation
     /// forms the input spelling with abbreviations uppercased; for
     /// bare hour-only forms the constructed `<±HH>∓HH`; for bare
@@ -77,97 +80,29 @@ struct PosixSpec {
     dst_spec: Option<String>,
 }
 
-fn posix_registry() -> &'static std::sync::Mutex<Vec<PosixSpec>> {
-    static REG: std::sync::OnceLock<std::sync::Mutex<Vec<PosixSpec>>> = std::sync::OnceLock::new();
-    REG.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+fn make_posix(spec: PosixSpec) -> Zone {
+    Zone::Posix(std::sync::Arc::new(spec))
 }
 
-fn intern_posix(spec: PosixSpec) -> Zone {
-    let mut reg = posix_registry().lock().unwrap();
-    if let Some(i) = reg.iter().position(|s| s.display == spec.display) {
-        return Zone::Posix(i as u32);
-    }
-    reg.push(spec);
-    Zone::Posix((reg.len() - 1) as u32)
+fn posix_display(spec: &PosixSpec) -> String {
+    spec.display.clone()
 }
 
-/// Look up an interned POSIX spec. The registry only grows, so the
-/// returned reference borrow is released by the caller copying what
-/// it needs (display/abbrev) — see `posix_display` etc. below which
-/// clone the small strings; offset evaluation works on the cloned
-/// footer spec.
-fn posix_display(id: u32) -> String {
-    posix_registry()
-        .lock()
-        .unwrap()
-        .get(id as usize)
-        .map(|s| s.display.clone())
-        .unwrap_or_else(|| "+00".to_string())
-}
-
-fn posix_offset_at(id: u32, ns: i64) -> i32 {
-    // Dst-less zones answer from the thread-local cache (tz4/R6);
-    // only DST zones take the registry lock below.
-    if let Some(off) = posix_fixed_off(id) {
-        return off;
-    }
-    let (std_off, dst_spec) = {
-        let reg = posix_registry().lock().unwrap();
-        match reg.get(id as usize) {
-            Some(s) => (s.std_off, s.dst_spec.clone()),
-            None => return 0,
-        }
-    };
-    match dst_spec {
-        Some(spec) => footer_offset(&spec, ns.div_euclid(1_000_000_000)).unwrap_or(std_off),
-        None => std_off,
+fn posix_offset_at(spec: &PosixSpec, ns: i64) -> i32 {
+    match &spec.dst_spec {
+        Some(dst) => footer_offset(dst, ns.div_euclid(1_000_000_000)).unwrap_or(spec.std_off),
+        None => spec.std_off,
     }
 }
 
-fn posix_abbrev_at(id: u32, ns: i64) -> String {
-    let (std_off, std_abbrev, dst_spec) = {
-        let reg = posix_registry().lock().unwrap();
-        match reg.get(id as usize) {
-            Some(s) => (s.std_off, s.std_abbrev.clone(), s.dst_spec.clone()),
-            None => return String::new(),
+fn posix_abbrev_at(spec: &PosixSpec, ns: i64) -> String {
+    match &spec.dst_spec {
+        Some(dst) => {
+            let off = footer_offset(dst, ns.div_euclid(1_000_000_000)).unwrap_or(spec.std_off);
+            footer_abbrev(dst, off).unwrap_or_else(|| spec.std_abbrev.clone())
         }
-    };
-    match dst_spec {
-        Some(spec) => {
-            let off = footer_offset(&spec, ns.div_euclid(1_000_000_000)).unwrap_or(std_off);
-            footer_abbrev(&spec, off).unwrap_or(std_abbrev)
-        }
-        None => std_abbrev,
+        None => spec.std_abbrev.clone(),
     }
-}
-
-thread_local! {
-    /// One-entry thread-local cache of the last POSIX zone's fixed
-    /// offset (`None` = has DST / unknown; registry entries are
-    /// immutable once interned, so caching is sound). Avoids the
-    /// global registry mutex on every row — under parallel query
-    /// threads that lock is contended (~250 ns/row measured).
-    static POSIX_FIXED_LOCAL: std::cell::RefCell<Option<(u32, Option<i32>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Fixed offset of a dst-less POSIX zone (tz4/R6), served from a
-/// thread-local one-entry cache after the first registry lock.
-fn posix_fixed_off(id: u32) -> Option<i32> {
-    if let Some((cached_id, off)) = POSIX_FIXED_LOCAL.with(|c| *c.borrow()) {
-        if cached_id == id {
-            return off;
-        }
-    }
-    let off = {
-        let reg = posix_registry().lock().unwrap();
-        match reg.get(id as usize) {
-            Some(s) if s.dst_spec.is_none() => Some(s.std_off),
-            _ => None,
-        }
-    };
-    POSIX_FIXED_LOCAL.with(|c| *c.borrow_mut() = Some((id, off)));
-    off
 }
 
 impl Zone {
@@ -178,20 +113,21 @@ impl Zone {
 
     /// Offset from UTC in seconds in effect at instant `ns`.
     pub fn offset_at(&self, ns: i64) -> i32 {
-        match *self {
-            Zone::Fixed(off) => off,
-            Zone::Named(tz) => tz_offset_at(tz, ns),
-            Zone::Posix(id) => posix_offset_at(id, ns),
+        match self {
+            Zone::Fixed(off) => *off,
+            Zone::Named(tz) => tz_offset_at(*tz, ns),
+            Zone::Posix(spec) => posix_offset_at(spec, ns),
         }
     }
 
     /// Timezone abbreviation (e.g. `EST`, `-05`) in effect at `ns`.
     /// Used by `to_char` TZ patterns (review tz3/T3).
     pub fn abbrev_at(&self, ns: i64) -> String {
-        match *self {
-            Zone::Fixed(off) => format_offset_abbrev(off),
-            Zone::Posix(id) => posix_abbrev_at(id, ns),
+        match self {
+            Zone::Fixed(off) => format_offset_abbrev(*off),
+            Zone::Posix(spec) => posix_abbrev_at(spec, ns),
             Zone::Named(tz) => {
+                let tz = *tz;
                 let sec = ns.div_euclid(1_000_000_000);
                 if let Some(zone) = blob_zone_for(tz) {
                     let i = zone.transitions.partition_point(|(e, _)| *e <= sec);
@@ -219,13 +155,122 @@ impl Zone {
 
     /// Wall-clock reading (naive ns) of instant `ns` in this zone.
     pub fn utc_to_wall(&self, ns: i64) -> i64 {
-        match *self {
-            Zone::Fixed(off) => ns.saturating_add(i64::from(off) * 1_000_000_000),
-            Zone::Named(tz) => ns.saturating_add(i64::from(tz_offset_at(tz, ns)) * 1_000_000_000),
-            Zone::Posix(id) => {
-                ns.saturating_add(i64::from(posix_offset_at(id, ns)) * 1_000_000_000)
+        match self {
+            Zone::Fixed(off) => ns.saturating_add(i64::from(*off) * 1_000_000_000),
+            Zone::Named(tz) => ns.saturating_add(i64::from(tz_offset_at(*tz, ns)) * 1_000_000_000),
+            Zone::Posix(spec) => {
+                ns.saturating_add(i64::from(posix_offset_at(spec, ns)) * 1_000_000_000)
             }
         }
+    }
+
+    /// Vectorised instant-to-wall conversion over a timestamp slice
+    /// (`null` marks SQL NULL). Equivalent to calling
+    /// [`Zone::utc_to_wall`] per element, but resolves the embedded
+    /// IANA blob zone and its transitions once per call; monotonic
+    /// inputs advance a transition cursor instead of binary-searching
+    /// every row (review tz5 perf). Null slots are preserved.
+    pub fn utc_to_wall_slice(&self, src: &[i64], null: i64) -> Vec<Option<i64>> {
+        let mut out: Vec<Option<i64>> = Vec::with_capacity(src.len());
+        match self {
+            Zone::Fixed(off) => {
+                let delta = i64::from(*off) * 1_000_000_000;
+                for &ns in src {
+                    if ns == null {
+                        out.push(None);
+                    } else {
+                        out.push(Some(ns.saturating_add(delta)));
+                    }
+                }
+            }
+            Zone::Named(tz) => {
+                if let Some(zone) = blob_zone_for(*tz) {
+                    let trans = &zone.transitions;
+                    let n = trans.len();
+                    let mut cursor = 0usize;
+                    let mut have_cursor = false;
+                    let mut prev_sec = 0i64;
+                    let mut cur_i = usize::MAX;
+                    let mut cur_off: Option<i32> = None;
+                    for &ns in src {
+                        if ns == null {
+                            out.push(None);
+                            have_cursor = false;
+                            continue;
+                        }
+                        let sec = ns.div_euclid(1_000_000_000);
+                        let i = if have_cursor && sec >= prev_sec {
+                            let mut j = cursor;
+                            while j < n && trans[j].0 <= sec {
+                                j += 1;
+                            }
+                            j
+                        } else {
+                            let mut lo = 0usize;
+                            let mut hi = n;
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2;
+                                if trans[mid].0 <= sec {
+                                    lo = mid + 1;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            lo
+                        };
+                        cursor = i;
+                        have_cursor = true;
+                        prev_sec = sec;
+                        // The offset only depends on the bounded interval
+                        // index `i` until the footer era (i == n), where
+                        // the recurring POSIX rule must be evaluated at
+                        // each instant.
+                        let off = if i < n {
+                            if i != cur_i {
+                                cur_i = i;
+                                cur_off = if i == 0 {
+                                    zone.types.get(zone.init).map(|t| t.0)
+                                } else {
+                                    zone.types.get(trans[i - 1].1).map(|t| t.0)
+                                };
+                            }
+                            cur_off
+                        } else if let Some(off) = footer_offset(&zone.footer, sec) {
+                            Some(off)
+                        } else {
+                            zone.types.get(trans[i - 1].1).map(|t| t.0)
+                        };
+                        match off {
+                            Some(off) => {
+                                out.push(Some(ns.saturating_add(i64::from(off) * 1_000_000_000)))
+                            }
+                            None => out.push(Some(
+                                ns.saturating_add(i64::from(tz_offset_at(*tz, ns)) * 1_000_000_000),
+                            )),
+                        }
+                    }
+                } else {
+                    for &ns in src {
+                        if ns == null {
+                            out.push(None);
+                        } else {
+                            out.push(Some(self.utc_to_wall(ns)));
+                        }
+                    }
+                }
+            }
+            Zone::Posix(spec) => {
+                for &ns in src {
+                    if ns == null {
+                        out.push(None);
+                    } else {
+                        let off = posix_offset_at(spec, ns);
+                        out.push(Some(ns.saturating_add(i64::from(off) * 1_000_000_000)));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Instant (`ns`) of wall time `wall_ns` in this zone, with
@@ -233,12 +278,12 @@ impl Zone {
     /// overlap resolves to the second (post-transition) instant; a
     /// spring-forward gap uses the pre-transition offset.
     pub fn wall_to_utc(&self, wall_ns: i64) -> i64 {
-        match *self {
-            Zone::Fixed(off) => wall_ns.saturating_sub(i64::from(off) * 1_000_000_000),
-            Zone::Named(tz) => named_wall_to_utc(tz, wall_ns),
-            Zone::Posix(id) => match posix_fixed_off(id) {
-                Some(off) => wall_ns.saturating_sub(i64::from(off) * 1_000_000_000),
-                None => sampled_wall_to_utc(*self, wall_ns),
+        match self {
+            Zone::Fixed(off) => wall_ns.saturating_sub(i64::from(*off) * 1_000_000_000),
+            Zone::Named(tz) => named_wall_to_utc(*tz, wall_ns),
+            Zone::Posix(spec) => match &spec.dst_spec {
+                None => wall_ns.saturating_sub(i64::from(spec.std_off) * 1_000_000_000),
+                Some(_) => sampled_wall_to_utc(self, wall_ns),
             },
         }
     }
@@ -250,16 +295,14 @@ impl Zone {
     /// hour must stay two distinct buckets labelled by their start
     /// instants.
     pub fn wall_candidates(&self, wall_ns: i64) -> Vec<i64> {
-        match *self {
+        match self {
             Zone::Fixed(off) => {
-                vec![wall_ns.saturating_sub(i64::from(off) * 1_000_000_000)]
+                vec![wall_ns.saturating_sub(i64::from(*off) * 1_000_000_000)]
             }
-            Zone::Named(tz) => named_wall_candidates(tz, wall_ns),
-            Zone::Posix(id) => match posix_fixed_off(id) {
-                Some(off) => {
-                    vec![wall_ns.saturating_sub(i64::from(off) * 1_000_000_000)]
-                }
-                None => sampled_wall_candidates(*self, wall_ns),
+            Zone::Named(tz) => named_wall_candidates(*tz, wall_ns),
+            Zone::Posix(spec) => match &spec.dst_spec {
+                None => vec![wall_ns.saturating_sub(i64::from(spec.std_off) * 1_000_000_000)],
+                Some(_) => sampled_wall_candidates(self, wall_ns),
             },
         }
     }
@@ -837,7 +880,7 @@ const WALL_PROBES: [i64; 9] = [
 /// ordinary times, two in an overlap — PostgreSQL picks the later,
 /// second instant, tz4/R1). When none round-trips the wall time is
 /// in a gap, and PostgreSQL uses the pre-transition offset.
-fn sampled_wall_to_utc(zone: Zone, wall_ns: i64) -> i64 {
+fn sampled_wall_to_utc(zone: &Zone, wall_ns: i64) -> i64 {
     let mut best: Option<i64> = None;
     let mut max_off: i32 = i32::MIN;
     for p in WALL_PROBES.iter() {
@@ -861,7 +904,7 @@ fn sampled_wall_to_utc(zone: Zone, wall_ns: i64) -> i64 {
     wall_ns - i64::from(pre) * 1_000_000_000
 }
 
-fn sampled_wall_candidates(zone: Zone, wall_ns: i64) -> Vec<i64> {
+fn sampled_wall_candidates(zone: &Zone, wall_ns: i64) -> Vec<i64> {
     let mut out: Vec<i64> = Vec::new();
     for p in WALL_PROBES.iter() {
         let off = zone.offset_at(wall_ns.saturating_add(*p));
@@ -885,7 +928,8 @@ fn named_wall_to_utc(tz: chrono_tz::Tz, wall_ns: i64) -> i64 {
             return v;
         }
     }
-    sampled_wall_to_utc(Zone::Named(tz), wall_ns)
+    let z = Zone::Named(tz);
+    sampled_wall_to_utc(&z, wall_ns)
 }
 
 /// All round-tripping instants for `wall_ns` in a named zone (see
@@ -893,7 +937,8 @@ fn named_wall_to_utc(tz: chrono_tz::Tz, wall_ns: i64) -> i64 {
 /// [`sampled_wall_to_utc`] uses, collecting every distinct
 /// candidate instead of only the chosen one.
 fn named_wall_candidates(tz: chrono_tz::Tz, wall_ns: i64) -> Vec<i64> {
-    sampled_wall_candidates(Zone::Named(tz), wall_ns)
+    let z = Zone::Named(tz);
+    sampled_wall_candidates(&z, wall_ns)
 }
 
 /// Error for an unrecognized zone: PostgreSQL raises
@@ -919,7 +964,7 @@ const ZONE_ABBREVIATIONS: &[(&str, i32)] = &[
     ("AKDT", -8 * 3600),
     ("AKST", -9 * 3600),
     ("ALMT", 6 * 3600),
-    ("AMST", -4 * 3600),
+    ("AMST", 4 * 3600),
     ("AMT", -4 * 3600),
     ("ART", -3 * 3600),
     ("AST", -4 * 3600),
@@ -930,16 +975,16 @@ const ZONE_ABBREVIATIONS: &[(&str, i32)] = &[
     ("BIOT", 6 * 3600),
     ("BIT", -12 * 3600),
     ("BOT", -4 * 3600),
-    ("BRST", -3 * 3600),
+    ("BRST", -2 * 3600),
     ("BRT", -3 * 3600),
     ("BST", 3600),
     ("BTT", 6 * 3600),
     ("CAT", 2 * 3600),
-    ("CCT", 6 * 3600 + 1800),
+    ("CCT", 8 * 3600),
     ("CDT", -5 * 3600),
     ("CEST", 2 * 3600),
     ("CET", 3600),
-    ("CHADT", 12 * 3600 + 2700),
+    ("CHADT", 13 * 3600 + 2700),
     ("CHAST", 12 * 3600 + 2700),
     ("CHOT", 8 * 3600),
     ("CHST", 10 * 3600),
@@ -947,7 +992,7 @@ const ZONE_ABBREVIATIONS: &[(&str, i32)] = &[
     ("CIT", 7 * 3600),
     ("CKT", -10 * 3600),
     ("CLST", -3 * 3600),
-    ("CLT", -4 * 3600),
+    ("CLT", -3 * 3600),
     ("COST", -4 * 3600),
     ("COT", -5 * 3600),
     ("CST", -6 * 3600),
@@ -955,10 +1000,10 @@ const ZONE_ABBREVIATIONS: &[(&str, i32)] = &[
     ("CWST", 8 * 3600),
     ("CXT", 7 * 3600),
     ("DAVT", 7 * 3600),
-    ("DDUT", 11 * 3600),
+    ("DDUT", 10 * 3600),
     ("DFT", 3600),
     ("EASST", -5 * 3600),
-    ("EAST", -6 * 3600),
+    ("EAST", -5 * 3600),
     ("EAT", 3 * 3600),
     ("ECT", -5 * 3600),
     ("EDT", -4 * 3600),
@@ -971,7 +1016,7 @@ const ZONE_ABBREVIATIONS: &[(&str, i32)] = &[
     ("FET", 3 * 3600),
     ("FJT", 12 * 3600),
     ("FKST", -3 * 3600),
-    ("FKT", -4 * 3600),
+    ("FKT", -3 * 3600),
     ("FNT", -2 * 3600),
     ("GALT", -6 * 3600),
     ("GAMT", -9 * 3600),
@@ -992,7 +1037,7 @@ const ZONE_ABBREVIATIONS: &[(&str, i32)] = &[
     ("IRDT", 4 * 3600 + 1800),
     ("IRKT", 8 * 3600),
     ("IRST", 3 * 3600 + 1800),
-    ("IST", 5 * 3600 + 1800),
+    ("IST", 2 * 3600),
     ("JST", 9 * 3600),
     ("KGT", 6 * 3600),
     ("KRAT", 7 * 3600),
@@ -1066,11 +1111,11 @@ const ZONE_ABBREVIATIONS: &[(&str, i32)] = &[
     ("UZT", 5 * 3600),
     ("VET", -4 * 3600),
     ("VLAT", 10 * 3600),
-    ("VOLT", 4 * 3600),
+    ("VOLT", 3 * 3600),
     ("VOST", 6 * 3600),
     ("VUT", 11 * 3600),
     ("WAKT", 12 * 3600),
-    ("WAST", 2 * 3600),
+    ("WAST", 7 * 3600),
     ("WAT", 3600),
     ("WEST", 3600),
     ("WET", 0),
@@ -1096,7 +1141,7 @@ pub fn canonical_zone_name(zone: Zone) -> String {
     match zone {
         Zone::Named(tz) => tz.to_string(),
         Zone::Fixed(off) => format_offset(off),
-        Zone::Posix(id) => posix_display(id),
+        Zone::Posix(spec) => posix_display(&spec),
     }
 }
 
@@ -1106,6 +1151,70 @@ thread_local! {
     /// chrono-tz variant and rebuild strings for every row.
     static PARSE_ZONE_CACHE: std::cell::RefCell<Option<(String, Zone)>> =
         const { std::cell::RefCell::new(None) };
+    /// One-entry cache for explicit-zone lookups (`AT TIME ZONE`,
+    /// `timezone()`, `date_trunc(..., zone)`, named literals), which
+    /// try the fixed-offset abbreviation table before zone files.
+    static PARSE_ZONE_EXPLICIT_CACHE: std::cell::RefCell<Option<(String, Zone)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn zone_raw_name(name: &str) -> Result<&str> {
+    let bytes = name.as_bytes();
+    let raw = if bytes.len() >= 2
+        && ((bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+            || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'))
+    {
+        &name[1..name.len() - 1]
+    } else {
+        name
+    };
+    if raw.is_empty() || raw != raw.trim() {
+        return Err(zone_error(name));
+    }
+    Ok(raw)
+}
+
+/// Fixed-offset abbreviation lookup used by explicit zone
+/// arguments (PostgreSQL `AT TIME ZONE 'CET'` reads the `CET`
+/// abbreviation at +01, unlike `SET TIME ZONE 'CET'` which loads
+/// the DST-aware zone file). Includes the UTC aliases PG ships in
+/// `pg_timezone_abbrevs` (`Z`, `ZULU`, `UTC`, `GMT`).
+fn explicit_abbrev_offset(upper: &str) -> Option<i32> {
+    match upper {
+        "UTC" | "GMT" | "Z" | "ZULU" | "UNIVERSAL" => Some(0),
+        _ => ZONE_ABBREVIATIONS
+            .iter()
+            .find(|(a, _)| *a == upper)
+            .map(|(_, off)| *off),
+    }
+}
+
+/// Parse a zone name for an explicit zone argument (`AT TIME ZONE`,
+/// `timezone()`, `date_trunc(..., zone)`, `make_timestamptz`,
+/// named timestamp literals): PostgreSQL resolves fixed-offset
+/// abbreviations first, so `'CET'` means +01 even in summer.
+pub fn parse_zone_explicit(name: &str) -> Result<Zone> {
+    let raw = zone_raw_name(name)?;
+    if let Some(z) = PARSE_ZONE_EXPLICIT_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|(n, z)| (n == raw).then(|| z.clone()))
+    }) {
+        return Ok(z);
+    }
+    let zone = parse_zone_explicit_inner(raw)?;
+    PARSE_ZONE_EXPLICIT_CACHE.with(|c| *c.borrow_mut() = Some((raw.to_string(), zone.clone())));
+    Ok(zone)
+}
+
+fn parse_zone_explicit_inner(raw: &str) -> Result<Zone> {
+    if raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let upper = raw.to_ascii_uppercase();
+        if let Some(off) = explicit_abbrev_offset(&upper) {
+            return Ok(Zone::Fixed(off));
+        }
+    }
+    parse_zone_inner(raw)
 }
 
 /// Parse a zone name the way PostgreSQL accepts one, verified
@@ -1124,46 +1233,72 @@ thread_local! {
 ///   bare hours (`+05`, `3`, `+100`) display as `<±HH>∓HH` with the
 ///   offset as written (east for `+`). Four-digit `±HHMM` forms
 ///   (`-0500`, `+0530`, `0500`) are rejected, as in PG.
-/// * `Z`/`Zulu`/`Universal` are rejected (PG 22023); `Factory` is
+/// * `Z` is rejected as a session zone (PG 22023); `Zulu`/`Universal`
+///   are accepted as UTC aliases with canonical display names,
+///   `localtime` maps to UTC (lowercase display, no host tzdata), and
+///   `posixrules` models PostgreSQL's default US rules; `Factory` is
 ///   accepted with abbreviation `-00`; legacy link names PG rejects
-///   (`CET`, `EST`, `Europe/Kiev`) remain accepted (documented
-///   permissiveness).
+///   on some builds (`EST`, `Europe/Kiev`) remain accepted (documented
+///   permissiveness). Explicit zone lookups first resolve fixed
+///   abbreviations via [`parse_zone_explicit`] (tz5/F1).
 ///
 /// Names with surrounding whitespace are refused, as in PG. One
 /// pair of surrounding quotes (from callers that pass SQL-literal
 /// text) is stripped.
 pub fn parse_zone(name: &str) -> Result<Zone> {
-    let bytes = name.as_bytes();
-    let raw = if bytes.len() >= 2
-        && ((bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
-            || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'))
-    {
-        &name[1..name.len() - 1]
-    } else {
-        name
-    };
-    if raw.is_empty() || raw != raw.trim() {
-        return Err(zone_error(name));
-    }
+    let raw = zone_raw_name(name)?;
     if let Some(z) = PARSE_ZONE_CACHE.with(|c| {
         c.borrow()
             .as_ref()
-            .and_then(|(n, z)| (n == raw).then_some(*z))
+            .and_then(|(n, z)| (n == raw).then(|| z.clone()))
     }) {
         return Ok(z);
     }
     let zone = parse_zone_inner(raw)?;
-    PARSE_ZONE_CACHE.with(|c| *c.borrow_mut() = Some((raw.to_string(), zone)));
+    PARSE_ZONE_CACHE.with(|c| *c.borrow_mut() = Some((raw.to_string(), zone.clone())));
     Ok(zone)
 }
 
 fn parse_zone_inner(raw: &str) -> Result<Zone> {
     let upper = raw.to_ascii_uppercase();
-    if matches!(upper.as_str(), "Z" | "ZULU" | "UNIVERSAL") {
+    if upper == "Z" {
         return Err(zone_error(raw));
     }
     if upper == "UTC" {
         return Ok(Zone::utc());
+    }
+    if upper == "ZULU" || upper == "UNIVERSAL" {
+        // PG 18 accepts these tzdata UTC aliases as session zones and
+        // reports the canonical spelling in SHOW TIME ZONE.
+        let display = if upper == "ZULU" { "Zulu" } else { "Universal" };
+        return Ok(make_posix(PosixSpec {
+            display: display.to_string(),
+            std_abbrev: "UTC".to_string(),
+            std_off: 0,
+            dst_spec: None,
+        }));
+    }
+    if upper == "LOCALTIME" {
+        // System-only tzdata name: this build embeds no host zone file;
+        // the oracle's localtime is UTC, so accept it as a UTC zone
+        // while preserving PostgreSQL's lowercase SHOW spelling.
+        return Ok(make_posix(PosixSpec {
+            display: "localtime".to_string(),
+            std_abbrev: "UTC".to_string(),
+            std_off: 0,
+            dst_spec: None,
+        }));
+    }
+    if upper == "POSIXRULES" {
+        // tzdata installs posixrules as a copy of the default US zone
+        // (America/New_York); model its post-2007 rules while keeping
+        // PostgreSQL's echoed name.
+        return Ok(make_posix(PosixSpec {
+            display: "posixrules".to_string(),
+            std_abbrev: "EST".to_string(),
+            std_off: -5 * 3600,
+            dst_spec: Some("EST5EDT,M3.2.0,M11.1.0".to_string()),
+        }));
     }
     if upper == "GMT" {
         for tz in chrono_tz::TZ_VARIANTS {
@@ -1171,7 +1306,7 @@ fn parse_zone_inner(raw: &str) -> Result<Zone> {
                 return Ok(Zone::Named(tz));
             }
         }
-        return Ok(intern_posix(PosixSpec {
+        return Ok(make_posix(PosixSpec {
             display: "GMT".to_string(),
             std_abbrev: "GMT".to_string(),
             std_off: 0,
@@ -1179,37 +1314,45 @@ fn parse_zone_inner(raw: &str) -> Result<Zone> {
         }));
     }
     if upper == "FACTORY" {
-        return Ok(intern_posix(PosixSpec {
+        return Ok(make_posix(PosixSpec {
             display: "Factory".to_string(),
             std_abbrev: "-00".to_string(),
             std_off: 0,
             dst_spec: None,
         }));
     }
-    // IANA zone names are tried before the abbreviation table
-    // (PostgreSQL loads a tzdata zone file named e.g. `CET` — with
-    // DST rules — and only falls back to fixed-offset abbreviations
-    // like `EDT` when no zone file matches; review tz3/T1 grid).
-    for &(alias, tz) in ZONE_ALIASES {
-        if alias.eq_ignore_ascii_case(raw) {
+    // POSIX spellings starting with `<`, `+`, `-` or a digit cannot be
+    // IANA zone names; skip the alias/chrono scans so distinct POSIX
+    // names stay O(1) per parse (review tz5/F10).
+    let first = raw.as_bytes().first().copied();
+    let posix_only =
+        matches!(first, Some(b'<' | b'+' | b'-')) || first.is_some_and(|b| b.is_ascii_digit());
+    if !posix_only {
+        // IANA zone names are tried before the abbreviation table
+        // (PostgreSQL loads a tzdata zone file named e.g. `CET` — with
+        // DST rules — and only falls back to fixed-offset abbreviations
+        // like `EDT` when no zone file matches; review tz3/T1 grid).
+        for &(alias, tz) in ZONE_ALIASES {
+            if alias.eq_ignore_ascii_case(raw) {
+                return Ok(Zone::Named(tz));
+            }
+        }
+        if let Ok(tz) = chrono_tz::Tz::from_str(raw) {
             return Ok(Zone::Named(tz));
         }
-    }
-    if let Ok(tz) = chrono_tz::Tz::from_str(raw) {
-        return Ok(Zone::Named(tz));
-    }
-    // Case-insensitive fallback (`america/new_york`): PostgreSQL
-    // accepts zone names case-insensitively.
-    for tz in chrono_tz::TZ_VARIANTS {
-        if tz.to_string().eq_ignore_ascii_case(raw) {
-            return Ok(Zone::Named(tz));
+        // Case-insensitive fallback (`america/new_york`): PostgreSQL
+        // accepts zone names case-insensitively.
+        for tz in chrono_tz::TZ_VARIANTS {
+            if tz.to_string().eq_ignore_ascii_case(raw) {
+                return Ok(Zone::Named(tz));
+            }
         }
-    }
-    // Abbreviation fallback (fixed offsets) for names with no IANA
-    // zone file (`EDT`, `BST`, `IST`, ...).
-    if raw.bytes().all(|b| b.is_ascii_alphabetic()) {
-        if let Some(&(_, off)) = ZONE_ABBREVIATIONS.iter().find(|(a, _)| *a == upper) {
-            return Ok(Zone::Fixed(off));
+        // Abbreviation fallback (fixed offsets) for names with no IANA
+        // zone file (`EDT`, `BST`, `IST`, ...).
+        if raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+            if let Some(&(_, off)) = ZONE_ABBREVIATIONS.iter().find(|(a, _)| *a == upper) {
+                return Ok(Zone::Fixed(off));
+            }
         }
     }
     if let Some(zone) = parse_posix_zone(raw) {
@@ -1324,7 +1467,7 @@ fn parse_posix_zone(s: &str) -> Option<Zone> {
     let std_off = i32::try_from(std_written.checked_neg()?).ok()?;
     let after = &rest[n2..];
     if after.is_empty() {
-        return Some(intern_posix(PosixSpec {
+        return Some(make_posix(PosixSpec {
             display: format!("{std_rendered}{std_written_text}"),
             std_abbrev,
             std_off,
@@ -1367,7 +1510,7 @@ fn parse_posix_zone(s: &str) -> Option<Zone> {
     };
     let footer =
         format!("{std_rendered}{std_written_text}{dst_rendered}{dst_written_spec},{rules_text}");
-    Some(intern_posix(PosixSpec {
+    Some(make_posix(PosixSpec {
         display,
         std_abbrev,
         std_off,
@@ -1392,7 +1535,7 @@ fn parse_bare_zone_offset(s: &str) -> Option<Zone> {
             return None;
         }
         let utc = i32::try_from(written.checked_neg()?).ok()?;
-        Some(intern_posix(PosixSpec {
+        Some(make_posix(PosixSpec {
             display: s.to_string(),
             std_abbrev: String::new(),
             std_off: utc,
@@ -1408,7 +1551,7 @@ fn parse_bare_zone_offset(s: &str) -> Option<Zone> {
         let signed = sign.checked_mul(hours)?;
         let utc = i32::try_from(signed.checked_mul(3600)?).ok()?;
         let abbrev = fmt_signed_hours(signed);
-        Some(intern_posix(PosixSpec {
+        Some(make_posix(PosixSpec {
             display: format!("<{abbrev}>{}", fmt_signed_hours(-signed)),
             std_abbrev: abbrev,
             std_off: utc,
@@ -1423,13 +1566,11 @@ fn parse_bare_zone_offset(s: &str) -> Option<Zone> {
 
 thread_local! {
     static SESSION_ZONE_NAME: RefCell<String> = RefCell::new("UTC".to_string());
-    static SESSION_ZONE_CACHE: std::cell::Cell<Option<(Zone, u64)>> =
-        const { std::cell::Cell::new(None) };
+    static SESSION_ZONE_CACHE: RefCell<Option<(Zone, u64)>> = const { RefCell::new(None) };
     /// Parsed zone mirroring `SESSION_ZONE_NAME` (kept in sync by
     /// every mutation site). Lets parallel-task entry compare
     /// without allocating, and `current_zone` skip the name parse.
-    static SESSION_ZONE_VALUE: std::cell::Cell<Option<Zone>> =
-        const { std::cell::Cell::new(None) };
+    static SESSION_ZONE_VALUE: RefCell<Option<Zone>> = const { RefCell::new(None) };
 }
 
 /// The session zone name as last set (default `UTC`).
@@ -1439,23 +1580,25 @@ pub fn current_zone_name() -> String {
 
 /// The session zone.
 pub fn current_zone() -> Zone {
-    if let Some(zone) = SESSION_ZONE_VALUE.with(|v| v.get()) {
+    if let Some(zone) = SESSION_ZONE_VALUE.with(|v| v.borrow().clone()) {
         return zone;
     }
-    // Zones are Copy; cache the parse keyed by the name's hash so the
-    // hot path stays cheap and allocation-free for the common case.
+    // Cache the parse keyed by the name's hash so the hot path stays
+    // cheap; `Zone` is a cheap clone (Arc for POSIX specs).
     let name = current_zone_name();
     let key = name
         .bytes()
         .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(u64::from(b)));
-    if let Some((zone, k)) = SESSION_ZONE_CACHE.with(|c| c.get()) {
-        if k == key {
-            return zone;
-        }
+    if let Some(zone) = SESSION_ZONE_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|(zone, k)| (*k == key).then(|| zone.clone()))
+    }) {
+        return zone;
     }
     let zone = parse_zone(&name).unwrap_or_else(|_| Zone::utc());
-    SESSION_ZONE_CACHE.with(|c| c.set(Some((zone, key))));
-    SESSION_ZONE_VALUE.with(|v| v.set(Some(zone)));
+    SESSION_ZONE_CACHE.with(|c| *c.borrow_mut() = Some((zone.clone(), key)));
+    SESSION_ZONE_VALUE.with(|v| *v.borrow_mut() = Some(zone.clone()));
     zone
 }
 
@@ -1465,10 +1608,10 @@ pub fn set_current_zone(name: &str) -> Result<()> {
     // Store the canonical name so SHOW echoes PG-style spelling
     // (`asia/kolkata` → `Asia/Kolkata`, `+05` → `+05`).
     let zone = parse_zone(name)?;
-    let canonical = canonical_zone_name(zone);
+    let canonical = canonical_zone_name(zone.clone());
     SESSION_ZONE_NAME.with(|z| *z.borrow_mut() = canonical);
-    SESSION_ZONE_CACHE.with(|c| c.set(None));
-    SESSION_ZONE_VALUE.with(|v| v.set(Some(zone)));
+    SESSION_ZONE_CACHE.with(|c| *c.borrow_mut() = None);
+    SESSION_ZONE_VALUE.with(|v| *v.borrow_mut() = Some(zone));
     Ok(())
 }
 
@@ -1485,8 +1628,8 @@ impl Drop for ZoneGuard {
             return;
         };
         SESSION_ZONE_NAME.with(|z| *z.borrow_mut() = prev);
-        SESSION_ZONE_CACHE.with(|c| c.set(None));
-        SESSION_ZONE_VALUE.with(|v| v.set(self.prev_value.take()));
+        SESSION_ZONE_CACHE.with(|c| *c.borrow_mut() = None);
+        SESSION_ZONE_VALUE.with(|v| *v.borrow_mut() = self.prev_value.take());
     }
 }
 
@@ -1494,9 +1637,9 @@ impl Drop for ZoneGuard {
 pub fn enter_zone(name: &str) -> ZoneGuard {
     let prev =
         SESSION_ZONE_NAME.with(|z| std::mem::replace(&mut *z.borrow_mut(), name.to_string()));
-    let prev_value = SESSION_ZONE_VALUE.with(|v| v.get());
-    SESSION_ZONE_CACHE.with(|c| c.set(None));
-    SESSION_ZONE_VALUE.with(|v| v.set(parse_zone(name).ok()));
+    let prev_value = SESSION_ZONE_VALUE.with(|v| v.borrow_mut().take());
+    SESSION_ZONE_CACHE.with(|c| *c.borrow_mut() = None);
+    SESSION_ZONE_VALUE.with(|v| *v.borrow_mut() = parse_zone(name).ok());
     ZoneGuard {
         prev: Some(prev),
         prev_value,
@@ -1511,14 +1654,14 @@ pub fn enter_zone(name: &str) -> ZoneGuard {
 /// No-op (and allocation-free) when this thread already has the
 /// zone entered, which is the common case for back-to-back tasks
 /// of one query on one pool thread.
-pub fn enter_zone_value(zone: Zone) -> ZoneGuard {
-    if SESSION_ZONE_VALUE.with(|v| v.get()) == Some(zone) {
+pub fn enter_zone_value(zone: &Zone) -> ZoneGuard {
+    if SESSION_ZONE_VALUE.with(|v| v.borrow().as_ref() == Some(zone)) {
         return ZoneGuard {
             prev: None,
             prev_value: None,
         };
     }
-    enter_zone(&canonical_zone_name(zone))
+    enter_zone(&canonical_zone_name(zone.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1535,7 +1678,7 @@ pub fn enter_zone_value(zone: Zone) -> ZoneGuard {
 /// not to the EDT occurrence at 05:00 UTC). Inside a spring-forward
 /// gap no candidate exists and the fold=0 (pre-transition offset)
 /// reading applies, exactly like `wall_to_utc`.
-pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: Zone) -> Result<i64> {
+pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: &Zone) -> Result<i64> {
     if let Some(v) = date_trunc_in_zone_fast(unit, instant_ns, zone)? {
         return Ok(v);
     }
@@ -1565,18 +1708,18 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: Zone) -> Result<i64
 /// per-row fast path that keeps zoned `date_trunc` GROUP BY at
 /// plain-timestamp speed (a couple of offset lookups instead of the
 /// sampled probes of a full wall resolution).
-pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: Zone) -> Result<Option<i64>> {
+pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: &Zone) -> Result<Option<i64>> {
     // UTC is Named (for abbreviation/canonical-name fidelity) but its
     // offset is identically zero, so it takes the Fixed euclid path.
     // (Round-3 perf recheck: the Named arm's per-row blob lookups made
     // zoned GROUP BY truncation ~30x slower than the tz2 baseline.)
-    let zone = match zone {
-        Zone::Named(chrono_tz::Tz::UTC) => Zone::Fixed(0),
-        z => z,
-    };
+    let utc_fast = matches!(zone, Zone::Named(chrono_tz::Tz::UTC));
+    if utc_fast {
+        return date_trunc_in_zone_fast(unit, instant_ns, &Zone::Fixed(0));
+    }
     match zone {
         Zone::Fixed(off) => {
-            let off_ns = i64::from(off) * 1_000_000_000;
+            let off_ns = i64::from(*off) * 1_000_000_000;
             let shifted = instant_ns.saturating_add(off_ns);
             // Sub-day units (and days, which are epoch-aligned) are
             // pure euclid divisions in the shifted frame — no civil
@@ -1614,7 +1757,7 @@ pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: Zone) -> Resul
 /// (PostgreSQL session-zone semantics), except `epoch` (the true
 /// UTC epoch seconds, zone-independent) and `timezone` (the zone
 /// offset in seconds). `apply_wall` operates on wall nanoseconds.
-pub fn extract_from_instant(field: &str, instant_ns: i64, zone: Zone) -> Result<i64> {
+pub fn extract_from_instant(field: &str, instant_ns: i64, zone: &Zone) -> Result<i64> {
     let f = field.trim().to_ascii_lowercase();
     match f.as_str() {
         "timezone" => Ok(i64::from(zone.offset_at(instant_ns))),
@@ -3041,10 +3184,10 @@ mod tests {
         assert_eq!(nov4 - nov3, 25 * 3_600_000_000_000);
         // date_trunc('day') in zone lands on local midnight.
         let t = parse_timestamp_ns("2024-07-15 12:00:00+00:00").expect("instant");
-        let trunc = date_trunc_in_zone("day", t, z).expect("trunc");
+        let trunc = date_trunc_in_zone("day", t, &z).expect("trunc");
         assert_eq!(format_timestamp_ns(trunc), "2024-07-15 04:00:00.000000");
         let t2 = parse_timestamp_ns("2024-01-15 12:00:00+00:00").expect("instant");
-        let trunc2 = date_trunc_in_zone("day", t2, z).expect("trunc");
+        let trunc2 = date_trunc_in_zone("day", t2, &z).expect("trunc");
         assert_eq!(format_timestamp_ns(trunc2), "2024-01-15 05:00:00.000000");
     }
 
@@ -3175,10 +3318,10 @@ mod tests {
                 continue;
             }
             let zone = match &cached {
-                Some((n, z)) if n == name => *z,
+                Some((n, z)) if n == name => z.clone(),
                 _ => {
                     let z = parse_zone(name).unwrap_or_else(|e| panic!("{name}: {e}"));
-                    cached = Some((name.to_string(), z));
+                    cached = Some((name.to_string(), z.clone()));
                     z
                 }
             };
@@ -3246,8 +3389,28 @@ mod tests {
         assert!(parse_zone("-0500").is_err());
         assert!(parse_zone("+0530").is_err());
         assert!(parse_zone("Z").is_err());
-        assert!(parse_zone("Zulu").is_err());
         assert!(parse_zone("+05:30:15").is_err());
+        // F3: PG accepts tzdata UTC aliases and system zone names for
+        // the session zone, keeping PG's SHOW spelling.
+        let z = parse_zone("Zulu").expect("zulu");
+        assert_eq!(z.offset_at(0), 0);
+        assert_eq!(z.abbrev_at(0), "UTC");
+        assert_eq!(canonical_zone_name(z), "Zulu");
+        assert_eq!(
+            canonical_zone_name(parse_zone("zulu").expect("zulu")),
+            "Zulu"
+        );
+        let z = parse_zone("Universal").expect("universal");
+        assert_eq!(canonical_zone_name(z), "Universal");
+        let z = parse_zone("localtime").expect("localtime");
+        assert_eq!(z.offset_at(0), 0);
+        assert_eq!(z.abbrev_at(0), "UTC");
+        assert_eq!(canonical_zone_name(z), "localtime");
+        let z = parse_zone("posixrules").expect("posixrules");
+        // America/New_York rules: EDT in July.
+        let jul = parse_timestamp_ns("2024-07-15 12:00:00").expect("jul");
+        assert_eq!(z.offset_at(z.wall_to_utc(jul)), -4 * 3600);
+        assert_eq!(canonical_zone_name(z), "posixrules");
         let z = parse_zone("UTC+3").expect("utc+3");
         assert_eq!(z.offset_at(0), -10_800);
         assert_eq!(z.abbrev_at(0), "UTC");
@@ -3263,11 +3426,22 @@ mod tests {
         // whitespace is refused (#21).
         // `CET` is also an IANA zone (DST-aware); IANA names win over
         // the fixed-offset abbreviation table (PG zone lookup order).
+        assert_eq!(parse_zone("EDT").expect("edt"), Zone::Fixed(-14_400));
+        // F1: explicit zone lookups resolve abbreviations first, so
+        // `'CET'` is the fixed +01 abbreviation even in summer; the
+        // session zone `'CET'` is the DST-aware IANA zone.
+        assert_eq!(
+            parse_zone_explicit("CET").expect("cet exp"),
+            Zone::Fixed(3600)
+        );
+        assert_eq!(
+            parse_zone_explicit("cet").expect("cet exp"),
+            Zone::Fixed(3600)
+        );
         assert_eq!(
             parse_zone("CET").expect("cet"),
             Zone::Named(chrono_tz::Tz::CET)
         );
-        assert_eq!(parse_zone("EDT").expect("edt"), Zone::Fixed(-14_400));
         let f = parse_zone("Factory").expect("factory");
         assert_eq!(f.offset_at(0), 0);
         assert_eq!(f.abbrev_at(0), "-00");
@@ -3405,5 +3579,135 @@ mod tests {
                 ns: -t
             })
         );
+    }
+
+    #[test]
+    fn posix_zone_parsing_bounded_1m_names_16_threads() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+        const THREADS: usize = 16;
+        const PER_THREAD: usize = 62_500; // 1,000,000 distinct strings total
+        const HALF: usize = PER_THREAD / 2;
+        fn rss_kb() -> Option<u64> {
+            #[cfg(target_os = "linux")]
+            {
+                let status = std::fs::read_to_string("/proc/self/status").ok()?;
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("VmRSS:") {
+                        return rest.split_whitespace().next()?.parse().ok();
+                    }
+                }
+            }
+            None
+        }
+        let rss_before = rss_kb();
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut samples: Vec<(String, String)> = Vec::new();
+                let pass = |range: std::ops::Range<usize>, samples: &mut Vec<(String, String)>| {
+                    for i in range {
+                        let name = format!("<Z{tid}x{i}>-05");
+                        let zone = parse_zone(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+                        assert_eq!(zone.offset_at(0), 5 * 3600);
+                        if samples.len() < 64 {
+                            samples.push((name, canonical_zone_name(zone)));
+                        }
+                    }
+                };
+                let h0 = Instant::now();
+                pass(0..HALF, &mut samples);
+                let first = h0.elapsed();
+                let h1 = Instant::now();
+                pass(HALF..PER_THREAD, &mut samples);
+                let second = h1.elapsed();
+                // No O(n^2) slowdown as more distinct names are parsed.
+                assert!(
+                    second <= first * 8 + Duration::from_millis(500),
+                    "thread {tid}: first half {first:?}, second half {second:?}"
+                );
+                // Repeated parses of the same strings must be identical.
+                for (name, want_display) in &samples {
+                    let zone = parse_zone(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    assert_eq!(zone.offset_at(0), 5 * 3600);
+                    assert_eq!(&canonical_zone_name(zone), want_display);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread must not panic or deadlock");
+        }
+        let elapsed = t0.elapsed();
+        if let (Some(before), Some(after)) = (rss_before, rss_kb()) {
+            let growth = after.saturating_sub(before);
+            assert!(
+                growth < 128 * 1024,
+                "RSS grew by {growth} KB after 1M distinct POSIX zone names"
+            );
+        }
+        assert!(
+            elapsed < Duration::from_secs(120),
+            "1M distinct zone parses took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn utc_to_wall_slice_matches_scalar_conversion() {
+        // 2024-01-15, 2024-03-10 (spring gap), 2024-11-03 (fall overlap),
+        // 1969, and 2099 (after the last explicit transition -> footer era).
+        let mut samples: Vec<i64> = Vec::new();
+        for (y, mo, d, h) in [
+            (2024, 1, 15, 12),
+            (2024, 3, 10, 6),
+            (2024, 3, 10, 7),
+            (2024, 11, 3, 5),
+            (2024, 11, 3, 6),
+            (2024, 11, 3, 7),
+            (1969, 12, 31, 23),
+            (2099, 7, 1, 12),
+            (2099, 12, 1, 12),
+        ] {
+            let days =
+                crate::sql::value::days_from_civil(i64::from(y), i64::from(mo), i64::from(d));
+            samples.push(
+                days * 86_400 * 1_000_000_000 + i64::from(h) * 3_600_000_000_000 + 123_456_789,
+            );
+        }
+        // Ascending with a NULL slot, duplicates, descending order, and an
+        // isolated NULL.
+        let mut input = Vec::new();
+        for &ns in &samples[..5] {
+            input.push(ns);
+        }
+        input.push(i64::MIN);
+        for &ns in samples[5..].iter().rev() {
+            input.push(ns);
+        }
+        input.push(samples[0]);
+        input.push(i64::MIN);
+        input.push(samples[3]);
+
+        for name in ["America/New_York", "Europe/Amsterdam", "UTC", "UTC+3"] {
+            let zone = parse_zone(name).expect(name);
+            let got = zone.utc_to_wall_slice(&input, i64::MIN);
+            assert_eq!(got.len(), input.len());
+            for (idx, (&ns, got)) in input.iter().zip(&got).enumerate() {
+                let want = if ns == i64::MIN {
+                    None
+                } else {
+                    Some(zone.utc_to_wall(ns))
+                };
+                assert_eq!(*got, want, "{name} index {idx} ns {ns}");
+            }
+        }
+        assert!(parse_zone("America/New_York")
+            .unwrap()
+            .utc_to_wall_slice(&[i64::MIN, i64::MIN], i64::MIN)
+            .iter()
+            .all(|v| v.is_none()));
     }
 }

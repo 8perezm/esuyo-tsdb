@@ -259,7 +259,7 @@ fn d3_date_functions_return_date() {
         assert_eq!(one(&e, sql), want, "{sql}");
     }
     assert_eq!(types(&e, "SELECT current_date"), vec![SqlType::Date]);
-    // make_timestamp/to_timestamp stay TIMESTAMP.
+    // make_timestamp stays TIMESTAMP; to_timestamp returns TIMESTAMPTZ.
     assert_eq!(
         types(&e, "SELECT make_timestamp(2026, 2, 28, 12, 30, 15.5)"),
         vec![SqlType::Timestamp]

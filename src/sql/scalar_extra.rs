@@ -163,7 +163,7 @@ fn bucket_day_week(ns: i64, stride: i128, is_tstz: bool) -> Option<i64> {
     } else {
         return None;
     };
-    crate::sql::tz::date_trunc_in_zone(unit, ns, crate::sql::tz::current_zone()).ok()
+    crate::sql::tz::date_trunc_in_zone(unit, ns, &crate::sql::tz::current_zone()).ok()
 }
 
 /// Parse a text interval such as `'5 minutes'`, `'1 day'`, `'250ms'` is
@@ -257,35 +257,42 @@ fn days_in_month(year: i64, month: i64) -> i64 {
         - days_from_civil(year, month, 1)
 }
 
-fn make_timestamp_value(
+fn pg_error_secs(second: f64) -> String {
+    let s = format!("{second}");
+    if s.len() == 1 && s.as_bytes()[0].is_ascii_digit() {
+        format!("0{s}")
+    } else {
+        s
+    }
+}
+
+fn make_timestamp_wall_ns(
     year: i64,
     month: i64,
     day: i64,
     hour: i64,
     minute: i64,
     second: f64,
-) -> Result<Value> {
-    if !(1..=12).contains(&month) {
+) -> Result<i64> {
+    // PG make_timestamp_internal validation: year 0 / bad month/day is
+    // a date field error (22008); hour 24 and second 60 are accepted
+    // only in their normalizing forms; out-of-range engine timestamps
+    // report PostgreSQL's "timestamp out of range" (22008).
+    if year == 0 || !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         return Err(Error::TypeError(format!(
-            "month {month} out of range 1..12"
+            "date field value out of range: {year}-{month:02}-{day:02}"
         )));
     }
-    if day < 1 || day > days_in_month(year, month) {
+    if !second.is_finite()
+        || !(0..=24).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || second < 0.0
+        || second > 60.0
+        || (hour == 24 && (minute != 0 || second != 0.0))
+    {
         return Err(Error::TypeError(format!(
-            "day {day} out of range for month {month}"
-        )));
-    }
-    if !(0..=23).contains(&hour) {
-        return Err(Error::TypeError(format!("hour {hour} out of range 0..23")));
-    }
-    if !(0..=59).contains(&minute) {
-        return Err(Error::TypeError(format!(
-            "minute {minute} out of range 0..59"
-        )));
-    }
-    if !second.is_finite() || second < 0.0 || second >= 60.0 {
-        return Err(Error::TypeError(format!(
-            "second {second} out of range [0,60)"
+            "time field value out of range: {hour}:{minute:02}:{}",
+            pg_error_secs(second)
         )));
     }
     let days = days_from_civil(year, month, day);
@@ -295,7 +302,26 @@ fn make_timestamp_value(
     let secs_of_day = (hour * 3600 + minute * 60) as f64 + second;
     let ns_of_day = (secs_of_day * NS_PER_SECOND as f64).round() as i128;
     let ns = days as i128 * NS_PER_DAY as i128 + ns_of_day;
-    checked_timestamp(ns, "timestamp")
+    if ns <= i64::MIN as i128 || ns >= i64::MAX as i128 {
+        return Err(Error::TypeError(format!(
+            "timestamp out of range: {year}-{month:02}-{day:02} {hour}:{minute:02}:{}",
+            pg_error_secs(second)
+        )));
+    }
+    Ok(ns as i64)
+}
+
+fn make_timestamp_value(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: f64,
+) -> Result<Value> {
+    Ok(Value::Timestamp(make_timestamp_wall_ns(
+        year, month, day, hour, minute, second,
+    )?))
 }
 
 /// A tiny `to_char` / `to_date` / `to_timestamp` format interpreter.
@@ -304,37 +330,9 @@ fn make_timestamp_value(
 /// documented tokens are accepted; anything else uppercase is refused.
 fn format_token_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
     const TOKENS: &[&str] = &[
-        "MILLISECONDS",
-        "MONTH",
-        "HH24",
-        "HH12",
-        "YYYY",
-        "IYYY",
-        "SSSS",
-        "DAY",
-        "MON",
-        "TZH",
-        "TZM",
-        "YY",
-        "MM",
-        "DDD",
-        "DD",
-        "HH",
-        "MI",
-        "SS",
-        "MS",
-        "US",
-        "AM",
-        "PM",
-        "TZ",
-        "OF",
-        "DY",
-        "RM",
-        "IW",
-        "WW",
-        "D",
-        "Q",
-        "W",
+        "MONTH", "HH24", "HH12", "YYYY", "IYYY", "SSSS", "DAY", "MON", "TZH", "TZM", "YY", "MM",
+        "DDD", "DD", "HH", "MI", "SS", "MS", "US", "AM", "PM", "TZ", "OF", "DY", "RM", "IW", "WW",
+        "D", "Q", "W",
     ];
     for tok in TOKENS {
         let t = tok.as_bytes();
@@ -420,7 +418,6 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
                 "SS" => second = parse_digits(text, &mut ipos, 2)? as f64,
                 "MS" => second += parse_digits(text, &mut ipos, 3)? as f64 / 1_000.0,
                 "US" => second += parse_digits(text, &mut ipos, 6)? as f64 / 1_000_000.0,
-                "MILLISECONDS" => second += parse_digits(text, &mut ipos, 3)? as f64 / 1_000.0,
                 other => {
                     return Err(Error::Unsupported(format!(
                         "to_date/to_timestamp format code {other:?} is not supported"
@@ -1099,7 +1096,15 @@ pub(crate) fn apply_extra(
                 } else {
                     let text = text_arg(arg(args, 0), dict)?;
                     let fmt = text_arg(arg(args, 1), dict)?;
-                    parse_timestamp_fmt(&text, &fmt, false)?
+                    // PostgreSQL to_timestamp(text, format) returns
+                    // timestamptz: the parsed wall time is read in the
+                    // session zone.
+                    match parse_timestamp_fmt(&text, &fmt, false)? {
+                        Value::Timestamp(wall) => {
+                            Value::TimestampTz(crate::sql::tz::current_zone().wall_to_utc(wall))
+                        }
+                        other => other,
+                    }
                 }
             } else {
                 // Handled by the native one-argument arm in expr.rs.
@@ -1127,6 +1132,33 @@ pub(crate) fn apply_extra(
                 let mi = int_arg(arg(args, 4), "make_timestamp minute")?;
                 let s = num(arg(args, 5))?;
                 make_timestamp_value(y, mo, d, h, mi, s)?
+            }
+        }
+        "make_timestamptz" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let y = int_arg(arg(args, 0), "make_timestamptz year")?;
+                let mo = int_arg(arg(args, 1), "make_timestamptz month")?;
+                let d = int_arg(arg(args, 2), "make_timestamptz day")?;
+                let h = int_arg(arg(args, 3), "make_timestamptz hour")?;
+                let mi = int_arg(arg(args, 4), "make_timestamptz minute")?;
+                let s = num(arg(args, 5))?;
+                let wall = make_timestamp_wall_ns(y, mo, d, h, mi, s)?;
+                let zone = if let Some(z) = args.get(6) {
+                    let name = text_arg(*z, dict)?;
+                    crate::sql::tz::parse_zone_explicit(&name)?
+                } else {
+                    crate::sql::tz::current_zone()
+                };
+                let instant = zone.wall_to_utc(wall);
+                if instant == i64::MIN {
+                    return Err(Error::TypeError(format!(
+                        "timestamp out of range: {y}-{mo:02}-{d:02} {h}:{mi:02}:{}",
+                        pg_error_secs(s)
+                    )));
+                }
+                Value::TimestampTz(instant)
             }
         }
         "make_interval" => {

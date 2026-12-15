@@ -109,8 +109,8 @@ use crate::error::{Error, Result};
 
 use super::expr::AggFunc;
 use super::pg_compat::{
-    corr_aliases_of_twj, corr_and_of, corr_refs, corr_split_and, parse_interval_ns,
-    text_refs_alias, walk_expr_mut, walk_expr_read,
+    corr_aliases_of_twj, corr_and_of, corr_refs, corr_split_and, text_refs_alias, walk_expr_mut,
+    walk_expr_read,
 };
 use super::value::{
     civil_from_days, days_from_civil, format_date_ns, format_timestamp_ns, format_timestamptz_ns,
@@ -411,133 +411,15 @@ fn number_const(text: &str) -> Option<ConstVal> {
     None
 }
 
-/// Parse a PostgreSQL interval text into calendar months + fixed ns.
-/// Month/quarter/year fields are accumulated as months (fractional
-/// month fields are refused — PostgreSQL converts the fraction to
-/// days, which we do not guess at); everything else delegates to
-/// `pg_compat`'s fixed-length parser.
+/// Parse a PostgreSQL interval text into calendar months + fixed ns,
+/// delegating to the shared engine parser so whole days are not
+/// folded out of the time field (a `'24 hours'` step stays an
+/// absolute 24-hour duration; `'1 day'` stays a calendar day).
 fn parse_interval_full(text: &str) -> Option<IntervalVal> {
-    let lowered = text.trim().to_ascii_lowercase();
-    let has_month_word = lowered.split(|c: char| !c.is_ascii_alphabetic()).any(|w| {
-        matches!(
-            w,
-            "month" | "months" | "quarter" | "quarters" | "year" | "years"
-        )
-    });
-    if !has_month_word || lowered.contains(':') {
-        return parse_interval_ns(text).map(|ns| {
-            // Split whole days out so TIMESTAMPTZ series steps add
-            // them on the zone wall clock (a '25 hours' step becomes
-            // 1 day + 1 hour here — indistinguishable in this path).
-            let days = ns / NS_PER_DAY;
-            IntervalVal {
-                months: 0,
-                days,
-                ns: ns - days * NS_PER_DAY,
-            }
-        });
-    }
-    const SEC: i128 = 1_000_000_000;
-    let unit_ns = |unit: &str| -> Option<i128> {
-        Some(match unit {
-            "us" | "µs" | "microsecond" | "microseconds" => 1_000,
-            "ms" | "millisecond" | "milliseconds" => 1_000_000,
-            "s" | "sec" | "secs" | "second" | "seconds" => SEC,
-            "m" | "min" | "mins" | "minute" | "minutes" => 60 * SEC,
-            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600 * SEC,
-            "d" | "day" | "days" => 86_400 * SEC,
-            "w" | "week" | "weeks" => 7 * 86_400 * SEC,
-            _ => return None,
-        })
-    };
-    let bytes = lowered.as_bytes();
-    let mut months: i128 = 0;
-    let mut days_acc: i128 = 0;
-    let mut fixed: i128 = 0;
-    let mut saw_any = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let sign: i128 = if bytes[i] == b'-' {
-            i += 1;
-            -1
-        } else if bytes[i] == b'+' {
-            i += 1;
-            1
-        } else {
-            1
-        };
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let num_start = i;
-        let mut seen_dot = false;
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && !seen_dot)) {
-            seen_dot = seen_dot || bytes[i] == b'.';
-            i += 1;
-        }
-        if num_start == i {
-            return None;
-        }
-        let num_text = &lowered[num_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let unit_start = i;
-        while i < bytes.len() {
-            let c = lowered[i..].chars().next()?;
-            if c.is_ascii_alphabetic() || c == 'µ' {
-                i += c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let unit = &lowered[unit_start..i];
-        match unit {
-            "month" | "months" | "quarter" | "quarters" | "year" | "years" => {
-                if seen_dot {
-                    return None;
-                }
-                let n: i128 = num_text.parse().ok()?;
-                let mult: i128 = match unit {
-                    "year" | "years" => 12,
-                    "quarter" | "quarters" => 3,
-                    _ => 1,
-                };
-                months += sign * n * mult;
-            }
-            "" => {
-                let n: f64 = num_text.parse().ok()?;
-                fixed += sign * (n * SEC as f64) as i128;
-            }
-            "d" | "day" | "days" | "w" | "week" | "weeks" if !seen_dot => {
-                let n: i128 = num_text.parse().ok()?;
-                let mult: i128 = if unit == "w" || unit.starts_with("week") {
-                    7
-                } else {
-                    1
-                };
-                days_acc += sign * n * mult;
-            }
-            _ => {
-                let n: f64 = num_text.parse().ok()?;
-                fixed += sign * (n * unit_ns(unit)? as f64) as i128;
-            }
-        }
-        saw_any = true;
-    }
-    if !saw_any {
-        return None;
-    }
-    Some(IntervalVal {
-        months: i64::try_from(months).ok()?,
-        days: i64::try_from(days_acc).ok()?,
-        ns: i64::try_from(fixed).ok()?,
+    super::tz::parse_interval_full(text).map(|iv| IntervalVal {
+        months: iv.months,
+        days: iv.days,
+        ns: iv.ns,
     })
 }
 
@@ -1246,7 +1128,7 @@ fn gen_series(
     };
     let advance = |cur: i64| -> Option<i64> {
         if is_tz {
-            super::tz::add_interval_to_instant(cur, step_pg, zone).ok()
+            super::tz::add_interval_to_instant(cur, step_pg, zone.clone()).ok()
         } else {
             add_interval(cur, step)
         }
