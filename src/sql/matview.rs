@@ -22,7 +22,7 @@
 //! row count + generation fingerprint) and any invalidation
 //! reason. It persists to `<root>/.matviews/<name>.meta` on disk
 //! engines (atomic temp-file + rename + fsync, like `.views/`)
-//! and replicates via WAL kinds 33/34/35 — refresh is executed on
+//! and replicates via WAL kinds 34/35/36 — refresh is executed on
 //! the leader, its results replicate as ordinary staging-table
 //! writes plus one publish record, and replicas never recompute
 //! the defining query.

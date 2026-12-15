@@ -314,7 +314,7 @@ pub struct Engine {
     /// logical name -> catalog record (defining query, sources,
     /// populated flag, watermarks). Persisted to
     /// `<root>/.matviews/<name>.meta` on disk engines and
-    /// replicated via WAL kinds 33/34/35; see `matview`.
+    /// replicated via WAL kinds 34/35/36; see `matview`.
     matviews: RwLock<BTreeMap<String, matview::MatViewDef>>,
     /// Reentrancy guard for the opportunistic AUTO_REFRESH check
     /// at statement entry (refreshes execute queries internally;

@@ -1403,7 +1403,7 @@ impl crate::Engine {
                 key_columns,
                 watermarks,
             } => {
-                // Materialized-view publish (kind 33): the
+                // Materialized-view publish (kind 34): the
                 // staging table `physical` already holds the new
                 // contents (ordinary CreateTable/Append records
                 // applied before this one); replicas NEVER

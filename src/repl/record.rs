@@ -129,23 +129,23 @@ pub const KIND_CREATE_INDEX: u8 = 31;
 /// DROP INDEX (kind 32): payload `[name]`. Same older-binary
 /// behaviour as `KIND_CREATE_INDEX`.
 pub const KIND_DROP_INDEX: u8 = 32;
-/// MATERIALIZED VIEW publish (kind 33): the leader evaluated the
+/// MATERIALIZED VIEW publish (kind 34): the leader evaluated the
 /// defining query, loaded the results into a staging table with
 /// ordinary CreateTable/Append records, and this record swaps
 /// the catalog handle under the logical name on every node —
 /// replicas never recompute the query. Payload carries the full
 /// registry record (see `RecordKind::MatViewPublish`). Older
-/// binaries reject kind 33 as `CorruptLog` and fence cleanly.
-pub const KIND_MATVIEW_PUBLISH: u8 = 33;
-/// DROP MATERIALIZED VIEW (kind 34): payload `[name]`. Same
+/// binaries reject kind 34 as `CorruptLog` and fence cleanly.
+pub const KIND_MATVIEW_PUBLISH: u8 = 34;
+/// DROP MATERIALIZED VIEW (kind 35): payload `[name]`. Same
 /// older-binary behaviour as `KIND_MATVIEW_PUBLISH`.
-pub const KIND_DROP_MATVIEW: u8 = 34;
-/// ALTER MATERIALIZED VIEW … RENAME TO (kind 35): payload
+pub const KIND_DROP_MATVIEW: u8 = 35;
+/// ALTER MATERIALIZED VIEW … RENAME TO (kind 36): payload
 /// `[old][new]`. Same older-binary behaviour.
-pub const KIND_RENAME_MATVIEW: u8 = 35;
+pub const KIND_RENAME_MATVIEW: u8 = 36;
 
 /// One per-partition refresh watermark inside a
-/// `MatViewPublish` record (kind 33): visible row count +
+/// `MatViewPublish` record (kind 34): visible row count +
 /// generation fingerprint at the refresh that produced the
 /// published contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -624,14 +624,14 @@ pub enum RecordKind {
     DropIndex {
         name: String,
     },
-    /// MATERIALIZED VIEW publish (kind 33): `physical` is the
+    /// MATERIALIZED VIEW publish (kind 34): `physical` is the
     /// staging table holding the freshly computed contents
     /// (loaded by preceding ordinary table records); apply
     /// atomically swaps it in under `name` and stores this
     /// registry record. Used for CREATE … WITH DATA and every
     /// REFRESH (full or incremental — the leader computed the
     /// merged contents; replicas apply them verbatim). Older
-    /// binaries reject kind 33 as `CorruptLog` (fence).
+    /// binaries reject kind 34 as `CorruptLog` (fence).
     MatViewPublish {
         /// Logical matview name.
         name: String,
@@ -655,12 +655,12 @@ pub enum RecordKind {
         /// Per-partition watermarks at publish time.
         watermarks: Vec<MatViewWatermark>,
     },
-    /// DROP MATERIALIZED VIEW (kind 34): remove `name` (record,
+    /// DROP MATERIALIZED VIEW (kind 35): remove `name` (record,
     /// catalog entry and physical table files).
     DropMatView {
         name: String,
     },
-    /// ALTER MATERIALIZED VIEW … RENAME TO (kind 35).
+    /// ALTER MATERIALIZED VIEW … RENAME TO (kind 36).
     RenameMatView {
         old: String,
         new: String,
