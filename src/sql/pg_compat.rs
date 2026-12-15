@@ -655,6 +655,11 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
         rewrite_expr(engine, expr, &alias_map, catalog_only);
         Ok(())
     })?;
+    // Table-valued functions, SELECT-list SRFs, correlated-subquery
+    // decorrelation and ANY/ALL subqueries (`sql::tvf`) run before the
+    // legacy integer-series expansion below, which stays as a fallback
+    // for shapes the newer rewrite leaves alone.
+    super::tvf::rewrite(engine, stmt)?;
     rewrite_generate_series(stmt);
     rewrite_correlated(stmt);
     Ok(())
@@ -1154,14 +1159,14 @@ fn corr_aliases_of_tf(tf: &sast::TableFactor, out: &mut HashSet<String>) {
     }
 }
 
-fn corr_aliases_of_twj(tfj: &sast::TableWithJoins, out: &mut HashSet<String>) {
+pub(crate) fn corr_aliases_of_twj(tfj: &sast::TableWithJoins, out: &mut HashSet<String>) {
     corr_aliases_of_tf(&tfj.relation, out);
     for j in &tfj.joins {
         corr_aliases_of_tf(&j.relation, out);
     }
 }
 
-fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
+pub(crate) fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
     // Iterative in-order flattening of the AND tree (Finding 8);
     // leaves are emitted left-to-right exactly as the recursive form.
     let mut stack: Vec<&sast::Expr> = vec![expr];
@@ -1180,7 +1185,7 @@ fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
     }
 }
 
-fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
+pub(crate) fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
     let mut iter = exprs.into_iter();
     let first = iter.next()?;
     Some(iter.fold(first, |acc, e| sast::Expr::BinaryOp {
@@ -1191,7 +1196,7 @@ fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
 }
 
 /// (qualified first-components, unqualified identifiers) referenced.
-fn corr_refs(expr: &sast::Expr) -> (HashSet<String>, Vec<String>) {
+pub(crate) fn corr_refs(expr: &sast::Expr) -> (HashSet<String>, Vec<String>) {
     let mut qualified: HashSet<String> = HashSet::new();
     let mut unqualified: Vec<String> = Vec::new();
     let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
@@ -1453,7 +1458,7 @@ fn corr_push_join(sel: &mut sast::Select, plan: CorrPlan) {
     }
 }
 
-fn text_refs_alias(text: &str, alias: &str) -> bool {
+pub(crate) fn text_refs_alias(text: &str, alias: &str) -> bool {
     let needle = format!("{alias}.");
     let bytes = text.as_bytes();
     let mut start = 0usize;
@@ -1745,7 +1750,7 @@ fn rewrite_correlated(stmt: &mut sast::Statement) {
     }
 }
 
-fn func_last_name(func: &sast::Function) -> String {
+pub(crate) fn func_last_name(func: &sast::Function) -> String {
     match func.name.0.last() {
         Some(sast::ObjectNamePart::Identifier(id)) => id.value.to_ascii_lowercase(),
         _ => String::new(),
@@ -2832,7 +2837,7 @@ pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
 /// once per leg, so a longer chain is refused before the AST exists.
 pub(crate) const MAX_SET_LEGS: usize = if cfg!(debug_assertions) { 128 } else { 1024 };
 
-fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
+pub(crate) fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
     F: FnMut(&sast::Expr) -> Result<()>,
 {
@@ -4492,7 +4497,7 @@ where
     }
 }
 
-fn walk_expr_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
+pub(crate) fn walk_expr_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
 where
     F: FnMut(&mut sast::Expr) -> Result<()>,
 {
@@ -7507,17 +7512,17 @@ mod tests {
             .expect("create");
         e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 2)")
             .expect("insert");
-        // The LEFT JOIN decorrelation is a catalog-describe aid: on
-        // ordinary user tables several inner rows can match one
-        // outer row and the rewrite would silently multiply result
-        // rows, so correlated subqueries on user tables stay
-        // Unsupported (documented behaviour), explicit projection
-        // or not.
+        // User-table correlated EXISTS with an explicit projection is
+        // decorrelated by `sql::tvf` (DISTINCT keys + LEFT JOIN, so
+        // at most one derived row matches and rows never multiply);
+        // the legacy catalog-only rewrite below remains as fallback.
         match e
             .execute("SELECT x.sym FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.qty = x.qty)")
         {
-            Err(crate::Error::Unsupported(_)) => {}
-            other => panic!("user-table correlated EXISTS must be Unsupported, got {other:?}"),
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.row_count(), 1, "correlated EXISTS rows");
+            }
+            other => panic!("user-table correlated EXISTS must succeed, got {other:?}"),
         }
         // The same shape against virtual catalog relations (the
         // psql describe use case) is still rewritten and returns

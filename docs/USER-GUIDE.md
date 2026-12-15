@@ -1753,6 +1753,87 @@ rows:
   EXPLAIN SELECT sym, count(*) FROM trades GROUP BY sym;
   EXPLAIN (ANALYZE, FORMAT TEXT) SELECT count(*) FROM trades;
   ```
+- **Table-valued functions in `FROM`** — `generate_series` and `unnest`
+  with constant arguments (literals, or parameters bound through the
+  extended protocol, which fold to constants before planning):
+
+  ```sql
+  SELECT r FROM generate_series(1, 5) AS s(r);
+  SELECT ts FROM generate_series('2026-12-10'::timestamp,
+                                 '2026-12-12'::timestamp,
+                                 '1 hour'::interval) AS s(ts);
+  SELECT u FROM unnest(ARRAY[1, 2, 3]) AS t(u);
+  ```
+
+  Integer series follow PostgreSQL direction/step rules (a positive
+  step from a larger start yields no rows); `::bigint` arguments pick
+  the `bigint` overload and Describe reports `integer`/`bigint`
+  accordingly. Timestamp series require the step argument; date
+  bounds cast to `timestamp` as in PostgreSQL, negative steps walk
+  backwards, and calendar steps (`1 month`, `1 quarter`, `1 year`)
+  add months iteratively with PostgreSQL's day clamping
+  (`2024-01-31` + `1 month` = `2024-02-29`, then `2024-03-29`).
+  `WITH ORDINALITY` adds the 1-based `bigint` ordinality column.
+  `unnest` of several arrays pads shorter ones with `NULL`;
+  `unnest(ARRAY[]::integer[])` is a typed zero-row result. A `NULL`
+  bound yields zero rows of the correctly typed result. A zero step
+  is an error (`step size must not be zero`, as in PostgreSQL).
+  Expansion is bounded *before* any row is built: a spine whose row
+  count exceeds 100,000 rows, or whose estimated size exceeds the
+  per-query memory limit, is refused with `53200` (query memory
+  exceeded) — a billion-point spine is never allocated. A single
+  constant SRF may also appear in the SELECT list
+  (`SELECT generate_series(1, 3)`); multiple constant SRFs, SRFs
+  over many `unnest` columns, and SRFs depending on row columns are
+  refused rather than expanded incorrectly. `LATERAL` is accepted
+  (and behaves as a cross join) only for constant-argument TVFs;
+  row-dependent `LATERAL` TVFs are refused.
+
+  ```sql
+  SELECT g, ord FROM generate_series(10, 12)
+    WITH ORDINALITY AS t(g, ord) ORDER BY ord;
+  ```
+- **Correlated scalar and `EXISTS` subqueries, `ANY`/`ALL`** — the
+  exactly-equivalent decorrelations below run as joins/aggregates,
+  so results match PostgreSQL three-valued logic including `NULL`s,
+  empty inputs and duplicates, on disk and in memory. The correlated
+  conjuncts must be equalities between an inner expression and an
+  outer expression (plus inner-only / outer-only conjuncts):
+
+  ```sql
+  SELECT t.sym,
+         (SELECT max(q.bid) FROM quotes q WHERE q.sym = t.sym) AS best
+  FROM trades t;
+  SELECT t.sym FROM trades t
+  WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym);
+  SELECT t.sym FROM trades t WHERE t.qty > ALL
+    (SELECT l.lvl FROM levels l WHERE l.sym = t.sym);
+  ```
+
+  Supported: `EXISTS`/`NOT EXISTS` (any position in an ungrouped
+  outer select); scalar subqueries whose projection is an aggregate
+  (`max`, `count`, … — a bare `count(...)` coalesces to `0` on the
+  empty set, as in PostgreSQL); correlated `IN`/`NOT IN` and the
+  equivalent `= ANY`/`<> ALL` in a top-level `WHERE` conjunct; and
+  the ordering comparisons `>`, `>=`, `<`, `<=` with `ANY`/`ALL`
+  anywhere an expression is allowed, plus `<> ANY` and `= ALL`.
+  Uncorrelated `= ANY (SELECT …)` is `IN`, `<> ALL (SELECT …)` is
+  `NOT IN`, and the other operators reduce to the same
+  min/max/count summaries. Everything else stays refused with
+  `0A000` rather than risking a silently wrong result: correlated
+  subqueries with non-equality outer references, inner
+  `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate shape),
+  non-aggregate scalar subqueries (PostgreSQL raises a cardinality
+  error there, which a join cannot reproduce), wildcards in the
+  outer projection, and correlated `= ANY` in the SELECT list (a
+  membership test min/max summaries cannot decide).
+- **`count(DISTINCT (a, b, …))`** — in an ungrouped aggregate select
+  this counts distinct tuples with PostgreSQL semantics: duplicates
+  collapse with `NULL` components comparing equal, and a tuple whose
+  fields are all `NULL` is not counted. `FILTER (WHERE …)` and use
+  in `HAVING` work. The grouped form
+  (`SELECT a, count(DISTINCT (a, b)) … GROUP BY a`) is refused with
+  `0A000` instead of guessing a per-group answer.
 
 ## Limits and differences from PostgreSQL
 
@@ -1802,8 +1883,11 @@ each verified against the code/tests on this branch:
   pinning exists at the gateway, but the engine does not enforce
   read-only.
 - **Unsupported SQL:** `MERGE`, correlated
-  subqueries in general (narrow catalog-query rewrites for psql/JDBC
-  exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)), recursive CTEs,
+  subqueries beyond the decorrelated shapes listed under "More
+  query shapes" above (unsupported shapes fail with `0A000` rather
+  than returning wrong rows; narrow catalog-query rewrites for
+  psql/JDBC also exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)),
+  recursive CTEs,
   `CREATE TABLE AS`, temporary tables, table/column
   constraints and column options (`PRIMARY KEY`, `NOT NULL`, `DEFAULT`,
   …), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`, server-side

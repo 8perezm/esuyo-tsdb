@@ -41,6 +41,7 @@ pub(crate) mod sequences;
 #[cfg(feature = "server")]
 pub(crate) mod subscription;
 pub(crate) mod ts_syntax;
+pub(crate) mod tvf;
 pub(crate) mod tx;
 pub mod value;
 

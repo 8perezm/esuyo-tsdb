@@ -3674,11 +3674,15 @@ fn date_trunc_calendar_boundaries() {
     );
 }
 
-/// Correlated subqueries on user tables must be rejected (the
-/// documented behaviour), not silently decorrelated into a join
-/// that multiplies rows.  Uncorrelated EXISTS keeps working.
+/// Correlated subqueries on user tables that admit an
+/// exactly-equivalent join decorrelation (equality-correlated
+/// `EXISTS`, aggregate scalar subqueries — see `tests/sql_tvf.rs`)
+/// must compute PostgreSQL's answer without multiplying rows;
+/// shapes with no exact decorrelation (wildcard projection,
+/// non-equality outer references) stay rejected.  Uncorrelated
+/// EXISTS keeps working.
 #[test]
-fn correlated_subquery_user_tables_rejected() {
+fn correlated_subquery_user_tables_decorrelated() {
     let engine = Engine::in_memory();
     exec_ok(
         &engine,
@@ -3698,10 +3702,31 @@ fn correlated_subquery_user_tables_rejected() {
         "INSERT INTO quotes VALUES ('2026-01-10 01:30:00','AAA',11.0,1,101),\
          ('2026-01-10 01:45:00','AAA',12.0,1,102)",
     );
-    for sql in [
+    // Equality-correlated EXISTS decorrelates exactly: only the AAA
+    // trade matches, exactly once (two AAA quotes must not multiply it).
+    let rows = run_query(
+        &engine,
         "SELECT id FROM trades t WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym) ORDER BY id",
-        "SELECT * FROM trades t WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym)",
+    )
+    .expect("decorrelated EXISTS");
+    assert_eq!(rows, vec![vec![Value::Long(1)]]);
+    // EXISTS in the projection likewise.
+    let rows = run_query(
+        &engine,
         "SELECT id, EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym) FROM trades t ORDER BY id",
+    )
+    .expect("decorrelated EXISTS projection");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Long(1), Value::Bool(true)],
+            vec![Value::Long(2), Value::Bool(false)],
+        ]
+    );
+    // Wildcard projection and non-equality outer references have no
+    // exact decorrelation and stay rejected.
+    for sql in [
+        "SELECT * FROM trades t WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym)",
         "SELECT id FROM trades t WHERE sym IN (SELECT q.sym FROM quotes q WHERE q.px > t.px) ORDER BY id",
     ] {
         let err = run_query(&engine, sql).expect_err(sql);
@@ -3710,15 +3735,15 @@ fn correlated_subquery_user_tables_rejected() {
             "expected correlated-subquery error for {sql:?}, got: {err}"
         );
     }
-    // Correlated scalar subquery: must error (any message), never
-    // silently compute with a stolen outer column.
-    assert!(
-        run_query(
-            &engine,
-            "SELECT id FROM trades t WHERE px > (SELECT avg(q.px) FROM quotes q WHERE q.sym = t.sym) ORDER BY id",
-        )
-        .is_err()
-    );
+    // Correlated aggregate scalar subquery in WHERE: AAA trades have
+    // px 10.0 < avg(11.0, 12.0) = 11.5; BBB has no quotes (avg NULL),
+    // so no row qualifies.
+    let rows = run_query(
+        &engine,
+        "SELECT id FROM trades t WHERE px > (SELECT avg(q.px) FROM quotes q WHERE q.sym = t.sym) ORDER BY id",
+    )
+    .expect("decorrelated scalar avg");
+    assert_eq!(rows, Vec::<Vec<Value>>::new());
     // Uncorrelated EXISTS is unaffected.
     let rows = run_query(
         &engine,
