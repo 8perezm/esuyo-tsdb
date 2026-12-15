@@ -173,6 +173,42 @@ def verify(conn, table, rows, label, fails):
             check(vwap, exact_float(e["pq"] / e["qty"]), "%s %s %s VWAP" % (label, d, sym), fails)
 
 
+def verify_filtered(conn, table, rows, label, fails):
+    """R1: WHERE-filtered aggregate (generic accumulator) must be exact."""
+    q = ("SELECT sym, date_trunc('day', ts) AS d, SUM(px), AVG(px) "
+         "FROM %s WHERE px IS NOT NULL "
+         "GROUP BY sym, date_trunc('day', ts) ORDER BY d, sym" % table)
+    got = conn.execute(q).fetchall()
+    ref = reference(rows)  # px IS NOT NULL keeps exactly the rows reference counts
+    if len(got) != len(ref):
+        fails.append("%s filtered row count %d != %d" % (label, len(got), len(ref)))
+        return
+    for sym, day, s, avg in got:
+        d = day.isoformat(sep=" ") if hasattr(day, "isoformat") else str(day)
+        e = ref[(d[:10], sym)]
+        check(s, exact_float(e["sum"]), "%s %s %s filtered SUM" % (label, d, sym), fails)
+        check(avg, exact_float(e["sum"] / e["n"]), "%s %s %s filtered AVG" % (label, d, sym), fails)
+
+
+def verify_window(conn, table, rows, n, label, fails):
+    """R1: sliding window msum/mavg must use compensated add/remove."""
+    q = ("SELECT ts, msum(px, %d) OVER (ORDER BY ts) AS s, "
+         "mavg(px, %d) OVER (ORDER BY ts) AS a FROM %s ORDER BY ts" % (n, n, table))
+    got = conn.execute(q).fetchall()
+    ordered = sorted(rows)
+    if len(got) != len(ordered):
+        fails.append("%s window row count %d != %d" % (label, len(got), len(ordered)))
+        return
+    for pos, (_, s, a) in enumerate(got):
+        l = max(0, pos - n + 1)
+        vals = [r[2] for r in ordered[l:pos + 1] if r[2] is not None]
+        exact = float(sum(Fraction(v) for v in vals)) if vals else None
+        if exact is None:
+            continue
+        check(float(s), exact, "%s window pos%d msum" % (label, pos), fails)
+        check(float(a), exact / len(vals), "%s window pos%d mavg" % (label, pos), fails)
+
+
 def sealed_vs_hybrid(conn, rows, fails):
     """Same data, fully sealed vs unsealed tail: results must agree to 1 ULP."""
     insert(conn, "t_sealed", rows, seal_last=True)
@@ -206,6 +242,8 @@ def main():
         conn.execute("DROP TABLE IF EXISTS t_a")
         insert(conn, "t_a", rows_a, seal_last=False)
         verify(conn, "t_a", rows_a, "D1a", fails)
+        verify_filtered(conn, "t_a", rows_a, "D1a", fails)
+        verify_window(conn, "t_a", rows_a, 5, "D1a", fails)
         conn.execute("DROP TABLE t_a")
 
         # Adversarial magnitudes across symbols/days.

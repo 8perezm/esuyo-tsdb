@@ -46,6 +46,15 @@ pub enum SqlType {
     /// A distinct SQL type so date arithmetic and Describe differ from
     /// timestamp; the underlying bytes are unchanged.
     Date,
+    /// `TIME` (ns since midnight, stored in a TIMESTAMP column with
+    /// the `TIME_TYPMOD` marker, like `DATE`).
+    Time,
+    /// `TIMESTAMPTZ` (UTC epoch ns, stored in a TIMESTAMP column
+    /// with the `TIMESTAMPTZ_TYPMOD` marker; displayed in the
+    /// session zone).
+    TimestampTz,
+    /// `INTERVAL` (expression-only; no storage columns).
+    Interval,
     /// `NUMERIC(p,s)` exact decimal; carries the PostgreSQL typmod
     /// (`-1` = unconstrained, see `crate::types::encode_numeric_typmod`).
     Numeric(i32),
@@ -98,6 +107,9 @@ impl SqlType {
             SqlType::Symbol | SqlType::Text => 25,
             SqlType::Timestamp => 1114,
             SqlType::Date => 1082,
+            SqlType::Time => 1083,
+            SqlType::TimestampTz => 1184,
+            SqlType::Interval => 1186,
             SqlType::Numeric(_) => 1700,
             SqlType::Uuid => 2950,
             SqlType::Json => 114,
@@ -113,6 +125,12 @@ impl SqlType {
         if col.is_date() {
             return SqlType::Date;
         }
+        if col.is_time() {
+            return SqlType::Time;
+        }
+        if col.is_timestamptz() {
+            return SqlType::TimestampTz;
+        }
         match col.ty {
             ColumnType::Numeric => SqlType::Numeric(col.typmod),
             other => Self::from_column_type(other),
@@ -127,6 +145,8 @@ impl SqlType {
             // DATE is physically a TIMESTAMP; carry the schema marker so
             // CREATE TABLE can persist its distinct SQL type.
             SqlType::Date => Some(crate::types::DATE_TYPMOD),
+            SqlType::Time => Some(crate::types::TIME_TYPMOD),
+            SqlType::TimestampTz => Some(crate::types::TIMESTAMPTZ_TYPMOD),
             _ => None,
         }
     }
@@ -157,7 +177,11 @@ impl SqlType {
             SqlType::Real => Some(ColumnType::Real),
             SqlType::Float => Some(ColumnType::Float),
             SqlType::Symbol | SqlType::Text => Some(ColumnType::Symbol),
-            SqlType::Timestamp | SqlType::Date => Some(ColumnType::Timestamp),
+            SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+                Some(ColumnType::Timestamp)
+            }
+            // INTERVAL columns are not supported (expression-only type).
+            SqlType::Interval => None,
             SqlType::Numeric(_) => Some(ColumnType::Numeric),
             SqlType::Uuid => Some(ColumnType::Uuid),
             // JSON / array results are text-format values, never stored in
@@ -181,12 +205,42 @@ impl SqlType {
             SqlType::Text => "text",
             SqlType::Timestamp => "timestamp",
             SqlType::Date => "date",
+            SqlType::Time => "time",
+            SqlType::TimestampTz => "timestamptz",
+            SqlType::Interval => "interval",
             SqlType::Numeric(_) => "numeric",
             SqlType::Uuid => "uuid",
             SqlType::Json => "json",
             SqlType::Jsonb => "jsonb",
             SqlType::Array(_) => "array",
             SqlType::Null => "null",
+        }
+    }
+
+    /// The PostgreSQL type name `pg_typeof` reports for this SQL
+    /// type (e.g. `TIME` → `time without time zone`, `DATE` →
+    /// `date`). `Symbol` columns surface as `text`, matching their
+    /// result-set representation.
+    pub fn pg_typeof_name(self) -> &'static str {
+        match self {
+            SqlType::Bool => "boolean",
+            SqlType::Short => "smallint",
+            SqlType::Int => "integer",
+            SqlType::Long => "bigint",
+            SqlType::Real => "real",
+            SqlType::Float => "double precision",
+            SqlType::Symbol | SqlType::Text => "text",
+            SqlType::Timestamp => "timestamp without time zone",
+            SqlType::Date => "date",
+            SqlType::Time => "time without time zone",
+            SqlType::TimestampTz => "timestamp with time zone",
+            SqlType::Interval => "interval",
+            SqlType::Numeric(_) => "numeric",
+            SqlType::Uuid => "uuid",
+            SqlType::Json => "json",
+            SqlType::Jsonb => "jsonb",
+            SqlType::Array(_) => "ARRAY",
+            SqlType::Null => "unknown",
         }
     }
 
@@ -235,6 +289,17 @@ pub enum Value {
     /// the separate variant keeps SQL `date` semantics (day arithmetic,
     /// `YYYY-MM-DD` text, OID 1082) distinct from `timestamp`.
     Date(i64),
+    /// Time of day, nanoseconds since midnight (0..86_400e9). Like
+    /// `DATE`, it travels type-erased as a small `ScalarRef::Timestamp`
+    /// through the vector evaluator and is re-tagged by planned type.
+    Time(i64),
+    /// Timestamp with time zone, nanoseconds since the Unix epoch
+    /// (UTC instant — identical bytes to `Timestamp`; displayed in
+    /// the session zone).
+    TimestampTz(i64),
+    /// Interval: (months, days, time nanoseconds), PostgreSQL's
+    /// three-field representation. Expression-only.
+    Interval(crate::sql::tz::PgInterval),
     /// Exact decimal value (specials are genuine values here:
     /// `NaN`/`±Infinity` are not NULL for numeric).
     Numeric(Decimal),
@@ -271,6 +336,13 @@ impl Value {
             }
             Value::Text(s) => Some(s.clone()),
             Value::Timestamp(ns) => Some(format_timestamp_ns_precision(*ns, digits)),
+            Value::TimestampTz(ns) => Some(format_timestamptz_ns_precision(
+                *ns,
+                crate::sql::tz::current_zone(),
+                digits,
+            )),
+            Value::Time(ns) => Some(format_time_ns_precision(*ns, digits)),
+            Value::Interval(iv) => Some(crate::sql::tz::format_interval_pg(*iv)),
             Value::Date(ns) => Some(format_date_ns(*ns)),
             Value::Numeric(d) => Some(d.to_display_string()),
             Value::Uuid(u) => {
@@ -358,6 +430,12 @@ pub enum ResultColumn {
     Timestamp(Vec<Option<i64>>),
     /// Date column (UTC-midnight ns since epoch; rendered as `YYYY-MM-DD`).
     Date(Vec<Option<i64>>),
+    /// Time column (ns since midnight; rendered `HH:MM:SS.ffffff`).
+    Time(Vec<Option<i64>>),
+    /// Timestamptz column (UTC instant ns; rendered in the session zone).
+    TimestampTz(Vec<Option<i64>>),
+    /// Interval column (expression results; rendered PG-style).
+    Interval(Vec<Option<crate::sql::tz::PgInterval>>),
     /// Exact decimal column.
     Numeric(Vec<Option<Decimal>>),
     /// UUID/GUID column (`None` is the all-null sentinel).
@@ -415,6 +493,10 @@ impl PartialEq for ResultColumn {
             (RC::Float(a), RC::Float(b)) => a == b,
             (RC::Text(a), RC::Text(b)) => a == b,
             (RC::Timestamp(a), RC::Timestamp(b)) => a == b,
+            (RC::Date(a), RC::Date(b)) => a == b,
+            (RC::Time(a), RC::Time(b)) => a == b,
+            (RC::TimestampTz(a), RC::TimestampTz(b)) => a == b,
+            (RC::Interval(a), RC::Interval(b)) => a == b,
             (RC::Uuid(a), RC::Uuid(b)) => a == b,
             _ => false,
         }
@@ -573,6 +655,9 @@ impl ResultColumn {
             SqlType::Uuid => ResultColumn::Uuid(Vec::new()),
             SqlType::Timestamp => ResultColumn::Timestamp(Vec::new()),
             SqlType::Date => ResultColumn::Date(Vec::new()),
+            SqlType::Time => ResultColumn::Time(Vec::new()),
+            SqlType::TimestampTz => ResultColumn::TimestampTz(Vec::new()),
+            SqlType::Interval => ResultColumn::Interval(Vec::new()),
             SqlType::Symbol
             | SqlType::Text
             | SqlType::Null
@@ -634,6 +719,9 @@ impl ResultColumn {
             ResultColumn::Symbol { ids, .. } => ids.len(),
             ResultColumn::Timestamp(v) => v.len(),
             ResultColumn::Date(v) => v.len(),
+            ResultColumn::Time(v) => v.len(),
+            ResultColumn::TimestampTz(v) => v.len(),
+            ResultColumn::Interval(v) => v.len(),
             ResultColumn::Numeric(v) => v.len(),
             ResultColumn::Uuid(v) => v.len(),
         }
@@ -658,6 +746,9 @@ impl ResultColumn {
             ResultColumn::Symbol { ids, .. } => ids.reserve(additional),
             ResultColumn::Timestamp(v) => v.reserve(additional),
             ResultColumn::Date(v) => v.reserve(additional),
+            ResultColumn::Time(v) => v.reserve(additional),
+            ResultColumn::TimestampTz(v) => v.reserve(additional),
+            ResultColumn::Interval(v) => v.reserve(additional),
             ResultColumn::Numeric(v) => v.reserve(additional),
             ResultColumn::Uuid(v) => v.reserve(additional),
         }
@@ -893,6 +984,18 @@ pub(crate) fn column_value(column: &ResultColumn, i: usize) -> Value {
             Some(Some(x)) => Value::Date(*x),
             _ => Value::Null,
         },
+        ResultColumn::Time(v) => match v.get(i) {
+            Some(Some(x)) => Value::Time(*x),
+            _ => Value::Null,
+        },
+        ResultColumn::TimestampTz(v) => match v.get(i) {
+            Some(Some(x)) => Value::TimestampTz(*x),
+            _ => Value::Null,
+        },
+        ResultColumn::Interval(v) => match v.get(i) {
+            Some(Some(x)) => Value::Interval(*x),
+            _ => Value::Null,
+        },
         ResultColumn::Numeric(v) => match v.get(i) {
             Some(Some(d)) => Value::Numeric(d.clone()),
             _ => Value::Null,
@@ -1048,6 +1151,60 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
                 )))
             }
         },
+        ResultColumn::Time(v) => match value {
+            Value::Null => v.push(None),
+            // Preserve the distinct parsed 24:00:00 value (PG).
+            Value::Time(x) => v.push(Some(if x == NS_PER_DAY {
+                x
+            } else {
+                x.rem_euclid(NS_PER_DAY)
+            })),
+            // `TimestampVec` erases the TIME tag, so a
+            // `Timestamp(NS_PER_DAY)` arriving here (e.g. via
+            // DISTINCT/ORDER BY row materialisation of a TIME
+            // vector) is the preserved 24:00 case; genuine
+            // timestamp->time casts already wrapped to
+            // `Value::Time(0)` at the scalar cast stage.
+            Value::Timestamp(ns) => v.push(if ns == i64::MIN {
+                None
+            } else if ns == NS_PER_DAY {
+                Some(ns)
+            } else {
+                Some(ns.rem_euclid(NS_PER_DAY))
+            }),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a time result column",
+                    value_kind(&other)
+                )))
+            }
+        },
+        ResultColumn::TimestampTz(v) => match value {
+            Value::Null => v.push(None),
+            Value::TimestampTz(x) => v.push(if x == i64::MIN { None } else { Some(x) }),
+            Value::Timestamp(x) => v.push(if x == i64::MIN { None } else { Some(x) }),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in a timestamptz result column",
+                    value_kind(&other)
+                )))
+            }
+        },
+        ResultColumn::Interval(v) => match value {
+            Value::Null => v.push(None),
+            Value::Interval(iv) => v.push(Some(iv)),
+            Value::Long(ns) => v.push(Some(crate::sql::tz::PgInterval {
+                months: 0,
+                days: 0,
+                ns,
+            })),
+            other => {
+                return Err(Error::TypeError(format!(
+                    "cannot store {} value in an interval result column",
+                    value_kind(&other)
+                )))
+            }
+        },
         ResultColumn::Numeric(v) => match value {
             Value::Null => v.push(None),
             Value::Numeric(d) => v.push(Some(d)),
@@ -1103,6 +1260,9 @@ fn value_kind(v: &Value) -> &'static str {
         Value::Text(_) => "text",
         Value::Timestamp(_) => "timestamp",
         Value::Date(_) => "date",
+        Value::Time(_) => "time",
+        Value::TimestampTz(_) => "timestamptz",
+        Value::Interval(_) => "interval",
         Value::Numeric(_) => "numeric",
         Value::Uuid(_) => "uuid",
     }
@@ -1665,6 +1825,195 @@ pub(crate) fn parse_date_ns(text: &str) -> Result<i64> {
     Ok(start_of_day_ns(parse_timestamp_ns(text)?))
 }
 
+/// Split `ns` into civil components, exposed for the calendar
+/// helpers in `tz`.
+pub(crate) fn split_ns_pub(ns: i64) -> (i64, u32, u32, i64, i64, i64, i64) {
+    split_ns(ns)
+}
+
+/// Format a TIME (ns since midnight) as `HH:MM:SS.ffffff`.
+pub(crate) fn format_time_ns(ns: i64) -> String {
+    format_time_ns_precision(ns, 6)
+}
+
+/// [`format_time_ns`] with an explicit fractional-digit count.
+pub(crate) fn format_time_ns_precision(ns_in: i64, digits: usize) -> String {
+    // PostgreSQL keeps the parsed value 24:00:00 distinct (it is the
+    // maximum TIME); only arithmetic wraps it. Preserve exactly-24h.
+    let ns = if ns_in == NS_PER_DAY {
+        ns_in
+    } else {
+        ns_in.rem_euclid(NS_PER_DAY)
+    };
+    let secs = ns / NS_PER_SECOND;
+    let sub = ns % NS_PER_SECOND;
+    let base = format!(
+        "{:02}:{:02}:{:02}.{:06}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60,
+        sub / 1_000
+    );
+    if digits <= 6 {
+        base
+    } else {
+        format!("{base}{:03}", sub % 1_000)
+    }
+}
+
+/// Parse a TIME literal to ns since midnight. Accepts `HH:MM`,
+/// `HH:MM:SS[.frac]`, a trailing `am`/`pm`, an optional date prefix
+/// (`YYYY-MM-DD HH:MM...`, taking the time part, as PostgreSQL
+/// does), and an ignored numeric offset suffix (`timetz` input is
+/// treated as plain `time` — documented deviation).
+pub(crate) fn parse_time_ns(text: &str) -> Result<i64> {
+    let invalid = || Error::TypeError(format!("invalid input syntax for type time: {text:?}"));
+    let mut s = text.trim();
+    if s.is_empty() {
+        return Err(invalid());
+    }
+    // Datetime text: keep the part after the date separator.
+    if let Some(pos) = s.find('T') {
+        if s[..pos].contains('-') {
+            s = &s[pos + 1..];
+        }
+    } else if s.len() > 10 && s.as_bytes().get(10) == Some(&b' ') && s[..10].contains('-') {
+        s = s[11..].trim();
+    }
+    // am/pm suffix.
+    let lower = s.to_ascii_lowercase();
+    let (s, pm) = if let Some(stripped) = lower.strip_suffix("pm") {
+        (stripped.trim_end(), true)
+    } else if let Some(stripped) = lower.strip_suffix("am") {
+        (stripped.trim_end(), false)
+    } else {
+        (s, false)
+    };
+    let has_ampm = lower.ends_with("pm") || lower.ends_with("am");
+    // Strip an ignored numeric offset suffix (timetz-style input).
+    let s = {
+        let mut cut: Option<usize> = None;
+        for (i, b) in s.bytes().enumerate() {
+            if (b == b'+' || b == b'-') && i > 0 {
+                cut = Some(i);
+                break;
+            }
+        }
+        match cut {
+            Some(pos) => s[..pos].trim_end(),
+            None => s,
+        }
+    };
+    let mut fields = s.split(':');
+    let hour_raw: i64 = fields
+        .next()
+        .ok_or_else(invalid)?
+        .trim()
+        .parse()
+        .map_err(|_| invalid())?;
+    let minute: i64 = match fields.next() {
+        Some(f) => f.trim().parse().map_err(|_| invalid())?,
+        None => return Err(invalid()),
+    };
+    let second_field = fields.next().unwrap_or("0");
+    if fields.next().is_some() || !(0..60).contains(&minute) {
+        return Err(invalid());
+    }
+    let (sec_s, frac_s) = match second_field.trim().split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (second_field.trim(), None),
+    };
+    let second: i64 = sec_s.parse().map_err(|_| invalid())?;
+    if !(0..60).contains(&second) {
+        return Err(invalid());
+    }
+    let mut hour = hour_raw;
+    if has_ampm {
+        if !(1..=12).contains(&hour) {
+            return Err(invalid());
+        }
+        if pm && hour != 12 {
+            hour += 12;
+        } else if !pm && hour == 12 {
+            hour = 0;
+        }
+    } else if !(0..24).contains(&hour) {
+        // PostgreSQL accepts 24:00:00 as a distinct parsed value
+        // (the maximum TIME); it is not wrapped here — only
+        // arithmetic wraps. Keep hour = 24 so the stored value is
+        // exactly NS_PER_DAY.
+        if !(hour == 24
+            && minute == 0
+            && second == 0
+            && frac_s.is_none_or(|f| f.bytes().all(|b| b == b'0')))
+        {
+            return Err(invalid());
+        }
+    }
+    let mut sub_ns: i64 = 0;
+    if let Some(frac) = frac_s {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let mut scale: i64 = 100_000_000;
+        for b in frac.bytes().take(9) {
+            sub_ns += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+    }
+    Ok((hour * 3600 + minute * 60 + second) * NS_PER_SECOND + sub_ns)
+}
+
+/// Format a TIMESTAMPTZ instant in `zone` the PostgreSQL way:
+/// `YYYY-MM-DD HH:MM:SS.ffffff±HH[:MM[:SS]]`.
+pub(crate) fn format_timestamptz_ns(ns: i64, zone: crate::sql::tz::Zone) -> String {
+    format_timestamptz_ns_precision(ns, zone, 6)
+}
+
+/// [`format_timestamptz_ns`] with an explicit fractional-digit count.
+pub(crate) fn format_timestamptz_ns_precision(
+    ns: i64,
+    zone: crate::sql::tz::Zone,
+    digits: usize,
+) -> String {
+    let wall = zone.utc_to_wall(ns);
+    let base = format_timestamp_ns_precision(wall, digits);
+    format!(
+        "{base}{}",
+        crate::sql::tz::format_offset(zone.offset_at(ns))
+    )
+}
+
+/// Whether a timestamp text carries an explicit zone designator
+/// (trailing `Z` or a numeric offset after the time part).
+pub(crate) fn text_has_zone_offset(text: &str) -> bool {
+    let t = text.trim();
+    if t.ends_with(['Z', 'z']) {
+        return true;
+    }
+    // Offset sign must appear after the time separator.
+    let time_start = t
+        .find('T')
+        .or_else(|| t.find(' '))
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    t[time_start..]
+        .bytes()
+        .enumerate()
+        .any(|(i, b)| (b == b'+' || b == b'-') && i > 0)
+}
+
+/// Parse a TIMESTAMPTZ literal: with an explicit offset/`Z` the
+/// instant is direct; without one the wall time is read in `zone`
+/// (PostgreSQL session-zone rule), with fold=0 DST resolution.
+pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Result<i64> {
+    if text_has_zone_offset(text) {
+        return parse_timestamp_ns(text);
+    }
+    let wall = parse_timestamp_ns(text)?;
+    Ok(zone.wall_to_utc(wall))
+}
+
 /// Add whole days to a DATE. The stored bytes stay UTC-midnight ns; only
 /// the day count changes (no time-of-day is ever introduced).
 pub(crate) fn date_add_days(ns: i64, days: i64) -> Result<i64> {
@@ -1706,6 +2055,8 @@ pub(crate) fn pg_days_to_date_ns(days: i32) -> Result<i64> {
 pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
     let unit = unit.trim().to_ascii_lowercase();
     match unit.as_str() {
+        "microsecond" | "microseconds" => Ok(ns - ns.rem_euclid(1_000)),
+        "millisecond" | "milliseconds" => Ok(ns - ns.rem_euclid(1_000_000)),
         "second" | "seconds" => Ok(ns - ns.rem_euclid(NS_PER_SECOND)),
         "minute" | "minutes" => Ok(ns - ns.rem_euclid(60 * NS_PER_SECOND)),
         "hour" | "hours" => Ok(ns - ns.rem_euclid(3600 * NS_PER_SECOND)),
@@ -1726,9 +2077,23 @@ pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
             };
             Ok(days_from_civil(ty, tm, 1).saturating_mul(NS_PER_DAY))
         }
+        // PostgreSQL decade/century/millennium: truncate the year to
+        // the start of the period containing it. Centuries and
+        // millennia are 1-based (2001–2100 is the 21st century), so
+        // the boundary year is `floor((year-1)/span)*span + 1`.
+        "decade" | "decades" | "century" | "centuries" | "millennium" | "millennia" => {
+            let (year, _, _) = civil_from_days(ns.div_euclid(NS_PER_DAY));
+            let ty = match unit.as_str() {
+                "decade" | "decades" => year.div_euclid(10).saturating_mul(10),
+                "century" | "centuries" => (year - 1).div_euclid(100).saturating_mul(100) + 1,
+                _ => (year - 1).div_euclid(1_000).saturating_mul(1_000) + 1,
+            };
+            Ok(days_from_civil(ty, 1, 1).saturating_mul(NS_PER_DAY))
+        }
         other => Err(Error::Unsupported(format!(
             "date_trunc unit {other:?} \
-             (supported: second, minute, hour, day, week, month, quarter, year)"
+             (supported: microsecond, millisecond, second, minute, hour, day, week, \
+              month, quarter, year, decade, century, millennium)"
         ))),
     }
 }
@@ -1871,6 +2236,18 @@ impl ExtractPart {
             ExtractPart::Quarter => (i64::from(split_ns(ns).1) - 1) / 3 + 1,
             ExtractPart::Milliseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000_000,
             ExtractPart::Microseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000,
+        }
+    }
+
+    /// Like [`apply`](Self::apply) for a `TIME` value: the distinct
+    /// parsed `24:00:00` (ns = one day) extracts hour 24, as in PG,
+    /// instead of wrapping to hour 0.
+    #[inline]
+    pub(crate) fn apply_time(self, ns: i64) -> i64 {
+        if ns == NS_PER_DAY && self == ExtractPart::Hour {
+            24
+        } else {
+            self.apply(ns)
         }
     }
 }
@@ -2107,7 +2484,20 @@ mod tests {
                 "date_trunc({unit:?}, {input:?})"
             );
         }
-        assert!(date_trunc_ns("decade", ns).is_err());
+        // decade/century/millennium and sub-second units (2026-12-11 in `ns`).
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("decade", ns).expect("decade")),
+            "2020-01-01 00:00:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("century", ns).expect("century")),
+            "2001-01-01 00:00:00.000000"
+        );
+        assert_eq!(
+            format_timestamp_ns(date_trunc_ns("millennium", ns).expect("millennium")),
+            "2001-01-01 00:00:00.000000"
+        );
+        assert!(date_trunc_ns("fortnight", ns).is_err());
         assert_eq!(extract_part_ns("year", ns).expect("year"), 2026);
         assert_eq!(extract_part_ns("month", ns).expect("month"), 12);
         assert_eq!(extract_part_ns("day", ns).expect("day"), 11);

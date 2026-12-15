@@ -28,6 +28,7 @@ pub(crate) mod array_value;
 pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub mod catalog_meta;
+pub(crate) mod compensated;
 pub(crate) mod exec;
 pub(crate) mod explain_json;
 pub(crate) mod explicit_tx;
@@ -54,6 +55,8 @@ pub(crate) mod subscription;
 pub(crate) mod ts_syntax;
 pub(crate) mod tvf;
 pub(crate) mod tx;
+pub(crate) mod tz;
+pub(crate) mod udf;
 pub mod value;
 
 pub use cancel::CancelToken;
@@ -230,6 +233,12 @@ pub struct Engine {
     /// persisted to `<root>/.views/<name>.sql` on disk engines and
     /// replicated via WAL kinds 27/28 (`repl::record`).
     views: RwLock<BTreeMap<String, String>>,
+    /// User-defined SQL functions (`CREATE FUNCTION`): normalized
+    /// name -> overloads (by argument types). Persisted to
+    /// `<root>/.functions/<name>__<signature>.sql` on disk engines
+    /// and replicated via WAL kinds 29/30 (`repl::record`); see
+    /// `super::udf`.
+    functions: RwLock<BTreeMap<String, Vec<udf::UserFunction>>>,
     backend: Backend,
     options: EngineOptions,
     /// Serializes leader log+apply per statement (and follower apply).
@@ -293,6 +302,7 @@ impl Engine {
         Engine {
             catalog: RwLock::new(BTreeMap::new()),
             views: RwLock::new(BTreeMap::new()),
+            functions: RwLock::new(BTreeMap::new()),
             backend: Backend::Mem {
                 symbols: Arc::new(MemSymbols::new()),
             },
@@ -338,6 +348,7 @@ impl Engine {
         let engine = Engine {
             catalog: RwLock::new(BTreeMap::new()),
             views: RwLock::new(BTreeMap::new()),
+            functions: RwLock::new(BTreeMap::new()),
             backend: Backend::Disk { db },
             options,
             repl_write_lock: parking_lot::Mutex::new(()),
@@ -360,6 +371,7 @@ impl Engine {
         engine.sequences.load()?;
         engine.discover_disk_tables()?;
         engine.load_views();
+        engine.load_functions();
         if let Some(state) = engine.replication() {
             // Register before replay: seal jobs scheduled during
             // replay must be able to checkpoint after a vacuum
@@ -815,6 +827,8 @@ impl Engine {
         // The root was replaced wholesale: views reload from the
         // incoming tree's `.views/` (registry cleared first).
         self.load_views();
+        // Same for user-defined functions (`.functions/`).
+        self.load_functions();
         Ok(())
     }
 
@@ -975,6 +989,9 @@ impl Engine {
         if crate::ops::StatementKind::from_sql(sql).is_write() {
             self.check_writes_allowed()?;
         }
+        if let Some(r) = self.try_tz_statement(sql)? {
+            return Ok((r, ExecStats::default()));
+        }
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }
@@ -1065,6 +1082,102 @@ impl Engine {
             vec![vec![Value::Text(value)]],
         )?;
         Ok(Some(QueryResult::Rows(rs)))
+    }
+
+    /// `SET [SESSION|LOCAL] TIME ZONE …`, `SET timezone …`,
+    /// `RESET TIME ZONE|timezone`, `SHOW TIME ZONE|timezone` for the
+    /// embedded API: the session zone lives in `tz`'s thread-local
+    /// (the pgwire server enters its per-connection zone around each
+    /// blocking call instead). Anything else falls through.
+    fn try_tz_statement(&self, sql: &str) -> Result<Option<QueryResult>> {
+        fn first(s: &str) -> (&str, &str) {
+            let s = s.trim_start();
+            match s.find(|c: char| c.is_whitespace()) {
+                Some(p) => (&s[..p], s[p..].trim_start()),
+                None => (s, ""),
+            }
+        }
+        fn strip_value_prefix(mut rest: &str) -> &str {
+            if let Some(r) = rest.strip_prefix('=') {
+                return r.trim_start();
+            }
+            let (w, after) = first(rest);
+            if w.eq_ignore_ascii_case("to") {
+                rest = after;
+            }
+            rest
+        }
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let (word, mut rest) = first(trimmed);
+        let tag = |t: &str| {
+            Ok(Some(QueryResult::Command {
+                tag: t.to_string(),
+                rows_affected: 0,
+            }))
+        };
+        if word.eq_ignore_ascii_case("set") {
+            let (w, after) = first(rest);
+            if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
+                rest = after;
+            }
+            let (w1, after1) = first(rest);
+            let zone_value: Option<&str> = if w1.eq_ignore_ascii_case("time") {
+                let (w2, after2) = first(after1);
+                if w2.eq_ignore_ascii_case("zone") {
+                    Some(strip_value_prefix(after2))
+                } else {
+                    None
+                }
+            } else if w1.eq_ignore_ascii_case("timezone") {
+                Some(strip_value_prefix(after1))
+            } else {
+                None
+            };
+            let Some(value) = zone_value else {
+                return Ok(None);
+            };
+            let name = value.trim().trim_matches(|c| c == '\'' || c == '"');
+            if name.eq_ignore_ascii_case("default") {
+                tz::set_current_zone("UTC")?;
+            } else if let Some(offset_name) = tz::zone_name_from_interval_text(value) {
+                // `SET TIME ZONE INTERVAL '5 hours'` (PostgreSQL form).
+                tz::set_current_zone(&offset_name)?;
+            } else {
+                tz::set_current_zone(name)?;
+            }
+            return tag("SET");
+        }
+        if word.eq_ignore_ascii_case("reset") {
+            let (w, after) = first(rest);
+            if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
+                rest = after;
+            }
+            let (w1, after1) = first(rest);
+            let is_tz = w1.eq_ignore_ascii_case("timezone")
+                || (w1.eq_ignore_ascii_case("time")
+                    && first(after1).0.eq_ignore_ascii_case("zone"));
+            if !is_tz {
+                return Ok(None);
+            }
+            tz::set_current_zone("UTC")?;
+            return tag("RESET");
+        }
+        if word.eq_ignore_ascii_case("show") {
+            let (w1, after1) = first(rest);
+            let is_tz = w1.eq_ignore_ascii_case("timezone")
+                || (w1.eq_ignore_ascii_case("time")
+                    && first(after1).0.eq_ignore_ascii_case("zone"));
+            if !is_tz {
+                return Ok(None);
+            }
+            let rs = ResultSet::from_rows(
+                vec!["Time Zone".to_string()],
+                &[SqlType::Text],
+                vec![vec![Value::Text(tz::current_zone_name())]],
+            )?;
+            return Ok(Some(QueryResult::Rows(rs)));
+        }
+        Ok(None)
     }
 
     /// `SELECT pg_get_serial_sequence('table', 'column')` interception.
