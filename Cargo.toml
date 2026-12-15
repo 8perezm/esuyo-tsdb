@@ -22,6 +22,11 @@ rayon = "1.12.0"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 sqlparser = "0.64.0"
 thiserror = "2"
+# IANA time-zone database compiled into the binary (no OS tzdata
+# dependency): `chrono` + `chrono-tz` are pure Rust under MIT /
+# Apache-2.0 (chrono-tz is MIT OR Apache-2.0). See src/sql/tz.rs.
+chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
+chrono-tz = "0.10"
 regex = "1"
 pgwire = { version = "0.43", optional = true, default-features = false, features = ["server-api-ring"] }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }

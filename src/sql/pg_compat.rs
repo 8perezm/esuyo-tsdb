@@ -59,6 +59,8 @@ const OID_BPCHAR: u32 = 1042;
 const OID_TIMESTAMP: u32 = 1114;
 const OID_TIMESTAMPTZ: u32 = 1184;
 const OID_DATE: u32 = 1082;
+const OID_TIME: u32 = 1083;
+const OID_INTERVAL: u32 = 1186;
 const OID_NUMERIC: u32 = 1700;
 const OID_UUID: u32 = 2950;
 
@@ -116,7 +118,9 @@ fn fnv1a_oid(name: &str) -> i64 {
 /// Assign collision-free user-table oids for `names` (any order; the
 /// assignment is deterministic in sorted-name order).
 fn assign_user_oids(names: &[String]) -> std::collections::HashMap<String, i64> {
-    let mut sorted: Vec<String> = names.to_vec();
+    // Key by the lowercased lookup name: quoted mixed-case tables keep
+    // their spelling for display, but catalog lookups are case-insensitive.
+    let mut sorted: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
     sorted.sort();
     sorted.dedup();
     let mut used: std::collections::HashSet<i64> = std::collections::HashSet::new();
@@ -508,12 +512,12 @@ pub(crate) fn is_array_oid(oid: u32) -> bool {
             | 1034
             | 1040
             | 1041
-            | 1083
-            | 1084
             | 1115
+            | 1182
+            | 1183
             | 1185
-            | 1186
             | 1187
+            | 1270
             | 1231
             | 199
             | 2951
@@ -528,7 +532,13 @@ fn dummy_value(oid: Option<u32>) -> Value {
         Some(OID_BOOL) => Value::Bool(false),
         Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID) => Value::Long(0),
         Some(OID_FLOAT4) | Some(OID_FLOAT8) => Value::Float(0.0),
-        Some(OID_TIMESTAMP) | Some(OID_TIMESTAMPTZ) => Value::Timestamp(0),
+        Some(OID_TIMESTAMP) => Value::Timestamp(0),
+        // A timestamptz hint must dummy-plan as timestamptz, or
+        // Describe reports OID 1114 for `SELECT $1` and drivers
+        // decode the result as a naive timestamp (defect #8).
+        Some(OID_TIMESTAMPTZ) => Value::TimestampTz(0),
+        Some(OID_TIME) => Value::Time(0),
+        Some(OID_INTERVAL) => Value::Interval(crate::sql::tz::PgInterval::ZERO),
         Some(OID_DATE) => Value::Date(0),
         Some(OID_TEXT) | Some(OID_VARCHAR) | Some(OID_BPCHAR) | Some(19) => {
             Value::Text(String::new())
@@ -1184,7 +1194,13 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
             }
         }
         Value::Text(s) => {
-            if let Some(o) = hint.filter(|o| is_array_oid(*o)) {
+            if hint == Some(OID_TIMESTAMPTZ) {
+                sast::Expr::TypedString(sast::TypedString {
+                    data_type: sast::DataType::Timestamp(None, sast::TimezoneInfo::WithTimeZone),
+                    value: sast::Value::SingleQuotedString(s.clone()).into(),
+                    uses_odbc_syntax: false,
+                })
+            } else if let Some(o) = hint.filter(|o| is_array_oid(*o)) {
                 // Whole-array parameter (`unnest($1)`, `= ANY($1)`):
                 // keep the PostgreSQL array text, cast to the element
                 // array type when known so constant folding (and the
@@ -1236,6 +1252,24 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
             value: sast::Value::SingleQuotedString(crate::sql::value::format_date_ns(*ns)).into(),
             uses_odbc_syntax: false,
         }),
+        Value::TimestampTz(ns) => cast_expr(
+            string_value(&crate::sql::value::format_timestamptz_ns(
+                *ns,
+                crate::sql::tz::current_zone(),
+            )),
+            sast::DataType::Timestamp(None, sast::TimezoneInfo::WithTimeZone),
+        ),
+        Value::Time(ns) => cast_expr(
+            string_value(&crate::sql::value::format_time_ns(*ns)),
+            sast::DataType::Time(None, sast::TimezoneInfo::None),
+        ),
+        Value::Interval(iv) => cast_expr(
+            string_value(&crate::sql::tz::format_interval_pg(*iv)),
+            sast::DataType::Interval {
+                fields: None,
+                precision: None,
+            },
+        ),
         Value::Uuid(u) => {
             if hint == Some(OID_UUID) {
                 cast_expr(string_value(&u.to_string()), sast::DataType::Uuid)
@@ -1523,7 +1557,7 @@ fn generate_series_values(expr: &sast::Expr) -> Option<sast::Query> {
     generate_series_values_from_nums(&nums)
 }
 
-fn rewrite_generate_series(stmt: &mut sast::Statement) {
+pub(crate) fn rewrite_generate_series(stmt: &mut sast::Statement) {
     match stmt {
         sast::Statement::Query(q) => tf_walk_query(q),
         sast::Statement::Insert(ins) => {
@@ -2559,6 +2593,73 @@ pub(crate) fn interval_literal_ns(expr: &sast::Expr) -> Option<i64> {
     }
 }
 
+/// If `expr` is an interval literal (`interval '…'`, `'…'::interval`,
+/// optionally signed/nested), return its three-field PostgreSQL
+/// value. The `INTERVAL '1' DAY` leading-field form keeps its unit
+/// (the quoted text alone would read as seconds).
+pub(crate) fn interval_literal_full(expr: &sast::Expr) -> Option<crate::sql::tz::PgInterval> {
+    match expr {
+        sast::Expr::Nested(inner) => interval_literal_full(inner),
+        sast::Expr::UnaryOp {
+            op: sast::UnaryOperator::Minus,
+            expr: inner,
+        } => interval_literal_full(inner).map(|iv| iv.negated()),
+        sast::Expr::UnaryOp {
+            op: sast::UnaryOperator::Plus,
+            expr: inner,
+        } => interval_literal_full(inner),
+        sast::Expr::Interval(iv) => {
+            fn text_of(e: &sast::Expr) -> Option<String> {
+                match e {
+                    sast::Expr::Value(v) => match &**v {
+                        sast::Value::SingleQuotedString(s) => Some(s.clone()),
+                        sast::Value::Number(s, _) => Some(s.clone()),
+                        _ => None,
+                    },
+                    sast::Expr::Nested(inner) => text_of(inner),
+                    _ => None,
+                }
+            }
+            let text = text_of(&iv.value)?;
+            let full = if iv.last_field.is_some() {
+                text
+            } else {
+                match &iv.leading_field {
+                    Some(lead) => format!("{text} {}", lead.to_string().to_ascii_lowercase()),
+                    None => text,
+                }
+            };
+            crate::sql::tz::parse_interval_full(&full)
+        }
+        sast::Expr::TypedString(ts) => {
+            let head = ts.data_type.to_string().to_ascii_uppercase();
+            let head = head.rsplit('.').next().unwrap_or(&head).trim();
+            if !head.starts_with("INTERVAL") {
+                return None;
+            }
+            let text = ts.value.clone().into_string()?;
+            crate::sql::tz::parse_interval_full(&text)
+        }
+        sast::Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            let head = data_type.to_string().to_ascii_uppercase();
+            let head = head.rsplit('.').next().unwrap_or(&head).trim();
+            if !head.starts_with("INTERVAL") {
+                return None;
+            }
+            let text = match inner.as_ref() {
+                sast::Expr::Value(v) => v.value.clone().into_string()?,
+                other => return interval_literal_full(other),
+            };
+            crate::sql::tz::parse_interval_full(&text)
+        }
+        _ => None,
+    }
+}
+
 /// `CAST(<ns> AS DOUBLE) / 1000000000.0` — an interval's length in
 /// seconds as a float (the `extract(epoch …)` result shape).
 fn interval_seconds_expr(ns: i64) -> sast::Expr {
@@ -3248,6 +3349,14 @@ where
         walk_limit_read(lc, f)?;
     }
     Ok(())
+}
+
+/// Depth-validate a parsed query body (used for UDF table-function
+/// bodies, whose text arrives inside a dollar-quoted string where
+/// the statement-level text guard cannot see it). Iterative over
+/// expressions via `walk_query_read`.
+pub(crate) fn validate_query_depth(q: &sast::Query) -> Result<()> {
+    walk_query_read(q, &mut |_| Ok(()))
 }
 
 fn walk_limit_read<F>(lc: &sast::LimitClause, f: &mut F) -> Result<()>
@@ -5456,6 +5565,9 @@ const VIRTUAL_NAMES: &[&str] = &[
     "pg_stat_statements",
     "pg_locks",
     "esuyo_table_info",
+    // Internal: key-ordinal rows backing LATERAL unnest(indkey/conkey)
+    // reflection queries (appended last so all other oids stay stable).
+    "_key_columns",
 ];
 
 /// Whether `name` is a virtual catalog/view relation (legacy list or
@@ -5791,13 +5903,30 @@ fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
     let oid_map = assign_user_oids(&snapshot.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
     snapshot
         .into_iter()
-        .map(|(name, handle)| UserInfo {
+        .map(|(_key, handle)| UserInfo {
             row_count: handle.row_count_total(),
             schema: handle.schema().to_vec(),
-            oid: oid_map.get(&name).copied().unwrap_or(0),
-            name,
+            // The catalog key is lowercased; the handle keeps the exact
+            // spelling (quoted mixed-case identifiers retain their case).
+            oid: oid_map
+                .get(&handle.name().to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0),
+            name: handle.name().to_string(),
         })
         .collect()
+}
+
+/// Stable oid for a user view (`relkind='v'`). Uses a range disjoint
+/// from user tables (20k–100k), virtual catalogs (100k/200k), sequences
+/// (300k) and backing indexes (500k).
+fn view_oid(name: &str) -> i64 {
+    let mut h: u64 = 1469598103934665603;
+    for b in name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    700_000 + (h % 100_000) as i64
 }
 
 fn virtual_oid(name: &str) -> i64 {
@@ -6304,11 +6433,29 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         rc_rows,
     ));
 
-    // --- views: no user-defined views exist in this engine ---
+    // --- views: CREATE VIEW definitions from the engine ---
     defs.push((
         "views".into(),
         compat_view_schema("views").expect("schema"),
-        Vec::new(),
+        engine
+            .view_names()
+            .into_iter()
+            .map(|name| {
+                let definition = engine.view_query(&name).unwrap_or_default();
+                vec![
+                    txt("esuyo"),
+                    txt("public"),
+                    txt(&name),
+                    txt(&definition),
+                    txt("NONE"),
+                    txt("NO"),
+                    txt("NO"),
+                    txt("NO"),
+                    txt("NO"),
+                    txt("NO"),
+                ]
+            })
+            .collect(),
     ));
 
     // --- pg_stat_activity: live pgwire sessions ---
@@ -6423,7 +6570,10 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     let totals = catalog_meta::totals_by_table(engine);
     let mut table_rows: Vec<Vec<Value>> = Vec::new();
     for u in users {
-        let (ins, upd, del, last_vacuum) = totals.get(&u.name).copied().unwrap_or((0, 0, 0, 0));
+        let (ins, upd, del, last_vacuum, vacuum_count) = totals
+            .get(&u.name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or((0, 0, 0, 0, 0));
         table_rows.push(vec![
             lng(u.oid),
             txt("public"),
@@ -6446,8 +6596,8 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             nul(),
             nul(),
             nul(),
-            nul(), // vacuum_count etc. not retained
-            nul(),
+            lng(vacuum_count as i64),
+            nul(), // autovacuum_count: not tracked separately
             nul(),
             nul(),
         ]);
@@ -6471,7 +6621,7 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         .sum();
     let mut db_upd = 0u64;
     let mut db_del = 0u64;
-    for (_, up, de, _) in totals.values() {
+    for (_, up, de, _, _) in totals.values() {
         db_upd += up;
         db_del += de;
     }
@@ -6562,7 +6712,25 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
 }
 
 fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
+    use super::catalog_meta::ConstraintKind;
     let mut defs: Vec<VDef> = Vec::new();
+    // Constraints shared by pg_class / pg_index / pg_constraint so their
+    // synthetic oids agree across every reflection join.
+    let constraints = all_constraints(engine);
+    let index_constraints: Vec<&super::catalog_meta::TableConstraint> = constraints
+        .iter()
+        .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique))
+        .collect();
+    let index_oid_of = |c: &super::catalog_meta::TableConstraint| -> i64 {
+        if !matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique) {
+            return 0;
+        }
+        500_000
+            + index_constraints
+                .iter()
+                .position(|x| std::ptr::eq(*x, c))
+                .map_or(0, |p| p as i64)
+    };
 
     // --- pg_namespace ---
     defs.push((
@@ -6620,6 +6788,36 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 col("is_called", ColumnType::Bool),
             ],
             rows: usize::from(q.last_value.is_some()),
+        });
+    }
+    // PRIMARY KEY / UNIQUE backing indexes (relkind 'i'). psql `\di`,
+    // SQLAlchemy get_indexes and pgjdbc getIndexInfo join pg_class on
+    // pg_index.indexrelid, which is exactly `index_oid_of(c)`.
+    for c in &index_constraints {
+        let schema = users
+            .iter()
+            .find(|u| u.name == c.table)
+            .map_or_else(Vec::new, |u| u.schema.clone());
+        rels.push(RelInfo {
+            name: c.name.clone(),
+            oid: index_oid_of(c),
+            namespace: NS_PUBLIC,
+            kind: "i",
+            schema,
+            rows: 0,
+        });
+    }
+    // User views created by CREATE VIEW (relkind 'v'). They are queryable
+    // already; now psql `\dv`, SQLAlchemy get_view_names and JDBC
+    // getTables(..., 'VIEW') can see them too.
+    for vname in engine.view_names() {
+        rels.push(RelInfo {
+            name: vname.clone(),
+            oid: view_oid(&vname),
+            namespace: NS_PUBLIC,
+            kind: "v",
+            schema: Vec::new(),
+            rows: 0,
         });
     }
     for vname in all_virtual_names() {
@@ -7097,7 +7295,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("proconfig", ColumnType::Symbol),
             col("proacl", ColumnType::Symbol),
         ],
-        Vec::new(),
+        // sql-udf hook: user-defined functions appear as pg_proc
+        // rows (builtins stay unenumerated, as before) so psql
+        // `\df` lists them.
+        super::udf::pg_proc_rows(engine),
     ));
     defs.push((
         "pg_index".into(),
@@ -7125,17 +7326,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         // One index per PRIMARY KEY / UNIQUE constraint. Clients
         // (SQLAlchemy get_indexes, pgjdbc getIndexInfo) read these
         // directly; no index is invented for ordinary columns.
-        all_constraints(engine)
-            .into_iter()
-            .filter(|c| {
-                matches!(
-                    c.kind,
-                    super::catalog_meta::ConstraintKind::PrimaryKey
-                        | super::catalog_meta::ConstraintKind::Unique
-                )
-            })
-            .enumerate()
-            .map(|(i, c)| {
+        index_constraints
+            .iter()
+            .map(|c| {
                 let relid = users
                     .iter()
                     .find(|u| u.name == c.table)
@@ -7160,8 +7353,19 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     .map(i64::to_string)
                     .collect::<Vec<_>>()
                     .join(" ");
+                // pg_get_indexdef has no engine handle; publish the
+                // definition alongside the row it describes.
+                super::catalog_meta::set_definition(
+                    index_oid_of(c),
+                    format!(
+                        "CREATE UNIQUE INDEX {} ON public.{} USING btree ({})",
+                        c.name,
+                        c.table,
+                        c.columns.join(", ")
+                    ),
+                );
                 vec![
-                    lng(500_000 + i as i64),
+                    lng(index_oid_of(c)),
                     lng(relid),
                     lng(col_positions.len() as i64),
                     lng(col_positions.len() as i64),
@@ -7207,8 +7411,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("connoinherit", ColumnType::Bool),
             col("conkey", ColumnType::Symbol),
         ],
-        all_constraints(engine)
-            .into_iter()
+        constraints
+            .iter()
             .enumerate()
             .map(|(i, c)| {
                 let relid = users
@@ -7239,6 +7443,27 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     .map(i64::to_string)
                     .collect::<Vec<_>>()
                     .join(" ");
+                // Same definition registry as pg_get_indexdef. CHECK
+                // expressions are not retained by the engine, so no
+                // definition is published for them (NULL, not a guess).
+                let def = match c.kind {
+                    ConstraintKind::PrimaryKey => {
+                        format!("PRIMARY KEY ({})", c.columns.join(", "))
+                    }
+                    ConstraintKind::Unique => {
+                        format!("UNIQUE ({})", c.columns.join(", "))
+                    }
+                    ConstraintKind::ForeignKey => format!(
+                        "FOREIGN KEY ({}) REFERENCES {}({})",
+                        c.columns.join(", "),
+                        c.ref_table.as_deref().unwrap_or(""),
+                        c.ref_columns.join(", ")
+                    ),
+                    ConstraintKind::Check => String::new(),
+                };
+                if !def.is_empty() {
+                    super::catalog_meta::set_definition(i as i64 + 400_000, def);
+                }
                 vec![
                     lng(400_000 + i as i64),
                     txt(&c.name),
@@ -7249,7 +7474,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     boolean(true),
                     lng(relid),
                     lng(0),
-                    lng(0),
+                    lng(index_oid_of(c)),
                     lng(0),
                     lng(confrelid),
                     txt("a"),
@@ -7262,6 +7487,51 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 ]
             })
             .collect(),
+    ));
+    // Internal key-ordinal rows. `LATERAL unnest(ix.indkey) WITH
+    // ORDINALITY` / `unnest(co.conkey)` from SQLAlchemy and pgjdbc is
+    // rewritten (see sql/tvf.rs) into a plain join against this view.
+    // Columns are ordered [attnum, ordinality, relid] so an alias of
+    // `u(attnum, ordinality)` leaves `relid` available for the link
+    // predicate added by the rewrite. Each key ordinal is published
+    // under both its backing-index oid and its constraint oid.
+    let mut key_rows: Vec<Vec<Value>> = Vec::new();
+    for (i, c) in constraints.iter().enumerate() {
+        if c.columns.is_empty() {
+            continue;
+        }
+        let col_positions = users
+            .iter()
+            .find(|u| u.name == c.table)
+            .map(|u| {
+                c.columns
+                    .iter()
+                    .map(|name| {
+                        u.schema
+                            .iter()
+                            .position(|d| d.name == *name)
+                            .map_or(0, |p| p as i64 + 1)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let idx_oid = index_oid_of(c);
+        for (ord, pos) in col_positions.into_iter().enumerate() {
+            let ordinality = ord as i64 + 1;
+            if idx_oid != 0 {
+                key_rows.push(vec![lng(pos), lng(ordinality), lng(idx_oid)]);
+            }
+            key_rows.push(vec![lng(pos), lng(ordinality), lng(400_000 + i as i64)]);
+        }
+    }
+    defs.push((
+        "_key_columns".into(),
+        vec![
+            col("attnum", ColumnType::Long),
+            col("ordinality", ColumnType::Long),
+            col("relid", ColumnType::Long),
+        ],
+        key_rows,
     ));
     defs.push((
         "pg_sequence".into(),
@@ -7406,6 +7676,24 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
             ]
         })
+        .chain(engine.view_names().into_iter().map(|name| {
+            // SQLAlchemy / JDBC getTables(..., 'VIEW') and Grafana read
+            // `information_schema.tables` as well as pg_class.relkind.
+            vec![
+                txt("esuyo"),
+                txt("public"),
+                txt(&name),
+                txt("VIEW"),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                txt("NO"),
+                txt("NO"),
+                nul(),
+            ]
+        }))
         .collect();
     defs.push(("tables".into(), tables_schema, table_rows.clone()));
 
@@ -8799,6 +9087,47 @@ mod tests {
     }
 
     #[test]
+    fn prepare_typed_temporal_hints_keep_types() {
+        // Defect #8: a timestamptz OID hint must dummy-plan as
+        // timestamptz so Describe reports OID 1184 (not 1114) and
+        // drivers decode an aware value. TIME/INTERVAL hints dummy
+        // as their own types for the same reason.
+        let e = crate::Engine::in_memory();
+        for (oid, want) in [
+            (OID_TIMESTAMPTZ, SqlType::TimestampTz),
+            (OID_TIMESTAMP, SqlType::Timestamp),
+            (OID_TIME, SqlType::Time),
+            (OID_INTERVAL, SqlType::Interval),
+            (OID_DATE, SqlType::Date),
+        ] {
+            let p = e
+                .prepare_typed("SELECT $1", &[Some(oid)])
+                .expect("prepare typed");
+            assert_eq!(p.result_columns.len(), 1, "oid {oid}");
+            assert_eq!(p.result_columns[0].ty, want, "oid {oid}");
+        }
+        // Text execution under a timestamptz hint yields a
+        // timestamptz-typed result at the right instant.
+        let r = e
+            .execute_params_typed(
+                "SELECT $1",
+                &[Value::Text("2024-01-15 12:00:00+05:30".into())],
+                &[Some(OID_TIMESTAMPTZ)],
+            )
+            .expect("exec aware text param");
+        match r {
+            QueryResult::Rows(rs) => {
+                assert_eq!(rs.column_types, vec![SqlType::TimestampTz]);
+                assert_eq!(
+                    rs.to_text_rows(),
+                    vec![vec![Some("2024-01-15 06:30:00.000000+00".into())]]
+                );
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn virtual_catalog_tables() {
         let e = crate::Engine::in_memory();
         e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
@@ -9142,22 +9471,23 @@ mod tests {
             )[0][0],
             Value::Float(79_200.0)
         );
-        // Edge: calendar units have no fixed length and stay unsupported.
-        assert!(
-            e.execute("SELECT extract(epoch from interval '1 month') FROM t")
-                .is_err(),
-            "month interval must stay unsupported"
+        // Calendar units in `epoch` follow PostgreSQL's convention
+        // (1 month = 30 days) via PgInterval::total_ns_pg.
+        assert_eq!(
+            rows_of(&e, "SELECT extract(epoch from interval '1 month') FROM t")[0][0],
+            Value::Float(2_592_000.0)
         );
     }
 
     #[test]
-    fn interval_arithmetic_requires_a_timestamp_operand() {
-        // Intervals have no engine type: only TIMESTAMP ± interval and
-        // interval + TIMESTAMP fold to nanoseconds (in the planner,
-        // where types are known). Every other combination must be an
-        // error — before the planner fix, the syntactic rewrite folded
-        // the literal to a LONG and `x + interval '1 day'` returned
-        // x + 86400000000000.
+    fn interval_arithmetic_operand_rules() {
+        // Intervals are real engine values now (PgInterval): TIMESTAMP ±
+        // interval folds to nanoseconds in the planner where the other
+        // operand is a plain timestamp, interval ± interval and bare
+        // interval expressions evaluate as intervals, but mixing an
+        // interval with a numeric operand must be an error — before the
+        // planner fix, the syntactic rewrite folded the literal to a
+        // LONG and `x + interval '1 day'` returned x + 86400000000000.
         let e = crate::Engine::in_memory();
         e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG, d DOUBLE)")
             .expect("create");
@@ -9168,11 +9498,7 @@ mod tests {
             "SELECT interval '1 day' + x FROM t",
             "SELECT d + interval '1 day' FROM t",
             "SELECT x - interval '1 day' FROM t",
-            "SELECT interval '1 day' + interval '1 hour' FROM t",
-            "SELECT interval '1 day' - interval '1 hour' FROM t",
             "SELECT interval '1 day' - ts FROM t",
-            "SELECT interval '1 day' FROM t",
-            "SELECT -interval '1 day' FROM t",
         ] {
             assert!(e.execute(sql).is_err(), "must error: {sql}");
         }
@@ -9188,6 +9514,42 @@ mod tests {
         assert_eq!(
             rows_of(&e, "SELECT interval '1 day' + ts FROM t")[0][0],
             Value::Timestamp(base + 86_400_000_000_000)
+        );
+        // Interval ± interval, bare intervals and unary minus evaluate
+        // field-wise as PgInterval values (PostgreSQL semantics).
+        use crate::sql::tz::PgInterval;
+        let hour_ns = 3_600_000_000_000i64;
+        assert_eq!(
+            rows_of(&e, "SELECT interval '1 day' + interval '1 hour' FROM t")[0][0],
+            Value::Interval(PgInterval {
+                months: 0,
+                days: 1,
+                ns: hour_ns,
+            })
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT interval '1 day' - interval '1 hour' FROM t")[0][0],
+            Value::Interval(PgInterval {
+                months: 0,
+                days: 1,
+                ns: -hour_ns,
+            })
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT interval '1 day' FROM t")[0][0],
+            Value::Interval(PgInterval {
+                months: 0,
+                days: 1,
+                ns: 0,
+            })
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT -interval '1 day' FROM t")[0][0],
+            Value::Interval(PgInterval {
+                months: 0,
+                days: -1,
+                ns: 0,
+            })
         );
     }
 
