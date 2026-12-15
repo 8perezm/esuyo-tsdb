@@ -3348,7 +3348,9 @@ fn fmt_val(v: &Value) -> String {
         }
         Value::Text(s) => s.clone(),
         Value::Timestamp(ns) => fmt_ts(*ns),
-        Value::Date(_) => v.to_text().unwrap_or_else(|| "NULL".to_string()),
+        Value::Date(_) | Value::Time(_) | Value::TimestampTz(_) | Value::Interval(_) => {
+            v.to_text().unwrap_or_else(|| "NULL".to_string())
+        }
         Value::Numeric(d) => d.to_display_string(),
         Value::Uuid(u) => u.to_string(),
     }
@@ -3377,6 +3379,9 @@ fn values_eq(a: &Value, b: &Value) -> bool {
         (Value::Float(x), Value::Long(y)) => close(*x, *y as f64),
         (Value::Text(x), Value::Text(y)) => x == y,
         (Value::Timestamp(x), Value::Timestamp(y)) => x == y,
+        (Value::Time(x), Value::Time(y)) => x == y,
+        (Value::TimestampTz(x), Value::TimestampTz(y)) => x == y,
+        (Value::Interval(x), Value::Interval(y)) => x == y,
         (Value::Numeric(x), Value::Numeric(y)) => x == y,
         (Value::Long(x), Value::Numeric(y)) => *y == Decimal::from_i64(*x),
         (Value::Numeric(x), Value::Long(y)) => *x == Decimal::from_i64(*y),

@@ -1043,6 +1043,36 @@ fn classify(sql: &str) -> SessionCmd {
             // setTransactionIsolation): remember the level under
             // `transaction_isolation` so SHOW reports it back.
             let upper = rest.to_ascii_uppercase();
+            // `SET [SESSION|LOCAL] TIME ZONE 'zone'` is the long form
+            // of `SET timezone = 'zone'`.
+            {
+                let (w1, a1) = first_word(rest.trim_start());
+                let (w1, a1) = if w1 == "SESSION" || w1 == "LOCAL" {
+                    first_word(a1.trim_start())
+                } else {
+                    (w1, a1)
+                };
+                if w1 == "TIME" {
+                    let (w2, a2) = first_word(a1.trim_start());
+                    if w2 == "ZONE" {
+                        let mut v = a2.trim_start();
+                        if let Some(stripped) = v.strip_prefix('=') {
+                            v = stripped.trim_start();
+                        } else {
+                            let (wt, at) = first_word(v);
+                            if wt == "TO" {
+                                v = at.trim_start();
+                            }
+                        }
+                        let value = if v.eq_ignore_ascii_case("default") {
+                            "UTC".to_string()
+                        } else {
+                            unquote_value(v)
+                        };
+                        return SessionCmd::Set(vec![("timezone".to_string(), value)]);
+                    }
+                }
+            }
             if let Some(pos) = upper.find("ISOLATION LEVEL") {
                 let level = rest[pos + "ISOLATION LEVEL".len()..]
                     .trim()
@@ -1067,7 +1097,13 @@ fn classify(sql: &str) -> SessionCmd {
                     break;
                 }
             }
-            let (name, _) = next_token(r);
+            let (name, after_name) = next_token(r);
+            if name.eq_ignore_ascii_case("TIME") {
+                let (w2, _) = next_token(after_name);
+                if w2.eq_ignore_ascii_case("ZONE") {
+                    return SessionCmd::Reset(Some("timezone".to_string()));
+                }
+            }
             if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
                 SessionCmd::Reset(None)
             } else {
@@ -1083,6 +1119,14 @@ fn classify(sql: &str) -> SessionCmd {
                 && rest.to_ascii_uppercase().contains("ISOLATION")
             {
                 return SessionCmd::Show("transaction_isolation".to_string());
+            }
+            // `SHOW TIME ZONE` is the long form of `SHOW timezone`.
+            if name.eq_ignore_ascii_case("TIME") {
+                let (_, after_name) = next_token(rest);
+                let (w2, _) = next_token(after_name);
+                if w2.eq_ignore_ascii_case("ZONE") {
+                    return SessionCmd::Show("timezone".to_string());
+                }
             }
             if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
                 SessionCmd::ShowAll
@@ -1330,6 +1374,9 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
                 "22003"
             } else if msg.contains("division by zero") {
                 "22012"
+            } else if msg.contains("time zone") && msg.contains("not recognized") {
+                // PostgreSQL: unknown time zone name (22023).
+                "22023"
             } else if msg.contains("ntile argument") || msg.contains("nth_value argument") {
                 // PostgreSQL: invalid_parameter_value for a
                 // non-positive ntile/nth_value argument.
@@ -1378,6 +1425,12 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
 // Type codecs
 // ---------------------------------------------------------------------------
 
+/// PostgreSQL `TIME` (1083), `TIMESTAMPTZ` (1184) and `INTERVAL`
+/// (1186) wire types (postgres-types consts).
+const TYPE_TIME: Type = Type::TIME;
+const TYPE_TIMESTAMPTZ: Type = Type::TIMESTAMPTZ;
+const TYPE_INTERVAL: Type = Type::INTERVAL;
+
 fn pg_type_of(ty: SqlType) -> Type {
     match ty {
         SqlType::Bool => Type::BOOL,
@@ -1391,6 +1444,9 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Text => Type::VARCHAR,
         SqlType::Timestamp => Type::TIMESTAMP,
         SqlType::Date => Type::DATE,
+        SqlType::Time => TYPE_TIME,
+        SqlType::TimestampTz => TYPE_TIMESTAMPTZ,
+        SqlType::Interval => TYPE_INTERVAL,
         SqlType::Numeric(_) => Type::NUMERIC,
         SqlType::Uuid => Type::UUID,
         SqlType::Null => Type::UNKNOWN,
@@ -1410,6 +1466,9 @@ fn pg_type_size(ty: SqlType) -> i16 {
         SqlType::Symbol | SqlType::Text | SqlType::Null | SqlType::Numeric(_) => -1,
         SqlType::Timestamp => 8,
         SqlType::Date => 4,
+        SqlType::Time => 8,
+        SqlType::TimestampTz => 8,
+        SqlType::Interval => 16,
         SqlType::Uuid => 16,
     }
 }
@@ -1446,6 +1505,9 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
                 crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
                 crate::ResultColumn::Date(_) => (Type::DATE, 4),
+                crate::ResultColumn::Time(_) => (TYPE_TIME, 8),
+                crate::ResultColumn::TimestampTz(_) => (TYPE_TIMESTAMPTZ, 8),
+                crate::ResultColumn::Interval(_) => (TYPE_INTERVAL, 16),
                 crate::ResultColumn::Uuid(_) => (Type::UUID, 16),
             };
             let name = rs
@@ -1647,13 +1709,18 @@ fn row_capacity_hint(fields: &[FieldInfo]) -> usize {
         .sum()
 }
 
-fn encode_row_bytes(values: &[Value], fields: &[FieldInfo], digits: usize) -> DataRowOwned {
+fn encode_row_bytes(
+    values: &[Value],
+    fields: &[FieldInfo],
+    digits: usize,
+    zone: crate::sql::tz::Zone,
+) -> DataRowOwned {
     // NOTE: pgwire's DataRow encoder writes the field count itself;
     // `data` here holds only the per-column (length, bytes) pairs.
     let mut buf = BytesMut::with_capacity(row_capacity_hint(fields));
     for (idx, field) in fields.iter().enumerate() {
         let value = values.get(idx).unwrap_or(&Value::Null);
-        encode_field(&mut buf, value, field, digits);
+        encode_field(&mut buf, value, field, digits, zone);
     }
     DataRowOwned { data: buf }
 }
@@ -1662,7 +1729,13 @@ struct DataRowOwned {
     data: BytesMut,
 }
 
-fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo, digits: usize) {
+fn encode_field(
+    buf: &mut BytesMut,
+    value: &Value,
+    field: &FieldInfo,
+    digits: usize,
+    zone: crate::sql::tz::Zone,
+) {
     let pos = buf.len();
     buf.put_i32(-1);
     let mut is_null = false;
@@ -1681,9 +1754,17 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo, digits: us
                 _ => buf.put_f64(*v),
             },
             Value::Text(s) => buf.put_slice(s.as_bytes()),
-            Value::Timestamp(ns) => {
+            Value::Timestamp(ns) | Value::TimestampTz(ns) => {
                 let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                 buf.put_i64(us);
+            }
+            // PG binary TIME is microseconds since midnight.
+            Value::Time(ns) => buf.put_i64(ns.div_euclid(1_000)),
+            // PG binary INTERVAL: time-us i64, days i32, months i32.
+            Value::Interval(iv) => {
+                buf.put_i64(iv.ns.div_euclid(1_000));
+                buf.put_i32(iv.days as i32);
+                buf.put_i32(iv.months as i32);
             }
             // PostgreSQL binary DATE is 4 bytes: days since 2000-01-01.
             Value::Date(ns) => buf.put_i32(crate::sql::value::date_to_pg_days(*ns)),
@@ -1704,6 +1785,15 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo, digits: us
             Value::Float(v) => put_f64_text(buf, *v),
             Value::Text(s) => buf.put_slice(s.as_bytes()),
             Value::Timestamp(ns) => put_timestamp_text(buf, *ns, digits),
+            Value::TimestampTz(ns) => buf.put_slice(
+                crate::sql::value::format_timestamptz_ns_precision(*ns, zone, digits).as_bytes(),
+            ),
+            Value::Time(ns) => {
+                buf.put_slice(crate::sql::value::format_time_ns_precision(*ns, digits).as_bytes())
+            }
+            Value::Interval(iv) => {
+                buf.put_slice(crate::sql::tz::format_interval_pg(*iv).as_bytes())
+            }
             Value::Date(ns) => buf.put_slice(crate::sql::value::format_date_ns(*ns).as_bytes()),
             Value::Numeric(d) => buf.put_slice(d.to_display_string().as_bytes()),
             Value::Uuid(u) if u.is_null() => is_null = true,
@@ -1722,8 +1812,9 @@ fn row_stream(
     rs: ResultSet,
     fields: Vec<FieldInfo>,
     digits: usize,
+    zone: crate::sql::tz::Zone,
 ) -> impl futures::Stream<Item = PgWireResult<pgwire::messages::data::DataRow>> + Send + 'static {
-    RowBatchStream::new(rs, fields, digits)
+    RowBatchStream::new(rs, fields, digits, zone)
 }
 
 /// Batch row stream for [`QueryResponse`]: rows are encoded
@@ -1751,10 +1842,17 @@ struct RowBatchStream {
     /// 9 when the session opted into lossless export). Copied once at
     /// response construction so encoding stays allocation-free.
     digits: usize,
+    /// Session zone for TIMESTAMPTZ text rendering.
+    zone: crate::sql::tz::Zone,
 }
 
 impl RowBatchStream {
-    fn new(rs: ResultSet, fields: Vec<FieldInfo>, digits: usize) -> Self {
+    fn new(
+        rs: ResultSet,
+        fields: Vec<FieldInfo>,
+        digits: usize,
+        zone: crate::sql::tz::Zone,
+    ) -> Self {
         let hint = row_capacity_hint(&fields);
         let field_count = i16::try_from(fields.len()).unwrap_or(i16::MAX);
         RowBatchStream {
@@ -1766,6 +1864,7 @@ impl RowBatchStream {
             batch: Vec::new(),
             batch_pos: 0,
             digits,
+            zone,
         }
     }
 
@@ -1781,14 +1880,15 @@ impl RowBatchStream {
         let fields = &self.fields;
         let hint = self.hint;
         let digits = self.digits;
+        let zone = self.zone;
         let batch: Vec<BytesMut> = if end - self.idx >= ROW_BATCH_PARALLEL_MIN {
             (self.idx..end)
                 .into_par_iter()
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits).data)
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone).data)
                 .collect()
         } else {
             (self.idx..end)
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits).data)
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone).data)
                 .collect()
         };
         self.batch = batch;
@@ -1848,6 +1948,7 @@ fn encode_field_from_column(
     row_idx: usize,
     field: &FieldInfo,
     digits: usize,
+    zone: crate::sql::tz::Zone,
 ) {
     let pos = buf.len();
     buf.put_i32(-1);
@@ -1884,6 +1985,25 @@ fn encode_field_from_column(
                     buf.put_i64(us);
                 }
                 None => is_null = true,
+            },
+            crate::ResultColumn::TimestampTz(v) => match v.get(row_idx).copied().flatten() {
+                Some(ns) => {
+                    let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
+                    buf.put_i64(us);
+                }
+                None => is_null = true,
+            },
+            crate::ResultColumn::Time(v) => match v.get(row_idx).copied().flatten() {
+                Some(ns) => buf.put_i64(ns.div_euclid(1_000)),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Interval(v) => match v.get(row_idx) {
+                Some(Some(iv)) => {
+                    buf.put_i64(iv.ns.div_euclid(1_000));
+                    buf.put_i32(iv.days as i32);
+                    buf.put_i32(iv.months as i32);
+                }
+                _ => is_null = true,
             },
             crate::ResultColumn::Date(v) => match v.get(row_idx).copied().flatten() {
                 Some(ns) => buf.put_i32(crate::sql::value::date_to_pg_days(ns)),
@@ -1943,6 +2063,21 @@ fn encode_field_from_column(
                 Some(ns) => put_timestamp_text(buf, ns, digits),
                 None => is_null = true,
             },
+            crate::ResultColumn::TimestampTz(v) => match v.get(row_idx).copied().flatten() {
+                Some(ns) => buf.put_slice(
+                    crate::sql::value::format_timestamptz_ns_precision(ns, zone, digits).as_bytes(),
+                ),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Time(v) => match v.get(row_idx).copied().flatten() {
+                Some(ns) => buf
+                    .put_slice(crate::sql::value::format_time_ns_precision(ns, digits).as_bytes()),
+                None => is_null = true,
+            },
+            crate::ResultColumn::Interval(v) => match v.get(row_idx) {
+                Some(Some(iv)) => buf.put_slice(crate::sql::tz::format_interval_pg(*iv).as_bytes()),
+                _ => is_null = true,
+            },
             crate::ResultColumn::Date(v) => match v.get(row_idx).copied().flatten() {
                 Some(ns) => buf.put_slice(crate::sql::value::format_date_ns(ns).as_bytes()),
                 None => is_null = true,
@@ -1972,7 +2107,14 @@ fn encode_row_stream_item(
     fields: &[FieldInfo],
     digits: usize,
 ) -> DataRowOwned {
-    encode_row_with_hint(rs, row_idx, fields, row_capacity_hint(fields), digits)
+    encode_row_with_hint(
+        rs,
+        row_idx,
+        fields,
+        row_capacity_hint(fields),
+        digits,
+        crate::sql::tz::Zone::utc(),
+    )
 }
 
 fn encode_row_with_hint(
@@ -1981,23 +2123,29 @@ fn encode_row_with_hint(
     fields: &[FieldInfo],
     hint: usize,
     digits: usize,
+    zone: crate::sql::tz::Zone,
 ) -> DataRowOwned {
     // NOTE: pgwire's DataRow encoder writes the field count itself;
     // `data` here holds only the per-column (length, bytes) pairs.
     let mut buf = BytesMut::with_capacity(hint);
     for (idx, field) in fields.iter().enumerate() {
         match rs.columns.get(idx) {
-            Some(col) => encode_field_from_column(&mut buf, col, row_idx, field, digits),
-            None => encode_field(&mut buf, &Value::Null, field, digits),
+            Some(col) => encode_field_from_column(&mut buf, col, row_idx, field, digits, zone),
+            None => encode_field(&mut buf, &Value::Null, field, digits, zone),
         }
     }
     DataRowOwned { data: buf }
 }
 
-fn query_response(rs: ResultSet, format: Option<&Format>, digits: usize) -> Response {
+fn query_response(
+    rs: ResultSet,
+    format: Option<&Format>,
+    digits: usize,
+    zone: crate::sql::tz::Zone,
+) -> Response {
     let fields = fields_from_result_set(&rs, format);
     let schema = Arc::new(fields.clone());
-    let mut resp = QueryResponse::new(schema, row_stream(rs, fields, digits));
+    let mut resp = QueryResponse::new(schema, row_stream(rs, fields, digits, zone));
     resp.set_command_tag("SELECT");
     Response::Query(resp)
 }
@@ -2026,7 +2174,7 @@ fn text_query_response(
         rows.into_iter()
             .map(move |row| {
                 let values: Vec<Value> = row.into_iter().map(Value::Text).collect();
-                let owned = encode_row_bytes(&values, &fields_arc, 6);
+                let owned = encode_row_bytes(&values, &fields_arc, 6, crate::sql::tz::Zone::utc());
                 Ok(pgwire::messages::data::DataRow::new(
                     owned.data,
                     i16::try_from(fields_arc.len()).unwrap_or(i16::MAX),
@@ -2193,7 +2341,39 @@ fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
             let ns = total_us
                 .checked_mul(1_000)
                 .ok_or_else(|| param_error("timestamp out of range".to_string()))?;
-            Ok(Value::Timestamp(ns))
+            Ok(if oid == 1184 {
+                Value::TimestampTz(ns)
+            } else {
+                Value::Timestamp(ns)
+            })
+        }
+        1083 => {
+            if bytes.len() != 8 {
+                return Err(param_error("invalid binary time length".to_string()));
+            }
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(bytes);
+            let us = i64::from_be_bytes(arr);
+            let ns = us
+                .checked_mul(1_000)
+                .ok_or_else(|| param_error("time out of range".to_string()))?;
+            Ok(Value::Time(ns))
+        }
+        1186 => {
+            if bytes.len() != 16 {
+                return Err(param_error("invalid binary interval length".to_string()));
+            }
+            let time_us = i64::from_be_bytes(bytes[0..8].try_into().expect("8 bytes"));
+            let days = i32::from_be_bytes(bytes[8..12].try_into().expect("4 bytes"));
+            let months = i32::from_be_bytes(bytes[12..16].try_into().expect("4 bytes"));
+            let ns = time_us
+                .checked_mul(1_000)
+                .ok_or_else(|| param_error("interval out of range".to_string()))?;
+            Ok(Value::Interval(crate::sql::tz::PgInterval {
+                months: i64::from(months),
+                days: i64::from(days),
+                ns,
+            }))
         }
         1082 => {
             if bytes.len() != 4 {
@@ -2263,8 +2443,16 @@ fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
                 .and_then(|u| u.checked())
                 .map_err(|e| uuid_param_error(e, true))?,
         ),
-        Some(1114) | Some(1184) => Value::Timestamp(
+        Some(1114) => Value::Timestamp(
             crate::sql::value::parse_timestamp_ns(text).map_err(|_| bad("timestamp"))?,
+        ),
+        Some(1184) => Value::TimestampTz(
+            crate::sql::value::parse_timestamptz_ns(text, crate::sql::tz::current_zone())
+                .map_err(|_| bad("timestamp"))?,
+        ),
+        Some(1083) => Value::Time(crate::sql::value::parse_time_ns(text).map_err(|_| bad("time"))?),
+        Some(1186) => Value::Interval(
+            crate::sql::tz::parse_interval_full(text).ok_or_else(|| bad("interval"))?,
         ),
         Some(1082) => Value::Date(
             crate::sql::value::parse_date_ns(text).map_err(|e| err_info("22007", e.to_string()))?,
@@ -2616,6 +2804,29 @@ fn parse_result_memory_limit_value(raw: &str) -> Option<u64> {
 /// anything else (including an absent setting) keeps PostgreSQL's
 /// 6-digit default. Values are validated here so `SHOW` and the
 /// encoder cannot disagree.
+/// Session time-zone name (`SET TIME ZONE` / `SET timezone`), default
+/// `UTC`. The parsed zone is entered around blocking engine calls
+/// (thread-local) and threaded explicitly into text encoding.
+fn resolve_session_zone_name(session: &Arc<std::sync::Mutex<SessionState>>) -> String {
+    lock_session(session)
+        .params
+        .get("timezone")
+        .cloned()
+        .unwrap_or_else(|| "UTC".to_string())
+}
+
+/// Decode parameters with the session zone entered, so text-format
+/// `TIMESTAMPTZ` parameters without an explicit offset parse in the
+/// session zone (PostgreSQL semantics).
+#[allow(clippy::result_large_err)]
+fn decode_params_in_session_zone(
+    portal: &Portal<PgStatement>,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> Result<(Vec<Value>, Vec<Option<u32>>), ErrorInfo> {
+    let _guard = crate::sql::tz::enter_zone(&resolve_session_zone_name(session));
+    decode_params(portal)
+}
+
 fn resolve_timestamp_precision(session: &Arc<std::sync::Mutex<SessionState>>) -> usize {
     let raw = lock_session(session)
         .params
@@ -2677,7 +2888,10 @@ fn estimate_result_set_bytes(rs: &ResultSet) -> u64 {
             RC::Long(_) => n * std::mem::size_of::<Option<i64>>() as u64,
             RC::Real(_) => n * std::mem::size_of::<Option<f32>>() as u64,
             RC::Float(_) => n * std::mem::size_of::<Option<f64>>() as u64,
-            RC::Timestamp(_) | RC::Date(_) => n * std::mem::size_of::<Option<i64>>() as u64,
+            RC::Timestamp(_) | RC::Date(_) | RC::Time(_) | RC::TimestampTz(_) => {
+                n * std::mem::size_of::<Option<i64>>() as u64
+            }
+            RC::Interval(_) => n * std::mem::size_of::<Option<crate::sql::tz::PgInterval>>() as u64,
             RC::Numeric(_) => n * (std::mem::size_of::<Option<crate::Decimal>>() as u64 + 16),
             RC::Text(v) => v
                 .iter()
@@ -2715,6 +2929,9 @@ fn fields_from_select_plan(
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (Type::VARCHAR, -1),
                 SqlType::Timestamp => (Type::TIMESTAMP, 8),
                 SqlType::Date => (Type::DATE, 4),
+                SqlType::Time => (TYPE_TIME, 8),
+                SqlType::TimestampTz => (TYPE_TIMESTAMPTZ, 8),
+                SqlType::Interval => (TYPE_INTERVAL, 16),
                 SqlType::Uuid => (Type::UUID, 16),
             };
             let typmod = match ty {
@@ -3559,6 +3776,19 @@ where
             )));
         }
         SessionCmd::Set(pairs) => {
+            // Validate the time zone eagerly (PostgreSQL rejects an
+            // unknown zone at SET time with 22023).
+            for (name, value) in &pairs {
+                if name == "timezone"
+                    && !value.eq_ignore_ascii_case("DEFAULT")
+                    && crate::sql::tz::parse_zone(value).is_err()
+                {
+                    return Response::Error(Box::new(err_info(
+                        "22023",
+                        crate::sql::tz::zone_error(value).to_string(),
+                    )));
+                }
+            }
             let mut guard = lock_session(&session);
             for (name, value) in pairs {
                 if value.eq_ignore_ascii_case("DEFAULT") {
@@ -3756,24 +3986,41 @@ where
         SessionCmd::Other => {}
     }
 
+    // Session time zone: entered around each blocking engine call
+    // below and threaded into text encoding, so `TIMESTAMPTZ` values
+    // render in the connection's zone and zone-relative expressions
+    // (`AT TIME ZONE` without an argument, `date_trunc` on tstz,
+    // casts) evaluate against it.
+    let session_zone_name = resolve_session_zone_name(&session);
+    let session_zone = match crate::sql::tz::parse_zone(&session_zone_name) {
+        Ok(z) => z,
+        Err(e) => {
+            return Response::Error(Box::new(err_info("22023", e.to_string())));
+        }
+    };
+
     // Bounded-memory streaming for simple single-table SELECTs over
     // on-disk tables. Both the simple and extended protocols (including
     // portals with max_rows) funnel through here. Shapes that must
     // materialise, parse/plan errors, and in-memory tables fall through
     // to the unchanged engine path below, so results and errors stay
     // byte-identical and small-query latency keeps its existing route.
-    if let Some(resp) = try_stream_select_response(
-        inner,
-        client,
-        &session,
-        sql,
-        params.as_ref(),
-        result_format,
-        started,
-    )
-    .await
-    {
-        return resp;
+    // The streaming encoder renders TIMESTAMPTZ in UTC, so a non-UTC
+    // session zone falls through to the materialising path.
+    if session_zone == crate::sql::tz::Zone::utc() {
+        if let Some(resp) = try_stream_select_response(
+            inner,
+            client,
+            &session,
+            sql,
+            params.as_ref(),
+            result_format,
+            started,
+        )
+        .await
+        {
+            return resp;
+        }
     }
 
     // Engine execution under a per-statement cancellation token: a
@@ -3808,7 +4055,9 @@ where
                 let values = values.clone();
                 let hints = hints.clone();
                 let tok = token.clone();
+                let zone_name = session_zone_name.clone();
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
+                    let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
@@ -3822,7 +4071,9 @@ where
             }
             None => {
                 let tok = token.clone();
+                let zone_name = session_zone_name.clone();
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
+                    let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
                 })
@@ -3862,12 +4113,12 @@ where
             // arm through `handle_sql_inner`.
             let digits = resolve_timestamp_precision(&session);
             let Some(tag) = returning_command_tag(sql) else {
-                return query_response(rs, result_format, digits);
+                return query_response(rs, result_format, digits, session_zone);
             };
             if tag.starts_with("INSERT") && tx_status == TransactionStatus::Transaction {
                 lock_session(&session).wrote_in_tx = true;
             }
-            let mut resp = query_response(rs, result_format, digits);
+            let mut resp = query_response(rs, result_format, digits, session_zone);
             if let Response::Query(q) = &mut resp {
                 // pgwire appends the DataRow count when it renders the
                 // CommandComplete, so `tag` is the bare prefix only.
@@ -3979,6 +4230,10 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (ColumnType::Symbol, -1),
                 SqlType::Timestamp => (ColumnType::Timestamp, -1),
                 SqlType::Date => (ColumnType::Timestamp, crate::types::DATE_TYPMOD),
+                SqlType::Time => (ColumnType::Timestamp, crate::types::TIME_TYPMOD),
+                SqlType::TimestampTz => (ColumnType::Timestamp, crate::types::TIMESTAMPTZ_TYPMOD),
+                // INTERVAL has no COPY-out storage form; render as text.
+                SqlType::Interval => (ColumnType::Symbol, -1),
                 SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
                 SqlType::Uuid => (ColumnType::Uuid, -1),
             };
@@ -5339,7 +5594,7 @@ impl ExtendedQueryHandler for Backend {
         if let Some(portal) = &portal {
             let tx_error = client.transaction_status() == TransactionStatus::Error;
             if !tx_error {
-                match decode_params(portal) {
+                match decode_params_in_session_zone(portal, &session) {
                     Err(info)
                         if deferred_sql_eligible_cached(
                             &session,
@@ -5579,7 +5834,8 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let parsed: PgStatement = portal.statement.statement.clone();
-        let params = match decode_params(portal) {
+        let session = session_state(client, &self.inner.config.user);
+        let params = match decode_params_in_session_zone(portal, &session) {
             Ok(p) => Some(p),
             Err(info) => return Ok(Response::Error(Box::new(info))),
         };
@@ -7036,6 +7292,25 @@ mod tests {
                     }
                     None => is_null = true,
                 },
+                crate::ResultColumn::TimestampTz(v) => match v.get(row_idx).copied().flatten() {
+                    Some(ns) => {
+                        let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
+                        buf.put_i64(us);
+                    }
+                    None => is_null = true,
+                },
+                crate::ResultColumn::Time(v) => match v.get(row_idx).copied().flatten() {
+                    Some(ns) => buf.put_i64(ns.div_euclid(1_000)),
+                    None => is_null = true,
+                },
+                crate::ResultColumn::Interval(v) => match v.get(row_idx) {
+                    Some(Some(iv)) => {
+                        buf.put_i64(iv.ns.div_euclid(1_000));
+                        buf.put_i32(iv.days as i32);
+                        buf.put_i32(iv.months as i32);
+                    }
+                    _ => is_null = true,
+                },
                 crate::ResultColumn::Date(v) => match v.get(row_idx).copied().flatten() {
                     Some(ns) => buf.put_i32(crate::sql::value::date_to_pg_days(ns)),
                     None => is_null = true,
@@ -7090,9 +7365,15 @@ mod tests {
                 Value::Float(v) => buf.put_f64(*v),
                 Value::Text(s) => buf.put_slice(s.as_bytes()),
                 Value::Numeric(d) => buf.put_slice(&d.to_pg_binary()),
-                Value::Timestamp(ns) => {
+                Value::Timestamp(ns) | Value::TimestampTz(ns) => {
                     let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                     buf.put_i64(us);
+                }
+                Value::Time(ns) => buf.put_i64(ns.div_euclid(1_000)),
+                Value::Interval(iv) => {
+                    buf.put_i64(iv.ns.div_euclid(1_000));
+                    buf.put_i32(iv.days as i32);
+                    buf.put_i32(iv.months as i32);
                 }
                 Value::Date(ns) => buf.put_i32(crate::sql::value::date_to_pg_days(*ns)),
                 Value::Uuid(u) => buf.put_slice(u.as_bytes()),
@@ -7315,7 +7596,14 @@ mod tests {
                 let fields = fields_from_result_set(&rs, fmt.as_ref());
                 for i in 0..col.len() {
                     let mut new_buf = BytesMut::new();
-                    encode_field_from_column(&mut new_buf, col, i, &fields[0], 6);
+                    encode_field_from_column(
+                        &mut new_buf,
+                        col,
+                        i,
+                        &fields[0],
+                        6,
+                        crate::sql::tz::Zone::utc(),
+                    );
                     let mut old_buf = BytesMut::new();
                     ref_encode_field_from_column_old(&mut old_buf, col, i, &fields[0]);
                     assert_eq!(
@@ -7367,7 +7655,7 @@ mod tests {
             let field = FieldInfo::new("c".to_string(), None, None, Type::TEXT, format);
             for (i, v) in values.iter().enumerate() {
                 let mut new_buf = BytesMut::new();
-                encode_field(&mut new_buf, v, &field, 6);
+                encode_field(&mut new_buf, v, &field, 6, crate::sql::tz::Zone::utc());
                 let mut old_buf = BytesMut::new();
                 ref_encode_field_value_old(&mut old_buf, v, &field);
                 assert_eq!(
@@ -7387,7 +7675,13 @@ mod tests {
         for format in [FieldFormat::Text, FieldFormat::Binary] {
             let field = FieldInfo::new("d".to_string(), None, None, Type::DATE, format);
             let mut buf = BytesMut::new();
-            encode_field(&mut buf, &Value::Date(ns), &field, 6);
+            encode_field(
+                &mut buf,
+                &Value::Date(ns),
+                &field,
+                6,
+                crate::sql::tz::Zone::utc(),
+            );
             let len = i32::from_be_bytes(buf[0..4].try_into().unwrap());
             let payload = &buf[4..];
             if format == FieldFormat::Binary {
@@ -7451,7 +7745,7 @@ mod tests {
             let expected: Vec<BytesMut> = (0..n)
                 .map(|i| encode_row_stream_item(&rs, i, &fields, 6).data)
                 .collect();
-            let mut stream = Box::pin(row_stream(rs, fields, 6));
+            let mut stream = Box::pin(row_stream(rs, fields, 6, crate::sql::tz::Zone::utc()));
             let mut expected_iter = expected.iter().enumerate();
             // Partial fetch (portal suspension): first 7 rows, then resume.
             for _ in 0..7 {
@@ -7472,7 +7766,7 @@ mod tests {
             column_types: Vec::new(),
         };
         let fields = fields_from_result_set(&rs, None);
-        let mut stream = Box::pin(row_stream(rs, fields, 6));
+        let mut stream = Box::pin(row_stream(rs, fields, 6, crate::sql::tz::Zone::utc()));
         assert!(stream.next().await.is_none());
     }
 }

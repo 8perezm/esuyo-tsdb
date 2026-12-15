@@ -625,6 +625,24 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
             value: sast::Value::SingleQuotedString(crate::sql::value::format_date_ns(*ns)).into(),
             uses_odbc_syntax: false,
         }),
+        Value::TimestampTz(ns) => cast_expr(
+            string_value(&crate::sql::value::format_timestamptz_ns(
+                *ns,
+                crate::sql::tz::current_zone(),
+            )),
+            sast::DataType::Timestamp(None, sast::TimezoneInfo::WithTimeZone),
+        ),
+        Value::Time(ns) => cast_expr(
+            string_value(&crate::sql::value::format_time_ns(*ns)),
+            sast::DataType::Time(None, sast::TimezoneInfo::None),
+        ),
+        Value::Interval(iv) => cast_expr(
+            string_value(&crate::sql::tz::format_interval_pg(*iv)),
+            sast::DataType::Interval {
+                fields: None,
+                precision: None,
+            },
+        ),
         Value::Uuid(u) => {
             if hint == Some(OID_UUID) {
                 cast_expr(string_value(&u.to_string()), sast::DataType::Uuid)
@@ -1938,6 +1956,73 @@ pub(crate) fn interval_literal_ns(expr: &sast::Expr) -> Option<i64> {
                 other => return interval_literal_ns(other),
             };
             parse_interval_ns(&text)
+        }
+        _ => None,
+    }
+}
+
+/// If `expr` is an interval literal (`interval '…'`, `'…'::interval`,
+/// optionally signed/nested), return its three-field PostgreSQL
+/// value. The `INTERVAL '1' DAY` leading-field form keeps its unit
+/// (the quoted text alone would read as seconds).
+pub(crate) fn interval_literal_full(expr: &sast::Expr) -> Option<crate::sql::tz::PgInterval> {
+    match expr {
+        sast::Expr::Nested(inner) => interval_literal_full(inner),
+        sast::Expr::UnaryOp {
+            op: sast::UnaryOperator::Minus,
+            expr: inner,
+        } => interval_literal_full(inner).map(|iv| iv.negated()),
+        sast::Expr::UnaryOp {
+            op: sast::UnaryOperator::Plus,
+            expr: inner,
+        } => interval_literal_full(inner),
+        sast::Expr::Interval(iv) => {
+            fn text_of(e: &sast::Expr) -> Option<String> {
+                match e {
+                    sast::Expr::Value(v) => match &**v {
+                        sast::Value::SingleQuotedString(s) => Some(s.clone()),
+                        sast::Value::Number(s, _) => Some(s.clone()),
+                        _ => None,
+                    },
+                    sast::Expr::Nested(inner) => text_of(inner),
+                    _ => None,
+                }
+            }
+            let text = text_of(&iv.value)?;
+            let full = if iv.last_field.is_some() {
+                text
+            } else {
+                match &iv.leading_field {
+                    Some(lead) => format!("{text} {}", lead.to_string().to_ascii_lowercase()),
+                    None => text,
+                }
+            };
+            crate::sql::tz::parse_interval_full(&full)
+        }
+        sast::Expr::TypedString(ts) => {
+            let head = ts.data_type.to_string().to_ascii_uppercase();
+            let head = head.rsplit('.').next().unwrap_or(&head).trim();
+            if !head.starts_with("INTERVAL") {
+                return None;
+            }
+            let text = ts.value.clone().into_string()?;
+            crate::sql::tz::parse_interval_full(&text)
+        }
+        sast::Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            let head = data_type.to_string().to_ascii_uppercase();
+            let head = head.rsplit('.').next().unwrap_or(&head).trim();
+            if !head.starts_with("INTERVAL") {
+                return None;
+            }
+            let text = match inner.as_ref() {
+                sast::Expr::Value(v) => v.value.clone().into_string()?,
+                other => return interval_literal_full(other),
+            };
+            crate::sql::tz::parse_interval_full(&text)
         }
         _ => None,
     }
@@ -7791,22 +7876,23 @@ mod tests {
             )[0][0],
             Value::Float(79_200.0)
         );
-        // Edge: calendar units have no fixed length and stay unsupported.
-        assert!(
-            e.execute("SELECT extract(epoch from interval '1 month') FROM t")
-                .is_err(),
-            "month interval must stay unsupported"
+        // Calendar units in `epoch` follow PostgreSQL's convention
+        // (1 month = 30 days) via PgInterval::total_ns_pg.
+        assert_eq!(
+            rows_of(&e, "SELECT extract(epoch from interval '1 month') FROM t")[0][0],
+            Value::Float(2_592_000.0)
         );
     }
 
     #[test]
-    fn interval_arithmetic_requires_a_timestamp_operand() {
-        // Intervals have no engine type: only TIMESTAMP ± interval and
-        // interval + TIMESTAMP fold to nanoseconds (in the planner,
-        // where types are known). Every other combination must be an
-        // error — before the planner fix, the syntactic rewrite folded
-        // the literal to a LONG and `x + interval '1 day'` returned
-        // x + 86400000000000.
+    fn interval_arithmetic_operand_rules() {
+        // Intervals are real engine values now (PgInterval): TIMESTAMP ±
+        // interval folds to nanoseconds in the planner where the other
+        // operand is a plain timestamp, interval ± interval and bare
+        // interval expressions evaluate as intervals, but mixing an
+        // interval with a numeric operand must be an error — before the
+        // planner fix, the syntactic rewrite folded the literal to a
+        // LONG and `x + interval '1 day'` returned x + 86400000000000.
         let e = crate::Engine::in_memory();
         e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG, d DOUBLE)")
             .expect("create");
@@ -7817,11 +7903,7 @@ mod tests {
             "SELECT interval '1 day' + x FROM t",
             "SELECT d + interval '1 day' FROM t",
             "SELECT x - interval '1 day' FROM t",
-            "SELECT interval '1 day' + interval '1 hour' FROM t",
-            "SELECT interval '1 day' - interval '1 hour' FROM t",
             "SELECT interval '1 day' - ts FROM t",
-            "SELECT interval '1 day' FROM t",
-            "SELECT -interval '1 day' FROM t",
         ] {
             assert!(e.execute(sql).is_err(), "must error: {sql}");
         }
@@ -7837,6 +7919,42 @@ mod tests {
         assert_eq!(
             rows_of(&e, "SELECT interval '1 day' + ts FROM t")[0][0],
             Value::Timestamp(base + 86_400_000_000_000)
+        );
+        // Interval ± interval, bare intervals and unary minus evaluate
+        // field-wise as PgInterval values (PostgreSQL semantics).
+        use crate::sql::tz::PgInterval;
+        let hour_ns = 3_600_000_000_000i64;
+        assert_eq!(
+            rows_of(&e, "SELECT interval '1 day' + interval '1 hour' FROM t")[0][0],
+            Value::Interval(PgInterval {
+                months: 0,
+                days: 1,
+                ns: hour_ns,
+            })
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT interval '1 day' - interval '1 hour' FROM t")[0][0],
+            Value::Interval(PgInterval {
+                months: 0,
+                days: 1,
+                ns: -hour_ns,
+            })
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT interval '1 day' FROM t")[0][0],
+            Value::Interval(PgInterval {
+                months: 0,
+                days: 1,
+                ns: 0,
+            })
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT -interval '1 day' FROM t")[0][0],
+            Value::Interval(PgInterval {
+                months: 0,
+                days: -1,
+                ns: 0,
+            })
         );
     }
 

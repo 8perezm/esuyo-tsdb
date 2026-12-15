@@ -52,8 +52,8 @@ use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
 use super::value::{
     date_of_timestamp_ns, day_start_ns, decimal_to_i64_round, float_to_i64_round, format_float,
-    format_timestamp_ns, parse_timestamp_ns, ExecStats, QueryResult, ResultColumn, ResultSet,
-    SqlType, Value,
+    format_timestamp_ns, parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns, ExecStats,
+    QueryResult, ResultColumn, ResultSet, SqlType, Value,
 };
 
 /// Rows per parallel chunk task.
@@ -4812,7 +4812,12 @@ fn raw_scalar_to_value(v: RawScalar<'_>) -> Value {
 
 /// Old-row value at `idx` of a storage slice as a [`Value`] (RETURNING
 /// capture; symbol ids resolve through `dict`).
-fn slice_value_at(slice: ColumnSlice<'_>, idx: usize, dict: &SymSnapshot) -> Value {
+fn slice_value_at(
+    slice: ColumnSlice<'_>,
+    idx: usize,
+    dict: &SymSnapshot,
+    def: &ColumnDef,
+) -> Value {
     match slice {
         ColumnSlice::Bool(v) => match v.get(idx) {
             Some(b) => Value::Bool(*b != 0),
@@ -4846,7 +4851,19 @@ fn slice_value_at(slice: ColumnSlice<'_>, idx: usize, dict: &SymSnapshot) -> Val
             _ => Value::Null,
         },
         ColumnSlice::Timestamp(v) => match v.get(idx) {
-            Some(x) if *x != TIMESTAMP_NULL => Value::Timestamp(*x),
+            Some(x) if *x != TIMESTAMP_NULL => {
+                // Re-tag typmod-marked TIME/TIMESTAMPTZ/DATE storage so
+                // patch/RETURNING consumers see the seeded value kind.
+                if def.is_time() {
+                    Value::Time(*x)
+                } else if def.is_timestamptz() {
+                    Value::TimestampTz(*x)
+                } else if def.is_date() {
+                    Value::Date(*x)
+                } else {
+                    Value::Timestamp(*x)
+                }
+            }
             _ => Value::Null,
         },
         ColumnSlice::Numeric8 { coeff, scale } => match coeff.get(idx) {
@@ -4983,6 +5000,14 @@ fn raw_cell_value(def: &ColumnDef, cell: &[u8], dict: &SymSnapshot) -> Result<Va
             let x = i64::from_le_bytes(take(8)?.try_into().expect("8 bytes"));
             if x == TIMESTAMP_NULL {
                 Value::Null
+            } else if def.is_time() {
+                // Typmod-marked TIME/TIMESTAMPTZ/DATE storage: re-tag so
+                // successor-patch consumers keep the seeded value kind.
+                Value::Time(x)
+            } else if def.is_timestamptz() {
+                Value::TimestampTz(x)
+            } else if def.is_date() {
+                Value::Date(x)
             } else {
                 Value::Timestamp(x)
             }
@@ -5764,7 +5789,7 @@ fn execute_update(
                 for &pos in positions {
                     let v = match new_values.get(&idx).and_then(|m| m.get(&pos)) {
                         Some(v) => v.clone(),
-                        None => slice_value_at(slice, pos as usize, dict),
+                        None => slice_value_at(slice, pos as usize, dict, def),
                     };
                     push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
                 }
@@ -6163,7 +6188,7 @@ fn execute_update_mem(
                 for &pos in positions {
                     let v = match new_values.get(&idx).and_then(|m| m.get(&pos)) {
                         Some(v) => v.clone(),
-                        None => slice_value_at(slice, pos as usize, dict),
+                        None => slice_value_at(slice, pos as usize, dict, def),
                     };
                     push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
                 }
@@ -7001,7 +7026,12 @@ impl<'a> RawScalar<'a> {
             Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
             // DATE is stored as midnight ns; the raw executor layer is
             // type-erased and the planned result type re-tags it on output.
-            Value::Date(ns) => RawScalar::Timestamp(*ns),
+            // TIME/TIMESTAMPTZ likewise travel as their storage ns.
+            Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
+            // INTERVAL has no storage column; render PG text so uses
+            // against typed columns fail with a type error, not a
+            // silent zero.
+            Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
             Value::Numeric(d) => RawScalar::Numeric(d.clone()),
             Value::Uuid(u) => RawScalar::Uuid(*u),
         }
@@ -7341,7 +7371,18 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
             RawScalar::Null => out.push(TIMESTAMP_NULL),
             RawScalar::Timestamp(ns) => out.push(*ns),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
-                out.push(parse_timestamp_ns(v.as_str().unwrap_or_default())?)
+                // Typmod-marked TIME/TIMESTAMPTZ columns parse their
+                // text form (session zone for offset-less tstz);
+                // plain TIMESTAMP (and DATE) keep timestamp parsing.
+                let text = v.as_str().unwrap_or_default();
+                let ns = if def.is_time() {
+                    parse_time_ns(text)?
+                } else if def.is_timestamptz() {
+                    parse_timestamptz_ns(text, super::tz::current_zone())?
+                } else {
+                    parse_timestamp_ns(text)?
+                };
+                out.push(ns)
             }
             other => {
                 return Err(Error::TypeError(format!(
@@ -10717,7 +10758,8 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
             }
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
-        Value::Date(ns) => RawScalar::Timestamp(*ns),
+        Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
+        Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
         Value::Numeric(d) => RawScalar::Numeric(d.clone()),
         Value::Uuid(u) => RawScalar::Uuid(*u),
     })
@@ -11067,6 +11109,7 @@ fn const_timestamp(expr: &Expr, dict: &SymSnapshot, now_ns: i64) -> Option<i64> 
         // A DATE literal is UTC midnight, so using it as a pruning bound
         // keeps the whole matching day (never prunes it away).
         Value::Date(ns) => Some(*ns),
+        Value::TimestampTz(ns) => Some(*ns),
         Value::Text(text) => parse_timestamp_ns(text).ok(),
         _ => None,
     }
@@ -12314,7 +12357,8 @@ impl KeyVal {
             Value::Timestamp(ns) => KeyVal::Timestamp(*ns),
             // Dates group/distinct by their midnight ns: two timestamps on
             // the same day cast to DATE collapse to one group.
-            Value::Date(ns) => KeyVal::Timestamp(*ns),
+            Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => KeyVal::Timestamp(*ns),
+            Value::Interval(iv) => KeyVal::Text(crate::sql::tz::format_interval_pg(*iv)),
             Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
             Value::Uuid(u) => KeyVal::Uuid(*u),
         }
@@ -12934,6 +12978,8 @@ pub(crate) fn median_value(values: &[Value], dict: &SymSnapshot) -> Result<Value
         (Value::Float(x), Value::Long(y)) => float_value(x / 2.0 + (*y as f64) / 2.0),
         (Value::Timestamp(x), Value::Timestamp(y)) => Value::Timestamp(ns_midpoint(*x, *y)),
         (Value::Date(x), Value::Date(y)) => Value::Date(ns_midpoint(*x, *y)),
+        (Value::Time(x), Value::Time(y)) => Value::Time(ns_midpoint(*x, *y)),
+        (Value::TimestampTz(x), Value::TimestampTz(y)) => Value::TimestampTz(ns_midpoint(*x, *y)),
         (Value::Numeric(x), Value::Numeric(y)) => {
             Value::Numeric(x.add(y)?.div(&Decimal::from_i64(2))?)
         }
@@ -13723,7 +13769,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             } else {
                 match def.ty {
                     SqlType::Float | SqlType::Real => Acc::MinMaxF(None, false),
-                    SqlType::Timestamp | SqlType::Date => Acc::MinMaxTS(None, false),
+                    SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+                        Acc::MinMaxTS(None, false)
+                    }
                     SqlType::Bool => Acc::MinMaxB(None, false),
                     _ => Acc::MinMaxI(None, false),
                 }
@@ -13740,7 +13788,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             } else {
                 match def.ty {
                     SqlType::Float | SqlType::Real => Acc::MinMaxF(None, true),
-                    SqlType::Timestamp | SqlType::Date => Acc::MinMaxTS(None, true),
+                    SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+                        Acc::MinMaxTS(None, true)
+                    }
                     SqlType::Bool => Acc::MinMaxB(None, true),
                     _ => Acc::MinMaxI(None, true),
                 }
@@ -13858,10 +13908,11 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
         // MIN/MAX over DATE uses the timestamp accumulator (midnight ns);
         // re-tag the final value with the planned DATE type.
         Acc::MinMaxTS(best, _) => {
-            let wrap = if def.ty == SqlType::Date {
-                Value::Date
-            } else {
-                Value::Timestamp
+            let wrap = match def.ty {
+                SqlType::Date => Value::Date,
+                SqlType::Time => Value::Time,
+                SqlType::TimestampTz => Value::TimestampTz,
+                _ => Value::Timestamp,
             };
             best.map_or(Value::Null, wrap)
         }
@@ -16866,11 +16917,12 @@ impl KeyCol<'_> {
                     }
                 }
                 ScalarRef::Text(_) => None,
-                // Numeric/UUID keys decline the packed-gid fast path.
+                // Numeric/UUID/interval keys decline the packed-gid fast path.
                 ScalarRef::Numeric8(..)
                 | ScalarRef::Numeric16(..)
                 | ScalarRef::Decimal(_)
-                | ScalarRef::Uuid(_) => None,
+                | ScalarRef::Uuid(_)
+                | ScalarRef::Interval(_) => None,
             },
         }
     }
@@ -19001,19 +19053,19 @@ fn vector_to_result_column(
                 .iter()
                 .map(|&x| if x == i64::MIN { None } else { Some(x) })
                 .collect();
-            if ty == SqlType::Date {
-                ResultColumn::Date(vals)
-            } else {
-                ResultColumn::Timestamp(vals)
+            match ty {
+                SqlType::Date => ResultColumn::Date(vals),
+                SqlType::Time => ResultColumn::Time(vals),
+                SqlType::TimestampTz => ResultColumn::TimestampTz(vals),
+                _ => ResultColumn::Timestamp(vals),
             }
         }
-        Vector::TimestampVec(s) => {
-            if ty == SqlType::Date {
-                ResultColumn::Date(s.clone())
-            } else {
-                ResultColumn::Timestamp(s.clone())
-            }
-        }
+        Vector::TimestampVec(s) => match ty {
+            SqlType::Date => ResultColumn::Date(s.clone()),
+            SqlType::Time => ResultColumn::Time(s.clone()),
+            SqlType::TimestampTz => ResultColumn::TimestampTz(s.clone()),
+            _ => ResultColumn::Timestamp(s.clone()),
+        },
         Vector::Numeric8Slice { coeff, scale } => ResultColumn::Numeric(
             coeff
                 .iter()
@@ -19044,6 +19096,7 @@ fn vector_to_result_column(
         }
         Vector::UuidVec(s) => ResultColumn::Uuid(s.clone()),
         Vector::UuidOptSlice(s) => ResultColumn::Uuid(s.to_vec()),
+        Vector::IntervalVec(s) => ResultColumn::Interval(s.clone()),
     };
     let kind_ok = match (&col, ty) {
         (ResultColumn::Bool(_), SqlType::Bool) => true,
@@ -19054,6 +19107,9 @@ fn vector_to_result_column(
         (ResultColumn::Float(_), SqlType::Float) => true,
         (ResultColumn::Timestamp(_), SqlType::Timestamp) => true,
         (ResultColumn::Date(_), SqlType::Date) => true,
+        (ResultColumn::Time(_), SqlType::Time) => true,
+        (ResultColumn::TimestampTz(_), SqlType::TimestampTz) => true,
+        (ResultColumn::Interval(_), SqlType::Interval) => true,
         (ResultColumn::Numeric(_), SqlType::Numeric(_)) => true,
         (ResultColumn::Uuid(_), SqlType::Uuid) => true,
         (ResultColumn::Text(_), _) => expected_text,
@@ -19132,11 +19188,23 @@ fn compact_result_column(col: &mut ResultColumn, mask: &[bool], kept: usize) {
             }
             *v = out;
         }
-        ResultColumn::Timestamp(v) | ResultColumn::Date(v) => {
+        ResultColumn::Timestamp(v)
+        | ResultColumn::Date(v)
+        | ResultColumn::Time(v)
+        | ResultColumn::TimestampTz(v) => {
             let mut out = Vec::with_capacity(kept);
             for (i, &x) in v.iter().enumerate() {
                 if mask.get(i).copied().unwrap_or(false) {
                     out.push(x);
+                }
+            }
+            *v = out;
+        }
+        ResultColumn::Interval(v) => {
+            let mut out = Vec::with_capacity(kept);
+            for (i, x) in v.iter().enumerate() {
+                if mask.get(i).copied().unwrap_or(false) {
+                    out.push(*x);
                 }
             }
             *v = out;
@@ -19305,6 +19373,9 @@ fn append_result_columns(dst: &mut Vec<ResultColumn>, src: Vec<ResultColumn>) ->
             (ResultColumn::Float(a), ResultColumn::Float(mut b)) => a.append(&mut b),
             (ResultColumn::Timestamp(a), ResultColumn::Timestamp(mut b)) => a.append(&mut b),
             (ResultColumn::Date(a), ResultColumn::Date(mut b)) => a.append(&mut b),
+            (ResultColumn::Time(a), ResultColumn::Time(mut b)) => a.append(&mut b),
+            (ResultColumn::TimestampTz(a), ResultColumn::TimestampTz(mut b)) => a.append(&mut b),
+            (ResultColumn::Interval(a), ResultColumn::Interval(mut b)) => a.append(&mut b),
             (ResultColumn::Numeric(a), ResultColumn::Numeric(mut b)) => a.append(&mut b),
             (ResultColumn::Uuid(a), ResultColumn::Uuid(mut b)) => a.append(&mut b),
             (ResultColumn::Text(a), ResultColumn::Text(mut b)) => a.append(&mut b),
@@ -19389,6 +19460,21 @@ fn gather_result_columns(
                     .map(|&p| b.get(p as usize).copied().flatten())
                     .collect(),
             ),
+            ResultColumn::Time(b) => ResultColumn::Time(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::TimestampTz(b) => ResultColumn::TimestampTz(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
+            ResultColumn::Interval(b) => ResultColumn::Interval(
+                perm.iter()
+                    .map(|&p| b.get(p as usize).copied().flatten())
+                    .collect(),
+            ),
             ResultColumn::Text(b) => ResultColumn::Text(
                 perm.iter()
                     .map(|&p| b.get(p as usize).cloned().flatten())
@@ -19436,6 +19522,9 @@ fn clone_result_slice(rs: &ResultSet, start: usize, n: usize) -> ResultSet {
             RC::Float(v) => RC::Float(v[start..end].to_vec()),
             RC::Timestamp(v) => RC::Timestamp(v[start..end].to_vec()),
             RC::Date(v) => RC::Date(v[start..end].to_vec()),
+            RC::Time(v) => RC::Time(v[start..end].to_vec()),
+            RC::TimestampTz(v) => RC::TimestampTz(v[start..end].to_vec()),
+            RC::Interval(v) => RC::Interval(v[start..end].to_vec()),
             RC::Numeric(v) => RC::Numeric(v[start..end].to_vec()),
             RC::Uuid(v) => RC::Uuid(v[start..end].to_vec()),
             RC::Text(v) => RC::Text(v[start..end].to_vec()),
@@ -19505,7 +19594,18 @@ fn slice_result_columns(cols: &mut [ResultColumn], offset: usize, limit: Option<
                     v.truncate(l);
                 }
             }
-            ResultColumn::Timestamp(v) | ResultColumn::Date(v) => {
+            ResultColumn::Timestamp(v)
+            | ResultColumn::Date(v)
+            | ResultColumn::Time(v)
+            | ResultColumn::TimestampTz(v) => {
+                if offset > 0 {
+                    v.drain(0..offset.min(v.len()));
+                }
+                if let Some(l) = limit {
+                    v.truncate(l);
+                }
+            }
+            ResultColumn::Interval(v) => {
                 if offset > 0 {
                     v.drain(0..offset.min(v.len()));
                 }
@@ -20147,7 +20247,12 @@ fn estimated_column_bytes(col: &ResultColumn) -> u64 {
         ResultColumn::Bool(_) => 2,
         ResultColumn::Short(_) => 4,
         ResultColumn::Int(_) => 8,
-        ResultColumn::Long(_) | ResultColumn::Timestamp(_) | ResultColumn::Date(_) => 16,
+        ResultColumn::Long(_)
+        | ResultColumn::Timestamp(_)
+        | ResultColumn::Date(_)
+        | ResultColumn::Time(_)
+        | ResultColumn::TimestampTz(_) => 16,
+        ResultColumn::Interval(_) => 40,
         ResultColumn::Real(_) => 8,
         ResultColumn::Float(_) => 16,
         ResultColumn::Numeric(_) => 32,
@@ -21037,6 +21142,18 @@ fn relcol_to_result_column(
                 .map(|&x| if x == i64::MIN { None } else { Some(x) })
                 .collect(),
         ),
+        (RelCol::Timestamp(v), SqlType::Time) => ResultColumn::Time(
+            v.iter()
+                .take(n)
+                .map(|&x| if x == i64::MIN { None } else { Some(x) })
+                .collect(),
+        ),
+        (RelCol::Timestamp(v), SqlType::TimestampTz) => ResultColumn::TimestampTz(
+            v.iter()
+                .take(n)
+                .map(|&x| if x == i64::MIN { None } else { Some(x) })
+                .collect(),
+        ),
         (RelCol::Symbol(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
             symbol_slice_to_column(&v[..n.min(v.len())], dict)
         }
@@ -21658,12 +21775,26 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
-        SqlType::Timestamp | SqlType::Date => RelCol::Timestamp(
+        SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+            RelCol::Timestamp(
+                vals.iter()
+                    .map(|v| match v {
+                        Value::Timestamp(ns)
+                        | Value::Date(ns)
+                        | Value::Time(ns)
+                        | Value::TimestampTz(ns) => *ns,
+                        Value::Long(x) => *x,
+                        _ => i64::MIN,
+                    })
+                    .collect(),
+            )
+        }
+        SqlType::Interval => RelCol::Text(
             vals.iter()
                 .map(|v| match v {
-                    Value::Timestamp(ns) | Value::Date(ns) => *ns,
-                    Value::Long(x) => *x,
-                    _ => i64::MIN,
+                    Value::Interval(iv) => Some(crate::sql::tz::format_interval_pg(*iv)),
+                    Value::Null => None,
+                    other => other.to_text(),
                 })
                 .collect(),
         ),
@@ -24849,6 +24980,33 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             })
             .collect::<Option<Vec<Option<i64>>>>()
             .map(ResultColumn::Date),
+        SqlType::Time => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Time(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i64>>>>()
+            .map(ResultColumn::Time),
+        SqlType::TimestampTz => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::TimestampTz(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<i64>>>>()
+            .map(ResultColumn::TimestampTz),
+        SqlType::Interval => rows
+            .iter()
+            .map(|row| match row.get(pos) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::Interval(iv)) => Some(Some(*iv)),
+                _ => None,
+            })
+            .collect::<Option<Vec<Option<crate::sql::tz::PgInterval>>>>()
+            .map(ResultColumn::Interval),
         SqlType::Symbol | SqlType::Text | SqlType::Null => rows
             .iter()
             .map(|row| match row.get(pos) {
@@ -26869,13 +27027,17 @@ fn execute_sample_by(
         .clone()
         .ok_or_else(|| internal_err("SAMPLE BY plan missing"))?;
     // Parted (clustered) path first: per-slice parallel bucketing.
-    if let Some(result) = try_sample_by_parted(engine, plan, dict, now_ns, stats) {
-        return result;
-    }
-    // Streaming path for the covered shape (single base table,
-    // calendar alignment, sorted partitions, <=1 symbol key).
-    if let Some(result) = try_sample_by_streaming(engine, plan, dict, now_ns, stats) {
-        return result;
+    // Zone-aligned buckets are generic-path only (local calendar days
+    // are not fixed-width epoch buckets).
+    if sample.zone.is_none() {
+        if let Some(result) = try_sample_by_parted(engine, plan, dict, now_ns, stats) {
+            return result;
+        }
+        // Streaming path for the covered shape (single base table,
+        // calendar alignment, sorted partitions, <=1 symbol key).
+        if let Some(result) = try_sample_by_streaming(engine, plan, dict, now_ns, stats) {
+            return result;
+        }
     }
     let mut rel = materialize_base_relation(engine, plan, dict, now_ns, stats)?;
 
@@ -26914,6 +27076,10 @@ fn execute_sample_by(
             }
         }
     }
+    let sample_zone = sample
+        .zone
+        .as_deref()
+        .and_then(|n| crate::sql::tz::parse_zone(n).ok());
     let mut buckets: Vec<i64> = Vec::with_capacity(rel.len);
     for (i, ts_opt) in ts_vals.iter().copied().enumerate() {
         if i & (CHUNK_ROWS - 1) == 0 {
@@ -26935,7 +27101,21 @@ fn execute_sample_by(
                 } else {
                     0
                 };
-                buckets.push(bucket_start_ns(ts, sample.interval_ns, anchor));
+                buckets.push(match sample_zone {
+                    Some(zone) => {
+                        let wall_anchor = if sample.align_first {
+                            zone.utc_to_wall(anchor)
+                        } else {
+                            0
+                        };
+                        zone.wall_to_utc(bucket_start_ns(
+                            zone.utc_to_wall(ts),
+                            sample.interval_ns,
+                            wall_anchor,
+                        ))
+                    }
+                    None => bucket_start_ns(ts, sample.interval_ns, anchor),
+                });
             }
         }
     }
@@ -28046,7 +28226,12 @@ impl RelCol {
             }
             SqlType::Real | SqlType::Float => RelCol::Float(Vec::new()),
             SqlType::Symbol => RelCol::Symbol(Vec::new()),
-            SqlType::Timestamp | SqlType::Date => RelCol::Timestamp(Vec::new()),
+            SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+                RelCol::Timestamp(Vec::new())
+            }
+            // Materialised INTERVAL results travel as PG text (the
+            // scalar evaluator parses it back where compared).
+            SqlType::Interval => RelCol::Text(Vec::new()),
             SqlType::Text => RelCol::Text(Vec::new()),
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
             SqlType::Uuid => RelCol::Uuid(Vec::new()),
@@ -28153,6 +28338,9 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 }
                 (RelCol::Symbol(v), _) => v.push(SYMBOL_NULL),
                 (RelCol::Timestamp(v), Value::Timestamp(ns)) => v.push(ns),
+                (RelCol::Timestamp(v), Value::Date(ns))
+                | (RelCol::Timestamp(v), Value::Time(ns))
+                | (RelCol::Timestamp(v), Value::TimestampTz(ns)) => v.push(ns),
                 (RelCol::Timestamp(v), Value::Long(x)) => v.push(x),
                 (RelCol::Timestamp(v), _) => v.push(i64::MIN),
                 (RelCol::Text(v), Value::Text(s)) => v.push(Some(s)),
@@ -30290,7 +30478,10 @@ impl GatheredCol {
             SqlType::Bool => GatheredCol::BoolOpt(vec![None; n]),
             SqlType::Real | SqlType::Float => GatheredCol::Float(vec![f64::NAN; n]),
             SqlType::Symbol => GatheredCol::Symbol(vec![SYMBOL_NULL; n]),
-            SqlType::Timestamp | SqlType::Date => GatheredCol::Timestamp(vec![i64::MIN; n]),
+            SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
+                GatheredCol::Timestamp(vec![i64::MIN; n])
+            }
+            SqlType::Interval => GatheredCol::Text(vec![None; n]),
             SqlType::Text => GatheredCol::Text(vec![None; n]),
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
             SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),

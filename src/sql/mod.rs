@@ -43,6 +43,7 @@ pub(crate) mod sequences;
 pub(crate) mod subscription;
 pub(crate) mod ts_syntax;
 pub(crate) mod tx;
+pub(crate) mod tz;
 pub mod value;
 
 pub use cancel::CancelToken;
@@ -699,6 +700,9 @@ impl Engine {
         if crate::ops::StatementKind::from_sql(sql).is_write() {
             self.check_writes_allowed()?;
         }
+        if let Some(r) = self.try_tz_statement(sql)? {
+            return Ok((r, ExecStats::default()));
+        }
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }
@@ -781,6 +785,99 @@ impl Engine {
             vec![vec![Value::Text(value)]],
         )?;
         Ok(Some(QueryResult::Rows(rs)))
+    }
+
+    /// `SET [SESSION|LOCAL] TIME ZONE …`, `SET timezone …`,
+    /// `RESET TIME ZONE|timezone`, `SHOW TIME ZONE|timezone` for the
+    /// embedded API: the session zone lives in `tz`'s thread-local
+    /// (the pgwire server enters its per-connection zone around each
+    /// blocking call instead). Anything else falls through.
+    fn try_tz_statement(&self, sql: &str) -> Result<Option<QueryResult>> {
+        fn first(s: &str) -> (&str, &str) {
+            let s = s.trim_start();
+            match s.find(|c: char| c.is_whitespace()) {
+                Some(p) => (&s[..p], s[p..].trim_start()),
+                None => (s, ""),
+            }
+        }
+        fn strip_value_prefix(mut rest: &str) -> &str {
+            if let Some(r) = rest.strip_prefix('=') {
+                return r.trim_start();
+            }
+            let (w, after) = first(rest);
+            if w.eq_ignore_ascii_case("to") {
+                rest = after;
+            }
+            rest
+        }
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let (word, mut rest) = first(trimmed);
+        let tag = |t: &str| {
+            Ok(Some(QueryResult::Command {
+                tag: t.to_string(),
+                rows_affected: 0,
+            }))
+        };
+        if word.eq_ignore_ascii_case("set") {
+            let (w, after) = first(rest);
+            if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
+                rest = after;
+            }
+            let (w1, after1) = first(rest);
+            let zone_value: Option<&str> = if w1.eq_ignore_ascii_case("time") {
+                let (w2, after2) = first(after1);
+                if w2.eq_ignore_ascii_case("zone") {
+                    Some(strip_value_prefix(after2))
+                } else {
+                    None
+                }
+            } else if w1.eq_ignore_ascii_case("timezone") {
+                Some(strip_value_prefix(after1))
+            } else {
+                None
+            };
+            let Some(value) = zone_value else {
+                return Ok(None);
+            };
+            let name = value.trim().trim_matches(|c| c == '\'' || c == '"');
+            if name.eq_ignore_ascii_case("default") {
+                tz::set_current_zone("UTC")?;
+            } else {
+                tz::set_current_zone(name)?;
+            }
+            return tag("SET");
+        }
+        if word.eq_ignore_ascii_case("reset") {
+            let (w, after) = first(rest);
+            if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
+                rest = after;
+            }
+            let (w1, after1) = first(rest);
+            let is_tz = w1.eq_ignore_ascii_case("timezone")
+                || (w1.eq_ignore_ascii_case("time")
+                    && first(after1).0.eq_ignore_ascii_case("zone"));
+            if !is_tz {
+                return Ok(None);
+            }
+            tz::set_current_zone("UTC")?;
+            return tag("RESET");
+        }
+        if word.eq_ignore_ascii_case("show") {
+            let (w1, after1) = first(rest);
+            let is_tz = w1.eq_ignore_ascii_case("timezone")
+                || (w1.eq_ignore_ascii_case("time")
+                    && first(after1).0.eq_ignore_ascii_case("zone"));
+            if !is_tz {
+                return Ok(None);
+            }
+            let rs = ResultSet::from_rows(
+                vec!["Time Zone".to_string()],
+                &[SqlType::Text],
+                vec![vec![Value::Text(tz::current_zone_name())]],
+            )?;
+            return Ok(Some(QueryResult::Rows(rs)));
+        }
+        Ok(None)
     }
 
     /// `SELECT pg_get_serial_sequence('table', 'column')` interception.

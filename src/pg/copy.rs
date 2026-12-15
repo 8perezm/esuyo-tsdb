@@ -1824,11 +1824,18 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             ]);
             const PG_EPOCH_US: i64 = 946_684_800_000_000;
-            let ns = us
-                .checked_add(PG_EPOCH_US)
-                .and_then(|v| v.checked_mul(1_000))
-                .filter(|v| *v != i64::MIN)
-                .ok_or_else(|| data_err("timestamp out of range in COPY binary"))?;
+            // Binary TIME is microseconds since midnight (no epoch
+            // shift); TIMESTAMPTZ shares the TIMESTAMP wire form.
+            let ns = if def.is_time() {
+                us.checked_mul(1_000)
+                    .filter(|v| *v != i64::MIN)
+                    .ok_or_else(|| data_err("time out of range in COPY binary"))?
+            } else {
+                us.checked_add(PG_EPOCH_US)
+                    .and_then(|v| v.checked_mul(1_000))
+                    .filter(|v| *v != i64::MIN)
+                    .ok_or_else(|| data_err("timestamp out of range in COPY binary"))?
+            };
             Ok(RawScalar::Timestamp(ns))
         }
         ColumnType::Symbol => {
@@ -2135,10 +2142,20 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
             // rather than a bogus 8-byte timestamp of zero.
             if let Value::Date(ns) = value {
                 out.extend_from_slice(&crate::sql::value::date_to_pg_days(*ns).to_be_bytes());
+            } else if def.is_time() {
+                // COPY binary TIME: microseconds since midnight.
+                let us = match value {
+                    Value::Time(ns) => ns.div_euclid(1_000),
+                    Value::Timestamp(ns) => ns.div_euclid(1_000),
+                    _ => 0,
+                };
+                out.extend_from_slice(&us.to_be_bytes());
             } else {
                 const PG_EPOCH_US: i64 = 946_684_800_000_000;
                 let us = match value {
-                    Value::Timestamp(ns) => ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US),
+                    Value::Timestamp(ns) | Value::TimestampTz(ns) => {
+                        ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US)
+                    }
                     _ => 0,
                 };
                 out.extend_from_slice(&us.to_be_bytes());
@@ -3881,9 +3898,11 @@ mod tests {
                                     crate::SqlType::Symbol
                                     | crate::SqlType::Text
                                     | crate::SqlType::Null => ColumnType::Symbol,
-                                    crate::SqlType::Timestamp | crate::SqlType::Date => {
-                                        ColumnType::Timestamp
-                                    }
+                                    crate::SqlType::Timestamp
+                                    | crate::SqlType::Date
+                                    | crate::SqlType::Time
+                                    | crate::SqlType::TimestampTz => ColumnType::Timestamp,
+                                    crate::SqlType::Interval => ColumnType::Symbol,
                                     crate::SqlType::Numeric(_) => ColumnType::Numeric,
                                     crate::SqlType::Uuid => ColumnType::Uuid,
                                 },
