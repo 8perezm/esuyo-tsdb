@@ -372,7 +372,7 @@ fn check_aggregates(engine: &Engine, rows: &[Row], label: &str) {
             .collect();
         let ws = weighted(&pairs).map(|(s, _)| s);
         expected.push(vec![
-            Some(format!("{}.000000", ts_text(bucket))),
+            Some(ts_text(bucket)),
             expected_cell(cont(px, p)),
             expected_cell(wavg(&pairs)),
             expected_cell(ws),
@@ -437,7 +437,7 @@ fn check_windows(engine: &Engine, rows: &[Row], label: &str) {
             }
             expected.push(vec![
                 Some(sym.to_string()),
-                Some(format!("{}.000000", ts_text(r.ts_sec))),
+                Some(ts_text(r.ts_sec)),
                 expected_cell((!w.is_empty()).then(|| w.iter().sum::<f64>() / w.len() as f64)),
                 expected_int(sum),
                 w.iter()
@@ -874,11 +874,7 @@ fn weighted_typed_kernels_differential() {
             let mut expected = Vec::new();
             for (day, g) in buckets {
                 let (avg, sum) = expect_weighted(&g, wi64_0, wf64_0);
-                expected.push(vec![
-                    Some(format!("{}.000000", wts(day * 86_400))),
-                    avg,
-                    sum,
-                ]);
+                expected.push(vec![Some(wts(day * 86_400)), avg, sum]);
             }
             close_rows(&got, &expected, &format!("{label}: SAMPLE BY"));
 

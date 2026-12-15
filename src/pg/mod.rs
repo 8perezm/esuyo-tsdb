@@ -1726,6 +1726,37 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
             // (invalid_text_representation), not a generic type error.
             "22P02"
         }
+        // PostgreSQL classifies malformed input literals by target
+        // type: datetime-family types (date/timestamp/time/interval)
+        // are 22007 (invalid_datetime_format); every other type is
+        // 22P02 (invalid_text_representation). Verified against a
+        // PostgreSQL 18 oracle. Out-of-range strings for integer
+        // types never reach here (they are `Overflow` -> 22003).
+        EngineError::TypeError(msg) if msg.starts_with("invalid input syntax for type ") => {
+            let ty = msg
+                .strip_prefix("invalid input syntax for type ")
+                .unwrap_or_default();
+            if ty.starts_with("date")
+                || ty.starts_with("timestamp")
+                || ty.starts_with("time")
+                || ty.starts_with("interval")
+            {
+                "22007"
+            } else {
+                "22P02"
+            }
+        }
+        // PostgreSQL: a well-formed datetime literal whose field
+        // values are impossible (month 13, hour 25, ...) is 22008
+        // (datetime_field_overflow), as is a value outside the
+        // representable timestamp range.
+        EngineError::TypeError(msg)
+            if msg.starts_with("date/time field value out of range")
+                || msg.starts_with("timestamp out of range")
+                || msg.starts_with("date out of range") =>
+        {
+            "22008"
+        }
         EngineError::TypeError(msg) => {
             if msg.contains("overflow") {
                 "22003"
@@ -1808,8 +1839,10 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Real => Type::FLOAT4,
         SqlType::Float => Type::FLOAT8,
         SqlType::Symbol => Type::VARCHAR,
-        // Same OID as result rows report for string columns.
-        SqlType::Text => Type::VARCHAR,
+        // Plain text results (string literals, `lower`/`upper`/
+        // `concat`/`to_char`/...) are PostgreSQL `text` (OID 25),
+        // unlike dictionary-encoded symbol columns (varchar).
+        SqlType::Text => Type::TEXT,
         SqlType::Timestamp => Type::TIMESTAMP,
         SqlType::Date => Type::DATE,
         SqlType::Time => TYPE_TIME,
@@ -1919,6 +1952,8 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 SqlType::Json => (Type::JSON, -1),
                 SqlType::Jsonb => (Type::JSONB, -1),
                 SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
+                // Plain text results are PG `text` (25), not varchar.
+                SqlType::Text => (Type::TEXT, -1),
                 _ => match col {
                     crate::ResultColumn::Bool(_) => (Type::BOOL, 1),
                     crate::ResultColumn::Short(_) => (Type::INT2, 2),
@@ -2065,17 +2100,19 @@ fn civil_from_days_pg(days: i64) -> (i64, u32, u32) {
     v
 }
 
-/// Append a timestamp in the text protocol form: 6 fractional digits
-/// by default (what PostgreSQL drivers accept), or 9 when the session
-/// opted into `SET esuyo_timestamp_precision = 9`. Same euclid split
-/// and civil conversion as `format_timestamp_ns_precision`, digits
-/// written directly. Binary results never call this function.
+/// Append a timestamp in the text protocol form, PostgreSQL-style:
+/// up to 6 fractional digits by default with trailing zeros trimmed
+/// (fraction omitted when zero), or up to 9 digits (trailing zeros
+/// still trimmed) when the session opted into
+/// `SET esuyo_timestamp_precision = 9`. Same euclid split and civil
+/// conversion as `format_timestamp_ns_precision`, digits written
+/// directly. Binary results never call this function.
 fn put_timestamp_text(buf: &mut BytesMut, ns: i64, digits: usize) {
     let days = ns.div_euclid(crate::sql::value::NS_PER_DAY);
     let rem = ns.rem_euclid(crate::sql::value::NS_PER_DAY);
     let (year, month, day) = civil_from_days_pg(days);
     let secs = rem / 1_000_000_000;
-    let sub_us = (rem % 1_000_000_000) / 1_000;
+    let sub_ns = rem % 1_000_000_000;
     put_year(buf, year);
     buf.put_u8(b'-');
     put_padded_u64(buf, u64::from(month), 2);
@@ -2087,10 +2124,22 @@ fn put_timestamp_text(buf: &mut BytesMut, ns: i64, digits: usize) {
     put_padded_u64(buf, ((secs % 3600) / 60) as u64, 2);
     buf.put_u8(b':');
     put_padded_u64(buf, (secs % 60) as u64, 2);
-    buf.put_u8(b'.');
-    put_padded_u64(buf, sub_us as u64, 6);
-    if digits > 6 {
-        put_padded_u64(buf, ns.rem_euclid(1_000) as u64, 3);
+    if digits > 0 {
+        let take = digits.min(9);
+        let mut frac = [b'0'; 9];
+        let mut v = sub_ns as u64;
+        for i in (0..9).rev() {
+            frac[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        let mut end = take;
+        while end > 0 && frac[end - 1] == b'0' {
+            end -= 1;
+        }
+        if end > 0 {
+            buf.put_u8(b'.');
+            buf.put_slice(&frac[..end]);
+        }
     }
 }
 
@@ -2106,6 +2155,9 @@ fn put_f64_text(buf: &mut BytesMut, v: f64) {
         buf.put_slice(if v > 0.0 { b"Infinity" } else { b"-Infinity" });
     } else if v.is_nan() {
         buf.put_slice(b"NaN");
+    } else if v == 0.0 {
+        // PG renders negative zero as `0`, matching `format_float`.
+        buf.put_u8(b'0');
     } else {
         use std::fmt::Write as _;
         let _ = write!(BytesMutWriter(buf), "{v}");
@@ -3691,7 +3743,8 @@ fn fields_from_select_plan(
                 SqlType::Real => (Type::FLOAT4, 4),
                 SqlType::Float => (Type::FLOAT8, 8),
                 SqlType::Numeric(_) => (Type::NUMERIC, -1),
-                SqlType::Symbol | SqlType::Text | SqlType::Null => (Type::VARCHAR, -1),
+                SqlType::Symbol | SqlType::Null => (Type::VARCHAR, -1),
+                SqlType::Text => (Type::TEXT, -1),
                 SqlType::Timestamp => (Type::TIMESTAMP, 8),
                 SqlType::Date => (Type::DATE, 4),
                 SqlType::Time => (TYPE_TIME, 8),
@@ -8559,6 +8612,40 @@ mod tests {
             "42804",
             "other type errors keep the datatype_mismatch code"
         );
+        // Literal-cast classification (PostgreSQL oracle-verified):
+        // malformed input is 22P02 except for the datetime family
+        // (22007); impossible datetime fields are 22008.
+        for (msg, want) in [
+            ("invalid input syntax for type integer: \"abc\"", "22P02"),
+            ("invalid input syntax for type bigint: \"abc\"", "22P02"),
+            ("invalid input syntax for type numeric: \"abc\"", "22P02"),
+            ("invalid input syntax for type boolean: \"abc\"", "22P02"),
+            (
+                "invalid input syntax for type double precision: \"abc\"",
+                "22P02",
+            ),
+            ("invalid input syntax for type date: \"abc\"", "22007"),
+            ("invalid input syntax for type timestamp: \"abc\"", "22007"),
+            ("invalid input syntax for type time: \"abc\"", "22007"),
+            (
+                "date/time field value out of range: \"2024-13-01\"",
+                "22008",
+            ),
+            ("timestamp out of range", "22008"),
+        ] {
+            assert_eq!(
+                code_of(&EngineError::TypeError(msg.to_string())),
+                want,
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            code_of(&EngineError::Overflow(
+                "value \"3000000000\" is out of range for type integer".to_string()
+            )),
+            "22003"
+        );
+        assert_eq!(code_of(&EngineError::DivisionByZero), "22012");
         assert_eq!(
             code_of(&EngineError::Io(std::io::Error::from(
                 std::io::ErrorKind::StorageFull
@@ -8837,12 +8924,13 @@ mod tests {
         assert_eq!(fields[0].datatype().oid(), 1700, "decimal literal oid");
         assert_eq!(*fields[0].datatype(), Type::NUMERIC);
         assert_eq!(fields[0].type_modifier(), -1, "unconstrained typmod");
-        // An integer literal still reports bigint (INT8).
+        // An integer literal reports int4 (PG types in-range integer
+        // literals as `integer`).
         let rs = match engine.execute("SELECT 42").expect("select literal") {
             crate::QueryResult::Rows(rs) => rs,
             other => panic!("{other:?}"),
         };
-        assert_eq!(fields_from_result_set(&rs, None)[0].datatype().oid(), 20);
+        assert_eq!(fields_from_result_set(&rs, None)[0].datatype().oid(), 23);
     }
 
     /// Client whose Sink fails every send with a marked io error
@@ -9478,7 +9566,7 @@ mod tests {
                     Some("héllo wörld".to_string()),
                     Some("x".repeat(10_000)),
                     Some("0".to_string()),
-                    Some("2026-01-01 00:00:00.000000".to_string()),
+                    Some("2026-01-01 00:00:00".to_string()),
                 ]),
             ),
             (

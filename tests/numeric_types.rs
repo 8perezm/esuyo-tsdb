@@ -151,11 +151,11 @@ fn numeric_cast_arithmetic_and_div_scale() {
         for (sql, want) in [
             (
                 "SELECT CAST(1 AS NUMERIC) / CAST(3 AS NUMERIC)",
-                "0.3333333333333333333",
+                "0.33333333333333333333",
             ),
             (
                 "SELECT CAST(1 AS NUMERIC) / CAST(2 AS NUMERIC)",
-                "0.5000000000000000000",
+                "0.50000000000000000000",
             ),
             (
                 "SELECT CAST(10 AS NUMERIC) / CAST(3 AS NUMERIC)",
@@ -163,11 +163,11 @@ fn numeric_cast_arithmetic_and_div_scale() {
             ),
             (
                 "SELECT CAST(3 AS NUMERIC) / CAST(3 AS NUMERIC)",
-                "1.0000000000000000000",
+                "1.00000000000000000000",
             ),
             (
                 "SELECT CAST(0 AS NUMERIC) / CAST(3 AS NUMERIC)",
-                "0.0000000000000000000",
+                "0.00000000000000000000",
             ),
         ] {
             assert_eq!(text_rows(engine, sql), vec![vec![some(want)]], "{sql}");

@@ -131,7 +131,9 @@ class Cluster:
     def wait_pg(self, port, name, proc=None):
         # Fail fast if the process died (e.g. refused to open its data
         # dir) instead of polling a dead port for minutes.
-        for _ in range(150):
+        # 600 polls (~2 min): a restarted node recovers its log while the
+        # shared test host may be running other builds.
+        for _ in range(600):
             if proc is not None and proc.poll() is not None:
                 tail = ""
                 try:
@@ -358,6 +360,9 @@ def main():
                     c.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
                 break
             except Exception as e:
+                if "already exists" in str(e):
+                    # An earlier attempt timed out client-side but was applied.
+                    break
                 print(f"  create retry ({e})")
                 time.sleep(0.5)
         else:
