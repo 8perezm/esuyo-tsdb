@@ -8,6 +8,12 @@ use esuyo_tsdb::pg::{AuthMode, PgConfig};
 use esuyo_tsdb::Engine;
 use tokio_postgres::{Client, Config, NoTls};
 
+// `SessionRegistry` is process-wide and synthetic backend pids come from
+// a per-server counter, so concurrent tests in this binary can replace
+// each other's registrations and inflate/collapse the backend counts they
+// assert. Serialize the tests that start a pgwire server here.
+static ACTIVITY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn connect(port: u16, app: &str) -> Client {
     let mut cfg = Config::new();
     cfg.host("127.0.0.1")
@@ -48,6 +54,7 @@ async fn text_rows(client: &Client, sql: &str) -> Vec<Vec<Option<String>>> {
 
 #[tokio::test]
 async fn activity_lists_real_sessions_and_backends_can_be_terminated() {
+    let _g = ACTIVITY_LOCK.lock().await;
     let engine = Arc::new(Engine::in_memory());
     engine
         .execute("CREATE TABLE t (ts TIMESTAMP, v LONG)")
@@ -153,6 +160,7 @@ async fn activity_lists_real_sessions_and_backends_can_be_terminated() {
 
 #[tokio::test]
 async fn extended_describe_reports_pg_stat_activity_column_types() {
+    let _g = ACTIVITY_LOCK.lock().await;
     let engine = Arc::new(Engine::in_memory());
     let cfg = PgConfig {
         listen: "127.0.0.1:0".parse().expect("listen"),
@@ -180,6 +188,7 @@ async fn extended_describe_reports_pg_stat_activity_column_types() {
 
 #[tokio::test]
 async fn multiline_query_text_does_not_break_catalog_refresh() {
+    let _g = ACTIVITY_LOCK.lock().await;
     // psql's `\l` is a multi-line query against a catalog view. The
     // session's query text is now exposed in pg_stat_activity, whose text
     // columns are dictionary symbols. Interning a newline used to fail

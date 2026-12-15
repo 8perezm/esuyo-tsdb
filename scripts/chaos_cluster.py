@@ -313,7 +313,10 @@ def files_digest(base):
             continue
         rel = p.relative_to(base).as_posix()
         top = rel.split("/")[0]
-        if top == "wal" or rel.startswith(".") or rel.endswith((".attrs", ".gidx", ".closed")) or "/." in rel:
+        # `snapshot.manifest` is bootstrap bookkeeping: a node that catches up by
+        # snapshot install (instead of log replay) has one, its peers may not.
+        # The sibling chaos scripts (combo_chaos, raft_chaos) ignore it too.
+        if top == "wal" or rel == "snapshot.manifest" or rel.startswith(".") or rel.endswith((".attrs", ".gidx", ".closed")) or "/." in rel:
             continue
         out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
     return out
