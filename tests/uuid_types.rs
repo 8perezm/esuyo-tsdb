@@ -362,6 +362,7 @@ fn wal_uuid_roundtrip_replica_apply_and_protocol_version() {
                 ColumnDef::new("id", ColumnType::Uuid).expect("id"),
             ],
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     replica.apply_log_record(&create).expect("create");

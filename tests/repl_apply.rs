@@ -138,6 +138,7 @@ fn positional_apply_overlap_gap_and_idempotency() {
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     engine.apply_log_record(&create).expect("create");
@@ -187,6 +188,7 @@ fn promote_truncated_tail_record_does_not_apply_as_ghost() {
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     let wal = state.wal().expect("wal");
@@ -372,6 +374,7 @@ fn torn_seal_publish_replay_heals_layout_without_new_generation() {
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: Some("sym".to_string()),
+            primary_key: Vec::new(),
         },
     );
     engine.apply_log_record(&create).expect("create clustered");
@@ -544,6 +547,7 @@ fn seal_publishes_previous_generation_when_gen_number_is_epoch_plus_one() {
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: Some("sym".to_string()),
+            primary_key: Vec::new(),
         },
     );
     engine.apply_log_record(&create).expect("create clustered");
@@ -894,6 +898,7 @@ fn torn_create_replay_recreates_missing_epoch_column_files() {
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     {
@@ -932,6 +937,7 @@ fn create_table_reapply_same_schema_noop_mismatch_replaces() {
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     engine.apply_log_record(&create).expect("create");
@@ -954,6 +960,7 @@ fn create_table_reapply_same_schema_noop_mismatch_replaces() {
             name: "trades".to_string(),
             schema: schema_b.clone(),
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     engine
@@ -986,6 +993,7 @@ fn create_table_reapply_same_schema_noop_mismatch_replaces() {
             name: "trades".to_string(),
             schema: schema_b,
             cluster_by: Some("sym".to_string()),
+            primary_key: Vec::new(),
         },
     );
     engine
@@ -1070,6 +1078,7 @@ fn batch_record_applies_atomically_and_idempotently() {
                 name: "trades".to_string(),
                 schema: trades_schema(),
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("create");
@@ -1352,6 +1361,7 @@ fn tx_engine(
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     engine.apply_log_record(&create).expect("create");
@@ -1751,6 +1761,7 @@ fn tx_seal_deferred_while_inplace_open_then_drained_on_abort() {
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: Some("sym".to_string()),
+            primary_key: Vec::new(),
         },
     );
     engine.apply_log_record(&create).expect("create clustered");
@@ -1965,6 +1976,7 @@ fn tx_replica_restart_keeps_open_tx() {
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     {
@@ -2338,6 +2350,7 @@ fn tx_mem_table_commit_and_abort() {
                 name: "trades".to_string(),
                 schema: trades_schema(),
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("create");
@@ -3037,6 +3050,7 @@ fn batch_contiguous_same_partition_appends_apply_as_one_run() {
                 name: "trades".to_string(),
                 schema: trades_schema(),
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("create");
@@ -3098,6 +3112,7 @@ fn batch_non_contiguous_or_mismatched_appends_fall_back_and_error() {
                 name: "trades".to_string(),
                 schema: trades_schema(),
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("create");
@@ -3160,6 +3175,7 @@ fn tx_engine_in(dir: &tempfile::TempDir, node: &str) -> (Arc<Engine>, Arc<ReplSt
             name: "trades".to_string(),
             schema: trades_schema(),
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     engine.apply_log_record(&create).expect("create");
@@ -3214,6 +3230,7 @@ fn grouped_batch_numbers_symbols_like_single_appends() {
             name: "quotes".to_string(),
             schema: schema.clone(),
             cluster_by: None,
+            primary_key: Vec::new(),
         };
         for (seq, kind) in std::iter::once(create).chain(records).enumerate() {
             engine

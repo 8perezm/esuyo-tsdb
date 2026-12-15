@@ -117,9 +117,12 @@ Column types are `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
 `SMALLSERIAL`/`SERIAL`/`BIGSERIAL` add a generated sequence. Widths,
 aliases, aggregate result types, and the Raft-mode refusal of serial
 are in [Integer, numeric and serial types](#integer-numeric-and-serial-types).
-Column decorations such as `PRIMARY KEY`, `NOT NULL` or `DEFAULT` in
+`PRIMARY KEY` column/table decorations in `CREATE TABLE` are
+supported — see [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
+Other column options such as `NOT NULL` or `DEFAULT` in
 `CREATE TABLE` are not supported (a serial column is implicitly
-`NOT NULL` through its sequence default).
+`NOT NULL` through its sequence default; use
+`ALTER TABLE ... SET DEFAULT` for defaults).
 
 The first `TIMESTAMP` column is the table's *designated* time column:
 each row is routed to the daily partition named by its UTC date, and
@@ -187,18 +190,31 @@ SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
 (2 rows)
 ```
 
-Statements autocommit: there are no real transactions. `BEGIN` /
-`COMMIT` / `ROLLBACK` are accepted and the transaction-status byte is
-tracked, but a write is visible immediately and `ROLLBACK` does not
-undo it (it raises a WARNING notice if the transaction wrote).
-`SAVEPOINT name` / `RELEASE SAVEPOINT name` /
-`ROLLBACK TO [SAVEPOINT] name` are likewise accepted but are no-ops:
-they record nothing and undo nothing (like `ROLLBACK` here), so any
-write applied since the savepoint stays applied. Only the aborted
-state behaves like PostgreSQL: after an error inside a transaction,
-statements are rejected with `25P02` until `ROLLBACK` (or
-`ROLLBACK TO SAVEPOINT`, which clears the aborted state like
-PostgreSQL without undoing writes). See
+Outside an explicit block, statements autocommit. Inside
+`BEGIN` … `COMMIT`, `INSERT` and `COPY FROM` are **staged**: other
+sessions cannot see the rows until `COMMIT`, at which point they
+appear all at once (across day partitions, across several tables in
+one block, replicas and Raft); `ROLLBACK`, a dropped connection, or
+a crash before `COMMIT` discards them. Your own session *can* read
+its staged rows back — selects, aggregates and joins see committed
+plus staged data — while other sessions see nothing until `COMMIT`.
+`COMMIT` of a failed block discards everything staged and answers
+with the `ROLLBACK` tag, exactly like PostgreSQL. `SAVEPOINT` /
+`ROLLBACK TO` / `RELEASE` undo to the savepoint correctly (unknown
+names are error `3B001`), and after an error the block is in the
+PostgreSQL failed state — statements are rejected with `25P02`
+until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`. `INSERT … SELECT`
+stages transactionally like a plain `INSERT`. `UPDATE`, `DELETE`
+and DDL cannot stage, so inside a block they run immediately (after
+publishing any staged rows first, preserving statement order) with
+a `WARNING` that they are not covered by the transaction; a later
+`ROLLBACK` repeats a warning listing exactly what remains applied.
+The one refused shape is `COPY … TO` / `SUBSCRIBE` by the owning
+session while rows are staged (`0A000`) — commit first. Staged data
+is bounded by the query memory limit (`53200` when exceeded,
+nothing staged). Full semantics, including what autocommit-off
+drivers experience, are in
+[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md). See also
 [Limits](#limits-and-differences-from-postgresql).
 
 On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
@@ -309,6 +325,50 @@ SELECT extract(dow FROM '2026-12-11'::TIMESTAMP),   -- 5 (Friday)
 
 Time zones (`AT TIME ZONE`) and `TIME`/`INTERVAL` column types are not
 part of this branch; all timestamps remain UTC.
+
+### Timestamp precision and client-introspection helpers
+
+Timestamps are stored as 64-bit nanoseconds in the engine, so all nine
+fractional digits survive `INSERT`, typed parameters and `COPY FROM`.
+Text output defaults to PostgreSQL's six fractional digits. To see all
+nine, enable the per-session setting `esuyo_timestamp_precision`:
+
+```sql
+SHOW esuyo_timestamp_precision;            -- 6
+SET esuyo_timestamp_precision = 9;
+SELECT ts FROM ticks;                      -- 2026-12-11 10:00:00.123456789
+COPY ticks TO STDOUT WITH (FORMAT csv);    -- 2026-12-11 10:00:00.123456789,...
+RESET esuyo_timestamp_precision;           -- back to 6
+```
+
+The setting applies to text query results and to text/CSV `COPY TO`.
+`SELECT ts::text` uses PostgreSQL's standard six-digit text cast and does
+**not** follow the setting. Binary results and binary `COPY` are fixed at
+microseconds by the wire protocol, so the extra digits cannot be carried
+there. Values are never truncated on storage or at ingest — only in these
+output paths when the setting is left at its default.
+
+The following PostgreSQL client helpers are available (on disk and
+`:memory:`, and over both the simple and extended protocols):
+
+- `chr(n)` (`varchar`), `ascii(text)` (`integer`) and `pg_typeof(x)`
+  (`varchar`), which reports the SQL type name of its argument (for
+  example `bigint` for an integer literal).
+- `pg_is_in_recovery()` (`boolean`) — whether the server started as a
+  replica; `false` for standalone/leader.
+- `txid_current()` and `pg_current_xact_id()` (`bigint`) — monotonic,
+  process-local ids useful only for ordering/inequality, not a durable
+  cluster-wide transaction id.
+- `pg_postmaster_start_time()` (`timestamp`, UTC) — the server process
+  start time.
+
+The `information_schema.table_constraints`, `key_column_usage`,
+`constraint_column_usage`, `referential_constraints` and `views`
+relations, and `pg_stat_activity`, are queryable with their canonical
+columns and types but always return **no rows**: this branch does not
+persist constraint or view definitions, so nothing is invented. They
+exist so client tools (SQLAlchemy reflection, JDBC metadata, `psql`
+describe) get a valid result instead of `UndefinedTable`.
 
 ## Integer, numeric and serial types
 
@@ -540,13 +600,169 @@ SELECT * FROM schema_demo2 LIMIT 1;
 []
 ```
 
+## Keyed tables: PRIMARY KEY, ON CONFLICT, TRUNCATE, CTAS, UPDATE … FROM, DELETE … USING, views
+
+A table may declare a `PRIMARY KEY` (column-level or one
+table-level constraint), giving it PostgreSQL uniqueness semantics:
+
+```sql
+CREATE TABLE accounts (id LONG PRIMARY KEY, bal NUMERIC(19,2));
+CREATE TABLE legs (a LONG, b LONG, amt LONG, PRIMARY KEY (a, b));
+```
+
+Key columns may be `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
+`SYMBOL`/`VARCHAR`/`TEXT`, `TIMESTAMP`, `NUMERIC` or `UUID`
+(`REAL`/`DOUBLE` keys are refused with `0A000`: their on-disk NULL
+sentinel is NaN, which cannot take part in a NOT NULL key). The
+constraint is named `{table}_pkey`, as in PostgreSQL.
+
+**Enforcement.** Duplicate keys fail the whole statement with
+`23505` (`duplicate key value violates unique constraint
+"{table}_pkey"`), including duplicates inside one multi-row
+`INSERT`. A `NULL` in any key column fails with `23502`. Keys are
+checked across *all* daily partitions. Tables without a key are
+unaffected and pay nothing for the check.
+
+Each keyed table maintains an in-memory index of its live keys, so
+a keyed `INSERT`/`ON CONFLICT` costs O(batch) — flat no matter how
+large the table grows (rebuilding the index from live rows happens
+at open, snapshot install, and after row-removing commits;
+`UPDATE` never changes keys). The index is memory-bounded (at most
+4,000,000 keys and 256 MiB of encoded key bytes per table): an
+`INSERT` that would exceed the bound fails cleanly with `53400`
+before anything is logged, and a table whose index cannot be rebuilt
+within the bound at open falls back to exact scan enforcement
+(correct, just slower) rather than failing to open.
+
+```sql
+INSERT INTO accounts VALUES (1, 100.00);
+INSERT INTO accounts VALUES (1, 50.00);
+-- ERROR: duplicate key value violates unique constraint "accounts_pkey" (23505)
+```
+
+**Upsert.** `INSERT … ON CONFLICT` infers the PRIMARY KEY (a column
+list naming exactly the key columns, `ON CONSTRAINT {table}_pkey`,
+or no target for `DO NOTHING`). A target that does not match the
+key is `42P10`; `DO UPDATE` without a target is refused.
+
+```sql
+INSERT INTO accounts VALUES (1, 25.00)
+  ON CONFLICT (id) DO UPDATE SET bal = accounts.bal + EXCLUDED.bal
+  RETURNING id, bal;
+```
+
+Unqualified column references in `DO UPDATE` mean the existing
+(target) row, as in PostgreSQL; `EXCLUDED.col` is the proposed row.
+`DO UPDATE … WHERE` is evaluated per conflicting row. `RETURNING`
+reports inserted and updated rows merged in input order;
+`rows_affected` counts inserted + updated rows (a `DO UPDATE`
+whose `WHERE` is false counts neither). Within one batch,
+`DO NOTHING` keeps the first occurrence and skips later duplicates;
+`DO UPDATE` meeting the same key twice in one batch errors
+(`23505` shape; PostgreSQL words this "cannot affect row a second
+time"). An optional insert alias (`INSERT INTO t AS x …`, or the
+bare form `INSERT INTO t x …`) qualifies target references in the
+`DO UPDATE` clause, its `WHERE`, and `RETURNING`.
+
+**Key immutability.** `UPDATE` (and `DO UPDATE`) cannot assign a
+PRIMARY KEY column — delete and re-insert instead. Assigning the
+designated timestamp column is refused as before. `ALTER TABLE`
+cannot `DROP`, `RENAME` or retype a key column (`2BP01`);
+`ADD COLUMN`, `SET DEFAULT` and `REORDER COLUMNS` are fine.
+`COPY` into a keyed table is refused (`0A000`): COPY lands through
+a path that bypasses key enforcement, so use
+`INSERT … ON CONFLICT` for bulk upserts.
+
+**Persistence and replication.** On disk the key is stored as
+stable column ids in `<root>/{table}.primarykey` (next to
+`.cluster`), rewritten atomically at CREATE and removed by DROP;
+`RENAME TABLE` renames it along. In the WAL, `CreateTable` records
+for keyed tables carry the key ids in a trailing block that is
+written *only* when a key exists — unkeyed `CREATE` payloads are
+byte-identical to older builds. **Older binaries meeting a keyed
+`CreateTable` record fail the whole record decode (trailing
+bytes) and fence the node with `CorruptLog` — never a silent
+ignore.** Upgrade every node before creating keyed tables on a
+replicated cluster; a fenced node must be rebuilt/rejoined on the
+new binary. The same applies to view records (kinds 27/28 below).
+
+*Atomic upserts:* on replicated nodes (manual WAL and Raft) an
+upsert that updates is buffered and flushed as ONE `Batch`
+frame/entry — the `UpdateCommit`(s) and `Append`(s) commit or abort
+together on the leader, after restart replay, and on every
+follower. There is no crash window between the updates and the
+inserts. Backups are plain tree copies (`.primarykey` travels
+with the tree and lock state is excluded), so a backup-restored
+keyed table reopens keyed with its index rebuilt from the
+restored live rows.
+
+**TRUNCATE** empties one or more tables
+(`TRUNCATE [TABLE] [IF EXISTS] t1[, t2 …] [RESTART IDENTITY]`;
+the trailing placement `… [RESTART IDENTITY] [IF EXISTS]` is
+also accepted).
+On disk the rows are tombstoned (physical space returns at
+`VACUUM`), exactly as a whole-table `DELETE`. `RESTART IDENTITY`
+resets owned serial sequences to 1; on replicated nodes the reset
+is queued as a sequence op and becomes visible to followers with
+the leader's next logged write. `CONTINUE IDENTITY`, `CASCADE`
+and `RESTRICT` are accepted and ignored (there are no foreign
+keys); `TRUNCATE … PARTITION` and `ON CLUSTER` are refused.
+
+**CREATE TABLE AS** derives the schema from the query's output
+names/types (`CREATE TABLE t AS SELECT …`, optionally with an
+explicit renames list `CREATE TABLE t (a, b) AS SELECT …`;
+`IF NOT EXISTS` / `OR REPLACE` work as for `CREATE TABLE`).
+Text outputs are stored as dictionary text (`SYMBOL`). Duplicate
+or invalid output column names fail schema validation. Rows are
+loaded into a staging table (`__ctas_<pid>_<n>`) and published by
+renaming it into place — the rename is the commit point, so a
+crash before it leaves the final name untouched (an `OR REPLACE`
+target keeps its old contents) and the staging orphan is removed
+at next open; on replicated nodes the publish (drop of the
+replaced name + rename) rides one atomic `Batch` frame/entry.
+One residual window: on a *standalone* node with `OR REPLACE`, a
+crash exactly between dropping the old table and the rename
+loses the old table (the new one never appears) rather than
+publishing a partial one. Do not create user tables named with
+the reserved `__ctas_` prefix — discovery deletes them as
+staging orphans.
+
+**UPDATE … FROM** and **DELETE … USING** take exactly one plain
+source table (no joins, subqueries or views as the source);
+`SET`/`WHERE` may reference both tables, `RETURNING` sees the
+target row only. `UPDATE … FROM` errors when more than one source
+row matches a target row (as in PostgreSQL); `DELETE … USING`
+deletes on the first match. Target rows are matched back by
+PRIMARY KEY equality on keyed tables, or by null-safe full-row
+equality on unkeyed tables — so on an unkeyed table whose rows can
+be fully identical, one statement may touch every identical twin
+(PostgreSQL distinguishes them by `ctid`; this engine cannot).
+
+**Views.** `CREATE [OR REPLACE] VIEW name AS <query>` stores the
+defining query (validated at CREATE) and expands it at plan time
+wherever the view appears in `FROM`/joins; views over views work
+(depth-capped at 16). Definitions persist in
+`<root>/.views/{name}.sql`, travel with snapshots, and replicate
+as WAL kinds 27/28 — **older binaries refuse them as
+`CorruptLog`**, same upgrade rule as keyed tables. Views are
+read-only (`INSERT`/`UPDATE`/`DELETE` naming a view fails),
+explicit view column lists and materialized views are refused,
+and there is no dependency protection: dropping a table under a
+view leaves the view defined but its queries failing until the
+table exists again. `DROP VIEW [IF EXISTS] name[, …]` removes
+definitions.
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over
 psql, psycopg, JDBC, or any client that speaks `COPY FROM STDIN` /
 `TO STDOUT` (the gateway forwards it too; see
 [Gateway](#the-gateway)). Server-side file paths
-(`COPY t FROM '/path/file'`) are not supported.
+(`COPY t FROM '/path/file'`) are also supported when the operator opts in
+with `--copy-dir`; see [Server-side COPY files](#server-side-copy-files).
+`COPY` into a table with a `PRIMARY KEY` is refused (`0A000`) — see
+[Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views);
+use `INSERT … ON CONFLICT` there.
 
 With psql, `\copy` is the client-side form (it streams the file over
 `COPY FROM STDIN`):
@@ -590,8 +806,18 @@ with cur.copy("COPY cp FROM STDIN WITH (FORMAT csv)") as copy:
 ```
 
 ```text
-42804: type error: invalid double literal: "not-a-number"
+42804: line 2: column "px": type error: invalid double literal: "not-a-number"
 ```
+
+A data error names the 1-based input line (or binary row) and, where it
+can be determined, the offending column — so a single bad row in a large
+file can be found directly. If the `COPY` carries a `HEADER`, that line
+is counted too.
+
+Each CSV option is independent: setting one does not reset the others to
+their PostgreSQL defaults. For example `WITH (FORMAT csv, NULL 'x')`
+still uses the comma delimiter and the double-quote quote character, and
+`WITH (FORMAT csv, DELIMITER '|')` still uses the default `NULL` marker.
 
 ```sql
 SELECT COUNT(*) FROM cp;
@@ -603,6 +829,93 @@ SELECT COUNT(*) FROM cp;
 
 A zero-row `COPY ... TO STDOUT` still emits the CSV header or binary
 signature/trailer framing (as PostgreSQL does) and reports `COPY 0`.
+
+### Server-side COPY files
+
+By default `COPY FROM '<path>'` and `COPY TO '<path>'` are refused with
+`42501` and a message explaining how to enable them. An operator can
+enable them (Linux only) by starting the server with a dedicated
+directory:
+
+```sh
+esuyo-server --data-dir /var/lib/esuyo --copy-dir /var/lib/esuyo/import \
+  --copy-file-max-bytes 1073741824
+```
+
+There is no config file in this version; every server setting is a
+command-line flag, so `--copy-dir` follows the same pattern as
+`--copy-chunk-rows` / `--data-dir`. The directory must already exist,
+must not be the data directory, must not be inside it, and must not
+contain it — this is checked at startup. `:memory:` engines have no data
+directory to conflict with.
+
+With the flag set:
+
+```sql
+COPY trades FROM '/var/lib/esuyo/import/ticks.csv'
+  WITH (FORMAT csv, HEADER match);          -- COPY 3
+COPY trades FROM 'export/ticks.csv';        -- relative to --copy-dir
+COPY (SELECT * FROM trades WHERE sym = 'A')
+  TO '/var/lib/esuyo/import/out.csv' WITH (FORMAT csv, HEADER);
+COPY trades TO 'out.bin' WITH (FORMAT binary);
+```
+
+The path may be absolute or relative; either way it must resolve inside
+`--copy-dir`. All the `COPY` format options work exactly as for STDIN /
+STDOUT (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
+`ENCODING`). `COPY TO` adds one new option, `OVERWRITE`: without it an
+existing target is refused (`42501`); with `WITH (OVERWRITE)` the file is
+replaced atomically. `SUBSCRIBE` remains STDOUT-only.
+
+Security properties (all enforced at open time, not by a separate check):
+
+* paths are resolved one component at a time with `openat(O_NOFOLLOW)`;
+  symlinks are never followed (a final-component symlink is refused, and
+  `WITH (OVERWRITE)` replaces the link itself rather than its target),
+  and `..` that escapes the copy dir is refused;
+* only regular files are accepted — FIFOs, device files (`/dev/*`),
+  `/proc/*`, directories and sockets are refused;
+* `COPY FROM` also refuses a file with more than one hard link: confinement
+  is by pathname, so a hardlink in the copy dir could otherwise expose a
+  file whose content lives outside it. Keep the copy dir on a filesystem
+  the operator controls, and do not share it with untrusted writers;
+* NUL bytes, control characters, non-UTF-8 names and paths over 4096
+  bytes (or components over 255) are refused;
+* a file larger than `--copy-file-max-bytes` (default 1 GiB) is refused
+  from `fstat` on the opened descriptor, and growth during the load also
+  fails the statement;
+* `COPY TO` writes mode-0600 data to a temporary file in the same
+  directory named `.esuyo-copy-<pid>-<counter>-<nanos>-<attempt:03x>`
+  (decimal numbers, then three lowercase hex digits), fsyncs it, then
+  publishes it with an atomic `renameat2(RENAME_NOREPLACE)` (or
+  `renameat` with `OVERWRITE`). A process killed mid-copy can leave that
+  temp file behind; at startup the server removes only entries matching
+  that exact name pattern and only if they are regular files — symlinks
+  are never followed and nothing else in the copy dir is touched. Do not
+  share one copy dir between two servers;
+* the same cancellation and all-or-nothing transaction semantics as
+  `COPY FROM STDIN` apply; statement privileges are unchanged (the
+  server currently has a single authenticated user, treated as
+  superuser; writes are additionally gated by leader/standalone role);
+* `COPY FROM` is refused inside an explicit transaction block, and `COPY TO`
+  is refused with `0A000` while the session has staged rows (commit first)
+  — neither form silently reads or omits uncommitted writes;
+* in replicated modes only the leader reads/writes the file — followers
+  refuse `COPY TO` with `25006` before touching any file, and apply
+  replicated rows without opening local files. The gateway treats these
+  statements as ordinary leader-bound writes and passes them through; the
+  client sends no CopyData and receives no CopyOutResponse.
+
+Operator note: the server has one authenticated user, so any client that
+can connect can use the copy dir. With `--auth trust` (loopback only) any
+local process can connect without a password; avoid a world-writable copy
+dir, and avoid `--copy-dir /` on `:memory:` engines, which would expose any
+regular file the server OS user can read (bounded by the size limit).
+
+Files are streamed with large buffered reads/writes, so memory stays
+bounded and there are no per-row syscalls. INSERT performance is
+unchanged. `\copy` remains the client-side alternative and needs no
+server flag.
 
 Python COPY examples are in [Connecting with Python](#connecting-with-python-psycopg-3).
 
@@ -1145,6 +1458,20 @@ states merge in deterministic task order, so results are byte-identical
 at any rayon thread count. Ordered-set percentiles likewise use
 introselect on large groups instead of a full sort.
 
+**Floating-point sums depend on evaluation order.** IEEE-754 addition is
+not associative, so the low bits of a `double`/`real` `sum`/`avg` (and of
+`sum(x*y)`, VWAP and the financial aggregates above) can change with the
+order in which rows are accumulated — physical row order, partition seal
+state, where chunk boundaries fall, or whether a parallel/parted plan is
+used. The daily-bars/VWAP fast kernels use compensated (Neumaier)
+summation, so their result is the correctly-rounded-or-near sum — within
+one ULP of the exact arithmetic sum — and is stable across runs, rayon
+thread counts, seal state and restarts. Other float paths accumulate in
+a deterministic task order. PostgreSQL behaves the same way: `sum` and
+`avg` can differ in the last bit between serial and parallel plans, so
+the low bits of a float aggregate are not a stable value to rely on. Use
+`NUMERIC` when an order-independent, exact decimal sum is required.
+
 ### Covariance and correlation
 
 `covar_samp(x, y)`, `covar_pop(x, y)` and `corr(x, y)` compute the sample
@@ -1202,7 +1529,7 @@ rolling value is needed. `DISTINCT` is refused for all of them.
 | `twap(ts, px)` | `double` / `numeric` | time-weighted average price (convention below) |
 | `regr_slope(Y,X)`, `regr_intercept(Y,X)` | `double` | regression slope / intercept |
 | `regr_count`, `regr_avgx`, `regr_avgy`, `regr_sxx`, `regr_syy`, `regr_sxy`, `regr_r2` | `bigint` / `double` | the other regression statistics from the same `(Y,X)` pairs |
-| `skewness(x)`, `kurtosis(x)` | `double` | population skewness `m3/m2^1.5`, excess kurtosis `m4/m2^2 - 3` |
+| `skewness(x)`, `kurtosis(x)` | `double` | bias-corrected **sample** skewness and sample excess kurtosis (PostgreSQL/pandas/Excel convention) |
 
 Aliases: `every` = `bool_and`; `prd` = `product`; `arg_max` = `max_by`;
 `arg_min` = `min_by`; `weighted_avg(weight, value)` = `wavg(weight, value)`
@@ -1245,10 +1572,21 @@ intercept; `regr_r2` returns NULL when X is constant and 1 when only Y is
 constant, as in PostgreSQL. Accumulation is relative to the first sample
 and rebased on merge, preserving precision for values with a large offset.
 
-`skewness` and `kurtosis` use population central moments with the same
-denominator `n` for every order: `skewness = m3 / m2^(3/2)` (NULL for fewer
-than 3 values), `kurtosis = m4 / m2^2 - 3` (excess kurtosis, NULL for fewer
-than 4 values). Both return NULL when the variance is zero.
+`skewness` and `kurtosis` use the bias-corrected **sample** estimators that
+PostgreSQL, pandas and Excel use (PostgreSQL has no population variants).
+Writing `s` for the sample standard deviation `sqrt(m2 * n / (n - 1))` and
+`m2`/`m3`/`m4` for the central moments divided by `n`:
+
+```text
+skewness = [n / ((n-1)(n-2))] * Σ ((x-mean)/s)^3     (NULL for n < 3)
+kurtosis = [n(n+1) / ((n-1)(n-2)(n-3))] * Σ ((x-mean)/s)^4
+           - 3(n-1)^2 / ((n-2)(n-3))                 (NULL for n < 4)
+```
+
+Both return NULL when the variance is zero. For example the asymmetric data
+`1, 2, 3, 4, 10` gives `skewness = 1.697056274847714` and
+`kurtosis = 3.1519999999999992` (the population forms would instead give
+`1.1384…` and `-0.212`).
 
 ```sql
 SELECT sym, bool_and(px > 100), count_if(px > 100), product(qty),
@@ -1483,10 +1821,121 @@ are coalesced server-side). Server-side cursors (`DECLARE`) are
 rejected with `0A000` — use `fetchmany` instead; psycopg cursor objects
 without a name work normally.
 
-Because statements autocommit, prefer `autocommit=True` unless you
-really want psycopg to drive `BEGIN`/`COMMIT`: `commit()` behaves as
-expected, but `rollback()` does not undo writes already applied (the
-documented deviation, verified in the check script).
+With the default `autocommit=False`, psycopg drives a real
+`BEGIN` … `COMMIT` and the ordinary script just works: create
+tables, insert into several of them, select them back (you see your
+own staged rows), delete, update, then `commit()` — your batch is
+invisible to everyone else until then, and `rollback()` genuinely
+discards everything still staged. Two behaviours to know about:
+`UPDATE`/`DELETE`/DDL inside the block run immediately (not covered
+by the transaction — a `WARNING` notice says so, and a later
+`rollback()` repeats a warning listing what remains applied; check
+`conn.pgconn.notices` / your notice handler), and `commit()` of a
+failed block discards all staged rows and reports `ROLLBACK`, as in
+PostgreSQL. See [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
+
+## Catalog and monitoring views for clients
+
+ORMs, Grafana, DBeaver, pgAdmin and pgjdbc discover schema and activity
+through a fixed set of `information_schema` and `pg_catalog` queries. These
+are served as live virtual tables: they are rebuilt from engine metadata on
+every catalog query, in both the embedded engine (`:memory:`) and the
+server, and they report the same types through Describe in the simple and
+extended protocols. Nothing is guessed: unavailable values are `NULL`, not
+a plausible zero.
+
+```sql
+-- SQLAlchemy inspector / pgjdbc DatabaseMetaData
+SELECT * FROM information_schema.tables WHERE table_schema = 'public';
+SELECT column_name, ordinal_position, data_type
+  FROM information_schema.columns WHERE table_name = 'trades' ORDER BY ordinal_position;
+SELECT * FROM information_schema.table_constraints;
+SELECT * FROM information_schema.key_column_usage;
+SELECT * FROM information_schema.constraint_column_usage;
+SELECT * FROM information_schema.referential_constraints;
+SELECT * FROM pg_catalog.pg_constraint;   -- same constraints, PG column names
+SELECT * FROM pg_catalog.pg_index;         -- PK / UNIQUE backing indexes
+SELECT * FROM information_schema.sequences;
+SELECT * FROM pg_catalog.pg_class WHERE relkind = 'S';   -- psql \ds
+SELECT * FROM information_schema.views;   -- empty: CREATE VIEW is unsupported
+
+-- psql \d / \dt use these (already supported)
+SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c
+  LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relkind = 'r';
+
+-- Monitoring (Grafana / pgAdmin-lite)
+SELECT pid, usename, application_name, client_addr, state, query,
+       query_start, backend_start FROM pg_stat_activity;
+SELECT * FROM pg_stat_database;
+SELECT * FROM pg_stat_user_tables;
+SELECT * FROM pg_stat_statements;   -- statement *kinds*, never raw SQL text
+SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
+```
+
+`pg_stat_activity` lists the **real** pgwire connections: their pid, the
+startup `user` / `application_name`, peer address, `active` / `idle` state,
+current statement text and start timestamps. The row is removed when the
+connection drops. `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`
+accept a backend of the calling user and return `true` when it was
+signalled, `false` for an unknown pid or another user's backend;
+termination makes every later statement on that backend fail with SQLSTATE
+`57014` until it reconnects. Embedded engines have no connections, so the
+view is empty there.
+
+`pg_stat_user_tables` reports `n_live_tup` from the engine's visible row
+count and `n_tup_ins` / `n_tup_upd` / `n_tup_del` from per-table counters
+maintained on the storage publish paths (relaxed atomics, one add per
+batch — INSERT throughput is unchanged). `last_vacuum` is set by a real
+VACUUM and is `NULL` until one happens. On a replicated leader the
+apply-side append also counts as an insert on that node; a replica counts
+the rows it applies. Statistics the engine does not collect (`seq_scan`,
+`n_dead_tup`, column histogram) are `NULL`, never invented.
+`pg_stat_statements` is deliberately keyed by statement *kind* because the
+metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
+
+### The designated timestamp / partition column
+
+PostgreSQL has no direct equivalent, so the engine exposes it as one extra
+virtual relation rather than faking a constraint:
+
+```sql
+SELECT table_name, designated_timestamp, cluster_by, row_count,
+       partition_count, schema_version FROM esuyo_table_info;
+```
+
+`designated_timestamp` is the ordinary `TIMESTAMP` column that keys the
+daily partitions (`DATE` columns never do); it is `NULL` for an unpartitioned
+table. (`information_schema.views`, `routines`, `parameters`, `statistics`
+and `pg_locks` are truthfully empty: this branch has no CREATE VIEW, no
+user-defined routines, no ANALYZE data and no user-visible lock manager.)
+
+### Wiring PRIMARY KEYs from the keyed-table branch
+
+This branch does not yet accept table constraints in `CREATE TABLE` — the
+keyed-table work is owned by another worker and is not merged here. No
+constraint is invented from column types: `table_constraints` and friends
+are empty today. Every view is generated from the engine's declared
+metadata, so when the keyed-table branch lands it only has to call one
+method at CREATE/ALTER time:
+
+```rust
+use esuyo_tsdb::sql::catalog_meta::{ConstraintKind, TableConstraint};
+
+engine.set_table_constraints(
+    "trades",
+    vec![TableConstraint::new("trades", ConstraintKind::PrimaryKey,
+                              vec!["ts".into()])],
+)?;
+```
+
+`information_schema.table_constraints`, `key_column_usage`,
+`constraint_column_usage`, `referential_constraints`, `pg_constraint` and
+`pg_index` then report the real PRIMARY KEY / UNIQUE / FOREIGN KEY rows with
+no further change to any view. See the module docs in
+`src/sql/catalog_meta.rs`. Expectations are checked independently by
+`tests/catalog_meta.rs` and the Python model in
+`tests/fixtures/catalog_meta_model.py`.
 
 ## Replication (manual leader/replica)
 
@@ -1744,15 +2193,313 @@ rows:
   ```
 - **`EXPLAIN`** — one text column named `QUERY PLAN` describing the
   planned shape (scans, joins, filters, grouping, ordering, limits).
-  Only `FORMAT TEXT` is supported; other formats and options are
-  refused rather than approximated. `EXPLAIN ANALYZE` executes the
-  statement and appends measured rows scanned/returned, partitions
-  scanned and execution time lines.
+  `FORMAT TEXT` and `FORMAT JSON` are supported; other formats
+  (`YAML`, `XML`) are refused rather than approximated. `FORMAT JSON`
+  emits a PostgreSQL-shaped JSON array with a `Plan` object, returned
+  as `varchar` (OID 1043), not the `json` type (OID 114) — see
+  [Report-style SQL](#report-style-sql-pivot-unpivot-explain-json-and-compatibility).
+  `EXPLAIN ANALYZE` executes the statement and appends measured rows
+  scanned/returned, partitions scanned and execution time lines.
 
   ```sql
   EXPLAIN SELECT sym, count(*) FROM trades GROUP BY sym;
   EXPLAIN (ANALYZE, FORMAT TEXT) SELECT count(*) FROM trades;
+  EXPLAIN (FORMAT JSON) SELECT sym, count(*) FROM trades GROUP BY sym;
   ```
+- **Table-valued functions in `FROM`** — `generate_series` and `unnest`
+  with constant arguments (literals, or parameters bound through the
+  extended protocol, which fold to constants before planning):
+
+  ```sql
+  SELECT r FROM generate_series(1, 5) AS s(r);
+  SELECT ts FROM generate_series('2026-12-10'::timestamp,
+                                 '2026-12-12'::timestamp,
+                                 '1 hour'::interval) AS s(ts);
+  SELECT u FROM unnest(ARRAY[1, 2, 3]) AS t(u);
+  ```
+
+  Integer series follow PostgreSQL direction/step rules (a positive
+  step from a larger start yields no rows); `::bigint` arguments pick
+  the `bigint` overload and Describe reports `integer`/`bigint`
+  accordingly. A double-precision series is supported when at least
+  one argument is a float and every argument is numeric
+  (`generate_series(1.0, 2.0, 0.5)` → `1.0, 1.5, 2.0`, reported as
+  `double precision` by Describe), with the same direction rules.
+  Bound parameters fold to constants everywhere a constant is
+  required, including inside subqueries and CTEs, as `unnest` ARRAY
+  elements, as a whole-array `unnest($1)` parameter (text or binary
+  array format), and as a `generate_series` step. Timestamp series require the step argument; date
+  bounds cast to `timestamp` as in PostgreSQL, negative steps walk
+  backwards, and calendar steps (`1 month`, `1 quarter`, `1 year`)
+  add months iteratively with PostgreSQL's day clamping
+  (`2024-01-31` + `1 month` = `2024-02-29`, then `2024-03-29`).
+  `WITH ORDINALITY` adds the 1-based `bigint` ordinality column.
+  `unnest` of several arrays pads shorter ones with `NULL`;
+  `unnest(ARRAY[]::integer[])` is a typed zero-row result. A `NULL`
+  bound yields zero rows of the correctly typed result. A zero step
+  is an error (`step size must not be zero`, SQLSTATE `22023`, as in
+  PostgreSQL).
+  Expansion is bounded *before* any row is built: a spine whose row
+  count exceeds 100,000 rows, or whose estimated size exceeds the
+  per-query memory limit, is refused with `53200` (query memory
+  exceeded) — a billion-point spine is never allocated. A single
+  constant SRF may also appear in the SELECT list
+  (`SELECT generate_series(1, 3)`); multiple constant SRFs, SRFs
+  over many `unnest` columns, and SRFs depending on row columns are
+  refused rather than expanded incorrectly. `LATERAL` is accepted
+  (and behaves as a cross join) only for constant-argument TVFs;
+  row-dependent `LATERAL` TVFs are refused.
+
+  ```sql
+  SELECT g, ord FROM generate_series(10, 12)
+    WITH ORDINALITY AS t(g, ord) ORDER BY ord;
+  ```
+- **Correlated scalar and `EXISTS` subqueries, `ANY`/`ALL`** — the
+  exactly-equivalent decorrelations below run as joins/aggregates,
+  so results match PostgreSQL three-valued logic including `NULL`s,
+  empty inputs and duplicates, on disk and in memory. The correlated
+  conjuncts must be equalities between an inner expression and an
+  outer expression (plus inner-only / outer-only conjuncts):
+
+  ```sql
+  SELECT t.sym,
+         (SELECT max(q.bid) FROM quotes q WHERE q.sym = t.sym) AS best
+  FROM trades t;
+  SELECT t.sym FROM trades t
+  WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym);
+  SELECT t.sym FROM trades t WHERE t.qty > ALL
+    (SELECT l.lvl FROM levels l WHERE l.sym = t.sym);
+  ```
+
+  Supported: `EXISTS`/`NOT EXISTS` (any position in an ungrouped
+  outer select); scalar subqueries whose projection is an aggregate
+  (`max`, `count`, … — a bare `count(...)` coalesces to `0` on the
+  empty set, as in PostgreSQL); correlated `IN`/`NOT IN` and the
+  equivalent `= ANY`/`<> ALL` in `WHERE`, the SELECT list and other
+  general expression positions (including under `NOT (…)` and inside
+  `CASE`) of an ungrouped outer select — but not in a grouped outer
+  `HAVING`, which stays refused; and the ordering comparisons `>`,
+  `>=`, `<`, `<=` with `ANY`/`ALL` anywhere an expression is allowed,
+  plus `<> ANY` and `= ALL`. The empty-set identity is applied
+  exactly: `NULL IN (empty)` is `FALSE`, `NULL NOT IN (empty)` is
+  `TRUE`, likewise for `= ANY`/`<> ALL`, correlated or not.
+  Uncorrelated `= ANY (SELECT …)` is `IN`, `<> ALL (SELECT …)` is
+  `NOT IN`, and the other operators reduce to the same
+  min/max/count summaries. Everything else stays refused with
+  `0A000` rather than risking a silently wrong result: correlated
+  subqueries with non-equality outer references, inner
+  `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate shape),
+  non-aggregate scalar subqueries (PostgreSQL raises a cardinality
+  error there, which a join cannot reproduce), and wildcards in the
+  outer projection. A scalar subquery nested two levels deep may
+  correlate directly to the outermost alias when it is an aggregate
+  over equality conjuncts that do not reference the middle query
+  (the innermost aggregate is decorrelated against the outer query
+  and cross-joined into the middle one); other shapes that skip a
+  correlation level are refused with a message naming the outer
+  alias.
+- **`count(DISTINCT (a, b, …))`** — in an ungrouped aggregate select
+  this counts distinct tuples with PostgreSQL semantics: duplicates
+  collapse with `NULL` components comparing equal, and a tuple whose
+  fields are all `NULL` is not counted. `FILTER (WHERE …)` and use
+  in `HAVING` work. The grouped form
+  (`SELECT a, count(DISTINCT (a, b)) … GROUP BY a`) is refused with
+  `0A000` instead of guessing a per-group answer.
+
+## JSON and array aggregates and functions
+
+PostgreSQL-compatible JSON and array aggregates/functions are available
+on both in-memory and on-disk tables (including sealed/updated rows).
+
+**JSON aggregates** — `json_agg`, `jsonb_agg`, `json_object_agg(key,
+value)`, `jsonb_object_agg(key, value)`. They support `FILTER (WHERE
+…)` and `DISTINCT`, plain and grouped/`SAMPLE BY` aggregation:
+
+```sql
+SELECT json_agg(v) FROM trades;
+SELECT jsonb_agg(DISTINCT sym) FROM trades;
+SELECT json_object_agg(sym, qty) FROM trades WHERE qty IS NOT NULL;
+SELECT json_agg(px) FILTER (WHERE up) FROM trades;
+```
+
+**JSON scalar functions/operators** — `to_json`, `to_jsonb`,
+`json_build_object`, `jsonb_build_object`, `json_extract_path`,
+`json_extract_path_text`, the `->` (JSON) and `->>` (text) operators,
+and `::json` / `::jsonb` casts:
+
+```sql
+SELECT to_json('he said "hi"'::text);          -- "he said \"hi\""
+SELECT json_build_object('a', 1, 'b', 2);      -- {"a" : 1, "b" : 2}
+SELECT '{"a":[10,20]}'::json -> 'a' ->> 1;     -- 20
+SELECT '{ "b" : 2, "a" : 1 }'::jsonb;          -- {"a": 1, "b": 2}
+```
+
+**Array aggregates/functions** — `array_agg` (keeps NULL elements),
+`string_agg(delim)`, `array_to_string`, `string_to_array`,
+`cardinality`, `array_length` / `array_upper`, `array_position`,
+`array_cat`, `array_append` and `array_prepend`. `array_agg` and
+`string_agg` support `DISTINCT`:
+
+```sql
+SELECT array_agg(DISTINCT sym) FROM trades;
+SELECT array_to_string(array_agg(sym), ', ') FROM trades;
+SELECT cardinality('{1,2,3}');                 -- 3
+SELECT string_to_array('a,b,,c', ',');         -- {a,b,"",c}
+```
+
+**Result types on the wire.** The result text is PostgreSQL's own
+text representation, and the declared result type carries the exact
+OID so clients that decode by OID (e.g. psycopg) get native JSON
+objects and arrays rather than plain strings: `json` = 114, `jsonb`
+= 3802, and arrays use the element-type array OID (`_int8` = 1016,
+`_int4` = 1007, `_text` = 1009, …). All are variable-width (RowDescription
+typlen `-1`). There is no `json`/`jsonb`/array *column* storage type:
+these values are carried as text internally and parsed by the client
+according to the reported OID. If a client requests **binary** result
+format, `jsonb` and array fields are still reported and encoded as
+*text* (so the client uses its text loader) — the engine does not
+produce their real PostgreSQL binary encodings. `json`'s binary form
+is its raw text, so it works in either format.
+
+**Text formatting and NULL semantics.** `json` preserves input/key
+order and PostgreSQL's `"key" : value` spacing; `jsonb` canonicalises
+(sorts keys by (length, bytes), last duplicate key wins, converts
+exponent-form numbers such as `1e2` to plain `100`) and uses
+`"key": value`; array elements are comma-separated. A `double
+precision` entering JSON follows PostgreSQL's `float8out` rule:
+scientific notation with a signed, at-least-two-digit exponent when
+the decimal exponent is below −4 or above 15 (`1e16` → `1e+16`,
+`1e-5` → `1e-05`), plain decimal otherwise (`1e15` →
+`1000000000000000`). `json_agg` / `jsonb_agg` turn SQL NULL inputs
+into JSON `null` and return SQL NULL on an empty group; object keys
+may not be NULL (the scalar `*_build_object` builders refuse a NULL
+key with `42804`, like `json_object_agg`); `array_agg` keeps NULL
+elements; `string_agg` skips them. FILTER removes rows entirely
+(without inserting a JSON null), and `DISTINCT` keeps one of each
+value. A float `NaN` is this engine's NULL sentinel, so `to_json`
+renders it as JSON `null`; `NUMERIC` specials are real values and
+render as JSON strings such as `"NaN"`.
+
+**Caveats:** an `ORDER BY` *inside* an aggregate call
+(`array_agg(x ORDER BY y)`, `json_agg(x ORDER BY y)`) is parsed but
+refused (`0A000`) rather than silently ignored — use a subquery with
+`ORDER BY` instead. Aggregate element order otherwise follows scan /
+task order and can change across a parallel merge, a seal, or between
+a leader and its replicas (see [Limits](#limits-and-differences-from-postgresql));
+add a deterministic `ORDER BY` on the outer query when order matters.
+Malformed JSON/array input is refused (`22P02` / a type error), never
+silently returned as NULL. Expected text in the tests is derived from
+PostgreSQL's documented output rules and an independent Python model
+(`tests/sql/json_model.py`); native psycopg decoding is exercised by
+the review harness in text format, and the binary-format fallback for
+jsonb/arrays is covered by both a wire-level unit test and the harness.
+
+## Report-style SQL: PIVOT, UNPIVOT, EXPLAIN JSON and compatibility
+
+These report-oriented features work on disk and in-memory tables,
+across day partitions, with NULLs and empty input, sealed/unsealed and
+deleted/updated rows, and on both the simple and extended (prepared)
+protocols. Extended-protocol `Describe` reports the same column names
+and wire types the query returns, so a client can bind and display the
+result without executing it.
+
+### PIVOT
+
+`PIVOT` turns rows into columns: one output column per value in an
+explicit `IN` list, each holding an aggregate. The SQL-standard form
+is a table factor in `FROM`:
+
+```sql
+SELECT * FROM trades
+  PIVOT (sum(qty) FOR sym IN ('AAPL' AS aapl, 'MSFT' AS msft));
+```
+
+Non-pivot, non-aggregate columns become the implicit `GROUP BY` keys.
+Multiple aggregates are allowed and are named `<value>_<aggregate>`:
+
+```sql
+SELECT d, "AAPL_sum_qty", "AAPL_count_qty"
+FROM trades PIVOT (sum(qty), count(qty) FOR sym IN ('AAPL','MSFT'));
+```
+
+A DuckDB-style statement form is also accepted and rewritten to the
+same plan; it requires an explicit `GROUP BY`:
+
+```sql
+PIVOT trades ON sym IN ('AAPL','MSFT') USING sum(qty) GROUP BY d;
+```
+
+`PIVOT IN (ANY)` and `IN (SELECT ...)` are refused (`0A000`) — dynamic
+column lists are not supported, so list the values explicitly. At most
+256 generated columns are allowed. `NULL` aggregate inputs follow
+normal aggregate semantics (`sum` ignores NULLs and is NULL when no
+row matches; `count` is 0). With no input rows the result is empty but
+the schema is still reported. String `GROUP BY` keys are inferred as
+`SYMBOL` internally; both `SYMBOL` and `TEXT` are `varchar` (OID 1043)
+on the wire, so `Describe` matches PostgreSQL.
+
+### UNPIVOT
+
+`UNPIVOT` is the inverse: it turns columns into rows, one row per
+listed column, with a value column and a name column:
+
+```sql
+SELECT * FROM wide UNPIVOT (qty FOR sym IN (aapl, msft));
+```
+
+NULLs are excluded by default; `INCLUDE NULLS` keeps them as rows with
+a NULL value:
+
+```sql
+SELECT * FROM wide UNPIVOT INCLUDE NULLS (qty FOR sym IN (aapl, msft));
+```
+
+### `EXPLAIN (FORMAT JSON)`
+
+`FORMAT JSON` emits a PostgreSQL-shaped JSON array with a `Plan`
+object (`Node Type`, `Relation Name`, `Plans`, …); `ANALYZE` adds
+`Actual Rows`/`Actual Loops` and a top-level `Execution Time`. The
+column is `QUERY PLAN` of type `varchar` (OID 1043), not `json` (OID
+114), because the engine has no JSON type. `FORMAT YAML`/`XML` are
+refused.
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT * FROM trades;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM trades;
+```
+
+### FETCH and other compatibility shapes
+
+- `FETCH FIRST|NEXT n ROWS ONLY` lowers to `LIMIT` (optionally with
+  `OFFSET`); `WITH TIES` and `PERCENT` are refused. `LIMIT ALL` also
+  works. `VALUES` is usable as a query source.
+- `GROUPING()`/`GROUPING_ID()`, `IS DISTINCT FROM`, simple `CASE`,
+  `||` with NULL propagation, regex `~`/`~*`, `ILIKE`, `position()`
+  and `BETWEEN SYMMETRIC` work as in PostgreSQL.
+- Row constructors compare lexicographically with PostgreSQL NULL
+  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. Comparing rows of
+  different lengths is a type error.
+- `ORDER BY expr USING <|>|<=|>=` maps to `ASC`/`DESC` (with `<=` and
+  `>=` behaving the same as `<` and `>`); other operators are refused.
+- Scalar helpers: `to_hex(n)`, `md5(text)`, `translate(s, from, to)`,
+  `overlay(s PLACING r FROM i [FOR n])`,
+  `format(...)` (`%s`, `%d`, `%f`, `%.Nf`, `%I`, `%L`, `%%`; width and
+  position forms are refused), `LIKE ... ESCAPE`, `SIMILAR TO` /
+  `NOT SIMILAR TO`.
+- `TABLESAMPLE` is refused (`0A000`) rather than silently returning
+  all rows. `encode()`/`decode()` are refused because `BYTEA` is not
+  supported — use `to_hex()`/`md5()` for hex output.
+
+```sql
+SELECT sym, qty FROM trades ORDER BY qty USING <;
+SELECT md5('abc'), to_hex(255), translate('abcde','abc','XY');
+SELECT 'a_c%d' LIKE 'a\_c\%d' ESCAPE '\';   -- t
+SELECT 5 BETWEEN SYMMETRIC 10 AND 1;       -- t
+SELECT sym FROM trades FETCH FIRST 2 ROWS ONLY;
+```
+
+See `tests/report_sql.rs` for examples checked against an independent
+Python model.
 
 ## Limits and differences from PostgreSQL
 
@@ -1793,22 +2540,44 @@ each verified against the code/tests on this branch:
 - **One user, no privileges.** `--user` (default `esuyo`) is the only
   accepted name; nothing per-table. Password required unless
   `--auth trust`, which is refused on non-loopback listen addresses.
-- **No real transactions.** Autocommit underneath; `ROLLBACK` does not
-  undo applied writes (a WARNING is sent when the transaction wrote),
-  and a failed transaction rejects statements with `25P02` until
-  `ROLLBACK`. `SAVEPOINT` / `RELEASE SAVEPOINT` /
-  `ROLLBACK TO SAVEPOINT` are accepted no-ops that undo nothing (only
-  the aborted state is cleared, as in PostgreSQL). `BEGIN READ ONLY`
+- **Explicit transactions stage `INSERT`/`COPY FROM` (and
+  `INSERT … SELECT`)** (see
+  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): rows are
+  invisible to other sessions until `COMMIT` — atomically, across
+  day partitions and across several tables in one block —
+  `ROLLBACK`/disconnect/crash discard them, savepoints undo
+  correctly, and a failed block rejects statements with `25P02`
+  until rollback; `COMMIT` of a failed block discards everything
+  (tag `ROLLBACK`). Your own session reads its staged rows back.
+  `UPDATE`/`DELETE`/DDL inside a block run immediately with a
+  `WARNING` (staged rows publish first; `ROLLBACK` lists what
+  remains applied), and `COPY TO`/`SUBSCRIBE` by the owning session
+  while rows are staged is refused (`0A000`). `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce
   read-only.
 - **Unsupported SQL:** `MERGE`, correlated
-  subqueries in general (narrow catalog-query rewrites for psql/JDBC
-  exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)), recursive CTEs,
-  `CREATE TABLE AS`, temporary tables, table/column
-  constraints and column options (`PRIMARY KEY`, `NOT NULL`, `DEFAULT`,
-  …), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`, server-side
-  cursors (`DECLARE`), `COPY (SELECT …)`, server-side `COPY` files.
+  subqueries beyond the decorrelated shapes listed under "More
+  query shapes" above (unsupported shapes fail with `0A000` rather
+  than returning wrong rows; narrow catalog-query rewrites for
+  psql/JDBC also exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)),
+  recursive CTEs, temporary tables, table constraints other than
+  `PRIMARY KEY` and column options other than `PRIMARY KEY`
+  (`NOT NULL`, `DEFAULT`, … in `CREATE TABLE`; use `ALTER` for
+  defaults), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`,
+  server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
+  `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
+  `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
+  [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
   Unknown features fail with `0A000` and the connection stays usable.
+- **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` is refused
+  rather than silently returning all rows; `encode()`/`decode()` are
+  refused (no `BYTEA`). Dynamic `PIVOT` (`IN (ANY)`, `IN (SELECT …)`)
+  and DuckDB `PIVOT` without an explicit `IN` list/`GROUP BY` are
+  refused; `WITH TIES`/`PERCENT` on `FETCH`, `FORMAT YAML`/`XML` on
+  `EXPLAIN`, and non-`< > <= >=` ordering operators in `ORDER BY ...
+  USING` are refused. See
+  [Report-style SQL](#report-style-sql-pivot-unpivot-explain-json-and-compatibility).
 - **Types and values:** storage widths are `bool` 1 B (no NULL),
   `smallint` 2 B, `integer` 4 B, `long`/`timestamp`/`float` 8 B,
   `real` 4 B, `numeric(p,s)` 8 B (`p ≤ 18`) or 16 B (`19 ≤ p ≤ 38`),
@@ -1818,8 +2587,13 @@ each verified against the code/tests on this branch:
   for fixed-width types — the minimum value of a
   type and float NaN read back as NULL; writing the minimum value is a
   `22003` error. `DATE` columns are stored as `TIMESTAMP` (UTC
-  midnight). Timestamps are nanoseconds in the engine but truncated to
-  microseconds on the wire; `::timestamptz` is treated as UTC.
+  midnight). Timestamps are nanoseconds in the engine and keep all nine
+  fractional digits; text results and text/CSV `COPY TO` render six by
+  default (PostgreSQL-compatible), or nine with
+  `SET esuyo_timestamp_precision = 9`. Binary wire/binary `COPY` remain
+  microsecond-fixed; `ts::text` always uses the six-digit cast. See
+  [Timestamp precision](#timestamp-precision-and-client-introspection-helpers);
+  `::timestamptz` is treated as UTC.
   Timestamp ± interval arithmetic **is** supported, including on a
   column (`SELECT ts + interval '1 day' FROM t`, and literal forms such
   as `'2026-12-11 10:00:00'::timestamp + interval '1 day'`), returning a
@@ -1874,9 +2648,12 @@ each verified against the code/tests on this branch:
 - **Catalogs are virtual stubs.** `pg_class`, `information_schema`,
   `pg_settings` etc. are generated views over the engine catalog;
   `pg_proc`/`pg_index`/`pg_constraint` and friends are empty, and some
-  psql describe shapes are best-effort. See
-  [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before scripting
-  against catalog output.
+  psql describe shapes are best-effort. The client-introspection views
+  `information_schema.table_constraints`, `key_column_usage`,
+  `constraint_column_usage`, `referential_constraints`, `views` and
+  `pg_stat_activity` are queryable with canonical columns but always
+  empty. See [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before
+  scripting against catalog output.
 - **Ordering:** without `ORDER BY`, row order is unspecified (storage
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data

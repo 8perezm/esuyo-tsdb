@@ -141,6 +141,14 @@ pub enum ColumnType {
 /// `((p << 16) | (s as u16 as i32)) + 4`; `-1` means unconstrained.
 pub const NUMERIC_UNCONSTRAINED: i32 = -1;
 
+/// Typmod marker on a TIMESTAMP storage column that is a SQL `DATE`.
+/// The physical bytes are unchanged (8-byte UTC-midnight nanoseconds), so
+/// every storage path keeps working; the marker only makes the SQL type
+/// distinguishable in `.schema` files and catalogs. Older builds reject
+/// the `date` column token and refuse the directory rather than misread
+/// a DATE as a TIMESTAMP.
+pub const DATE_TYPMOD: i32 = -1_082;
+
 /// Encode a `numeric(p,s)` typmod the PostgreSQL way. Callers must
 /// have validated `p` in `1..=1000` and `s` in `-1000..=1000`
 /// (see [`validate_numeric_typmod`]).
@@ -258,6 +266,10 @@ impl ColumnType {
         };
         match head {
             "numeric" => Ok((ColumnType::Numeric, parse_numeric_params(params)?)),
+            "date" if params.is_empty() => Ok((ColumnType::Timestamp, DATE_TYPMOD)),
+            "timestamp" if params.eq_ignore_ascii_case("(date)") => {
+                Ok((ColumnType::Timestamp, DATE_TYPMOD))
+            }
             _ if !params.is_empty() => Err(Error::InvalidColumnType(s.to_string())),
             "bool" => Ok((ColumnType::Bool, NUMERIC_UNCONSTRAINED)),
             "smallint" => Ok((ColumnType::Short, NUMERIC_UNCONSTRAINED)),
@@ -523,6 +535,18 @@ impl ColumnDef {
         Ok(def)
     }
 
+    /// Whether this column is a SQL `DATE`. Physically it is a TIMESTAMP
+    /// at UTC midnight; the typmod marker is what distinguishes it.
+    pub fn is_date(&self) -> bool {
+        self.ty == ColumnType::Timestamp && self.typmod == DATE_TYPMOD
+    }
+
+    /// Whether this column is the designated-timestamp kind (an ordinary
+    /// TIMESTAMP, not a DATE).DATE columns never key daily partitions.
+    pub fn is_timestamp_column(&self) -> bool {
+        self.ty == ColumnType::Timestamp && self.typmod != DATE_TYPMOD
+    }
+
     /// Precision of a constrained `numeric(p,s)` column; `None` for
     /// unconstrained numeric and all other types.
     pub fn precision(&self) -> Option<u16> {
@@ -666,6 +690,7 @@ pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
                     }
                 }
             }
+            _ if column.typmod == DATE_TYPMOD && column.ty == ColumnType::Timestamp => {}
             _ if column.typmod != NUMERIC_UNCONSTRAINED => {
                 return Err(Error::InvalidSchemaFile(format!(
                     "typmod {} on non-numeric column {:?}",
@@ -880,7 +905,13 @@ fn format_column(column: &ColumnDef, v2: bool) -> String {
     let mut out = String::new();
     out.push_str(&column.name);
     out.push(':');
-    out.push_str(column.ty.as_str());
+    if column.ty == ColumnType::Timestamp && column.typmod == DATE_TYPMOD {
+        // A DATE is a TIMESTAMP at UTC midnight on disk; the distinct
+        // token preserves the SQL type without changing any byte.
+        out.push_str("date");
+    } else {
+        out.push_str(column.ty.as_str());
+    }
     // v2.1 grammar (design §4.2): a constrained numeric column
     // carries its `(p,s)` in the type token itself.
     if column.ty == ColumnType::Numeric {

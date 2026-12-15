@@ -26,9 +26,11 @@
 //! * `regr_*` follow PostgreSQL's `(Y, X)` argument order: the **first**
 //!   argument is the dependent variable Y, the **second** the independent
 //!   variable X. `regr_slope = cov(X,Y)/var_pop(X)`.
-//! * `skewness` is the population moment coefficient `m3/m2^(3/2)`;
-//!   `kurtosis` is *excess* kurtosis `m4/m2^2 - 3`. NULL when the
-//!   required higher moment is undefined (n < 3 / n < 4 or m2 == 0).
+//! * `skewness` and `kurtosis` are the bias-corrected **sample** estimators
+//!   used by PostgreSQL, pandas and Excel: skewness scales the third
+//!   central moment by `sqrt(n(n-1))/(n-2)` and kurtosis is the sample
+//!   excess kurtosis with the `(n-1)/(n-2)/(n-3)` corrections. NULL when
+//!   the required higher moment is undefined (n < 3 / n < 4 or m2 == 0).
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -66,6 +68,10 @@ pub(crate) enum ExtAggFunc {
     Kurtosis,
     BitAnd,
     BitOr,
+    JsonAgg,
+    JsonbAgg,
+    JsonObjectAgg,
+    JsonbObjectAgg,
 }
 
 impl ExtAggFunc {
@@ -92,6 +98,10 @@ impl ExtAggFunc {
             ExtAggFunc::Kurtosis => "kurtosis",
             ExtAggFunc::BitAnd => "bit_and",
             ExtAggFunc::BitOr => "bit_or",
+            ExtAggFunc::JsonAgg => "json_agg",
+            ExtAggFunc::JsonbAgg => "jsonb_agg",
+            ExtAggFunc::JsonObjectAgg => "json_object_agg",
+            ExtAggFunc::JsonbObjectAgg => "jsonb_object_agg",
         }
     }
 
@@ -123,6 +133,10 @@ impl ExtAggFunc {
             "kurtosis" => ExtAggFunc::Kurtosis,
             "bit_and" => ExtAggFunc::BitAnd,
             "bit_or" => ExtAggFunc::BitOr,
+            "json_agg" => ExtAggFunc::JsonAgg,
+            "jsonb_agg" => ExtAggFunc::JsonbAgg,
+            "json_object_agg" => ExtAggFunc::JsonObjectAgg,
+            "jsonb_object_agg" => ExtAggFunc::JsonbObjectAgg,
             _ => return None,
         })
     }
@@ -141,7 +155,9 @@ impl ExtAggFunc {
             | ExtAggFunc::RegrSxx
             | ExtAggFunc::RegrSyy
             | ExtAggFunc::RegrSxy
-            | ExtAggFunc::RegrR2 => 2,
+            | ExtAggFunc::RegrR2
+            | ExtAggFunc::JsonObjectAgg
+            | ExtAggFunc::JsonbObjectAgg => 2,
             _ => 1,
         }
     }
@@ -227,6 +243,8 @@ pub(crate) enum ExtAggState {
     },
     /// `bit_and` / `bit_or` over integer inputs.
     Bits { acc: Option<i128>, is_and: bool },
+    /// JSON aggregates (see `sql::json_agg`).
+    Json(super::json_agg::JsonAggState),
 }
 
 impl ExtAggState {
@@ -290,6 +308,12 @@ impl ExtAggState {
                 acc: None,
                 is_and: func == ExtAggFunc::BitAnd,
             },
+            ExtAggFunc::JsonAgg
+            | ExtAggFunc::JsonbAgg
+            | ExtAggFunc::JsonObjectAgg
+            | ExtAggFunc::JsonbObjectAgg => {
+                ExtAggState::Json(super::json_agg::JsonAggState::new(func, def))
+            }
         }
     }
 
@@ -299,6 +323,7 @@ impl ExtAggState {
         let first = args.first().copied().flatten();
         let second = args.get(1).copied().flatten();
         match self {
+            ExtAggState::Json(st) => st.update(args)?,
             ExtAggState::Bool {
                 n,
                 any_true,
@@ -498,6 +523,7 @@ impl ExtAggState {
 
     pub(crate) fn merge(&mut self, other: ExtAggState, dict: &SymSnapshot) -> Result<()> {
         match (self, other) {
+            (ExtAggState::Json(dst), ExtAggState::Json(src)) => dst.merge(src)?,
             (
                 ExtAggState::Bool {
                     n,
@@ -688,6 +714,7 @@ impl ExtAggState {
         dict: &SymSnapshot,
     ) -> Result<Value> {
         match self {
+            ExtAggState::Json(st) => st.finalize(),
             ExtAggState::Bool {
                 n,
                 any_true,
@@ -747,9 +774,32 @@ impl ExtAggState {
                 let m3 = *s3 / nf - 3.0 * mean * (*s2 / nf) + 2.0 * mean * mean * mean;
                 let m4 = *s4 / nf - 4.0 * mean * (*s3 / nf) + 6.0 * mean * mean * (*s2 / nf)
                     - 3.0 * mean.powi(4);
+                // PostgreSQL, pandas and Excel report the *sample*
+                // (bias-corrected) standardized moments, not the population
+                // ones. With sample stddev s = sqrt(m2 * n / (n - 1)) and
+                // population central moments m2/m3/m4 (moments divided by n):
+                //
+                //   skew = [n / ((n-1)(n-2))] * Σ((x-mean)/s)^3
+                //        = (m3 / m2^1.5) * sqrt(n(n-1)) / (n-2)
+                //   kurt = [n(n+1) / ((n-1)(n-2)(n-3))] * Σ((x-mean)/s)^4
+                //          - 3(n-1)^2 / ((n-2)(n-3))
+                //        = (m4 / m2^2) * (n+1)(n-1) / ((n-2)(n-3))
+                //          - 3(n-1)^2 / ((n-2)(n-3))
+                //
+                // m3/m4 above are per-row moments; multiply by n to get the
+                // sums Σ(x-mean)^3 / Σ(x-mean)^4 used by those formulas.
+                let s = (m2 * nf / (nf - 1.0)).sqrt();
+                let s2 = s * s;
+                let s3 = s2 * s;
+                let s4 = s2 * s2;
                 let value = match func {
-                    ExtAggFunc::Skewness if *n >= 3 => m3 / (m2 * m2.sqrt()),
-                    ExtAggFunc::Kurtosis if *n >= 4 => m4 / (m2 * m2) - 3.0,
+                    ExtAggFunc::Skewness if *n >= 3 => {
+                        nf / ((nf - 1.0) * (nf - 2.0)) * (nf * m3) / s3
+                    }
+                    ExtAggFunc::Kurtosis if *n >= 4 => {
+                        nf * (nf + 1.0) / ((nf - 1.0) * (nf - 2.0) * (nf - 3.0)) * (nf * m4) / s4
+                            - 3.0 * (nf - 1.0) * (nf - 1.0) / ((nf - 2.0) * (nf - 3.0))
+                    }
                     _ => return Ok(Value::Null),
                 };
                 Ok(float_value(value))

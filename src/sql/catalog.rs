@@ -28,6 +28,7 @@ use crate::types::{
     SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
+use super::catalog_meta::{ConstraintStore, TableConstraint, TableStats};
 use super::value::Value;
 
 /// One partition's sparse UPDATE patches for the in-memory publish
@@ -599,6 +600,9 @@ pub struct MemTable {
     /// UPDATE txids applied to this table (UPDATE design §8): replay
     /// idempotency for in-place cell patches, mirroring `applied_deletes`.
     applied_updates: Mutex<std::collections::HashSet<u64>>,
+    /// Shared with the owning `TableHandle` so `pg_stat_user_tables`
+    /// counts in-memory DELETEs/UPDATEs too (no separate bookkeeping).
+    stats: Arc<TableStats>,
 }
 
 impl MemTable {
@@ -614,6 +618,7 @@ impl MemTable {
             rewrite_gen: std::sync::atomic::AtomicU64::new(0),
             applied_deletes: Mutex::new(Default::default()),
             applied_updates: Mutex::new(Default::default()),
+            stats: Arc::new(TableStats::default()),
         }
     }
 
@@ -627,7 +632,7 @@ impl MemTable {
         partitions: BTreeMap<Date, Vec<MemColumn>>,
     ) -> Self {
         let mt = MemTable::new();
-        let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+        let ts_idx = schema.iter().position(|c| c.is_timestamp_column());
         {
             let mut sorted = match mt.sorted.write() {
                 Ok(g) => g,
@@ -665,6 +670,11 @@ impl MemTable {
         for date in dates {
             sorted.insert(date, value);
         }
+    }
+
+    /// Tuple counters shared with the catalog handle.
+    pub(crate) fn stats(&self) -> &Arc<TableStats> {
+        &self.stats
     }
 
     pub(crate) fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<Date, Vec<MemColumn>>> {
@@ -732,6 +742,17 @@ impl MemTable {
     where
         F: FnOnce() -> Result<()>,
     {
+        let deleted: usize = changes
+            .iter()
+            .map(|(_, end, bits)| {
+                if bits.is_empty() {
+                    *end // whole-partition mode
+                } else {
+                    bits.iter().map(|b| b.count_ones() as usize).sum()
+                }
+            })
+            .sum();
+        self.stats.record_deletes(deleted, txid);
         let _m = crate::lock(&self.mut_lock);
         verify()?;
         if expected_gen.is_some_and(|g| g != self.rewrite_generation()) {
@@ -797,7 +818,7 @@ impl MemTable {
             };
             parted.retain(|(d, _), _| d != date);
         }
-        let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+        let ts_idx = schema.iter().position(|c| c.is_timestamp_column());
         if let Some(ts_idx) = ts_idx {
             let mut sorted = match self.sorted.write() {
                 Ok(g) => g,
@@ -857,6 +878,13 @@ impl MemTable {
     where
         F: FnOnce() -> Result<()>,
     {
+        // Every updated row has at least one column patch; the first
+        // patch's positions are the row set (later patches repeat them).
+        let updated: usize = changes
+            .iter()
+            .map(|(_, _, patches)| patches.first().map_or(0, |(_, pos, _)| pos.len()))
+            .sum();
+        self.stats.record_updates(updated, txid);
         let _m = crate::lock(&self.mut_lock);
         verify()?;
         if expected_gen.is_some_and(|g| g != self.rewrite_generation()) {
@@ -924,7 +952,7 @@ impl MemTable {
         let _m = crate::lock(&self.mut_lock);
         // Maintain the sorted attribute for the designated ts column
         // in O(batch) before moving the columns in.
-        let designated = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+        let designated = schema.iter().position(|c| c.is_timestamp_column());
         if let Some(ts_idx) = designated {
             if let Some(MemColumn::Timestamp(values)) = columns.get(ts_idx) {
                 if !values.is_empty() {
@@ -1008,7 +1036,7 @@ impl MemTable {
                     MemColumn::Uuid(v) => v.truncate(keep_rows),
                 }
             }
-            let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+            let ts_idx = schema.iter().position(|c| c.is_timestamp_column());
             match ts_idx.and_then(|i| cols.get(i)) {
                 Some(MemColumn::Timestamp(v)) => v.last().copied(),
                 _ => None,
@@ -1138,7 +1166,7 @@ impl MemTable {
             let cols = partitions.get(&date).expect("partition checked above");
             match schema
                 .iter()
-                .position(|c| c.ty == ColumnType::Timestamp)
+                .position(|c| c.is_timestamp_column())
                 .and_then(|i| cols.get(i))
             {
                 Some(MemColumn::Timestamp(v)) => v.clone(),
@@ -1162,7 +1190,7 @@ impl MemTable {
                 *col = col.permuted(&perm);
             }
             // Recompute sorted/last_ts over the rewritten storage.
-            if let Some(ts_idx) = schema.iter().position(|c| c.ty == ColumnType::Timestamp) {
+            if let Some(ts_idx) = schema.iter().position(|c| c.is_timestamp_column()) {
                 if let Some(MemColumn::Timestamp(v)) = cols.get(ts_idx) {
                     let sorted = crate::attributes::is_sorted(v);
                     let last = v.last().copied();
@@ -1703,13 +1731,20 @@ impl DiskTable {
                 // contract: appends to them fail, and every in-process
                 // seal/close bumps this date's generation via
                 // `invalidate_date`, so a closed entry at the current
-                // generation needs no filesystem revalidation
-                // (Phase 7c Q12: CURRENT read + per-column metadata +
-                // `.closed` probe cost ~150-260µs/query warm). Open
+                // generation needs no metadata revalidation (Phase 7c
+                // Q12: per-column metadata + `.closed` probe cost
+                // ~150-260µs/query warm). The CURRENT/storage_dir
+                // check stays even for closed entries: a background
+                // seal queued by a since-dropped engine can flip the
+                // generation without bumping THIS handle's generation
+                // (see the refresh-path reuse check below). Open
                 // partitions keep the full check below (also catches
                 // the Table-level auto-seal, which flips CURRENT for
                 // older partitions without a catalog generation bump).
-                let closed_current = entry.closed && entry.generation == gen;
+                let closed_current = entry.closed
+                    && entry.generation == gen
+                    && crate::partition::resolve_storage_dir(entry.template.path())
+                        == entry.template.storage_dir();
                 // `storage_dir` check: a seal flips CURRENT to a new
                 // generation under the same row count — the template
                 // must be refreshed when the live generation moved.
@@ -1769,7 +1804,17 @@ impl DiskTable {
         let mut cache = crate::lock(&self.cache);
         let gen = cache.generations.get(&date).copied().unwrap_or(0);
         if let Some(entry) = cache.entries.get(&date) {
-            if entry.row_count == rc && entry.generation == gen && entry.closed == closed {
+            // `storage_dir` must match the freshly resolved template's:
+            // a seal can flip CURRENT under the same row count /
+            // cache generation / closed flag (e.g. a bg-seal job queued
+            // by a dropped engine publishing after reopen, which
+            // invalidates the OLD handle only). Reusing the pre-flip
+            // template then scans rows in stale coordinates.
+            if entry.row_count == rc
+                && entry.generation == gen
+                && entry.closed == closed
+                && entry.template.storage_dir() == fresh.storage_dir()
+            {
                 cache.clock += 1;
                 let used = cache.clock;
                 let entry = cache.entries.get_mut(&date).ok_or_else(|| {
@@ -1798,7 +1843,11 @@ impl DiskTable {
                     updated,
                 });
             }
-            if !closed && !entry.closed && rc >= entry.row_count {
+            if !closed
+                && !entry.closed
+                && rc >= entry.row_count
+                && entry.template.storage_dir() == fresh.storage_dir()
+            {
                 let old_rows = entry.row_count;
                 for (col, gi) in entry.template.cached_group_indexes() {
                     if gi.row_count() != old_rows {
@@ -1883,6 +1932,23 @@ pub struct TableHandle {
     kind: TableKind,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
+    /// PRIMARY KEY column names, in key order (empty = unkeyed table).
+    /// Keyed-table uniqueness/upsert design: see `src/sql/keyed.rs`
+    /// and `docs/USER-GUIDE.md`. Persisted on disk as the stable
+    /// column ids in the table-level `<root>/<table>.primarykey`
+    /// file (beside `<table>.cluster`) and in the WAL `CreateTable`
+    /// payload (trailing ids, keyed tables only); loaded at
+    /// discovery/apply. Tables without a key pay only this
+    /// empty-vec check on the append seam.
+    primary_key: Vec<String>,
+    /// In-memory live-key index for keyed tables (canonical key
+    /// encodings → membership), so enforcement costs O(batch)
+    /// instead of a full scan per statement. Shared (`Arc`) across
+    /// handle swaps: ALTER/RENAME publish hands this same index to
+    /// the successor handle, so it stays exact without a rebuild.
+    /// Unkeyed tables hold an always-empty index. See
+    /// `super::keyed::PkIndex` for the maintenance seams and bounds.
+    pk_index: std::sync::Arc<super::keyed::PkIndex>,
     /// Schema version (design §4.1): 1 at CREATE, +1 per ALTER.
     /// Loaded from the `.schema` `#version` header at discovery;
     /// in-memory/virtual handles are version 1 until ALTER swaps
@@ -1910,8 +1976,11 @@ pub struct TableHandle {
     /// held for the whole standalone DELETE statement (scan +
     /// commit). INSERT/COPY/SELECT never take it, so a long scan
     /// never stalls appends — their rows simply land beyond the
-    /// DELETE's statement snapshot and survive (§2.2).
-    delete_lock: parking_lot::Mutex<()>,
+    /// DELETE's statement snapshot and survive (§2.2). Reentrant
+    /// since keyed-table upserts (`ON CONFLICT DO UPDATE`) hold it
+    /// across their internal UPDATE calls on the same thread; the
+    /// lock order is always delete_lock before commit_lock.
+    delete_lock: parking_lot::ReentrantMutex<()>,
     /// Set when this handle is superseded in the catalog (ALTER /
     /// RENAME swap, design §2.5): snapshot acquisition on a retired
     /// handle fails `SchemaChanged` instead of reading the old
@@ -1949,6 +2018,15 @@ pub struct TableHandle {
     /// library has no feed and leaves this uninitialised.
     #[cfg(feature = "server")]
     pub(crate) subscription_hub: Arc<super::subscription::SubscriptionHub>,
+    /// Declared table constraints, as seen by the `information_schema`
+    /// and `pg_constraint` views. Empty until the keyed-table branch
+    /// calls `set_constraints` — never invented from column types.
+    constraints: ConstraintStore,
+    /// Cumulative tuple counters behind `pg_stat_user_tables`. Lock-free:
+    /// the INSERT path pays one relaxed atomic add per batch. Shared with
+    /// the in-memory table so its DELETE/UPDATE publishes bump the same
+    /// counters the catalog view reads.
+    stats: Arc<TableStats>,
 }
 
 /// Writer-preferring read/write gate for atomic publish (design
@@ -2085,6 +2163,33 @@ impl TableHandle {
         self.cluster_by.as_deref()
     }
 
+    /// PRIMARY KEY column names in key order (empty = unkeyed).
+    pub fn primary_key(&self) -> &[String] {
+        &self.primary_key
+    }
+
+    /// Whether this table carries a PRIMARY KEY.
+    pub fn is_keyed(&self) -> bool {
+        !self.primary_key.is_empty()
+    }
+
+    /// Schema indexes of the PRIMARY KEY columns, in key order.
+    /// Columns missing from the schema (a stale handle across an
+    /// ALTER that we refuse for keyed tables) are skipped, never
+    /// panicked on.
+    pub fn primary_key_indexes(&self) -> Vec<usize> {
+        self.primary_key
+            .iter()
+            .filter_map(|name| self.schema.iter().position(|c| &c.name == name))
+            .collect()
+    }
+
+    /// This keyed table's in-memory live-key index (empty for
+    /// unkeyed tables, which never consult it).
+    pub(crate) fn pk_index(&self) -> &std::sync::Arc<super::keyed::PkIndex> {
+        &self.pk_index
+    }
+
     /// Schema version (design §4.1): 1 at CREATE, +1 per ALTER.
     pub fn schema_version(&self) -> u64 {
         self.schema_version
@@ -2094,6 +2199,34 @@ impl TableHandle {
     /// handles).
     pub fn table_id(&self) -> u64 {
         self.table_id
+    }
+
+    /// Declared constraints, as reported by `information_schema` and
+    /// `pg_constraint`. Empty until the keyed-table branch populates them.
+    pub fn constraints(&self) -> Vec<TableConstraint> {
+        self.constraints.all()
+    }
+
+    /// Replace the declared constraints (called by the keyed-table
+    /// branch at CREATE/ALTER time). One small change there is enough for
+    /// every client-introspection view to report real PRIMARY KEYs.
+    pub fn set_constraints(&self, constraints: Vec<TableConstraint>) {
+        self.constraints.set_for_table(&self.name, constraints);
+    }
+
+    /// Cumulative tuple counters behind `pg_stat_user_tables`.
+    pub fn table_stats(&self) -> &TableStats {
+        self.stats.as_ref()
+    }
+
+    /// Number of date partitions currently holding data.
+    ///
+    /// Uses `list_dates_with_rows` (not `list_dates`) so the internal
+    /// empty `1970.01.01` partition materialised at CREATE is not
+    /// reported to clients as if it held data: the user-facing count
+    /// must match the dates a query can actually return rows for.
+    pub fn partition_count(&self) -> usize {
+        self.list_dates_with_rows().map_or(0, |d| d.len())
     }
 
     /// Clone of the underlying disk `Table` for the background seal
@@ -2520,6 +2653,7 @@ impl TableHandle {
                 let _commit = self.commit_guard();
                 let outcome = disk.lock().vacuum_partition(date)?;
                 disk.invalidate_date(date);
+                self.stats.note_vacuum(super::value::now_ns());
                 if outcome.deleted_removed > 0 {
                     if let Ok(cur) = self.row_count_for_date_gated(date) {
                         self.set_visible_count_gated(
@@ -2536,9 +2670,7 @@ impl TableHandle {
     /// Index of the designated timestamp column: the table's first
     /// `TIMESTAMP` column, which keys the daily partitions.
     pub fn designated_ts_index(&self) -> Option<usize> {
-        self.schema
-            .iter()
-            .position(|c| c.ty == ColumnType::Timestamp)
+        self.schema.iter().position(|c| c.is_timestamp_column())
     }
 
     /// Existing partition dates, ascending.
@@ -2595,16 +2727,18 @@ impl TableHandle {
     pub(crate) fn delete_guard(
         &self,
         cancel: Option<&super::cancel::CancelToken>,
-    ) -> Result<parking_lot::MutexGuard<'_, ()>> {
+    ) -> Result<parking_lot::ReentrantMutexGuard<'_, ()>> {
+        // `ReentrantMutex` has no timed try-lock in parking_lot 0.12;
+        // spin on `try_lock` (immediate success for the owning
+        // thread, which is what keyed upserts' nested UPDATEs need)
+        // with the same cancellation cadence as before.
         loop {
-            if let Some(guard) = self
-                .delete_lock
-                .try_lock_for(std::time::Duration::from_millis(1))
-            {
+            if let Some(guard) = self.delete_lock.try_lock() {
                 super::cancel::check_token(cancel)?;
                 return Ok(guard);
             }
             super::cancel::check_token(cancel)?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -2908,6 +3042,9 @@ impl TableHandle {
     /// feeding the live ring at the delete commit's durable seq (PUBSUB
     /// design §9 DELETE consistency).
     pub(crate) fn publish_deleted_batch_at(&self, targets: &[(Date, Arc<DeletedState>)], seq: u64) {
+        let deleted: usize = targets.iter().map(|(_, s)| s.deleted_count).sum();
+        let txid = targets.first().map_or(0, |(_, s)| s.txid);
+        self.stats.record_deletes(deleted, txid);
         if let TableKind::Disk(disk) = &self.kind {
             {
                 let _gate = self.publish_gate.write();
@@ -2942,6 +3079,12 @@ impl TableHandle {
     /// As [`Self::publish_updated_batch`], advancing `publish_seq` and
     /// feeding the live ring at the update commit's durable seq.
     pub(crate) fn publish_updated_batch_at(&self, targets: &[(Date, Arc<UpdatedState>)], seq: u64) {
+        let updated: usize = targets
+            .iter()
+            .map(|(_, s)| s.patches.first().map_or(0, |p| p.positions.len()))
+            .sum();
+        let txid = targets.first().map_or(0, |(_, s)| s.txid);
+        self.stats.record_updates(updated, txid);
         if let TableKind::Disk(disk) = &self.kind {
             {
                 let _gate = self.publish_gate.write();
@@ -2960,6 +3103,43 @@ impl TableHandle {
             self.advance_publish_seq(seq);
             #[cfg(feature = "server")]
             self.subscription_hub.publish(seq);
+        }
+    }
+
+    /// Current seeded `updated`-overlay map entry for `date`
+    /// (`None` = no entry; `Some(None)` = entry present, no overlay).
+    /// Used by the record-capture undo path (see `sql::keyed`) to
+    /// snapshot and later restore the exact pre-statement entry.
+    pub(crate) fn updated_entry(
+        &self,
+        date: Date,
+    ) -> Option<Option<std::sync::Arc<crate::partition::UpdatedState>>> {
+        match &self.kind {
+            TableKind::Disk(disk) => crate::lock(&disk.updated).get(&date).cloned(),
+            TableKind::Mem(_) => None,
+        }
+    }
+
+    /// Restore a seeded `updated`-overlay entry previously taken with
+    /// [`Self::updated_entry`] (removing the entry when `prev` is
+    /// `None`). Takes the publish-write gate so grouped snapshots
+    /// observe the restore atomically.
+    pub(crate) fn restore_updated_entry(
+        &self,
+        date: Date,
+        prev: Option<Option<std::sync::Arc<crate::partition::UpdatedState>>>,
+    ) {
+        if let TableKind::Disk(disk) = &self.kind {
+            let _gate = self.publish_gate.write();
+            let mut map = crate::lock(&disk.updated);
+            match prev {
+                Some(entry) => {
+                    map.insert(date, entry);
+                }
+                None => {
+                    map.remove(&date);
+                }
+            }
         }
     }
 
@@ -3162,20 +3342,25 @@ impl TableHandle {
             let date = Date::new(2026, 1, 1)?;
             mem.append(&schema, date, columns);
         }
+        let stats = Arc::clone(mem.stats());
         Ok(Arc::new(TableHandle {
             name,
             schema,
             kind: TableKind::Mem(mem),
             cluster_by: None,
+            primary_key: Vec::new(),
+            pk_index: super::keyed::PkIndex::new(),
             schema_version: 1,
             table_id: 0,
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
-            delete_lock: parking_lot::Mutex::new(()),
+            delete_lock: parking_lot::ReentrantMutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
             publish_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "server")]
             subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
+            constraints: ConstraintStore::default(),
+            stats,
         }))
     }
 
@@ -3224,7 +3409,7 @@ impl TableHandle {
         if rows.is_empty() {
             return Ok(0);
         }
-        match &self.kind {
+        let appended = match &self.kind {
             TableKind::Disk(disk) => {
                 // Single-partition direct append: serialize against
                 // whole-statement writers, pre-insert the watermark,
@@ -3247,7 +3432,7 @@ impl TableHandle {
                 // catalog): reconcile any watermark a
                 // vacuum-filtering seal left above physical.
                 self.reconcile_auto_sealed_visible(date);
-                Ok(appended)
+                appended
             }
             TableKind::Mem(mem) => {
                 let symbols = mem_symbols.ok_or_else(|| {
@@ -3276,9 +3461,15 @@ impl TableHandle {
                         self.subscription_hub.publish(seq);
                     }
                 }
-                Ok(rows.len())
+                rows.len()
             }
-        }
+        };
+        // One relaxed atomic per user-facing INSERT/COPY batch. Apply-side
+        // appends (`append_columns_data*`) are deliberately NOT counted:
+        // the leader applies its own WAL records too, so counting both
+        // would double-report every replicated insert.
+        self.stats.record_inserts(appended);
+        Ok(appended)
     }
 
     /// Published (visible) row count of one partition (0 when
@@ -3350,7 +3541,7 @@ impl TableHandle {
             return Err(Error::TypeError("append with no columns".into()));
         }
         let rows = columns.first().map_or(0, ColumnData::len);
-        match &self.kind {
+        let appended = match &self.kind {
             TableKind::Disk(disk) => {
                 // Pre-insert the watermark BEFORE bytes land so no
                 // reader can lazy-load a mid-append tail. Deliberately
@@ -3371,7 +3562,7 @@ impl TableHandle {
                 // Unpublished statement tails have physical >=
                 // visible, so reconcile is a no-op for them.
                 self.reconcile_auto_sealed_visible(date);
-                Ok(appended)
+                appended
             }
             TableKind::Mem(mem) => {
                 let symbols = mem_symbols.ok_or_else(|| {
@@ -3379,9 +3570,11 @@ impl TableHandle {
                 })?;
                 let mem_cols = data_to_mem_columns(&self.schema, columns, symbols)?;
                 mem.append(&self.schema, date, mem_cols);
-                Ok(rows)
+                rows
             }
-        }
+        };
+        self.stats.record_inserts(appended);
+        Ok(appended)
     }
 
     /// Borrowed-slice counterpart of [`Self::append_columns_data`]
@@ -3408,7 +3601,7 @@ impl TableHandle {
             return Err(Error::TypeError("append with no columns".into()));
         }
         let rows = columns.first().map_or(0, ColumnData::len);
-        match &self.kind {
+        let appended = match &self.kind {
             TableKind::Disk(disk) => {
                 disk.ensure_visible_entry(date)?;
                 let appended = {
@@ -3418,7 +3611,7 @@ impl TableHandle {
                     a
                 };
                 self.reconcile_auto_sealed_visible(date);
-                Ok(appended)
+                appended
             }
             TableKind::Mem(mem) => {
                 let symbols = mem_symbols.ok_or_else(|| {
@@ -3426,9 +3619,11 @@ impl TableHandle {
                 })?;
                 let mem_cols = data_to_mem_columns(&self.schema, columns.to_vec(), symbols)?;
                 mem.append(&self.schema, date, mem_cols);
-                Ok(rows)
+                rows
             }
-        }
+        };
+        self.stats.record_inserts(appended);
+        Ok(appended)
     }
 
     /// Preflight for replicated appends: ensure writers for `date`
@@ -3668,6 +3863,10 @@ impl TableHandle {
                 // cluster setting on reopen.
                 let _ = std::fs::remove_file(root.join(format!("{}.cluster", self.name)));
                 let _ = std::fs::remove_file(root.join(format!("{}.cluster.tmp", self.name)));
+                // Same for the PRIMARY KEY config: a later unkeyed
+                // CREATE of the same name must not resurrect a key.
+                let _ = std::fs::remove_file(root.join(format!("{}.primarykey", self.name)));
+                let _ = std::fs::remove_file(root.join(format!("{}.primarykey.tmp", self.name)));
                 crate::partition::sync_dir_best_effort(root);
                 Ok(())
             }
@@ -4376,6 +4575,7 @@ impl crate::Engine {
     /// transform / RENAME mem: the transformed/shared `MemTable`
     /// replaces the constructor's empty one). Disk backends fall
     /// back to the standard constructor (the mem table is unused).
+    #[allow(dead_code)] // kept as the unkeyed convenience constructor
     pub(crate) fn make_table_handle_with_mem(
         &self,
         name: String,
@@ -4385,32 +4585,92 @@ impl crate::Engine {
         schema_version: u64,
         mem: Arc<MemTable>,
     ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_with_mem_pk(
+            name,
+            schema,
+            cluster_by,
+            Vec::new(),
+            table_id,
+            schema_version,
+            mem,
+        )
+    }
+
+    /// [`Self::make_table_handle_with_mem`] with an explicit PRIMARY
+    /// KEY (ALTER/RENAME publish of a keyed table preserves the key).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_with_mem_pk(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+        mem: Arc<MemTable>,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_with_mem_pk_index(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            mem,
+            None,
+        )
+    }
+
+    /// [`Self::make_table_handle_with_mem_pk`] with an explicit
+    /// prebuilt PRIMARY KEY index (ALTER/RENAME publish transfers
+    /// the predecessor handle's index so enforcement stays exact
+    /// across the swap).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_with_mem_pk_index(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+        mem: Arc<MemTable>,
+        pk_index: Option<std::sync::Arc<super::keyed::PkIndex>>,
+    ) -> Result<Arc<TableHandle>> {
         match self.backend() {
             Backend::Mem { .. } => {
                 let mut schema = schema;
                 crate::types::normalize_column_ids(&mut schema);
+                let stats = Arc::clone(mem.stats());
                 Ok(Arc::new(TableHandle {
                     name,
                     schema,
                     kind: TableKind::Mem(mem),
                     cluster_by,
+                    primary_key,
+                    pk_index: pk_index.unwrap_or_else(super::keyed::PkIndex::new),
                     schema_version,
                     table_id,
                     commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
-                    delete_lock: parking_lot::Mutex::new(()),
+                    delete_lock: parking_lot::ReentrantMutex::new(()),
                     retired: std::sync::atomic::AtomicBool::new(false),
                     publish_gate: PublishGate::new(),
                     publish_seq: std::sync::atomic::AtomicU64::new(0),
                     #[cfg(feature = "server")]
                     subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
+                    constraints: ConstraintStore::default(),
+                    stats,
                 }))
             }
-            Backend::Disk { .. } => self.make_table_handle_cluster_versioned(
+            Backend::Disk { .. } => self.make_table_handle_cluster_versioned_pk_index(
                 name,
                 schema,
                 cluster_by,
+                primary_key,
                 table_id,
                 schema_version,
+                true,
+                pk_index,
             ),
         }
     }
@@ -4446,7 +4706,87 @@ impl crate::Engine {
         table_id: u64,
         schema_version: u64,
     ) -> Result<Arc<TableHandle>> {
-        self.make_table_handle_inner(name, schema, cluster_by, table_id, schema_version, true)
+        self.make_table_handle_cluster_versioned_pk(
+            name,
+            schema,
+            cluster_by,
+            Vec::new(),
+            table_id,
+            schema_version,
+            true,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster_versioned`] with an explicit
+    /// PRIMARY KEY (CREATE/apply/discovery of a keyed table).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_cluster_versioned_pk(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+        persist_cluster: bool,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_cluster_versioned_pk_index(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            persist_cluster,
+            None,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster_versioned_pk`] with an
+    /// explicit prebuilt PRIMARY KEY index (ALTER/RENAME publish).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_cluster_versioned_pk_index(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+        persist_cluster: bool,
+        pk_index: Option<std::sync::Arc<super::keyed::PkIndex>>,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_inner(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            persist_cluster,
+            pk_index,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster`] with an explicit PRIMARY
+    /// KEY (replicated CREATE apply).
+    pub(crate) fn make_table_handle_cluster_pk(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+    ) -> Result<Arc<TableHandle>> {
+        let table_id = crate::types::stable_table_id(&name);
+        self.make_table_handle_cluster_versioned_pk(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            1,
+            true,
+        )
     }
 
     /// Like [`Self::make_table_handle_cluster_versioned`] but does
@@ -4454,6 +4794,7 @@ impl crate::Engine {
     /// publish owns that file with an atomic rewrite of its own, and
     /// a second non-atomic write here could tear it in a crash
     /// window after the flips (design §4.3 step 5).
+    #[allow(dead_code)] // kept as the unkeyed convenience constructor
     pub(crate) fn make_table_handle_cluster_versioned_unpersisted(
         &self,
         name: String,
@@ -4462,7 +4803,63 @@ impl crate::Engine {
         table_id: u64,
         schema_version: u64,
     ) -> Result<Arc<TableHandle>> {
-        self.make_table_handle_inner(name, schema, cluster_by, table_id, schema_version, false)
+        self.make_table_handle_cluster_versioned_pk(
+            name,
+            schema,
+            cluster_by,
+            Vec::new(),
+            table_id,
+            schema_version,
+            false,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster_versioned_unpersisted`]
+    /// with an explicit PRIMARY KEY (ALTER/RENAME publish).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_cluster_versioned_unpersisted_pk(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_cluster_versioned_unpersisted_pk_index(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            None,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster_versioned_unpersisted_pk`]
+    /// with an explicit prebuilt PRIMARY KEY index.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_cluster_versioned_unpersisted_pk_index(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+        pk_index: Option<std::sync::Arc<super::keyed::PkIndex>>,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_cluster_versioned_pk_index(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            false,
+            pk_index,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4471,13 +4868,19 @@ impl crate::Engine {
         name: String,
         mut schema: Vec<ColumnDef>,
         cluster_by: Option<String>,
+        primary_key: Vec<String>,
         table_id: u64,
         schema_version: u64,
         persist_cluster: bool,
+        pk_index: Option<std::sync::Arc<super::keyed::PkIndex>>,
     ) -> Result<Arc<TableHandle>> {
         crate::types::normalize_column_ids(&mut schema);
-        let kind = match self.backend() {
-            Backend::Mem { .. } => TableKind::Mem(Arc::new(MemTable::new())),
+        let (kind, stats) = match self.backend() {
+            Backend::Mem { .. } => {
+                let mem = Arc::new(MemTable::new());
+                let stats = Arc::clone(mem.stats());
+                (TableKind::Mem(mem), stats)
+            }
             Backend::Disk { db } => {
                 let mut table = if persist_cluster {
                     db.create_table_with_options(&name, schema.clone(), cluster_by.clone())?
@@ -4541,15 +4944,18 @@ impl crate::Engine {
                     }
                 }
                 table.delegate_bg_seal();
-                TableKind::Disk(Arc::new(DiskTable {
-                    table: std::sync::Mutex::new(table),
-                    cache: std::sync::Mutex::new(PartitionCacheState::default()),
-                    capacity: self.options.partition_cache_capacity,
-                    visible: std::sync::Mutex::new(visible),
-                    deleted: std::sync::Mutex::new(deleted),
-                    updated: std::sync::Mutex::new(HashMap::new()),
-                    read_only,
-                }))
+                (
+                    TableKind::Disk(Arc::new(DiskTable {
+                        table: std::sync::Mutex::new(table),
+                        cache: std::sync::Mutex::new(PartitionCacheState::default()),
+                        capacity: self.options.partition_cache_capacity,
+                        visible: std::sync::Mutex::new(visible),
+                        deleted: std::sync::Mutex::new(deleted),
+                        updated: std::sync::Mutex::new(HashMap::new()),
+                        read_only,
+                    })),
+                    Arc::new(TableStats::default()),
+                )
             }
         };
         let handle = Arc::new(TableHandle {
@@ -4557,15 +4963,19 @@ impl crate::Engine {
             schema,
             kind,
             cluster_by,
+            primary_key,
+            pk_index: pk_index.unwrap_or_else(super::keyed::PkIndex::new),
             schema_version,
             table_id,
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
-            delete_lock: parking_lot::Mutex::new(()),
+            delete_lock: parking_lot::ReentrantMutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
             publish_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "server")]
             subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
+            constraints: ConstraintStore::default(),
+            stats,
         });
         // Let standalone (Table-target) vacuum publishes adjust this
         // handle's visible watermark (see `bg_seal::register_handle`).

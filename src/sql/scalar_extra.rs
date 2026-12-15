@@ -209,12 +209,25 @@ pub(crate) fn extract_float_field(field: &str, ns: i64) -> Option<f64> {
     let f = field.trim();
     if f.eq_ignore_ascii_case("epoch") {
         Some(ns as f64 / NS_PER_SECOND as f64)
+    } else if f.eq_ignore_ascii_case("second") || f.eq_ignore_ascii_case("seconds") {
+        // PostgreSQL keeps the fractional part for SECOND too; the
+        // milliseconds/microseconds fields below already do this.
+        Some(ns.rem_euclid(60 * NS_PER_SECOND) as f64 / NS_PER_SECOND as f64)
     } else if f.eq_ignore_ascii_case("millisecond") || f.eq_ignore_ascii_case("milliseconds") {
         Some(ns.rem_euclid(60 * NS_PER_SECOND) as f64 / 1_000_000.0)
     } else if f.eq_ignore_ascii_case("microsecond") || f.eq_ignore_ascii_case("microseconds") {
         Some(ns.rem_euclid(60 * NS_PER_SECOND) as f64 / 1_000.0)
     } else {
         None
+    }
+}
+
+/// Date-returning helpers build a midnight timestamp first; re-tag it as
+/// the engine's DATE value (the bytes are the same UTC-midnight ns).
+fn as_date_value(v: Value) -> Value {
+    match v {
+        Value::Timestamp(ns) => Value::Date(super::value::start_of_day_ns(ns)),
+        other => other,
     }
 }
 
@@ -643,6 +656,22 @@ pub(crate) fn apply_extra(
     dict: &SymSnapshot,
     now_ns: i64,
 ) -> Result<Option<Value>> {
+    // Report-style PostgreSQL functions live in their own module so the
+    // shared dispatchers stay small (see docs/USER-GUIDE.md).
+    match name {
+        "to_hex" => return super::report_funcs::to_hex(args).map(Some),
+        "md5" => return super::report_funcs::md5(args, dict).map(Some),
+        "translate" => return super::report_funcs::translate(args, dict).map(Some),
+        "overlay" => return super::report_funcs::overlay(args, dict).map(Some),
+        "like_escape" | "ilike_escape" => {
+            return super::report_funcs::like_escape(args, dict, false, name == "ilike_escape")
+                .map(Some)
+        }
+        "similar_to" | "not_similar_to" => {
+            return super::report_funcs::similar_to(args, dict, name == "not_similar_to").map(Some)
+        }
+        _ => {}
+    }
     let value = match name {
         "cbrt" => {
             if arg(args, 0).is_null() {
@@ -984,12 +1013,12 @@ pub(crate) fn apply_extra(
                 regexp_match(&text, &pattern, &flags)?
             }
         }
-        "current_date" => Value::Timestamp(start_of_day_ns(now_ns)),
+        "current_date" => Value::Date(start_of_day_ns(now_ns)),
         "date" => {
             if arg(args, 0).is_null() {
                 Value::Null
             } else {
-                Value::Timestamp(start_of_day_ns(ts_arg(arg(args, 0))?))
+                Value::Date(start_of_day_ns(ts_arg(arg(args, 0))?))
             }
         }
         "time_bucket" => {
@@ -1026,7 +1055,7 @@ pub(crate) fn apply_extra(
             } else {
                 let text = text_arg(arg(args, 0), dict)?;
                 let fmt = text_arg(arg(args, 1), dict)?;
-                parse_timestamp_fmt(&text, &fmt, true)?
+                as_date_value(parse_timestamp_fmt(&text, &fmt, true)?)
             }
         }
         "to_timestamp" => {
@@ -1050,7 +1079,7 @@ pub(crate) fn apply_extra(
                 let y = int_arg(arg(args, 0), "make_date year")?;
                 let m = int_arg(arg(args, 1), "make_date month")?;
                 let d = int_arg(arg(args, 2), "make_date day")?;
-                make_timestamp_value(y, m, d, 0, 0, 0.0)?
+                as_date_value(make_timestamp_value(y, m, d, 0, 0, 0.0)?)
             }
         }
         "make_timestamp" => {
@@ -1076,7 +1105,16 @@ pub(crate) fn apply_extra(
                 datediff(&unit, start, end)?
             }
         }
-        "year" | "month" | "day" | "hour" | "minute" | "second" => {
+        "second" | "seconds" => {
+            if arg(args, 0).is_null() {
+                Value::Null
+            } else {
+                let ns = ts_arg(arg(args, 0))?;
+                // PostgreSQL's second() keeps the fractional part.
+                Value::Float(extract_float_field("second", ns).unwrap_or(0.0))
+            }
+        }
+        "year" | "month" | "day" | "hour" | "minute" => {
             if arg(args, 0).is_null() {
                 Value::Null
             } else {

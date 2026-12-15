@@ -708,10 +708,16 @@ fn publish(
             }
         }
     }
+    // Prefer the currently-registered handle over the carried one
+    // (same cross-engine hazard as `bg_seal::publish`): a vacuum
+    // queued by a since-dropped engine must take the live handle's
+    // guards and invalidate ITS snapshot cache, not the dead one's.
+    let guard_handle =
+        crate::bg_seal::lookup_handle(&job.root).unwrap_or_else(|| Arc::clone(&job.handle));
     let mut outcome = {
-        let _commit = job.handle.commit_guard();
+        let _commit = guard_handle.commit_guard();
         let _seal_pub = crate::cluster::seal_publish_guard();
-        let _pub_gate = job.handle.publish_write_guard();
+        let _pub_gate = guard_handle.publish_write_guard();
         let outcome = table.with_writers_for_seal(job.date, || {
             if target_retired(job) {
                 return Err(PublishError::Fence);
@@ -722,7 +728,7 @@ fn publish(
             // the built generation and the fence-refresh loop
             // rebuilds once the tx resolves — never flip under an
             // open in-place tail.
-            if job.handle.auto_seal_hold(job.date) {
+            if guard_handle.auto_seal_hold(job.date) {
                 return Err(PublishError::Fence);
             }
             let current =
@@ -742,7 +748,7 @@ fn publish(
         });
         let outcome = outcome?;
         {
-            let handle = &job.handle;
+            let handle = &guard_handle;
             handle.invalidate_date_bg(job.date);
             if let Some(deleted) = &job.fence.deleted {
                 let below = deleted.deleted_below(job.fence.rows);

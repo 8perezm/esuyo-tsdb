@@ -101,22 +101,23 @@ pub use schema_alter::{
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use sql::{
-    arm_delete_pause_for, arm_snapshot_pause_for, arm_update_pause_for,
-    delete_fault_checkpoint_disarm, delete_pause_reached, release_delete_pause,
-    release_snapshot_pause, release_update_pause, set_delete_fault, set_tx_fault, set_update_fault,
+    arm_delete_pause_for, arm_snapshot_pause_for, arm_update_pause_for, bars_fastpath_hits,
+    batch_fault_checkpoint_disarm, delete_fault_checkpoint_disarm, delete_pause_reached,
+    release_delete_pause, release_snapshot_pause, release_update_pause, reset_bars_fastpath_hits,
+    set_bars_fastpath_enabled, set_batch_fault, set_delete_fault, set_tx_fault, set_update_fault,
     snapshot_pause_reached, update_fault_checkpoint_disarm, update_pause_reached,
 };
 pub use sql::{
     CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,
-    SymSnapshot, TxOutcome, Value, DELETE_FAULT_AFTER_FLIPS, DELETE_FAULT_AFTER_JOURNAL,
-    DELETE_FAULT_AFTER_LOG, DELETE_FAULT_AFTER_PUBLISH, DELETE_FAULT_AFTER_STAGING,
-    DELETE_FAULT_BEFORE_APPLY_PUBLISH, DELETE_FAULT_BEFORE_JOURNAL_FSYNC, DELETE_FAULT_BEFORE_LOG,
-    DELETE_FAULT_BETWEEN_FLIPS, TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY,
-    TX_FAULT_AFTER_PUBLISH_MOVES, TX_FAULT_MID_MERGE_COLUMN, TX_FAULT_MID_PUBLISH,
-    TX_FAULT_MID_SEGMENT_RENAME, UPDATE_FAULT_AFTER_FLIPS, UPDATE_FAULT_AFTER_JOURNAL,
-    UPDATE_FAULT_AFTER_LOG, UPDATE_FAULT_AFTER_PUBLISH, UPDATE_FAULT_AFTER_STAGING,
-    UPDATE_FAULT_BEFORE_APPLY_PUBLISH, UPDATE_FAULT_BEFORE_JOURNAL_FSYNC, UPDATE_FAULT_BEFORE_LOG,
-    UPDATE_FAULT_BETWEEN_FLIPS,
+    SymSnapshot, TxOutcome, Value, BATCH_FAULT_AFTER_LOG, BATCH_FAULT_BEFORE_LOG,
+    DELETE_FAULT_AFTER_FLIPS, DELETE_FAULT_AFTER_JOURNAL, DELETE_FAULT_AFTER_LOG,
+    DELETE_FAULT_AFTER_PUBLISH, DELETE_FAULT_AFTER_STAGING, DELETE_FAULT_BEFORE_APPLY_PUBLISH,
+    DELETE_FAULT_BEFORE_JOURNAL_FSYNC, DELETE_FAULT_BEFORE_LOG, DELETE_FAULT_BETWEEN_FLIPS,
+    TX_FAULT_AFTER_CHUNK_LAND, TX_FAULT_AFTER_COMMIT_VERIFY, TX_FAULT_AFTER_PUBLISH_MOVES,
+    TX_FAULT_MID_MERGE_COLUMN, TX_FAULT_MID_PUBLISH, TX_FAULT_MID_SEGMENT_RENAME,
+    UPDATE_FAULT_AFTER_FLIPS, UPDATE_FAULT_AFTER_JOURNAL, UPDATE_FAULT_AFTER_LOG,
+    UPDATE_FAULT_AFTER_PUBLISH, UPDATE_FAULT_AFTER_STAGING, UPDATE_FAULT_BEFORE_APPLY_PUBLISH,
+    UPDATE_FAULT_BEFORE_JOURNAL_FSYNC, UPDATE_FAULT_BEFORE_LOG, UPDATE_FAULT_BETWEEN_FLIPS,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use symbol::set_symbol_flush_fault;
