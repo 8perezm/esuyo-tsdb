@@ -2590,7 +2590,12 @@ rows:
   `LEFT JOIN ... ON true` lateral is rewritten to a join against a
   derived table carrying the correlation keys, including a per-row
   `ORDER BY ... LIMIT` inside the lateral subquery (via a window
-  ranking partitioned by the keys).
+  ranking partitioned by the keys). An ungrouped aggregate projection
+  is the exception: an aggregate subquery always produces one row, so
+  a comma/CROSS lateral keeps the outer row when the inner group is
+  empty (`count` gives `0`, other aggregates `NULL`), just as
+  PostgreSQL does; a bare `count(...)` is coalesced to `0` on the
+  null-extended row.
 
   ```sql
   SELECT g, ord FROM generate_series(10, 12)
@@ -2605,8 +2610,8 @@ rows:
   empty inputs and duplicates, on disk and in memory. The correlated
   conjuncts must be equalities between an inner expression and an
   outer expression (plus inner-only / outer-only conjuncts, and — for
-  `EXISTS` and the `LIMIT 1` scalar shapes — single mixed comparisons
-  such as `q.bid > t.px` or the as-of bound `q.ts <= t.ts`):
+  `EXISTS` and the `LIMIT 1` scalar shapes — at most one mixed
+  comparison such as `q.bid > t.px` or the as-of bound `q.ts <= t.ts`):
 
   ```sql
   SELECT t.sym,
@@ -2619,14 +2624,20 @@ rows:
   ```
 
   Supported: `EXISTS`/`NOT EXISTS` (any position in an ungrouped
-  outer select, including mixed comparisons like
+  outer select, including a *single* mixed comparison like
   `EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.bid > t.px)`
-  and `q.bid <> t.px`, decided by per-key `MIN`/`MAX` summaries);
+  or `q.bid <> t.px`, decided by per-key `MIN`/`MAX` summaries.
+  Two or more mixed conjuncts are refused with `0A000`: independent
+  per-column extrema could be satisfied by different inner rows, so
+  combining them would silently return a wrong answer);
   scalar subqueries whose projection is an aggregate
   (`max`, `count`, … — a bare `count(...)` coalesces to `0` on the
   empty set, as in PostgreSQL); non-aggregate scalar subqueries
-  with `LIMIT` — `LIMIT 1` (any `OFFSET`), or `LIMIT n > 1` only
-  with an ORDER BY pinning the first row — the latest-row-per-key
+  with `LIMIT` — `LIMIT 1` (any `OFFSET`) takes the first row in the
+  given order (or the as-of row). `LIMIT n > 1` is NOT a first-row
+  shortcut: as in PostgreSQL it raises `21000` exactly when more
+  than one row would come back (with or without ORDER BY), and
+  returns the value when zero or one row qualifies. The latest-row-per-key
   shape is a hash join over a `row_number()` window partitioned by
   the correlation keys, and the as-of shapes
 
@@ -2639,7 +2650,11 @@ rows:
 
   (preceding as-of, and the reverse/following as-of
   `q.ts >= t.ts ORDER BY q.ts ASC LIMIT 1`) run as genuine ASOF
-  joins (sorted per-key lookup, not a nested loop of scans).
+  joins (sorted per-key lookup, not a nested loop of scans). If two
+  inner rows tie on the as-of key but project different values the
+  two engines may pick different tied rows: SQL leaves tie order
+  unspecified (review O1). A second, unique ORDER BY key is refused
+  rather than guessed, and ties projecting the same value agree.
   Non-aggregate scalar subqueries *without* `LIMIT` over equality
   correlation keys are also rewritten, with a per-key row-count
   guard that reproduces PostgreSQL exactly: zero rows yield `NULL`,
@@ -2668,8 +2683,9 @@ rows:
   `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate and
   `LIMIT` shapes above, and `LIMIT` inside `LATERAL`),
   non-aggregate scalar subqueries without `LIMIT` over
-  non-equality correlation, `LIMIT n > 1` scalar subqueries
-  without ORDER BY, correlated subqueries in outer-join `ON`
+  non-equality correlation, two or more mixed (non-equality)
+  conjuncts in an `EXISTS` subquery, correlated subqueries in
+  outer-join `ON`
   conditions, correlated subqueries in `UPDATE`/`DELETE`
   (still refused), row-dependent `LATERAL` table functions such as
   `generate_series(t.lo, t.hi)` (still refused), and

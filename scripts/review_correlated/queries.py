@@ -96,7 +96,7 @@ add("exists_eq_mixed", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i
 add("not_exists_ne", "SELECT o.id, NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.v <> o.v) FROM o ORDER BY o.id",
     "exists", True)
 add("exists_compound", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.v > o.v AND i.d < o.d) ORDER BY o.id",
-    "exists", True)
+    "exists", True, refused=True, note="two mixed conjuncts: clean 0A000 (D2), not a wrong answer")
 add("exists_inner_filter", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.v IS NOT NULL) ORDER BY o.id",
     "exists", True)
 add("exists_null_key", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.ks = o.ks) ORDER BY o.id",
@@ -234,6 +234,76 @@ add("scalar_limit2_agg", "SELECT sum(v) FROM (SELECT (SELECT i.tv FROM i WHERE i
     "scalar_limit2")
 add("scalar_limit2_ties", "SELECT o.id, (SELECT i.tv FROM i WHERE i.k = o.k ORDER BY i.ts LIMIT 2) FROM o ORDER BY o.id",
     "scalar_limit2", True)
+add("scalar_limit3_no_order", "SELECT o.id, (SELECT i.tv FROM i WHERE i.k = o.k LIMIT 3) FROM o ORDER BY o.id",
+    "scalar_limit2", True, note="PG 21000 when the group has >1 row")
+add("scalar_limit2_nullkey", "SELECT o.id, (SELECT i.tv FROM i WHERE i.ks = o.ks ORDER BY i.ts DESC LIMIT 2) FROM o ORDER BY o.id",
+    "scalar_limit2", True, note="NULL keys never match -> NULL")
+add("scalar_limit2_filter_one", "SELECT o.id, (SELECT i.tv FROM i WHERE i.k = o.k AND i.v > 8 ORDER BY i.ts DESC LIMIT 2) FROM o ORDER BY o.id",
+    "scalar_limit2", True, note="single-row group -> value, no error")
+add("scalar_limit2_offset", "SELECT o.id, (SELECT i.tv FROM i WHERE i.k = o.k ORDER BY i.ts DESC LIMIT 2 OFFSET 1) FROM o ORDER BY o.id",
+    "scalar_limit2_refused", True, refused=True, note="LIMIT n>1 with OFFSET needs a ranked row")
+
+# --- expanded D1 shapes: aggregates in LATERAL (incl. HAVING) --------------
+add("lat_agg_count_col", "SELECT o.id, s.c FROM o, LATERAL (SELECT count(i.v) AS c FROM i WHERE i.k = o.k) s ORDER BY o.id",
+    "lateral_agg_ext", True)
+add("lat_agg_sum", "SELECT o.id, s.s FROM o, LATERAL (SELECT sum(i.v) AS s FROM i WHERE i.k = o.k) s ORDER BY o.id",
+    "lateral_agg_ext", True)
+add("lat_agg_expr", "SELECT o.id, s.c FROM o, LATERAL (SELECT count(*) + 1 AS c FROM i WHERE i.k = o.k) s ORDER BY o.id",
+    "lateral_agg_ext", True, note="bare count inside a larger expression")
+add("lat_agg_count_distinct", "SELECT o.id, s.c FROM o, LATERAL (SELECT count(DISTINCT i.v) AS c FROM i WHERE i.k = o.k) s ORDER BY o.id",
+    "lateral_agg_ext", True)
+add("lat_agg_two_keys", "SELECT o.id, s.c FROM o, LATERAL (SELECT count(*) AS c FROM i WHERE i.k = o.k AND i.ks = o.ks) s ORDER BY o.id",
+    "lateral_agg_ext", True)
+add("lat_agg_null_key", "SELECT o.id, s.c FROM o, LATERAL (SELECT count(*) AS c FROM i WHERE i.ks = o.ks) s ORDER BY o.id",
+    "lateral_agg_ext", True)
+add("lat_cross_agg", "SELECT o.id, s.c FROM o CROSS JOIN LATERAL (SELECT count(*) AS c FROM i WHERE i.k = o.k) s ORDER BY o.id",
+    "lateral_agg_ext", True)
+add("lat_agg_having", "SELECT o.id, s.m FROM o, LATERAL (SELECT max(i.v) AS m FROM i WHERE i.k = o.k HAVING count(*) > 1) s ORDER BY o.id",
+    "lateral_agg_ext", True, refused=True, note="HAVING inside a LATERAL aggregate")
+add("lat_agg_having_count", "SELECT o.id, s.c FROM o CROSS JOIN LATERAL (SELECT count(*) AS c FROM i WHERE i.k = o.k HAVING count(*) > 0) s ORDER BY o.id",
+    "lateral_agg_ext", True, refused=True, note="HAVING inside a LATERAL aggregate")
+add("lat_left_agg_having", "SELECT o.id, s.m FROM o LEFT JOIN LATERAL (SELECT max(i.v) AS m FROM i WHERE i.k = o.k HAVING count(*) > 1) s ON true ORDER BY o.id",
+    "lateral_agg_ext", True, refused=True, note="HAVING inside a LATERAL aggregate")
+add("lat_join_agg_on", "SELECT o.id, s.m FROM o JOIN LATERAL (SELECT max(i.v) AS m FROM i WHERE i.k = o.k) s ON s.m > o.v ORDER BY o.id",
+    "lateral_agg_ext", True, note="aggregate lateral with an ON filter")
+
+# --- expanded shapes: nested LATERAL ---------------------------------------
+add("nested_lateral_chain", "SELECT o.id, s2.v FROM o, LATERAL (SELECT i.v FROM i WHERE i.k = o.k) s1, LATERAL (SELECT i2.v FROM i2 WHERE i2.k = s1.k) s2 ORDER BY o.id, s2.v",
+    "nested_lateral", True)
+add("nested_lateral_agg", "SELECT o.id, s2.m FROM o, LATERAL (SELECT i.k AS k FROM i WHERE i.k = o.k) s1, LATERAL (SELECT max(i2.v) AS m FROM i2 WHERE i2.k = s1.k) s2 ORDER BY o.id",
+    "nested_lateral", True, note="aggregate in the second LATERAL")
+add("nested_lateral_left_agg", "SELECT o.id, s2.m FROM o LEFT JOIN LATERAL (SELECT i.k AS k FROM i WHERE i.k = o.k) s1 ON true LEFT JOIN LATERAL (SELECT max(i2.v) AS m FROM i2 WHERE i2.k = s1.k) s2 ON true ORDER BY o.id",
+    "nested_lateral", True)
+add("nested_lateral_agg_empty", "SELECT o.id, s2.c FROM o, LATERAL (SELECT i.k AS k FROM i WHERE i.k = o.k AND i.v > 8) s1, LATERAL (SELECT count(*) AS c FROM i2 WHERE i2.k = s1.k) s2 ORDER BY o.id",
+    "nested_lateral", True, note="empty inner group in the second LATERAL")
+add("nested_lateral_two_agg", "SELECT o.id, s1.m, s2.m FROM o, LATERAL (SELECT max(i.v) AS m FROM i WHERE i.k = o.k) s1, LATERAL (SELECT max(i2.v) AS m FROM i2 WHERE i2.k = o.k) s2 ORDER BY o.id",
+    "nested_lateral", True)
+
+# --- expanded D2 shapes: EXISTS with 2/3 mixed predicates -------------------
+add("exists_2mixed_ne_lt", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.v <> o.v AND i.d < o.d) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True)
+add("exists_2mixed_gt_lt", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.v > o.v AND i.d < o.d) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True)
+add("exists_3mixed", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.v > o.v AND i.d < o.d AND i.id <> o.id) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True)
+add("exists_3mixed_nullkey", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.ks = o.ks AND i.v > o.v AND i.d < o.d) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True)
+add("exists_2mixed_same_col", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.v > o.v AND i.v < o.v + 10) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True, note="even on one column, 2 mixed conjuncts refuse")
+add("exists_eq_and_2mixed", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.ks = o.ks AND i.v > o.v AND i.d < o.d) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True)
+add("not_exists_2mixed_proj", "SELECT o.id, NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.v <> o.v AND i.d < o.d) FROM o ORDER BY o.id",
+    "exists_multi_refused", True, refused=True)
+add("exists_2mixed_isnd", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k IS NOT DISTINCT FROM o.k AND i.v > o.v AND i.d < o.d) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True, note="NULL-safe equality plus two mixed predicates")
+add("exists_isnd_single", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k IS NOT DISTINCT FROM o.k) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True, note="NULL-safe correlated equality")
+add("exists_2mixed_isnd_null", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.ks IS NOT DISTINCT FROM o.ks AND i.v <> o.v AND i.d > o.d) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True)
+add("exists_1mixed_isnd", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.v IS NOT DISTINCT FROM o.v AND i.d < o.d) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True)
+add("exists_2mixed_lt_gt", "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k AND i.n < o.n AND i.d > o.d) ORDER BY o.id",
+    "exists_multi_refused", True, refused=True)
 
 # --- documented refusals ---------------------------------------------------
 add("refused_scalar_non_eq", "SELECT o.id, (SELECT i.v FROM i WHERE i.k > o.k) FROM o ORDER BY o.id",

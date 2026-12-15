@@ -448,6 +448,72 @@ fn lateral_derived_tables_match_model() {
     );
 }
 
+/// An aggregate subquery always yields exactly one row, even over an
+/// empty group. A comma/CROSS LATERAL must therefore keep every outer
+/// row: COUNT becomes 0 and the other aggregates NULL (review D1).
+#[test]
+fn lateral_aggregate_empty_group_keeps_outer_row() {
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE lo2 (id LONG, k LONG)");
+    ok(&e, "CREATE TABLE li2 (k LONG, v LONG)");
+    ok(&e, "INSERT INTO lo2 VALUES (1, 1), (2, 2), (3, 1)");
+    ok(&e, "INSERT INTO li2 VALUES (1, 10), (1, 20)");
+
+    // Comma LATERAL: the k=2 outer row has no inner group.
+    let rows = value_rows(
+        &e,
+        "SELECT o.id, s.c, s.cv, s.m, s.s FROM lo2 o, LATERAL \
+         (SELECT count(*) AS c, count(i.v) AS cv, max(i.v) AS m, sum(i.v) AS s \
+          FROM li2 i WHERE i.k = o.k) s ORDER BY o.id",
+    );
+    assert_eq!(rows.len(), 3, "outer row dropped on empty group: {rows:?}");
+    assert_eq!(id_of(&rows[0][0]), 1);
+    assert_eq!(rows[0][1], Value::Long(2));
+    assert_eq!(rows[0][2], Value::Long(2));
+    assert_eq!(fval(&rows[0][3]), Some(20.0));
+    assert!(!matches!(rows[0][4], Value::Null), "sum over a non-empty group");
+    assert_eq!(id_of(&rows[1][0]), 2);
+    assert_eq!(rows[1][1], Value::Long(0), "count(*) on empty group");
+    assert_eq!(rows[1][2], Value::Long(0), "count(v) on empty group");
+    assert_eq!(fval(&rows[1][3]), None, "max on empty group");
+    assert_eq!(rows[1][4], Value::Null, "sum on empty group");
+    assert_eq!(id_of(&rows[2][0]), 3);
+    assert_eq!(rows[2][1], Value::Long(2));
+
+    // CROSS JOIN LATERAL and LEFT JOIN LATERAL ... ON true agree.
+    for from in [
+        "lo2 o CROSS JOIN LATERAL (SELECT count(*) AS c FROM li2 i WHERE i.k = o.k) s",
+        "lo2 o LEFT JOIN LATERAL (SELECT count(*) AS c FROM li2 i WHERE i.k = o.k) s ON true",
+    ] {
+        let sql = format!("SELECT o.id, s.c FROM {from} ORDER BY o.id");
+        let rows = value_rows(&e, &sql);
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Long(1), Value::Long(2)],
+                vec![Value::Long(2), Value::Long(0)],
+                vec![Value::Long(3), Value::Long(2)],
+            ],
+            "{sql}"
+        );
+    }
+
+    // Scalar aggregate subqueries in the SELECT list already match PG.
+    let rows = value_rows(
+        &e,
+        "SELECT o.id, (SELECT count(*) FROM li2 i WHERE i.k = o.k), \
+         (SELECT max(i.v) FROM li2 i WHERE i.k = o.k) FROM lo2 o ORDER BY o.id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Long(1), Value::Long(2), Value::Long(20)],
+            vec![Value::Long(2), Value::Long(0), Value::Null],
+            vec![Value::Long(3), Value::Long(2), Value::Long(20)],
+        ]
+    );
+}
+
 #[test]
 fn having_and_join_on_correlated() {
     let e = Engine::in_memory();
@@ -840,6 +906,46 @@ fn exists_mixed_not_eq() {
     }
 }
 
+/// Two mixed (non-equality) EXISTS conjuncts must not be answered by
+/// combining independent per-column MIN/MAX summaries: different
+/// inner rows could satisfy each conjunct. Refuse with 0A000 instead
+/// of returning a wrong row (review D2).
+#[test]
+fn exists_multiple_mixed_comparisons_refuse() {
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE xo (id LONG, k LONG, v LONG, d DOUBLE)");
+    ok(&e, "CREATE TABLE xi (id LONG, k LONG, v LONG, d DOUBLE)");
+    ok(&e, "INSERT INTO xo VALUES (1, 1, 5, 1.5)");
+    ok(
+        &e,
+        "INSERT INTO xi VALUES (1, 1, NULL, -2.0), (2, 1, 9, NULL)",
+    );
+
+    for sql in [
+        "SELECT xo.id FROM xo WHERE EXISTS (SELECT 1 FROM xi \
+         WHERE xi.k = xo.k AND xi.v > xo.v AND xi.d < xo.d)",
+        "SELECT xo.id FROM xo WHERE EXISTS (SELECT 1 FROM xi \
+         WHERE xi.k = xo.k AND xi.v <> xo.v AND xi.d < xo.d AND xi.id < xo.id + 10)",
+        "SELECT xo.id, NOT EXISTS (SELECT 1 FROM xi \
+         WHERE xi.k = xo.k AND xi.v > xo.v AND xi.d <> xo.d) FROM xo",
+    ] {
+        let err = e.execute(sql).expect_err("two mixed conjuncts must refuse");
+        assert!(
+            matches!(&err, Error::Unsupported(m) if m.contains("correlated")),
+            "expected a clean 0A000 refusal, got {err:?} for {sql}"
+        );
+    }
+
+    // A single mixed conjunct still works and the NULL row cannot
+    // satisfy it: xi.v > 5 is true only for the second inner row.
+    let rows = value_rows(
+        &e,
+        "SELECT xo.id FROM xo WHERE EXISTS (SELECT 1 FROM xi \
+         WHERE xi.k = xo.k AND xi.v > xo.v)",
+    );
+    assert_eq!(rows, vec![vec![Value::Long(1)]]);
+}
+
 /// Reverse as-of: earliest row at/after (or strictly after) the bound.
 #[test]
 fn reverse_asof_limit1() {
@@ -878,26 +984,62 @@ fn reverse_asof_limit1() {
     }
 }
 
-/// `LIMIT n > 1` with ORDER BY takes the first row in that order.
+/// `LIMIT n > 1` is not a first-row shortcut: PostgreSQL raises 21000
+/// ("more than one row returned by a subquery used as an expression")
+/// exactly when more than one row would come back, with or without an
+/// ORDER BY (review D3). `LIMIT 1` keeps its first-row semantics.
 #[test]
 fn limit_n_with_order_by() {
     let e = Engine::in_memory();
     setup(&e);
+
+    // AAPL has three quotes: LIMIT 2 still returns two rows -> 21000.
+    let err = e
+        .execute(
+            "SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym \
+             ORDER BY q.ts DESC LIMIT 2) FROM trades t",
+        )
+        .expect_err("LIMIT 2 with >1 rows must raise 21000");
+    assert!(
+        matches!(&err, Error::TypeError(m) if m.contains("more than one row returned by a subquery")),
+        "got {err:?}"
+    );
+
+    // Exactly one qualifying row keeps its value (no cardinality error).
+    let rows = value_rows(
+        &e,
+        "SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym AND q.bid > 110 \
+         ORDER BY q.ts DESC LIMIT 2) FROM trades t WHERE t.id = 1",
+    );
+    assert_eq!(fval(&rows[0][1]), Some(120.0));
+
+    // An empty group returns NULL, not an error.
     let rows = value_rows(
         &e,
         "SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym \
-         ORDER BY q.ts DESC LIMIT 2) FROM trades t ORDER BY t.id",
+         ORDER BY q.ts DESC LIMIT 2) FROM trades t WHERE t.id = 4",
     );
-    for (row, t) in rows.iter().zip(TRADES.iter()) {
-        let exp = t.sym.and_then(|sym| {
-            QUOTES
-                .iter()
-                .filter(|q| q.sym == Some(sym))
-                .max_by(|a, b| a.ts.cmp(b.ts))
-                .map(|q| q.bid)
-        });
-        assert_eq!(fval(&row[1]), exp, "limit2 {}", t.id);
-    }
+    assert_eq!(rows, vec![vec![Value::Long(4), Value::Null]]);
+
+    // Plain LIMIT 2 without ORDER BY behaves the same way.
+    let err = e
+        .execute(
+            "SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym LIMIT 2) \
+             FROM trades t WHERE t.id = 3",
+        )
+        .expect_err("LIMIT 2 without ORDER BY with >1 rows must raise 21000");
+    assert!(
+        matches!(&err, Error::TypeError(m) if m.contains("more than one row returned by a subquery")),
+        "got {err:?}"
+    );
+
+    // LIMIT 1 still takes the first row of the ORDER BY.
+    let rows = value_rows(
+        &e,
+        "SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym \
+         ORDER BY q.ts DESC LIMIT 1) FROM trades t WHERE t.id = 1",
+    );
+    assert_eq!(fval(&rows[0][1]), Some(120.0));
 }
 
 /// Interaction: DISTINCT / aggregates over subquery results, correlated
