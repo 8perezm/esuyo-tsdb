@@ -18,7 +18,7 @@ use crate::decimal::Decimal;
 use crate::sql::catalog::TableHandle;
 use crate::sql::exec::{CopyTxState, PartitionedColumns, RawScalar};
 use crate::sql::value::column_value;
-use crate::types::{ColumnDef, ColumnType};
+use crate::types::{ColumnData, ColumnDef, ColumnType, Date};
 use crate::Value;
 
 // ---------------------------------------------------------------------------
@@ -789,6 +789,24 @@ pub(crate) struct CopyInState {
     /// at commit. A cancel discards the whole load (atomic COPY).
     pub cancel_token: Option<Arc<crate::CancelToken>>,
     chunk_rows: u64,
+    /// Explicit-transaction staging (docs/design/TRANSACTIONS.md):
+    /// when set, builder flushes accumulate in `staged_partitions`
+    /// and merge into the session's staged buffer only at a
+    /// successful CopyDone; the COPY frontend transaction itself
+    /// never lands or commits. Any COPY error discards the temp
+    /// buffer whole, exactly like an autocommit COPY abort.
+    stage_session: Option<u64>,
+    /// Byte bound for in-block staging, resolved by the COPY
+    /// handler at COPY start (session `SET esuyo_query_memory_limit`
+    /// wins over the server flag). The COPY protocol path runs with
+    /// no statement memory guard installed on this thread, so
+    /// `Engine::explicit_tx_limit` cannot see the per-session
+    /// override here — the handler resolves and passes it instead
+    /// (review D2). `None` outside a block.
+    stage_limit: Option<u64>,
+    staged_partitions: std::collections::BTreeMap<Date, Vec<ColumnData>>,
+    staged_rows: u64,
+    staged_bytes: u64,
     /// Env-gated profiling accumulators (`ESUYO_COPY_PROFILE=1`,
     /// Phase 7d item 4): nanoseconds in parser feed vs builder
     /// flush/append, printed at finish.
@@ -887,6 +905,7 @@ pub(crate) struct BinaryParser {
 }
 
 impl CopyInState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         engine: Arc<crate::Engine>,
         spec: CopySpec,
@@ -895,6 +914,8 @@ impl CopyInState {
         builder: PartitionedColumns,
         chunk_rows: usize,
         cancel_token: Arc<crate::CancelToken>,
+        stage_session: Option<u64>,
+        stage_limit: Option<u64>,
     ) -> Result<Self, crate::Error> {
         // Synchronous mode/role gate (design §3.4): a follower or
         // read-only engine fails here, before CopyInResponse.
@@ -933,6 +954,11 @@ impl CopyInState {
             line_no: 0,
             cancel_token: Some(cancel_token),
             chunk_rows: chunk_rows.max(1) as u64,
+            stage_session,
+            stage_limit,
+            staged_partitions: std::collections::BTreeMap::new(),
+            staged_rows: 0,
+            staged_bytes: 0,
             parse_ns: 0,
             flush_ns: 0,
             push_ns: 0,
@@ -961,6 +987,44 @@ impl CopyInState {
             return Ok(());
         }
         let partitions = self.builder.take_partitions();
+        if let Some(sid) = self.stage_session {
+            // Explicit transaction block: accumulate into the
+            // per-COPY temp buffer (merged into the session buffer
+            // only at a successful CopyDone). Bounded by the same
+            // query memory limit as the session buffer itself.
+            let added_bytes: u64 = partitions
+                .iter()
+                .map(|(_, cols)| crate::sql::explicit_tx::estimate_columns_bytes(cols))
+                .sum();
+            let added_rows: u64 = partitions
+                .iter()
+                .map(|(_, cols)| cols.first().map_or(0, ColumnData::len) as u64)
+                .sum();
+            // The handler-resolved session limit when staging;
+            // the engine query (guard thread-local / server flag)
+            // only as a fallback for direct constructors.
+            let limit = self
+                .stage_limit
+                .unwrap_or_else(|| engine.explicit_tx_limit());
+            let projected = engine
+                .explicit_tx_buffer_bytes(sid)
+                .saturating_add(self.staged_bytes)
+                .saturating_add(added_bytes);
+            if limit > 0 && projected > limit {
+                return Err(super::err_info(
+                    "53200",
+                    format!(
+                        "staged COPY data needs {projected} bytes, exceeding \
+                         the query memory limit of {limit} bytes; the COPY \
+                         was discarded and nothing was staged"
+                    ),
+                ));
+            }
+            crate::sql::explicit_tx::merge_partitions(&mut self.staged_partitions, partitions);
+            self.staged_rows += added_rows;
+            self.staged_bytes += added_bytes;
+            return Ok(());
+        }
         // Land invisibly under the COPY transaction; `committed_rows`
         // only advances at the commit marker in `finish`.
         let tx = self.tx.as_mut().ok_or_else(|| {
@@ -1059,7 +1123,27 @@ impl CopyInState {
                 self.error = Some(e);
             }
         }
-        if self.error.is_none() {
+        if self.error.is_none() && self.stage_session.is_some() {
+            // Successful COPY inside an explicit block: merge the
+            // temp buffer into the session's staged buffer. The
+            // COPY frontend transaction never began (nothing was
+            // landed); abort_tx only unregisters it.
+            let sid = self.stage_session.expect("checked above");
+            let partitions: Vec<(Date, Vec<ColumnData>)> =
+                std::mem::take(&mut self.staged_partitions)
+                    .into_iter()
+                    .collect();
+            let table = self.spec.table.clone();
+            match engine.explicit_tx_stage_with_limit(sid, &table, partitions, self.stage_limit) {
+                Ok(_) => {
+                    self.committed_rows = self.staged_rows;
+                }
+                Err(e) => {
+                    self.error = Some(super::map_engine_error(&e));
+                }
+            }
+            self.abort_tx();
+        } else if self.error.is_none() {
             let commit_result = match &mut self.tx {
                 Some(tx) => {
                     let r = tx.commit(engine, &self.handle, self.cancel_token.as_deref());
@@ -2732,6 +2816,8 @@ mod tests {
             builder,
             chunk_rows,
             Arc::new(crate::CancelToken::new()),
+            None,
+            None,
         )
         .expect("copy state")
     }

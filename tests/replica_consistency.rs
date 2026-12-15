@@ -278,6 +278,7 @@ fn create_rec(seq: u64, cluster_by: Option<&str>) -> LogRecord {
             name: "trades".to_string(),
             schema: trades3_schema(),
             cluster_by: cluster_by.map(str::to_string),
+            primary_key: Vec::new(),
         },
     )
 }

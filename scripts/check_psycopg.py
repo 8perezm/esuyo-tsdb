@@ -8,7 +8,7 @@ Default DSN targets 127.0.0.1:5433 user esuyo dbname esuyo with the
 password from $ESUYO_PASSWORD. Exercises: connect, DDL, INSERT,
 server-side parameter binding (extended protocol, binary params),
 fetchone/fetchmany/fetchall, executemany, cur.description OIDs,
-transactions (commit + documented rollback no-op), pipeline mode,
+transactions (commit + real rollback), pipeline mode,
 INSERT ... RETURNING, savepoint recovery from the aborted state,
 SAMPLE BY / LATEST ON / ASOF JOIN, and Grafana-shaped epoch/interval
 queries. Exits non-zero on the first failed check.
@@ -206,7 +206,7 @@ def main():
     cur.execute("SELECT 1")
     check("connection usable after error", cur.fetchone()[0] == 1)
 
-    # --- transactions: commit works, rollback is a documented no-op ------
+    # --- transactions: commit persists, rollback discards the staged write ---
     conn.autocommit = False
     cur.execute(
         "INSERT INTO trades VALUES ('2026-12-11 13:00:00', 'AMD', 10.0, 2)"
@@ -221,8 +221,8 @@ def main():
     conn.rollback()
     cur.execute("SELECT count(*) FROM trades WHERE sym = 'INTC'")
     check(
-        "tx rollback deviation (write remains)",
-        cur.fetchone()[0] == 1,
+        "tx rollback discards the write",
+        cur.fetchone()[0] == 0,
     )
     conn.commit()  # end tx before toggling autocommit (psycopg rule)
     conn.autocommit = True

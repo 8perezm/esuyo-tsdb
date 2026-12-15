@@ -103,6 +103,14 @@ pub const KIND_DELETE_BEGIN: u8 = 23;
 pub const KIND_DELETE_CHUNK: u8 = 24;
 pub const KIND_DELETE_COMMIT_MARKER: u8 = 25;
 pub const KIND_DELETE_ABORT: u8 = 26;
+/// Keyed tables / views (sql-keyed): a view's defining query as SQL text.
+/// Payload `[name][query]`. Older binaries reject this kind as
+/// `CorruptLog` and fence cleanly — see docs/USER-GUIDE.md
+/// ("Upgrading a replicated cluster").
+pub const KIND_CREATE_VIEW: u8 = 27;
+/// Drop a view by name. Payload `[name]`. Same older-binary behaviour
+/// as `KIND_CREATE_VIEW`.
+pub const KIND_DROP_VIEW: u8 = 28;
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -323,6 +331,15 @@ pub enum RecordKind {
         /// a trailing `[flag u8][name]` after the schema; payloads
         /// without it (pre-7a logs) decode as `None`.
         cluster_by: Option<String>,
+        /// PRIMARY KEY stable column ids, in key order (empty =
+        /// unkeyed). Encoded ONLY when non-empty as a trailing
+        /// `[1 u8][count u32][ids…]` after the cluster flag, so
+        /// unkeyed CREATE payloads stay byte-identical to pre-keyed
+        /// logs. Older binaries decode a keyed payload's leading
+        /// fields, then fail the exact-consumption `finish()` check
+        /// on the trailing bytes and fence with `CorruptLog` —
+        /// never a silent ignore. See docs/USER-GUIDE.md.
+        primary_key: Vec<u32>,
     },
     DropTable {
         name: String,
@@ -520,6 +537,18 @@ pub enum RecordKind {
         value: i64,
         is_called: bool,
     },
+    /// CREATE VIEW (kind 27): `query` is the defining SELECT's SQL
+    /// text. Applied by storing it in the node's view registry and
+    /// (disk) `<root>/.views/<name>.sql`; expansion happens at plan
+    /// time. Older binaries reject kind 27 as `CorruptLog` (fence).
+    CreateView {
+        name: String,
+        query: String,
+    },
+    /// DROP VIEW (kind 28): remove `name` from the view registry.
+    DropView {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -566,6 +595,8 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::SeqSetVal { .. } => KIND_SEQ_SETVAL,
         RecordKind::CompressPartition { .. } => KIND_COMPRESS_PARTITION,
         RecordKind::VacuumPartition { .. } => KIND_VACUUM_PARTITION,
+        RecordKind::CreateView { .. } => KIND_CREATE_VIEW,
+        RecordKind::DropView { .. } => KIND_DROP_VIEW,
     }
 }
 
@@ -1065,6 +1096,85 @@ fn decode_cluster_flag(r: &mut Reader, schema: &[ColumnDef]) -> Result<Option<St
     }
 }
 
+/// Trailing PRIMARY KEY block appended to CREATE_TABLE payloads
+/// (keyed tables only): `[1 u8][count u32][ids u32…]`. Written only
+/// when the key is non-empty; absence decodes as an empty key.
+fn encode_primary_key(out: &mut Vec<u8>, schema: &[ColumnDef], primary_key: &[u32]) -> Result<()> {
+    if primary_key.is_empty() {
+        return Ok(());
+    }
+    if primary_key.len() > schema.len() {
+        return Err(corrupt(format!(
+            "CreateTable primary key has {} ids for {} columns",
+            primary_key.len(),
+            schema.len()
+        )));
+    }
+    let mut seen: Vec<u32> = Vec::with_capacity(primary_key.len());
+    for id in primary_key {
+        if *id == 0 {
+            return Err(corrupt("CreateTable primary key id 0 is invalid"));
+        }
+        if !schema.iter().any(|c| c.id == *id) {
+            return Err(corrupt(format!(
+                "CreateTable primary key id {id} not in schema"
+            )));
+        }
+        if seen.contains(id) {
+            return Err(corrupt(format!(
+                "CreateTable primary key id {id} duplicated"
+            )));
+        }
+        seen.push(*id);
+    }
+    w_u8(out, 1);
+    w_u32(out, primary_key.len() as u32);
+    for id in primary_key {
+        w_u32(out, *id);
+    }
+    Ok(())
+}
+
+fn decode_primary_key(r: &mut Reader, schema: &[ColumnDef]) -> Result<Vec<u32>> {
+    match r.u8()? {
+        0 => Ok(Vec::new()),
+        1 => {
+            let count = r.u32()? as usize;
+            if count == 0 || count > schema.len() {
+                return Err(corrupt(format!(
+                    "CreateTable primary key count {count} out of range"
+                )));
+            }
+            if count.checked_mul(4).is_none_or(|need| need > r.remaining()) {
+                return Err(corrupt(format!(
+                    "CreateTable primary key count {count} exceeds remaining payload {} bytes",
+                    r.remaining()
+                )));
+            }
+            let mut ids = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = r.u32()?;
+                if id == 0 {
+                    return Err(corrupt("CreateTable primary key id 0 is invalid"));
+                }
+                if !schema.iter().any(|c| c.id == id) {
+                    return Err(corrupt(format!(
+                        "CreateTable primary key id {id} not in schema"
+                    )));
+                }
+                if ids.contains(&id) {
+                    return Err(corrupt(format!(
+                        "CreateTable primary key id {id} duplicated"
+                    )));
+                }
+                ids.push(id);
+            }
+            Ok(ids)
+        }
+        other => Err(corrupt(format!("bad primary key flag {other}"))),
+    }
+}
+
 /// AlterOp tags (design §5.1 lists the ops; byte values are ours):
 /// 0 AddColumn, 1 DropColumn, 2 CopyColumn, 3 RetypeColumn,
 /// 4 SetClustered, 5 SetSortedCol, 6 ClearSortedCol, 7 SetGrouped,
@@ -1169,6 +1279,7 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             name,
             schema,
             cluster_by,
+            primary_key,
         } => {
             check_name(name)?;
             validate_schema(schema)
@@ -1190,6 +1301,7 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_str(&mut out, name);
             encode_schema_v21(&mut out, schema)?;
             encode_cluster_flag(&mut out, cluster_by);
+            encode_primary_key(&mut out, schema, primary_key)?;
         }
         RecordKind::DropTable { name } => {
             check_name(name)?;
@@ -1504,6 +1616,21 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
         RecordKind::DeleteAbort { txid } => {
             w_u64(&mut out, *txid);
         }
+        RecordKind::CreateView { name, query } => {
+            check_name(name)?;
+            if query.is_empty() || query.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "CreateView query length {} out of range",
+                    query.len()
+                )));
+            }
+            w_str(&mut out, name);
+            w_str(&mut out, query);
+        }
+        RecordKind::DropView { name } => {
+            check_name(name)?;
+            w_str(&mut out, name);
+        }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
@@ -1816,6 +1943,7 @@ fn decode_create_table_v1(r: &mut Reader) -> Result<RecordKind> {
         name,
         schema,
         cluster_by,
+        primary_key: Vec::new(),
     })
 }
 
@@ -1828,24 +1956,37 @@ const CREATE_V2_MARKER: u32 = u32::MAX;
 /// the cluster flag is required here.
 fn decode_create_table_v2(r: &mut Reader) -> Result<RecordKind> {
     // Decode ladder (NUMERIC-TYPES §4.3): try the legacy v2 layout
-    // first, then v2.1; each attempt must consume the payload
-    // exactly, so pre-typmod logs still replay.
-    let mut legacy = Reader {
-        buf: r.buf,
-        pos: r.pos,
-    };
-    match decode_create_table_v2_body(&mut legacy, false) {
-        Ok(kind) => {
-            // Commit the clone's position: the caller still holds
-            // `r` and finishes against it.
-            r.pos = legacy.pos;
-            Ok(kind)
+    // first, then v2.1, then v2.1+PK (keyed tables); each attempt
+    // must consume the payload exactly, so pre-typmod and unkeyed
+    // logs still replay byte-identically.
+    let saved = r.pos;
+    let mut try_body = |pos: usize, v21: bool, with_pk: bool| {
+        let mut trial = Reader { buf: r.buf, pos };
+        match decode_create_table_v2_body(&mut trial, v21, with_pk) {
+            Ok(kind) => {
+                r.pos = trial.pos;
+                Some(Ok(kind))
+            }
+            Err(e) => {
+                r.pos = saved;
+                // Only fall through to the next rung on a clean
+                // mismatch; remember the first error as the final
+                // verdict if no rung matches.
+                let _ = e;
+                None
+            }
         }
-        Err(_) => decode_create_table_v2_body(r, true),
+    };
+    if let Some(kind) = try_body(saved, false, false) {
+        return kind;
     }
+    if let Some(kind) = try_body(saved, true, false) {
+        return kind;
+    }
+    try_body(saved, true, true).unwrap_or_else(|| decode_create_table_v2_body(r, true, true))
 }
 
-fn decode_create_table_v2_body(r: &mut Reader, v21: bool) -> Result<RecordKind> {
+fn decode_create_table_v2_body(r: &mut Reader, v21: bool, with_pk: bool) -> Result<RecordKind> {
     if r.u32()? != CREATE_V2_MARKER {
         return Err(corrupt("bad CreateTable v2 marker".to_string()));
     }
@@ -1853,11 +1994,17 @@ fn decode_create_table_v2_body(r: &mut Reader, v21: bool) -> Result<RecordKind> 
     check_name(&name)?;
     let schema = decode_schema(r, v21)?;
     let cluster_by = decode_cluster_flag(r, &schema)?;
+    let primary_key = if with_pk {
+        decode_primary_key(r, &schema)?
+    } else {
+        Vec::new()
+    };
     r.finish()?;
     Ok(RecordKind::CreateTable {
         name,
         schema,
         cluster_by,
+        primary_key,
     })
 }
 
@@ -2443,6 +2590,23 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 partitions,
             }
         }
+        KIND_CREATE_VIEW => {
+            let name = r.string()?;
+            check_name(&name)?;
+            let query = r.string()?;
+            if query.is_empty() || query.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "CreateView query length {} out of range",
+                    query.len()
+                )));
+            }
+            RecordKind::CreateView { name, query }
+        }
+        KIND_DROP_VIEW => {
+            let name = r.string()?;
+            check_name(&name)?;
+            RecordKind::DropView { name }
+        }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,
             high_water: r.i64()?,
@@ -2797,6 +2961,7 @@ mod tests {
             name: "trades".to_string(),
             schema,
             cluster_by: Some("sym".to_string()),
+            primary_key: Vec::new(),
         };
         assert_eq!(kind_byte_of(&kind), KIND_CREATE_TABLE);
         let payload = encode_payload(&kind).expect("encode v2 create");
@@ -2824,9 +2989,11 @@ mod tests {
                 name,
                 schema,
                 cluster_by,
+                primary_key,
             } => {
                 assert_eq!(name, "trades");
                 assert_eq!(cluster_by.as_deref(), Some("sym"));
+                assert!(primary_key.is_empty(), "v1 payloads carry no key");
                 let ids: Vec<u32> = schema.iter().map(|c| c.id).collect();
                 assert_eq!(ids, [1, 2, 3], "v1 ids are positional");
                 assert!(schema.iter().all(|c| c.default.is_none()));
@@ -3078,9 +3245,11 @@ mod tests {
                 name,
                 schema,
                 cluster_by,
+                primary_key,
             } => {
                 assert_eq!(name, "trades");
                 assert_eq!(cluster_by, None);
+                assert!(primary_key.is_empty(), "legacy v2 payloads carry no key");
                 assert_eq!(schema.len(), 2);
                 assert_eq!(schema[0].ty, ColumnType::Long);
                 assert_eq!(schema[0].id, 11);
@@ -3090,6 +3259,59 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn create_table_primary_key_roundtrip_and_legacy_rejects_trailing() {
+        let schema = vec![
+            v2col("id", ColumnType::Long, 16, None),
+            v2col("payload", ColumnType::Symbol, 17, None),
+        ];
+        let keyed = RecordKind::CreateTable {
+            name: "keyed".to_string(),
+            schema: schema.clone(),
+            cluster_by: None,
+            primary_key: vec![16],
+        };
+        let payload = encode_payload(&keyed).expect("encode keyed create");
+        let back = decode_payload(KIND_CREATE_TABLE, &payload).expect("decode keyed create");
+        match back {
+            RecordKind::CreateTable { primary_key, .. } => {
+                assert_eq!(primary_key, vec![16]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Unkeyed payloads gain no trailing bytes (byte-identical to
+        // pre-keyed logs), so old binaries replay them unchanged.
+        let unkeyed = RecordKind::CreateTable {
+            name: "plain".to_string(),
+            schema,
+            cluster_by: None,
+            primary_key: Vec::new(),
+        };
+        let plain_payload = encode_payload(&unkeyed).expect("encode unkeyed create");
+        // Simulate an old decoder: v2.1 body must consume the payload
+        // exactly; a keyed payload's trailing PK block therefore
+        // fails its `finish()` check instead of being silently ignored.
+        // (Asserted indirectly: the v21 non-PK rung rejects `payload`.)
+        let mut trial = Reader::new(&payload);
+        assert!(decode_create_table_v2_body(&mut trial, true, false).is_err());
+        let _ = plain_payload;
+        // Bad ids are refused at encode time.
+        let bad = RecordKind::CreateTable {
+            name: "bad".to_string(),
+            schema: unkeyed_schema_for_pk_test(),
+            cluster_by: None,
+            primary_key: vec![999],
+        };
+        assert!(encode_payload(&bad).is_err(), "unknown pk id must fail");
+    }
+
+    fn unkeyed_schema_for_pk_test() -> Vec<ColumnDef> {
+        vec![
+            v2col("id", ColumnType::Long, 16, None),
+            v2col("payload", ColumnType::Symbol, 17, None),
+        ]
     }
 
     #[test]

@@ -220,6 +220,31 @@ pub enum Error {
     #[error("not-null constraint: {0}")]
     NotNull(String),
 
+    /// A PRIMARY KEY uniqueness violation (keyed tables). Surfaced over
+    /// PostgreSQL as SQLSTATE `23505` (`unique_violation`); the message
+    /// names the constraint/table/columns like PostgreSQL's
+    /// `duplicate key value violates unique constraint "..."`.
+    #[error("duplicate key value violates unique constraint {0}")]
+    UniqueViolation(String),
+
+    /// An `ON CONFLICT` clause named a conflict target (columns or
+    /// constraint) that matches no PRIMARY KEY of the target table.
+    /// Surfaced as SQLSTATE `42P10`
+    /// (`invalid_column_reference`, PostgreSQL's code for "there is no
+    /// unique or exclusion constraint matching the ON CONFLICT
+    /// specification").
+    #[error(
+        "there is no unique or exclusion constraint matching the ON CONFLICT specification: {0}"
+    )]
+    ConflictTargetMismatch(String),
+
+    /// A keyed table's in-memory PRIMARY KEY index would exceed its
+    /// configured bound (key count / key bytes). The statement is
+    /// rejected before anything is logged or appended. Surfaced as
+    /// SQLSTATE `53400` (`configuration_limit_exceeded`).
+    #[error("primary-key index limit exceeded: {0}")]
+    PkIndexLimit(String),
+
     /// `currval` was called for a sequence this session has not advanced
     /// with `nextval` (design §10.6). Surfaced as SQLSTATE `55000`.
     #[error("currval of sequence {0} is not yet defined in this session")]
@@ -232,6 +257,13 @@ pub enum Error {
     /// `53200` (out of memory).
     #[error("result would exceed the per-statement memory limit: {0}")]
     ResultTooLarge(String),
+
+    /// A `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT` named a
+    /// savepoint that does not exist in the current explicit
+    /// transaction block (design `TRANSACTIONS.md`). Surfaced over
+    /// PostgreSQL as SQLSTATE `3B001` (invalid_savepoint_specification).
+    #[error("savepoint {0:?} does not exist")]
+    InvalidSavepoint(String),
 }
 
 /// Convenience alias used throughout the crate.
