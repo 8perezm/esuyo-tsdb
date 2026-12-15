@@ -3868,8 +3868,22 @@ pub(crate) fn apply_alter_table_record(
     };
     let cur = handle.schema_version();
     let new_version = expected_version + 1;
+    // Index definitions follow the alter (DROP/RENAME/RETYPE
+    // COLUMN): reconciled by column id before any handle swap
+    // publishes, and re-run idempotently on complete replay, so
+    // catalog, persisted `.indexes/` files, and the registry agree
+    // on every node and a reopen never meets a stale definition.
+    let retyped_ids: Vec<u32> = ops
+        .iter()
+        .filter_map(|op| match op {
+            AlterOp::RetypeColumn { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
     if cur == new_version {
         if handle.schema() == final_schema && handle.cluster_by() == final_cluster_by {
+            let mut old_schema = handle.schema().to_vec();
+            engine.adjust_indexes_for_alter(table, &mut old_schema, final_schema, &retyped_ids);
             // Idempotent-complete replay. A crash may have landed the
             // final `.schema` and generation flip before the tombstone
             // pointer was rebound (§22.2); finish that from this
@@ -3910,6 +3924,10 @@ pub(crate) fn apply_alter_table_record(
         final_cluster_by: final_cluster_by.map(str::to_string),
         ops: ops.to_vec(),
     };
+    {
+        let mut old_schema = handle.schema().to_vec();
+        engine.adjust_indexes_for_alter(table, &mut old_schema, final_schema, &retyped_ids);
+    }
     if handle.is_in_memory() {
         let ctx = AlterCtx::for_engine(engine);
         let mem = handle.mem_table_arc().expect("mem handle");

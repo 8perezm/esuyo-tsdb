@@ -2651,7 +2651,12 @@ mod tests {
         // Abbreviations are fixed offsets with precedence over the
         // IANA zones of the same name (PG, defect #15); `Factory` is
         // fixed zero, and surrounding whitespace is refused (#21).
-        assert_eq!(parse_zone("CET").expect("cet"), Zone::Fixed(3600));
+        // `CET` is also an IANA zone (DST-aware); IANA names win over
+        // the fixed-offset abbreviation table (PG zone lookup order).
+        assert_eq!(
+            parse_zone("CET").expect("cet"),
+            Zone::Named(chrono_tz::Tz::CET)
+        );
         assert_eq!(parse_zone("EDT").expect("edt"), Zone::Fixed(-14_400));
         assert_eq!(parse_zone("Factory").expect("factory"), Zone::Fixed(0));
         assert!(parse_zone(" America/New_York").is_err());

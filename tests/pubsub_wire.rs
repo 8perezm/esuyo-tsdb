@@ -361,18 +361,18 @@ async fn subscribe_lag_cutoff_and_notice() {
 }
 
 #[tokio::test]
-async fn listen_notify_still_unsupported() {
+async fn listen_notify_supported() {
+    // LISTEN/NOTIFY are now implemented (see tests/notify_lock_wire.rs);
+    // the pub/sub feed itself still streams over COPY, unchanged.
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, _repl) = test_engine(dir.path());
     let (addr, server) = server_with(engine, PgConfig::default()).await;
     let client = connect(addr).await;
-    for sql in ["LISTEN chan", "NOTIFY chan, 'x'"] {
-        let err = client.simple_query(sql).await.expect_err("unsupported");
-        assert_eq!(
-            err.code().map(|c| c.code()),
-            Some("0A000"),
-            "{sql} must stay unsupported (protocol decision)"
-        );
+    for sql in ["LISTEN chan", "NOTIFY chan, 'x'", "UNLISTEN chan"] {
+        client
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql} must succeed: {e}"));
     }
     drop(server);
 }
