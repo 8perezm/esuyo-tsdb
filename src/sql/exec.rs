@@ -24802,98 +24802,189 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
     )
 }
 
+/// Convert up to `n` elements of a relation column slice in
+/// `CHUNK_ROWS` units, observing the cancel token between units. The
+/// derived-table fast path (`try_plain_relation_result`) used to do a
+/// single O(n) `collect()` per column with no token at all, so a
+/// cancel arriving during that conversion returned the full result.
+fn convert_slice_checked<T, U, F>(
+    src: &[T],
+    n: usize,
+    cancel: Option<&CancelToken>,
+    mut f: F,
+) -> Result<Vec<U>>
+where
+    F: FnMut(&T) -> U,
+{
+    let src = &src[..n.min(src.len())];
+    let mut out = Vec::with_capacity(src.len());
+    for chunk in src.chunks(CHUNK_ROWS) {
+        check_token(cancel)?;
+        for x in chunk {
+            out.push(f(x));
+        }
+    }
+    check_token(cancel)?;
+    Ok(out)
+}
+
 /// Typed [`RelCol`] -> [`ResultColumn`] conversion for
-/// [`try_plain_relation_result`]; `None` on a kind mismatch.
+/// [`try_plain_relation_result`]; `Ok(None)` on a kind mismatch.
 /// `n` caps the converted prefix (the caller converts only the
 /// rows the OFFSET/LIMIT slice can keep, after its keep-all and
 /// already-ordered checks over the full relation have passed).
+/// Every conversion observes `cancel` per chunk of rows.
 fn relcol_to_result_column(
     col: &RelCol,
     ty: SqlType,
     dict: &SymSnapshot,
     n: usize,
-) -> Option<ResultColumn> {
-    Some(match (col, ty) {
-        (RelCol::Bool(v), SqlType::Bool) => ResultColumn::Bool(v.iter().take(n).copied().collect()),
-        (RelCol::Long(v), SqlType::Long) => ResultColumn::Long(
-            v.iter()
-                .take(n)
-                .map(|&x| if x == LONG_NULL { None } else { Some(x) })
-                .collect(),
-        ),
-        (RelCol::Float(v), SqlType::Float) => ResultColumn::Float(
-            v.iter()
-                .take(n)
-                .map(|&x| if x.is_nan() { None } else { Some(x) })
-                .collect(),
-        ),
-        // Widened materialised columns convert back to the narrow
-        // result types (range-checked; out-of-range declines so the
-        // caller falls back to the checked generic path).
-        (RelCol::Long(v), SqlType::Short) => {
-            let mut out = Vec::with_capacity(n.min(v.len()));
-            for &x in v.iter().take(n) {
-                if x == LONG_NULL {
-                    out.push(None);
-                } else {
-                    out.push(Some(checked_short(x).ok()?));
-                }
+    cancel: Option<&CancelToken>,
+) -> Result<Option<ResultColumn>> {
+    let out =
+        match (col, ty) {
+            (RelCol::Bool(v), SqlType::Bool) => {
+                ResultColumn::Bool(convert_slice_checked(v, n, cancel, |&x| x)?)
             }
-            ResultColumn::Short(out)
-        }
-        (RelCol::Long(v), SqlType::Int) => {
-            let mut out = Vec::with_capacity(n.min(v.len()));
-            for &x in v.iter().take(n) {
-                if x == LONG_NULL {
-                    out.push(None);
-                } else {
-                    out.push(Some(checked_int(x).ok()?));
-                }
+            (RelCol::Long(v), SqlType::Long) => {
+                ResultColumn::Long(convert_slice_checked(v, n, cancel, |&x| {
+                    if x == LONG_NULL {
+                        None
+                    } else {
+                        Some(x)
+                    }
+                })?)
             }
-            ResultColumn::Int(out)
-        }
-        (RelCol::Float(v), SqlType::Real) => ResultColumn::Real(
-            v.iter()
-                .take(n)
-                .map(|&x| if x.is_nan() { None } else { Some(x as f32) })
-                .collect(),
-        ),
-        (RelCol::Timestamp(v), SqlType::Timestamp) => ResultColumn::Timestamp(
-            v.iter()
-                .take(n)
-                .map(|&x| if x == i64::MIN { None } else { Some(x) })
-                .collect(),
-        ),
-        (RelCol::Timestamp(v), SqlType::Date) => ResultColumn::Date(
-            v.iter()
-                .take(n)
-                .map(|&x| if x == i64::MIN { None } else { Some(x) })
-                .collect(),
-        ),
-        (RelCol::Timestamp(v), SqlType::Time) => ResultColumn::Time(
-            v.iter()
-                .take(n)
-                .map(|&x| if x == i64::MIN { None } else { Some(x) })
-                .collect(),
-        ),
-        (RelCol::Timestamp(v), SqlType::TimestampTz) => ResultColumn::TimestampTz(
-            v.iter()
-                .take(n)
-                .map(|&x| if x == i64::MIN { None } else { Some(x) })
-                .collect(),
-        ),
-        (RelCol::Symbol(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
-            symbol_slice_to_column(&v[..n.min(v.len())], dict)
-        }
-        (RelCol::Text(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
-            ResultColumn::Text(v[..n.min(v.len())].to_vec())
-        }
-        (RelCol::Numeric(v), SqlType::Numeric(_)) => {
-            ResultColumn::Numeric(v[..n.min(v.len())].to_vec())
-        }
-        (RelCol::Uuid(v), SqlType::Uuid) => ResultColumn::Uuid(v[..n.min(v.len())].to_vec()),
-        _ => return None,
-    })
+            (RelCol::Float(v), SqlType::Float) => {
+                ResultColumn::Float(convert_slice_checked(v, n, cancel, |&x| {
+                    if x.is_nan() {
+                        None
+                    } else {
+                        Some(x)
+                    }
+                })?)
+            }
+            // Widened materialised columns convert back to the narrow
+            // result types (range-checked; out-of-range declines so the
+            // caller falls back to the checked generic path).
+            (RelCol::Long(v), SqlType::Short) => {
+                let mut out = Vec::with_capacity(n.min(v.len()));
+                let mut ok = true;
+                for chunk in v[..n.min(v.len())].chunks(CHUNK_ROWS) {
+                    check_token(cancel)?;
+                    for &x in chunk {
+                        if x == LONG_NULL {
+                            out.push(None);
+                        } else if let Ok(y) = checked_short(x) {
+                            out.push(Some(y));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !ok {
+                    return Ok(None);
+                }
+                ResultColumn::Short(out)
+            }
+            (RelCol::Long(v), SqlType::Int) => {
+                let mut out = Vec::with_capacity(n.min(v.len()));
+                let mut ok = true;
+                for chunk in v[..n.min(v.len())].chunks(CHUNK_ROWS) {
+                    check_token(cancel)?;
+                    for &x in chunk {
+                        if x == LONG_NULL {
+                            out.push(None);
+                        } else if let Ok(y) = checked_int(x) {
+                            out.push(Some(y));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !ok {
+                    return Ok(None);
+                }
+                ResultColumn::Int(out)
+            }
+            (RelCol::Float(v), SqlType::Real) => {
+                ResultColumn::Real(convert_slice_checked(v, n, cancel, |&x| {
+                    if x.is_nan() {
+                        None
+                    } else {
+                        Some(x as f32)
+                    }
+                })?)
+            }
+            (RelCol::Timestamp(v), SqlType::Timestamp) => {
+                ResultColumn::Timestamp(convert_slice_checked(v, n, cancel, |&x| {
+                    if x == i64::MIN {
+                        None
+                    } else {
+                        Some(x)
+                    }
+                })?)
+            }
+            (RelCol::Timestamp(v), SqlType::Date) => {
+                ResultColumn::Date(convert_slice_checked(v, n, cancel, |&x| {
+                    if x == i64::MIN {
+                        None
+                    } else {
+                        Some(x)
+                    }
+                })?)
+            }
+            (RelCol::Timestamp(v), SqlType::Time) => {
+                ResultColumn::Time(convert_slice_checked(v, n, cancel, |&x| {
+                    if x == i64::MIN {
+                        None
+                    } else {
+                        Some(x)
+                    }
+                })?)
+            }
+            (RelCol::Timestamp(v), SqlType::TimestampTz) => {
+                ResultColumn::TimestampTz(convert_slice_checked(v, n, cancel, |&x| {
+                    if x == i64::MIN {
+                        None
+                    } else {
+                        Some(x)
+                    }
+                })?)
+            }
+            (RelCol::Symbol(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
+                ResultColumn::from_symbol_ids(
+                    convert_slice_checked(v, n, cancel, |&x| {
+                        if x == SYMBOL_NULL {
+                            None
+                        } else {
+                            Some(x)
+                        }
+                    })?,
+                    dict,
+                )
+            }
+            (RelCol::Text(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
+                ResultColumn::Text(convert_slice_checked(v, n, cancel, |s| s.clone())?)
+            }
+            (RelCol::Numeric(v), SqlType::Numeric(_)) => {
+                ResultColumn::Numeric(convert_slice_checked(v, n, cancel, |v| v.clone())?)
+            }
+            (RelCol::Uuid(v), SqlType::Uuid) => {
+                ResultColumn::Uuid(convert_slice_checked(v, n, cancel, |&v| v)?)
+            }
+            _ => return Ok(None),
+        };
+    check_token(cancel)?;
+    Ok(Some(out))
 }
 
 /// Typed [`compare_key`] over two rows of one relation column
@@ -25205,7 +25296,7 @@ fn try_plain_relation_result(
     };
     let mut cols: Vec<ResultColumn> = Vec::with_capacity(proj_idx.len());
     for (item, &idx) in plan.projection.iter().zip(&proj_idx) {
-        match relcol_to_result_column(&rel.cols[idx], item.expr.ty(), dict, take) {
+        match relcol_to_result_column(&rel.cols[idx], item.expr.ty(), dict, take, cancel)? {
             Some(col) => cols.push(col),
             None => return Ok(None),
         }
@@ -26160,10 +26251,17 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                 }
             }
             AggFunc::StddevSamp => {
-                let shift = (0..m)
-                    .map(|i| arg.num_f64(sorted[i] as usize))
-                    .find(|(_, c)| *c > 0)
-                    .map_or(0.0, |(v, _)| v);
+                let mut shift = 0.0;
+                for (i, &srow) in sorted.iter().enumerate() {
+                    if checked(gs + i) {
+                        return None;
+                    }
+                    let (v, c) = arg.num_f64(srow as usize);
+                    if c > 0 {
+                        shift = v;
+                        break;
+                    }
+                }
                 let mut s1 = vec![0f64; m + 1];
                 let mut s2 = vec![0f64; m + 1];
                 let mut cnt = vec![0u64; m + 1];
@@ -26711,7 +26809,10 @@ fn compute_window_column_fast(
                 Some(WinCol::S(ids)) => {
                     // Counting sort by symbol id (NULL group last).
                     let mut max_id: Option<u32> = None;
-                    for &id in ids.iter().take(n) {
+                    for (i, &id) in ids.iter().take(n).enumerate() {
+                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
                         if id != SYMBOL_NULL {
                             max_id = Some(max_id.map_or(id, |m: u32| m.max(id)));
                         }
@@ -26725,12 +26826,18 @@ fn compute_window_column_fast(
                             id as usize
                         }
                     };
-                    for &id in ids.iter().take(n) {
+                    for (i, &id) in ids.iter().take(n).enumerate() {
+                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
                         counts[slot_of(id, slots)] += 1;
                     }
                     let mut offsets = vec![0usize; slots];
                     let mut run = 0usize;
                     for i in 0..slots {
+                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
                         offsets[i] = run;
                         run += counts[i];
                     }
@@ -26855,7 +26962,10 @@ fn compute_window_column_fast(
                     // (the stable tiebreaker), so one tuple sort
                     // reproduces the `(rank, bits, row)` order.
                     let mut keys: Vec<(u128, u32)> = Vec::with_capacity(m);
-                    for &row in seg.iter() {
+                    for (pos, &row) in seg.iter().enumerate() {
+                        if pos & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
                         let (rank, bits) = match ocol.packed(row as usize) {
                             None => (if nulls_first_eff { 0u8 } else { 1u8 }, 0u64),
                             Some(p) => (
@@ -26866,7 +26976,24 @@ fn compute_window_column_fast(
                         let key = ((rank as u128) << 96) | ((bits as u128) << 32) | u128::from(row);
                         keys.push((key, row));
                     }
-                    keys.sort_unstable();
+                    if cancel.is_some() {
+                        // A giant segment used to call `sort_unstable`
+                        // here, an uninterruptible O(m log m) library
+                        // sort that ignored the token (the defect: a
+                        // cancel/timeout during a multi-million-row
+                        // segment returned the full result). The packed
+                        // key includes the row id, so the total order
+                        // is unique and the stable cancellable merge
+                        // sort produces exactly the same permutation.
+                        if merge_sort_cancellable(&mut keys, |a, b| a.0.cmp(&b.0), cancel).is_err()
+                        {
+                            return None;
+                        }
+                    } else {
+                        // No token: keep the fast library sort (the
+                        // benchmark/library path pays nothing).
+                        keys.sort_unstable();
+                    }
                     for (slot, &(_, row)) in seg.iter_mut().zip(keys.iter()) {
                         *slot = row;
                     }
@@ -27171,8 +27298,17 @@ fn compute_window_column_fast(
             })
             .collect::<Option<Vec<()>>>()?;
         let mut outv: Vec<T> = vec![T::default(); n];
-        for (i, &row) in perm.iter().enumerate() {
-            outv[row as usize] = std::mem::take(&mut buf[i]);
+        // The scatter back to original row order is O(n): check the
+        // token per chunk so a cancel landing during the scatter
+        // still aborts promptly instead of finishing the whole pass.
+        for (base, chunk) in perm.chunks(CHUNK_ROWS).enumerate() {
+            if cancel.is_some_and(|t| t.is_cancelled()) {
+                return None;
+            }
+            for (j, &row) in chunk.iter().enumerate() {
+                let i = base * CHUNK_ROWS + j;
+                outv[row as usize] = std::mem::take(&mut buf[i]);
+            }
         }
         Some(outv)
     }
@@ -27250,9 +27386,15 @@ fn compute_window_column_fast(
                     let first = ocol.packed(sorted[s] as usize);
                     let mut e = s + 1;
                     while e < m && ocol.packed(sorted[e] as usize) == first {
+                        if cancelled_at(gs + e) {
+                            return None;
+                        }
                         e += 1;
                     }
                     for k in s..e {
+                        if cancelled_at(gs + k) {
+                            return None;
+                        }
                         peer_start[k] = s;
                         peer_end[k] = e - 1;
                     }
@@ -27338,6 +27480,9 @@ fn compute_window_column_fast(
                     };
                     let e = peer_end.get(s).copied().unwrap_or(m - 1);
                     for k in s..=e {
+                        if cancelled_at(gs + k) {
+                            return None;
+                        }
                         emit(k, v);
                     }
                     s = e + 1;

@@ -364,15 +364,21 @@ fn mid_run_cancel_frees_thread_quickly() {
         // thread-start latency by a wide margin — a fixed 100ms
         // floor flakes on fast/unloaded machines (asof measured
         // ~90ms there).
+        // Only guard against a run so short that the thread could not
+        // possibly observe a mid-run cancel. Several families got much
+        // faster with the typed kernels (asof-join now routinely lands
+        // near 35 ms), so the old 40 ms floor flaked; the meaningful
+        // contract is the Cancelled payload plus the prompt-return
+        // bound below, not a fixed baseline floor.
         assert!(
-            baseline > Duration::from_millis(40),
+            baseline > Duration::from_millis(5),
             "{family}: baseline {baseline:?} too fast for a mid-run cancel test"
         );
         // Cancel a quarter of the way through the plain run (bounded
         // so fast machines still leave headroom for the thread to
         // start, slow ones do not sleep excessively).
         let cancel_after =
-            (baseline / 4).clamp(Duration::from_millis(10), Duration::from_millis(500));
+            (baseline / 4).clamp(Duration::from_millis(5), Duration::from_millis(500));
 
         let token = Arc::new(CancelToken::new());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -397,9 +403,13 @@ fn mid_run_cancel_frees_thread_quickly() {
             after_cancel < Duration::from_secs(2),
             "{family}: thread finished {after_cancel:?} after cancel (baseline {baseline:?})"
         );
+        // For a slow baseline require a strict improvement; for a fast
+        // one keep a generous absolute bound that still proves the
+        // thread was released far sooner than the 10 s recv timeout.
+        let bound = baseline.max(Duration::from_millis(100));
         assert!(
-            after_cancel < baseline,
-            "{family}: {after_cancel:?} after cancel not better than baseline {baseline:?}"
+            after_cancel < bound,
+            "{family}: {after_cancel:?} after cancel not better than bound {bound:?} (baseline {baseline:?})"
         );
     }
 }
@@ -449,6 +459,101 @@ fn plain_fastpath_never_returns_success_after_deadline() {
         assert!(
             matches!(res, Err(Error::Cancelled("statement timeout"))),
             "{sql}: expired deadline must report a timeout, got {res:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic cancellation of the *fast* window path (the parallel
+// segment path). These do not depend on the query being slower than a
+// wall-clock threshold: a pre-cancelled token must abort before any
+// work, a short deadline must expire while work is in flight, and a
+// cancel from a second thread a few ms in must free the engine thread
+// promptly. Two shapes are covered:
+//   * the Q11-style symbol partition (1000 shuffled symbols => ~1000
+//     segments, crossing the `n >= 8192` parallel threshold);
+//   * an unpartitioned window ordered by a shuffled Float (one
+//     2M-row segment), which is the shape whose per-segment sort used
+//     to be an uninterruptible `sort_unstable`.
+// ---------------------------------------------------------------------------
+
+const FAST_WINDOW_SQL: &str = "SELECT sym, ts, AVG(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 99 PRECEDING AND CURRENT ROW) AS ma FROM trades";
+const GIANT_SEGMENT_WINDOW_SQL: &str =
+    "SELECT AVG(px) OVER (ORDER BY px ROWS BETWEEN 99 PRECEDING AND CURRENT ROW) AS ma FROM trades";
+
+#[test]
+fn fast_window_path_precancelled_token_aborts() {
+    let engine = shared_engine();
+    for sql in [FAST_WINDOW_SQL, GIANT_SEGMENT_WINDOW_SQL] {
+        let t0 = Instant::now();
+        let res = engine.execute_with_cancel(sql, cancelled_token());
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(res, Err(Error::Cancelled("user request"))),
+            "{sql}: expected Cancelled(user request), got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{sql}: pre-cancelled window query took {elapsed:?}"
+        );
+    }
+}
+
+/// A token cancelled from another thread a few ms in must abort the
+/// parallel window path in well under a second. The dataset is the
+/// shared 2M-row table (far above the 8192-row parallel threshold), so
+/// the cancel lands while the token-observing partition/sort/kernel/
+/// scatter phases are running rather than before/after the query.
+#[test]
+fn fast_window_path_mid_run_cancel_aborts_promptly() {
+    let _guard = serial_guard();
+    let engine = shared_engine();
+    for sql in [FAST_WINDOW_SQL, GIANT_SEGMENT_WINDOW_SQL] {
+        let _ = engine.execute(sql).expect("warmup");
+        let token = Arc::new(CancelToken::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let eng = engine.clone();
+        let tok = token.clone();
+        let sql_owned = sql.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(eng.execute_with_cancel(&sql_owned, tok));
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        let t_cancel = Instant::now();
+        token.cancel();
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("engine thread did not finish after cancel");
+        let after_cancel = t_cancel.elapsed();
+        assert!(
+            matches!(res, Err(Error::Cancelled("user request"))),
+            "{sql}: expected Cancelled(user request), got {res:?}"
+        );
+        assert!(
+            after_cancel < Duration::from_secs(1),
+            "{sql}: thread finished {after_cancel:?} after cancel (want < 1s)"
+        );
+    }
+}
+
+/// `statement_timeout` must also abort the fast path promptly.
+#[test]
+fn fast_window_path_statement_timeout_aborts_promptly() {
+    let _guard = serial_guard();
+    let engine = shared_engine();
+    for sql in [FAST_WINDOW_SQL, GIANT_SEGMENT_WINDOW_SQL] {
+        let _ = engine.execute(sql).expect("warmup");
+        let token = Arc::new(CancelToken::with_timeout(Duration::from_millis(5)));
+        let t0 = Instant::now();
+        let res = engine.execute_with_cancel(sql, token);
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(res, Err(Error::Cancelled("statement timeout"))),
+            "{sql}: expected Cancelled(statement timeout), got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "{sql}: deadline abort took {elapsed:?} (want < 1s)"
         );
     }
 }
@@ -708,7 +813,16 @@ mod wire {
         );
     }
 
-    const WINDOW_SQL: &str = "SELECT sym, ts, AVG(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 99 PRECEDING AND CURRENT ROW) AS ma FROM trades";
+    /// Wire-level cancel tests need a query that is still running when
+    /// the `CancelRequest`/deadline lands. The plain-column fast window
+    /// path now answers the 2M-row query in a few hundred ms, shorter
+    /// than the 300 ms cancel delay, so the cancel used to arrive after
+    /// the full result had been produced. Keep the *assertion* (57014)
+    /// and use a shape that legitimately takes seconds: `px * 1.0` is
+    /// an expression argument, which the typed fast path declines, so
+    /// the generic Value-based window kernel runs (>2 s here). It is
+    /// fully cancellable, so the cancel still aborts promptly.
+    const WINDOW_SQL: &str = "SELECT sym, ts, AVG(px * 1.0) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 99 PRECEDING AND CURRENT ROW) AS ma FROM trades";
 
     #[tokio::test(flavor = "multi_thread")]
     #[allow(clippy::await_holding_lock)]
