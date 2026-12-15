@@ -303,8 +303,11 @@ impl Decimal {
             return Err(Error::Overflow("numeric field overflow".into()));
         }
         // Strip leading zeros for the magnitude; digit *count* for the
-        // guards uses the adjusted exponent below.
-        let scale64 = frac_digits - exp;
+        // guards uses the adjusted exponent below. A hostile exponent up
+        // to i64::MAX can make `frac_digits - exp` overflow i64, so keep
+        // every derived quantity checked (debug builds panic on wrap).
+        let ovf = || Error::Overflow("numeric field overflow".into());
+        let scale64 = frac_digits.checked_sub(exp).ok_or_else(ovf)?;
         let first = digits.iter().position(|&d| d != b'0');
         let mag_digits: Vec<u8> = match first {
             Some(pos) => digits[pos..].to_vec(),
@@ -312,7 +315,9 @@ impl Decimal {
         };
         // PG maxima guards: digits before the point / after the point.
         if !mag_digits.is_empty() {
-            let before = mag_digits.len() as i64 - scale64;
+            let before = (mag_digits.len() as i64)
+                .checked_sub(scale64)
+                .ok_or_else(|| Error::Overflow("numeric field overflow".into()))?;
             if before > MAX_DIGITS_BEFORE_POINT {
                 return Err(Error::Overflow("numeric field overflow".into()));
             }
@@ -323,7 +328,7 @@ impl Decimal {
             return Err(Error::Overflow("numeric field overflow".into()));
         }
         let scale = scale64 as i32;
-        let dscale64 = (frac_digits - exp).max(0);
+        let dscale64 = scale64.max(0);
         if dscale64 > i16::MAX as i64 {
             return Err(Error::Overflow("numeric field overflow".into()));
         }

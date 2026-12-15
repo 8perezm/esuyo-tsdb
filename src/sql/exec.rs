@@ -9741,11 +9741,20 @@ impl<'a> FastCursor<'a> {
             }
             exp = if eneg { -v } else { v };
         }
-        let scale = frac - exp;
+        // A hostile exponent up to i64::MAX can make `frac - exp` (and the
+        // adjusted-magnitude count below) overflow i64; reject instead of
+        // panicking in debug builds. Mirror `Decimal::parse`'s guards.
+        let scale = match frac.checked_sub(exp) {
+            Some(s) => s,
+            None => return false,
+        };
         if !(i32::MIN as i64..=i32::MAX as i64).contains(&scale) || scale.max(0) > i16::MAX as i64 {
             return false;
         }
-        mag as i64 - scale <= MAX_DIGITS_BEFORE_POINT
+        match (mag as i64).checked_sub(scale) {
+            Some(before) => before <= MAX_DIGITS_BEFORE_POINT,
+            None => false,
+        }
     }
 
     /// Parse a literal straight to f64 when the target column is
