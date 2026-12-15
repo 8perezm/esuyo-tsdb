@@ -667,11 +667,79 @@ pub fn enter_zone_value(zone: Zone) -> ZoneGuard {
 
 /// `date_trunc(unit, instant)` in `zone`: convert to the zone wall
 /// clock, truncate there, convert back with PostgreSQL's rules.
-/// Returns the instant of the truncated wall time.
+///
+/// The truncated wall time can be ambiguous (inside a fall-back
+/// overlap): the result is the occurrence PostgreSQL picks — the
+/// latest candidate instant that is not after the source instant
+/// (so `01:30 EST` truncates the hour to `01:00 EST` = 06:00 UTC,
+/// not to the EDT occurrence at 05:00 UTC). Inside a spring-forward
+/// gap no candidate exists and the fold=0 (pre-transition offset)
+/// reading applies, exactly like `wall_to_utc`.
 pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: Zone) -> Result<i64> {
+    if let Some(v) = date_trunc_in_zone_fast(unit, instant_ns, zone)? {
+        return Ok(v);
+    }
     let wall = zone.utc_to_wall(instant_ns);
     let trunc = date_trunc_ns(unit, wall)?;
-    Ok(zone.wall_to_utc(trunc))
+    let mut best: Option<i64> = None;
+    for cand in zone.wall_candidates(trunc) {
+        if cand <= instant_ns {
+            best = Some(match best {
+                Some(b) => b.max(cand),
+                None => cand,
+            });
+        }
+    }
+    Ok(match best {
+        Some(b) => b,
+        None => zone.wall_to_utc(trunc),
+    })
+}
+
+/// Cheap `date_trunc` kernel: `Some(result)` when the obvious
+/// candidate (the truncated wall read with the instant's own offset)
+/// round-trips and is not after the instant — the overwhelmingly
+/// common case, including both occurrences of a repeated fall-back
+/// hour. `None` means the caller must take the full
+/// candidate-enumerating path in [`date_trunc_in_zone`]. This is the
+/// per-row fast path that keeps zoned `date_trunc` GROUP BY at
+/// plain-timestamp speed (a couple of offset lookups instead of the
+/// sampled probes of a full wall resolution).
+pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: Zone) -> Result<Option<i64>> {
+    match zone {
+        Zone::Fixed(off) => {
+            let off_ns = i64::from(off) * 1_000_000_000;
+            let shifted = instant_ns.saturating_add(off_ns);
+            // Sub-day units (and days, which are epoch-aligned) are
+            // pure euclid divisions in the shifted frame — no civil
+            // conversion needed. This is the hot GROUP BY path.
+            let span: Option<i64> = match unit.trim().to_ascii_lowercase().as_str() {
+                "day" | "days" => Some(86_400_000_000_000),
+                "hour" | "hours" => Some(3_600_000_000_000),
+                "minute" | "minutes" => Some(60_000_000_000),
+                "second" | "seconds" => Some(1_000_000_000),
+                "millisecond" | "milliseconds" => Some(1_000_000),
+                "microsecond" | "microseconds" => Some(1_000),
+                _ => None,
+            };
+            let trunc = match span {
+                Some(span) => shifted.div_euclid(span) * span,
+                None => date_trunc_ns(unit, shifted)?,
+            };
+            Ok(Some(trunc.saturating_sub(off_ns)))
+        }
+        Zone::Named(_) => {
+            let wall = zone.utc_to_wall(instant_ns);
+            let trunc = date_trunc_ns(unit, wall)?;
+            let off_ns = i64::from(zone.offset_at(instant_ns)) * 1_000_000_000;
+            let cand = trunc.saturating_sub(off_ns);
+            if cand <= instant_ns && zone.utc_to_wall(cand) == trunc {
+                Ok(Some(cand))
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Extract a field from an instant as a `TIMESTAMPTZ` in `zone`
@@ -1433,6 +1501,12 @@ pub fn extract_interval_int(field: &str, iv: PgInterval) -> Option<i64> {
     let min_ns = 60_000_000_000i64;
     Some(match f.as_str() {
         "year" | "years" => iv.months / 12,
+        "decade" | "decades" => (iv.months / 12) / 10,
+        // Interval century/millennium are plain truncating divisions
+        // of the year count (unlike the 1-based calendar rule):
+        // 150 years -> 1 century.
+        "century" | "centuries" => (iv.months / 12) / 100,
+        "millennium" | "millennia" => (iv.months / 12) / 1000,
         "month" | "months" => iv.months % 12,
         "day" | "days" => iv.days,
         "hour" | "hours" => iv.ns / hour_ns,
@@ -1443,6 +1517,188 @@ pub fn extract_interval_int(field: &str, iv: PgInterval) -> Option<i64> {
         }
         _ => return None,
     })
+}
+
+/// Field index of an interval field name, in PostgreSQL's typmod
+/// order (year=0, month=1, day=2, hour=3, minute=4, second=5).
+/// `None` for non-field names.
+pub fn interval_field_index(name: &str) -> Option<i64> {
+    let n = name.trim().to_ascii_lowercase();
+    Some(match n.as_str() {
+        "year" | "years" => 0,
+        "month" | "months" => 1,
+        "day" | "days" => 2,
+        "hour" | "hours" => 3,
+        "minute" | "minutes" => 4,
+        "second" | "seconds" => 5,
+        _ => return None,
+    })
+}
+
+/// Apply an interval typmod (`INTERVAL [lead] [TO last]`) to a
+/// value: fields smaller than `last` are dropped (truncated toward
+/// zero), and a leading field of day-or-smaller drops the month
+/// part. Field indexes per [`interval_field_index`]; `None` means
+/// the PostgreSQL default (month..second). This is the masking
+/// PostgreSQL applies on cast/literal with an explicit typmod.
+pub fn apply_interval_typmod(iv: PgInterval, lead: Option<i64>, last: Option<i64>) -> PgInterval {
+    let mut out = iv;
+    if let Some(f) = lead {
+        if f >= 2 {
+            // DAY or smaller leading field: no month component.
+            out.months = 0;
+        }
+    }
+    match last.unwrap_or(5) {
+        0 => {
+            out.months = (out.months / 12) * 12;
+            out.days = 0;
+            out.ns = 0;
+        }
+        1 => {
+            out.days = 0;
+            out.ns = 0;
+        }
+        2 => {
+            out.ns = 0;
+        }
+        3 => {
+            let hour_ns = 3_600_000_000_000i64;
+            out.ns = (out.ns / hour_ns) * hour_ns;
+        }
+        4 => {
+            let min_ns = 60_000_000_000i64;
+            out.ns = (out.ns / min_ns) * min_ns;
+        }
+        _ => {
+            // SECOND (microsecond storage resolution).
+            out.ns -= out.ns % 1000;
+        }
+    }
+    out
+}
+
+/// `date_trunc(unit, interval)`: zero every field smaller than
+/// `unit` (PostgreSQL semantics; month fields truncate toward zero
+/// to whole years/quarters).
+pub fn date_trunc_interval(unit: &str, iv: PgInterval) -> Result<PgInterval> {
+    let u = unit.trim().to_ascii_lowercase();
+    let hour_ns = 3_600_000_000_000i64;
+    let min_ns = 60_000_000_000i64;
+    Ok(match u.as_str() {
+        "year" | "years" => PgInterval {
+            months: (iv.months / 12) * 12,
+            days: 0,
+            ns: 0,
+        },
+        "quarter" | "quarters" => PgInterval {
+            months: (iv.months / 3) * 3,
+            days: 0,
+            ns: 0,
+        },
+        "month" | "months" => PgInterval {
+            months: iv.months,
+            days: 0,
+            ns: 0,
+        },
+        "week" | "weeks" => PgInterval {
+            months: iv.months,
+            days: (iv.days / 7) * 7,
+            ns: 0,
+        },
+        "day" | "days" => PgInterval {
+            months: iv.months,
+            days: iv.days,
+            ns: 0,
+        },
+        "hour" | "hours" => PgInterval {
+            months: iv.months,
+            days: iv.days,
+            ns: (iv.ns / hour_ns) * hour_ns,
+        },
+        "minute" | "minutes" => PgInterval {
+            months: iv.months,
+            days: iv.days,
+            ns: (iv.ns / min_ns) * min_ns,
+        },
+        "second" | "seconds" => PgInterval {
+            months: iv.months,
+            days: iv.days,
+            ns: iv.ns - iv.ns % 1_000_000_000,
+        },
+        "millisecond" | "milliseconds" => PgInterval {
+            months: iv.months,
+            days: iv.days,
+            ns: iv.ns - iv.ns % 1_000_000,
+        },
+        "microsecond" | "microseconds" => PgInterval {
+            months: iv.months,
+            days: iv.days,
+            ns: iv.ns - iv.ns % 1000,
+        },
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "date_trunc unit {unit:?} is not supported for intervals"
+            )))
+        }
+    })
+}
+
+/// PostgreSQL `age(a, b)`: the symbolic difference `a - b` as an
+/// interval, computed field-wise (in UTC/calendar terms) with
+/// borrowing from the next larger field. When `a < b` the result is
+/// the negation of `age(b, a)`.
+pub fn age_interval(a_ns: i64, b_ns: i64) -> PgInterval {
+    let (negate, hi, lo) = if a_ns < b_ns {
+        (true, b_ns, a_ns)
+    } else {
+        (false, a_ns, b_ns)
+    };
+    let (mut hy, hmo, hd, hh, hm, hs, hsub) = crate::sql::value::split_ns_pub(hi);
+    let (ly, lmo_u, ld_u, lh, lm, ls, lsub) = crate::sql::value::split_ns_pub(lo);
+    let lmo = i64::from(lmo_u);
+    let ld = i64::from(ld_u);
+    let (mut ah, mut am, mut asec, mut asub) = (hh, hm, hs, hsub);
+    let (mut ady, mut amo) = (i64::from(hd), i64::from(hmo));
+    if asub < lsub {
+        asub += 1_000_000_000;
+        am -= 1;
+    }
+    if asec < ls {
+        asec += 60;
+        am -= 1;
+    }
+    if am < lm {
+        am += 60;
+        ah -= 1;
+    }
+    if ah < lh {
+        ah += 24;
+        ady -= 1;
+    }
+    if ady < ld {
+        // Borrow one month: days in the month preceding `hi`'s.
+        let (py, pm) = if amo <= 1 {
+            (hy - 1, 12)
+        } else {
+            (hy, amo - 1)
+        };
+        ady += days_in_month(py, pm);
+        amo -= 1;
+    }
+    if amo < lmo {
+        amo += 12;
+        hy -= 1;
+    }
+    let months = (hy - ly) * 12 + (amo - lmo);
+    let days = ady - ld;
+    let ns = ((ah - lh) * 3600 + (am - lm) * 60 + (asec - ls)) * 1_000_000_000 + (asub - lsub);
+    let out = PgInterval { months, days, ns };
+    if negate {
+        out.negated()
+    } else {
+        out
+    }
 }
 
 /// Extract a float-valued field from an interval (`epoch`,
