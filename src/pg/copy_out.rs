@@ -93,6 +93,7 @@ pub(crate) fn start_copy_out_stream(
     token: Arc<CancelToken>,
     arming: QueryCancel,
     metrics: StreamStatementRecorder,
+    digits: usize,
 ) -> CopyOutBody {
     let (tx, rx) = mpsc::channel(STREAM_QUEUE);
     tokio::task::spawn_blocking(move || {
@@ -101,12 +102,13 @@ pub(crate) fn start_copy_out_stream(
         loop {
             match scanner.next_chunk() {
                 Ok(Some(rs)) => {
-                    match super::copy::encode_copy_out_stream_chunk(
+                    match super::copy::encode_copy_out_stream_chunk_precision(
                         &spec,
                         &defs,
                         &rs,
                         &mut prefix,
                         Some(&token),
+                        digits,
                     ) {
                         Ok(chunks) => {
                             pending.extend(chunks);
