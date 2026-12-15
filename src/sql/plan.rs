@@ -1127,7 +1127,9 @@ pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
         }
         "CHAR" | "CHARACTER" | "VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING" | "NVARCHAR"
         | "TEXT" | "STRING" | "SYMBOL" | "LONGTEXT" | "MEDIUMTEXT" | "TINYTEXT" | "NAME"
-        | "BPCHAR" | "JSON" | "JSONB" => SqlType::Text,
+        | "BPCHAR" => SqlType::Text,
+        "JSON" => SqlType::Json,
+        "JSONB" => SqlType::Jsonb,
         // UUID/GUID is a first-class 16-byte type (KDB-PARITY item 5).
         "UUID" | "GUID" => SqlType::Uuid,
         "REGCLASS" | "OID" | "REGPROC" | "REGPROCEDURE" | "REGTYPE" | "REGOPERATOR" | "REGOPER"
@@ -8506,7 +8508,29 @@ struct ExprPlanner<'a> {
 }
 
 fn is_textish(ty: SqlType) -> bool {
-    matches!(ty, SqlType::Text | SqlType::Symbol | SqlType::Null)
+    // Arrays are carried as PostgreSQL array-literal text, so the array
+    // functions accept them wherever a text argument is expected.
+    matches!(
+        ty,
+        SqlType::Text | SqlType::Symbol | SqlType::Null | SqlType::Array(_)
+    )
+}
+
+/// PostgreSQL array type OID for the element type of `array_agg`.
+fn array_oid_for(ty: SqlType) -> u32 {
+    match ty {
+        SqlType::Bool => 1000,       // _bool
+        SqlType::Short => 1005,      // _int2
+        SqlType::Int => 1007,        // _int4
+        SqlType::Long => 1016,       // _int8
+        SqlType::Real => 1021,       // _float4
+        SqlType::Float => 1022,      // _float8
+        SqlType::Numeric(_) => 1231, // _numeric
+        SqlType::Timestamp => 1115,  // _timestamp
+        SqlType::Date => 1182,       // _date
+        SqlType::Uuid => 2951,       // _uuid
+        _ => 1009,                   // _text (text/symbol/null/unknown)
+    }
 }
 
 fn is_timestampish(ty: SqlType) -> bool {
@@ -10026,6 +10050,27 @@ impl<'a> ExprPlanner<'a> {
                     ty: SqlType::Float,
                 });
             }
+            // JSON extraction: `json -> key` returns json, `->>` returns
+            // text. The right operand may be a string key or an integer
+            // array index; the evaluator picks the right path step.
+            B::Arrow | B::LongArrow => {
+                let is_text = *op == B::LongArrow;
+                let left = self.plan(left_ast, allow_agg)?;
+                let right = self.plan(right_ast, allow_agg)?;
+                return Ok(Expr::Function {
+                    name: if is_text {
+                        "__json_get_text".to_string()
+                    } else {
+                        "__json_get".to_string()
+                    },
+                    args: vec![left, right],
+                    ty: if is_text {
+                        SqlType::Text
+                    } else {
+                        SqlType::Json
+                    },
+                });
+            }
             other => return unsupported(format!("binary operator {other}")),
         };
         // Intervals have no engine type. They are only meaningful in
@@ -11047,7 +11092,14 @@ impl<'a> ExprPlanner<'a> {
         filter: &Option<Expr>,
     ) -> Result<Expr> {
         let name = func.as_str();
-        if distinct {
+        let is_json = matches!(
+            func,
+            ExtAggFunc::JsonAgg
+                | ExtAggFunc::JsonbAgg
+                | ExtAggFunc::JsonObjectAgg
+                | ExtAggFunc::JsonbObjectAgg
+        );
+        if distinct && !is_json {
             return unsupported(format!("{name} (DISTINCT ...)"));
         }
         let expr_arg = |planner: &mut Self, ast: &sast::FunctionArg| -> Result<Expr> {
@@ -11067,7 +11119,14 @@ impl<'a> ExprPlanner<'a> {
         // A FILTER (WHERE p) rejects a row exactly like a NULL first
         // argument; all extension states skip NULL first arguments, so the
         // row is discarded before the second operand is ever inspected.
-        let first = wrap_filter_arg(filter, expr_arg(self, &arg_asts[0])?);
+        // JSON aggregates keep real NULL inputs as JSON `null`, so a FILTER
+        // cannot be folded into the value argument with the CASE rewrite.
+        // Instead its boolean is a trailing planned argument the state checks.
+        let first = if is_json {
+            expr_arg(self, &arg_asts[0])?
+        } else {
+            wrap_filter_arg(filter, expr_arg(self, &arg_asts[0])?)
+        };
         let second = if func.argc() == 2 {
             Some(expr_arg(self, &arg_asts[1])?)
         } else {
@@ -11157,13 +11216,19 @@ impl<'a> ExprPlanner<'a> {
                 }
                 first.ty()
             }
+            ExtAggFunc::JsonAgg | ExtAggFunc::JsonObjectAgg => SqlType::Json,
+            ExtAggFunc::JsonbAgg | ExtAggFunc::JsonbObjectAgg => SqlType::Jsonb,
         };
+        let mut extra: Vec<Expr> = second.into_iter().collect();
+        if is_json {
+            extra.push(filter.clone().unwrap_or(Expr::Literal(Value::Bool(true))));
+        }
         Ok(self.register_aggregate(AggregateDef {
             func: AggFunc::Ext(func),
             arg: Some(first),
-            extra_args: second.into_iter().collect(),
+            extra_args: extra,
             delim: None,
-            distinct: false,
+            distinct,
             star: false,
             ty,
         }))
@@ -11381,9 +11446,14 @@ impl<'a> ExprPlanner<'a> {
         // Only COUNT(DISTINCT ..) is supported: distinct sums/averages
         // cannot be merged correctly from per-chunk partials when chunks
         // overlap, so they are rejected rather than silently wrong.
-        if distinct && func != AggFunc::Count {
+        if distinct
+            && !matches!(
+                func,
+                AggFunc::Count | AggFunc::ArrayAgg | AggFunc::StringAgg
+            )
+        {
             return unsupported(format!(
-                "{} (DISTINCT ...) (only count(DISTINCT ...) is supported)",
+                "{} (DISTINCT ...) (only count/array_agg/string_agg DISTINCT are supported)",
                 func.as_str()
             ));
         }
@@ -11420,7 +11490,8 @@ impl<'a> ExprPlanner<'a> {
                 }
             }
             AggFunc::Min | AggFunc::Max | AggFunc::First | AggFunc::Last => arg.ty(),
-            AggFunc::ArrayAgg | AggFunc::StringAgg => SqlType::Text,
+            AggFunc::ArrayAgg => SqlType::Array(array_oid_for(arg.ty())),
+            AggFunc::StringAgg => SqlType::Text,
             // Routed to `plan_financial_aggregate` before reaching here.
             AggFunc::PercentileCont
             | AggFunc::PercentileDisc
@@ -11493,6 +11564,42 @@ impl<'a> ExprPlanner<'a> {
             }
         };
         let ty = match name {
+            "to_json" => {
+                arity((1, 1))?;
+                SqlType::Json
+            }
+            "to_jsonb" => {
+                arity((1, 1))?;
+                SqlType::Jsonb
+            }
+            "json_build_object" => {
+                arity((0, usize::MAX))?;
+                SqlType::Json
+            }
+            "jsonb_build_object" => {
+                arity((0, usize::MAX))?;
+                SqlType::Jsonb
+            }
+            "json_extract_path" | "jsonb_extract_path" => {
+                arity((2, usize::MAX))?;
+                if name.starts_with("jsonb") {
+                    SqlType::Jsonb
+                } else {
+                    SqlType::Json
+                }
+            }
+            "json_extract_path_text" | "jsonb_extract_path_text" => {
+                arity((2, usize::MAX))?;
+                SqlType::Text
+            }
+            "__json_get" => {
+                arity((2, 2))?;
+                SqlType::Json
+            }
+            "__json_get_text" => {
+                arity((2, 2))?;
+                SqlType::Text
+            }
             "grouping" | "grouping_id" => {
                 if !allow_agg {
                     return type_error(format!(
@@ -11797,6 +11904,26 @@ impl<'a> ExprPlanner<'a> {
             "array_upper" | "array_length" => {
                 arity((2, 2))?;
                 SqlType::Long
+            }
+            "cardinality" => {
+                arity((1, 1))?;
+                SqlType::Long
+            }
+            "string_to_array" => {
+                arity((2, 3))?;
+                SqlType::Array(1009)
+            }
+            "array_position" => {
+                arity((2, 3))?;
+                SqlType::Long
+            }
+            "array_cat" => {
+                arity((2, usize::MAX))?;
+                SqlType::Array(1009)
+            }
+            "array_append" | "array_prepend" => {
+                arity((2, 2))?;
+                SqlType::Array(1009)
             }
             "current_setting" => {
                 arity((1, 2))?;

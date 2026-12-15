@@ -2288,6 +2288,94 @@ rows:
   (`SELECT a, count(DISTINCT (a, b)) … GROUP BY a`) is refused with
   `0A000` instead of guessing a per-group answer.
 
+## JSON and array aggregates and functions
+
+PostgreSQL-compatible JSON and array aggregates/functions are available
+on both in-memory and on-disk tables (including sealed/updated rows).
+
+**JSON aggregates** — `json_agg`, `jsonb_agg`, `json_object_agg(key,
+value)`, `jsonb_object_agg(key, value)`. They support `FILTER (WHERE
+…)` and `DISTINCT`, plain and grouped/`SAMPLE BY` aggregation:
+
+```sql
+SELECT json_agg(v) FROM trades;
+SELECT jsonb_agg(DISTINCT sym) FROM trades;
+SELECT json_object_agg(sym, qty) FROM trades WHERE qty IS NOT NULL;
+SELECT json_agg(px) FILTER (WHERE up) FROM trades;
+```
+
+**JSON scalar functions/operators** — `to_json`, `to_jsonb`,
+`json_build_object`, `jsonb_build_object`, `json_extract_path`,
+`json_extract_path_text`, the `->` (JSON) and `->>` (text) operators,
+and `::json` / `::jsonb` casts:
+
+```sql
+SELECT to_json('he said "hi"'::text);          -- "he said \"hi\""
+SELECT json_build_object('a', 1, 'b', 2);      -- {"a" : 1, "b" : 2}
+SELECT '{"a":[10,20]}'::json -> 'a' ->> 1;     -- 20
+SELECT '{ "b" : 2, "a" : 1 }'::jsonb;          -- {"a": 1, "b": 2}
+```
+
+**Array aggregates/functions** — `array_agg` (keeps NULL elements),
+`string_agg(delim)`, `array_to_string`, `string_to_array`,
+`cardinality`, `array_length` / `array_upper`, `array_position`,
+`array_cat`, `array_append` and `array_prepend`. `array_agg` and
+`string_agg` support `DISTINCT`:
+
+```sql
+SELECT array_agg(DISTINCT sym) FROM trades;
+SELECT array_to_string(array_agg(sym), ', ') FROM trades;
+SELECT cardinality('{1,2,3}');                 -- 3
+SELECT string_to_array('a,b,,c', ',');         -- {a,b,"",c}
+```
+
+**Result types on the wire.** The result text is PostgreSQL's own
+text representation, and the declared result type carries the exact
+OID so clients that decode by OID (e.g. psycopg) get native JSON
+objects and arrays rather than plain strings: `json` = 114, `jsonb`
+= 3802, and arrays use the element-type array OID (`_int8` = 1016,
+`_int4` = 1007, `_text` = 1009, …). All are variable-width (RowDescription
+typlen `-1`). There is no `json`/`jsonb`/array *column* storage type:
+these values are carried as text internally and parsed by the client
+according to the reported OID. If a client requests **binary** result
+format, `jsonb` and array fields are still reported and encoded as
+*text* (so the client uses its text loader) — the engine does not
+produce their real PostgreSQL binary encodings. `json`'s binary form
+is its raw text, so it works in either format.
+
+**Text formatting and NULL semantics.** `json` preserves input/key
+order and PostgreSQL's `"key" : value` spacing; `jsonb` canonicalises
+(sorts keys by (length, bytes), last duplicate key wins, converts
+exponent-form numbers such as `1e2` to plain `100`) and uses
+`"key": value`; array elements are comma-separated. A `double
+precision` entering JSON follows PostgreSQL's `float8out` rule:
+scientific notation with a signed, at-least-two-digit exponent when
+the decimal exponent is below −4 or above 15 (`1e16` → `1e+16`,
+`1e-5` → `1e-05`), plain decimal otherwise (`1e15` →
+`1000000000000000`). `json_agg` / `jsonb_agg` turn SQL NULL inputs
+into JSON `null` and return SQL NULL on an empty group; object keys
+may not be NULL (the scalar `*_build_object` builders refuse a NULL
+key with `42804`, like `json_object_agg`); `array_agg` keeps NULL
+elements; `string_agg` skips them. FILTER removes rows entirely
+(without inserting a JSON null), and `DISTINCT` keeps one of each
+value. A float `NaN` is this engine's NULL sentinel, so `to_json`
+renders it as JSON `null`; `NUMERIC` specials are real values and
+render as JSON strings such as `"NaN"`.
+
+**Caveats:** an `ORDER BY` *inside* an aggregate call
+(`array_agg(x ORDER BY y)`, `json_agg(x ORDER BY y)`) is parsed but
+refused (`0A000`) rather than silently ignored — use a subquery with
+`ORDER BY` instead. Aggregate element order otherwise follows scan /
+task order and can change across a parallel merge, a seal, or between
+a leader and its replicas (see [Limits](#limits-and-differences-from-postgresql));
+add a deterministic `ORDER BY` on the outer query when order matters.
+Malformed JSON/array input is refused (`22P02` / a type error), never
+silently returned as NULL. Expected text in the tests is derived from
+PostgreSQL's documented output rules and an independent Python model
+(`tests/sql/json_model.py`); native psycopg decoding is exercised by
+the review harness in text format, and the binary-format fallback for
+jsonb/arrays is covered by both a wire-level unit test and the harness.
+
 ## Limits and differences from PostgreSQL
 
 Differences that will bite if you assume stock PostgreSQL behaviour,

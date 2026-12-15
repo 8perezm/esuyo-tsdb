@@ -14496,6 +14496,11 @@ fn update_agg(
         AggFunc::ArrayAgg => {
             // array_agg keeps NULLs (unlike the other aggregates).
             let Some(value) = arg else { return Ok(()) };
+            if let Some(seen) = &mut state.seen {
+                if !seen.insert(KeyVal::of(value)) {
+                    return Ok(());
+                }
+            }
             if let AggKind::List(values) = &mut state.kind {
                 values.push(value.clone());
             }
@@ -14506,6 +14511,11 @@ fn update_agg(
             let Some(value) = arg else { return Ok(()) };
             if value.is_null() {
                 return Ok(());
+            }
+            if let Some(seen) = &mut state.seen {
+                if !seen.insert(KeyVal::of(value)) {
+                    return Ok(());
+                }
             }
             if let AggKind::StrList(values, _) = &mut state.kind {
                 values.push(value.clone());
@@ -23893,15 +23903,17 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
-        SqlType::Symbol | SqlType::Text => RelCol::Text(
-            vals.iter()
-                .map(|v| match v {
-                    Value::Text(s) => Some(s.clone()),
-                    Value::Null => None,
-                    other => other.to_text(),
-                })
-                .collect(),
-        ),
+        SqlType::Symbol | SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
+            RelCol::Text(
+                vals.iter()
+                    .map(|v| match v {
+                        Value::Text(s) => Some(s.clone()),
+                        Value::Null => None,
+                        other => other.to_text(),
+                    })
+                    .collect(),
+            )
+        }
         SqlType::Numeric(_) => RelCol::Numeric(
             vals.iter()
                 .map(|v| match v {
@@ -27075,7 +27087,12 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             })
             .collect::<Option<Vec<Option<i64>>>>()
             .map(ResultColumn::Date),
-        SqlType::Symbol | SqlType::Text | SqlType::Null => rows
+        SqlType::Symbol
+        | SqlType::Text
+        | SqlType::Null
+        | SqlType::Json
+        | SqlType::Jsonb
+        | SqlType::Array(_) => rows
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
@@ -30288,7 +30305,9 @@ impl RelCol {
             SqlType::Real | SqlType::Float => RelCol::Float(Vec::new()),
             SqlType::Symbol => RelCol::Symbol(Vec::new()),
             SqlType::Timestamp | SqlType::Date => RelCol::Timestamp(Vec::new()),
-            SqlType::Text => RelCol::Text(Vec::new()),
+            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
+                RelCol::Text(Vec::new())
+            }
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
             SqlType::Uuid => RelCol::Uuid(Vec::new()),
         }
@@ -32547,7 +32566,9 @@ impl GatheredCol {
             SqlType::Real | SqlType::Float => GatheredCol::Float(vec![f64::NAN; n]),
             SqlType::Symbol => GatheredCol::Symbol(vec![SYMBOL_NULL; n]),
             SqlType::Timestamp | SqlType::Date => GatheredCol::Timestamp(vec![i64::MIN; n]),
-            SqlType::Text => GatheredCol::Text(vec![None; n]),
+            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
+                GatheredCol::Text(vec![None; n])
+            }
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
             SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).

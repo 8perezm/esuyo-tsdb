@@ -1427,6 +1427,11 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             "42P20"
         }
+        EngineError::TypeError(msg) if msg.starts_with("invalid input syntax for type json") => {
+            // PostgreSQL reports malformed json/jsonb input as 22P02
+            // (invalid_text_representation), not a generic type error.
+            "22P02"
+        }
         EngineError::TypeError(msg) => {
             if msg.contains("overflow") {
                 "22003"
@@ -1503,6 +1508,9 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Date => Type::DATE,
         SqlType::Numeric(_) => Type::NUMERIC,
         SqlType::Uuid => Type::UUID,
+        SqlType::Json => Type::JSON,
+        SqlType::Jsonb => Type::JSONB,
+        SqlType::Array(oid) => Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY),
         SqlType::Null => Type::UNKNOWN,
     }
 }
@@ -1521,6 +1529,7 @@ fn pg_type_size(ty: SqlType) -> i16 {
         SqlType::Timestamp => 8,
         SqlType::Date => 4,
         SqlType::Uuid => 16,
+        SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => -1,
     }
 }
 
@@ -1537,6 +1546,20 @@ fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
     }
 }
 
+/// `jsonb` and PostgreSQL arrays have real binary wire encodings that this
+/// engine does not produce: the cells hold the *text-format* representation.
+/// Reporting such a field as binary would send text bytes under a binary
+/// format code, which clients (e.g. psycopg's jsonb/array loaders) cannot
+/// decode. Report and encode them as text instead so the client's text
+/// loader is used. `json`'s binary representation is its raw text bytes,
+/// so it is safe to leave as binary.
+fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> FieldFormat {
+    match ty {
+        SqlType::Jsonb | SqlType::Array(_) => FieldFormat::Text,
+        _ => field_format(format, idx),
+    }
+}
+
 fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldInfo> {
     rs.columns
         .iter()
@@ -1544,19 +1567,29 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
         .map(|(i, col)| {
             // `typlen` is the PG fixed width reported in
             // RowDescription (negative = variable-width).
-            let (ty, typlen) = match col {
-                crate::ResultColumn::Bool(_) => (Type::BOOL, 1),
-                crate::ResultColumn::Short(_) => (Type::INT2, 2),
-                crate::ResultColumn::Int(_) => (Type::INT4, 4),
-                crate::ResultColumn::Long(_) => (Type::INT8, 8),
-                crate::ResultColumn::Real(_) => (Type::FLOAT4, 4),
-                crate::ResultColumn::Float(_) => (Type::FLOAT8, 8),
-                crate::ResultColumn::Numeric(_) => (Type::NUMERIC, -1),
-                crate::ResultColumn::Text(_) => (Type::VARCHAR, -1),
-                crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
-                crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
-                crate::ResultColumn::Date(_) => (Type::DATE, 4),
-                crate::ResultColumn::Uuid(_) => (Type::UUID, 16),
+            let declared = rs.column_types.get(i).copied().unwrap_or(SqlType::Null);
+            let (ty, typlen) = match declared {
+                // JSON and array results are stored in Text columns, but the
+                // declared logical type carries the wire OID (114/3802/array)
+                // so psycopg and other drivers decode them natively. Without
+                // this override they would silently report VARCHAR.
+                SqlType::Json => (Type::JSON, -1),
+                SqlType::Jsonb => (Type::JSONB, -1),
+                SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
+                _ => match col {
+                    crate::ResultColumn::Bool(_) => (Type::BOOL, 1),
+                    crate::ResultColumn::Short(_) => (Type::INT2, 2),
+                    crate::ResultColumn::Int(_) => (Type::INT4, 4),
+                    crate::ResultColumn::Long(_) => (Type::INT8, 8),
+                    crate::ResultColumn::Real(_) => (Type::FLOAT4, 4),
+                    crate::ResultColumn::Float(_) => (Type::FLOAT8, 8),
+                    crate::ResultColumn::Numeric(_) => (Type::NUMERIC, -1),
+                    crate::ResultColumn::Text(_) => (Type::VARCHAR, -1),
+                    crate::ResultColumn::Symbol { .. } => (Type::VARCHAR, -1),
+                    crate::ResultColumn::Timestamp(_) => (Type::TIMESTAMP, 8),
+                    crate::ResultColumn::Date(_) => (Type::DATE, 4),
+                    crate::ResultColumn::Uuid(_) => (Type::UUID, 16),
+                },
             };
             let name = rs
                 .column_names
@@ -1567,9 +1600,15 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 Some(&SqlType::Numeric(tm)) => tm,
                 _ => -1,
             };
-            FieldInfo::new(name, None, None, ty, field_format(format, i))
-                .with_type_size(typlen)
-                .with_type_modifier(typmod)
+            FieldInfo::new(
+                name,
+                None,
+                None,
+                ty,
+                field_format_for_type(declared, format, i),
+            )
+            .with_type_size(typlen)
+            .with_type_modifier(typmod)
         })
         .collect()
 }
@@ -2677,7 +2716,7 @@ impl QueryParser for PgQueryParser {
                             None,
                             None,
                             pg_type_of(col.ty),
-                            field_format(column_format, i),
+                            field_format_for_type(col.ty, column_format, i),
                         )
                         .with_type_size(pg_type_size(col.ty))
                         .with_type_modifier(match col.ty {
@@ -2901,14 +2940,23 @@ fn fields_from_select_plan(
                 SqlType::Timestamp => (Type::TIMESTAMP, 8),
                 SqlType::Date => (Type::DATE, 4),
                 SqlType::Uuid => (Type::UUID, 16),
+                SqlType::Json => (Type::JSON, -1),
+                SqlType::Jsonb => (Type::JSONB, -1),
+                SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
             };
             let typmod = match ty {
                 SqlType::Numeric(tm) => tm,
                 _ => -1,
             };
-            FieldInfo::new(name, None, None, pg_ty, field_format(format, i))
-                .with_type_size(typlen)
-                .with_type_modifier(typmod)
+            FieldInfo::new(
+                name,
+                None,
+                None,
+                pg_ty,
+                field_format_for_type(ty, format, i),
+            )
+            .with_type_size(typlen)
+            .with_type_modifier(typmod)
         })
         .collect()
 }
@@ -4827,6 +4875,7 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Date => (ColumnType::Timestamp, crate::types::DATE_TYPMOD),
                 SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
                 SqlType::Uuid => (ColumnType::Uuid, -1),
+                SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => (ColumnType::Symbol, -1),
             };
             ColumnDef {
                 name,
@@ -8312,6 +8361,68 @@ mod tests {
         match decode_binary(1082, &8_766i32.to_be_bytes()) {
             Ok(Value::Date(v)) => assert_eq!(v, ns),
             other => panic!("unexpected decode: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_and_array_result_oids_on_the_wire() {
+        // RowDescription carries PostgreSQL's exact OIDs so drivers decode
+        // json/jsonb as objects and arrays as lists rather than plain text.
+        assert_eq!(pg_type_of(SqlType::Json).oid(), 114); // json
+        assert_eq!(pg_type_of(SqlType::Jsonb).oid(), 3802); // jsonb
+        assert_eq!(pg_type_of(SqlType::Array(1016)).oid(), 1016); // _int8
+        assert_eq!(pg_type_of(SqlType::Array(1009)).oid(), 1009); // _text
+        assert_eq!(pg_type_of(SqlType::Array(1007)).oid(), 1007); // _int4
+                                                                  // All variable-width: typlen -1 in RowDescription.
+        for ty in [
+            SqlType::Json,
+            SqlType::Jsonb,
+            SqlType::Array(1016),
+            SqlType::Array(1009),
+        ] {
+            assert_eq!(pg_type_size(ty), -1);
+        }
+        // Unknown array element OIDs fall back to the text array type, never
+        // an invented OID.
+        assert_eq!(pg_type_of(SqlType::Array(u32::MAX)), Type::TEXT_ARRAY);
+    }
+
+    #[test]
+    fn jsonb_and_array_fields_are_text_even_when_binary_is_requested() {
+        // jsonb and PostgreSQL arrays have real binary encodings that this
+        // engine does not produce: the cells hold text-format bytes. If a
+        // client asks for binary format, the field must be reported (and
+        // encoded) as text so its text loader decodes it, rather than
+        // mislabelling text bytes as binary (which fails to decode).
+        let rs = ResultSet {
+            column_names: vec![
+                "j".to_string(),
+                "b".to_string(),
+                "a".to_string(),
+                "n".to_string(),
+            ],
+            columns: vec![
+                crate::ResultColumn::Text(vec![Some("1".to_string())]),
+                crate::ResultColumn::Text(vec![Some("2".to_string())]),
+                crate::ResultColumn::Text(vec![Some("{1,2}".to_string())]),
+                crate::ResultColumn::Long(vec![Some(7)]),
+            ],
+            column_types: vec![
+                SqlType::Json,
+                SqlType::Jsonb,
+                SqlType::Array(1016),
+                SqlType::Long,
+            ],
+        };
+        let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
+        assert_eq!(fields[0].format(), FieldFormat::Binary); // json binary == raw text
+        assert_eq!(fields[1].format(), FieldFormat::Text); // jsonb
+        assert_eq!(fields[2].format(), FieldFormat::Text); // array
+        assert_eq!(fields[3].format(), FieldFormat::Binary); // control
+                                                             // And text mode is unchanged for every field.
+        let fields = fields_from_result_set(&rs, None);
+        for field in &fields {
+            assert_eq!(field.format(), FieldFormat::Text);
         }
     }
 
