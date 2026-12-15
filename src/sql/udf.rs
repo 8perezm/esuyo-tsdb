@@ -511,6 +511,12 @@ pub fn sql_type_name(ty: SqlType) -> String {
         SqlType::Text => "text".to_string(),
         SqlType::Timestamp => "timestamp".to_string(),
         SqlType::Date => "date".to_string(),
+        SqlType::Time => "time".to_string(),
+        SqlType::TimestampTz => "timestamptz".to_string(),
+        SqlType::Interval => "interval".to_string(),
+        SqlType::Json => "json".to_string(),
+        SqlType::Jsonb => "jsonb".to_string(),
+        SqlType::Array(_) => "text[]".to_string(),
         SqlType::Numeric(tm) => {
             if tm == crate::types::NUMERIC_UNCONSTRAINED {
                 "numeric".to_string()
@@ -538,6 +544,12 @@ pub fn dummy_literal_sql(ty: SqlType) -> String {
         SqlType::Symbol | SqlType::Text | SqlType::Null => "''".to_string(),
         SqlType::Timestamp => "'1970-01-01'::timestamp".to_string(),
         SqlType::Date => "'1970-01-01'::date".to_string(),
+        SqlType::Time => "'00:00:00'::time".to_string(),
+        SqlType::TimestampTz => "'1970-01-01 00:00:00+00'::timestamptz".to_string(),
+        SqlType::Interval => "'0'::interval".to_string(),
+        SqlType::Json => "'null'::json".to_string(),
+        SqlType::Jsonb => "'null'::jsonb".to_string(),
+        SqlType::Array(_) => "''".to_string(),
         SqlType::Numeric(tm) => {
             if tm == crate::types::NUMERIC_UNCONSTRAINED {
                 "0".to_string()
@@ -561,6 +573,12 @@ pub fn sql_type_oid(ty: SqlType) -> i64 {
         SqlType::Text | SqlType::Symbol => 25,
         SqlType::Timestamp => 1114,
         SqlType::Date => 1082,
+        SqlType::Time => 1083,
+        SqlType::TimestampTz => 1184,
+        SqlType::Interval => 1186,
+        SqlType::Json => 114,
+        SqlType::Jsonb => 3802,
+        SqlType::Array(oid) => oid as i64,
         SqlType::Numeric(_) => 1700,
         SqlType::Uuid => 2950,
         SqlType::Null => 0,
