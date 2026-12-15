@@ -618,9 +618,13 @@ fn explain_and_explain_analyze() {
         );
         assert!(!rows.is_empty());
 
-        // Unknown formats are refused, not silently approximated.
-        assert!(engine.execute("EXPLAIN (FORMAT JSON) SELECT 1").is_err());
+        // FORMAT JSON is supported (PostgreSQL-shaped plan array);
+        // genuinely unknown formats are refused, not approximated.
+        let json = text_rows(engine, "EXPLAIN (FORMAT JSON) SELECT 1");
+        assert_eq!(json.len(), 1);
+        assert!(json[0][0].as_deref().unwrap_or("").contains("\"Plan\""));
         assert!(engine.execute("EXPLAIN QUERY PLAN SELECT 1").is_err());
+        assert!(engine.execute("EXPLAIN (FORMAT YAML) SELECT 1").is_err());
 
         // Describe reports the single text column `QUERY PLAN`.
         let prepared = engine

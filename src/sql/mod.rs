@@ -27,6 +27,7 @@
 pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub(crate) mod exec;
+pub(crate) mod explain_json;
 pub(crate) mod explicit_tx;
 pub(crate) mod expr;
 pub(crate) mod ext_agg;
@@ -36,8 +37,10 @@ pub(crate) mod mem_budget;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod pg_funcs;
+pub(crate) mod pivot;
 pub(crate) mod plan;
 pub(crate) mod query_shapes;
+pub(crate) mod report_funcs;
 pub(crate) mod scalar_extra;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
@@ -1495,7 +1498,7 @@ impl Engine {
                 stats.check_cancel()?;
                 QueryResult::Rows(rs)
             }
-            plan::LogicalPlan::Explain { inner, analyze }
+            plan::LogicalPlan::Explain { inner, analyze, .. }
                 if *analyze && matches!(**inner, plan::LogicalPlan::Select(_)) =>
             {
                 // EXPLAIN ANALYZE of a SELECT reads data: apply the

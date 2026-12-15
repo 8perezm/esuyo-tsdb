@@ -214,6 +214,9 @@ pub enum LogicalPlan {
         inner: Box<LogicalPlan>,
         /// `true` when ANALYZE was requested.
         analyze: bool,
+        /// `true` for `FORMAT JSON` (PostgreSQL-shaped plan array);
+        /// `false` keeps the qualitative text plan.
+        json: bool,
     },
 }
 
@@ -2106,15 +2109,20 @@ pub fn plan_statement(
             if *estimate {
                 return unsupported("EXPLAIN ESTIMATE (ClickHouse syntax)");
             }
+            let mut json_flag = false;
             if let Some(f) = format {
                 let fmt = match f {
                     sast::AnalyzeFormatKind::Keyword(x)
                     | sast::AnalyzeFormatKind::Assignment(x) => *x,
                 };
-                if fmt != sast::AnalyzeFormat::TEXT {
-                    return unsupported(format!(
-                        "EXPLAIN FORMAT {fmt} (only FORMAT TEXT is supported)"
-                    ));
+                match fmt {
+                    sast::AnalyzeFormat::TEXT => {}
+                    sast::AnalyzeFormat::JSON => json_flag = true,
+                    other => {
+                        return unsupported(format!(
+                        "EXPLAIN FORMAT {other} (only FORMAT TEXT and FORMAT JSON are supported)"
+                    ))
+                    }
                 }
             }
             let mut analyze_flag = *analyze;
@@ -2131,16 +2139,20 @@ pub fn plan_statement(
                         "verbose" | "costs" | "buffers" | "settings" | "summary" | "wal"
                         | "serialize" | "parallel" => {}
                         "format" => {
-                            let ok = arg_text.as_deref().is_some_and(|t| {
-                                t.trim()
-                                    .trim_matches(|c| c == '"' || c == '\'')
-                                    .eq_ignore_ascii_case("text")
-                            });
-                            if !ok {
-                                return unsupported(format!(
-                                    "EXPLAIN FORMAT {} (only FORMAT TEXT is supported)",
-                                    arg_text.as_deref().unwrap_or_default()
-                                ));
+                            let fmt = arg_text
+                                .as_deref()
+                                .unwrap_or_default()
+                                .trim()
+                                .trim_matches(|c| c == '"' || c == '\'')
+                                .to_ascii_lowercase();
+                            match fmt.as_str() {
+                                "text" => {}
+                                "json" => json_flag = true,
+                                _ => {
+                                    return unsupported(format!(
+                                        "EXPLAIN FORMAT {fmt} (only FORMAT TEXT and FORMAT JSON are supported)"
+                                    ));
+                                }
                             }
                         }
                         other => return unsupported(format!("EXPLAIN option {other}")),
@@ -2151,6 +2163,7 @@ pub fn plan_statement(
             Ok(LogicalPlan::Explain {
                 inner: Box::new(inner),
                 analyze: analyze_flag,
+                json: json_flag,
             })
         }
         other => unsupported(format!("statement starting {other}")),
@@ -5060,9 +5073,44 @@ fn plan_value_expr(engine: &crate::Engine, ast: &AstExpr, ctx: &PlanCtx) -> Resu
 // ---------------------------------------------------------------------------
 
 fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Result<QueryPlan> {
-    if query.fetch.is_some() {
-        return unsupported("FETCH FIRST/NEXT");
-    }
+    // SQL-standard `FETCH FIRST n ROWS ONLY` is the same row cap as
+    // `LIMIT n` (and `FETCH NEXT n ROWS ONLY` parses to the same `Fetch`
+    // node). Lower it to the existing LIMIT/OFFSET handling rather than
+    // refusing: JDBC/psycopg GUI tools emit this spelling.
+    let mut fetch_owned;
+    let query = if let Some(fetch) = &query.fetch {
+        if fetch.with_ties {
+            return unsupported("FETCH FIRST ... WITH TIES");
+        }
+        if fetch.percent {
+            return unsupported("FETCH FIRST ... PERCENT");
+        }
+        let n = fetch.quantity.clone().unwrap_or_else(|| {
+            sast::Expr::Value(sast::Value::Number("1".to_string(), false).into())
+        });
+        fetch_owned = query.clone();
+        fetch_owned.fetch = None;
+        let (offset, limit_by) = match fetch_owned.limit_clause.take() {
+            Some(sast::LimitClause::LimitOffset {
+                limit: None,
+                offset,
+                limit_by,
+            }) => (offset, limit_by),
+            Some(sast::LimitClause::LimitOffset { .. }) => {
+                return unsupported("LIMIT combined with FETCH FIRST");
+            }
+            Some(_) => return unsupported("FETCH FIRST with a non-standard LIMIT clause"),
+            None => (None, Vec::new()),
+        };
+        fetch_owned.limit_clause = Some(sast::LimitClause::LimitOffset {
+            limit: Some(n),
+            offset,
+            limit_by,
+        });
+        &fetch_owned
+    } else {
+        query
+    };
     if !query.locks.is_empty() || query.for_clause.is_some() {
         return unsupported("locking clauses (FOR UPDATE/SHARE/XML/JSON)");
     }
@@ -6163,6 +6211,23 @@ fn combined_name_matches(col: &CombinedColumn, name: &str) -> bool {
 
 /// Plan one table factor (base table, CTE reference, derived table or
 /// parenthesised join) into a source node plus its output schema.
+/// Plan a generated SELECT (used by PIVOT/UNPIVOT lowering). The SQL is
+/// produced by this crate, never by the client, but is still parsed and
+/// validated by the ordinary planner so result types/Describe match
+/// hand-written queries.
+fn plan_synthetic_query(engine: &crate::Engine, sql: &str, ctx: &PlanCtx) -> Result<QueryPlan> {
+    let stmts = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
+        .map_err(|e| {
+        Error::Parse(format!(
+            "generated PIVOT/UNPIVOT SQL does not parse: {e}\nSQL: {sql}"
+        ))
+    })?;
+    match stmts.into_iter().next() {
+        Some(sast::Statement::Query(q)) => plan_query(engine, &q, ctx),
+        _ => unsupported("generated PIVOT/UNPIVOT statement is not a query"),
+    }
+}
+
 fn plan_table_factor(
     engine: &crate::Engine,
     factor: &sast::TableFactor,
@@ -6170,10 +6235,26 @@ fn plan_table_factor(
 ) -> Result<(SourcePlan, Vec<CombinedColumn>)> {
     match factor {
         sast::TableFactor::Table {
-            name, alias, args, ..
+            name,
+            alias,
+            args,
+            sample,
+            ..
         } => {
             if args.is_some() {
                 return unsupported("table-valued functions in FROM");
+            }
+            // A TABLESAMPLE modifier on a base table used to be silently
+            // dropped by the `..` pattern: every row was returned with no
+            // indication the sampling was ignored. Refuse clearly rather
+            // than return a wrong answer (a sampled report must never
+            // masquerade as a full scan).
+            if sample.is_some() {
+                return unsupported(
+                    "TABLESAMPLE (BERNOULLI/SYSTEM, with or without REPEATABLE) \
+                     is not implemented; remove the TABLESAMPLE clause or use \
+                     WHERE with a deterministic predicate",
+                );
             }
             let table = object_name_last(name)?;
             let (alias_name, col_aliases): (Option<String>, Vec<String>) = match alias {
@@ -6301,6 +6382,92 @@ fn plan_table_factor(
             Ok((
                 SourcePlan::Derived {
                     query: Box::new(query),
+                    qualifier,
+                    column_aliases: col_aliases,
+                },
+                cols,
+            ))
+        }
+        sast::TableFactor::Pivot {
+            table,
+            aggregate_functions,
+            value_column,
+            value_source,
+            default_on_null,
+            alias,
+        } => {
+            // A PIVOT is a derived table of conditional aggregates. Plan
+            // the input once to learn its column names, then re-plan a
+            // generated SELECT through the normal SELECT planner so
+            // types, aggregates and Describe stay identical to hand-
+            // written SQL. See `sql/pivot.rs`.
+            let (_, inner_cols) = plan_table_factor(engine, table, ctx)?;
+            let names: Vec<String> = inner_cols.iter().map(|c| c.name.clone()).collect();
+            let sql = super::pivot::pivot_sql(
+                &table.to_string(),
+                aggregate_functions,
+                value_column,
+                value_source,
+                default_on_null.as_ref(),
+                &names,
+            )?;
+            let qp = plan_synthetic_query(engine, &sql, ctx)?;
+            let (qualifier, col_aliases) = match alias {
+                Some(a) => (
+                    norm_ident(&a.name),
+                    a.columns.iter().map(|c| norm_ident(&c.name)).collect(),
+                ),
+                None => (String::new(), Vec::new()),
+            };
+            let mut cols = qp.output_columns();
+            for col in &mut cols {
+                col.qualifier = qualifier.clone();
+            }
+            apply_column_aliases(&mut cols, &col_aliases)?;
+            Ok((
+                SourcePlan::Derived {
+                    query: Box::new(qp),
+                    qualifier,
+                    column_aliases: col_aliases,
+                },
+                cols,
+            ))
+        }
+        sast::TableFactor::Unpivot {
+            table,
+            value,
+            name,
+            columns,
+            null_inclusion,
+            alias,
+        } => {
+            // UNPIVOT is a UNION ALL over one branch per listed column.
+            let (_, inner_cols) = plan_table_factor(engine, table, ctx)?;
+            let names: Vec<String> = inner_cols.iter().map(|c| c.name.clone()).collect();
+            let sql = super::pivot::unpivot_sql(
+                &table.to_string(),
+                value,
+                name,
+                columns,
+                null_inclusion.as_ref(),
+                &names,
+            )?;
+            let qp = plan_synthetic_query(engine, &sql, ctx)?;
+            let (qualifier, col_aliases) = match alias {
+                Some(a) => (
+                    norm_ident(&a.name),
+                    a.columns.iter().map(|c| norm_ident(&c.name)).collect(),
+                ),
+                None => (String::new(), Vec::new()),
+            };
+            let mut cols = qp.output_columns();
+            for col in &mut cols {
+                col.qualifier = qualifier.clone();
+            }
+            apply_column_aliases(&mut cols, &col_aliases)?;
+            Ok((
+                SourcePlan::Derived {
+                    query: Box::new(qp),
                     qualifier,
                     column_aliases: col_aliases,
                 },
@@ -9532,7 +9699,7 @@ impl<'a> ExprPlanner<'a> {
                 false,
                 *negated,
                 *any,
-                escape_char.is_some(),
+                escape_char.as_deref(),
                 expr,
                 pattern,
                 allow_agg,
@@ -9547,7 +9714,7 @@ impl<'a> ExprPlanner<'a> {
                 true,
                 *negated,
                 *any,
-                escape_char.is_some(),
+                escape_char.as_deref(),
                 expr,
                 pattern,
                 allow_agg,
@@ -9703,6 +9870,47 @@ impl<'a> ExprPlanner<'a> {
                     name: "strpos".to_string(),
                     args: vec![haystack, needle],
                     ty: SqlType::Long,
+                })
+            }
+            AstExpr::Overlay {
+                expr,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                let mut args = vec![
+                    self.plan(expr, allow_agg)?,
+                    self.plan(overlay_what, allow_agg)?,
+                    self.plan(overlay_from, allow_agg)?,
+                ];
+                if let Some(count) = overlay_for {
+                    args.push(self.plan(count, allow_agg)?);
+                }
+                Ok(Expr::Function {
+                    name: "overlay".to_string(),
+                    args,
+                    ty: SqlType::Text,
+                })
+            }
+            AstExpr::SimilarTo {
+                negated,
+                expr,
+                pattern,
+                escape_char,
+            } => {
+                let mut args = vec![self.plan(expr, allow_agg)?, self.plan(pattern, allow_agg)?];
+                if let Some(esc) = escape_char {
+                    args.push(self.plan(esc, allow_agg)?);
+                }
+                Ok(Expr::Function {
+                    name: if *negated {
+                        "not_similar_to"
+                    } else {
+                        "similar_to"
+                    }
+                    .to_string(),
+                    args,
+                    ty: SqlType::Bool,
                 })
             }
             AstExpr::AnyOp {
@@ -9934,6 +10142,121 @@ impl<'a> ExprPlanner<'a> {
         Ok(acc)
     }
 
+    /// Compare two row constructors (`ROW(a,b)` or `(a,b)`) with
+    /// PostgreSQL semantics. Expanded into scalar comparisons with
+    /// three-valued logic so NULLs behave exactly like the equivalent
+    /// AND/OR expression, e.g. `(a,b) < (c,d)` becomes
+    /// `a<c OR (a=c AND b<d)`, and `<>` becomes `NOT (a=c AND b=d)`.
+    fn plan_row_comparison(
+        &mut self,
+        op: &sast::BinaryOperator,
+        left_ast: &AstExpr,
+        right_ast: &AstExpr,
+        allow_agg: bool,
+    ) -> Result<Option<Expr>> {
+        fn row_items(ast: &AstExpr) -> Option<Vec<&AstExpr>> {
+            match ast {
+                AstExpr::Tuple(items) => Some(items.iter().collect()),
+                AstExpr::Function(f) if f.name.to_string().eq_ignore_ascii_case("row") => {
+                    match &f.args {
+                        sast::FunctionArguments::List(list) => Some(
+                            list.args
+                                .iter()
+                                .filter_map(|a| match a {
+                                    sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => {
+                                        Some(e)
+                                    }
+                                    _ => None,
+                                })
+                                .collect(),
+                        ),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        let (Some(l), Some(r)) = (row_items(left_ast), row_items(right_ast)) else {
+            return Ok(None);
+        };
+        if l.len() != r.len() {
+            return type_error(format!(
+                "cannot compare rows of different lengths ({} vs {})",
+                l.len(),
+                r.len()
+            ));
+        }
+        if l.is_empty() {
+            return Err(Error::Unsupported("empty ROW comparison".into()));
+        }
+        let op_kind = match op {
+            sast::BinaryOperator::Eq => BinaryOp::Eq,
+            sast::BinaryOperator::NotEq => BinaryOp::NotEq,
+            sast::BinaryOperator::Lt => BinaryOp::Lt,
+            sast::BinaryOperator::LtEq => BinaryOp::LtEq,
+            sast::BinaryOperator::Gt => BinaryOp::Gt,
+            sast::BinaryOperator::GtEq => BinaryOp::GtEq,
+            _ => return Ok(None),
+        };
+        let mut pairs = Vec::with_capacity(l.len());
+        for (a, b) in l.iter().zip(r.iter()) {
+            let left = self.plan(a, allow_agg)?;
+            let right = self.plan(b, allow_agg)?;
+            if !comparable(left.ty(), right.ty()) {
+                return type_error(format!(
+                    "cannot compare {} with {} in ROW",
+                    left.ty(),
+                    right.ty()
+                ));
+            }
+            pairs.push((left, right));
+        }
+        let cmp = |l: Expr, r: Expr, op: BinaryOp| Expr::Binary {
+            op,
+            left: Box::new(l),
+            right: Box::new(r),
+            ty: SqlType::Bool,
+        };
+        let and = |a: Expr, b: Expr| Expr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(a),
+            right: Box::new(b),
+            ty: SqlType::Bool,
+        };
+        let or = |a: Expr, b: Expr| Expr::Binary {
+            op: BinaryOp::Or,
+            left: Box::new(a),
+            right: Box::new(b),
+            ty: SqlType::Bool,
+        };
+        let result = if op_kind == BinaryOp::Eq || op_kind == BinaryOp::NotEq {
+            let mut acc = cmp(pairs[0].0.clone(), pairs[0].1.clone(), BinaryOp::Eq);
+            for (a, b) in pairs.iter().skip(1) {
+                acc = and(acc, cmp(a.clone(), b.clone(), BinaryOp::Eq));
+            }
+            if op_kind == BinaryOp::NotEq {
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(acc),
+                    ty: SqlType::Bool,
+                }
+            } else {
+                acc
+            }
+        } else {
+            // Lexicographic: earlier equal fields defer to later ones.
+            let mut acc = cmp(pairs[0].0.clone(), pairs[0].1.clone(), op_kind);
+            let mut prefix = cmp(pairs[0].0.clone(), pairs[0].1.clone(), BinaryOp::Eq);
+            for (a, b) in pairs.iter().skip(1) {
+                let tail = and(prefix.clone(), cmp(a.clone(), b.clone(), op_kind));
+                acc = or(acc, tail);
+                prefix = and(prefix, cmp(a.clone(), b.clone(), BinaryOp::Eq));
+            }
+            acc
+        };
+        Ok(Some(result))
+    }
+
     fn plan_binary(
         &mut self,
         op: &sast::BinaryOperator,
@@ -9945,6 +10268,9 @@ impl<'a> ExprPlanner<'a> {
         if matches!(op, B::And | B::Or) {
             let is_and = matches!(op, B::And);
             return self.plan_and_or(is_and, left_ast, right_ast, allow_agg);
+        }
+        if let Some(row) = self.plan_row_comparison(op, left_ast, right_ast, allow_agg)? {
+            return Ok(row);
         }
         // PostgreSQL regex / LIKE operator spellings (also produced for
         // `OPERATOR(pg_catalog.~)` etc. by sqlparser's PG custom-operator
@@ -9992,7 +10318,7 @@ impl<'a> ExprPlanner<'a> {
                 _ => None,
             };
             if let Some((ci, neg)) = like_spec {
-                return self.plan_like(ci, neg, false, false, left_ast, right_ast, allow_agg);
+                return self.plan_like(ci, neg, false, None, left_ast, right_ast, allow_agg);
             }
         }
         let mapped = match op {
@@ -10162,16 +10488,13 @@ impl<'a> ExprPlanner<'a> {
         case_insensitive: bool,
         negated: bool,
         any: bool,
-        has_escape: bool,
+        escape_ast: Option<&AstExpr>,
         expr_ast: &AstExpr,
         pattern_ast: &AstExpr,
         allow_agg: bool,
     ) -> Result<Expr> {
         if any {
             return unsupported("LIKE ANY");
-        }
-        if has_escape {
-            return unsupported("LIKE ... ESCAPE");
         }
         let value = self.plan(expr_ast, allow_agg)?;
         let pattern = self.plan(pattern_ast, allow_agg)?;
@@ -10180,6 +10503,34 @@ impl<'a> ExprPlanner<'a> {
         }
         if !is_textish(pattern.ty()) {
             return type_error(format!("LIKE pattern must be text, got {}", pattern.ty()));
+        }
+        if let Some(escape) = escape_ast {
+            // ESCAPE is lowered to a scalar function so the existing
+            // evaluator need not change (shared exec code).
+            let esc = self.plan(escape, allow_agg)?;
+            if !is_textish(esc.ty()) && esc.ty() != SqlType::Null {
+                return type_error("LIKE ESCAPE must be a single-character text value");
+            }
+            let name = if case_insensitive {
+                "ilike_escape"
+            } else {
+                "like_escape"
+            }
+            .to_string();
+            let matched = Expr::Function {
+                name,
+                args: vec![value, pattern, esc],
+                ty: SqlType::Bool,
+            };
+            return Ok(if negated {
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(matched),
+                    ty: SqlType::Bool,
+                }
+            } else {
+                matched
+            });
         }
         Ok(Expr::Like {
             expr: Box::new(value),
@@ -11702,6 +12053,68 @@ impl<'a> ExprPlanner<'a> {
                     }
                 }
                 SqlType::Long
+            }
+            "to_hex" => {
+                arity((1, 1))?;
+                if !arg_tys[0].is_integer() && arg_tys[0] != SqlType::Null {
+                    return type_error("to_hex requires an integer argument");
+                }
+                SqlType::Text
+            }
+            "md5" => {
+                arity((1, 1))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error("md5 requires a text argument");
+                }
+                SqlType::Text
+            }
+            "translate" => {
+                arity((3, 3))?;
+                for ty in &arg_tys {
+                    if !is_textish(*ty) {
+                        return type_error(format!("translate requires text arguments, got {ty}"));
+                    }
+                }
+                SqlType::Text
+            }
+            "overlay" => {
+                arity((3, 4))?;
+                if !is_textish(arg_tys[0]) || !is_textish(arg_tys[1]) {
+                    return type_error("overlay requires text arguments");
+                }
+                if !arg_tys[2].is_integer()
+                    && arg_tys[2] != SqlType::Null
+                    && !is_textish(arg_tys[2])
+                {
+                    return type_error("overlay FROM must be an integer");
+                }
+                if let Some(ty) = arg_tys.get(3) {
+                    if !ty.is_integer() && *ty != SqlType::Null && !is_textish(*ty) {
+                        return type_error("overlay FOR must be an integer");
+                    }
+                }
+                SqlType::Text
+            }
+            "like_escape" | "ilike_escape" => {
+                arity((3, 3))?;
+                for ty in &arg_tys {
+                    if !is_textish(*ty) {
+                        return type_error(format!("{name} requires text arguments, got {ty}"));
+                    }
+                }
+                SqlType::Bool
+            }
+            "similar_to" | "not_similar_to" => {
+                arity((2, 3))?;
+                for ty in &arg_tys {
+                    if !is_textish(*ty) {
+                        return type_error(format!("SIMILAR TO requires text arguments, got {ty}"));
+                    }
+                }
+                SqlType::Bool
+            }
+            "encode" | "decode" => {
+                return unsupported("encode()/decode() require BYTEA, which this engine does not support; use to_hex()/md5() for hex output")
             }
             "left" | "right" => {
                 arity((2, 2))?;

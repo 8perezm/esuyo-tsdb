@@ -1713,10 +1713,281 @@ fn move_trailing_truncate_if_exists(sql: &str, toks: &[Tok], edits: &mut Vec<Edi
     }
 }
 
+/// Rewrite `x BETWEEN SYMMETRIC a AND b` into
+/// `(x BETWEEN a AND b) OR (x BETWEEN b AND a)` at the text level:
+/// sqlparser 0.64's `Between` node has no symmetric flag and
+/// GenericDialect does not accept the keyword. The OR form has the
+/// same three-valued/NULL behaviour as PostgreSQL (bounds are swapped
+/// only when the first comparison is false, and NULL propagates).
+/// Only a simple left-hand expression (column, literal or parenthesised
+/// expression) is accepted; anything wider is refused clearly.
+fn rewrite_between_symmetric(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> Result<()> {
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::Sym(b'(') => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            TokKind::Sym(b')') => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            TokKind::Sym(b';') => {
+                depth = 0;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if toks[i].kind == TokKind::Word
+            && tok_text(sql, &toks[i]).eq_ignore_ascii_case("BETWEEN")
+            && is_word(sql, toks.get(i + 1), "SYMMETRIC")
+        {
+            let at_depth = depth;
+            // Find the AND that closes this BETWEEN at the same depth.
+            let mut j = i + 2;
+            let mut and_pos = None;
+            while j < toks.len() {
+                match toks[j].kind {
+                    TokKind::Sym(b'(') => depth += 1,
+                    TokKind::Sym(b')') => {
+                        depth -= 1;
+                        if depth < at_depth {
+                            break;
+                        }
+                    }
+                    TokKind::Sym(b';') if depth == at_depth => break,
+                    TokKind::Word if depth == at_depth && is_word(sql, Some(&toks[j]), "AND") => {
+                        and_pos = Some(j);
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let Some(and_idx) = and_pos else {
+                return Err(Error::Unsupported(
+                    "BETWEEN SYMMETRIC requires a matching AND".to_string(),
+                ));
+            };
+            // End of the high bound: next boundary at the same depth.
+            let mut high_end = and_idx + 1;
+            let mut k = and_idx + 1;
+            let mut hdepth = at_depth;
+            while k < toks.len() {
+                let boundary = match toks[k].kind {
+                    TokKind::Sym(b'(') => {
+                        hdepth += 1;
+                        false
+                    }
+                    TokKind::Sym(b')') if hdepth > at_depth => {
+                        hdepth -= 1;
+                        false
+                    }
+                    TokKind::Sym(b')') | TokKind::Sym(b',') | TokKind::Sym(b';')
+                        if hdepth == at_depth =>
+                    {
+                        true
+                    }
+                    TokKind::Word
+                        if hdepth == at_depth
+                            && matches!(
+                                tok_text(sql, &toks[k]).to_ascii_uppercase().as_str(),
+                                "AND" | "OR" | "WHERE" | "HAVING" | "ON" | "WHEN"
+                            ) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if boundary {
+                    break;
+                }
+                high_end = k;
+                k += 1;
+            }
+            // Start of the left-hand expression: identifiers, dots or
+            // a single parenthesised group immediately before BETWEEN.
+            let mut lhs_start = i.saturating_sub(1);
+            while lhs_start > 0 {
+                let t = toks[lhs_start - 1];
+                match t.kind {
+                    TokKind::Number | TokKind::Str | TokKind::QIdent => {}
+                    TokKind::Word => {
+                        // Stop at a clause/operator keyword: only a
+                        // simple column or literal is a safe rewrite.
+                        let w = tok_text(sql, &t).to_ascii_uppercase();
+                        if matches!(
+                            w.as_str(),
+                            "SELECT"
+                                | "WHERE"
+                                | "AND"
+                                | "OR"
+                                | "ON"
+                                | "HAVING"
+                                | "WHEN"
+                                | "THEN"
+                                | "ELSE"
+                                | "CASE"
+                                | "BY"
+                                | "FROM"
+                                | "AS"
+                                | "NOT"
+                                | "IS"
+                                | "IN"
+                                | "LIKE"
+                                | "BETWEEN"
+                                | "LIMIT"
+                                | "OFFSET"
+                        ) {
+                            break;
+                        }
+                    }
+                    TokKind::Sym(b'.') | TokKind::Sym(b':') => {}
+                    _ => break,
+                }
+                lhs_start -= 1;
+            }
+            if lhs_start >= i {
+                return Err(Error::Unsupported(
+                    "BETWEEN SYMMETRIC needs a simple left-hand expression (column or literal)"
+                        .to_string(),
+                ));
+            }
+            let lhs = sql[toks[lhs_start].start..toks[i - 1].end].trim();
+            let low = sql[toks[i + 2].start..toks[and_idx - 1].end].trim();
+            let high = sql[toks[and_idx + 1].start..toks[high_end].end].trim();
+            if low.is_empty() || high.is_empty() {
+                return Err(Error::Unsupported(
+                    "BETWEEN SYMMETRIC has an empty bound".to_string(),
+                ));
+            }
+            edits.push(Edit {
+                start: toks[lhs_start].start,
+                end: toks[high_end].end,
+                replacement: format!(
+                    "(({lhs} BETWEEN {low} AND {high}) OR ({lhs} BETWEEN {high} AND {low}))"
+                ),
+            });
+            i = high_end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Rewrite PostgreSQL `ORDER BY <expr> USING <|>|<=|>=` into the
+/// equivalent `ASC`/`DESC`, which sqlparser's GenericDialect accepts.
+/// Other ordering operators are refused with a clear message.
+fn rewrite_order_by_using(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> Result<()> {
+    let mut depth = 0i32;
+    let mut in_order = false;
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::Sym(b'(') => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            TokKind::Sym(b')') => {
+                depth -= 1;
+                if depth <= 0 {
+                    in_order = false;
+                }
+                i += 1;
+                continue;
+            }
+            TokKind::Sym(b';') => {
+                in_order = false;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && toks[i].kind == TokKind::Word {
+            let w = tok_text(sql, &toks[i]).to_ascii_uppercase();
+            if w == "ORDER" && is_word(sql, toks.get(i + 1), "BY") {
+                in_order = true;
+                i += 2;
+                continue;
+            }
+            if matches!(
+                w.as_str(),
+                "LIMIT"
+                    | "OFFSET"
+                    | "FETCH"
+                    | "FOR"
+                    | "WHERE"
+                    | "GROUP"
+                    | "HAVING"
+                    | "UNION"
+                    | "EXCEPT"
+                    | "INTERSECT"
+            ) {
+                in_order = false;
+            }
+            if w == "USING" && in_order {
+                let next = toks.get(i + 1).map(|t| t.kind);
+                let (replacement, span) = match next {
+                    Some(TokKind::Sym(b'<')) => {
+                        if toks.get(i + 2).map(|t| t.kind) == Some(TokKind::Sym(b'=')) {
+                            ("ASC", 2)
+                        } else {
+                            ("ASC", 1)
+                        }
+                    }
+                    Some(TokKind::Sym(b'>')) => {
+                        if toks.get(i + 2).map(|t| t.kind) == Some(TokKind::Sym(b'=')) {
+                            ("DESC", 2)
+                        } else {
+                            ("DESC", 1)
+                        }
+                    }
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "ORDER BY ... USING supports only <, >, <= and >= (use ASC/DESC)"
+                                .to_string(),
+                        ))
+                    }
+                };
+                let end_tok = toks[i + span];
+                edits.push(Edit {
+                    start: toks[i].start,
+                    end: end_tok.end,
+                    replacement: replacement.to_string(),
+                });
+                i += span + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 pub fn preparse(sql: &str) -> Result<Preparsed> {
+    // DuckDB-style `PIVOT t ON col IN (...) USING agg(col) GROUP BY ...`
+    // is not a grammar sqlparser 0.64 can express. Rewrite it to the
+    // equivalent SELECT with conditional aggregates (see sql/pivot.rs)
+    // before the normal lex/parse pass, exactly like the other custom
+    // statement forms handled here.
+    if let Some(rewritten) = super::pivot::rewrite_duckdb(sql)? {
+        return Ok(Preparsed {
+            sql: rewritten,
+            extras: TsExtras::default(),
+        });
+    }
     let toks = lex(sql);
     let mut extras = TsExtras::default();
     let mut edits: Vec<Edit> = Vec::new();
+    rewrite_between_symmetric(sql, &toks, &mut edits)?;
+    rewrite_order_by_using(sql, &toks, &mut edits)?;
     extract_insert_alias(sql, &toks, &mut extras, &mut edits);
     move_trailing_truncate_if_exists(sql, &toks, &mut edits);
     let mut depth: i32 = 0;
