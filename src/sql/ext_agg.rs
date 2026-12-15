@@ -39,6 +39,7 @@ use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 
 use super::catalog::SymSnapshot;
+use super::compensated::CompensatedSum;
 use super::expr::compare_values;
 use super::mem_budget::charge;
 use super::plan::AggregateDef;
@@ -906,8 +907,8 @@ fn finalize_twap(pairs: &[(i64, Value)], def: &AggregateDef, dict: &SymSnapshot)
         let d = weighted.unwrap_or_else(|| Decimal::zero(0));
         Ok(Value::Numeric(d.div(&Decimal::from_i128(total))?))
     } else {
-        let mut weighted = 0.0f64;
-        let mut total = 0.0f64;
+        let mut weighted = CompensatedSum::default();
+        let mut total = CompensatedSum::default();
         for w in sorted.windows(2) {
             let delta = (w[1].0 as f64) - (w[0].0 as f64);
             if delta <= 0.0 {
@@ -917,9 +918,10 @@ fn finalize_twap(pairs: &[(i64, Value)], def: &AggregateDef, dict: &SymSnapshot)
             if px.is_nan() {
                 continue;
             }
-            weighted += px * delta;
-            total += delta;
+            weighted.push(px * delta);
+            total.push(delta);
         }
+        let (weighted, total) = (weighted.total(), total.total());
         if total == 0.0 {
             return Ok(tie_price(&sorted, dict));
         }

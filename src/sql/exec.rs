@@ -36,6 +36,7 @@ use crate::types::{
 
 use super::cancel::{check_token, CancelToken};
 use super::catalog::{MemUpdateChanges, PartitionSource, SymSnapshot, TableHandle};
+use super::compensated::CompensatedSum;
 use super::expr::{
     bool_col, compare_values, eval_expr, eval_group_expr, eval_tri, f64_col, i64_col, sub_slice,
     AggFunc, BinaryOp, BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp,
@@ -14354,12 +14355,14 @@ enum GroupKey {
 enum AggKind {
     Count(u64),
     SumLong(i128, u64),
-    SumFloat(f64, u64),
+    /// Compensated float sum + count (generic and fast paths).
+    SumFloat(CompensatedSum, u64),
     /// Exact decimal sum for numeric arguments (generic path;
     /// `agg_mode` routes numeric-arg aggregates here).
     SumDecimal(Decimal, u64),
     AvgLong(i128, u64),
-    AvgFloat(f64, u64),
+    /// Compensated float sum + count (generic and fast paths).
+    AvgFloat(CompensatedSum, u64),
     /// Exact decimal sum+count for numeric-argument averages.
     AvgDecimal(Decimal, u64),
     MinMax(Option<Value>, bool),
@@ -14457,7 +14460,7 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
             // and sum(bigint) finalizes to numeric via the def type);
             // numeric arguments accumulate exact Decimals (§11.4).
             if matches!(def.ty, SqlType::Float | SqlType::Real) {
-                AggKind::SumFloat(0.0, 0)
+                AggKind::SumFloat(CompensatedSum::default(), 0)
             } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
                 AggKind::SumDecimal(Decimal::zero(0), 0)
             } else {
@@ -14469,7 +14472,7 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
                 def.arg.as_ref().map(|a| a.ty()),
                 Some(SqlType::Float) | Some(SqlType::Real)
             ) {
-                AggKind::AvgFloat(0.0, 0)
+                AggKind::AvgFloat(CompensatedSum::default(), 0)
             } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
                 AggKind::AvgDecimal(Decimal::zero(0), 0)
             } else {
@@ -14614,7 +14617,7 @@ fn update_agg(
                     *n += 1;
                 }
                 (AggKind::SumFloat(sum, n), AggFunc::Sum) => {
-                    *sum += value_as_f64(value)?;
+                    sum.push(value_as_f64(value)?);
                     *n += 1;
                 }
                 (AggKind::SumDecimal(sum, n), AggFunc::Sum) => {
@@ -14634,7 +14637,7 @@ fn update_agg(
                     *n += 1;
                 }
                 (AggKind::AvgFloat(sum, n), AggFunc::Avg) => {
-                    *sum += value_as_f64(value)?;
+                    sum.push(value_as_f64(value)?);
                     *n += 1;
                 }
                 (AggKind::AvgDecimal(sum, n), AggFunc::Avg) => {
@@ -14735,7 +14738,7 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
             *x += y;
         }
         (AggKind::SumFloat(a, x), AggKind::SumFloat(b, y)) => {
-            *a += b;
+            a.merge(b);
             *x += y;
         }
         (AggKind::AvgLong(a, x), AggKind::AvgLong(b, y)) => {
@@ -14745,7 +14748,7 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
             *x += y;
         }
         (AggKind::AvgFloat(a, x), AggKind::AvgFloat(b, y)) => {
-            *a += b;
+            a.merge(b);
             *x += y;
         }
         (AggKind::SumDecimal(a, x), AggKind::SumDecimal(b, y)) => {
@@ -14856,7 +14859,7 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             if *n == 0 {
                 Value::Null
             } else {
-                float_value(*sum)
+                float_value(sum.total())
             }
         }
         AggKind::AvgLong(sum, n) => {
@@ -14873,7 +14876,7 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             if *n == 0 {
                 Value::Null
             } else {
-                float_value(sum / *n as f64)
+                float_value(sum.total() / *n as f64)
             }
         }
         AggKind::MinMax(best, _) => best.clone().unwrap_or(Value::Null),
@@ -15221,9 +15224,11 @@ fn canon_symbol(idx: u32, dict_len: usize) -> u32 {
 enum Acc {
     Count(u64),
     SumLong(i128, u64),
-    SumFloat(f64, u64),
+    /// Compensated float sum + count (typed fast path).
+    SumFloat(CompensatedSum, u64),
     AvgLong(i128, u64),
-    AvgFloat(f64, u64),
+    /// Compensated float sum + count (typed fast path).
+    AvgFloat(CompensatedSum, u64),
     /// Typed same-scale numeric sum/avg over fixed-tier columns
     /// (design §11.4): coefficients accumulate in `i128` (promoting
     /// to exact `Decimal` on overflow or scale change) instead of
@@ -15235,9 +15240,11 @@ enum Acc {
     /// over float/real/integer columns: `sum(w*v)` and `sum(w)`,
     /// accumulated in f64 exactly like the generic `FinAggState::Weighted`
     /// so results stay bit-identical regardless of chunk/thread layout.
+    /// Compensated weighted accumulators `sum(w*v)` and `sum(w)` for
+    /// wavg/vwap/weighted_sum, mirroring the compensated `FinAggState::Weighted`.
     WFloat {
-        swv: f64,
-        sw: f64,
+        swv: CompensatedSum,
+        sw: CompensatedSum,
         n: u64,
         sum_only: bool,
     },
@@ -15745,7 +15752,7 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             if let Some(scale) = numeric_agg_scale(def) {
                 Acc::SumNum(NumSumState::new(scale))
             } else if matches!(def.ty, SqlType::Float | SqlType::Real) {
-                Acc::SumFloat(0.0, 0)
+                Acc::SumFloat(CompensatedSum::default(), 0)
             } else {
                 Acc::SumLong(0, 0)
             }
@@ -15757,7 +15764,7 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 def.arg.as_ref().map(|a| a.ty()),
                 Some(SqlType::Float) | Some(SqlType::Real)
             ) {
-                Acc::AvgFloat(0.0, 0)
+                Acc::AvgFloat(CompensatedSum::default(), 0)
             } else {
                 Acc::AvgLong(0, 0)
             }
@@ -15820,8 +15827,8 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 }
             } else {
                 Acc::WFloat {
-                    swv: 0.0,
-                    sw: 0.0,
+                    swv: CompensatedSum::default(),
+                    sw: CompensatedSum::default(),
                     n: 0,
                     sum_only,
                 }
@@ -15864,7 +15871,7 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
             if *n == 0 {
                 Value::Null
             } else {
-                float_value(*sum)
+                float_value(sum.total())
             }
         }
         Acc::AvgLong(sum, n) => {
@@ -15880,7 +15887,7 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
             if *n == 0 {
                 Value::Null
             } else {
-                float_value(sum / *n as f64)
+                float_value(sum.total() / *n as f64)
             }
         }
         Acc::SumNum(st) => {
@@ -15927,11 +15934,11 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
             if *n == 0 {
                 Value::Null
             } else if *sum_only {
-                float_value(*swv)
-            } else if *sw == 0.0 {
+                float_value(swv.total())
+            } else if sw.total() == 0.0 {
                 Value::Null
             } else {
-                float_value(*swv / *sw)
+                float_value(swv.total() / sw.total())
             }
         }
         Acc::WNum {
@@ -15983,7 +15990,7 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
             *x += y;
         }
         (Acc::SumFloat(a, x), Acc::SumFloat(b, y)) => {
-            *a += b;
+            a.merge(b);
             *x += y;
         }
         (Acc::AvgLong(a, x), Acc::AvgLong(b, y)) => {
@@ -15993,7 +16000,7 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
             *x += y;
         }
         (Acc::AvgFloat(a, x), Acc::AvgFloat(b, y)) => {
-            *a += b;
+            a.merge(b);
             *x += y;
         }
         (Acc::SumNum(a), Acc::SumNum(b)) | (Acc::AvgNum(a), Acc::AvgNum(b)) => {
@@ -16073,10 +16080,10 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
                 ..
             },
         ) => {
-            // Deterministic task-order fold, exactly like SumFloat's
-            // partial merge: identical at any rayon thread count.
-            *swv += owv;
-            *sw += ow;
+            // Deterministic task-order compensated fold, exactly like
+            // SumFloat's partial merge: identical at any rayon thread count.
+            swv.merge(owv);
+            sw.merge(ow);
             *n += on;
         }
         (
@@ -16523,20 +16530,20 @@ fn kern_sum_float<F: Fn(usize) -> Option<Result<f64>>>(
     len: usize,
 ) -> Result<()> {
     if gids.is_none() {
-        let mut sum: f64 = 0.0;
+        let mut sum = CompensatedSum::default();
         let mut count: u64 = 0;
         for i in 0..len {
             if !kept(mask, i) {
                 continue;
             }
             if let Some(v) = get(i) {
-                sum += v?;
+                sum.push(v?);
                 count += 1;
             }
         }
         match acc_at(accs, di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += sum;
+                s.merge(sum);
                 *n += count;
             }
             _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -16551,7 +16558,7 @@ fn kern_sum_float<F: Fn(usize) -> Option<Result<f64>>>(
             let v = v?;
             match acc_at(accs, gid_at(gids, i) * stride + di)? {
                 Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                    *s += v;
+                    s.push(v);
                     *n += 1;
                 }
                 _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -16590,7 +16597,7 @@ fn kern_wfloat(
     if gids.is_none() {
         // Ungrouped: hoist the column match out of the loop and keep the
         // accumulators in registers, as the other slice kernels do.
-        let (mut swv, mut sw, mut n) = (0.0f64, 0.0f64, 0u64);
+        let (mut swv, mut sw, mut n) = (CompensatedSum::default(), CompensatedSum::default(), 0u64);
         match (weight, value) {
             (ArgCol::F(x), ArgCol::F(y)) => {
                 for i in 0..len {
@@ -16601,8 +16608,8 @@ fn kern_wfloat(
                         x.get(i).filter(|v| !v.is_nan()),
                         y.get(i).filter(|v| !v.is_nan()),
                     ) {
-                        swv += w * v;
-                        sw += w;
+                        swv.push(w * v);
+                        sw.push(w);
                         n += 1;
                     }
                 }
@@ -16613,8 +16620,8 @@ fn kern_wfloat(
                         continue;
                     }
                     if let (Some(w), Some(v)) = (x.get(i).filter(|v| !v.is_nan()), y.get(i)) {
-                        swv += w * v as f64;
-                        sw += w;
+                        swv.push(w * v as f64);
+                        sw.push(w);
                         n += 1;
                     }
                 }
@@ -16625,8 +16632,8 @@ fn kern_wfloat(
                         continue;
                     }
                     if let (Some(w), Some(v)) = (x.get(i), y.get(i).filter(|v| !v.is_nan())) {
-                        swv += w as f64 * v;
-                        sw += w as f64;
+                        swv.push(w as f64 * v);
+                        sw.push(w as f64);
                         n += 1;
                     }
                 }
@@ -16637,8 +16644,8 @@ fn kern_wfloat(
                         continue;
                     }
                     if let (Some(w), Some(v)) = (x.get(i), y.get(i)) {
-                        swv += w as f64 * v as f64;
-                        sw += w as f64;
+                        swv.push(w as f64 * v as f64);
+                        sw.push(w as f64);
                         n += 1;
                     }
                 }
@@ -16649,8 +16656,8 @@ fn kern_wfloat(
                         continue;
                     }
                     if let (Some(w), Some(v)) = (wf_val(weight, i), wf_val(value, i)) {
-                        swv += w * v;
-                        sw += w;
+                        swv.push(w * v);
+                        sw.push(w);
                         n += 1;
                     }
                 }
@@ -16663,8 +16670,8 @@ fn kern_wfloat(
                 n: dn,
                 ..
             } => {
-                *dswv += swv;
-                *dsw += sw;
+                dswv.merge(swv);
+                dsw.merge(sw);
                 *dn += n;
             }
             _ => return Err(internal_err("weighted float accumulator mismatch")),
@@ -16684,8 +16691,8 @@ fn kern_wfloat(
                     n: dn,
                     ..
                 } => {
-                    *dswv += w * v;
-                    *dsw += w;
+                    dswv.push(w * v);
+                    dsw.push(w);
                     *dn += 1;
                 }
                 _ => return Err(internal_err("weighted float accumulator mismatch")),
@@ -16778,36 +16785,44 @@ fn kern_sum_float_slice(
     len: usize,
 ) -> Result<()> {
     if gids.is_none() && mask.is_all() {
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut s0, mut s1, mut s2, mut s3) = (
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+        );
         let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
         let (chunks, remainder) = slice.as_chunks::<4>();
         for &[a, b, c, d] in chunks {
             if !a.is_nan() {
-                s0 += a;
+                s0.push(a);
                 n0 += 1;
             }
             if !b.is_nan() {
-                s1 += b;
+                s1.push(b);
                 n1 += 1;
             }
             if !c.is_nan() {
-                s2 += c;
+                s2.push(c);
                 n2 += 1;
             }
             if !d.is_nan() {
-                s3 += d;
+                s3.push(d);
                 n3 += 1;
             }
         }
         for &v in remainder {
             if !v.is_nan() {
-                s0 += v;
+                s0.push(v);
                 n0 += 1;
             }
         }
+        s0.merge(s1);
+        s0.merge(s2);
+        s0.merge(s3);
         match acc_at(accs, di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += (s0 + s1) + (s2 + s3);
+                s.merge(s0);
                 *n += n0 + n1 + n2 + n3;
             }
             _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -16821,7 +16836,12 @@ fn kern_sum_float_slice(
             // stays within the §3.5 ≤1.2× budget at 50% deleted. The
             // select is branchless (tombstone outcomes are data-random).
             let s = &slice[..len.min(slice.len())];
-            let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let (mut s0, mut s1, mut s2, mut s3) = (
+                CompensatedSum::default(),
+                CompensatedSum::default(),
+                CompensatedSum::default(),
+                CompensatedSum::default(),
+            );
             let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
             // Word-at-a-time (design section 19 full-scan budget):
             // one bitmap word covers 64 rows. Tombstone-free words
@@ -16841,25 +16861,25 @@ fn kern_sum_float_slice(
                     let (chunks, remainder) = s[i..i + blen].as_chunks::<4>();
                     for &[a, b, c, d] in chunks {
                         if !a.is_nan() {
-                            s0 += a;
+                            s0.push(a);
                             n0 += 1;
                         }
                         if !b.is_nan() {
-                            s1 += b;
+                            s1.push(b);
                             n1 += 1;
                         }
                         if !c.is_nan() {
-                            s2 += c;
+                            s2.push(c);
                             n2 += 1;
                         }
                         if !d.is_nan() {
-                            s3 += d;
+                            s3.push(d);
                             n3 += 1;
                         }
                     }
                     for &v in remainder {
                         if !v.is_nan() {
-                            s0 += v;
+                            s0.push(v);
                             n0 += 1;
                         }
                     }
@@ -16874,10 +16894,10 @@ fn kern_sum_float_slice(
                         let vb = ((w >> 1) & 1) == 0 && !s[j + 1].is_nan();
                         let vc = ((w >> 2) & 1) == 0 && !s[j + 2].is_nan();
                         let vd = ((w >> 3) & 1) == 0 && !s[j + 3].is_nan();
-                        s0 += if va { s[j] } else { 0.0 };
-                        s1 += if vb { s[j + 1] } else { 0.0 };
-                        s2 += if vc { s[j + 2] } else { 0.0 };
-                        s3 += if vd { s[j + 3] } else { 0.0 };
+                        s0.push(if va { s[j] } else { 0.0 });
+                        s1.push(if vb { s[j + 1] } else { 0.0 });
+                        s2.push(if vc { s[j + 2] } else { 0.0 });
+                        s3.push(if vd { s[j + 3] } else { 0.0 });
                         n0 += u64::from(va);
                         n1 += u64::from(vb);
                         n2 += u64::from(vc);
@@ -16887,7 +16907,7 @@ fn kern_sum_float_slice(
                     }
                     while j < end {
                         let ok = (w & 1) == 0 && !s[j].is_nan();
-                        s0 += if ok { s[j] } else { 0.0 };
+                        s0.push(if ok { s[j] } else { 0.0 });
                         n0 += u64::from(ok);
                         w >>= 1;
                         j += 1;
@@ -16895,9 +16915,12 @@ fn kern_sum_float_slice(
                 }
                 i += blen;
             }
+            s0.merge(s1);
+            s0.merge(s2);
+            s0.merge(s3);
             match acc_at(accs, di)? {
                 Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                    *s += (s0 + s1) + (s2 + s3);
+                    s.merge(s0);
                     *n += n0 + n1 + n2 + n3;
                 }
                 _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -16914,7 +16937,7 @@ fn kern_sum_float_slice(
             // Sequential accumulation order matches the generic
             // filtered loop below (skipped rows contribute no add).
             let s_limit = len.min(slice.len());
-            let mut sum: f64 = 0.0;
+            let mut sum = CompensatedSum::default();
             let mut count: u64 = 0;
             let mut i = 0usize;
             while i < s_limit {
@@ -16926,7 +16949,7 @@ fn kern_sum_float_slice(
                 } else if word == 0 {
                     for (off, &v) in slice[i..i + blen].iter().enumerate() {
                         let valid = pred.test(i + off) && !v.is_nan();
-                        sum += if valid { v } else { 0.0 };
+                        sum.push(if valid { v } else { 0.0 });
                         count += u64::from(valid);
                     }
                 } else {
@@ -16934,7 +16957,7 @@ fn kern_sum_float_slice(
                         let idx = i + j;
                         let v = slice[idx];
                         let valid = ((word >> j) & 1) == 0 && pred.test(idx) && !v.is_nan();
-                        sum += if valid { v } else { 0.0 };
+                        sum.push(if valid { v } else { 0.0 });
                         count += u64::from(valid);
                     }
                 }
@@ -16944,7 +16967,7 @@ fn kern_sum_float_slice(
             // term, matching the generic loop's NaN fallback.
             match acc_at(accs, di)? {
                 Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                    *s += sum;
+                    s.merge(sum);
                     *n += count;
                 }
                 _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -16956,17 +16979,17 @@ fn kern_sum_float_slice(
         // Filtered ungrouped sum: local accumulator, one store, and a
         // branchless select (filter outcomes are data-random, so a
         // per-row branch would mispredict constantly).
-        let mut sum: f64 = 0.0;
+        let mut sum = CompensatedSum::default();
         let mut count: u64 = 0;
         for i in 0..len {
             let v = slice.get(i).copied().unwrap_or(f64::NAN);
             let valid = mask.test(i) && !v.is_nan();
-            sum += if valid { v } else { 0.0 };
+            sum.push(if valid { v } else { 0.0 });
             count += u64::from(valid);
         }
         match acc_at(accs, di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += sum;
+                s.merge(sum);
                 *n += count;
             }
             _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -16983,7 +17006,7 @@ fn kern_sum_float_slice(
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += v;
+                s.push(v);
                 *n += 1;
             }
             _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -17007,37 +17030,45 @@ fn kern_sum_float_opt(
     len: usize,
 ) -> Result<()> {
     if gids.is_none() && mask.is_all() {
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut s0, mut s1, mut s2, mut s3) = (
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+        );
         let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
         let lim = len.min(slice.len());
         let (chunks, remainder) = slice[..lim].as_chunks::<4>();
         for &[a, b, c, d] in chunks {
             if let Some(v) = a.filter(|v| !v.is_nan()) {
-                s0 += v;
+                s0.push(v);
                 n0 += 1;
             }
             if let Some(v) = b.filter(|v| !v.is_nan()) {
-                s1 += v;
+                s1.push(v);
                 n1 += 1;
             }
             if let Some(v) = c.filter(|v| !v.is_nan()) {
-                s2 += v;
+                s2.push(v);
                 n2 += 1;
             }
             if let Some(v) = d.filter(|v| !v.is_nan()) {
-                s3 += v;
+                s3.push(v);
                 n3 += 1;
             }
         }
         for &o in remainder {
             if let Some(v) = o.filter(|v| !v.is_nan()) {
-                s0 += v;
+                s0.push(v);
                 n0 += 1;
             }
         }
+        s0.merge(s1);
+        s0.merge(s2);
+        s0.merge(s3);
         match acc_at(accs, di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += (s0 + s1) + (s2 + s3);
+                s.merge(s0);
                 *n += n0 + n1 + n2 + n3;
             }
             _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -17045,7 +17076,7 @@ fn kern_sum_float_opt(
         return Ok(());
     }
     if gids.is_none() && !mask.is_all() {
-        let mut sum: f64 = 0.0;
+        let mut sum = CompensatedSum::default();
         let mut count: u64 = 0;
         for i in 0..len {
             let v = slice
@@ -17056,12 +17087,12 @@ fn kern_sum_float_opt(
                 .unwrap_or(0.0);
             let valid =
                 mask.test(i) && slice.get(i).copied().flatten().is_some_and(|x| !x.is_nan());
-            sum += if valid { v } else { 0.0 };
+            sum.push(if valid { v } else { 0.0 });
             count += u64::from(valid);
         }
         match acc_at(accs, di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += sum;
+                s.merge(sum);
                 *n += count;
             }
             _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -17078,7 +17109,7 @@ fn kern_sum_float_opt(
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += v;
+                s.push(v);
                 *n += 1;
             }
             _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -17113,38 +17144,46 @@ fn kern_sum_float_mul_slice(
         }
     }
     if gids.is_none() && mask.is_all() {
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut s0, mut s1, mut s2, mut s3) = (
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+        );
         let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
         let lim = len.min(x.len()).min(y.len());
         let (xc, xr) = x[..lim].as_chunks::<4>();
         let (yc, _) = y[..lim].as_chunks::<4>();
         for (xs, ys) in xc.iter().zip(yc.iter()) {
             if let Some(v) = prod(xs[0], ys[0]) {
-                s0 += v;
+                s0.push(v);
                 n0 += 1;
             }
             if let Some(v) = prod(xs[1], ys[1]) {
-                s1 += v;
+                s1.push(v);
                 n1 += 1;
             }
             if let Some(v) = prod(xs[2], ys[2]) {
-                s2 += v;
+                s2.push(v);
                 n2 += 1;
             }
             if let Some(v) = prod(xs[3], ys[3]) {
-                s3 += v;
+                s3.push(v);
                 n3 += 1;
             }
         }
         for (&p, &q) in xr.iter().zip(y[lim - xr.len()..lim].iter()) {
             if let Some(v) = prod(p, q) {
-                s0 += v;
+                s0.push(v);
                 n0 += 1;
             }
         }
+        s0.merge(s1);
+        s0.merge(s2);
+        s0.merge(s3);
         match acc_at(accs, di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += (s0 + s1) + (s2 + s3);
+                s.merge(s0);
                 *n += n0 + n1 + n2 + n3;
             }
             _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -17164,7 +17203,7 @@ fn kern_sum_float_mul_slice(
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += v;
+                s.push(v);
                 *n += 1;
             }
             _ => return Err(internal_err("float sum accumulator mismatch")),
@@ -19487,7 +19526,7 @@ fn fused_acc_update(
                     _ => None,
                 };
                 if let Some(v) = v {
-                    *sum += v;
+                    sum.push(v);
                     *n += 1;
                 }
             }
@@ -19627,14 +19666,19 @@ fn kern_fused_float_slice(
     members: &[(usize, &AggregateDef)],
     accs: &mut [Acc],
 ) -> Result<()> {
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut s0, mut s1, mut s2, mut s3) = (
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+    );
     let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
     let mut best_min: Option<f64> = None;
     let mut best_max: Option<f64> = None;
     let (chunks, remainder) = slice.as_chunks::<4>();
     for &[a, b, c, d] in chunks {
         if !a.is_nan() {
-            s0 += a;
+            s0.push(a);
             n0 += 1;
             if best_min.is_none_or(|cur| a < cur) {
                 best_min = Some(a);
@@ -19644,7 +19688,7 @@ fn kern_fused_float_slice(
             }
         }
         if !b.is_nan() {
-            s1 += b;
+            s1.push(b);
             n1 += 1;
             if best_min.is_none_or(|cur| b < cur) {
                 best_min = Some(b);
@@ -19654,7 +19698,7 @@ fn kern_fused_float_slice(
             }
         }
         if !c.is_nan() {
-            s2 += c;
+            s2.push(c);
             n2 += 1;
             if best_min.is_none_or(|cur| c < cur) {
                 best_min = Some(c);
@@ -19664,7 +19708,7 @@ fn kern_fused_float_slice(
             }
         }
         if !d.is_nan() {
-            s3 += d;
+            s3.push(d);
             n3 += 1;
             if best_min.is_none_or(|cur| d < cur) {
                 best_min = Some(d);
@@ -19676,7 +19720,7 @@ fn kern_fused_float_slice(
     }
     for &v in remainder {
         if !v.is_nan() {
-            s0 += v;
+            s0.push(v);
             n0 += 1;
             if best_min.is_none_or(|cur| v < cur) {
                 best_min = Some(v);
@@ -19686,12 +19730,15 @@ fn kern_fused_float_slice(
             }
         }
     }
-    let total = (s0 + s1) + (s2 + s3);
+    s0.merge(s1);
+    s0.merge(s2);
+    s0.merge(s3);
+    let total = s0;
     let total_n = n0 + n1 + n2 + n3;
     for &(di, def) in members {
         match acc_at(accs, di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += total;
+                s.merge(total);
                 *n += total_n;
             }
             Acc::Count(n) => {
@@ -19808,15 +19855,20 @@ fn kern_fused_long_slice(
 /// `(sum, n, min, max)` over a float slice with the same 4-lane
 /// assignment as [`kern_sum_float_slice`]'s ungrouped branch (NaN is
 /// NULL). Used by the run-based grouped kernels below.
-fn f64_slice_stats(s: &[f64]) -> (f64, u64, Option<f64>, Option<f64>) {
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+fn f64_slice_stats(s: &[f64]) -> (CompensatedSum, u64, Option<f64>, Option<f64>) {
+    let (mut s0, mut s1, mut s2, mut s3) = (
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+    );
     let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
     let mut mn: Option<f64> = None;
     let mut mx: Option<f64> = None;
     macro_rules! take {
         ($v:expr, $s:ident, $n:ident) => {
             if !$v.is_nan() {
-                $s += $v;
+                $s.push($v);
                 $n += 1;
                 if mn.is_none_or(|c| $v < c) {
                     mn = Some($v);
@@ -19837,7 +19889,10 @@ fn f64_slice_stats(s: &[f64]) -> (f64, u64, Option<f64>, Option<f64>) {
     for &v in remainder {
         take!(v, s0, n0);
     }
-    ((s0 + s1) + (s2 + s3), n0 + n1 + n2 + n3, mn, mx)
+    s0.merge(s1);
+    s0.merge(s2);
+    s0.merge(s3);
+    (s0, n0 + n1 + n2 + n3, mn, mx)
 }
 
 /// `(sum, n, min, max)` over an integer slice with the same 4-lane
@@ -19990,7 +20045,7 @@ fn kern_grouped_runs(
                         let (sum, n, _, _) = f64_slice_stats(s.get(range.clone()).unwrap_or(&[]));
                         match acc_at(accs, gid as usize * stride + di) {
                             Ok(Acc::SumFloat(a, c)) | Ok(Acc::AvgFloat(a, c)) => {
-                                *a += sum;
+                                a.merge(sum);
                                 *c += n;
                             }
                             Ok(_) => {
@@ -20003,17 +20058,17 @@ fn kern_grouped_runs(
                 }
                 if let Some(ArgCol::I(I64Col::Slice(s))) = arg {
                     for &(gid, ref range) in runs {
-                        let mut sum = 0.0f64;
+                        let mut sum = CompensatedSum::default();
                         let mut n = 0u64;
                         for &v in s.get(range.clone()).unwrap_or(&[]) {
                             if v != LONG_NULL {
-                                sum += v as f64;
+                                sum.push(v as f64);
                                 n += 1;
                             }
                         }
                         match acc_at(accs, gid as usize * stride + di) {
                             Ok(Acc::SumFloat(a, c)) | Ok(Acc::AvgFloat(a, c)) => {
-                                *a += sum;
+                                a.merge(sum);
                                 *c += n;
                             }
                             Ok(_) => {
@@ -24623,23 +24678,32 @@ fn compute_financial_window_typed(
             AggFunc::Sum | AggFunc::Avg => {
                 let is_avg = *func == AggFunc::Avg;
                 if matches!(def.ty, SqlType::Float | SqlType::Real) {
-                    let mut pref = vec![0f64; m + 1];
-                    let mut cnt = vec![0u64; m + 1];
-                    for i in 0..m {
-                        if checked(gs + i) {
+                    // Sliding compensated sum: prefix-sum subtraction is
+                    // lossy when large prefixes cancel (e.g. a +/-1e300
+                    // pair in the frame), so add the entering row and
+                    // compensated-subtract the leaving row instead.
+                    let mut acc = CompensatedSum::default();
+                    let mut c: u64 = 0;
+                    for pos in 0..m {
+                        if checked(gs + pos) {
                             return None;
                         }
-                        let (v, c) = arg.num_f64(sorted[i] as usize);
-                        pref[i + 1] = pref[i] + v;
-                        cnt[i + 1] = cnt[i] + c;
-                    }
-                    for pos in 0..m {
-                        let l = pos.saturating_sub(win - 1);
-                        let c = cnt[pos + 1] - cnt[l];
+                        let (v, vc) = arg.num_f64(sorted[pos] as usize);
+                        if vc > 0 {
+                            acc.push(v);
+                            c += vc;
+                        }
+                        if pos >= win {
+                            let (ov, oc) = arg.num_f64(sorted[pos - win] as usize);
+                            if oc > 0 {
+                                acc.push(-ov);
+                                c -= oc;
+                            }
+                        }
                         let v = if c == 0 {
                             WVal::Null
                         } else {
-                            let s = pref[pos + 1] - pref[l];
+                            let s = acc.total();
                             WVal::F(if is_avg { s / c as f64 } else { s })
                         };
                         win_set(out, sorted[pos] as usize, v);
@@ -27572,63 +27636,6 @@ fn finish_sample_by(
     entries_to_result_set(out_plan, entries)
 }
 
-/// Neumaier compensated summation for the fast-path float aggregates.
-///
-/// A plain `sum += x` loses the low-order bits whenever magnitudes differ,
-/// and can be arbitrarily wrong when large values cancel (e.g. `+1e300`
-/// followed by `-1e300` discards a small running total). This accumulator
-/// carries the rounding residual (`corr`) alongside the running total, so
-/// the final value is the correctly-rounded (or at most one ULP away) sum
-/// of the inputs regardless of their evaluation order. That makes the
-/// fast-path `SUM` / `AVG` / `SUM(a*b)` results accurate and deterministic
-/// across runs, thread counts, seal state and restarts, instead of being
-/// an artefact of the order in which the kernel happens to see the rows.
-#[derive(Clone, Copy, Default)]
-struct CompensatedSum {
-    sum: f64,
-    corr: f64,
-    corr2: f64,
-}
-
-impl CompensatedSum {
-    /// Knuth's branchless two-sum: `a + b == hi + lo` exactly for finite
-    /// inputs. Branchless keeps the hot loop vectorisation-friendly.
-    #[inline]
-    fn two_sum(a: f64, b: f64) -> (f64, f64) {
-        let s = a + b;
-        let bv = s - a;
-        let av = s - bv;
-        (s, (a - av) + (b - bv))
-    }
-
-    #[inline]
-    fn push(&mut self, x: f64) {
-        // Infinities/NaN carry no meaningful compensation; fall back to
-        // plain addition so the usual +/-Inf/NaN propagation is kept.
-        if !self.sum.is_finite() || !x.is_finite() {
-            self.sum += x;
-            return;
-        }
-        // Neumaier two-sum gives the exact rounding error `e` of this
-        // addition. Accumulate `e` with its own compensation so tiny
-        // residuals are not lost when large residuals dominate `corr`.
-        let (t, e) = Self::two_sum(self.sum, x);
-        self.sum = t;
-        let (u, f) = Self::two_sum(self.corr, e);
-        self.corr = u;
-        self.corr2 += f;
-    }
-
-    #[inline]
-    fn total(self) -> f64 {
-        if self.sum.is_finite() {
-            (self.sum + self.corr) + self.corr2
-        } else {
-            self.sum
-        }
-    }
-}
-
 /// Direct typed-slice aggregate over one bucket run (Phase 7c
 /// Q9all): mirrors `fused_acc_update` + `finalize_acc` semantics
 /// (same null sentinels, same float→i128 error propagation,
@@ -27772,9 +27779,9 @@ fn parted_direct_agg(
                     _ => {}
                 }
                 if def.func == AggFunc::Sum {
-                    finalize_acc(&Acc::SumFloat(acc.total(), n), def)
+                    finalize_acc(&Acc::SumFloat(acc, n), def)
                 } else {
-                    finalize_acc(&Acc::AvgFloat(acc.total(), n), def)
+                    finalize_acc(&Acc::AvgFloat(acc, n), def)
                 }
             } else {
                 let (mut sum, mut n) = (0i128, 0u64);
@@ -28104,7 +28111,7 @@ fn parted_direct_agg(
 /// `parted_direct_agg`'s error propagation (no spurious errors from
 /// defs that never convert).
 struct ColStats {
-    f_sum: f64,
+    f_sum: CompensatedSum,
     i128_sum: i128,
     n: u64,
     f_min: Option<f64>,
@@ -28171,7 +28178,7 @@ fn col_stats_f(v: &[f64], need_i128: bool, need_sum: bool) -> Result<ColStats> {
         }
     }
     Ok(ColStats {
-        f_sum: acc.total(),
+        f_sum: acc,
         i128_sum,
         n,
         f_min,
@@ -28231,7 +28238,7 @@ fn col_stats_i(v: &[i64], null: i64, need_f: bool, need_sum: bool) -> ColStats {
     // int->float conversion is monotone, so float extremes derive
     // from the int extremes without a second accumulation branch.
     ColStats {
-        f_sum: acc.total(),
+        f_sum: acc,
         i128_sum,
         n,
         f_min: i_min.map(|x| x as f64),
@@ -28387,7 +28394,7 @@ fn parted_direct_mul_sum(
             ))
         }
     }
-    finalize_acc(&Acc::SumFloat(acc.total(), n), def)
+    finalize_acc(&Acc::SumFloat(acc, n), def)
 }
 
 /// Bucket rows for one parted slice via gallop bucket boundaries +
@@ -34842,10 +34849,12 @@ fn warg_decimal(arg: &WArg, row: usize) -> Option<Decimal> {
 enum WState {
     Count(u64),
     SumLong(i128, u64),
-    SumFloat(f64, u64),
+    /// Compensated float sum + count (sliding window, add/remove).
+    SumFloat(CompensatedSum, u64),
     SumDec(Decimal, u64),
     AvgLong(i128, u64),
-    AvgFloat(f64, u64),
+    /// Compensated float sum + count (sliding window, add/remove).
+    AvgFloat(CompensatedSum, u64),
     AvgDec(Decimal, u64),
     /// Monotone deque of right-relation row indexes in segment order;
     /// the front is the current extremum.
@@ -34865,7 +34874,7 @@ fn wstate_new(def: &AggregateDef) -> WState {
         AggFunc::Count => WState::Count(0),
         AggFunc::Sum => {
             if matches!(def.ty, SqlType::Float | SqlType::Real) {
-                WState::SumFloat(0.0, 0)
+                WState::SumFloat(CompensatedSum::default(), 0)
             } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
                 WState::SumDec(Decimal::zero(0), 0)
             } else {
@@ -34877,7 +34886,7 @@ fn wstate_new(def: &AggregateDef) -> WState {
                 def.arg.as_ref().map(|a| a.ty()),
                 Some(SqlType::Float) | Some(SqlType::Real)
             ) {
-                WState::AvgFloat(0.0, 0)
+                WState::AvgFloat(CompensatedSum::default(), 0)
             } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
                 WState::AvgDec(Decimal::zero(0), 0)
             } else {
@@ -34915,7 +34924,7 @@ fn wstate_add(
         }
         WState::SumFloat(sum, n) => {
             if let Some(x) = warg_f64(arg, row) {
-                *sum += x;
+                sum.push(x);
                 *n += 1;
             }
         }
@@ -34935,7 +34944,7 @@ fn wstate_add(
         }
         WState::AvgFloat(sum, n) => {
             if let Some(x) = warg_f64(arg, row) {
-                *sum += x;
+                sum.push(x);
                 *n += 1;
             }
         }
@@ -34995,7 +35004,9 @@ fn wstate_remove(
         }
         WState::SumFloat(sum, n) => {
             if let Some(x) = warg_f64(arg, row) {
-                *sum -= x;
+                // Compensated subtraction; a plain `-= x` would lose the
+                // low-order bits the matching `push(x)` retained.
+                sum.push(-x);
                 *n = n.saturating_sub(1);
             }
         }
@@ -35015,7 +35026,7 @@ fn wstate_remove(
         }
         WState::AvgFloat(sum, n) => {
             if let Some(x) = warg_f64(arg, row) {
-                *sum -= x;
+                sum.push(-x);
                 *n = n.saturating_sub(1);
             }
         }
@@ -36748,19 +36759,64 @@ impl WjDq {
 
 enum WjKernel {
     CountStar(u64),
-    CountArg { slot: usize, n: u64 },
-    SumI { slot: usize, sum: i128, n: u64 },
-    SumF { slot: usize, sum: f64, n: u64 },
-    AvgI { slot: usize, sum: i128, n: u64 },
-    AvgF { slot: usize, sum: f64, n: u64 },
-    MinI { slot: usize, dq: WjDq },
-    MinF { slot: usize, dq: WjDq },
-    MaxI { slot: usize, dq: WjDq },
-    MaxF { slot: usize, dq: WjDq },
-    FirstI { slot: usize, q: WjDq },
-    FirstF { slot: usize, q: WjDq },
-    LastI { slot: usize, q: WjDq },
-    LastF { slot: usize, q: WjDq },
+    CountArg {
+        slot: usize,
+        n: u64,
+    },
+    SumI {
+        slot: usize,
+        sum: i128,
+        n: u64,
+    },
+    /// Compensated float sum + count (window join, add/remove).
+    SumF {
+        slot: usize,
+        sum: CompensatedSum,
+        n: u64,
+    },
+    AvgI {
+        slot: usize,
+        sum: i128,
+        n: u64,
+    },
+    /// Compensated float sum + count (window join, add/remove).
+    AvgF {
+        slot: usize,
+        sum: CompensatedSum,
+        n: u64,
+    },
+    MinI {
+        slot: usize,
+        dq: WjDq,
+    },
+    MinF {
+        slot: usize,
+        dq: WjDq,
+    },
+    MaxI {
+        slot: usize,
+        dq: WjDq,
+    },
+    MaxF {
+        slot: usize,
+        dq: WjDq,
+    },
+    FirstI {
+        slot: usize,
+        q: WjDq,
+    },
+    FirstF {
+        slot: usize,
+        q: WjDq,
+    },
+    LastI {
+        slot: usize,
+        q: WjDq,
+    },
+    LastF {
+        slot: usize,
+        q: WjDq,
+    },
 }
 
 fn wj_fresh(spec: &WjSpec) -> WjKernel {
@@ -36770,13 +36826,13 @@ fn wj_fresh(spec: &WjSpec) -> WjKernel {
         WjSpec::SumI(slot) => WjKernel::SumI { slot, sum: 0, n: 0 },
         WjSpec::SumF(slot) => WjKernel::SumF {
             slot,
-            sum: 0.0,
+            sum: CompensatedSum::default(),
             n: 0,
         },
         WjSpec::AvgI(slot) => WjKernel::AvgI { slot, sum: 0, n: 0 },
         WjSpec::AvgF(slot) => WjKernel::AvgF {
             slot,
-            sum: 0.0,
+            sum: CompensatedSum::default(),
             n: 0,
         },
         WjSpec::MinI(slot) => WjKernel::MinI {
@@ -36834,7 +36890,7 @@ impl WjKernel {
             }
             WjKernel::SumF { slot, sum, n } => {
                 if let Some(WjVal::F(x)) = vals[*slot] {
-                    *sum += x;
+                    sum.push(x);
                     *n += 1;
                 }
             }
@@ -36848,7 +36904,7 @@ impl WjKernel {
             }
             WjKernel::AvgF { slot, sum, n } => {
                 if let Some(WjVal::F(x)) = vals[*slot] {
-                    *sum += x;
+                    sum.push(x);
                     *n += 1;
                 }
             }
@@ -36908,7 +36964,7 @@ impl WjKernel {
             }
             WjKernel::SumF { slot, sum, n } => {
                 if let Some(WjVal::F(x)) = vals[*slot] {
-                    *sum -= x;
+                    sum.push(-x);
                     *n = n.saturating_sub(1);
                 }
             }
@@ -36922,7 +36978,7 @@ impl WjKernel {
             }
             WjKernel::AvgF { slot, sum, n } => {
                 if let Some(WjVal::F(x)) = vals[*slot] {
-                    *sum -= x;
+                    sum.push(-x);
                     *n = n.saturating_sub(1);
                 }
             }

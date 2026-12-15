@@ -28,6 +28,7 @@ pub(crate) mod array_value;
 pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub mod catalog_meta;
+pub(crate) mod compensated;
 pub(crate) mod exec;
 pub(crate) mod explain_json;
 pub(crate) mod explicit_tx;
