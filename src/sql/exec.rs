@@ -4027,11 +4027,12 @@ fn execute_delete_mem(
     }
 }
 
-/// Replicated commit for a mem DELETE (design §16). The snapshot's
-/// generation and the catalog identity are rechecked under the transport
-/// write lock before the single `DeleteCommit` is logged; apply then
-/// filters the current columns under one write hold, preserving any tail
-/// appended after each `snapshot_end`.
+/// Replicated commit for a mem DELETE (design §16). Bitmaps ship
+/// chunked off-gate (`DeleteBegin`/`DeleteChunk`), the snapshot's
+/// generation and the catalog identity are rechecked under the
+/// transport write gate, and only the small commit marker is logged
+/// there; apply then filters the current columns under one write
+/// hold, preserving any tail appended after each `snapshot_end`.
 #[allow(clippy::too_many_arguments)]
 fn commit_delete_mem_replicated<F>(
     engine: &crate::Engine,
@@ -4052,78 +4053,39 @@ where
         .mem_table_arc()
         .ok_or_else(|| Error::TypeError("internal: mem DELETE without a mem table".into()))?;
     let gen = mem.rewrite_generation();
-
-    #[cfg(feature = "server")]
-    if let Some(rt) = engine.raft_runtime() {
-        let state = engine
-            .replication()
-            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
-        verify()?;
-        if gen != mem.rewrite_generation() {
-            return Err(Error::SchemaChanged(format!(
-                "table {table:?} layout changed during DELETE; retry the statement"
-            )));
-        }
-        check_token(cancel)?;
-        rt.propose_blocking(vec![delete_mem_record(
-            handle,
-            txid,
-            schema_version,
-            now_ns,
-            changes,
-        )])?;
-        return Ok(QueryResult::Command {
-            tag: "DELETE".to_string(),
-            rows_affected: total_newly,
-        });
-    }
-
-    // Pipeline barrier (manual group commit): drain pipelined INSERTs
-    // before the serial section, exactly like the disk DELETE below.
-    // A mem DELETE physically shrinks the columns on apply, so without
-    // the barrier it could apply ahead of an earlier pipelined INSERT
-    // (leader/follower divergence) and stale that INSERT's reserved
-    // `start_row` — the barrier also clears the positional counters,
-    // so the next submission reseeds from the shrunk physical count.
-    let state = engine
-        .replication()
-        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    verify()?;
-    if gen != mem.rewrite_generation() {
-        return Err(Error::SchemaChanged(format!(
-            "table {table:?} layout changed during DELETE; retry the statement"
-        )));
-    }
-    check_token(cancel)?;
-    delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
-    let rec = engine.log_and_apply_locked(delete_mem_record(
-        handle,
+    let partitions = delete_mem_partitions(changes);
+    commit_delete_chunked(
+        engine,
+        table,
         txid,
         schema_version,
         now_ns,
-        changes,
-    ))?;
-    engine.wait_ack_mode(rec.seq)?;
+        &partitions,
+        Some(handle),
+        cancel,
+        || {
+            verify()?;
+            if gen != mem.rewrite_generation() {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} layout changed during DELETE; retry the statement"
+                )));
+            }
+            Ok(())
+        },
+    )?;
     Ok(QueryResult::Command {
         tag: "DELETE".to_string(),
         rows_affected: total_newly,
     })
 }
 
-fn delete_mem_record(
-    handle: &Arc<TableHandle>,
-    txid: u64,
-    schema_version: u64,
-    now_ns: i64,
+/// Successor bitmaps for a mem DELETE as log partitions (shared by the
+/// legacy record builder and the chunked shipper).
+fn delete_mem_partitions(
     changes: &[(Date, usize, Vec<u8>)],
-) -> crate::repl::RecordKind {
+) -> Vec<crate::repl::DeletePartitionCommit> {
     use crate::repl::DeletePartitionCommit;
-    let partitions: Vec<DeletePartitionCommit> = changes
+    changes
         .iter()
         .map(|(date, snapshot_end, bitmap)| DeletePartitionCommit {
             date: *date,
@@ -4138,14 +4100,431 @@ fn delete_mem_record(
             },
             bitmap: bitmap.clone(),
         })
+        .collect()
+}
+
+/// Bitmap bytes per `pipeline_submit`/WAL record when shipping a
+/// chunked DELETE off-gate: small enough that one frame's encode +
+/// append stays sub-millisecond, large enough to keep record count
+/// (and per-record fsync-wave waits) low.
+const DELETE_SHIP_CHUNK_BYTES: usize = 32 * 1024;
+
+/// RAII live-frontend registration for a chunked DELETE on this node:
+/// the Raft orphan abort must never abort a delete whose statement is
+/// still shipping chunks here.
+struct DeleteFrontendGuard<'a> {
+    engine: &'a crate::Engine,
+    txid: u64,
+}
+impl<'a> DeleteFrontendGuard<'a> {
+    fn new(engine: &'a crate::Engine, txid: u64) -> Self {
+        engine.delete_frontend_register(txid);
+        Self { engine, txid }
+    }
+}
+impl Drop for DeleteFrontendGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.delete_frontend_unregister(self.txid);
+    }
+}
+
+/// Build the off-gate shipping sequence for a chunked DELETE:
+/// `DeleteBegin`, then one `DeleteChunk` per 32 KiB bitmap slice
+/// (whole-partition partitions ship no chunks). The commit marker is
+/// built separately so it can be logged under the gate.
+fn delete_ship_records(
+    table: &str,
+    txid: u64,
+    schema_version: u64,
+    now_ns: i64,
+    partitions: &[crate::repl::DeletePartitionCommit],
+) -> (Vec<crate::repl::RecordKind>, crate::repl::RecordKind) {
+    use crate::repl::{DeletePartitionMeta, RecordKind};
+    let metas: Vec<DeletePartitionMeta> = partitions
+        .iter()
+        .map(|p| DeletePartitionMeta {
+            date: p.date,
+            layout: p.layout,
+            snapshot_end: p.snapshot_end,
+            deleted_count: p.deleted_count,
+            bitmap_len: p.bitmap.len() as u64,
+        })
         .collect();
-    crate::repl::RecordKind::DeleteCommit {
+    let mut records = vec![RecordKind::DeleteBegin {
         txid,
-        table: handle.name().to_string(),
+        table: table.to_string(),
         schema_version,
         now_ns,
-        partitions,
+        partitions: metas.clone(),
+    }];
+    for part in partitions {
+        let mut offset = 0usize;
+        while offset < part.bitmap.len() {
+            let end = (offset + DELETE_SHIP_CHUNK_BYTES).min(part.bitmap.len());
+            records.push(RecordKind::DeleteChunk {
+                txid,
+                date: part.date,
+                offset: offset as u64,
+                bytes: part.bitmap[offset..end].to_vec(),
+            });
+            offset = end;
+        }
     }
+    let marker = RecordKind::DeleteCommitMarker {
+        txid,
+        table: table.to_string(),
+        schema_version,
+        now_ns,
+        partitions: metas,
+    };
+    (records, marker)
+}
+
+/// Ship Begin/Chunks on the manual pipeline WITHOUT holding the
+/// barrier or the repl write lock: submit each record under the submit
+/// lock (briefly), then finish (group-fsync wait + ordered apply)
+/// off-lock, exactly like a pipelined INSERT. INSERTs keep flowing
+/// between and during chunk finishes; the only locks taken are the
+/// same short ones the INSERT path itself takes.
+///
+/// Returns `Ok(())` when every record applied locally. On a
+/// submit-phase error (clean append failure or cancellation before a
+/// record indexed) every already-submitted record is still finished
+/// (applied) first — log order is sacred — and then a `DeleteAbort`
+/// is shipped best-effort so followers drop staging; the original
+/// error is returned. A finish failure is `OutcomeUnknown` (the node
+/// is poisoned by the finish path) and no abort is shipped: the
+/// retained records may still apply on restart.
+fn ship_delete_records_manual(
+    engine: &crate::Engine,
+    txid: u64,
+    records: Vec<crate::repl::RecordKind>,
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    use crate::repl::RecordKind;
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    if !state.is_write_allowed() {
+        return Err(state.read_only_error());
+    }
+    let wal = state
+        .wal()
+        .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+    let mut submitted: Vec<crate::repl::LogRecord> = Vec::with_capacity(records.len());
+    let mut submit_err: Option<Error> = None;
+    for kind in records {
+        if let Err(e) = check_token(cancel) {
+            submit_err = Some(e);
+            break;
+        }
+        let _submit = lock_pipeline_submit_cancellable(&state, cancel)?;
+        // Reserve an in-flight slot (empty specs) so barriers drain us
+        // and the finish turn-wait sees the usual pipeline accounting.
+        state.pipeline_reserve(&[]);
+        let prev_last = wal.last_seq();
+        match wal.append_no_wait(kind, state.term()) {
+            Ok(record) => {
+                state.pipeline_note_submitted(record.seq);
+                submitted.push(record);
+            }
+            Err(e) => {
+                if wal.last_seq() == prev_last {
+                    state.pipeline_rewind(&[]);
+                    submit_err = Some(e);
+                } else {
+                    state.poison_apply(format!(
+                        "chunked DELETE wal append failed ({e}) after indexing seq {}; \
+                         record retained unapplied",
+                        prev_last + 1
+                    ));
+                    state.pipeline_complete();
+                    submit_err = Some(Error::OutcomeUnknown(format!(
+                        "wal append failed ({e}); outcome unknown: record seq {} was \
+                         indexed but not synced; node poisoned until restart",
+                        prev_last + 1
+                    )));
+                }
+                break;
+            }
+        }
+    }
+    // Finish everything submitted, in order, whatever the submit phase
+    // decided: their applies are ahead of any abort/marker in the log.
+    let mut finish_err: Option<Error> = None;
+    for record in submitted {
+        if let Err(e) = engine.pipeline_finish_insert(record) {
+            finish_err = Some(e);
+            break;
+        }
+    }
+    if let Some(e) = finish_err {
+        return Err(e);
+    }
+    if let Some(e) = submit_err {
+        // Ship the abort off-lock (cancellation no longer honoured:
+        // followers must drop the staging this statement created).
+        let _ = ship_delete_record_manual(engine, RecordKind::DeleteAbort { txid });
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Submit + finish ONE manual-pipeline record (used for the abort and
+/// by the shipper's error paths). Caller holds no locks.
+fn ship_delete_record_manual(engine: &crate::Engine, kind: crate::repl::RecordKind) -> Result<u64> {
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let wal = state
+        .wal()
+        .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+    let record = {
+        let _submit = state.pipeline_submit_lock();
+        state.pipeline_reserve(&[]);
+        let prev_last = wal.last_seq();
+        match wal.append_no_wait(kind, state.term()) {
+            Ok(record) => {
+                state.pipeline_note_submitted(record.seq);
+                record
+            }
+            Err(e) => {
+                if wal.last_seq() == prev_last {
+                    state.pipeline_rewind(&[]);
+                    return Err(e);
+                }
+                state.poison_apply(format!(
+                    "wal append failed ({e}) after indexing seq {}",
+                    prev_last + 1
+                ));
+                state.pipeline_complete();
+                return Err(Error::OutcomeUnknown(format!(
+                    "wal append failed ({e}); outcome unknown; node poisoned until restart"
+                )));
+            }
+        }
+    };
+    engine.pipeline_finish_insert(record)
+}
+
+/// Ship Begin/Chunks through Raft WITHOUT holding the write gate,
+/// as one Batch entry proposed under the pipeline submit lock
+/// (briefly) and awaited commit+apply off-lock (see the inline note
+/// below). On error a best-effort `DeleteAbort` is proposed so
+/// every follower drops staging; the original error is returned.
+#[cfg(feature = "server")]
+fn ship_delete_records_raft(
+    rt: &crate::repl::raft::RaftRuntime,
+    txid: u64,
+    records: Vec<crate::repl::RecordKind>,
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    use crate::repl::RecordKind;
+    // Ship Begin+Chunks as ONE Batch entry (one log commit): the
+    // bitmap total is the same bytes the legacy single DeleteCommit
+    // entry carried. Per-chunk proposals would expose concurrent
+    // INSERTs to ~one commit round per 32 KiB slice for the whole
+    // shipping window; a single entry confines the queueing to one
+    // commit+apply, and SM apply of the slices is a fast staging
+    // append with no publish until the marker.
+    let ship_err = if let Err(e) = check_token(cancel) {
+        Some(e)
+    } else {
+        let rx = {
+            let _submit = rt.lock_pipeline_submit();
+            rt.pipeline_submit(records)
+        };
+        match rx {
+            Ok(rx) => rt.await_pipeline_reply(rx).err(),
+            Err(e) => Some(e),
+        }
+    };
+    if let Some(e) = ship_err {
+        if let Ok(rx) = rt.pipeline_submit(vec![RecordKind::DeleteAbort { txid }]) {
+            let _ = rt.await_pipeline_reply(rx);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Chunked replicated DELETE commit shared by disk and mem tables:
+/// ship Begin/Chunks off-gate, recheck under the gate/barrier, then
+/// log ONLY the small marker there and await its commit+apply
+/// off-gate. For mem tables the marker moment also seeds the
+/// pipeline positional counters with the post-shrink physical
+/// counts (`mem_handle`): the marker applies (and shrinks the mem
+/// columns) ahead of any INSERT that reserved after the barrier
+/// dropped but before the marker's finish applied, so those
+/// reservations must name post-shrink `start_row`s, not stale
+/// pre-shrink ones. A failed recheck/cancel after chunks shipped ships a
+/// `DeleteAbort` (off-gate) and returns the recheck error — nothing
+/// was published anywhere. A marker that indexed but failed to
+/// confirm is `OutcomeUnknown`, never aborted (the marker is durable
+/// and may apply on replay, exactly like the legacy single record).
+#[allow(clippy::too_many_arguments)]
+fn commit_delete_chunked<F>(
+    engine: &crate::Engine,
+    table: &str,
+    txid: u64,
+    schema_version: u64,
+    now_ns: i64,
+    partitions: &[crate::repl::DeletePartitionCommit],
+    mem_handle: Option<&Arc<TableHandle>>,
+    cancel: Option<&CancelToken>,
+    recheck: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    use crate::repl::RecordKind;
+    let _frontend = DeleteFrontendGuard::new(engine, txid);
+    // Mem DELETE only: post-shrink positional seeds for the marker
+    // moment. The marker's apply physically shrinks each mem
+    // partition by its `deleted_count`, but the marker's
+    // fsync/commit+apply finish runs OFF-lock, so a pipelined INSERT
+    // reserving in that window would seed its `start_row` from the
+    // still-unshrunk physical count and then LogGap-poison at apply
+    // (the marker is ahead of it in log order and applies first).
+    // Seeding the pipeline counters with the post-shrink counts at
+    // marker-append time (barrier held, counters cleared) keeps
+    // those reservations exact without holding the barrier through
+    // the finish. Evaluated lazily at each marker site so the
+    // physical counts are read under the barrier, after the drain.
+    let post_shrink_seeds = || -> Vec<(Date, u64)> {
+        match mem_handle {
+            Some(handle) => partitions
+                .iter()
+                .filter_map(|p| {
+                    handle
+                        .physical_row_count_for_date(p.date)
+                        .ok()
+                        .map(|n| (p.date, (n as u64).saturating_sub(p.deleted_count)))
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    };
+    let (ship_records, marker) =
+        delete_ship_records(table, txid, schema_version, now_ns, partitions);
+
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        ship_delete_records_raft(&rt, txid, ship_records, cancel)?;
+        // Marker phase under the gate. Propose (submit only) under
+        // gate+barrier, then await commit+apply off-gate so INSERTs
+        // resume the moment the marker is in the log.
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let marker_rx = {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            match recheck() {
+                Ok(()) => match check_token(cancel) {
+                    Ok(()) => {
+                        delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
+                        let rx = rt.pipeline_submit(vec![marker])?;
+                        for (date, post) in post_shrink_seeds() {
+                            rt.pipeline_seed_entry(table, date, post);
+                        }
+                        Ok(rx)
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        };
+        let rx = match marker_rx {
+            Ok(rx) => rx,
+            Err(e) => {
+                // Marker never indexed: abort the shipped staging.
+                if let Ok(rx) = rt.pipeline_submit(vec![RecordKind::DeleteAbort { txid }]) {
+                    let _ = rt.await_pipeline_reply(rx);
+                }
+                return Err(e);
+            }
+        };
+        rt.await_pipeline_reply(rx)?;
+        return Ok(());
+    }
+
+    // Manual WAL leader.
+    ship_delete_records_manual(engine, txid, ship_records, cancel)?;
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let wal = state
+        .wal()
+        .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+    // Marker phase: barrier + repl write lock serialise the recheck
+    // with the marker append (no seal/ALTER can move a descriptor
+    // between them). The append itself is `append_no_wait`; the
+    // fsync wait + apply (`pipeline_finish_insert`) run off-lock.
+    let marker_record = {
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        let precheck = (|| -> Result<()> {
+            recheck()?;
+            check_token(cancel)?;
+            delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
+            Ok(())
+        })();
+        match precheck {
+            Ok(()) => {
+                state.pipeline_reserve(&[]);
+                let prev_last = wal.last_seq();
+                match wal.append_no_wait(marker, state.term()) {
+                    Ok(record) => {
+                        state.pipeline_note_submitted(record.seq);
+                        for (date, post) in post_shrink_seeds() {
+                            state.pipeline_seed_entry(table, date, post);
+                        }
+                        Ok(Some(record))
+                    }
+                    Err(e) => {
+                        if wal.last_seq() == prev_last {
+                            state.pipeline_rewind(&[]);
+                            Err(e)
+                        } else {
+                            state.poison_apply(format!(
+                                "DELETE marker wal append failed ({e}) after indexing seq {}",
+                                prev_last + 1
+                            ));
+                            state.pipeline_complete();
+                            Err(Error::OutcomeUnknown(format!(
+                                "wal append failed ({e}); outcome unknown: marker seq {} \
+                                 was indexed but not synced; node poisoned until restart",
+                                prev_last + 1
+                            )))
+                        }
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let record = match marker_record {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return Err(Error::Repl(
+                "chunked DELETE marker vanished (internal)".into(),
+            ));
+        }
+        Err(e) => {
+            // Marker never indexed (recheck/cancel/clean append
+            // failure): abort the shipped staging off-gate. An
+            // OutcomeUnknown already indexed — never abort past it.
+            if !matches!(e, Error::OutcomeUnknown(_)) {
+                let _ = ship_delete_record_manual(engine, RecordKind::DeleteAbort { txid });
+            }
+            return Err(e);
+        }
+    };
+    let seq = engine.pipeline_finish_insert(record)?;
+    engine.wait_ack_mode(seq)?;
+    Ok(())
 }
 
 /// Best-effort removal of the bitmap files superseded by a committed
@@ -4167,11 +4546,11 @@ fn gc_superseded_delete_bitmaps(staged: &[StagedDelete], txid: u64) {
 
 /// Replicated (manual WAL or Raft) commit for a DELETE (design §§7–8).
 /// The per-partition successor bitmaps were computed by the shared scan;
-/// this commits ONE `DeleteCommit` record (the durable point of no
-/// return) and applies it locally through the same path followers and
-/// startup replay use. The transport's write gate serialises the layout
-/// recheck with the commit, so no seal/ALTER can move a descriptor
-/// between the check and the marker (§8.2 step 4).
+/// they ship chunked off-gate (`DeleteBegin`/`DeleteChunk`) and only the
+/// small `DeleteCommitMarker` — the durable point of no return — is
+/// logged under the transport write gate after the layout recheck, so
+/// no seal/ALTER can move a descriptor between the check and the
+/// marker (§8.2 step 4) while INSERTs flow throughout shipping.
 #[allow(clippy::too_many_arguments)]
 fn commit_delete_replicated(
     engine: &crate::Engine,
@@ -4185,7 +4564,7 @@ fn commit_delete_replicated(
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     use crate::partition::{current_layout_desc, live_generation_name};
-    use crate::repl::{DeletePartitionCommit, RecordKind};
+    use crate::repl::DeletePartitionCommit;
 
     // The layout/schema recheck is identical for both transports; the
     // caller holds whichever gate serialises layout events (Raft write
@@ -4238,55 +4617,18 @@ fn commit_delete_replicated(
                 .unwrap_or_default(),
         })
         .collect();
-    let kind = RecordKind::DeleteCommit {
+
+    commit_delete_chunked(
+        engine,
+        table,
         txid,
-        table: handle.name().to_string(),
         schema_version,
         now_ns,
-        partitions,
-    };
-
-    #[cfg(feature = "server")]
-    if let Some(rt) = engine.raft_runtime() {
-        // Raft (task 7): one DeleteCommit entry proposed through the
-        // same write-gate + pipeline-barrier path as CREATE/SEAL/ALTER.
-        // The barrier drains in-flight appends and the applied-through
-        // wait ensures the scan planned against an up-to-date catalog;
-        // the recheck under the gate aborts with 40001 if a logged
-        // seal/ALTER moved a descriptor during the scan. propose_blocking
-        // waits for commit AND local apply, so an acked DELETE is never
-        // lost and a failed proposal publishes nothing.
-        let state = engine
-            .replication()
-            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
-        recheck()?;
-        check_token(cancel)?;
-        rt.propose_blocking(vec![kind])?;
-        gc_superseded_delete_bitmaps(staged, txid);
-        return Ok(QueryResult::Command {
-            tag: "DELETE".to_string(),
-            rows_affected: total_newly,
-        });
-    }
-
-    // Manual WAL leader: fsync the frame before local apply; a crash in
-    // between is healed by WAL replay (§18). No rollback is possible
-    // past the marker — a local apply failure poisons the node until
-    // restart, which replays the committed record.
-    let state = engine
-        .replication()
-        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    recheck()?;
-    check_token(cancel)?;
-    delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
-    let rec = engine.log_and_apply_locked(kind)?;
-    engine.wait_ack_mode(rec.seq)?;
-
+        &partitions,
+        None,
+        cancel,
+        recheck,
+    )?;
     gc_superseded_delete_bitmaps(staged, txid);
     Ok(QueryResult::Command {
         tag: "DELETE".to_string(),

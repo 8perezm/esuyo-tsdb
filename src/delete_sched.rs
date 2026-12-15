@@ -15,9 +15,14 @@
 //! Bulk seeding through `Table::append` deliberately does not touch this
 //! signal, so a scan-vs-SELECT comparison is not misclassified.
 //!
-//! The signal is process-global and approximate on purpose: it is a
-//! scheduling hint, never a correctness input.  False positives cost some
-//! scan speed; false negatives fall back to the historical behaviour.
+//! The signal is a rolling count over the last window, kept as a ring of
+//! 100 ms sub-buckets: a busy stream that straddles a one-second boundary
+//! still reads as busy just after the rollover, instead of the count
+//! resetting to zero and the fast pool being picked mid-stream (the
+//! original single-bucket bug).  The signal is process-global and
+//! approximate on purpose: it is a scheduling hint, never a correctness
+//! input.  False positives cost some scan speed; false negatives fall
+//! back to the historical behaviour.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -26,15 +31,24 @@ use std::time::Instant;
 /// A bulk seed of a 10M-row table issues ~10 appends; a client INSERT
 /// stream issues hundreds to thousands.
 pub(crate) const INSERT_STREAM_MIN: u64 = 50;
-/// Length of the counting window, in milliseconds.
+/// Length of the rolling counting window, in milliseconds.
 const WINDOW_MS: u64 = 1000;
-/// An append older than this many ms is stale even if the bucket count
-/// was high (covers a bucket boundary just after a burst).
+/// Sub-bucket length: the window is a ring of WINDOW_MS / SUB_BUCKET_MS
+/// buckets, so aged-out appends expire gradually instead of all at once
+/// on a one-second boundary.
+const SUB_BUCKET_MS: u64 = 100;
+/// Number of sub-buckets in the rolling window.
+const SUB_BUCKETS: usize = (WINDOW_MS / SUB_BUCKET_MS) as usize;
+/// An append older than this many ms is stale even if the rolling count
+/// was high (covers a burst that just aged out of the window).
 const STALE_MS: u64 = 1500;
 
 static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-static WINDOW_BUCKET: AtomicU64 = AtomicU64::new(u64::MAX);
-static WINDOW_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Sub-bucket index (`now / SUB_BUCKET_MS`) each ring slot belongs to;
+/// `u64::MAX` = never written.
+static SLOT_BUCKET: [AtomicU64; SUB_BUCKETS] = [const { AtomicU64::new(u64::MAX) }; SUB_BUCKETS];
+/// Append count recorded in each ring slot's bucket.
+static SLOT_COUNT: [AtomicU64; SUB_BUCKETS] = [const { AtomicU64::new(0) }; SUB_BUCKETS];
 static LAST_APPEND_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Test-only clock advance so staleness can be simulated without sleeping.
@@ -53,18 +67,24 @@ fn now_ms() -> u64 {
 #[inline]
 pub(crate) fn note_append() {
     let now = now_ms();
-    let bucket = now / WINDOW_MS;
-    // A bucket rollover resets the count.  A racing reset is harmless:
-    // the signal is a hint, and the next append lands in the new bucket.
-    if WINDOW_BUCKET.swap(bucket, Ordering::Relaxed) != bucket {
-        WINDOW_COUNT.store(1, Ordering::Relaxed);
+    let bucket = now / SUB_BUCKET_MS;
+    let slot = (bucket % SUB_BUCKETS as u64) as usize;
+    // A racing reset is harmless: the signal is a hint, and the next
+    // append lands in the same slot.  Store the bucket first, then the
+    // count, so a reader never pairs a fresh count with a stale bucket
+    // for longer than this call.
+    if SLOT_BUCKET[slot].swap(bucket, Ordering::Relaxed) != bucket {
+        SLOT_COUNT[slot].store(1, Ordering::Relaxed);
     } else {
-        WINDOW_COUNT.fetch_add(1, Ordering::Relaxed);
+        SLOT_COUNT[slot].fetch_add(1, Ordering::Relaxed);
     }
     LAST_APPEND_MS.store(now, Ordering::Relaxed);
 }
 
-/// True when a steady stream of small INSERTs is currently flowing.
+/// True when a steady stream of small INSERTs is currently flowing:
+/// at least [`INSERT_STREAM_MIN`] appends in the last [`WINDOW_MS`]
+/// (summed over the rolling sub-buckets) and a fresh append within
+/// [`STALE_MS`].
 ///
 /// Public so integration tests can assert the signal; production
 /// callers are in `sql::exec`.
@@ -74,19 +94,28 @@ pub fn inserts_active() -> bool {
     if last == u64::MAX || now.saturating_sub(last) > STALE_MS {
         return false;
     }
-    let bucket = now / WINDOW_MS;
-    if WINDOW_BUCKET.load(Ordering::Relaxed) != bucket {
-        return false;
+    let bucket = now / SUB_BUCKET_MS;
+    let mut total: u64 = 0;
+    for slot in 0..SUB_BUCKETS {
+        let b = SLOT_BUCKET[slot].load(Ordering::Relaxed);
+        // Only buckets inside the rolling window count; a slot reused
+        // by a newer bucket after a full ring turn is current by
+        // construction, and a slot from before the window is aged out.
+        if b != u64::MAX && b <= bucket && bucket - b < SUB_BUCKETS as u64 {
+            total += SLOT_COUNT[slot].load(Ordering::Relaxed);
+        }
     }
-    WINDOW_COUNT.load(Ordering::Relaxed) >= INSERT_STREAM_MIN
+    total >= INSERT_STREAM_MIN
 }
 
 /// Reset the signal.  Used by unit tests only.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     CLOCK_OFFSET_MS.store(0, Ordering::Relaxed);
-    WINDOW_BUCKET.store(u64::MAX, Ordering::Relaxed);
-    WINDOW_COUNT.store(0, Ordering::Relaxed);
+    for slot in 0..SUB_BUCKETS {
+        SLOT_BUCKET[slot].store(u64::MAX, Ordering::Relaxed);
+        SLOT_COUNT[slot].store(0, Ordering::Relaxed);
+    }
     LAST_APPEND_MS.store(u64::MAX, Ordering::Relaxed);
 }
 
@@ -96,7 +125,7 @@ mod tests {
 
     // Both tests below mutate the same process-global signal statics. Rust
     // runs unit tests in parallel, so serialise them or they clobber each
-    // other's LAST_APPEND_MS/WINDOW_COUNT and produce false failures.
+    // other's LAST_APPEND_MS/counts and produce false failures.
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -130,13 +159,42 @@ mod tests {
         }
         assert!(inserts_active());
         // Advance the clock past the stale window while leaving the high
-        // bucket count intact: the signal must expire on the staleness
+        // bucket counts intact: the signal must expire on the staleness
         // check, not merely on a window rollover.
         CLOCK_OFFSET_MS.store(STALE_MS + 1, Ordering::Relaxed);
         assert!(
             !inserts_active(),
             "an idle engine must use the fast scan pool"
         );
+        reset_for_test();
+    }
+
+    #[test]
+    fn busy_stream_stays_active_just_after_window_rollover() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        // A steady stream flowing through the end of a one-second
+        // window: 55 appends at ~900 ms, then the window rolls over
+        // and a single append lands just after it.  The old
+        // single-bucket signal reset its count to 1 at the rollover
+        // and reported idle mid-stream; the rolling window must still
+        // see the stream (900 ms bucket is inside the last second).
+        CLOCK_OFFSET_MS.store(900, Ordering::Relaxed);
+        for _ in 0..(INSERT_STREAM_MIN + 5) {
+            note_append();
+        }
+        assert!(inserts_active());
+        CLOCK_OFFSET_MS.store(1005, Ordering::Relaxed);
+        note_append();
+        assert!(
+            inserts_active(),
+            "a stream straddling the window boundary must stay active"
+        );
+        // And once the stream stops, it expires: 1.6 s past the last
+        // append the ORIGINAL 55-append bucket has also aged out of
+        // the rolling window, so the stale check and the window agree.
+        CLOCK_OFFSET_MS.store(1005 + STALE_MS + 1, Ordering::Relaxed);
+        assert!(!inserts_active(), "a stopped stream must expire");
         reset_for_test();
     }
 }

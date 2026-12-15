@@ -90,6 +90,24 @@ pub const KIND_VACUUM_PARTITION: u8 = 21;
 /// values as strings, interned locally by every applier); older
 /// binaries reject this kind as `CorruptLog` and fence cleanly.
 pub const KIND_UPDATE_COMMIT: u8 = 22;
+/// Chunked replicated DELETE (DELETE design §8, p99 fix): the successor
+/// bitmaps are shipped BEFORE the write gate as `DeleteBegin` +
+/// `DeleteChunk` records (32 KiB slices, pipelined), and only the small
+/// `DeleteCommitMarker` is logged under the gate/barrier after the
+/// layout recheck. `DeleteAbort` discards a begun delete whose recheck
+/// (or cancellation) fails after chunks were shipped. The legacy
+/// single-record `KIND_DELETE_COMMIT` (17) still decodes and applies
+/// unchanged for old-WAL replay. Kinds 23-26: 21/22 were taken by
+/// VACUUM/UPDATE when this protocol was merged into integration.
+pub const KIND_DELETE_BEGIN: u8 = 23;
+pub const KIND_DELETE_CHUNK: u8 = 24;
+pub const KIND_DELETE_COMMIT_MARKER: u8 = 25;
+pub const KIND_DELETE_ABORT: u8 = 26;
+
+/// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
+/// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
+/// chunk from allocating unbounded staging.
+pub const DELETE_CHUNK_MAX_BYTES: usize = 1024 * 1024;
 
 /// Hard cap on one encoded `TX_CHUNK` payload (design §5.2 substrate
 /// bound). The COPY frontend (task A3) splits builder flushes to
@@ -200,6 +218,19 @@ pub struct DeletePartitionCommit {
     pub snapshot_end: u64,
     pub deleted_count: u64,
     pub bitmap: Vec<u8>,
+}
+
+/// One partition's metadata in a chunked DELETE's `DeleteBegin` /
+/// `DeleteCommitMarker` (the bitmap bytes themselves travel in
+/// `DeleteChunk` records). `bitmap_len == 0` is whole-partition mode,
+/// exactly as in [`DeletePartitionCommit`].
+#[derive(Debug, Clone)]
+pub struct DeletePartitionMeta {
+    pub date: Date,
+    pub layout: LayoutDesc,
+    pub snapshot_end: u64,
+    pub deleted_count: u64,
+    pub bitmap_len: u64,
 }
 
 /// One patched column's successor sparse values in an `UpdateCommit`
@@ -430,6 +461,39 @@ pub enum RecordKind {
         now_ns: i64,
         partitions: Vec<UpdatePartitionCommit>,
     },
+    /// Chunked DELETE begin (kind 23): registers staging for `txid`
+    /// with every affected partition's metadata. Lands no tombstones.
+    DeleteBegin {
+        txid: u64,
+        table: String,
+        schema_version: u64,
+        now_ns: i64,
+        partitions: Vec<DeletePartitionMeta>,
+    },
+    /// Chunked DELETE bitmap slice (kind 24): `bytes` land at `offset`
+    /// of `date`'s staged bitmap for `txid`. Invisible until the marker.
+    DeleteChunk {
+        txid: u64,
+        date: Date,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    /// Chunked DELETE commit marker (kind 25): the small durable point
+    /// of no return, logged under the write gate after a recheck. Apply
+    /// reassembles the bitmaps from staging and publishes atomically,
+    /// exactly like the legacy `DeleteCommit`.
+    DeleteCommitMarker {
+        txid: u64,
+        table: String,
+        schema_version: u64,
+        now_ns: i64,
+        partitions: Vec<DeletePartitionMeta>,
+    },
+    /// Discard a begun chunked DELETE (kind 26): staging is dropped,
+    /// no tombstone lands. Idempotent.
+    DeleteAbort {
+        txid: u64,
+    },
     /// A serial sequence's durable high-water advanced to `high_water`
     /// (absolute max-set on apply; see `KIND_SEQ_ALLOC`).
     SeqAlloc {
@@ -481,6 +545,10 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::RepairPartitions { .. } => KIND_REPAIR_PARTITIONS,
         RecordKind::DeleteCommit { .. } => KIND_DELETE_COMMIT,
         RecordKind::UpdateCommit { .. } => KIND_UPDATE_COMMIT,
+        RecordKind::DeleteBegin { .. } => KIND_DELETE_BEGIN,
+        RecordKind::DeleteChunk { .. } => KIND_DELETE_CHUNK,
+        RecordKind::DeleteCommitMarker { .. } => KIND_DELETE_COMMIT_MARKER,
+        RecordKind::DeleteAbort { .. } => KIND_DELETE_ABORT,
         RecordKind::SeqAlloc { .. } => KIND_SEQ_ALLOC,
         RecordKind::SeqSetVal { .. } => KIND_SEQ_SETVAL,
         RecordKind::CompressPartition { .. } => KIND_COMPRESS_PARTITION,
@@ -1338,6 +1406,70 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
                 }
             }
         }
+        RecordKind::DeleteBegin {
+            txid,
+            table,
+            schema_version,
+            now_ns,
+            partitions,
+        }
+        | RecordKind::DeleteCommitMarker {
+            txid,
+            table,
+            schema_version,
+            now_ns,
+            partitions,
+        } => {
+            check_name(table)?;
+            if partitions.is_empty() || partitions.len() > 100_000 {
+                return Err(corrupt(format!(
+                    "chunked DELETE partition count {} out of range",
+                    partitions.len()
+                )));
+            }
+            w_u64(&mut out, *txid);
+            w_str(&mut out, table);
+            w_u64(&mut out, *schema_version);
+            w_u64(&mut out, *now_ns as u64);
+            w_u32(&mut out, partitions.len() as u32);
+            for part in partitions {
+                w_str(&mut out, &part.date.to_string());
+                w_u64(&mut out, part.layout.epoch);
+                w_u64(&mut out, part.layout.body_rows);
+                w_u32(&mut out, part.layout.parted_crc);
+                w_u32(&mut out, part.layout.body_crc);
+                w_u64(&mut out, part.snapshot_end);
+                w_u64(&mut out, part.deleted_count);
+                w_u64(&mut out, part.bitmap_len);
+            }
+            // Same optional trailing codec_crc section as DeleteCommit.
+            if partitions.iter().any(|part| part.layout.codec_crc != 0) {
+                for part in partitions {
+                    w_u32(&mut out, part.layout.codec_crc);
+                }
+            }
+        }
+        RecordKind::DeleteChunk {
+            txid,
+            date,
+            offset,
+            bytes,
+        } => {
+            if bytes.len() > DELETE_CHUNK_MAX_BYTES {
+                return Err(corrupt(format!(
+                    "DeleteChunk {} bytes exceeds cap {DELETE_CHUNK_MAX_BYTES}",
+                    bytes.len()
+                )));
+            }
+            w_u64(&mut out, *txid);
+            w_str(&mut out, &date.to_string());
+            w_u64(&mut out, *offset);
+            w_u32(&mut out, bytes.len() as u32);
+            out.extend_from_slice(bytes);
+        }
+        RecordKind::DeleteAbort { txid } => {
+            w_u64(&mut out, *txid);
+        }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
@@ -2062,6 +2194,100 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 now_ns,
                 partitions,
             }
+        }
+        KIND_DELETE_BEGIN | KIND_DELETE_COMMIT_MARKER => {
+            let txid = r.u64()?;
+            let table = r.string()?;
+            check_name(&table)?;
+            let schema_version = r.u64()?;
+            let now_ns = r.u64()? as i64;
+            let count = r.u32()? as usize;
+            if count == 0 || count > 100_000 {
+                return Err(corrupt(format!(
+                    "chunked DELETE partition count {count} out of range"
+                )));
+            }
+            if count
+                .checked_mul(16)
+                .is_none_or(|need| need > r.remaining())
+            {
+                return Err(corrupt(format!(
+                    "chunked DELETE partition count {count} exceeds remaining payload {} bytes",
+                    r.remaining()
+                )));
+            }
+            let mut partitions = Vec::with_capacity(count);
+            for _ in 0..count {
+                let date = parse_date(&mut r, "chunked DELETE")?;
+                let layout = LayoutDesc {
+                    epoch: r.u64()?,
+                    body_rows: r.u64()?,
+                    parted_crc: r.u32()?,
+                    body_crc: r.u32()?,
+                    codec_crc: 0,
+                };
+                let snapshot_end = r.u64()?;
+                let deleted_count = r.u64()?;
+                let bitmap_len = r.u64()?;
+                partitions.push(DeletePartitionMeta {
+                    date,
+                    layout,
+                    snapshot_end,
+                    deleted_count,
+                    bitmap_len,
+                });
+            }
+            if r.remaining() > 0 {
+                if r.remaining() != count.saturating_mul(4) {
+                    return Err(corrupt(format!(
+                        "chunked DELETE trailing codec_crc bytes {} != {}",
+                        r.remaining(),
+                        count.saturating_mul(4)
+                    )));
+                }
+                for part in partitions.iter_mut() {
+                    part.layout.codec_crc = r.u32()?;
+                }
+            }
+            if kind_byte == KIND_DELETE_BEGIN {
+                RecordKind::DeleteBegin {
+                    txid,
+                    table,
+                    schema_version,
+                    now_ns,
+                    partitions,
+                }
+            } else {
+                RecordKind::DeleteCommitMarker {
+                    txid,
+                    table,
+                    schema_version,
+                    now_ns,
+                    partitions,
+                }
+            }
+        }
+        KIND_DELETE_CHUNK => {
+            let txid = r.u64()?;
+            let date = parse_date(&mut r, "DeleteChunk")?;
+            let offset = r.u64()?;
+            let len = r.u32()? as usize;
+            if len > DELETE_CHUNK_MAX_BYTES {
+                return Err(corrupt(format!(
+                    "DeleteChunk length {len} exceeds cap {DELETE_CHUNK_MAX_BYTES}"
+                )));
+            }
+            let bytes = r.take(len)?.to_vec();
+            RecordKind::DeleteChunk {
+                txid,
+                date,
+                offset,
+                bytes,
+            }
+        }
+        KIND_DELETE_ABORT => {
+            let txid = r.u64()?;
+            RecordKind::DeleteAbort { txid }
         }
         KIND_UPDATE_COMMIT => {
             let txid = r.u64()?;
@@ -2887,6 +3113,77 @@ mod tests {
     }
 
     #[test]
+    fn chunked_delete_records_roundtrip() {
+        let date = Date::parse("2026.12.11").expect("date");
+        let layout = LayoutDesc {
+            epoch: 2,
+            body_rows: 50,
+            parted_crc: 0xaaaa,
+            body_crc: 0xbbbb,
+            codec_crc: 0xcafe_1234,
+        };
+        let meta = DeletePartitionMeta {
+            date,
+            layout,
+            snapshot_end: 50,
+            deleted_count: 3,
+            bitmap_len: 7,
+        };
+        let cases: Vec<(u8, RecordKind)> = vec![
+            (
+                KIND_DELETE_BEGIN,
+                RecordKind::DeleteBegin {
+                    txid: 9,
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    now_ns: 123,
+                    partitions: vec![meta.clone()],
+                },
+            ),
+            (
+                KIND_DELETE_CHUNK,
+                RecordKind::DeleteChunk {
+                    txid: 9,
+                    date,
+                    offset: 7,
+                    bytes: vec![0b1010, 0, 0xff],
+                },
+            ),
+            (
+                KIND_DELETE_COMMIT_MARKER,
+                RecordKind::DeleteCommitMarker {
+                    txid: 9,
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    now_ns: 123,
+                    partitions: vec![meta],
+                },
+            ),
+            (KIND_DELETE_ABORT, RecordKind::DeleteAbort { txid: 9 }),
+        ];
+        for (byte, kind) in cases {
+            assert_eq!(kind_byte_of(&kind), byte);
+            let payload = encode_payload(&kind).expect("encode");
+            let back = decode_payload(byte, &payload).expect("decode");
+            assert_eq!(format!("{back:?}"), format!("{kind:?}"), "kind {byte}");
+        }
+        // Oversized chunk bytes fail encode; a forged length fails decode.
+        let big = RecordKind::DeleteChunk {
+            txid: 9,
+            date,
+            offset: 0,
+            bytes: vec![0; DELETE_CHUNK_MAX_BYTES + 1],
+        };
+        assert!(encode_payload(&big).is_err(), "oversized chunk must fail");
+        let mut forged = Vec::new();
+        w_u64(&mut forged, 9);
+        w_str(&mut forged, "2026.12.11");
+        w_u64(&mut forged, 0);
+        w_u32(&mut forged, (DELETE_CHUNK_MAX_BYTES + 1) as u32);
+        assert!(decode_payload(KIND_DELETE_CHUNK, &forged).is_err());
+    }
+
+    #[test]
     fn update_commit_kind22_roundtrips_and_rejects_forged_positions() {
         assert_eq!(KIND_UPDATE_COMMIT, 22);
         let date = Date::parse("2026.12.11").expect("date");
@@ -2926,5 +3223,57 @@ mod tests {
         assert_eq!(format!("{decoded:?}"), format!("{kind:?}"));
         // Truncated payloads error, never panic.
         assert!(decode_payload(KIND_UPDATE_COMMIT, &payload[..payload.len() - 2]).is_err());
+    }
+
+    /// Regression guard for the kind-21/22 collision hit when the
+    /// chunked-DELETE protocol merged into integration (VACUUM=21,
+    /// UPDATE=22 were already taken): no two record kinds may ever
+    /// share a wire number. Fails loudly if a future kind reuses one.
+    #[test]
+    fn record_kind_numbers_are_unique() {
+        let kinds: [(&str, u8); 26] = [
+            ("NOOP", KIND_NOOP),
+            ("TERM_START", KIND_TERM_START),
+            ("CREATE_TABLE", KIND_CREATE_TABLE),
+            ("DROP_TABLE", KIND_DROP_TABLE),
+            ("APPEND", KIND_APPEND),
+            ("CLOSE_PARTITION", KIND_CLOSE_PARTITION),
+            ("BATCH", KIND_BATCH),
+            ("RAFT_MEMBERSHIP", KIND_RAFT_MEMBERSHIP),
+            ("SEAL_PARTITION", KIND_SEAL_PARTITION),
+            ("TX_BEGIN", KIND_TX_BEGIN),
+            ("TX_CHUNK", KIND_TX_CHUNK),
+            ("TX_COMMIT", KIND_TX_COMMIT),
+            ("TX_ABORT", KIND_TX_ABORT),
+            ("ALTER_TABLE", KIND_ALTER_TABLE),
+            ("RENAME_TABLE", KIND_RENAME_TABLE),
+            ("REPAIR_PARTITIONS", KIND_REPAIR_PARTITIONS),
+            ("DELETE_COMMIT", KIND_DELETE_COMMIT),
+            ("SEQ_ALLOC", KIND_SEQ_ALLOC),
+            ("SEQ_SETVAL", KIND_SEQ_SETVAL),
+            ("COMPRESS_PARTITION", KIND_COMPRESS_PARTITION),
+            ("VACUUM_PARTITION", KIND_VACUUM_PARTITION),
+            ("UPDATE_COMMIT", KIND_UPDATE_COMMIT),
+            ("DELETE_BEGIN", KIND_DELETE_BEGIN),
+            ("DELETE_CHUNK", KIND_DELETE_CHUNK),
+            ("DELETE_COMMIT_MARKER", KIND_DELETE_COMMIT_MARKER),
+            ("DELETE_ABORT", KIND_DELETE_ABORT),
+        ];
+        let mut sorted: Vec<(&str, u8)> = kinds.to_vec();
+        sorted.sort_by_key(|(_, v)| *v);
+        for w in sorted.windows(2) {
+            assert_ne!(
+                w[0].1, w[1].1,
+                "record kinds {} and {} share wire number {}",
+                w[0].0, w[1].0, w[0].1
+            );
+        }
+        // The allocations this guard exists to pin.
+        assert_eq!(KIND_VACUUM_PARTITION, 21);
+        assert_eq!(KIND_UPDATE_COMMIT, 22);
+        assert_eq!(KIND_DELETE_BEGIN, 23);
+        assert_eq!(KIND_DELETE_CHUNK, 24);
+        assert_eq!(KIND_DELETE_COMMIT_MARKER, 25);
+        assert_eq!(KIND_DELETE_ABORT, 26);
     }
 }
