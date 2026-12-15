@@ -3447,6 +3447,25 @@ impl crate::Engine {
         }
         match plan {
             LogicalPlan::Create { .. } => Ok(()),
+            // An index belongs to its table: only the table owner (or a
+            // superuser) may create or drop one (PostgreSQL rule).
+            LogicalPlan::CreateIndex { def, .. } => {
+                self.require_owner(&ident, &def.table, &def.table)
+            }
+            LogicalPlan::DropIndex { names, .. } => {
+                for n in names {
+                    let table = self
+                        .indexes
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(n)
+                        .map(|i| i.def.table.clone());
+                    if let Some(table) = table {
+                        self.require_owner(&ident, &table, &table)?;
+                    }
+                }
+                Ok(())
+            }
             LogicalPlan::CreateTableAs { query, .. } => self.check_query_select(&ident, query),
             LogicalPlan::Truncate { tables, .. } => {
                 for t in tables {
