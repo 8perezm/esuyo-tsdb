@@ -22,7 +22,10 @@
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 
-use super::value::{format_float, SqlType, Value};
+use super::value::{
+    format_date_ns, format_float, format_time_iso, format_timestamp_iso, format_timestamptz_iso,
+    SqlType, Value,
+};
 
 /// Maximum nesting depth accepted by the JSON parser. Bounded so a hostile
 /// document cannot overflow the stack; anything deeper is a parse error.
@@ -430,11 +433,39 @@ fn parse_object(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<JVal> {
     }
 }
 
+/// PostgreSQL-typed text rendering of a temporal value for JSON
+/// embedding: DATE `YYYY-MM-DD`, TIME `HH:MM:SS[.frac]`, TIMESTAMPTZ
+/// ISO with `T` and `±HH:MM` offset in the session zone, TIMESTAMP
+/// ISO with `T`. Temporal values travel type-erased as
+/// `Value::Timestamp`, so the planned type `ty` decides the form.
+fn temporal_json_text(value: &Value, ty: SqlType) -> Option<String> {
+    Some(match (value, ty) {
+        (Value::Timestamp(ns), SqlType::Date) => format_date_ns(*ns),
+        (Value::Timestamp(ns), SqlType::Time) => format_time_iso(*ns),
+        (Value::Timestamp(ns), SqlType::TimestampTz) => {
+            format_timestamptz_iso(*ns, super::tz::current_zone())
+        }
+        (Value::Timestamp(ns), _) => format_timestamp_iso(*ns),
+        (Value::Date(ns), _) => format_date_ns(*ns),
+        (Value::Time(ns), _) => format_time_iso(*ns),
+        (Value::TimestampTz(ns), _) => format_timestamptz_iso(*ns, super::tz::current_zone()),
+        _ => return None,
+    })
+}
+
 /// Convert a SQL scalar to its PostgreSQL `to_json`/`to_jsonb` fragment.
-/// `text_kind` is true when the SQL type carries a cast to `json`
-/// ([`SqlType::Json`]/[`SqlType::Jsonb`]): such values are inserted verbatim
-/// (and canonicalised for jsonb) instead of being quoted as strings.
-pub(crate) fn sql_to_json(value: &Value, ty: SqlType, text_kind: bool) -> Result<String> {
+/// `ty` is the value's planned SQL type (used for the temporal forms:
+/// a DATE/DATE/TIME/TIMESTAMPTZ carried as `Value::Timestamp` renders
+/// in its own PostgreSQL JSON shape). `text_kind` is true when the SQL
+/// type carries a cast to `json` ([`SqlType::Json`]/[`SqlType::Jsonb`]):
+/// such values are inserted verbatim (and canonicalised when `jsonb`)
+/// instead of being quoted as strings.
+pub(crate) fn sql_to_json(
+    value: &Value,
+    ty: SqlType,
+    text_kind: bool,
+    jsonb: bool,
+) -> Result<String> {
     if value.is_null() {
         return Ok("null".to_string());
     }
@@ -443,10 +474,10 @@ pub(crate) fn sql_to_json(value: &Value, ty: SqlType, text_kind: bool) -> Result
             Value::Text(s) => s.as_str(),
             other => {
                 let s = other.to_text().unwrap_or_default();
-                return normalize_json_text(&s, ty == SqlType::Jsonb);
+                return normalize_json_text(&s, jsonb);
             }
         };
-        return normalize_json_text(text, ty == SqlType::Jsonb);
+        return normalize_json_text(text, jsonb);
     }
     Ok(match value {
         Value::Null => "null".to_string(),
@@ -465,7 +496,8 @@ pub(crate) fn sql_to_json(value: &Value, ty: SqlType, text_kind: bool) -> Result
         | Value::Time(_)
         | Value::TimestampTz(_)
         | Value::Interval(_) => {
-            let s = value.to_text().unwrap_or_default();
+            let s = temporal_json_text(value, ty)
+                .unwrap_or_else(|| value.to_text().unwrap_or_default());
             let mut out = String::new();
             escape_json_string(&s, &mut out);
             out
