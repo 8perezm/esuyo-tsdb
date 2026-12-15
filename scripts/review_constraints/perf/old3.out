@@ -1,0 +1,7 @@
+OLD copy5m ms=1836 rc=0
+OLD agg_count ms=5 rc=0
+OLD agg_sumavg ms=7 rc=0
+OLD agg_group ms=126 rc=0
+OLD inserts100k ms=20119 rc=0
+ copy_rows  -----------    5000000 (1 row)  
+ ins_rows  ----------    100000 (1 row)  
