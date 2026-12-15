@@ -948,6 +948,11 @@ pub struct SelectPlan {
     pub latest_on: Option<LatestPlan>,
     /// Window-function registry (ids referenced by [`Expr::Window`]).
     pub windows: Vec<WindowDef>,
+    /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses (empty for
+    /// a plain select). Acquired by the engine entry point before
+    /// execution; see `super::locks` for the table-granularity
+    /// guarantee.
+    pub locks: Vec<super::locks::LockSpec>,
 }
 
 impl SelectPlan {
@@ -2758,6 +2763,9 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "percent_rank"
             | "pg_backend_pid"
             | "pg_cancel_backend"
+            | "pg_listening_channels"
+            | "pg_notification_queue_usage"
+            | "pg_notify"
             | "pg_char_to_encoding"
             | "pg_collation_is_visible"
             | "pg_conversion_is_visible"
@@ -4390,6 +4398,9 @@ pub(crate) fn is_volatile_function(name: &str) -> bool {
             | "pg_sleep"
             | "pg_cancel_backend"
             | "pg_terminate_backend"
+            | "pg_notify"
+            | "pg_notification_queue_usage"
+            | "pg_listening_channels"
     )
 }
 
@@ -5869,8 +5880,32 @@ fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Res
     } else {
         query
     };
-    if !query.locks.is_empty() || query.for_clause.is_some() {
-        return unsupported("locking clauses (FOR UPDATE/SHARE/XML/JSON)");
+    if query.for_clause.is_some() {
+        return unsupported("locking clauses (FOR XML/JSON)");
+    }
+    // `SELECT ... FOR UPDATE/SHARE/...`: extract the locking
+    // clauses (sqlparser carries FOR UPDATE/FOR SHARE with
+    // OF/NOWAIT/SKIP LOCKED; the NO KEY UPDATE / KEY SHARE
+    // spellings are widened to them by the pre-parser rewrite in
+    // `pg_compat::rewrite_lock_clause_strengths`). They attach to
+    // the innermost SelectPlan below and are acquired by the
+    // engine entry point before execution (`super::locks`).
+    let mut lock_specs: Vec<super::locks::LockSpec> = Vec::new();
+    for lc in &query.locks {
+        let mode = match lc.lock_type {
+            sast::LockType::Update => super::locks::LockMode::Update,
+            sast::LockType::Share => super::locks::LockMode::Share,
+        };
+        let of = match &lc.of {
+            Some(name) => Some(object_name_last(name)?),
+            None => None,
+        };
+        let wait = match lc.nonblock {
+            None => super::locks::LockWait::Wait,
+            Some(sast::NonBlock::Nowait) => super::locks::LockWait::NoWait,
+            Some(sast::NonBlock::SkipLocked) => super::locks::LockWait::SkipLocked,
+        };
+        lock_specs.push(super::locks::LockSpec { mode, of, wait });
     }
     if query.settings.is_some() || query.format_clause.is_some() {
         return unsupported("SETTINGS / FORMAT clauses");
@@ -5902,13 +5937,38 @@ fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Res
     } else {
         ctx
     };
-    plan_query_body(
+    let mut qp = plan_query_body(
         engine,
         &query.body,
         query.order_by.as_ref(),
         query.limit_clause.as_ref(),
         ctx,
-    )
+    )?;
+    if !lock_specs.is_empty() {
+        attach_lock_specs(&mut qp, lock_specs)?;
+    }
+    Ok(qp)
+}
+
+/// Attach locking clauses to the innermost `SelectPlan` of a
+/// planned query (derived-table rewrites wrap the real select).
+/// Locking clauses on set operations are refused, as in
+/// PostgreSQL.
+fn attach_lock_specs(qp: &mut QueryPlan, specs: Vec<super::locks::LockSpec>) -> Result<()> {
+    match qp {
+        QueryPlan::Select(sel) => {
+            if let Some(source) = &mut sel.source {
+                if let SourcePlan::Derived { query, .. } = &mut **source {
+                    return attach_lock_specs(query, specs);
+                }
+            }
+            sel.locks = specs;
+            Ok(())
+        }
+        QueryPlan::Union(_) | QueryPlan::SetOp(_) => {
+            unsupported("locking clauses (FOR UPDATE/SHARE) with set operations")
+        }
+    }
 }
 
 fn plan_query_body(
@@ -6059,6 +6119,7 @@ fn plan_values_query(
             sample_by: None,
             latest_on: None,
             windows: Vec::new(),
+            locks: Vec::new(),
         };
         let qp = QueryPlan::Select(Box::new(select));
         folded = Some(match folded {
@@ -6806,6 +6867,7 @@ fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
         sample_by: None,
         latest_on: None,
         windows: Vec::new(),
+        locks: Vec::new(),
     };
     Ok(QueryPlan::Select(Box::new(outer)))
 }
@@ -6945,6 +7007,7 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
         sample_by: None,
         latest_on: None,
         windows: Vec::new(),
+        locks: Vec::new(),
     };
     Ok(QueryPlan::Select(Box::new(outer)))
 }
@@ -8971,6 +9034,7 @@ fn plan_select_inner(
         sample_by,
         latest_on,
         windows,
+        locks: Vec::new(),
     };
 
     // --- QUALIFY rewrite -------------------------------------------------------
@@ -9070,6 +9134,7 @@ fn plan_select_inner(
             sample_by: None,
             latest_on: None,
             windows: Vec::new(),
+            locks: Vec::new(),
         };
         return Ok(outer);
     }
@@ -14233,6 +14298,18 @@ impl<'a> ExprPlanner<'a> {
             "pg_backend_pid" => {
                 arity((0, 0))?;
                 SqlType::Long
+            }
+            "pg_notify" => {
+                arity((2, 2))?;
+                SqlType::Text
+            }
+            "pg_notification_queue_usage" => {
+                arity((0, 0))?;
+                SqlType::Float
+            }
+            "pg_listening_channels" => {
+                arity((0, 0))?;
+                SqlType::Text
             }
             "pg_cancel_backend" | "pg_terminate_backend" => {
                 arity((1, 1))?;

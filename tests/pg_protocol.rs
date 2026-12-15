@@ -1041,9 +1041,11 @@ async fn session_selects_and_unsupported_statements() {
     let rows = client.query("SELECT 1", &[]).await.expect("select 1");
     assert_eq!(rows[0].get::<_, i64>(0), 1);
 
-    for sql in ["LISTEN chan", "NOTIFY chan, 'x'"] {
-        let err = client.simple_query(sql).await.expect_err(sql);
-        assert_eq!(db_code(&err).as_deref(), Some("0A000"), "{sql}: {err}");
+    for sql in ["LISTEN chan", "NOTIFY chan, 'x'", "UNLISTEN chan"] {
+        client
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql} must succeed: {e}"));
     }
     // DEALLOCATE is accepted (no-op tag).
     client

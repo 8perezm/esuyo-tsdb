@@ -873,7 +873,34 @@ pub fn execute_plan<'a>(
             return Err(state.read_only_error());
         }
     }
-    match plan {
+    // Row-lock writer side (`SELECT ... FOR UPDATE/SHARE/...`,
+    // see `super::locks`): UPDATE/DELETE take a table-granularity
+    // Update lock on their target, held to the end of the
+    // explicit block when inside one, else to the end of the
+    // statement. It blocks (bounded by the statement token)
+    // against a conflicting FOR-lock holder instead of writing
+    // through — never a silent no-op.
+    let writer_table: Option<&str> = match plan {
+        LogicalPlan::Update { table, .. }
+        | LogicalPlan::Delete { table, .. }
+        | LogicalPlan::UpdateFrom { table, .. }
+        | LogicalPlan::DeleteUsing { table, .. } => Some(table.as_str()),
+        _ => None,
+    };
+    let writer_sid = super::sequences::current_session_id();
+    let writer_in_tx = writer_sid != 0 && engine.explicit_tx_is_active(writer_sid);
+    let mut writer_new = false;
+    if let Some(table) = writer_table {
+        if let super::locks::AcquireOutcome::Granted { preexisting } = engine.acquire_current_lock(
+            table,
+            super::locks::LockMode::Update,
+            super::locks::LockWait::Wait,
+            stats.cancel_token(),
+        )? {
+            writer_new = !preexisting;
+        }
+    }
+    let result = match plan {
         LogicalPlan::Create {
             name,
             schema,
@@ -1151,7 +1178,15 @@ pub fn execute_plan<'a>(
         LogicalPlan::Select(_) => Err(Error::Unsupported(
             "SELECT is dispatched by the engine entry point".into(),
         )),
+    };
+    if writer_new && !writer_in_tx {
+        if let Some(table) = writer_table {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), table);
+        }
     }
+    result
 }
 
 /// Whether this engine logs writes to a WAL (repl configured + WAL open).
@@ -42275,6 +42310,11 @@ impl SelectStreamScanner {
     pub fn supports(plan: &SelectPlan) -> bool {
         plan.source.is_none()
             && plan.table.is_some()
+            // Locking clauses (FOR UPDATE/SHARE/...) must go through
+            // the materialising path, which acquires row locks
+            // before reading (see `Engine::acquire_select_locks`);
+            // streaming would silently skip the lock.
+            && plan.locks.is_empty()
             && !plan.is_aggregate
             && plan.group_by.is_empty()
             && plan.having.is_none()

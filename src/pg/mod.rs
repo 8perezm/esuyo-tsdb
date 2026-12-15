@@ -57,7 +57,8 @@ use pgwire::error::{
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
 use pgwire::messages::response::{
-    GssEncResponse, NoticeResponse, ReadyForQuery, SslResponse, TransactionStatus,
+    GssEncResponse, NoticeResponse, NotificationResponse, ReadyForQuery, SslResponse,
+    TransactionStatus,
 };
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::startup::ParameterStatus;
@@ -1001,6 +1002,12 @@ impl Drop for SessionState {
         // were never landed, so nothing else is owed.
         if let Some(engine) = &self.engine {
             let _ = engine.explicit_tx_rollback(self.seq_session_id);
+            // Connection close cleanup: subscriptions, pending
+            // notifications and any held row locks die with the
+            // session (the rollback above already released locks
+            // and discarded staged notifications).
+            engine.notify_remove_session(self.seq_session_id);
+            engine.release_session_locks(self.seq_session_id);
         }
     }
 }
@@ -1033,6 +1040,17 @@ enum SessionCmd {
     RollbackToSavepoint(String),
     DiscardAll,
     Deallocate(Option<String>),
+    /// `LISTEN <channel>`
+    Listen(String),
+    /// `UNLISTEN [<channel>]` (`None` = `UNLISTEN *`)
+    Unlisten(Option<String>),
+    /// `NOTIFY <channel> [, '<payload>']`
+    Notify {
+        channel: String,
+        payload: String,
+    },
+    /// Malformed LISTEN/UNLISTEN/NOTIFY (syntax error, SQLSTATE 42601).
+    ListenBad(String),
     CopyIn(CopySpec),
     CopyOut(CopySpec),
     CopyBad(&'static str, String),
@@ -1123,6 +1141,138 @@ fn savepoint_name_token(s: &str) -> String {
     } else {
         let (name, _) = next_token(t);
         name.trim_end_matches(';').to_string()
+    }
+}
+
+/// Parse a `LISTEN`/`NOTIFY` channel identifier at the head of
+/// `rest`: a double-quoted identifier (case preserved, `""`
+/// unescaped) or an unquoted one (folded to lowercase, as
+/// PostgreSQL folds identifiers). Returns the channel and the
+/// unconsumed remainder.
+fn parse_channel_token(rest: &str) -> Option<(String, &str)> {
+    let t = rest.trim_start();
+    if let Some(quoted) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '"' {
+                if quoted[i + 1..].starts_with('"') {
+                    out.push('"');
+                    // skip the escaped quote on the next iteration
+                    let _ = chars.next();
+                } else {
+                    return Some((out, &quoted[(i + 1).min(quoted.len())..]));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    } else {
+        let mut end = 0usize;
+        for (i, ch) in t.char_indices() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+                end = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end == 0 {
+            return None;
+        }
+        Some((t[..end].to_ascii_lowercase(), &t[end..]))
+    }
+}
+
+fn parse_channel_ident(rest: &str) -> Option<String> {
+    let (ch, after) = parse_channel_token(rest)?;
+    let tail = after.trim().trim_end_matches(';').trim();
+    if tail.is_empty() && !ch.is_empty() {
+        Some(ch)
+    } else {
+        None
+    }
+}
+
+/// Parse a string literal at the head of `rest`: `'...'`
+/// (`''` escape), `E'...'` (backslash escapes) or a
+/// dollar-quoted `$tag$...$tag$` literal.
+fn parse_string_literal(rest: &str) -> Option<(String, &str)> {
+    let t = rest.trim_start();
+    if let Some(dollar) = t.strip_prefix('$') {
+        let close = dollar.find('$')?;
+        let tag = &dollar[..close];
+        if tag.len() > 63 || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let marker = format!("${tag}$");
+        let body_start = t.len() - dollar.len() + close + 1;
+        let body = &t[body_start..];
+        let end = body.find(&marker)?;
+        return Some((body[..end].to_string(), &body[end + marker.len()..]));
+    }
+    let (bytes, escape) = if let Some(e) = t.strip_prefix("E'").or_else(|| t.strip_prefix("e'")) {
+        (e.as_bytes(), true)
+    } else {
+        let q = t.strip_prefix('\'')?;
+        (q.as_bytes(), false)
+    };
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape && b == b'\\' && i + 1 < bytes.len() {
+            let n = bytes[i + 1] as char;
+            match n {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                other => out.push(other),
+            }
+            i += 2;
+        } else if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                out.push('\'');
+                i += 2;
+            } else {
+                let s = std::str::from_utf8(bytes).ok()?;
+                return Some((out, &s[(i + 1).min(s.len())..]));
+            }
+        } else {
+            // Copy one UTF-8 scalar (input is &str, so decode by char).
+            let s = &t[t.len() - bytes.len()..];
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    None
+}
+
+/// Parse `NOTIFY <channel> [, '<payload>']`.
+fn parse_notify(rest: &str) -> Option<(String, String)> {
+    let (channel, after) = parse_channel_token(rest)?;
+    if channel.is_empty() {
+        return None;
+    }
+    let t = after.trim_start();
+    if let Some(payload_part) = t.strip_prefix(',') {
+        let (payload, tail) = parse_string_literal(payload_part)?;
+        let tail = tail.trim().trim_end_matches(';').trim();
+        if tail.is_empty() {
+            Some((channel, payload))
+        } else {
+            None
+        }
+    } else {
+        let tail = t.trim_end_matches(';').trim();
+        if tail.is_empty() {
+            Some((channel, String::new()))
+        } else {
+            None
+        }
     }
 }
 
@@ -1318,7 +1468,25 @@ fn classify(sql: &str) -> SessionCmd {
                 SessionCmd::Deallocate(Some(name.trim_matches('"').to_string()))
             }
         }
-        "LISTEN" | "UNLISTEN" | "NOTIFY" => SessionCmd::Unsupported(word),
+        "LISTEN" => match parse_channel_ident(rest) {
+            Some(ch) => SessionCmd::Listen(ch),
+            None => SessionCmd::ListenBad("syntax error in LISTEN".to_string()),
+        },
+        "UNLISTEN" => {
+            let t = rest.trim().trim_end_matches(';').trim();
+            if t.is_empty() || t == "*" {
+                SessionCmd::Unlisten(None)
+            } else {
+                match parse_channel_ident(rest) {
+                    Some(ch) => SessionCmd::Unlisten(Some(ch)),
+                    None => SessionCmd::ListenBad("syntax error in UNLISTEN".to_string()),
+                }
+            }
+        }
+        "NOTIFY" => match parse_notify(rest) {
+            Some((channel, payload)) => SessionCmd::Notify { channel, payload },
+            None => SessionCmd::ListenBad("syntax error in NOTIFY".to_string()),
+        },
         "COPY" => match copy::parse_copy_spec(s) {
             Ok(spec) => match spec.direction {
                 CopyDirection::In => SessionCmd::CopyIn(spec),
@@ -1529,6 +1697,9 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::LogGap(_) => "55000",
         EngineError::ResultTooLarge(_) => "53200",
         EngineError::InvalidSavepoint(_) => "3B001",
+        EngineError::PayloadTooLong => "54000",
+        EngineError::LockNotAvailable(_) => "55P03",
+        EngineError::DeadlockDetected(_) => "40P01",
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
@@ -2947,6 +3118,10 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::ReleaseSavepoint(_)
             | SessionCmd::RollbackToSavepoint(_)
             | SessionCmd::DiscardAll
+            | SessionCmd::Listen(_)
+            | SessionCmd::Unlisten(_)
+            | SessionCmd::Notify { .. }
+            | SessionCmd::ListenBad(_)
             | SessionCmd::CopyIn(_)
             | SessionCmd::CopyOut(_)
             | SessionCmd::Deallocate(_) => Ok(Vec::new()),
@@ -3997,9 +4172,12 @@ where
         SessionCmd::Rollback | SessionCmd::RollbackToSavepoint(_) => {
             Some(crate::ops::StatementKind::Rollback)
         }
-        SessionCmd::DiscardAll | SessionCmd::Deallocate(_) => {
-            Some(crate::ops::StatementKind::Other)
-        }
+        SessionCmd::DiscardAll
+        | SessionCmd::Deallocate(_)
+        | SessionCmd::Listen(_)
+        | SessionCmd::Unlisten(_)
+        | SessionCmd::Notify { .. }
+        | SessionCmd::ListenBad(_) => Some(crate::ops::StatementKind::Other),
         SessionCmd::CopyBad(..) | SessionCmd::Unsupported(_) => {
             Some(crate::ops::StatementKind::Other)
         }
@@ -4257,7 +4435,15 @@ where
             );
         }
         SessionCmd::Begin => {
-            if tx_status == TransactionStatus::Transaction {
+            // Engine-side check too: in a multi-statement simple
+            // Query the wire status lags one batch behind (see the
+            // COMMIT arm), so a second BEGIN in the same batch must
+            // still warn instead of re-opening the block.
+            if tx_status == TransactionStatus::Transaction
+                || inner
+                    .engine
+                    .explicit_tx_is_active(lock_session(&session).seq_session_id)
+            {
                 send_notice(
                     client,
                     "25001",
@@ -4279,7 +4465,12 @@ where
         }
         SessionCmd::Commit => {
             let sid = lock_session(&session).seq_session_id;
-            if tx_status == TransactionStatus::Idle {
+            // In a multi-statement simple Query the wire status is
+            // still Idle when COMMIT is reached (pgwire applies the
+            // BEGIN's status change only when the collected
+            // responses are sent), so an engine-side open block for
+            // this session also counts as in-transaction here.
+            if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid) {
                 send_notice(client, "25001", "there is no transaction in progress").await;
                 lock_session(&session).wrote_in_tx = false;
                 end_tx_params(&session, false);
@@ -4353,11 +4544,12 @@ where
             // statements that ran immediately inside the block stay
             // applied and are listed in a WARNING.
             let sid = lock_session(&session).seq_session_id;
+            let was_active = inner.engine.explicit_tx_is_active(sid);
             let effects = inner.engine.explicit_tx_rollback(sid);
             lock_session(&session).wrote_in_tx = false;
             // Transactional SET: revert params to the BEGIN snapshot.
             end_tx_params(&session, true);
-            if tx_status == TransactionStatus::Idle {
+            if tx_status == TransactionStatus::Idle && !was_active {
                 send_notice(client, "25001", "there is no transaction in progress").await;
             } else if !effects.is_empty() {
                 send_notice(
@@ -4378,13 +4570,13 @@ where
         // the snapshot, RELEASE forgets it. Unknown names are
         // SQLSTATE 3B001, as in PostgreSQL.
         SessionCmd::Savepoint(name) => {
-            if tx_status == TransactionStatus::Idle {
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid) {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            let sid = lock_session(&session).seq_session_id;
             return match inner.engine.explicit_tx_savepoint(sid, &name) {
                 Ok(()) => {
                     let mut guard = lock_session(&session);
@@ -4399,13 +4591,13 @@ where
             };
         }
         SessionCmd::ReleaseSavepoint(name) => {
-            if tx_status == TransactionStatus::Idle {
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid) {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "RELEASE SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
-            let sid = lock_session(&session).seq_session_id;
             return match inner.engine.explicit_tx_release_savepoint(sid, &name) {
                 Ok(()) => {
                     let mut guard = lock_session(&session);
@@ -4422,14 +4614,14 @@ where
             };
         }
         SessionCmd::RollbackToSavepoint(name) => {
-            if tx_status == TransactionStatus::Idle {
+            let sid = lock_session(&session).seq_session_id;
+            if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid) {
                 return Response::Error(Box::new(err_info(
                     "25P01",
                     "ROLLBACK TO SAVEPOINT can only be used in transaction blocks".to_string(),
                 )));
             }
             let was_error = tx_status == TransactionStatus::Error;
-            let sid = lock_session(&session).seq_session_id;
             return match inner.engine.explicit_tx_rollback_to_savepoint(sid, &name) {
                 Ok(()) => {
                     // Transactional SETs after the savepoint revert too.
@@ -4482,6 +4674,9 @@ where
                 guard.savepoint_params.clear();
                 guard.wrote_in_tx = false;
             }
+            // DISCARD ALL also drops LISTEN subscriptions (and
+            // pending notifications), as in PostgreSQL.
+            inner.engine.notify_unlisten(sid, None);
             if let Some(mem) = client
                 .portal_store()
                 .as_any()
@@ -4490,6 +4685,37 @@ where
                 mem.clear_portals();
             }
             return Response::Execution(Tag::new("DISCARD ALL"));
+        }
+        SessionCmd::Listen(channel) => {
+            let sid = lock_session(&session).seq_session_id;
+            inner.engine.notify_listen(sid, &channel);
+            return Response::Execution(Tag::new("LISTEN"));
+        }
+        SessionCmd::Unlisten(channel) => {
+            let sid = lock_session(&session).seq_session_id;
+            inner.engine.notify_unlisten(sid, channel.as_deref());
+            return Response::Execution(Tag::new("UNLISTEN"));
+        }
+        SessionCmd::Notify { channel, payload } => {
+            if payload.len() > crate::sql::notify::MAX_PAYLOAD_BYTES {
+                return Response::Error(Box::new(err_info(
+                    "54000",
+                    "payload string too long".to_string(),
+                )));
+            }
+            let sid = lock_session(&session).seq_session_id;
+            return match inner.engine.publish_notification_for(
+                sid,
+                client.pid_and_secret_key().0,
+                &channel,
+                &payload,
+            ) {
+                Ok(()) => Response::Execution(Tag::new("NOTIFY")),
+                Err(e) => Response::Error(Box::new(map_engine_error(&e))),
+            };
+        }
+        SessionCmd::ListenBad(msg) => {
+            return Response::Error(Box::new(err_info("42601", msg)));
         }
         SessionCmd::Deallocate(name) => {
             if let Some(mem) = client
@@ -7260,6 +7486,37 @@ impl AsyncWrite for LimitedFrameStream {
     }
 }
 
+/// Send every pending `LISTEN` notification for this connection's
+/// session as `NotificationResponse` (`'A'`) messages. Called only
+/// at points where no other backend output is outstanding: after
+/// a simple Query or extended Sync completes, and while the
+/// client is idle between frontend messages. Returns false when
+/// the socket write fails (the connection is then closed).
+async fn pump_pending_notifications(
+    socket: &mut Framed<LimitedFrameStream, PgWireMessageServerCodec<PgStatement>>,
+    inner: &ServerInner,
+) -> bool {
+    let session = {
+        let client = &socket.codec().client_info;
+        client
+            .session_extensions()
+            .get::<std::sync::Mutex<SessionState>>()
+    };
+    let Some(session) = session else {
+        return true; // no session state yet: nothing can be pending
+    };
+    let sid = lock_session(&session).seq_session_id;
+    for n in inner.engine.notify_drain(sid) {
+        let msg = PgWireBackendMessage::NotificationResponse(NotificationResponse::new(
+            n.pid, n.channel, n.payload,
+        ));
+        if socket.send(msg).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
     let _ = tcp.set_nodelay(true);
     let peer_addr = match tcp.peer_addr() {
@@ -7329,6 +7586,10 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         inner: inner.clone(),
     });
     let cancel_handler = Arc::new(DefaultCancelHandler::new(inner.manager.clone()));
+    // True when the last frontend message ended at a sync point
+    // (simple Query or extended Sync): only then may pending
+    // LISTEN notifications be inserted between messages.
+    let mut notify_pump_ok = false;
     loop {
         let awaiting_startup = matches!(
             socket.codec().client_info.state,
@@ -7344,19 +7605,34 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
             socket.get_mut().scanner.authenticated();
         }
         let idle = inner.config.idle_timeout_secs;
-        let next = socket.next();
         let msg = if awaiting_startup {
-            match tokio::time::timeout(STARTUP_TIMEOUT, next).await {
-                Ok(m) => m,
-                Err(_) => break,
-            }
-        } else if idle > 0 {
-            match tokio::time::timeout(Duration::from_secs(idle), next).await {
+            match tokio::time::timeout(STARTUP_TIMEOUT, socket.next()).await {
                 Ok(m) => m,
                 Err(_) => break,
             }
         } else {
-            next.await
+            // Post-authentication wait with a 10ms tick: while
+            // the client waits for its next command (nothing
+            // outstanding), drain pending LISTEN notifications
+            // onto the wire — the asynchronous delivery point.
+            // Delivery is suppressed mid-extended-cycle (only
+            // after a simple Query or a Sync, see `notify_pump_ok`).
+            let idle_deadline =
+                (idle > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(idle));
+            loop {
+                match tokio::time::timeout(Duration::from_millis(10), socket.next()).await {
+                    Ok(m) => break m,
+                    Err(_) => {
+                        if idle_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                            break None;
+                        }
+                        if notify_pump_ok && !pump_pending_notifications(&mut socket, &inner).await
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
         };
         let msg = match msg {
             Some(Ok(m)) => m,
@@ -7403,6 +7679,10 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
             pgwire::api::PgWireConnectionState::CopyInProgress(b) => b,
             _ => msg.is_extended_query(),
         };
+        let at_sync_point = matches!(
+            msg,
+            PgWireFrontendMessage::Query(_) | PgWireFrontendMessage::Sync(_)
+        );
         let result = process_message(
             msg,
             &mut socket,
@@ -7421,6 +7701,10 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
             if fatal {
                 break;
             }
+        }
+        notify_pump_ok = at_sync_point;
+        if at_sync_point && !pump_pending_notifications(&mut socket, &inner).await {
+            break;
         }
         if is_cancel {
             break;
@@ -7718,7 +8002,20 @@ mod tests {
                 "read committed".to_string()
             )])
         );
-        assert!(matches!(classify("LISTEN x"), SessionCmd::Unsupported(_)));
+        assert_eq!(classify("LISTEN x"), SessionCmd::Listen("x".to_string()));
+        assert_eq!(
+            classify("LISTEN \"MyChan\""),
+            SessionCmd::Listen("MyChan".to_string())
+        );
+        assert_eq!(classify("UNLISTEN *"), SessionCmd::Unlisten(None));
+        assert_eq!(
+            classify("NOTIFY chan, 'pay''load'"),
+            SessionCmd::Notify {
+                channel: "chan".to_string(),
+                payload: "pay'load".to_string()
+            }
+        );
+        assert!(matches!(classify("NOTIFY"), SessionCmd::ListenBad(_)));
         assert!(matches!(
             classify("COPY t TO STDOUT WITH (SUBSCRIBE)"),
             SessionCmd::CopyOut(_)

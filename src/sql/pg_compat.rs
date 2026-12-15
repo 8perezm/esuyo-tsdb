@@ -1557,6 +1557,276 @@ fn generate_series_values(expr: &sast::Expr) -> Option<sast::Query> {
     generate_series_values_from_nums(&nums)
 }
 
+/// Widen the PostgreSQL-only locking-clause strengths sqlparser
+/// cannot represent (`FOR NO KEY UPDATE`, `FOR KEY SHARE`) to
+/// the `FOR UPDATE` / `FOR SHARE` spellings it parses. The
+/// strength distinction collapses (documented in USER-GUIDE):
+/// `NO KEY UPDATE` locks as `UPDATE` and `KEY SHARE` as `SHARE`
+/// — strictly stronger, never weaker, so a lock that PostgreSQL
+/// would grant may block here, but never the reverse. Word
+/// sequences inside strings, quoted identifiers, comments and
+/// dollar-quoted literals are left untouched.
+pub(crate) fn rewrite_lock_clause_strengths(sql: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("no key") && !lower.contains("key share") {
+        return sql.to_string();
+    }
+    #[derive(PartialEq)]
+    enum St {
+        Normal,
+        Single,
+        Double,
+        LineComment,
+        BlockComment(usize),
+        Dollar(Vec<u8>),
+    }
+    fn dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut i = start + 1;
+        if bytes.get(i) == Some(&b'$') {
+            return Some(2);
+        }
+        if !matches!(bytes.get(i), Some(b) if b.is_ascii_alphabetic() || *b == b'_') {
+            return None;
+        }
+        while let Some(b) = bytes.get(i) {
+            if b.is_ascii_alphanumeric() || *b == b'_' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if bytes.get(i) == Some(&b'$') {
+            Some(i + 1 - start)
+        } else {
+            None
+        }
+    }
+    let bytes = sql.as_bytes();
+    let mut words: Vec<(usize, usize, String)> = Vec::new();
+    let mut state = St::Normal;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match &state {
+            St::Normal => {
+                let b = bytes[i];
+                if b == b'\'' {
+                    state = St::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    state = St::Double;
+                    i += 1;
+                } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    state = St::LineComment;
+                    i += 2;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(1);
+                    i += 2;
+                } else if b == b'$' {
+                    match dollar_tag(bytes, i) {
+                        Some(tag_len) => {
+                            state = St::Dollar(bytes[i..i + tag_len].to_vec());
+                            i += tag_len;
+                        }
+                        None => i += 1,
+                    }
+                } else if b.is_ascii_alphabetic() || b == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    words.push((start, i, sql[start..i].to_ascii_lowercase()));
+                } else {
+                    i += 1;
+                }
+            }
+            St::Single => {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        state = St::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            St::Double => {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                    } else {
+                        state = St::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            St::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = St::Normal;
+                }
+                i += 1;
+            }
+            St::BlockComment(depth) => {
+                let d = *depth;
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(d + 1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state = if d <= 1 {
+                        St::Normal
+                    } else {
+                        St::BlockComment(d - 1)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            St::Dollar(tag) => {
+                if bytes[i..].starts_with(tag.as_slice()) {
+                    i += tag.len();
+                    state = St::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    // Replace non-overlapping FOR-led sequences.
+    let mut replacements: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut w = 0usize;
+    while w < words.len() {
+        if words[w].2 == "for"
+            && w + 3 < words.len()
+            && words[w + 1].2 == "no"
+            && words[w + 2].2 == "key"
+            && words[w + 3].2 == "update"
+        {
+            replacements.push((words[w].0, words[w + 3].1, "FOR UPDATE"));
+            w += 4;
+        } else if words[w].2 == "for"
+            && w + 2 < words.len()
+            && words[w + 1].2 == "key"
+            && words[w + 2].2 == "share"
+        {
+            replacements.push((words[w].0, words[w + 2].1, "FOR SHARE"));
+            w += 3;
+        } else {
+            w += 1;
+        }
+    }
+    if replacements.is_empty() {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut cursor = 0usize;
+    for (start, end, text) in replacements {
+        out.push_str(&sql[cursor..start]);
+        out.push_str(text);
+        cursor = end;
+    }
+    out.push_str(&sql[cursor..]);
+    out
+}
+
+/// Rewrite `FROM pg_listening_channels()` table factors to a
+/// derived table over the calling session's current channels
+/// (the function is session state, so the rows must be baked at
+/// parse time for this statement, like `generate_series`).
+pub(crate) fn rewrite_listening_channels(engine: &crate::Engine, stmt: &mut sast::Statement) {
+    let channels = engine.notify_listening_current();
+    let mut sql = String::new();
+    if channels.is_empty() {
+        sql.push_str("SELECT NULL AS pg_listening_channels WHERE false");
+    } else {
+        for (i, ch) in channels.iter().enumerate() {
+            let esc = ch.replace('\'', "''");
+            if i == 0 {
+                sql.push_str(&format!("SELECT '{esc}' AS pg_listening_channels"));
+            } else {
+                sql.push_str(&format!(" UNION ALL SELECT '{esc}'"));
+            }
+        }
+    }
+    let Some(values_q) = parse_query_sql(&sql) else {
+        return;
+    };
+    fn walk_tf(tf: &mut sast::TableFactor, template: &sast::Query) {
+        let hit = match tf {
+            sast::TableFactor::TableFunction {
+                expr: sast::Expr::Function(f),
+                ..
+            } => func_last_name(f) == "pg_listening_channels",
+            sast::TableFactor::Function { name, .. } => {
+                object_name_last_lower(name) == "pg_listening_channels"
+            }
+            // sqlparser 0.64 parses `FROM pg_listening_channels()`
+            // as a Table factor with args (see tf_walk_tf), not
+            // TableFunction — match that shape too.
+            sast::TableFactor::Table { name, args, .. } => {
+                args.is_some() && object_name_last_lower(name) == "pg_listening_channels"
+            }
+            _ => false,
+        };
+        if hit {
+            let alias = match tf {
+                sast::TableFactor::TableFunction { alias, .. } => alias.take(),
+                sast::TableFactor::Function { alias, .. } => alias.take(),
+                sast::TableFactor::Table { alias, .. } => alias.take(),
+                _ => None,
+            };
+            *tf = sast::TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(template.clone()),
+                alias,
+                sample: None,
+            };
+        }
+    }
+    fn walk_twj(tfj: &mut sast::TableWithJoins, template: &sast::Query) {
+        walk_tf(&mut tfj.relation, template);
+        for j in &mut tfj.joins {
+            walk_tf(&mut j.relation, template);
+        }
+    }
+    fn walk_set(body: &mut sast::SetExpr, template: &sast::Query) {
+        match body {
+            sast::SetExpr::Select(sel) => {
+                for tfj in sel.from.iter_mut() {
+                    walk_twj(tfj, template);
+                }
+            }
+            sast::SetExpr::Query(q) => walk_query(q, template),
+            sast::SetExpr::SetOperation { left, right, .. } => {
+                walk_set(left, template);
+                walk_set(right, template);
+            }
+            _ => {}
+        }
+    }
+    fn walk_query(q: &mut sast::Query, template: &sast::Query) {
+        if let Some(with) = &mut q.with {
+            for cte in with.cte_tables.iter_mut() {
+                walk_query(&mut cte.query, template);
+            }
+        }
+        walk_set(&mut q.body, template);
+    }
+    match stmt {
+        sast::Statement::Query(q) => walk_query(q, &values_q),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = &mut ins.source {
+                walk_query(src, &values_q);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn rewrite_generate_series(stmt: &mut sast::Statement) {
     match stmt {
         sast::Statement::Query(q) => tf_walk_query(q),
@@ -6559,11 +6829,43 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         Vec::new(),
     ));
 
-    // --- pg_locks: no user-visible lock manager ---
+    // --- pg_locks: live table-granularity row locks ---
+    // One row per held lock (granted) plus one per blocked waiter
+    // (not granted). `relation`/`objid` carry the table's catalog
+    // oid (0 for tables without one); tuple/page are NULL because
+    // locks are table-granular in this engine (see sql::locks).
+    let lock_rows: Vec<Vec<Value>> = engine
+        .lock_rows()
+        .into_iter()
+        .map(|r| {
+            let oid = users
+                .iter()
+                .find(|u| u.name.eq_ignore_ascii_case(&r.table))
+                .map_or(0, |u| u.oid);
+            vec![
+                txt("tuple"),
+                lng(0),
+                lng(oid),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                lng(0),
+                lng(oid),
+                lng(0),
+                nul(),
+                lng(r.pid as i64),
+                txt(r.mode.pg_name()),
+                Value::Bool(r.granted),
+                Value::Bool(false),
+                nul(),
+            ]
+        })
+        .collect();
     defs.push((
         "pg_locks".into(),
         compat_view_schema("pg_locks").expect("schema"),
-        Vec::new(),
+        lock_rows,
     ));
 
     // --- pg_stat_user_tables ---
