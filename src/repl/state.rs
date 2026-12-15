@@ -1141,6 +1141,12 @@ impl ReplState {
         self.pipeline_submit_lock.try_lock_for(timeout)
     }
 
+    /// Take an in-flight pipeline slot that reserves no rows, so barriers
+    /// drain a record that appends nothing. Caller must hold the submit lock.
+    pub(crate) fn pipeline_reserve_slot(&self) {
+        self.lock_inner().pipeline_in_flight += 1;
+    }
+
     /// Reserve positional `start_row`s for one pipelined statement.
     /// `specs` are `(table, date, rows)`; `seed` supplies a missing
     /// key's initial counter from the partition's physical row
@@ -1624,12 +1630,18 @@ mod tests {
         let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
         let date = Date::parse("2026.12.11").expect("date");
         state.pipeline_seed_entry("m", date, 59);
-        let starts = state.pipeline_reserve(&[("m".to_string(), date, 1, 62)]);
+        let starts = state
+            .pipeline_reserve(&[("m".to_string(), date, 1)], &|_, _| Ok(62))
+            .expect("reserve");
         assert_eq!(starts, vec![59], "seeded post-shrink counter must win");
-        let starts = state.pipeline_reserve(&[("m".to_string(), date, 1, 62)]);
+        let starts = state
+            .pipeline_reserve(&[("m".to_string(), date, 1)], &|_, _| Ok(62))
+            .expect("reserve");
         assert_eq!(starts, vec![60]);
         // Keys the marker did not seed still take the caller's seed.
-        let other = state.pipeline_reserve(&[("other".to_string(), date, 2, 7)]);
+        let other = state
+            .pipeline_reserve(&[("other".to_string(), date, 2)], &|_, _| Ok(7))
+            .expect("reserve");
         assert_eq!(other, vec![7]);
         // Drain to idle: counters clear, next reserve reseeds.
         state.pipeline_complete();
@@ -1637,7 +1649,9 @@ mod tests {
         state.pipeline_complete();
         let _submit = state.pipeline_submit_lock();
         state.pipeline_clear_if_idle();
-        let starts = state.pipeline_reserve(&[("m".to_string(), date, 1, 59)]);
+        let starts = state
+            .pipeline_reserve(&[("m".to_string(), date, 1)], &|_, _| Ok(59))
+            .expect("reserve");
         assert_eq!(
             starts,
             vec![59],

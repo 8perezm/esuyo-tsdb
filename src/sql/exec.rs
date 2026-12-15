@@ -4221,7 +4221,7 @@ fn ship_delete_records_manual(
         let _submit = lock_pipeline_submit_cancellable(&state, cancel)?;
         // Reserve an in-flight slot (empty specs) so barriers drain us
         // and the finish turn-wait sees the usual pipeline accounting.
-        state.pipeline_reserve(&[]);
+        state.pipeline_reserve_slot();
         let prev_last = wal.last_seq();
         match wal.append_no_wait(kind, state.term()) {
             Ok(record) => {
@@ -4281,7 +4281,7 @@ fn ship_delete_record_manual(engine: &crate::Engine, kind: crate::repl::RecordKi
         .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
     let record = {
         let _submit = state.pipeline_submit_lock();
-        state.pipeline_reserve(&[]);
+        state.pipeline_reserve_slot();
         let prev_last = wal.last_seq();
         match wal.append_no_wait(kind, state.term()) {
             Ok(record) => {
@@ -4473,7 +4473,7 @@ where
         })();
         match precheck {
             Ok(()) => {
-                state.pipeline_reserve(&[]);
+                state.pipeline_reserve_slot();
                 let prev_last = wal.last_seq();
                 match wal.append_no_wait(marker, state.term()) {
                     Ok(record) => {
