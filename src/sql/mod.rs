@@ -43,18 +43,54 @@ pub(crate) mod tx;
 pub mod value;
 
 pub use cancel::CancelToken;
+
+// ---------------------------------------------------------------------------
+// Internal-scan Raft read-gate bypass
+// ---------------------------------------------------------------------------
+//
+// PRIMARY KEY index rebuilds scan local applied state from inside
+// Raft state-machine apply (post-publish). Routing that scan
+// through the linearizable-leader-read gate would deadlock: the
+// gate's ReadIndex confirmation waits for the SM to apply up to
+// the read index, but the SM is blocked in the scan. Internal
+// rebuild scans therefore run with the gate skipped (thread-local
+// counter); linearizability is irrelevant — the scan reads this
+// node's applied tree by design. Client SELECTs always take the
+// gate.
+
+thread_local! {
+    static RAFT_READ_GATE_SKIP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the Raft leader-read gate skipped for SELECTs
+/// executed on this thread (see module comment above).
+pub(crate) fn with_raft_read_gate_skipped<R>(f: impl FnOnce() -> R) -> R {
+    RAFT_READ_GATE_SKIP.with(|c| c.set(c.get() + 1));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    RAFT_READ_GATE_SKIP.with(|c| c.set(c.get().saturating_sub(1)));
+    match out {
+        Ok(v) => v,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+pub(crate) fn raft_read_gate_skip_active() -> bool {
+    RAFT_READ_GATE_SKIP.with(|c| c.get() > 0)
+}
 #[cfg(any(test, feature = "fault-inject"))]
 pub use catalog::{arm_snapshot_pause_for, release_snapshot_pause, snapshot_pause_reached};
 pub use catalog::{SymSnapshot, TableHandle};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use exec::{
-    arm_delete_pause_for, arm_update_pause_for, delete_fault_checkpoint_disarm,
-    delete_pause_reached, release_delete_pause, release_update_pause, set_delete_fault,
-    set_update_fault, update_fault_checkpoint_disarm, update_pause_reached,
+    arm_delete_pause_for, arm_update_pause_for, batch_fault_checkpoint_disarm,
+    delete_fault_checkpoint_disarm, delete_pause_reached, release_delete_pause,
+    release_update_pause, set_batch_fault, set_delete_fault, set_update_fault,
+    update_fault_checkpoint_disarm, update_pause_reached,
 };
 pub use exec::{
-    DELETE_FAULT_AFTER_FLIPS, DELETE_FAULT_AFTER_JOURNAL, DELETE_FAULT_AFTER_LOG,
-    DELETE_FAULT_AFTER_PUBLISH, DELETE_FAULT_AFTER_STAGING, DELETE_FAULT_BEFORE_APPLY_PUBLISH,
+    BATCH_FAULT_AFTER_LOG, BATCH_FAULT_BEFORE_LOG, DELETE_FAULT_AFTER_FLIPS,
+    DELETE_FAULT_AFTER_JOURNAL, DELETE_FAULT_AFTER_LOG, DELETE_FAULT_AFTER_PUBLISH,
+    DELETE_FAULT_AFTER_STAGING, DELETE_FAULT_BEFORE_APPLY_PUBLISH,
     DELETE_FAULT_BEFORE_JOURNAL_FSYNC, DELETE_FAULT_BEFORE_LOG, DELETE_FAULT_BETWEEN_FLIPS,
     UPDATE_FAULT_AFTER_FLIPS, UPDATE_FAULT_AFTER_JOURNAL, UPDATE_FAULT_AFTER_LOG,
     UPDATE_FAULT_AFTER_PUBLISH, UPDATE_FAULT_AFTER_STAGING, UPDATE_FAULT_BEFORE_APPLY_PUBLISH,
@@ -367,8 +403,9 @@ impl Engine {
                 }
                 None => Vec::new(),
             };
+            let staging_orphan = keyed::is_ctas_staging(&name);
             let handle = self.make_table_handle_cluster_versioned_pk(
-                name,
+                name.clone(),
                 schema,
                 cluster_by,
                 primary_key,
@@ -376,7 +413,30 @@ impl Engine {
                 version,
                 true,
             )?;
-            self.register_table(handle);
+            if staging_orphan {
+                // CREATE TABLE AS crash orphan (see
+                // `keyed::CTAS_STAGING_PREFIX`): the rename publish
+                // never happened, so the statement never committed.
+                // Remove the staging table wholesale and do not
+                // register it — the final name simply never appears.
+                eprintln!("warning: removing orphaned CREATE TABLE AS staging table {name:?}");
+                if let Some(root) = self.backend().root() {
+                    let _ = handle.remove_disk_partitions(root);
+                    let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
+                    let _ = std::fs::remove_file(root.join(format!("{name}.primarykey")));
+                    let _ = std::fs::remove_file(root.join(format!("{name}.primarykey.tmp")));
+                    crate::partition::sync_dir_best_effort(root);
+                }
+                continue;
+            }
+            self.register_table(Arc::clone(&handle));
+            // Rebuild the in-memory PRIMARY KEY index from the live
+            // rows (the index is memory-only state; WAL replay after
+            // discovery then maintains it incrementally). Also covers
+            // snapshot-swap reopen, which reuses this discovery.
+            if handle.is_keyed() {
+                keyed::rebuild_pk_index(self, &handle);
+            }
         }
         Ok(())
     }
@@ -1295,12 +1355,14 @@ impl Engine {
             plan::LogicalPlan::Select(select) => {
                 stats.check_cancel()?;
                 #[cfg(feature = "server")]
-                if let Some(rt) = self.raft_runtime() {
-                    // Raft mode leader reads must be linearizable: a
-                    // deposed leader that does not know it was deposed
-                    // must not serve stale data (ReadIndex / lease per
-                    // --raft-read-mode; `none` skips the check).
-                    rt.ensure_leader_read_blocking()?;
+                if !raft_read_gate_skip_active() {
+                    if let Some(rt) = self.raft_runtime() {
+                        // Raft mode leader reads must be linearizable: a
+                        // deposed leader that does not know it was deposed
+                        // must not serve stale data (ReadIndex / lease per
+                        // --raft-read-mode; `none` skips the check).
+                        rt.ensure_leader_read_blocking()?;
+                    }
                 }
                 let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
                 // Contract backstop for every SELECT family: never

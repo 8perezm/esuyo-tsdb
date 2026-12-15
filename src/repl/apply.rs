@@ -542,6 +542,64 @@ impl crate::Engine {
         for (handle, targets) in &groups {
             handle.publish_visible_batch_at(targets, record.seq);
         }
+        // PRIMARY KEY index maintenance for row-removing / row-
+        // rewriting commits: after this record's deferred publish,
+        // the live-key index is rebuilt from the now-visible rows
+        // (DELETE commits, chunked delete markers, COPY/TX commits,
+        // and UPDATE commits that patch a key column — impossible
+        // via SQL, rebuilt defensively). Appends maintain the index
+        // incrementally in `apply_append`; plain UPDATEs never touch
+        // key columns. Rebuild scans via the SELECT executor, so it
+        // must run post-publish to see this record's effects.
+        if !stale_replay && !ghost_record {
+            fn pk_rebuild_tables(
+                kind: &RecordKind,
+                out: &mut Vec<String>,
+                updates: &mut Vec<(String, Vec<String>)>,
+            ) {
+                match kind {
+                    RecordKind::DeleteCommit { table, .. }
+                    | RecordKind::DeleteCommitMarker { table, .. }
+                    | RecordKind::TxCommit { table, .. } => out.push(table.clone()),
+                    RecordKind::UpdateCommit {
+                        table, partitions, ..
+                    } => updates.push((
+                        table.clone(),
+                        partitions
+                            .iter()
+                            .flat_map(|p| p.patches.iter().map(|patch| patch.column.clone()))
+                            .collect(),
+                    )),
+                    RecordKind::Batch { entries } => {
+                        for e in entries {
+                            pk_rebuild_tables(e, out, updates);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rebuild_names: Vec<String> = Vec::new();
+            let mut update_checks: Vec<(String, Vec<String>)> = Vec::new();
+            pk_rebuild_tables(&record.kind, &mut rebuild_names, &mut update_checks);
+            for (table, patched_cols) in &update_checks {
+                if let Ok(handle) = self.lookup_table(table) {
+                    if handle.is_keyed()
+                        && patched_cols
+                            .iter()
+                            .any(|c| handle.primary_key().iter().any(|pk| pk == c))
+                    {
+                        rebuild_names.push(table.clone());
+                    }
+                }
+            }
+            rebuild_names.sort();
+            rebuild_names.dedup();
+            for name in &rebuild_names {
+                if let Ok(handle) = self.lookup_table(name) {
+                    crate::sql::keyed::rebuild_pk_index(self, &handle);
+                }
+            }
+        }
         // Subscription cursor horizon for non-data records: a LIVE
         // subscriber starts at the handle's publish_seq, so schema/meta
         // records must advance it to their own seq — otherwise a
@@ -2178,6 +2236,21 @@ impl crate::Engine {
             // current physical count — monotonic publish makes this
             // a no-op when already visible, and heals a watermark
             // left behind by a crash between append and publish.
+            // A keyed table's index still learns these keys
+            // (idempotent re-insert; covers replay after a crash
+            // that lost the in-memory index increment).
+            if handle.is_keyed() {
+                let rows = crate::sql::keyed::column_data_rows(
+                    handle.schema(),
+                    columns,
+                    &self.symbol_snapshot(),
+                )?;
+                let keys: Vec<Vec<u8>> = rows
+                    .iter()
+                    .map(|r| crate::sql::keyed::encode_key(r, &handle.primary_key_indexes()))
+                    .collect();
+                handle.pk_index().insert_keys(&keys);
+            }
             return Ok(Some((Arc::clone(&handle), date, current as usize)));
         }
         let skip = overlap as usize;
@@ -2201,6 +2274,22 @@ impl crate::Engine {
         }
         // Physical rows now end at start_row + n (the overlap prefix
         // was already present; the tail appended the rest).
+        // Maintain the keyed table's live-key index with the keys
+        // this Append actually landed (tail rows only; the overlap
+        // prefix was indexed when it first landed).
+        if handle.is_keyed() {
+            let rows = crate::sql::keyed::column_data_rows(
+                handle.schema(),
+                columns,
+                &self.symbol_snapshot(),
+            )?;
+            let keys: Vec<Vec<u8>> = rows
+                .iter()
+                .skip(skip)
+                .map(|r| crate::sql::keyed::encode_key(r, &handle.primary_key_indexes()))
+                .collect();
+            handle.pk_index().insert_keys(&keys);
+        }
         Ok(Some((handle, date, (start_row + n) as usize)))
     }
 
@@ -2799,6 +2888,14 @@ impl crate::Engine {
     /// truncated); the guard below keeps the legacy
     /// append-then-apply behaviour if it ever did.
     pub(crate) fn log_and_apply_locked(&self, kind: RecordKind) -> Result<LogRecord> {
+        // Atomic-statement record capture (keyed upsert / CTAS
+        // publish): buffer instead of logging/applying; the flush
+        // replays the buffer as one Batch frame. Pending SeqAlloc
+        // marks stay pending and are prepended at flush time.
+        if crate::sql::keyed::capture_active() {
+            crate::sql::keyed::capture_push(kind);
+            return Ok(LogRecord::new(0, 0, RecordKind::Noop));
+        }
         let state = self
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
@@ -3301,6 +3398,16 @@ impl crate::Engine {
             state.pipeline_rewind(&reservations);
             return Err(e);
         }
+        // Record capture: buffer the batch and rewind the positional
+        // reservation (same-table writers are fenced by the upsert's
+        // delete+commit guards until the flush, so no other statement
+        // can claim the rewound start rows in between). The flush
+        // logs the captured Append with its reserved start_row.
+        if crate::sql::keyed::capture_active() {
+            crate::sql::keyed::capture_push(kind);
+            state.pipeline_rewind(&reservations);
+            return Ok(LogRecord::new(0, 0, RecordKind::Noop));
+        }
         let prev_last = wal.last_seq();
         match wal.append_no_wait(kind, state.term()) {
             Ok(record) => {
@@ -3348,6 +3455,11 @@ impl crate::Engine {
     /// that was not applied. Returns the record's seq on success
     /// (the caller then runs the ack-mode wait off-lock).
     pub(crate) fn pipeline_finish_insert(&self, record: LogRecord) -> Result<u64> {
+        // Record capture: the submit was buffered (and rewound), so
+        // there is nothing to fsync or apply yet — the flush owns it.
+        if crate::sql::keyed::capture_active() {
+            return Ok(record.seq);
+        }
         // No seal can land between this statement's reservation and
         // its apply: every seal-logging path takes the pipeline
         // barrier (draining this statement) before logging its seal
@@ -3445,6 +3557,10 @@ impl crate::Engine {
 
     /// Wait for the configured ack mode for `seq` (leader write path).
     pub(crate) fn wait_ack_mode(&self, seq: u64) -> Result<()> {
+        // Record capture: ack waits happen at the atomic flush.
+        if crate::sql::keyed::capture_active() {
+            return Ok(());
+        }
         let state = match self.replication() {
             Some(s) => s,
             None => return Ok(()),

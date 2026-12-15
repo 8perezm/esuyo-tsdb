@@ -3271,13 +3271,14 @@ fn publish_and_swap(
         &crate::sql::keyed::primary_key_ids(old_handle.schema(), old_handle.primary_key())
             .unwrap_or_default(),
     );
-    let new_handle = engine.make_table_handle_cluster_versioned_unpersisted_pk(
+    let new_handle = engine.make_table_handle_cluster_versioned_unpersisted_pk_index(
         spec.table.clone(),
         spec.final_schema.clone(),
         spec.final_cluster_by.clone(),
         pk_names,
         table_id,
         spec.final_version(),
+        Some(old_handle.pk_index().clone()),
     )?;
     // Capture rollback state before converting anything (fix 1):
     // a failure on partition k of n must undo partitions < k while
@@ -3936,7 +3937,7 @@ pub(crate) fn apply_alter_table_record(
             &crate::sql::keyed::primary_key_ids(handle.schema(), handle.primary_key())
                 .unwrap_or_default(),
         );
-        let new_handle = engine.make_table_handle_with_mem_pk(
+        let new_handle = engine.make_table_handle_with_mem_pk_index(
             table.to_string(),
             final_schema.to_vec(),
             final_cluster_by.map(str::to_string),
@@ -3944,6 +3945,7 @@ pub(crate) fn apply_alter_table_record(
             handle.table_id(),
             new_version,
             Arc::new(new_mem),
+            Some(handle.pk_index().clone()),
         )?;
         engine.swap_table_handle(table, new_handle);
         return Ok(());
@@ -3994,7 +3996,7 @@ pub(crate) fn apply_rename_table_record(
                 rename_table_fs(&root, old_name, new_name)?;
             }
             let new_handle = if let Some(mem) = oh.mem_table_arc() {
-                engine.make_table_handle_with_mem_pk(
+                engine.make_table_handle_with_mem_pk_index(
                     new_name.to_string(),
                     oh.schema().to_vec(),
                     oh.cluster_by().map(str::to_string),
@@ -4002,15 +4004,17 @@ pub(crate) fn apply_rename_table_record(
                     oh.table_id(),
                     oh.schema_version(),
                     mem,
+                    Some(oh.pk_index().clone()),
                 )?
             } else {
-                engine.make_table_handle_cluster_versioned_unpersisted_pk(
+                engine.make_table_handle_cluster_versioned_unpersisted_pk_index(
                     new_name.to_string(),
                     oh.schema().to_vec(),
                     oh.cluster_by().map(str::to_string),
                     oh.primary_key().to_vec(),
                     oh.table_id(),
                     oh.schema_version(),
+                    Some(oh.pk_index().clone()),
                 )?
             };
             new_handle.seed_visible_map(oh.visible_map_snapshot());

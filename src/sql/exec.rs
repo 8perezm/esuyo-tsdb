@@ -929,16 +929,26 @@ pub fn execute_plan<'a>(
             source_table,
             where_expr,
             returning,
-        } => execute_delete_using(
-            engine,
-            table,
-            source_table,
-            where_expr.as_ref(),
-            returning,
-            dict,
-            now_ns,
-            stats,
-        ),
+        } => {
+            let result = execute_delete_using(
+                engine,
+                table,
+                source_table,
+                where_expr.as_ref(),
+                returning,
+                dict,
+                now_ns,
+                stats,
+            );
+            // Standalone deletes maintain the PRIMARY KEY index by
+            // rebuild (replicated deletes rebuild in apply).
+            if result.is_ok() && !repl_wal_ready(engine).unwrap_or(false) {
+                if let Ok(h) = engine.lookup_table(table) {
+                    super::keyed::rebuild_pk_index(engine, &h);
+                }
+            }
+            result
+        }
         LogicalPlan::Seal { table, date } => {
             if repl_wal_ready(engine)? {
                 repl_seal(engine, table, *date, stats.cancel_token())
@@ -992,6 +1002,13 @@ pub fn execute_plan<'a>(
             // waste thresholds. Best-effort — never fails the DELETE.
             if result.is_ok() {
                 run_auto_vacuum_sweep_table(engine, table);
+                // Standalone deletes maintain the PRIMARY KEY index
+                // by rebuild (replicated deletes rebuild in apply).
+                if !repl_wal_ready(engine).unwrap_or(false) {
+                    if let Ok(h) = engine.lookup_table(table) {
+                        super::keyed::rebuild_pk_index(engine, &h);
+                    }
+                }
             }
             result
         }
@@ -2620,6 +2637,105 @@ pub(crate) fn update_fault_after_marker(point: u32, txid: u64) -> Result<()> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Atomic-batch crash-injection hooks (keyed upsert / CTAS batch flush).
+// Mirrors the DELETE/UPDATE hooks above: a checkpoint returns an error
+// instead of killing the process, and tests then drop + reopen the
+// engine to stand in for the crash/restart boundary.
+// ---------------------------------------------------------------------------
+
+/// Arm point: the captured statement batch has NOT been logged yet.
+/// A crash here leaves no trace: no update, no append, no table
+/// (CTAS) — the statement is all-or-nothing aborted.
+pub const BATCH_FAULT_BEFORE_LOG: u32 = 1;
+/// Arm point: the batch frame/entry IS logged and applied; only the
+/// client reply was interrupted. The statement committed; the fault
+/// surfaces as outcome-unknown, exactly like a post-marker crash.
+pub const BATCH_FAULT_AFTER_LOG: u32 = 2;
+
+#[cfg(any(test, feature = "fault-inject"))]
+static BATCH_FAULT_POINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Arm a one-shot atomic-batch fault (0 = disarms). Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn set_batch_fault(point: u32) {
+    BATCH_FAULT_POINT.store(point, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Disarm any armed atomic-batch fault. Test/fault-inject only.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn batch_fault_checkpoint_disarm() {
+    BATCH_FAULT_POINT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn batch_fault_checkpoint(point: u32) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        if BATCH_FAULT_POINT.load(std::sync::atomic::Ordering::SeqCst) == point {
+            BATCH_FAULT_POINT.store(0, std::sync::atomic::Ordering::SeqCst);
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("injected atomic-batch fault at checkpoint {point}"),
+            )));
+        }
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    let _ = point;
+    Ok(())
+}
+
+/// Post-log batch faults surface as outcome-unknown: the batch frame
+/// is durable and applied, so the statement cannot be un-committed.
+pub(crate) fn batch_fault_after_log() -> Result<()> {
+    batch_fault_checkpoint(BATCH_FAULT_AFTER_LOG).map_err(|e| {
+        Error::OutcomeUnknown(format!(
+            "atomic batch committed but was interrupted at the reply boundary ({e}); \
+             the statement is durable and will be visible after restart"
+        ))
+    })
+}
+
+/// Flush the thread-local record capture (see
+/// `keyed::capture_begin`) as ONE atomic `Batch` frame (manual WAL)
+/// or one Raft entry. Caller must have begun capture and pushed the
+/// statement's records through the leader seams. On entry the
+/// buffer is taken (dropped), so an error at/before the log write
+/// aborts the statement whole: nothing was applied in memory (the
+/// seams deferred apply while capturing) and nothing reaches the
+/// WAL. After the log write the frame is the commit point.
+fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) -> Result<()> {
+    let entries = super::keyed::capture_take();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    batch_fault_checkpoint(BATCH_FAULT_BEFORE_LOG)?;
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        rt.wait_applied_through_log(&state)?;
+        check_token(cancel)?;
+        rt.propose_blocking(entries)?;
+        batch_fault_after_log()?;
+        return Ok(());
+    }
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    check_token(cancel)?;
+    let rec = engine.log_and_apply_batch_locked(entries)?;
+    engine.wait_ack_mode(rec.seq)?;
+    batch_fault_after_log()?;
+    Ok(())
+}
+
 /// Whether the predicate is provably true for every row of
 /// partition `date` (design §5.5 whole-partition proof, v1 rules):
 /// no WHERE / literal-true always qualifies; otherwise every
@@ -2757,7 +2873,7 @@ impl Drop for DeleteHolds<'_> {
 /// columns only (raw predicate eval; existing tombstones are
 /// ORed into the successor bitmap and ANDed out of the newly
 /// count by hand) → `DELETE 0` fast exit (no files) → write
-/// bitmap files → under `commit_guard`: recheck
+/// bitmap files → under `_commit_guard`: recheck
 /// gen/layout/schema/retired, fsync the DELETE journal (the
 /// durable point of no return), flip `.deleted` pointers,
 /// publish the deleted map under the publish gate → delete
@@ -3783,10 +3899,10 @@ fn execute_delete(
         .ok_or_else(|| Error::Unsupported("DELETE requires a disk-backed engine".to_string()))?;
     let table_name = handle.name().to_string();
 
-    // Steps 3-6 under commit_guard: the recheck + journal write
+    // Steps 3-6 under _commit_guard: the recheck + journal write
     // are serialized against seal/ALTER publishes (which take
     // the same lock), so gen/layout/schema cannot move between
-    // the check and the flips. Lock order commit_guard ->
+    // the check and the flips. Lock order _commit_guard ->
     // publish_gate matches the ALTER/INSERT publish paths.
     let mut marker_durable = false;
     let commit_outcome: Result<()> = (|| {
@@ -7027,12 +7143,26 @@ fn execute_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Re
 // CREATE TABLE AS / TRUNCATE / views / UPDATE … FROM / DELETE … USING
 // ---------------------------------------------------------------------------
 
+/// Staging-name uniqueness for CTAS (see [`execute_create_table_as`]):
+/// pid + monotonically increasing counter keeps concurrent statements
+/// (and crash leftovers from earlier runs) collision-free.
+static CTAS_STAGING_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// CREATE TABLE AS execution: evaluate the source query, derive the
 /// storage schema from its output names/types (explicit column names
-/// rename positionally), create the table through the ordinary
-/// CREATE path (standalone, manual WAL or Raft), then append the
-/// rows. Two WAL records (CreateTable + Appends) — a crash between
-/// them leaves an empty table, never wrong rows (see USER-GUIDE).
+/// rename positionally), load the rows into a staging table
+/// (`__ctas_<pid>_<n>`), then publish by renaming the staging table
+/// into place — the rename is the commit point, so a crash at any
+/// earlier boundary leaves the final name untouched (an OR REPLACE
+/// target keeps its old contents) and the staging orphan is removed
+/// by discovery at next open. On replicated nodes the publish
+/// (`DropTable`/`DropView` of the replaced name, when replacing,
+/// plus the `RenameTable`) rides ONE Batch frame/entry, so it is
+/// atomic on the leader, after restart replay, and on followers.
+/// Residual window (standalone OR REPLACE only): the old table is
+/// dropped immediately before the rename; a crash exactly between
+/// the two loses the old table rather than publishing a partial
+/// new one (see USER-GUIDE).
 #[allow(clippy::too_many_arguments)]
 fn execute_create_table_as(
     engine: &crate::Engine,
@@ -7046,22 +7176,16 @@ fn execute_create_table_as(
     now_ns: i64,
     stats: &mut ExecStats,
 ) -> Result<QueryResult> {
-    if engine.table_exists(name) || engine.view_exists(name) {
-        if or_replace {
-            if engine.table_exists(name) {
-                execute_drop(engine, &[name.to_string()], false)?;
-            }
-            if engine.view_exists(name) {
-                engine.remove_view(name);
-            }
-        } else if if_not_exists {
+    let final_table: Option<String> = engine.lookup_table(name).ok().map(|h| h.name().to_string());
+    let final_view = engine.view_exists(name);
+    if (final_table.is_some() || final_view) && !or_replace {
+        if if_not_exists {
             return Ok(QueryResult::Command {
                 tag: "CREATE TABLE AS".to_string(),
                 rows_affected: 0,
             });
-        } else {
-            return Err(Error::TableExists(name.to_string()));
         }
+        return Err(Error::TableExists(name.to_string()));
     }
     let rs = execute_query(engine, query, dict, now_ns, stats)?;
     if rs.column_types.len() != rs.column_names.len() {
@@ -7101,10 +7225,17 @@ fn execute_create_table_as(
         });
     }
     crate::types::validate_schema(&schema)?;
-    if repl_wal_ready(engine)? {
+    let replicated = repl_wal_ready(engine)?;
+    let staging = format!(
+        "{}_{}_{}",
+        super::keyed::CTAS_STAGING_PREFIX,
+        std::process::id(),
+        CTAS_STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    if replicated {
         repl_create(
             engine,
-            name,
+            &staging,
             &schema,
             false,
             false,
@@ -7113,9 +7244,9 @@ fn execute_create_table_as(
             stats.cancel_token(),
         )?;
     } else {
-        execute_create(engine, name, &schema, false, false, cluster_by, &[])?;
+        execute_create(engine, &staging, &schema, false, false, cluster_by, &[])?;
     }
-    let handle = engine.lookup_table(name)?;
+    let handle = engine.lookup_table(&staging)?;
     let target_indexes: Vec<usize> = (0..schema.len()).collect();
     let mut builder = PartitionedColumns::new_with_sequences(
         handle.schema().to_vec(),
@@ -7125,16 +7256,70 @@ fn execute_create_table_as(
     );
     let rows = rs.rows();
     let inserted = rows.len() as u64;
-    for row in &rows {
-        let scalars: Vec<RawScalar<'_>> = row.iter().map(RawScalar::from_value).collect();
-        builder.push_row(&scalars)?;
+    let load_step = (|| -> Result<()> {
+        for row in &rows {
+            let scalars: Vec<RawScalar<'_>> = row.iter().map(RawScalar::from_value).collect();
+            builder.push_row(&scalars)?;
+        }
+        append_partitioned(
+            engine,
+            &handle,
+            builder.take_partitions(),
+            stats.cancel_token(),
+        )?;
+        Ok(())
+    })();
+    if let Err(e) = load_step {
+        // Best effort: remove the staging table now; anything left
+        // is a discovery-cleaned orphan after restart.
+        if replicated {
+            let _ = repl_drop(
+                engine,
+                std::slice::from_ref(&staging),
+                true,
+                stats.cancel_token(),
+            );
+        } else {
+            let _ = execute_drop(engine, std::slice::from_ref(&staging), true);
+        }
+        return Err(e);
     }
-    append_partitioned(
-        engine,
-        &handle,
-        builder.take_partitions(),
-        stats.cancel_token(),
-    )?;
+    // Publish: rename staging into place (the commit point).
+    if replicated {
+        let staging_handle = engine.lookup_table(&staging)?;
+        super::keyed::capture_begin();
+        if or_replace {
+            if let Some(final_name) = &final_table {
+                super::keyed::capture_push(crate::repl::RecordKind::DropTable {
+                    name: final_name.clone(),
+                });
+            }
+            if final_view {
+                super::keyed::capture_push(crate::repl::RecordKind::DropView {
+                    name: name.to_string(),
+                });
+            }
+        }
+        super::keyed::capture_push(crate::repl::RecordKind::RenameTable {
+            txid: crate::schema_alter::next_alter_txid(),
+            table_id: staging_handle.table_id(),
+            old_name: staging.clone(),
+            new_name: name.to_string(),
+        });
+        flush_record_capture(engine, stats.cancel_token())?;
+    } else {
+        batch_fault_checkpoint(BATCH_FAULT_BEFORE_LOG)?;
+        if or_replace {
+            if final_view {
+                engine.remove_view(name);
+            }
+            if final_table.is_some() {
+                execute_drop(engine, &[name.to_string()], false)?;
+            }
+        }
+        execute_rename(engine, &staging, name, stats.cancel_token())?;
+        batch_fault_after_log()?;
+    }
     Ok(QueryResult::Command {
         tag: "CREATE TABLE AS".to_string(),
         rows_affected: inserted,
@@ -7177,6 +7362,10 @@ fn execute_truncate(
         if let QueryResult::Command { rows_affected, .. } = result {
             total += rows_affected;
         }
+        // The keyed index must forget every key TRUNCATE removed.
+        // (Replicated applies rebuild it too; on the leader this
+        // clear is exact because the delete just committed.)
+        handle.pk_index().clear();
         if restart_identity {
             for def in &schema {
                 if let Some(ColumnDefault::NextVal(seq_id)) = def.default {
@@ -7359,6 +7548,7 @@ fn merged_returning_result(
 /// per matched target row with substituted assignments and a
 /// PK/full-row identity WHERE.
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_assignments)] // _commit_guard release/reacquire around inner calls
 fn execute_update_from(
     engine: &crate::Engine,
     table: &str,
@@ -7376,7 +7566,14 @@ fn execute_update_from(
     let cancel_owned = stats.cancel_token.clone();
     let cancel = cancel_owned.as_deref();
     let _delete_lock = handle.delete_guard(cancel)?;
-    let _commit_lock = handle.commit_guard();
+    // Held across the statement EXCEPT around inner execute_update/
+    // execute_delete calls: those wait for background seals to
+    // settle, and a seal publish needs this very guard — holding it
+    // across would deadlock (seal publish <-> settle wait). The
+    // delete guard stays held throughout, fencing same-table
+    // writers; a seal landing in the gap surfaces as a retryable
+    // SchemaChanged from the inner statement's layout recheck.
+    let mut _commit_guard = Some(handle.commit_guard());
     let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
     let source_names: Vec<String> = source_handle
         .schema()
@@ -7431,6 +7628,7 @@ fn execute_update_from(
         for item in returning {
             item.expr.collect_columns(&mut referenced_cols);
         }
+        _commit_guard = None; // seal-settle deadlock — see decl comment
         let result = execute_update(
             engine,
             table,
@@ -7441,7 +7639,9 @@ fn execute_update_from(
             dict,
             now_ns,
             stats,
-        )?;
+        );
+        _commit_guard = Some(handle.commit_guard());
+        let result = result?;
         let (affected, rows) = rows_affected_and_rows(result)?;
         total += affected;
         returning_rows.extend(rows);
@@ -7463,6 +7663,7 @@ fn execute_update_from(
 /// behaviour) and the ordinary DELETE machinery applies the
 /// identity WHERE.
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_assignments)] // _commit_guard release/reacquire around inner calls
 fn execute_delete_using(
     engine: &crate::Engine,
     table: &str,
@@ -7479,7 +7680,14 @@ fn execute_delete_using(
     let cancel_owned = stats.cancel_token.clone();
     let cancel = cancel_owned.as_deref();
     let _delete_lock = handle.delete_guard(cancel)?;
-    let _commit_lock = handle.commit_guard();
+    // Held across the statement EXCEPT around inner execute_update/
+    // execute_delete calls: those wait for background seals to
+    // settle, and a seal publish needs this very guard — holding it
+    // across would deadlock (seal publish <-> settle wait). The
+    // delete guard stays held throughout, fencing same-table
+    // writers; a seal landing in the gap surfaces as a retryable
+    // SchemaChanged from the inner statement's layout recheck.
+    let mut _commit_guard = Some(handle.commit_guard());
     let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
     let source_names: Vec<String> = source_handle
         .schema()
@@ -7519,6 +7727,7 @@ fn execute_delete_using(
         for item in returning {
             item.expr.collect_columns(&mut referenced_cols);
         }
+        _commit_guard = None; // seal-settle deadlock — see decl comment
         let result = execute_delete(
             engine,
             table,
@@ -7528,7 +7737,9 @@ fn execute_delete_using(
             dict,
             now_ns,
             stats,
-        )?;
+        );
+        _commit_guard = Some(handle.commit_guard());
+        let result = result?;
         let (affected, rows) = rows_affected_and_rows(result)?;
         total += affected;
         returning_rows.extend(rows);
@@ -8418,12 +8629,18 @@ pub(crate) fn append_partitioned(
     // full speed). The table's delete+commit locks are held across
     // the check and the whole append below (lock order always
     // delete -> commit, matching UPDATE/DELETE) so no concurrent
-    // writer can slip a duplicate key between the scan of live keys
-    // and the append. The scan goes through the ordinary SELECT
-    // executor, so tombstones and UPDATE patches are already
-    // applied; NULL keys are 23502, duplicates 23505.
+    // writer can slip a duplicate key between the check and the
+    // append. The check consults the in-memory live-key index
+    // (O(batch), independent of table size); only an overflowed
+    // index (bound exceeded at rebuild) falls back to scanning the
+    // live keys through the SELECT executor. NULL keys are 23502,
+    // duplicates 23505, bound overflow 53400 — all before anything
+    // is logged. On success the batch keys join the index (the
+    // replicated apply path maintains it too; insertion is
+    // idempotent per key).
     let mut _pk_delete_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
     let mut _pk_commit_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
+    let mut pk_new_keys: Vec<Vec<u8>> = Vec::new();
     if handle.is_keyed() {
         _pk_delete_guard = Some(handle.delete_guard(cancel)?);
         _pk_commit_guard = Some(handle.commit_guard());
@@ -8431,7 +8648,7 @@ pub(crate) fn append_partitioned(
         let pk_names = handle.primary_key().to_vec();
         let pk_indexes = handle.primary_key_indexes();
         let symbols = engine.symbol_snapshot();
-        let mut seen = super::keyed::existing_key_set(engine, handle.name(), &pk_names)?;
+        let mut proposed_keys: Vec<Vec<u8>> = Vec::new();
         for (_, columns) in &partitions {
             let rows = super::keyed::column_data_rows(handle.schema(), columns, &symbols)?;
             for row in &rows {
@@ -8444,12 +8661,21 @@ pub(crate) fn append_partitioned(
                         )));
                     }
                 }
-                let key = super::keyed::encode_key(row, &pk_indexes);
-                if !seen.insert(key) {
+                proposed_keys.push(super::keyed::encode_key(row, &pk_indexes));
+            }
+        }
+        let pk_index = handle.pk_index();
+        if pk_index.is_overflowed() {
+            let mut seen = super::keyed::existing_key_set(engine, handle.name(), &pk_names)?;
+            for key in &proposed_keys {
+                if !seen.insert(key.clone()) {
                     return Err(super::keyed::unique_violation(handle.name(), &pk_names));
                 }
             }
+        } else {
+            pk_index.check_batch(&proposed_keys, handle.name(), &pk_names)?;
         }
+        pk_new_keys = proposed_keys;
     }
     if repl_wal_ready(engine)? {
         let state = engine
@@ -8483,6 +8709,12 @@ pub(crate) fn append_partitioned(
                      auto-seal of older partitions failed: {e}"
                 ))
             })?;
+            // Under record capture the append is deferred: the flush's
+            // apply adds these keys (apply_append). Indexing now would
+            // leak keys of a statement that may still abort.
+            if !super::keyed::capture_active() {
+                handle.pk_index().insert_keys(&pk_new_keys);
+            }
             return Ok(total_rows);
         }
         if !state.is_write_allowed() {
@@ -8557,6 +8789,12 @@ pub(crate) fn append_partitioned(
                      auto-seal of older partitions failed: {e}"
                 ))
             })?;
+        }
+        // Under record capture the append is deferred: the flush's
+        // apply adds these keys (apply_append). Indexing now would
+        // leak keys of a statement that may still abort.
+        if !super::keyed::capture_active() {
+            handle.pk_index().insert_keys(&pk_new_keys);
         }
         return Ok(total_rows);
     }
@@ -8703,6 +8941,12 @@ pub(crate) fn append_partitioned(
             .expect("table still in catalog")
             .auto_seal_older_bg(*newest);
     }
+    // Under record capture the append is deferred: the flush's
+    // apply adds these keys (apply_append). Indexing now would
+    // leak keys of a statement that may still abort.
+    if !super::keyed::capture_active() {
+        handle.pk_index().insert_keys(&pk_new_keys);
+    }
     Ok(total_rows)
 }
 
@@ -8808,6 +9052,16 @@ fn raft_append_partitioned(
         // reservation order. The commit/apply wait below holds no lock.
     };
     prof_submit.record(crate::repl::raft::RAFT_PROFILE_ENGINE_SUBMIT);
+    // Record capture (atomic upsert flush in flight): `pipeline_submit`
+    // was intercepted — the entries are buffered, nothing proposed,
+    // and the receiver is preloaded. Complete the reservation slot
+    // immediately (the flush barrier must not wait on it) and skip
+    // the commit/apply waits (dummy log index 0 would hang them).
+    if super::keyed::capture_active() {
+        let _ = rt.await_pipeline_reply(rx);
+        rt.pipeline_complete(&keys, true);
+        return Ok(total);
+    }
     let prof_await = crate::repl::raft::RaftProfileTimer::new();
     let reply_res = rt.await_pipeline_reply(rx);
     prof_await.record(crate::repl::raft::RAFT_PROFILE_ENGINE_AWAIT_REPLY);
@@ -10332,6 +10586,7 @@ fn execute_insert<'a>(
 /// `rows_affected` counts inserted + updated rows; RETURNING merges
 /// inserted and updated projections in input order.
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_assignments)] // _commit_guard release/reacquire around inner calls
 fn execute_insert_on_conflict(
     engine: &crate::Engine,
     insert: &InsertPlan,
@@ -10352,7 +10607,14 @@ fn execute_insert_on_conflict(
     let cancel_owned = stats.cancel_token.clone();
     let cancel = cancel_owned.as_deref();
     let _delete_lock = handle.delete_guard(cancel)?;
-    let _commit_lock = handle.commit_guard();
+    // Held across the statement EXCEPT around inner execute_update/
+    // execute_delete calls: those wait for background seals to
+    // settle, and a seal publish needs this very guard — holding it
+    // across would deadlock (seal publish <-> settle wait). The
+    // delete guard stays held throughout, fencing same-table
+    // writers; a seal landing in the gap surfaces as a retryable
+    // SchemaChanged from the inner statement's layout recheck.
+    let mut _commit_guard = Some(handle.commit_guard());
     check_token(cancel)?;
     let symbols = engine.symbol_snapshot();
     let proposed_rows = super::keyed::column_data_rows(schema, proposed_cols, &symbols)?;
@@ -10367,32 +10629,54 @@ fn execute_insert_on_conflict(
             }
         }
     }
-    let all_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
-    let existing_rows = super::keyed::scan_rows(engine, &insert.table, &all_names)?;
-    let mut existing_by_key: std::collections::HashMap<Vec<u8>, Vec<Value>> =
-        std::collections::HashMap::new();
-    for row in existing_rows {
-        existing_by_key.insert(super::keyed::encode_key(&row, &pk_indexes), row);
-    }
+    // Conflict test against the in-memory key index (O(1) per row);
+    // only an overflowed index falls back to scanning live keys.
+    let scan_set: Option<std::collections::HashSet<Vec<u8>>> = if handle.pk_index().is_overflowed()
+    {
+        Some(super::keyed::existing_key_set(
+            engine,
+            &insert.table,
+            &pk_names,
+        )?)
+    } else {
+        None
+    };
+    let is_conflict = |key: &[u8]| -> bool {
+        match &scan_set {
+            Some(s) => s.contains(key),
+            None => handle.pk_index().contains(key),
+        }
+    };
     enum Outcome {
         Skipped,
         Inserted(usize),
         Updated(Vec<Vec<Value>>),
     }
-    let mut outcomes: Vec<Outcome> = Vec::with_capacity(proposed_rows.len());
+    /// Phase-1 classification (no mutation yet).
+    enum Action {
+        Skipped,
+        Inserted(usize),
+        Update(usize),
+    }
+    let mut actions: Vec<Action> = Vec::with_capacity(proposed_rows.len());
     let mut batch_seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    let mut updated_count: u64 = 0;
+    let mut any_update = false;
+    // Phase 1: classify every proposed row and (for DO UPDATE
+    // conflicts) pre-evaluate assignments/WHERE against the stored
+    // row. Nothing has mutated yet, so any error here — NULL key (above),
+    // within-batch duplicate, evaluation failure — aborts the whole
+    // statement cleanly.
     for (i, proposed) in proposed_rows.iter().enumerate() {
         check_token(cancel)?;
         let key = super::keyed::encode_key(proposed, &pk_indexes);
         let dup_in_batch = batch_seen.contains(&key);
         match &oc.action {
             OnConflictActionPlan::DoNothing => {
-                if dup_in_batch || existing_by_key.contains_key(&key) {
-                    outcomes.push(Outcome::Skipped);
+                if dup_in_batch || is_conflict(&key) {
+                    actions.push(Action::Skipped);
                 } else {
                     batch_seen.insert(key);
-                    outcomes.push(Outcome::Inserted(i));
+                    actions.push(Action::Inserted(i));
                 }
             }
             OnConflictActionPlan::DoUpdate {
@@ -10406,53 +10690,141 @@ fn execute_insert_on_conflict(
                     return Err(super::keyed::unique_violation(handle.name(), &pk_names));
                 }
                 batch_seen.insert(key.clone());
-                let Some(existing_row) = existing_by_key.get(&key) else {
-                    outcomes.push(Outcome::Inserted(i));
+                if !is_conflict(&key) {
+                    actions.push(Action::Inserted(i));
                     continue;
+                }
+                any_update = true;
+                // Fetch the stored row for pre-evaluation (the apply
+                // phase re-evaluates through `execute_update`).
+                let sql = super::keyed::pk_lookup_sql(schema, &pk_indexes, &insert.table, proposed);
+                let existing_row: Vec<Value> = match engine.execute(&sql)? {
+                    QueryResult::Rows(rs) => rs.rows().into_iter().next().ok_or_else(|| {
+                        Error::TypeError(format!(
+                            "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
+                            handle.name()
+                        ))
+                    })?,
+                    other => {
+                        return Err(Error::TypeError(format!(
+                            "internal: ON CONFLICT pre-evaluation scan returned {other:?}"
+                        )))
+                    }
+                };
+                let chunk = ChunkView {
+                    slices: Vec::new(),
+                    len: 1,
+                    deleted: None,
+                    base_row: 0,
+                    dict: dict.as_ref(),
+                    now_ns,
+                };
+                for (_, e) in assignments {
+                    let sub = super::keyed::substitute_excluded(e, n, proposed);
+                    let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                    eval_expr(&sub, &chunk)?;
+                }
+                if let Some(w) = where_expr {
+                    let sub = super::keyed::substitute_excluded(w, n, proposed);
+                    let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                    eval_bool_literal_expr(&sub, dict, now_ns)?;
+                }
+                actions.push(Action::Update(i));
+            }
+        }
+    }
+    // Phase 2: apply. On replicated nodes, a statement that updates
+    // runs under record capture: every UpdateCommit/Append it emits
+    // is buffered and flushed as ONE Batch frame, so the statement
+    // is all-or-nothing on the leader, after restart replay, and on
+    // every follower. Any error before the flush discards the buffer
+    // (nothing was applied — the seams defer apply while capturing).
+    let replicated = repl_wal_ready(engine)?;
+    let capture = replicated && any_update;
+    if capture {
+        super::keyed::capture_begin();
+    }
+    let mut outcomes: Vec<Outcome> = Vec::with_capacity(actions.len());
+    let mut updated_count: u64 = 0;
+    let mut apply_err: Option<Error> = None;
+    for action in &actions {
+        match action {
+            Action::Skipped => outcomes.push(Outcome::Skipped),
+            Action::Inserted(i) => outcomes.push(Outcome::Inserted(*i)),
+            Action::Update(i) => {
+                let proposed = &proposed_rows[*i];
+                let OnConflictActionPlan::DoUpdate {
+                    assignments,
+                    where_expr,
+                } = &oc.action
+                else {
+                    unreachable!("Update action implies DO UPDATE plan")
                 };
                 let substituted: Vec<(usize, Expr)> = assignments
                     .iter()
                     .map(|(idx, e)| (*idx, super::keyed::substitute_excluded(e, n, proposed)))
                     .collect();
-                let pk_where = super::keyed::pk_equality_where(schema, &pk_indexes, existing_row)
+                // Key columns of the conflicting stored row equal the
+                // proposed row's by definition of the conflict.
+                let pk_where = super::keyed::pk_equality_where(schema, &pk_indexes, proposed)
                     .ok_or_else(|| {
-                    Error::TypeError(
-                        "internal: cannot build PRIMARY KEY equality for ON CONFLICT".into(),
-                    )
-                })?;
-                let full_where = match where_expr {
-                    None => pk_where,
-                    Some(w) => Expr::Binary {
-                        op: BinaryOp::And,
-                        left: Box::new(pk_where),
-                        right: Box::new(super::keyed::substitute_excluded(w, n, proposed)),
-                        ty: SqlType::Bool,
-                    },
-                };
-                let mut referenced_cols = BTreeSet::new();
-                for (_, e) in &substituted {
-                    e.collect_columns(&mut referenced_cols);
+                        Error::TypeError(
+                            "internal: cannot build PRIMARY KEY equality for ON CONFLICT".into(),
+                        )
+                    });
+                // Release the commit guard around execute_update
+                // (seal-settle deadlock — see decl comment).
+                _commit_guard = None;
+                let step = (|| -> Result<Vec<Vec<Value>>> {
+                    let pk_where = pk_where?;
+                    let full_where = match where_expr {
+                        None => pk_where,
+                        Some(w) => Expr::Binary {
+                            op: BinaryOp::And,
+                            left: Box::new(pk_where),
+                            right: Box::new(super::keyed::substitute_excluded(w, n, proposed)),
+                            ty: SqlType::Bool,
+                        },
+                    };
+                    let mut referenced_cols = BTreeSet::new();
+                    for (_, e) in &substituted {
+                        e.collect_columns(&mut referenced_cols);
+                    }
+                    full_where.collect_columns(&mut referenced_cols);
+                    for item in &insert.returning {
+                        item.expr.collect_columns(&mut referenced_cols);
+                    }
+                    let result = execute_update(
+                        engine,
+                        &insert.table,
+                        &substituted,
+                        Some(&full_where),
+                        &referenced_cols,
+                        &insert.returning,
+                        dict,
+                        now_ns,
+                        stats,
+                    )?;
+                    let (affected, rows) = rows_affected_and_rows(result)?;
+                    updated_count += affected;
+                    Ok(rows)
+                })();
+                _commit_guard = Some(handle.commit_guard());
+                match step {
+                    Ok(rows) => outcomes.push(Outcome::Updated(rows)),
+                    Err(e) => {
+                        apply_err = Some(e);
+                        break;
+                    }
                 }
-                full_where.collect_columns(&mut referenced_cols);
-                for item in &insert.returning {
-                    item.expr.collect_columns(&mut referenced_cols);
-                }
-                let result = execute_update(
-                    engine,
-                    &insert.table,
-                    &substituted,
-                    Some(&full_where),
-                    &referenced_cols,
-                    &insert.returning,
-                    dict,
-                    now_ns,
-                    stats,
-                )?;
-                let (affected, rows) = rows_affected_and_rows(result)?;
-                updated_count += affected;
-                outcomes.push(Outcome::Updated(rows));
             }
         }
+    }
+    if let Some(e) = apply_err {
+        if capture {
+            super::keyed::capture_discard();
+        }
+        return Err(e);
     }
     // Append the accepted (non-conflicting) proposed rows through
     // the ordinary seam, capturing their RETURNING projection.
@@ -10466,44 +10838,58 @@ fn execute_insert_on_conflict(
     let mut inserted_returning_rows: Vec<Vec<Value>> = Vec::new();
     let mut inserted_count: u64 = 0;
     if !inserted_idxs.is_empty() {
-        let full_indexes: Vec<usize> = (0..n).collect();
-        let mut builder = PartitionedColumns::new_with_sequences(
-            schema.to_vec(),
-            &full_indexes,
-            handle.designated_ts_index(),
-            Some(engine.sequences()),
-        );
-        if !insert.returning.is_empty() {
-            builder.enable_returning_capture();
-        }
-        for &i in &inserted_idxs {
-            let scalars: Vec<RawScalar<'_>> =
-                proposed_rows[i].iter().map(RawScalar::from_value).collect();
-            builder.push_row(&scalars)?;
-        }
-        inserted_count = builder.total_rows();
-        let ins_cols = if !insert.returning.is_empty() {
-            builder.take_returning_capture()
-        } else {
-            Vec::new()
-        };
-        append_partitioned(
-            engine,
-            handle,
-            builder.take_partitions(),
-            stats.cancel_token(),
-        )?;
-        if !insert.returning.is_empty() {
-            let rs = returning_result(
+        let append_step = (|| -> Result<()> {
+            let full_indexes: Vec<usize> = (0..n).collect();
+            let mut builder = PartitionedColumns::new_with_sequences(
+                schema.to_vec(),
+                &full_indexes,
+                handle.designated_ts_index(),
+                Some(engine.sequences()),
+            );
+            if !insert.returning.is_empty() {
+                builder.enable_returning_capture();
+            }
+            for &i in &inserted_idxs {
+                let scalars: Vec<RawScalar<'_>> =
+                    proposed_rows[i].iter().map(RawScalar::from_value).collect();
+                builder.push_row(&scalars)?;
+            }
+            inserted_count = builder.total_rows();
+            let ins_cols = if !insert.returning.is_empty() {
+                builder.take_returning_capture()
+            } else {
+                Vec::new()
+            };
+            append_partitioned(
                 engine,
-                schema,
-                &insert.returning,
-                &ins_cols,
-                inserted_count as usize,
-                now_ns,
+                handle,
+                builder.take_partitions(),
+                stats.cancel_token(),
             )?;
-            inserted_returning_rows = rs.rows();
+            if !insert.returning.is_empty() {
+                let rs = returning_result(
+                    engine,
+                    schema,
+                    &insert.returning,
+                    &ins_cols,
+                    inserted_count as usize,
+                    now_ns,
+                )?;
+                inserted_returning_rows = rs.rows();
+            }
+            Ok(())
+        })();
+        if let Err(e) = append_step {
+            if capture {
+                super::keyed::capture_discard();
+            }
+            return Err(e);
         }
+    }
+    // Atomic commit point for replicated upserts with updates: one
+    // Batch frame carrying every UpdateCommit and Append above.
+    if capture {
+        flush_record_capture(engine, cancel)?;
     }
     if insert.returning.is_empty() {
         return Ok(QueryResult::Command {

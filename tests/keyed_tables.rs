@@ -473,3 +473,177 @@ fn unkeyed_tables_still_allow_duplicates() {
         );
     });
 }
+
+/// The in-memory index must stay exact across the physical
+/// reorganisations: VACUUM (tombstone reclaim), sealed-cluster
+/// partition rewrites, and the date roll into a fresh partition.
+#[test]
+fn pk_index_exact_through_vacuum_seal_and_date_roll() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Engine::open(dir.path()).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, id LONG PRIMARY KEY, v LONG) CLUSTER BY (sym)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2026-01-01 10:00:00', 'A', 1, 10), ('2026-01-01 10:01:00', 'A', 2, 20), ('2026-01-01 10:02:00', 'B', 3, 30)",
+    );
+    assert_eq!(affected(&engine, "DELETE FROM t WHERE id = 2"), 1);
+    ok(&engine, "VACUUM TABLE t FOR DATE '2026-01-01'");
+    ok(&engine, "SEAL TABLE t FOR DATE '2026-01-01'");
+    // Live keys still collide after vacuum+seal.
+    for dup in [1_i64, 3] {
+        let err = engine
+            .execute(&format!(
+                "INSERT INTO t VALUES ('2026-01-01 11:00:00', 'A', {dup}, 99)"
+            ))
+            .expect_err("live key must still collide after vacuum/seal");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation for {dup}, got {err:?}"
+        );
+    }
+    // The vacuumed-away key is free again, also on the next date.
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2026-01-02 09:00:00', 'A', 2, 21)",
+    );
+    // ON CONFLICT still resolves through the reorganised partitions.
+    let n = affected(
+        &engine,
+        "INSERT INTO t VALUES ('2026-01-02 09:05:00', 'B', 3, 31) \
+         ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+    );
+    assert_eq!(n, 1);
+    assert_eq!(
+        value_rows(&engine, "SELECT id, v FROM t ORDER BY id"),
+        vec![vec![l(1), l(10)], vec![l(2), l(21)], vec![l(3), l(31)]]
+    );
+}
+
+/// Index transfer through ALTER … ADD COLUMN and RENAME, and a
+/// DROP + re-CREATE under the same name (unkeyed, then keyed again):
+/// at every step the duplicate verdict must match the CURRENT
+/// table definition.
+#[test]
+fn pk_index_exact_through_alter_rename_drop_recreate() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
+        ok(engine, "INSERT INTO t VALUES (1, 10)");
+        ok(engine, "ALTER TABLE t ADD COLUMN extra LONG");
+        assert!(
+            matches!(
+                engine.execute("INSERT INTO t (id, v, extra) VALUES (1, 11, 0)"),
+                Err(Error::UniqueViolation(_))
+            ),
+            "duplicate must collide after ADD COLUMN"
+        );
+        ok(engine, "ALTER TABLE t RENAME TO t2");
+        assert!(
+            matches!(
+                engine.execute("INSERT INTO t2 (id, v, extra) VALUES (1, 11, 0)"),
+                Err(Error::UniqueViolation(_))
+            ),
+            "duplicate must collide after RENAME"
+        );
+        ok(engine, "INSERT INTO t2 (id, v, extra) VALUES (2, 20, 0)");
+        ok(engine, "DROP TABLE t2");
+        // Recreated UNKEYED under the same name: duplicates allowed.
+        ok(engine, "CREATE TABLE t2 (id LONG, v LONG)");
+        ok(engine, "INSERT INTO t2 VALUES (1, 10), (1, 11)");
+        assert_eq!(
+            value_rows(engine, "SELECT COUNT(*) FROM t2 WHERE id = 1"),
+            vec![vec![l(2)]]
+        );
+        ok(engine, "DROP TABLE t2");
+        // Recreated KEYED: enforcement is back.
+        ok(engine, "CREATE TABLE t2 (id LONG PRIMARY KEY, v LONG)");
+        ok(engine, "INSERT INTO t2 VALUES (1, 10)");
+        assert!(
+            matches!(
+                engine.execute("INSERT INTO t2 VALUES (1, 11)"),
+                Err(Error::UniqueViolation(_))
+            ),
+            "duplicate must collide on the re-keyed table"
+        );
+    });
+}
+
+/// A backup is a plain tree copy: the `.primarykey` config travels
+/// with it, so a restored keyed table reopens keyed (documented
+/// answer to "what does a backup-restored PK table do?").
+#[test]
+fn backup_restored_keyed_table_stays_keyed() {
+    use esuyo_tsdb::ops::{backup_data_dir, restore_backup};
+    let src = tempfile::tempdir().expect("src");
+    let backup_dir = tempfile::tempdir().expect("backup parent");
+    let backup = backup_dir.path().join("backup");
+    let restored = tempfile::tempdir().expect("restored");
+    {
+        let engine = Engine::open(src.path()).expect("open src");
+        ok(&engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
+        ok(&engine, "INSERT INTO t VALUES (1, 10), (2, 20)");
+        assert_eq!(affected(&engine, "DELETE FROM t WHERE id = 2"), 1);
+    }
+    backup_data_dir(src.path(), &backup).expect("backup stopped dir");
+    restore_backup(&backup, restored.path()).expect("restore");
+    let engine = Engine::open(restored.path()).expect("open restored");
+    assert_eq!(
+        value_rows(&engine, "SELECT id, v FROM t"),
+        vec![vec![l(1), l(10)]]
+    );
+    // The live key still collides on the restored tree…
+    assert!(
+        matches!(
+            engine.execute("INSERT INTO t VALUES (1, 99)"),
+            Err(Error::UniqueViolation(_))
+        ),
+        "restored PK table must stay keyed"
+    );
+    // …and the key deleted before backup is free (index rebuilt
+    // from the restored live rows, tombstones applied).
+    ok(&engine, "INSERT INTO t VALUES (2, 21)");
+    assert_eq!(
+        value_rows(&engine, "SELECT id, v FROM t ORDER BY id"),
+        vec![vec![l(1), l(10)], vec![l(2), l(21)]]
+    );
+}
+
+/// A `__ctas_`-prefixed table visible at open can only be a crash
+/// orphan of CREATE TABLE AS (the rename is the commit point);
+/// discovery removes it instead of registering it.
+#[test]
+fn ctas_staging_orphan_removed_at_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let engine = Engine::open(dir.path()).expect("open");
+        ok(&engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
+        ok(&engine, "INSERT INTO t VALUES (1, 10)");
+        // Simulate a CTAS crash after the staging load, before publish.
+        ok(&engine, "CREATE TABLE __ctas_999_0 (id LONG, v LONG)");
+        ok(&engine, "INSERT INTO __ctas_999_0 VALUES (7, 70)");
+    }
+    let engine = Engine::open(dir.path()).expect("reopen");
+    assert!(
+        engine.execute("SELECT * FROM __ctas_999_0").is_err(),
+        "staging orphan must not be registered after reopen"
+    );
+    // The real table is untouched and still keyed.
+    assert_eq!(
+        value_rows(&engine, "SELECT id, v FROM t"),
+        vec![vec![l(1), l(10)]]
+    );
+    assert!(
+        matches!(
+            engine.execute("INSERT INTO t VALUES (1, 99)"),
+            Err(Error::UniqueViolation(_))
+        ),
+        "keyed enforcement must survive orphan cleanup"
+    );
+    // The staging name is reusable immediately.
+    ok(&engine, "CREATE TABLE __ctas_999_0 (id LONG)");
+}
+
+// CTAS crash-boundary fault tests live in tests/keyed_ctas_crash.rs
+// (their own binary: the batch fault point is process-global).

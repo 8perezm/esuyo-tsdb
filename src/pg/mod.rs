@@ -1332,6 +1332,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::NotNull(_) => "23502",
         EngineError::UniqueViolation(_) => "23505",
         EngineError::ConflictTargetMismatch(_) => "42P10",
+        EngineError::PkIndexLimit(_) => "53400",
         EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",

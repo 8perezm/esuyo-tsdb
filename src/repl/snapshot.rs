@@ -1339,6 +1339,15 @@ pub fn install_snapshot(
             }
         }
     }
+    // PRIMARY KEY indexes are memory-only: rebuild every keyed
+    // table's index from the installed tree (also covers tables
+    // registered from the manifest above and file-rediscovered
+    // ones) before the watermark advances past the install.
+    for t in &manifest.tables {
+        if let Ok(handle) = engine.lookup_table(&t.name) {
+            crate::sql::keyed::rebuild_pk_index(engine, &handle);
+        }
+    }
     state.forget_synced();
     // Force (not advance): a snapshot older than this node's
     // applied seq replaces the tree and resets the WAL to

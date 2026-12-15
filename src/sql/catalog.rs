@@ -1892,6 +1892,14 @@ pub struct TableHandle {
     /// discovery/apply. Tables without a key pay only this
     /// empty-vec check on the append seam.
     primary_key: Vec<String>,
+    /// In-memory live-key index for keyed tables (canonical key
+    /// encodings → membership), so enforcement costs O(batch)
+    /// instead of a full scan per statement. Shared (`Arc`) across
+    /// handle swaps: ALTER/RENAME publish hands this same index to
+    /// the successor handle, so it stays exact without a rebuild.
+    /// Unkeyed tables hold an always-empty index. See
+    /// `super::keyed::PkIndex` for the maintenance seams and bounds.
+    pk_index: std::sync::Arc<super::keyed::PkIndex>,
     /// Schema version (design §4.1): 1 at CREATE, +1 per ALTER.
     /// Loaded from the `.schema` `#version` header at discovery;
     /// in-memory/virtual handles are version 1 until ALTER swaps
@@ -2116,6 +2124,12 @@ impl TableHandle {
             .iter()
             .filter_map(|name| self.schema.iter().position(|c| &c.name == name))
             .collect()
+    }
+
+    /// This keyed table's in-memory live-key index (empty for
+    /// unkeyed tables, which never consult it).
+    pub(crate) fn pk_index(&self) -> &std::sync::Arc<super::keyed::PkIndex> {
+        &self.pk_index
     }
 
     /// Schema version (design §4.1): 1 at CREATE, +1 per ALTER.
@@ -3203,6 +3217,7 @@ impl TableHandle {
             kind: TableKind::Mem(mem),
             cluster_by: None,
             primary_key: Vec::new(),
+            pk_index: super::keyed::PkIndex::new(),
             schema_version: 1,
             table_id: 0,
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
@@ -4449,6 +4464,34 @@ impl crate::Engine {
         schema_version: u64,
         mem: Arc<MemTable>,
     ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_with_mem_pk_index(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            mem,
+            None,
+        )
+    }
+
+    /// [`Self::make_table_handle_with_mem_pk`] with an explicit
+    /// prebuilt PRIMARY KEY index (ALTER/RENAME publish transfers
+    /// the predecessor handle's index so enforcement stays exact
+    /// across the swap).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_with_mem_pk_index(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+        mem: Arc<MemTable>,
+        pk_index: Option<std::sync::Arc<super::keyed::PkIndex>>,
+    ) -> Result<Arc<TableHandle>> {
         match self.backend() {
             Backend::Mem { .. } => {
                 let mut schema = schema;
@@ -4459,6 +4502,7 @@ impl crate::Engine {
                     kind: TableKind::Mem(mem),
                     cluster_by,
                     primary_key,
+                    pk_index: pk_index.unwrap_or_else(super::keyed::PkIndex::new),
                     schema_version,
                     table_id,
                     commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
@@ -4470,7 +4514,7 @@ impl crate::Engine {
                     subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
                 }))
             }
-            Backend::Disk { .. } => self.make_table_handle_cluster_versioned_pk(
+            Backend::Disk { .. } => self.make_table_handle_cluster_versioned_pk_index(
                 name,
                 schema,
                 cluster_by,
@@ -4478,6 +4522,7 @@ impl crate::Engine {
                 table_id,
                 schema_version,
                 true,
+                pk_index,
             ),
         }
     }
@@ -4537,6 +4582,32 @@ impl crate::Engine {
         schema_version: u64,
         persist_cluster: bool,
     ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_cluster_versioned_pk_index(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            persist_cluster,
+            None,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster_versioned_pk`] with an
+    /// explicit prebuilt PRIMARY KEY index (ALTER/RENAME publish).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_cluster_versioned_pk_index(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+        persist_cluster: bool,
+        pk_index: Option<std::sync::Arc<super::keyed::PkIndex>>,
+    ) -> Result<Arc<TableHandle>> {
         self.make_table_handle_inner(
             name,
             schema,
@@ -4545,6 +4616,7 @@ impl crate::Engine {
             table_id,
             schema_version,
             persist_cluster,
+            pk_index,
         )
     }
 
@@ -4606,7 +4678,31 @@ impl crate::Engine {
         table_id: u64,
         schema_version: u64,
     ) -> Result<Arc<TableHandle>> {
-        self.make_table_handle_cluster_versioned_pk(
+        self.make_table_handle_cluster_versioned_unpersisted_pk_index(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            None,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster_versioned_unpersisted_pk`]
+    /// with an explicit prebuilt PRIMARY KEY index.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_cluster_versioned_unpersisted_pk_index(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+        pk_index: Option<std::sync::Arc<super::keyed::PkIndex>>,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_cluster_versioned_pk_index(
             name,
             schema,
             cluster_by,
@@ -4614,6 +4710,7 @@ impl crate::Engine {
             table_id,
             schema_version,
             false,
+            pk_index,
         )
     }
 
@@ -4627,6 +4724,7 @@ impl crate::Engine {
         table_id: u64,
         schema_version: u64,
         persist_cluster: bool,
+        pk_index: Option<std::sync::Arc<super::keyed::PkIndex>>,
     ) -> Result<Arc<TableHandle>> {
         crate::types::normalize_column_ids(&mut schema);
         let kind = match self.backend() {
@@ -4711,6 +4809,7 @@ impl crate::Engine {
             kind,
             cluster_by,
             primary_key,
+            pk_index: pk_index.unwrap_or_else(super::keyed::PkIndex::new),
             schema_version,
             table_id,
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),

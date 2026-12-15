@@ -659,6 +659,336 @@ pub(crate) fn full_row_where(schema: &[ColumnDef], full_row: &[Value]) -> Option
     and_chain(parts)
 }
 
+// ---------------------------------------------------------------------------
+// In-memory PRIMARY KEY index (per keyed table)
+// ---------------------------------------------------------------------------
+//
+// The index holds the canonical encoding of every live key of one
+// keyed table, so a keyed INSERT/UPSERT costs O(batch), independent
+// of table size (previously each statement scanned every live key).
+// It lives on the `TableHandle` and is maintained at every mutation
+// seam: leader appends and replication Append apply add keys,
+// DELETE commits and COPY commits rebuild it, TRUNCATE clears it,
+// ALTER/RENAME hand the same `Arc` to the successor handle, and
+// discovery / snapshot install rebuild it from the live rows before
+// WAL replay resumes incremental maintenance. UPDATE never touches
+// it (PRIMARY KEY columns are immutable: assignment is refused).
+//
+// Memory is bounded by key count AND encoded key bytes. Exceeding
+// the bound on the INSERT path is a clear `PkIndexLimit` error
+// (`53400`) raised before anything is logged; exceeding it during a
+// rebuild (open/snapshot) degrades the table to scan enforcement
+// (`existing_key_set`, still exact) instead of bricking the node.
+
+/// Hard cap on indexed keys per keyed table.
+pub(crate) const PK_INDEX_MAX_KEYS: usize = 4_000_000;
+/// Hard cap on total encoded key bytes per keyed table (256 MiB).
+pub(crate) const PK_INDEX_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Default)]
+struct PkIndexInner {
+    set: std::collections::HashSet<Vec<u8>>,
+    bytes: usize,
+    /// Set when a rebuild exceeded the bound: the set is empty and
+    /// enforcement falls back to a full scan (exact, just slower).
+    overflowed: bool,
+}
+
+/// Per-table live-key index. Lock order: the table's delete lock,
+/// then its commit lock, then this mutex — and the mutex is never
+/// held across I/O, scans, or replication waits (rebuilds scan
+/// unlocked and swap under the lock), so apply paths that run on the
+/// same thread as a submitting statement cannot deadlock with it.
+pub(crate) struct PkIndex {
+    inner: parking_lot::Mutex<PkIndexInner>,
+    max_keys: usize,
+    max_bytes: usize,
+}
+
+impl PkIndex {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        Self::with_limits(PK_INDEX_MAX_KEYS, PK_INDEX_MAX_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_keys: usize, max_bytes: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner: parking_lot::Mutex::new(PkIndexInner::default()),
+            max_keys,
+            max_bytes,
+        })
+    }
+
+    pub(crate) fn is_overflowed(&self) -> bool {
+        self.inner.lock().overflowed
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner.lock().set.len()
+    }
+
+    pub(crate) fn contains(&self, key: &[u8]) -> bool {
+        self.inner.lock().set.contains(key)
+    }
+
+    /// Pre-append gate: every key must be new (not in the index, not
+    /// repeated inside `keys`) and the index must stay within its
+    /// bound after adding the batch. Errors leave the index
+    /// untouched. `keys` are the batch's distinct proposed keys in
+    /// encounter order (duplicates inside the batch are detected
+    /// here, so callers may pass raw per-row keys).
+    pub(crate) fn check_batch(
+        &self,
+        keys: &[Vec<u8>],
+        table: &str,
+        pk_names: &[String],
+    ) -> Result<()> {
+        let inner = self.inner.lock();
+        if inner.overflowed {
+            return Ok(()); // caller falls back to scan enforcement
+        }
+        let mut fresh: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        let mut fresh_bytes: usize = 0;
+        for key in keys {
+            if inner.set.contains(key.as_slice()) || !fresh.insert(key.as_slice()) {
+                return Err(unique_violation(table, pk_names));
+            }
+            fresh_bytes += key.len();
+        }
+        if inner.set.len() + fresh.len() > self.max_keys
+            || inner.bytes + fresh_bytes > self.max_bytes
+        {
+            return Err(Error::PkIndexLimit(format!(
+                "table {table:?} PRIMARY KEY index bound exceeded \
+                 ({} keys / {} bytes; limits {} keys / {} bytes)",
+                inner.set.len() + fresh.len(),
+                inner.bytes + fresh_bytes,
+                self.max_keys,
+                self.max_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record successfully appended keys. Idempotent per key (a
+    /// replayed Append re-adds the same keys). If a concurrent
+    /// mutation pushed the index over its bound since `check_batch`,
+    /// the index degrades to overflow (scan enforcement) instead of
+    /// silently losing keys.
+    pub(crate) fn insert_keys(&self, keys: &[Vec<u8>]) {
+        let mut inner = self.inner.lock();
+        if inner.overflowed {
+            return;
+        }
+        for key in keys {
+            if inner.set.insert(key.clone()) {
+                inner.bytes += key.len();
+            }
+        }
+        if inner.set.len() > self.max_keys || inner.bytes > self.max_bytes {
+            inner.set.clear();
+            inner.bytes = 0;
+            inner.overflowed = true;
+        }
+    }
+
+    /// Forget keys of rows a statement deleted (standalone DELETE
+    /// path; replicated deletes rebuild instead — see
+    /// [`rebuild_pk_index`]).
+    #[allow(dead_code)] // unit-tested; standalone paths rebuild instead
+    pub(crate) fn remove_keys(&self, keys: &[Vec<u8>]) {
+        let mut inner = self.inner.lock();
+        if inner.overflowed {
+            return;
+        }
+        for key in keys {
+            if inner.set.remove(key) {
+                inner.bytes -= key.len();
+            }
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.lock();
+        inner.set.clear();
+        inner.bytes = 0;
+        inner.overflowed = false;
+    }
+
+    /// Degrade to scan enforcement (empty set, overflow flag set) —
+    /// used when a rebuild scan itself fails.
+    pub(crate) fn mark_overflowed(&self) {
+        let mut inner = self.inner.lock();
+        inner.set.clear();
+        inner.bytes = 0;
+        inner.overflowed = true;
+    }
+
+    /// Swap in a rebuilt set (discovery, snapshot install, DELETE /
+    /// TxCommit apply). Over-bound sets degrade to overflow.
+    pub(crate) fn replace(&self, set: std::collections::HashSet<Vec<u8>>) {
+        let mut inner = self.inner.lock();
+        let bytes: usize = set.iter().map(|k| k.len()).sum();
+        if set.len() > self.max_keys || bytes > self.max_bytes {
+            inner.set.clear();
+            inner.bytes = 0;
+            inner.overflowed = true;
+            return;
+        }
+        inner.bytes = bytes;
+        inner.set = set;
+        inner.overflowed = false;
+    }
+}
+
+/// Rebuild `handle`'s index from the live rows (SELECT executor, so
+/// tombstones/patches already applied). No-op for unkeyed tables.
+/// The scan runs WITHOUT the index lock; only the swap takes it.
+pub(crate) fn rebuild_pk_index(engine: &crate::Engine, handle: &super::catalog::TableHandle) {
+    if !handle.is_keyed() {
+        return;
+    }
+    let pk_names = handle.primary_key().to_vec();
+    // The scan must not take the Raft leader-read gate: rebuilds run
+    // inside SM apply, where ReadIndex confirmation would wait on
+    // the very apply that is blocked scanning (see sql/mod.rs).
+    match super::with_raft_read_gate_skipped(|| existing_key_set(engine, handle.name(), &pk_names))
+    {
+        Ok(set) => handle.pk_index().replace(set),
+        Err(e) => {
+            // Never brick on index maintenance: degrade to scan.
+            eprintln!(
+                "warning: PRIMARY KEY index rebuild for {:?} failed ({e}); \
+                 falling back to scan enforcement",
+                handle.name()
+            );
+            handle.pk_index().mark_overflowed();
+        }
+    }
+}
+
+/// Reserved name prefix for CREATE TABLE AS staging tables
+/// (created, loaded, then renamed into place so the statement is
+/// atomic under a crash). Discovery deletes any table with this
+/// prefix: a visible staging table can only be a crash orphan —
+/// the rename publish is the commit point. User tables must not
+/// use the prefix (documented in USER-GUIDE).
+pub(crate) const CTAS_STAGING_PREFIX: &str = "__ctas_";
+
+pub(crate) fn is_ctas_staging(name: &str) -> bool {
+    name.starts_with(CTAS_STAGING_PREFIX)
+}
+
+/// SQL literal for one value (for the PK-equality lookup SELECTs this
+/// module builds; never applied to floats in practice — REAL/DOUBLE
+/// PRIMARY KEYs are refused at CREATE).
+pub(crate) fn value_sql_literal(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_string(),
+        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        Value::Long(n) => n.to_string(),
+        Value::Float(f) => format!("{f}"),
+        Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::Timestamp(ns) => {
+            format!("'{}'", crate::sql::value::format_timestamp_ns(*ns))
+        }
+        Value::Numeric(d) => d.to_display_string(),
+        Value::Uuid(u) => format!("'{u}'"),
+    }
+}
+
+/// `SELECT <all cols> FROM <table> WHERE <pk col> = <literal> AND …`
+/// fetching the stored row for one key (ON CONFLICT pre-evaluation).
+pub(crate) fn pk_lookup_sql(
+    schema: &[ColumnDef],
+    pk_indexes: &[usize],
+    table: &str,
+    key_row: &[Value],
+) -> String {
+    let cols: Vec<String> = schema.iter().map(|c| quote_ident(&c.name)).collect();
+    let conds: Vec<String> = pk_indexes
+        .iter()
+        .map(|&idx| {
+            format!(
+                "{} = {}",
+                quote_ident(&schema[idx].name),
+                value_sql_literal(key_row.get(idx).unwrap_or(&Value::Null))
+            )
+        })
+        .collect();
+    format!(
+        "SELECT {} FROM {} WHERE {}",
+        cols.join(", "),
+        quote_ident(table),
+        conds.join(" AND ")
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Statement record capture (atomic multi-record statements)
+// ---------------------------------------------------------------------------
+//
+// `INSERT … ON CONFLICT DO UPDATE` (updates + appends) and
+// `CREATE TABLE AS` (create + appends) must reach the WAL/Raft log as
+// ONE `Batch` frame/entry so a crash cannot split the statement
+// (all-or-nothing on leader, restart replay, and every follower).
+// While capture is active on this thread, the leader record seams
+// (`log_and_apply_locked`, the pipelined INSERT submit/finish, Raft
+// `pipeline_submit`/`propose_blocking`) push their `RecordKind`s
+// into the capture buffer INSTEAD of logging/applying them. The
+// statement then flushes once ([`crate::sql::exec`] `flush_capture`):
+// one Batch frame logged and applied under the repl write lock
+// (manual) or one Raft entry (Raft). On any error before the flush
+// the buffer is discarded and nothing was applied or logged — the
+// pre-flush state is the atomic abort point; after the flush the
+// frame is the atomic commit point. Same-table concurrent writers
+// cannot interleave a split either way: keyed inserts/upserts hold
+// the target table's delete+commit guards across the whole
+// statement, and different-table appends reserve positions in their
+// own partitions.
+
+thread_local! {
+    static RECORD_CAPTURE: std::cell::RefCell<Vec<Vec<crate::repl::record::RecordKind>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Begin capturing leader records on this thread. Returns nothing;
+/// pair with [`capture_take`] (flush) or [`capture_discard`] (abort).
+/// Nesting is supported (a stack); only the innermost buffer collects.
+pub(crate) fn capture_begin() {
+    RECORD_CAPTURE.with(|c| c.borrow_mut().push(Vec::new()));
+}
+
+pub(crate) fn capture_active() -> bool {
+    RECORD_CAPTURE.with(|c| !c.borrow().is_empty())
+}
+
+/// Push one record into the innermost capture buffer (`Batch`
+/// entries are flattened, matching how the pipeline seams would
+/// have flattened them into the statement batch). No-op when capture
+/// is inactive — callers check [`capture_active`] first anyway.
+pub(crate) fn capture_push(kind: crate::repl::record::RecordKind) {
+    RECORD_CAPTURE.with(|c| {
+        let mut stack = c.borrow_mut();
+        if let Some(buf) = stack.last_mut() {
+            match kind {
+                crate::repl::record::RecordKind::Batch { entries } => buf.extend(entries),
+                other => buf.push(other),
+            }
+        }
+    });
+}
+
+/// Pop the innermost capture buffer (flush path).
+pub(crate) fn capture_take() -> Vec<crate::repl::record::RecordKind> {
+    RECORD_CAPTURE.with(|c| c.borrow_mut().pop().unwrap_or_default())
+}
+
+/// Pop and drop the innermost capture buffer (abort path).
+pub(crate) fn capture_discard() {
+    let _ = capture_take();
+}
+
 /// RETURNING-shaped projection of one materialised row into the
 /// target's `RETURNING` output expressions is the executor's job;
 /// this helper only keeps `rows_equal`/`encode_key` honest in tests.
@@ -717,5 +1047,70 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn pk_index_batch_check_insert_remove_and_bounds() {
+        let idx = PkIndex::with_limits(3, 1024);
+        let names = vec!["id".to_string()];
+        let k = |n: i64| encode_key(&[Value::Long(n)], &[0]);
+        // Happy path + within-batch duplicate detection.
+        idx.check_batch(&[k(1), k(2)], "t", &names).unwrap();
+        assert!(matches!(
+            idx.check_batch(&[k(1), k(1)], "t", &names),
+            Err(Error::UniqueViolation(_))
+        ));
+        idx.insert_keys(&[k(1), k(2)]);
+        assert!(idx.contains(&k(1)) && idx.contains(&k(2)));
+        // Existing key check + idempotent re-insert.
+        assert!(matches!(
+            idx.check_batch(&[k(1)], "t", &names),
+            Err(Error::UniqueViolation(_))
+        ));
+        idx.insert_keys(&[k(1)]);
+        assert_eq!(idx.len(), 2);
+        // Count bound: 2 present + 2 fresh > 3 → clear error, index unchanged.
+        assert!(matches!(
+            idx.check_batch(&[k(3), k(4)], "t", &names),
+            Err(Error::PkIndexLimit(_))
+        ));
+        assert!(!idx.contains(&k(3)));
+        // Remove frees budget.
+        idx.remove_keys(&[k(1), k(99)]);
+        assert!(!idx.contains(&k(1)));
+        idx.check_batch(&[k(3), k(4)], "t", &names).unwrap();
+        // Byte bound.
+        let tiny = PkIndex::with_limits(100, 4);
+        assert!(matches!(
+            tiny.check_batch(&[k(1)], "t", &names),
+            Err(Error::PkIndexLimit(_))
+        ));
+        // Rebuild over bound degrades to overflow, never panics.
+        let over: std::collections::HashSet<Vec<u8>> = (0..4).map(k).collect();
+        idx.replace(over);
+        assert!(idx.is_overflowed());
+        assert_eq!(idx.len(), 0);
+        idx.clear();
+        assert!(!idx.is_overflowed());
+    }
+
+    #[test]
+    fn record_capture_buffers_flattens_and_discards() {
+        use crate::repl::record::RecordKind;
+        assert!(!capture_active());
+        capture_begin();
+        assert!(capture_active());
+        capture_push(RecordKind::Noop);
+        capture_push(RecordKind::Batch {
+            entries: vec![RecordKind::Noop, RecordKind::Noop],
+        });
+        let taken = capture_take();
+        assert_eq!(taken.len(), 3);
+        assert!(!capture_active());
+        capture_begin();
+        capture_push(RecordKind::Noop);
+        capture_discard();
+        assert!(!capture_active());
+        assert!(capture_take().is_empty());
     }
 }

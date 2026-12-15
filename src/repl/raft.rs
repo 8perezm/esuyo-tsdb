@@ -2638,6 +2638,18 @@ impl RaftRuntime {
         entries: Vec<RecordKind>,
     ) -> Result<std::sync::mpsc::Receiver<Result<u64>>> {
         self.ensure_leader_for_write()?;
+        // Atomic-statement record capture (keyed upsert / CTAS
+        // publish): buffer the entries instead of proposing; the
+        // flush proposes them as ONE Raft entry. The receiver is
+        // preloaded with a dummy index 0 — capture-aware callers
+        // (the append path) complete their pipeline reservation and
+        // skip commit/apply waits while capture is active.
+        if crate::sql::keyed::capture_active() {
+            crate::sql::keyed::capture_push(RecordKind::Batch { entries });
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(Ok(0));
+            return Ok(rx);
+        }
         let kind = if entries.len() == 1 {
             entries.into_iter().next().unwrap_or(RecordKind::Noop)
         } else {

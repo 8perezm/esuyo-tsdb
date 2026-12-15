@@ -475,6 +475,17 @@ constraint is named `{table}_pkey`, as in PostgreSQL.
 checked across *all* daily partitions. Tables without a key are
 unaffected and pay nothing for the check.
 
+Each keyed table maintains an in-memory index of its live keys, so
+a keyed `INSERT`/`ON CONFLICT` costs O(batch) — flat no matter how
+large the table grows (rebuilding the index from live rows happens
+at open, snapshot install, and after row-removing commits;
+`UPDATE` never changes keys). The index is memory-bounded (at most
+4,000,000 keys and 256 MiB of encoded key bytes per table): an
+`INSERT` that would exceed the bound fails cleanly with `53400`
+before anything is logged, and a table whose index cannot be rebuilt
+within the bound at open falls back to exact scan enforcement
+(correct, just slower) rather than failing to open.
+
 ```sql
 INSERT INTO accounts VALUES (1, 100.00);
 INSERT INTO accounts VALUES (1, 50.00);
@@ -526,11 +537,15 @@ ignore.** Upgrade every node before creating keyed tables on a
 replicated cluster; a fenced node must be rebuilt/rejoined on the
 new binary. The same applies to view records (kinds 27/28 below).
 
-*Crash window (replicated upserts):* a `DO UPDATE` upsert is an
-`UpdateCommit` followed by `Append` records, not one atomic batch.
-A crash between them can leave the updates applied and the plain
-inserts missing (never the reverse, never duplicates). Standalone
-nodes apply in memory under lock and do not have this window.
+*Atomic upserts:* on replicated nodes (manual WAL and Raft) an
+upsert that updates is buffered and flushed as ONE `Batch`
+frame/entry — the `UpdateCommit`(s) and `Append`(s) commit or abort
+together on the leader, after restart replay, and on every
+follower. There is no crash window between the updates and the
+inserts. Backups are plain tree copies (`.primarykey` travels
+with the tree and lock state is excluded), so a backup-restored
+keyed table reopens keyed with its index rebuilt from the
+restored live rows.
 
 **TRUNCATE** empties one or more tables
 (`TRUNCATE [TABLE] t1[, t2 …] [RESTART IDENTITY] [IF EXISTS]`).
@@ -547,10 +562,19 @@ names/types (`CREATE TABLE t AS SELECT …`, optionally with an
 explicit renames list `CREATE TABLE t (a, b) AS SELECT …`;
 `IF NOT EXISTS` / `OR REPLACE` work as for `CREATE TABLE`).
 Text outputs are stored as dictionary text (`SYMBOL`). Duplicate
-or invalid output column names fail schema validation. The create
-and the row load are two log records: a crash between them can
-leave an empty (or partially loaded) table — rebuild with
-`CREATE OR REPLACE TABLE … AS` to retry.
+or invalid output column names fail schema validation. Rows are
+loaded into a staging table (`__ctas_<pid>_<n>`) and published by
+renaming it into place — the rename is the commit point, so a
+crash before it leaves the final name untouched (an `OR REPLACE`
+target keeps its old contents) and the staging orphan is removed
+at next open; on replicated nodes the publish (drop of the
+replaced name + rename) rides one atomic `Batch` frame/entry.
+One residual window: on a *standalone* node with `OR REPLACE`, a
+crash exactly between dropping the old table and the rename
+loses the old table (the new one never appears) rather than
+publishing a partial one. Do not create user tables named with
+the reserved `__ctas_` prefix — discovery deletes them as
+staging orphans.
 
 **UPDATE … FROM** and **DELETE … USING** take exactly one plain
 source table (no joins, subqueries or views as the source);

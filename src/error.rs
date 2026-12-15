@@ -232,6 +232,13 @@ pub enum Error {
     )]
     ConflictTargetMismatch(String),
 
+    /// A keyed table's in-memory PRIMARY KEY index would exceed its
+    /// configured bound (key count / key bytes). The statement is
+    /// rejected before anything is logged or appended. Surfaced as
+    /// SQLSTATE `53400` (`configuration_limit_exceeded`).
+    #[error("primary-key index limit exceeded: {0}")]
+    PkIndexLimit(String),
+
     /// `currval` was called for a sequence this session has not advanced
     /// with `nextval` (design §10.6). Surfaced as SQLSTATE `55000`.
     #[error("currval of sequence {0} is not yet defined in this session")]
