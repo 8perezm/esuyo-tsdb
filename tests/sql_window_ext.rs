@@ -1122,12 +1122,12 @@ fn median_far_apart_timestamps_no_overflow() {
             text_rows(engine, "SELECT MEDIAN(ts) FROM far"),
             vec![row(&[Some("1975-01-01 12:00:00.000000")])]
         );
-        // DATE inputs reach the median kernel as timestamp values in this
-        // engine; the important point is that the far-apart midpoint is the
-        // in-range 1975 value rather than a wrapped 1682 timestamp.
+        // DATE columns keep their DATE type (date fix), so the median of
+        // two far-apart days is a DATE; the important point is that the
+        // midpoint is the in-range 1975 day rather than a wrapped 1682 value.
         assert_eq!(
             text_rows(engine, "SELECT MEDIAN(d) FROM far"),
-            vec![row(&[Some("1975-01-01 12:00:00.000000")])]
+            vec![row(&[Some("1975-01-01")])]
         );
         // The window form routes through the same helper: the first row's
         // frame holds only 1700, the second holds both endpoints.
