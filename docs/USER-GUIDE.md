@@ -190,18 +190,31 @@ SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
 (2 rows)
 ```
 
-Statements autocommit: there are no real transactions. `BEGIN` /
-`COMMIT` / `ROLLBACK` are accepted and the transaction-status byte is
-tracked, but a write is visible immediately and `ROLLBACK` does not
-undo it (it raises a WARNING notice if the transaction wrote).
-`SAVEPOINT name` / `RELEASE SAVEPOINT name` /
-`ROLLBACK TO [SAVEPOINT] name` are likewise accepted but are no-ops:
-they record nothing and undo nothing (like `ROLLBACK` here), so any
-write applied since the savepoint stays applied. Only the aborted
-state behaves like PostgreSQL: after an error inside a transaction,
-statements are rejected with `25P02` until `ROLLBACK` (or
-`ROLLBACK TO SAVEPOINT`, which clears the aborted state like
-PostgreSQL without undoing writes). See
+Outside an explicit block, statements autocommit. Inside
+`BEGIN` … `COMMIT`, `INSERT` and `COPY FROM` are **staged**: other
+sessions cannot see the rows until `COMMIT`, at which point they
+appear all at once (across day partitions, across several tables in
+one block, replicas and Raft); `ROLLBACK`, a dropped connection, or
+a crash before `COMMIT` discards them. Your own session *can* read
+its staged rows back — selects, aggregates and joins see committed
+plus staged data — while other sessions see nothing until `COMMIT`.
+`COMMIT` of a failed block discards everything staged and answers
+with the `ROLLBACK` tag, exactly like PostgreSQL. `SAVEPOINT` /
+`ROLLBACK TO` / `RELEASE` undo to the savepoint correctly (unknown
+names are error `3B001`), and after an error the block is in the
+PostgreSQL failed state — statements are rejected with `25P02`
+until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`. `INSERT … SELECT`
+stages transactionally like a plain `INSERT`. `UPDATE`, `DELETE`
+and DDL cannot stage, so inside a block they run immediately (after
+publishing any staged rows first, preserving statement order) with
+a `WARNING` that they are not covered by the transaction; a later
+`ROLLBACK` repeats a warning listing exactly what remains applied.
+The one refused shape is `COPY … TO` / `SUBSCRIBE` by the owning
+session while rows are staged (`0A000`) — commit first. Staged data
+is bounded by the query memory limit (`53200` when exceeded,
+nothing staged). Full semantics, including what autocommit-off
+drivers experience, are in
+[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md). See also
 [Limits](#limits-and-differences-from-postgresql).
 
 On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
@@ -1706,10 +1719,18 @@ are coalesced server-side). Server-side cursors (`DECLARE`) are
 rejected with `0A000` — use `fetchmany` instead; psycopg cursor objects
 without a name work normally.
 
-Because statements autocommit, prefer `autocommit=True` unless you
-really want psycopg to drive `BEGIN`/`COMMIT`: `commit()` behaves as
-expected, but `rollback()` does not undo writes already applied (the
-documented deviation, verified in the check script).
+With the default `autocommit=False`, psycopg drives a real
+`BEGIN` … `COMMIT` and the ordinary script just works: create
+tables, insert into several of them, select them back (you see your
+own staged rows), delete, update, then `commit()` — your batch is
+invisible to everyone else until then, and `rollback()` genuinely
+discards everything still staged. Two behaviours to know about:
+`UPDATE`/`DELETE`/DDL inside the block run immediately (not covered
+by the transaction — a `WARNING` notice says so, and a later
+`rollback()` repeats a warning listing what remains applied; check
+`conn.pgconn.notices` / your notice handler), and `commit()` of a
+failed block discards all staged rows and reports `ROLLBACK`, as in
+PostgreSQL. See [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
 
 ## Replication (manual leader/replica)
 
@@ -2016,12 +2037,19 @@ each verified against the code/tests on this branch:
 - **One user, no privileges.** `--user` (default `esuyo`) is the only
   accepted name; nothing per-table. Password required unless
   `--auth trust`, which is refused on non-loopback listen addresses.
-- **No real transactions.** Autocommit underneath; `ROLLBACK` does not
-  undo applied writes (a WARNING is sent when the transaction wrote),
-  and a failed transaction rejects statements with `25P02` until
-  `ROLLBACK`. `SAVEPOINT` / `RELEASE SAVEPOINT` /
-  `ROLLBACK TO SAVEPOINT` are accepted no-ops that undo nothing (only
-  the aborted state is cleared, as in PostgreSQL). `BEGIN READ ONLY`
+- **Explicit transactions stage `INSERT`/`COPY FROM` (and
+  `INSERT … SELECT`)** (see
+  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): rows are
+  invisible to other sessions until `COMMIT` — atomically, across
+  day partitions and across several tables in one block —
+  `ROLLBACK`/disconnect/crash discard them, savepoints undo
+  correctly, and a failed block rejects statements with `25P02`
+  until rollback; `COMMIT` of a failed block discards everything
+  (tag `ROLLBACK`). Your own session reads its staged rows back.
+  `UPDATE`/`DELETE`/DDL inside a block run immediately with a
+  `WARNING` (staged rows publish first; `ROLLBACK` lists what
+  remains applied), and `COPY TO`/`SUBSCRIBE` by the owning session
+  while rows are staged is refused (`0A000`). `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce
   read-only.
 - **Unsupported SQL:** `MERGE`, correlated

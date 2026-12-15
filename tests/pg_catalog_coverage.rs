@@ -913,8 +913,8 @@ async fn describe_c_main_listing_queries_replay() {
 }
 
 /// pgjdbc savepoint cycle + transaction-isolation GUCs over the wire:
-/// SAVEPOINT/RELEASE are accepted no-ops inside a transaction block
-/// (25P01 outside), ROLLBACK TO clears the aborted state exactly like
+/// SAVEPOINT/RELEASE operate on the staged buffer inside a
+/// transaction block (25P01 outside), ROLLBACK TO clears the aborted state exactly like
 /// PostgreSQL, and SHOW/SET TRANSACTION ISOLATION LEVEL round-trip
 /// (pgjdbc `getTransactionIsolation` issues the SHOW).
 #[tokio::test(flavor = "multi_thread")]

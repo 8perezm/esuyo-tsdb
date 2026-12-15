@@ -257,6 +257,13 @@ pub enum Error {
     /// `53200` (out of memory).
     #[error("result would exceed the per-statement memory limit: {0}")]
     ResultTooLarge(String),
+
+    /// A `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT` named a
+    /// savepoint that does not exist in the current explicit
+    /// transaction block (design `TRANSACTIONS.md`). Surfaced over
+    /// PostgreSQL as SQLSTATE `3B001` (invalid_savepoint_specification).
+    #[error("savepoint {0:?} does not exist")]
+    InvalidSavepoint(String),
 }
 
 /// Convenience alias used throughout the crate.

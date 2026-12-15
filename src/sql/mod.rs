@@ -27,6 +27,7 @@
 pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub(crate) mod exec;
+pub(crate) mod explicit_tx;
 pub(crate) mod expr;
 pub(crate) mod ext_agg;
 pub(crate) mod financial;
@@ -258,6 +259,15 @@ pub struct Engine {
     /// before rows are materialised and committed via `SeqAlloc` WAL
     /// records. Shared with WAL apply/replay for max-set convergence.
     pub(crate) sequences: Arc<sequences::SequenceAllocator>,
+    /// Open explicit transaction blocks keyed by pgwire session id
+    /// (design `TRANSACTIONS.md`): rows staged in memory, invisible
+    /// to every other session until `explicit_tx_commit` publishes
+    /// them through the atomic-COPY substrate. Empty — and the
+    /// atomic below false — whenever no session is inside BEGIN, so
+    /// autocommit statements pay one relaxed load.
+    pub(crate) explicit_txs:
+        std::sync::Mutex<std::collections::HashMap<u64, explicit_tx::ExplicitTxState>>,
+    pub(crate) explicit_tx_any_active: std::sync::atomic::AtomicBool,
 }
 
 impl Engine {
@@ -290,6 +300,8 @@ impl Engine {
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
             sequences,
+            explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -331,6 +343,8 @@ impl Engine {
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
             sequences,
+            explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
         };
         // Load durable sequence high-water before WAL replay: replay's
         // max-set observations can only advance it, never reuse a value.
@@ -920,8 +934,16 @@ impl Engine {
         }
         // Phase 7b fast INSERT: literal VALUES templates bypass
         // sqlparser/planner and append straight into typed columns.
-        // Shapes outside the template grammar fall back below.
-        if let Some(res) = exec::try_fast_insert(self, sql, &[], &[], token.as_deref()) {
+        // Shapes outside the template grammar fall back below. Inside
+        // an explicit transaction block the fast path is skipped
+        // entirely: the statement must stage, not append
+        // (TRANSACTIONS.md). Autocommit pays one relaxed atomic load.
+        let fast_insert = if self.explicit_tx_is_active_current() {
+            None
+        } else {
+            exec::try_fast_insert(self, sql, &[], &[], token.as_deref())
+        };
+        if let Some(res) = fast_insert {
             let rows = res?;
             return Ok((
                 QueryResult::Command {
@@ -1304,6 +1326,14 @@ impl Engine {
                 return Ok((r, ExecStats::default()));
             }
         }
+        // Read-your-own-writes: intern this session's staged symbol
+        // strings BEFORE the dict snapshot so partition pruning and
+        // attribute selection resolve symbols that exist only in
+        // staged rows (append-only interning; see explicit_tx.rs).
+        if self.explicit_tx_is_active_current() {
+            let sid = sequences::current_session_id();
+            self.explicit_tx_preintern_staged(sid);
+        }
         // A catalog-refreshing caller passes its merged snapshot
         // (database + virtual-catalog overlay) so literals and
         // virtual-table ids resolve in one id space; everyone else
@@ -1311,11 +1341,34 @@ impl Engine {
         let dict = dict_override.unwrap_or_else(|| self.symbol_snapshot());
         let now_ns = value::now_ns();
         let mut stats = ExecStats {
-            cancel_token: token,
+            cancel_token: token.clone(),
             ..ExecStats::default()
         };
         stats.check_cancel()?;
         let mut extras = extras;
+        // Explicit transaction blocks (TRANSACTIONS.md): the
+        // pre-parser extras below (SEAL/COMPRESS/VACUUM/ALTER) are
+        // DDL/layout statements that cannot stage — they run
+        // immediately as in autocommit, after publishing any staged
+        // rows first (order preserved), with a WARNING queued and
+        // the effect recorded for a later ROLLBACK recap.
+        if self.explicit_tx_is_active_current() {
+            let extras_what = if extras.seal.is_some() {
+                Some("SEAL TABLE")
+            } else if extras.compress.is_some() {
+                Some("COMPRESS")
+            } else if extras.vacuum.is_some() {
+                Some("VACUUM")
+            } else if extras.alter.is_some() {
+                Some("ALTER TABLE")
+            } else {
+                None
+            };
+            if let Some(what) = extras_what {
+                let sid = sequences::current_session_id();
+                self.explicit_tx_non_tx_statement(sid, what, token.as_deref())?;
+            }
+        }
         // Phase 7a: SEAL TABLE was rewritten to a dummy SELECT by the
         // pre-parser; dispatch it as its own plan kind here.
         if let Some(seal) = extras.seal.take() {
@@ -1355,6 +1408,69 @@ impl Engine {
             std::sync::Arc::new(std::sync::Mutex::new(ts_syntax::TsCursor::new(extras)));
         let plan = plan::plan_statement(self, stmt, std::sync::Arc::clone(&ts_cursor))?;
         ts_syntax::lock_cursor(&ts_cursor).finish()?;
+        // Explicit transaction blocks (docs/design/TRANSACTIONS.md):
+        // when the calling session is inside BEGIN, INSERT stages
+        // invisibly instead of appending (INSERT ... SELECT stages
+        // its result too, sourcing through the read-your-own
+        // overlay), SELECTs read staged rows back through the scan
+        // overlay, and every other statement kind runs immediately
+        // after a publish-first + WARNING (never silently out of
+        // order, never refused). Autocommit never enters here: the
+        // atomic is false and this block is skipped.
+        if self.explicit_tx_is_active_current() {
+            let sid = sequences::current_session_id();
+            match &plan {
+                plan::LogicalPlan::Select(_) => {}
+                // Keyed tables (PRIMARY KEY) enforce uniqueness at the
+                // append seam, which a staged block cannot do before
+                // COMMIT: INSERT into a keyed table runs immediately
+                // (publish-first + WARNING, like UPDATE/DELETE).
+                plan::LogicalPlan::Insert(insert)
+                    if !self
+                        .lookup_table(&insert.table)
+                        .map(|h| h.is_keyed())
+                        .unwrap_or(false) =>
+                {
+                    let built = exec::build_insert_partitions(
+                        self, insert, &dict, now_ns, &mut stats, true,
+                    )?;
+                    let table_name = built.handle.name().to_string();
+                    self.explicit_tx_stage(sid, &table_name, built.partitions)?;
+                    let result = if built.capture_returning {
+                        QueryResult::Rows(exec::returning_result(
+                            self,
+                            &built.schema,
+                            &insert.returning,
+                            &built.returning_cols,
+                            built.total as usize,
+                            now_ns,
+                        )?)
+                    } else {
+                        QueryResult::Command {
+                            tag: "INSERT".to_string(),
+                            rows_affected: built.total,
+                        }
+                    };
+                    return Ok((result, stats));
+                }
+                other => {
+                    let what = match other {
+                        plan::LogicalPlan::Create { .. } => "CREATE TABLE",
+                        plan::LogicalPlan::Drop { .. } => "DROP TABLE",
+                        plan::LogicalPlan::Delete { .. } => "DELETE",
+                        plan::LogicalPlan::Update { .. } => "UPDATE",
+                        plan::LogicalPlan::Seal { .. } => "SEAL TABLE",
+                        plan::LogicalPlan::Compress { .. } => "COMPRESS",
+                        plan::LogicalPlan::Vacuum { .. } => "VACUUM",
+                        plan::LogicalPlan::Alter(_) => "ALTER TABLE",
+                        plan::LogicalPlan::RenameTable { .. } => "RENAME TABLE",
+                        plan::LogicalPlan::Insert(_) => "INSERT into a keyed table",
+                        _ => "this statement",
+                    };
+                    self.explicit_tx_non_tx_statement(sid, what, token.as_deref())?;
+                }
+            }
+        }
         let result = match &plan {
             plan::LogicalPlan::Select(select) => {
                 stats.check_cancel()?;
