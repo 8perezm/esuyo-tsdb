@@ -4053,50 +4053,17 @@ pub(crate) fn removed_table_name(kind: &RecordKind) -> Option<&str> {
     }
 }
 
-/// Make durable exactly the files this checkpoint certifies, then return.
+/// Write out every dirty page of the filesystem holding `root`.
 /// v1 targets Linux; elsewhere this does nothing.
-///
-/// Correctness: `checkpoint_applied` calls this before writing the durable
-/// watermark, so everything an applied record changed must reach disk first.
-/// Plain-INSERT apply only creates/modifies files under `root`: the table
-/// partitions (possibly in nested directories) and their directory entries.
-/// WAL durability is separate — every WAL write is fsynced by `Wal` before it
-/// is acked — so the checkpoint does not need to flush the WAL here. Syncing
-/// each file under `root` (fdatasync flushes data plus the metadata needed to
-/// retrieve it) and each directory on the way (fsync persists the dentry)
-/// therefore covers every page this watermark depends on. `syncfs` would also
-/// flush unrelated dirty pages owned by other processes on the same filesystem;
-/// on a busy host those can stall the insert path for seconds, which is why we
-/// bound the sync to our own data directory instead.
 pub(crate) fn sync_filesystem(root: &std::path::Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-
-        fn sync_tree(path: &std::path::Path) -> std::io::Result<()> {
-            if std::fs::metadata(path)?.is_dir() {
-                // SAFETY: `dir` lives until the fsync below returns.
-                let dir = std::fs::File::open(path)?;
-                if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                for entry in std::fs::read_dir(path)? {
-                    sync_tree(&entry?.path())?;
-                }
-            } else {
-                // SAFETY: `file` lives until the fdatasync below returns.
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)?;
-                if unsafe { libc::fdatasync(file.as_raw_fd()) } != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
+        let dir = std::fs::File::open(root)?;
+        // SAFETY: `dir` is an open descriptor for the whole call.
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-
-        sync_tree(root)?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = root;
@@ -4367,19 +4334,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    /// The throttled checkpoint must sync files and directories under the
-    /// data dir (not the whole filesystem), including nested partitions.
-    #[test]
-    fn checkpoint_sync_covers_nested_files_and_dirs() {
-        let root = std::env::temp_dir().join(format!("esuyo-sync-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("t/part")).unwrap();
-        std::fs::write(root.join("t/part/seg.bin"), b"applied").unwrap();
-        sync_filesystem(&root).unwrap();
-        assert!(sync_filesystem(&root.join("missing")).is_err());
-        std::fs::remove_dir_all(&root).unwrap();
-    }
     use crate::repl::state::{ReplConfig, ReplMode, ReplState};
     use crate::{Engine, EngineOptions};
 

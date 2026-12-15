@@ -28,6 +28,79 @@ use std::time::Duration;
 use super::record::{decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind};
 use crate::error::{Error, Result};
 
+/// Grow a WAL segment to its full configured size with *real* zero writes
+/// before it is used. On ext4 a fallocate'd range is an unwritten extent:
+/// the first write to each block still updates extent metadata, which would
+/// put the size/extent update back on the commit's fsync path. Writing zeros
+/// in place allocates and initialises the extents once, up front; from then
+/// on appends are in-place overwrites and a commit only needs `fdatasync`.
+/// A file that is already full size needs no work (also after a torn-tail
+/// truncation followed by a restart).
+#[cfg(target_os = "linux")]
+fn preallocate_segment(file: &File, logical_len: u64, segment_bytes: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    if logical_len >= segment_bytes || file.metadata()?.len() >= segment_bytes {
+        return Ok(());
+    }
+    let zeros = [0u8; 1 << 20];
+    let mut at = logical_len;
+    while at < segment_bytes {
+        let n = (segment_bytes - at).min(zeros.len() as u64) as usize;
+        file.write_all_at(&zeros[..n], at)?;
+        at += n as u64;
+    }
+    // One full fsync per segment, not per commit.
+    file.sync_all()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preallocate_segment(
+    _file: &File,
+    _logical_len: u64,
+    _segment_bytes: u64,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Clear the bytes a failed append may have left at the logical tail.
+/// On Linux the segment is already full size: truncating and
+/// re-preallocating it during rollback would issue large writes that
+/// can fail again under the very limit (EFBIG/ENOSPC) that caused the
+/// append failure. Zeroing just the partial frame keeps the logical
+/// end clean; bytes past an EFBIG limit were never written.
+#[cfg(target_os = "linux")]
+fn rollback_tail(file: &File, start: u64, len: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let zeros = [0u8; 4096];
+    let mut at = start;
+    let end = start.saturating_add(len);
+    while at < end {
+        let n = (end - at).min(zeros.len() as u64) as usize;
+        match file.write_all_at(&zeros[..n], at) {
+            Ok(()) => at += n as u64,
+            Err(e) if e.raw_os_error() == Some(libc::EFBIG) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Commit-time WAL sync. On Linux the segment is pre-sized, so appends
+/// do not change its size and `fdatasync` is enough to make the records
+/// durable. Everywhere else the file still grows on append, so the size
+/// metadata needs a full `fsync` (preallocation is a no-op there).
+fn wal_sync(file: &File) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        file.sync_data()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        file.sync_all()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalSync {
     Always,
@@ -357,13 +430,17 @@ fn scan_segment(
         off += 4 + len;
     }
     if let Some(at) = torn_at {
-        if !is_last {
+        // A preallocated segment has a zero-filled tail past its logical
+        // end. That is a valid end of records, not corruption, even for a
+        // sealed segment; any nonzero torn bytes are still corruption.
+        let zero_tail = bytes[at..].iter().all(|&b| b == 0);
+        if !is_last && !zero_tail {
             return Err(corrupt(format!(
                 "segment {} corrupt/torn at offset {at} (sealed segment)",
                 path.display()
             )));
         }
-        if truncate_torn {
+        if truncate_torn && !zero_tail {
             let f = OpenOptions::new().write(true).open(path)?;
             f.set_len(at as u64)?;
             f.sync_all()?;
@@ -384,6 +461,7 @@ fn scan_segment(
 impl Wal {
     pub fn open(dir: impl AsRef<Path>, config: WalConfig) -> Result<Arc<Self>> {
         let dir = dir.as_ref().to_path_buf();
+        let segment_bytes = config.segment_bytes;
         let existed = dir.exists();
         fs::create_dir_all(&dir)?;
         // F-02: the directory (and a newly created parent entry for
@@ -463,7 +541,11 @@ impl Wal {
             }
         }
         let (active_first, active_len, writer) = if let Some((&f, info)) = segments.iter().last() {
-            let file = OpenOptions::new().append(true).open(&info.path)?;
+            // Writes go to an explicit logical offset (the file is pre-sized
+            // to segment_bytes), not to the physical end of the file.
+            let mut file = OpenOptions::new().read(true).write(true).open(&info.path)?;
+            preallocate_segment(&file, info.file_len, segment_bytes)?;
+            file.seek(SeekFrom::Start(info.file_len))?;
             (f, info.file_len, Some(file))
         } else {
             (0, 0, None)
@@ -552,7 +634,7 @@ impl Wal {
                     match writer_clone {
                         Some(mut w) => w
                             .flush()
-                            .and_then(|()| w.sync_all())
+                            .and_then(|()| wal_sync(&w))
                             .inspect(|()| crate::note_insert_fsync()),
                         None => Ok(()),
                     }
@@ -657,8 +739,24 @@ impl Wal {
 
     fn open_segment_locked(g: &mut WalInner, first_seq: u64) -> Result<()> {
         let path = g.dir.join(segment_name(first_seq));
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if let Err(e) = preallocate_segment(&file, len, g.config.segment_bytes) {
+            let msg = format!("wal segment preallocation failed: {e}");
+            g.fail_kind = Some(e.kind());
+            g.broken = Some(msg.clone());
+            g.sync_error = Some(msg);
+            g.writer = Some(file);
+            g.active_first = first_seq;
+            g.active_len = len;
+            return Err(e.into());
+        }
+        file.seek(SeekFrom::Start(len))?;
         // F-02: a newly created segment's directory entry must be
         // synced before any record written into it can be acked:
         // without the dir sync, power loss can lose the entry while
@@ -807,7 +905,7 @@ impl Wal {
                 let sync_result: std::result::Result<(), std::io::Error> = match writer_clone {
                     Some(mut w) => w
                         .flush()
-                        .and_then(|()| w.sync_all())
+                        .and_then(|()| wal_sync(&w))
                         .inspect(|()| crate::note_insert_fsync()),
                     None => Ok(()),
                 };
@@ -921,7 +1019,7 @@ impl Wal {
                         "injected fsync failure (rotation sync)",
                     ))
                 } else {
-                    w.flush().and_then(|()| w.sync_all())
+                    w.flush().and_then(|()| wal_sync(&w))
                 };
                 match sync_res {
                     Ok(()) => {
@@ -941,13 +1039,16 @@ impl Wal {
         }
         let seg_first = g.active_first;
         let offset = g.active_len;
-        let write_res = {
+        let write_res = (|| -> std::io::Result<()> {
             let w = g
                 .writer
                 .as_mut()
-                .ok_or_else(|| Error::Repl("wal writer missing".into()))?;
+                .ok_or_else(|| std::io::Error::other("wal writer missing"))?;
+            // The segment is pre-sized, so append at the logical end rather
+            // than the physical (full-size) end.
+            w.seek(SeekFrom::Start(offset))?;
             w.write_all(&frame)
-        };
+        })();
         if let Err(e) = write_res {
             // Partial frame at the segment tail (e.g. ENOSPC mid-write):
             // roll the file back to `offset` so later appends (and the
@@ -958,11 +1059,24 @@ impl Wal {
             let path = g.dir.join(segment_name(seg_first));
             g.writer.take();
             let recovered = (|| -> std::io::Result<()> {
-                let f = OpenOptions::new().write(true).open(&path)?;
-                f.set_len(offset)?;
-                f.sync_all()?;
-                drop(f);
-                let wf = OpenOptions::new().append(true).open(&path)?;
+                #[cfg(target_os = "linux")]
+                {
+                    // The segment is already full size. Clear only the
+                    // partial frame and keep the file size intact: a
+                    // truncate + re-preallocate here would issue writes
+                    // past the failing limit and poison the WAL.
+                    let f = OpenOptions::new().write(true).open(&path)?;
+                    rollback_tail(&f, offset, frame_len)?;
+                    f.sync_all()?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let f = OpenOptions::new().write(true).open(&path)?;
+                    f.set_len(offset)?;
+                    f.sync_all()?;
+                }
+                let mut wf = OpenOptions::new().read(true).write(true).open(&path)?;
+                wf.seek(SeekFrom::Start(offset))?;
                 g.writer = Some(wf);
                 Ok(())
             })();
@@ -1006,7 +1120,7 @@ impl Wal {
                 if inline_always_sync {
                     if let Some(w) = g.writer.as_mut() {
                         w.flush()?;
-                        w.sync_all()?;
+                        wal_sync(w)?;
                     }
                     g.synced_seq = record.seq;
                     g.dirty = false;
@@ -1290,7 +1404,7 @@ impl Wal {
         }
         if let Some(w) = g.writer.as_mut() {
             w.flush()?;
-            w.sync_all()?;
+            wal_sync(w)?;
             crate::note_insert_fsync();
         }
         g.dirty = false;
@@ -1335,6 +1449,7 @@ impl Wal {
                         let file = OpenOptions::new().write(true).open(&path)?;
                         file.set_len(nl)?;
                         file.sync_all()?;
+                        preallocate_segment(&file, nl, g.config.segment_bytes)?;
                         drop(file);
                         if let Some(info) = g.segments.get_mut(&f) {
                             info.file_len = nl;
@@ -1343,7 +1458,9 @@ impl Wal {
                         g.active_first = f;
                         g.active_len = nl;
                         if g.writer.is_none() {
-                            g.writer = Some(OpenOptions::new().append(true).open(&path)?);
+                            let mut w = OpenOptions::new().read(true).write(true).open(&path)?;
+                            w.seek(SeekFrom::Start(nl))?;
+                            g.writer = Some(w);
                         }
                     }
                 }
@@ -1506,7 +1623,7 @@ impl Wal {
             let mut synced_ok = false;
             if let Some(mut w) = g.writer.take() {
                 if first_err.is_none() {
-                    match w.flush().and_then(|()| w.sync_all()) {
+                    match w.flush().and_then(|()| wal_sync(&w)) {
                         Err(e) => {
                             first_err = Some(Error::Io(e));
                         }
@@ -1653,6 +1770,150 @@ mod tests {
                 "crc mismatch at len {len}"
             );
         }
+    }
+
+    #[test]
+    fn preallocated_segment_zero_tail_survives_reopen_and_appends() {
+        // A pre-sized segment has a zero tail past its last record. The
+        // restart scan must accept that tail, keep the logical length,
+        // and resume appends at the logical end rather than the physical
+        // (full-size) end.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = || WalConfig {
+            segment_bytes: 1 << 20,
+            sync: WalSync::Always,
+        };
+        {
+            let wal = Wal::open(dir.path(), cfg()).expect("open wal");
+            for _ in 0..20 {
+                wal.append(RecordKind::Noop, 1).expect("append");
+            }
+            wal.close().expect("close");
+        }
+        let seg = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().and_then(|x| x.to_str()) == Some("seg"))
+            .expect("segment exists")
+            .path();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            fs::metadata(&seg).expect("stat").len(),
+            1 << 20,
+            "segment is pre-sized to its full configured length"
+        );
+        let wal = Wal::open(dir.path(), cfg()).expect("reopen wal");
+        assert_eq!(wal.last_seq(), 20);
+        for seq in 1..=20 {
+            assert!(
+                wal.read_at(seq).expect("read").is_some(),
+                "seq {seq} restored"
+            );
+        }
+        let r = wal
+            .append(RecordKind::Noop, 1)
+            .expect("append after restart");
+        assert_eq!(r.seq, 21, "writer resumed at the logical end");
+        assert!(wal.read_at(21).expect("read new").is_some());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            fs::metadata(&seg).expect("stat").len(),
+            1 << 20,
+            "append overwrote the pre-sized tail instead of growing the file"
+        );
+        wal.close().expect("close");
+    }
+
+    #[test]
+    fn preallocated_segment_nonzero_torn_tail_is_truncated_on_reopen() {
+        // Zero padding is a clean end of records; *nonzero* garbage is a
+        // torn frame and must be discarded on restart, not silently
+        // treated as more preallocated space.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = WalConfig {
+            segment_bytes: 1 << 20,
+            sync: WalSync::None,
+        };
+        {
+            let wal = Wal::open(dir.path(), cfg.clone()).expect("open wal");
+            wal.append(RecordKind::Noop, 1).expect("append");
+            wal.close().expect("close");
+        }
+        let seg = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().and_then(|x| x.to_str()) == Some("seg"))
+            .expect("segment exists")
+            .path();
+        let logical = scan_segment(&seg, 1, true, false)
+            .expect("clean scan")
+            .valid_len;
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .open(&seg)
+                .expect("open for garbage");
+            f.seek(SeekFrom::Start(logical))
+                .expect("seek to logical end");
+            f.write_all(&[0xAB; 16]).expect("write torn garbage");
+            f.sync_all().expect("sync garbage");
+        }
+        let wal = Wal::open(dir.path(), cfg).expect("reopen after torn tail");
+        assert_eq!(wal.last_seq(), 1, "only the committed record survives");
+        assert!(wal.read_at(1).expect("read").is_some());
+        assert!(
+            wal.read_at(2).expect("read").is_none(),
+            "torn frame removed"
+        );
+        let r = wal
+            .append(RecordKind::Noop, 1)
+            .expect("append after repair");
+        assert_eq!(r.seq, 2);
+        wal.close().expect("close");
+    }
+
+    #[test]
+    fn truncate_after_keeps_preallocation_and_clears_replayed_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = WalConfig {
+            segment_bytes: 1 << 20,
+            sync: WalSync::None,
+        };
+        let wal = Wal::open(dir.path(), cfg).expect("open wal");
+        for _ in 0..20 {
+            wal.append(RecordKind::Noop, 1).expect("append");
+        }
+        wal.truncate_after(10).expect("truncate");
+        let r = wal
+            .append(RecordKind::Noop, 1)
+            .expect("append after truncate");
+        assert_eq!(r.seq, 11);
+        for seq in 1..=11 {
+            assert!(
+                wal.read_at(seq).expect("read").is_some(),
+                "seq {seq} present"
+            );
+        }
+        for seq in 12..=20 {
+            assert!(
+                wal.read_at(seq).expect("read").is_none(),
+                "seq {seq} beyond truncation must be gone"
+            );
+        }
+        wal.close().expect("close");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::None,
+            },
+        )
+        .expect("reopen after truncate");
+        assert_eq!(wal.last_seq(), 11);
+        for seq in 12..=20 {
+            assert!(wal.read_at(seq).expect("read").is_none());
+        }
+        wal.close().expect("close");
     }
 
     #[test]
