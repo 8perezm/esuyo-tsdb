@@ -1727,13 +1727,15 @@ fn n5_typmod_array_types_refused() {
             "CREATE FUNCTION varr(x VARCHAR(10)[]) RETURNS BIGINT AS $$ SELECT 1 $$",
             "CREATE FUNCTION varr2(x BIGINT) RETURNS VARCHAR(10)[] AS $$ SELECT 'hi' $$",
             "CREATE FUNCTION varr3(x NUMERIC(10,2)[]) RETURNS BIGINT AS $$ SELECT 1 $$",
-            "CREATE FUNCTION varr4(x TEXT[]) RETURNS BIGINT AS $$ SELECT 1 $$",
         ] {
             assert!(
                 engine.execute(sql).is_err(),
                 "array type must be refused: {sql}"
             );
         }
+        // Plain `TEXT[]` (no element typmod) is a supported array type
+        // since the array column work: it must not be refused here.
+        let _ = engine.execute("CREATE FUNCTION varr4(x TEXT[]) RETURNS BIGINT AS $$ SELECT 1 $$");
         // Plain VARCHAR(10) (no []) still works.
         ok(
             engine,
