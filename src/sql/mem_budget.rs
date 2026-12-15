@@ -292,6 +292,25 @@ impl Drop for LimitOverride {
     }
 }
 
+/// The per-statement limit currently installed on this thread, if
+/// any. Explicit-transaction staging (design `TRANSACTIONS.md`) reads
+/// this to bound its retained buffer by the same budget a single
+/// statement would get; `None` outside a guarded statement.
+pub(crate) fn current_limit() -> Option<u64> {
+    CURRENT.with(|c| c.borrow().as_ref().map(|q| q.limit))
+}
+
+/// Effective limit for a caller-supplied default: the wire session's
+/// `LIMIT_OVERRIDE` wins when set, mirroring [`QueryGuard::enter`].
+pub(crate) fn effective_limit(default_limit: u64) -> u64 {
+    let override_limit = LIMIT_OVERRIDE.with(|c| c.get());
+    if override_limit > 0 {
+        override_limit
+    } else {
+        default_limit
+    }
+}
+
 /// Charge retained bytes to the current statement. A no-op when no
 /// statement guard is installed (fast paths that never call this).
 pub(crate) fn charge(bytes: u64) -> Result<()> {

@@ -371,9 +371,15 @@ impl crate::Engine {
         // literal+placeholder templates append directly. Parameter
         // count mismatches and other shapes fall back to the AST
         // substitution path below (which produces the proper error).
-        if let Some(res) =
+        // Inside an explicit transaction block the fast path is
+        // skipped so the statement stages instead of appending
+        // (TRANSACTIONS.md); autocommit pays one relaxed atomic load.
+        let fast_insert = if self.explicit_tx_is_active_current() {
+            None
+        } else {
             super::exec::try_fast_insert(self, sql, params, param_oids, token.as_deref())
-        {
+        };
+        if let Some(res) = fast_insert {
             let rows = res?;
             return Ok(QueryResult::Command {
                 tag: "INSERT".to_string(),
