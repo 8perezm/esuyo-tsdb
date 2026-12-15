@@ -340,7 +340,7 @@ fn check_moments(engine: &Engine, rows: &[Row], label: &str) {
     for (bucket, g) in buckets {
         let (xs, ys) = pairs(&g);
         expected.push(vec![
-            Some(format!("{}.000000", ts_text(bucket))),
+            Some(ts_text(bucket)),
             expected_cell(cov_samp(&xs, &ys)),
             expected_cell(cov_pop(&xs, &ys)),
             expected_cell(corr(&xs, &ys)),
@@ -375,7 +375,7 @@ fn check_ema(engine: &Engine, rows: &[Row], label: &str) {
             for (r, e) in ord.iter().zip(emas) {
                 expected.push(vec![
                     Some(sym.to_string()),
-                    Some(format!("{}.000000", ts_text(r.ts_sec))),
+                    Some(ts_text(r.ts_sec)),
                     expected_cell(e),
                 ]);
             }
@@ -500,12 +500,12 @@ fn first_last_stddev_variance_verified() {
         &got,
         &[
             vec![
-                Some("2026-01-01 09:00:00.000000".into()),
+                Some("2026-01-01 09:00:00".into()),
                 expected_cell(stddev(&b1_px, true)),
                 expected_cell(variance(&b1_q, true)),
             ],
             vec![
-                Some("2026-01-01 10:00:00.000000".into()),
+                Some("2026-01-01 10:00:00".into()),
                 expected_cell(stddev(&b2_px, true)),
                 expected_cell(variance(&b2_q, true)),
             ],
@@ -613,7 +613,7 @@ fn moments_and_ema_over_clustered_sealed_compressed_updated_data() {
         for (r, e) in ord.iter().zip(ema_ref(&vals, 3)) {
             expected.push(vec![
                 Some(sym.to_string()),
-                Some(format!("{}.000000", ts_text(r.ts_sec))),
+                Some(ts_text(r.ts_sec)),
                 expected_cell(e),
             ]);
         }

@@ -1738,14 +1738,14 @@ mod tests {
         let gap_wall = parse_timestamp_ns("2024-03-10 02:30:00").expect("wall");
         assert_eq!(
             format_timestamp_ns(z.wall_to_utc(gap_wall)),
-            "2024-03-10 07:30:00.000000"
+            "2024-03-10 07:30:00"
         );
         // Fall back 2024-11-03: 01:30 occurs twice (EDT then EST).
         // PG picks the FIRST (EDT, -04) => 05:30 UTC.
         let amb_wall = parse_timestamp_ns("2024-11-03 01:30:00").expect("wall");
         assert_eq!(
             format_timestamp_ns(z.wall_to_utc(amb_wall)),
-            "2024-11-03 05:30:00.000000"
+            "2024-11-03 05:30:00"
         );
         // Ordinary winter/summer times.
         let jan = parse_timestamp_ns("2024-01-15 12:00:00").expect("wall");
@@ -1762,10 +1762,10 @@ mod tests {
         // date_trunc('day') in zone lands on local midnight.
         let t = parse_timestamp_ns("2024-07-15 12:00:00+00:00").expect("instant");
         let trunc = date_trunc_in_zone("day", t, z).expect("trunc");
-        assert_eq!(format_timestamp_ns(trunc), "2024-07-15 04:00:00.000000");
+        assert_eq!(format_timestamp_ns(trunc), "2024-07-15 04:00:00");
         let t2 = parse_timestamp_ns("2024-01-15 12:00:00+00:00").expect("instant");
         let trunc2 = date_trunc_in_zone("day", t2, z).expect("trunc");
-        assert_eq!(format_timestamp_ns(trunc2), "2024-01-15 05:00:00.000000");
+        assert_eq!(format_timestamp_ns(trunc2), "2024-01-15 05:00:00");
     }
 
     #[test]
@@ -1815,7 +1815,7 @@ mod tests {
             },
         )
         .expect("add");
-        assert_eq!(format_timestamp_ns(out), "2023-02-28 10:00:00.000000");
+        assert_eq!(format_timestamp_ns(out), "2023-02-28 10:00:00");
         // Mar 31 2024 - 1 month = Feb 29 (leap).
         let mar31 = parse_timestamp_ns("2024-03-31 10:00:00").expect("ts");
         let out = add_interval_to_wall(
@@ -1827,7 +1827,7 @@ mod tests {
             },
         )
         .expect("add");
-        assert_eq!(format_timestamp_ns(out), "2024-02-29 10:00:00.000000");
+        assert_eq!(format_timestamp_ns(out), "2024-02-29 10:00:00");
         // justify_days: 45 days -> 1 mon 15 days.
         assert_eq!(
             justify_days(PgInterval {

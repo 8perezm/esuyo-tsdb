@@ -363,6 +363,657 @@ fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
     Ok(Value::Text(out))
 }
 
+/// PostgreSQL numeric `to_char` (formatting.c): digit patterns
+/// `9`/`0`, `.`, `,`, `V`, `S`, `MI`, `PR`, `L`, `$`, `TH`, `RN`,
+/// `Eeee` and the `FM` blank-suppression modifier, verified against
+/// a PostgreSQL 18 oracle (C locale: `L` renders as a blank).
+/// Overflow renders `#` across the whole pattern width.
+fn to_char_num(value: &Decimal, fmt: &str) -> Result<Value> {
+    if value.is_special() {
+        return Err(Error::Unsupported(
+            "to_char: numeric special values are not supported".into(),
+        ));
+    }
+    type NT = TcTok;
+    // Tokenise the format (patterns are case-insensitive in PG).
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut toks: Vec<NT> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        let up = c.to_ascii_uppercase();
+        let peek =
+            |j: usize| -> char { chars.get(j).copied().unwrap_or('\0').to_ascii_uppercase() };
+        match c {
+            '"' => {
+                i += 1;
+                let mut lit = String::new();
+                while i < chars.len() && chars[i] != '"' {
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return Err(Error::Unsupported(
+                        "to_char: unterminated quoted literal".into(),
+                    ));
+                }
+                i += 1;
+                toks.push(NT::Lit(lit));
+            }
+            'F' | 'f' if peek(i + 1) == 'M' => {
+                toks.push(NT::FM);
+                i += 2;
+            }
+            '9' | '0' => {
+                toks.push(NT::Digit(c));
+                i += 1;
+            }
+            '.' => {
+                toks.push(NT::Dot);
+                i += 1;
+            }
+            ',' | 'G' | 'g' => {
+                toks.push(NT::Comma);
+                i += 1;
+            }
+            'V' | 'v' => {
+                toks.push(NT::V);
+                i += 1;
+            }
+            'S' | 's' => {
+                toks.push(NT::SignS);
+                i += 1;
+            }
+            'M' | 'm' if peek(i + 1) == 'I' => {
+                toks.push(NT::MI);
+                i += 2;
+            }
+            'P' | 'p' if peek(i + 1) == 'R' => {
+                toks.push(NT::PR);
+                i += 2;
+            }
+            'L' | 'l' => {
+                toks.push(NT::Cur(' '));
+                i += 1;
+            }
+            '$' => {
+                toks.push(NT::Cur('$'));
+                i += 1;
+            }
+            'T' | 't' if peek(i + 1) == 'H' => {
+                toks.push(NT::TH(c.is_ascii_uppercase()));
+                i += 2;
+            }
+            'R' | 'r' if peek(i + 1) == 'N' => {
+                toks.push(NT::RN(c.is_ascii_uppercase()));
+                i += 2;
+            }
+            'E' | 'e' if peek(i + 1) == 'E' && peek(i + 2) == 'E' && peek(i + 3) == 'E' => {
+                toks.push(NT::Eeee);
+                i += 4;
+            }
+            'B' | 'b' => {
+                return Err(Error::Unsupported(
+                    "to_char format code 'B' is not supported".into(),
+                ));
+            }
+            _ => {
+                let _ = up;
+                toks.push(NT::Lit(c.to_string()));
+                i += 1;
+            }
+        }
+    }
+
+    let neg = !value.is_zero() && value.to_display_string().starts_with('-');
+    let abs = value.abs();
+    let mut fm = false;
+    let mut out = String::new();
+    let mut pre_sign: Option<TcSign> = None;
+    let mut post_sign: Option<TcSign> = None;
+    let mut pre_cur = String::new();
+    let mut pr = false;
+    let mut ti = 0usize;
+    // Helper closures cannot borrow `out`; rendering is inline below.
+    while ti < toks.len() {
+        match &toks[ti] {
+            NT::Lit(s) => {
+                out.push_str(s);
+                ti += 1;
+            }
+            NT::FM => {
+                fm = !fm;
+                ti += 1;
+            }
+            NT::RN(upper) => {
+                let n = abs.round(0).to_display_string();
+                let v: i64 = n.parse().unwrap_or(0);
+                let roman = if (1..=3999).contains(&v) {
+                    roman_numeral(v)
+                } else {
+                    String::new()
+                };
+                let roman = if *upper {
+                    roman
+                } else {
+                    roman.to_ascii_lowercase()
+                };
+                if fm {
+                    out.push_str(&roman);
+                } else {
+                    out.push_str(&format!("{roman:>15}"));
+                }
+                ti += 1;
+            }
+            NT::SignS => {
+                // A sign token before the digit run is a prefix sign
+                // (segments are single-run in practice).
+                if pre_sign.is_none() && post_sign.is_none() {
+                    pre_sign = Some(TcSign::S);
+                }
+                ti += 1;
+            }
+            NT::MI => {
+                if pre_sign.is_none() && post_sign.is_none() {
+                    pre_sign = Some(TcSign::MI);
+                }
+                ti += 1;
+            }
+            NT::PR => {
+                pr = true;
+                ti += 1;
+            }
+            NT::Cur(c) => {
+                pre_cur.push(*c);
+                ti += 1;
+            }
+            NT::Digit(_) | NT::Dot | NT::Comma | NT::V | NT::Eeee => {
+                // Collect digit run + trailing modifiers.
+                let mut run: Vec<NT> = Vec::new();
+                let mut th: Option<bool> = None;
+                let mut post_cur = String::new();
+                let mut eeee = false;
+                while ti < toks.len() {
+                    match &toks[ti] {
+                        NT::Digit(_) | NT::Dot | NT::Comma | NT::V => {
+                            run.push(toks[ti].clone());
+                            ti += 1;
+                        }
+                        NT::TH(u) => {
+                            th = Some(*u);
+                            ti += 1;
+                        }
+                        NT::Eeee => {
+                            eeee = true;
+                            ti += 1;
+                        }
+                        NT::PR => {
+                            pr = true;
+                            ti += 1;
+                        }
+                        NT::SignS => {
+                            post_sign = Some(TcSign::S);
+                            ti += 1;
+                        }
+                        NT::MI => {
+                            post_sign = Some(TcSign::MI);
+                            ti += 1;
+                        }
+                        NT::Cur(c) => {
+                            post_cur.push(*c);
+                            ti += 1;
+                        }
+                        NT::FM => {
+                            fm = !fm;
+                            ti += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if eeee && fm {
+                    return Err(Error::TypeError(
+                        "\"EEEE\" is incompatible with other formats".into(),
+                    ));
+                }
+                out.push_str(&render_num_pattern(
+                    &abs, neg, fm, &run, pre_sign, post_sign, pr, th, eeee, &pre_cur, &post_cur,
+                )?);
+                pre_sign = None;
+                post_sign = None;
+                pre_cur = String::new();
+                pr = false;
+            }
+            NT::TH(_) => {
+                ti += 1;
+            }
+        }
+    }
+    Ok(Value::Text(out))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TcSign {
+    S,
+    MI,
+}
+
+#[derive(Clone)]
+enum TcTok {
+    Lit(String),
+    FM,
+    Digit(char),
+    Dot,
+    Comma,
+    V,
+    SignS,
+    MI,
+    PR,
+    Cur(char),
+    TH(bool),
+    RN(bool),
+    Eeee,
+}
+
+/// Render one digit run of a numeric `to_char` pattern. `run` contains
+/// only Digit/Dot/Comma/V tokens (tokenised by [`to_char_num`]).
+#[allow(clippy::too_many_arguments)]
+fn render_num_pattern(
+    abs: &Decimal,
+    neg: bool,
+    fm: bool,
+    run: &[TcTok],
+    pre_sign: Option<TcSign>,
+    post_sign: Option<TcSign>,
+    pr: bool,
+    th: Option<bool>,
+    eeee: bool,
+    pre_cur: &str,
+    post_cur: &str,
+) -> Result<String> {
+    // Split the run into integer slots (digits and commas), fraction
+    // digit placeholders, and the decimal point / V marker.
+    #[derive(Clone, Copy)]
+    enum ISlot {
+        D(char),
+        Comma,
+    }
+    let mut int_slots: Vec<ISlot> = Vec::new();
+    let mut frac_slots: Vec<char> = Vec::new();
+    let mut has_dot = false;
+    let mut is_v = false;
+    let mut in_frac = false;
+    for t in run {
+        match t {
+            TcTok::Digit(c) => {
+                if in_frac {
+                    frac_slots.push(*c);
+                } else {
+                    int_slots.push(ISlot::D(*c));
+                }
+            }
+            TcTok::Comma => {
+                if !in_frac {
+                    int_slots.push(ISlot::Comma);
+                } else {
+                    frac_slots.push(',');
+                }
+            }
+            TcTok::Dot => {
+                has_dot = true;
+                in_frac = true;
+            }
+            TcTok::V => {
+                is_v = true;
+                in_frac = true;
+            }
+            _ => {}
+        }
+    }
+    let int_digit_count = int_slots
+        .iter()
+        .filter(|s| matches!(s, ISlot::D(_)))
+        .count();
+    let frac_n = frac_slots.len();
+
+    if eeee {
+        return Ok(render_scientific(
+            abs, neg, fm, 1, frac_n, pre_sign, pre_cur, post_cur,
+        ));
+    }
+
+    let rounded = if is_v {
+        let scale = Decimal::parse(&format!("1{}", "0".repeat(frac_n)))
+            .map_err(|e| Error::TypeError(format!("to_char: {e}")))?;
+        abs.mul(&scale)
+            .map_err(|e| Error::TypeError(format!("to_char: {e}")))?
+            .round(0)
+    } else {
+        abs.round(frac_n as i32)
+    };
+    let text = rounded.to_display_string();
+    let (int_str, frac_raw) = match text.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (text.clone(), String::new()),
+    };
+    let mut frac_str = frac_raw;
+    while frac_str.len() < frac_n {
+        frac_str.push('0');
+    }
+    frac_str.truncate(frac_n);
+    let has_zero_slot = int_slots.iter().any(|s| matches!(s, ISlot::D('0')));
+    // A zero integer part is suppressed before a decimal point
+    // (unless a `0` placeholder forces it, or FM keeps the single
+    // zero of an exactly-zero value: FM999.99 of 0 -> '0.').
+    let effective_int: &str =
+        if int_str == "0" && has_dot && !is_v && !has_zero_slot && !(fm && rounded.is_zero()) {
+            ""
+        } else {
+            &int_str
+        };
+
+    // Overflow keeps the pattern structure (sign space, decimal
+    // point, group commas) with every digit slot replaced by '#';
+    // suffixes such as TH are dropped.
+    let digit_limit = if is_v {
+        int_digit_count + frac_n
+    } else {
+        int_digit_count
+    };
+    let overflow = effective_int.len() > digit_limit;
+
+    // Integer part, right-aligned into the slots.
+    let eff: Vec<char> = effective_int.chars().collect();
+    let mut ichars: Vec<char> = Vec::with_capacity(int_slots.len());
+    let mut digit_ord = 0usize; // digit slots seen so far, left to right
+    for slot in &int_slots {
+        match slot {
+            ISlot::D(c) => {
+                // For a V pattern every digit slot (before and after
+                // the V) holds the scaled integer's digits.
+                let total_slots = if is_v {
+                    int_digit_count + frac_n
+                } else {
+                    int_digit_count
+                };
+                let from_right = total_slots - digit_ord; // 1-based
+                digit_ord += 1;
+                let ch = if overflow {
+                    '#'
+                } else if from_right <= eff.len() {
+                    eff[eff.len() - from_right]
+                } else if *c == '0' {
+                    '0'
+                } else {
+                    ' '
+                };
+                ichars.push(ch);
+            }
+            ISlot::Comma => ichars.push('\0'),
+        }
+    }
+    for (idx, slot) in int_slots.iter().enumerate() {
+        if matches!(slot, ISlot::Comma) {
+            ichars[idx] = if overflow || ichars[..idx].iter().any(|c| *c != ' ') {
+                ','
+            } else {
+                ' '
+            };
+        }
+    }
+
+    // Fraction part. FM trims trailing zeros but keeps the decimal
+    // point (FM999.99 of 5 -> '5.'). Overflow fills with '#'. An
+    // explicit `0` placeholder forces its digit (and everything
+    // before it), as in the integer part: FM99999999999990.0000 of 0
+    // -> '0.0000', not '0.': emit through the later of the last
+    // nonzero value digit and the last explicit `0` slot.
+    let mut fchars: Vec<char> = if overflow {
+        vec!['#'; frac_n]
+    } else {
+        frac_str.chars().collect()
+    };
+    if fm && has_dot && !overflow {
+        let last_sig = fchars.iter().rposition(|&c| c != '0').map_or(0, |i| i + 1);
+        let last_zero_slot = frac_slots
+            .iter()
+            .rposition(|&s| s == '0')
+            .map_or(0, |i| i + 1);
+        fchars.truncate(last_sig.max(last_zero_slot));
+    }
+    let mut core: Vec<char> = ichars;
+    if is_v {
+        if overflow {
+            core.extend(vec!['#'; frac_n]);
+        } else {
+            // Trailing scaled digits live in the after-V slots.
+            for (j, slot) in frac_slots.iter().enumerate() {
+                if *slot == ',' {
+                    core.push(' ');
+                    continue;
+                }
+                let from_right = frac_n - j;
+                let ch = if from_right <= eff.len() {
+                    eff[eff.len() - from_right]
+                } else if *slot == '0' {
+                    '0'
+                } else {
+                    ' '
+                };
+                core.push(ch);
+            }
+        }
+    } else if has_dot {
+        core.push('.');
+        core.extend(fchars);
+    } else {
+        core.extend(fchars);
+    }
+
+    // Sign assembly.
+    let mut seg: Vec<char> = core;
+    if pr {
+        let mut v = vec![if neg { '<' } else { ' ' }];
+        v.extend(seg);
+        v.push(if neg { '>' } else { ' ' });
+        seg = v;
+    } else {
+        match pre_sign {
+            Some(TcSign::S) => {
+                seg = anchor_sign_prefix(seg, if neg { '-' } else { '+' });
+            }
+            Some(TcSign::MI) => {
+                let mut v = vec![if neg { '-' } else { ' ' }];
+                v.extend(seg);
+                seg = v;
+            }
+            None => {
+                if post_sign.is_none() {
+                    seg = anchor_sign_prefix(seg, if neg { '-' } else { ' ' });
+                }
+            }
+        }
+        match post_sign {
+            Some(TcSign::S) => {
+                seg = anchor_sign_suffix(seg, if neg { '-' } else { '+' });
+            }
+            Some(TcSign::MI) => {
+                seg.push(if neg { '-' } else { ' ' });
+            }
+            None => {}
+        }
+    }
+    if let Some(upper) = th.filter(|_| !overflow) {
+        seg.extend(ordinal_suffix(&int_str, upper).chars());
+    }
+    if fm {
+        seg.retain(|c| *c != ' ');
+    }
+    let mut out = String::from(pre_cur);
+    out.extend(seg);
+    out.push_str(post_cur);
+    Ok(out)
+}
+
+fn anchor_sign_prefix(chars: Vec<char>, sign: char) -> Vec<char> {
+    let mut v = vec![' '];
+    v.extend(chars);
+    match v.iter().position(|c| *c != ' ') {
+        Some(f) if f > 0 => v[f - 1] = sign,
+        Some(_) => {}
+        None => {
+            let l = v.len();
+            v[l - 1] = sign;
+        }
+    }
+    v
+}
+
+fn anchor_sign_suffix(chars: Vec<char>, sign: char) -> Vec<char> {
+    let mut v = chars;
+    v.push(' ');
+    if let Some(l) = v.iter().rposition(|c| *c != ' ') {
+        if l + 1 < v.len() {
+            v[l + 1] = sign;
+        }
+    }
+    v
+}
+
+fn ordinal_suffix(int_str: &str, upper: bool) -> String {
+    let digits = int_str.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let last1 = digits.chars().last().unwrap_or('0');
+    let last2: u32 = digits
+        .chars()
+        .rev()
+        .take(2)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .filter(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    let suf = if (11..=13).contains(&last2) {
+        "th"
+    } else {
+        match last1 {
+            '1' => "st",
+            '2' => "nd",
+            '3' => "rd",
+            _ => "th",
+        }
+    };
+    if upper {
+        suf.to_ascii_uppercase()
+    } else {
+        suf.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scientific(
+    abs: &Decimal,
+    neg: bool,
+    _fm: bool,
+    int_n: usize,
+    frac_n: usize,
+    pre_sign: Option<TcSign>,
+    pre_cur: &str,
+    post_cur: &str,
+) -> String {
+    let text = abs.to_display_string();
+    let (mut exp, mantissa) = if abs.is_zero() {
+        (0i32, Decimal::zero(frac_n as i16))
+    } else {
+        let (ip, fp) = match text.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (text.as_str(), ""),
+        };
+        let (e, digits) = if ip != "0" && !ip.is_empty() {
+            (ip.len() as i32 - 1, format!("{ip}{fp}"))
+        } else {
+            match fp.find(|c: char| c != '0') {
+                Some(idx) => (-(idx as i32) - 1, fp[idx..].to_string()),
+                None => (0, "0".to_string()),
+            }
+        };
+        let mant = if digits.len() == 1 {
+            Decimal::parse(&format!("{digits}.0")).unwrap_or_else(|_| Decimal::zero(0))
+        } else {
+            Decimal::parse(&format!("{}.{}", &digits[..1], &digits[1..]))
+                .unwrap_or_else(|_| Decimal::zero(0))
+        };
+        (e, mant)
+    };
+    let mut m = mantissa.round(frac_n as i32);
+    if m.to_display_string().starts_with("10") {
+        exp += 1;
+        m = Decimal::parse(&format!("1{}", ".".to_string() + &"0".repeat(frac_n)))
+            .unwrap_or_else(|_| Decimal::zero(0))
+            .round(frac_n as i32);
+    }
+    let mtext = m.to_display_string();
+    let (mip, mfp) = match mtext.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (mtext.clone(), String::new()),
+    };
+    let mut mfp = mfp;
+    while mfp.len() < frac_n {
+        mfp.push('0');
+    }
+    mfp.truncate(frac_n);
+    let mut mantissa_str = format!("{mip:>width$}", width = int_n);
+    if frac_n > 0 {
+        mantissa_str.push('.');
+        mantissa_str.push_str(&mfp);
+    }
+    let seg: Vec<char> = match pre_sign {
+        Some(TcSign::S) => {
+            anchor_sign_prefix(mantissa_str.chars().collect(), if neg { '-' } else { '+' })
+        }
+        Some(TcSign::MI) => {
+            let mut v = vec![if neg { '-' } else { ' ' }];
+            v.extend(mantissa_str.chars());
+            v
+        }
+        None => anchor_sign_prefix(mantissa_str.chars().collect(), if neg { '-' } else { ' ' }),
+    };
+    let mut out = String::from(pre_cur);
+    out.extend(seg);
+    out.push('e');
+    out.push(if exp >= 0 { '+' } else { '-' });
+    out.push_str(&format!("{:02}", exp.abs()));
+    out.push_str(post_cur);
+    out
+}
+
+fn roman_numeral(mut v: i64) -> String {
+    const TABLE: [(i64, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut out = String::new();
+    for (n, s) in TABLE {
+        while v >= n {
+            out.push_str(s);
+            v -= n;
+        }
+    }
+    out
+}
+
 fn parse_digits(input: &str, pos: &mut usize, count: usize) -> Result<i64> {
     let bytes = input.as_bytes();
     if *pos + count > bytes.len() {
@@ -1048,9 +1699,27 @@ pub(crate) fn apply_extra(
             if arg(args, 0).is_null() || arg(args, 1).is_null() {
                 Value::Null
             } else {
-                let ns = ts_arg(arg(args, 0))?;
                 let fmt = text_arg(arg(args, 1), dict)?;
-                to_char_ts(ns, &fmt)?
+                // Numeric overload: integers, floats and numerics go
+                // through the PostgreSQL numeric formatter; timestamp
+                // family arguments keep the datetime formatter.
+                let numeric = match arg(args, 0) {
+                    ScalarRef::Long(_)
+                    | ScalarRef::Float(_)
+                    | ScalarRef::Numeric8(..)
+                    | ScalarRef::Numeric16(..)
+                    | ScalarRef::Decimal(_) => {
+                        Some(super::expr::scalar_decimal_required(arg(args, 0))?)
+                    }
+                    _ => None,
+                };
+                match numeric {
+                    Some(d) => to_char_num(&d, &fmt)?,
+                    None => {
+                        let ns = ts_arg(arg(args, 0))?;
+                        to_char_ts(ns, &fmt)?
+                    }
+                }
             }
         }
         "to_date" => {

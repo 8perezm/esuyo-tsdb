@@ -32,6 +32,21 @@ from . import queries as Q
 QUERY_TIMEOUT = 15.0
 SETUP_TIMEOUT = 30.0
 
+# Documented deviations from PostgreSQL (owner decisions + known
+# limitations, see USER-GUIDE "Numeric and serial deviations").
+# This list is copied into every report for context only: it does
+# NOT reclassify counts, so a remaining difference in these areas
+# still shows up in the A/B/C/D numbers.
+DEVIATIONS = [
+    {"area": "float NaN", "reason": "NaN stored to a column becomes NULL (kdb+ sentinel semantics); 'NaN'::double precision likewise. Documented deviation, not a defect."},
+    {"area": "unspecified ordering", "reason": "string_agg/array_agg without ORDER BY, GROUPING SETS/ROLLUP row order and ORDER BY ties are unspecified in PostgreSQL; order may differ."},
+    {"area": "WITH RECURSIVE", "reason": "not implemented (0A000); plain WITH is supported. Known limitation."},
+    {"area": "stddev/variance result type", "reason": "returns double precision for integer/numeric inputs; PostgreSQL returns numeric. Documented deviation."},
+    {"area": "TEXT column OID", "reason": "TEXT table columns report varchar OID (storage conflates TEXT/VARCHAR/SYMBOL); text expressions report text OID 25."},
+    {"area": "upper/lower locale", "reason": "engine applies Unicode case mapping; a C-locale PostgreSQL oracle folds ASCII only."},
+    {"area": "date +/- interval range", "reason": "result is a timestamp bounded by the engine's nanosecond range (1678-2262); wider PG results error."},
+]
+
 
 class _Timeout(Exception):
     pass
@@ -147,6 +162,7 @@ def main(argv=None) -> int:
         "counts": {"queries": 0, "A": 0, "B": 0, "C": 0, "D": 0,
                    "OK": 0, "KNOWN": 0, "errors": 0},
         "findings": [], "known": [], "errors": [],
+        "deviations": DEVIATIONS,
     }
     seen = set()
     out_path = Path(args.out)

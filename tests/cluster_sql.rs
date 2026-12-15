@@ -169,7 +169,7 @@ fn clustered_sample_by_both_backends() {
             rows,
             vec![
                 vec![
-                    Some("2026-01-01 00:00:00.000000".into()),
+                    Some("2026-01-01 00:00:00".into()),
                     Some("AAA".into()),
                     Some("20".into()),
                     Some("2".into()),
@@ -178,7 +178,7 @@ fn clustered_sample_by_both_backends() {
                     Some("30".into()),
                 ],
                 vec![
-                    Some("2026-01-01 00:00:00.000000".into()),
+                    Some("2026-01-01 00:00:00".into()),
                     Some("BBB".into()),
                     Some("22".into()),
                     Some("1".into()),
@@ -187,7 +187,7 @@ fn clustered_sample_by_both_backends() {
                     Some("22".into()),
                 ],
                 vec![
-                    Some("2026-01-01 01:00:00.000000".into()),
+                    Some("2026-01-01 01:00:00".into()),
                     Some("AAA".into()),
                     Some("105".into()),
                     Some("2".into()),
@@ -196,7 +196,7 @@ fn clustered_sample_by_both_backends() {
                     Some("110".into()),
                 ],
                 vec![
-                    Some("2026-01-01 01:00:00.000000".into()),
+                    Some("2026-01-01 01:00:00".into()),
                     Some("BBB".into()),
                     Some("210".into()),
                     Some("1".into()),
@@ -231,7 +231,7 @@ fn clustered_sample_by_both_backends() {
         assert_eq!(
             rows[0],
             vec![
-                Some("2026-01-01 00:00:00.000000".into()),
+                Some("2026-01-01 00:00:00".into()),
                 Some("AAA".into()),
                 Some("3".into()),
                 Some("104".into()),
@@ -265,12 +265,12 @@ fn clustered_latest_on_and_topk_both_backends() {
             vec![
                 vec![
                     Some("AAA".into()),
-                    Some("2026-01-02 00:00:01.000000".into()),
+                    Some("2026-01-02 00:00:01".into()),
                     Some("99".into()),
                 ],
                 vec![
                     Some("BBB".into()),
-                    Some("2026-01-01 00:00:04.000000".into()),
+                    Some("2026-01-01 00:00:04".into()),
                     Some("40".into()),
                 ],
             ]
