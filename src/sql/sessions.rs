@@ -1,0 +1,341 @@
+//! Live backend registry behind `pg_catalog.pg_stat_activity` and the
+//! `pg_cancel_backend` / `pg_terminate_backend` functions.
+//!
+//! pgwire keeps its per-connection state in client extensions, which the
+//! SQL executor cannot see. This registry is the small shared surface: the
+//! startup handler registers a backend (RAII, removed on disconnect), the
+//! query path records the current statement text and state, and the SQL
+//! functions look a pid up and cancel/terminate it for the calling user.
+//!
+//! Only the *current* statement token is stored, so a cancel against an
+//! idle backend is a no-op — the same rule PostgreSQL applies to a
+//! CancelRequest arriving while a backend waits for the next command.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use super::cancel::CancelToken;
+
+/// One row of `pg_stat_activity`, with the fields clients actually read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub pid: i32,
+    pub user: String,
+    pub application_name: String,
+    pub client_addr: String,
+    pub client_port: Option<i32>,
+    /// Nanoseconds since Unix epoch (the engine's TIMESTAMP convention).
+    pub backend_start_ns: i64,
+    pub query_start_ns: i64,
+    pub state_change_ns: i64,
+    /// `active`, `idle`, `idle in transaction`, or `terminated`.
+    pub state: String,
+    /// Text of the currently executing (or last executed) statement.
+    pub query: String,
+}
+
+struct Entry {
+    info: Mutex<SessionInfo>,
+    token: Mutex<Option<Arc<CancelToken>>>,
+    terminate: AtomicBool,
+}
+
+impl Entry {
+    fn mutate(&self, f: impl FnOnce(&mut SessionInfo)) {
+        let mut guard = self.info.lock().unwrap_or_else(|p| p.into_inner());
+        f(&mut guard);
+    }
+}
+
+/// Process-wide set of live backends. One server process owns one registry;
+/// embedded engines with no pgwire session simply see an empty view.
+pub struct SessionRegistry {
+    entries: Mutex<BTreeMap<i32, Arc<Entry>>>,
+}
+
+static REGISTRY: OnceLock<Arc<SessionRegistry>> = OnceLock::new();
+
+/// The shared registry (lazily created).
+pub fn registry() -> &'static Arc<SessionRegistry> {
+    REGISTRY.get_or_init(|| {
+        Arc::new(SessionRegistry {
+            entries: Mutex::new(BTreeMap::new()),
+        })
+    })
+}
+
+/// RAII handle: removing a backend when its pgwire connection drops keeps
+/// `pg_stat_activity` free of ghost rows.
+pub struct SessionGuard {
+    pid: i32,
+    /// Identity of the exact registration this guard owns. Two servers
+    /// in one process can hand out the same pid; the older guard must
+    /// not remove the newer server's live row.
+    entry: Arc<Entry>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = registry().entries.lock() {
+            if map
+                .get(&self.pid)
+                .is_some_and(|e| Arc::ptr_eq(e, &self.entry))
+            {
+                map.remove(&self.pid);
+            }
+        }
+    }
+}
+
+impl SessionRegistry {
+    /// Register a backend. Re-registering a pid replaces its info but
+    /// keeps the cancel token only if the old entry was still live.
+    pub fn register(
+        &self,
+        pid: i32,
+        user: impl Into<String>,
+        application_name: impl Into<String>,
+        client_addr: impl Into<String>,
+        client_port: Option<i32>,
+    ) -> SessionGuard {
+        let now = super::value::now_ns();
+        let info = SessionInfo {
+            pid,
+            user: user.into(),
+            application_name: application_name.into(),
+            client_addr: client_addr.into(),
+            client_port,
+            backend_start_ns: now,
+            query_start_ns: 0,
+            state_change_ns: now,
+            state: "idle".into(),
+            query: String::new(),
+        };
+        let entry = Arc::new(Entry {
+            info: Mutex::new(info),
+            token: Mutex::new(None),
+            terminate: AtomicBool::new(false),
+        });
+        match self.entries.lock() {
+            Ok(mut map) => {
+                map.insert(pid, Arc::clone(&entry));
+            }
+            Err(p) => {
+                p.into_inner().insert(pid, Arc::clone(&entry));
+            }
+        }
+        SessionGuard {
+            pid,
+            entry: Arc::clone(&entry),
+        }
+    }
+
+    /// Mark `pid` active with statement `sql` (called once per statement
+    /// before the engine runs it). `query_start` is refreshed only when the
+    /// statement actually changes, so repeated binds of the same prepared
+    /// statement do not make a long query look like many short ones.
+    pub fn set_query(&self, pid: i32, sql: &str) {
+        let Some(entry) = self.get(pid) else { return };
+        let now = super::value::now_ns();
+        entry.mutate(|info| {
+            if info.query != sql || info.state != "active" {
+                info.query_start_ns = now;
+            }
+            info.query = sql.to_owned();
+            info.state = "active".into();
+            info.state_change_ns = now;
+        });
+        if entry.terminate.load(Ordering::Relaxed) {
+            if let Some(token) = entry
+                .token
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                token.cancel();
+            }
+        }
+    }
+
+    /// Mark `pid` idle (called when the statement finishes / at Sync).
+    pub fn set_idle(&self, pid: i32) {
+        let Some(entry) = self.get(pid) else { return };
+        let now = super::value::now_ns();
+        entry.mutate(|info| {
+            if info.state != "idle" {
+                info.state = "idle".into();
+                info.state_change_ns = now;
+            }
+        });
+        // Keep the token: a streamed response may still be consuming it
+        // after `handle_sql` returns. The next statement replaces it.
+    }
+
+    /// Attach the statement's cancellation token, so a SQL-level cancel
+    /// can interrupt the same blocking work as a wire CancelRequest.
+    pub fn set_token(&self, pid: i32, token: Arc<CancelToken>) {
+        let Some(entry) = self.get(pid) else { return };
+        *entry.token.lock().unwrap_or_else(|p| p.into_inner()) = Some(token);
+    }
+
+    /// A live row per backend, ordered by pid for deterministic output.
+    pub fn snapshot(&self) -> Vec<SessionInfo> {
+        let entries = match self.entries.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut out: Vec<SessionInfo> = entries
+            .values()
+            .map(|e| e.info.lock().unwrap_or_else(|p| p.into_inner()).clone())
+            .collect();
+        out.sort_by_key(|s| s.pid);
+        out
+    }
+
+    fn get(&self, pid: i32) -> Option<Arc<Entry>> {
+        match self.entries.lock() {
+            Ok(g) => g.get(&pid).cloned(),
+            Err(p) => p.into_inner().get(&pid).cloned(),
+        }
+    }
+
+    /// `pg_cancel_backend(pid)`: cancel the target's active statement.
+    /// Returns false for an unknown pid or another user's backend, like
+    /// PostgreSQL. The calling user is compared to the backend's user;
+    /// there is no separate superuser concept in this engine.
+    pub fn cancel_as(&self, pid: i32, by_user: &str) -> bool {
+        let Some(entry) = self.get(pid) else {
+            return false;
+        };
+        let user = entry
+            .info
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .user
+            .clone();
+        if user != by_user {
+            return false;
+        }
+        let token = entry
+            .token
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match token {
+            Some(t) => {
+                t.cancel();
+                true
+            }
+            None => true, // backend exists and is permitted, but is idle
+        }
+    }
+
+    /// `pg_terminate_backend(pid)`: cancel the active statement and mark
+    /// the backend so every later statement is refused with SQLSTATE 57014
+    /// until it disconnects. Returns false for unknown/other-user pids.
+    pub fn terminate_as(&self, pid: i32, by_user: &str) -> bool {
+        let Some(entry) = self.get(pid) else {
+            return false;
+        };
+        {
+            let user = entry
+                .info
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .user
+                .clone();
+            if user != by_user {
+                return false;
+            }
+        }
+        entry.terminate.store(true, Ordering::Relaxed);
+        let now = super::value::now_ns();
+        entry.mutate(|info| {
+            info.state = "terminated".into();
+            info.state_change_ns = now;
+        });
+        if let Some(t) = entry
+            .token
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            t.cancel();
+        }
+        true
+    }
+
+    /// Whether a backend has been terminated by an administrator.
+    pub fn is_terminated(&self, pid: i32) -> bool {
+        self.get(pid)
+            .is_some_and(|e| e.terminate.load(Ordering::Relaxed))
+    }
+
+    /// Test-only: drop every registered backend.
+    pub fn clear(&self) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_tracks_real_sessions_and_lifecycle() {
+        let r = registry();
+        r.clear();
+        let guard = r.register(42, "esuyo", "psql", "127.0.0.1", Some(5432));
+        let rows = r.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pid, 42);
+        assert_eq!(rows[0].user, "esuyo");
+        assert_eq!(rows[0].application_name, "psql");
+        assert_eq!(rows[0].client_addr, "127.0.0.1");
+        assert_eq!(rows[0].state, "idle");
+        assert!(rows[0].backend_start_ns > 0);
+
+        r.set_query(42, "SELECT 1");
+        let rows = r.snapshot();
+        assert_eq!(rows[0].state, "active");
+        assert_eq!(rows[0].query, "SELECT 1");
+        assert_eq!(rows[0].query_start_ns, rows[0].state_change_ns);
+
+        r.set_idle(42);
+        assert_eq!(r.snapshot()[0].state, "idle");
+        drop(guard);
+        assert!(r.snapshot().is_empty(), "disconnect removes the backend");
+    }
+
+    #[test]
+    fn cancel_and_terminate_check_the_calling_user() {
+        let r = registry();
+        r.clear();
+        let _g = r.register(7, "alice", "app", "::1", None);
+        assert!(!r.cancel_as(7, "bob"), "other user cannot cancel");
+        assert!(!r.terminate_as(7, "bob"), "other user cannot terminate");
+        assert!(!r.cancel_as(999, "alice"), "unknown pid");
+        assert!(r.cancel_as(7, "alice"));
+        assert!(r.terminate_as(7, "alice"));
+        assert!(r.is_terminated(7));
+        assert_eq!(r.snapshot()[0].state, "terminated");
+        r.clear();
+    }
+
+    #[test]
+    fn cancel_reaches_the_active_statement_token() {
+        let r = registry();
+        r.clear();
+        let _g = r.register(11, "esuyo", "jdbc", "127.0.0.1", None);
+        let token = Arc::new(CancelToken::new());
+        r.set_token(11, Arc::clone(&token));
+        r.set_query(11, "SELECT pg_sleep(60)");
+        assert!(!token.is_cancelled());
+        assert!(r.cancel_as(11, "esuyo"));
+        assert!(token.is_cancelled(), "cancel must reach the query token");
+        r.clear();
+    }
+}
