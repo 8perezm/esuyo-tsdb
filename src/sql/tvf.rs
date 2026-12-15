@@ -2799,9 +2799,111 @@ impl Rewriter {
     fn transform_twj(&self, tfj: &mut sast::TableWithJoins) -> Result<()> {
         self.transform_factor(&mut tfj.relation)?;
         for j in tfj.joins.iter_mut() {
+            // SQLAlchemy / pgjdbc index & PK reflection joins
+            // `LATERAL unnest(ix.indkey) WITH ORDINALITY` (or
+            // `unnest(co.conkey)`). The argument is a row-dependent catalog
+            // column, which a FROM TVF cannot express here. Lower it to a
+            // plain join against the synthetic `_key_columns` view and add
+            // the correlation predicate to the join's ON clause.
+            self.rewrite_key_unnest(j);
             self.transform_factor(&mut j.relation)?;
         }
         Ok(())
+    }
+
+    /// Rewrite `JOIN LATERAL unnest(<catalog-array-col>) WITH ORDINALITY
+    /// AS u(attnum, ordinality) ON ...` into a join against `_key_columns`.
+    /// Returns without touching the join for every other shape.
+    fn rewrite_key_unnest(&self, join: &mut sast::Join) {
+        let (arg, alias) = match &mut join.relation {
+            sast::TableFactor::Function {
+                lateral: true,
+                name,
+                args,
+                with_ordinality: true,
+                alias,
+                ..
+            } if obj_last(name) == "unnest" && args.len() == 1 => {
+                let arg = match &args[0] {
+                    sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => e.clone(),
+                    _ => return,
+                };
+                (arg, alias.take())
+            }
+            sast::TableFactor::UNNEST {
+                alias,
+                array_exprs,
+                with_ordinality: true,
+                ..
+            } if array_exprs.len() == 1 => (array_exprs[0].clone(), alias.take()),
+            _ => return,
+        };
+        // The array argument must be a (possibly qualified) reference to a
+        // catalog key column. `indkey` lives on pg_index (backed by the
+        // index oid); `conkey` lives on pg_constraint (the constraint oid).
+        let parts: Vec<String> = match &arg {
+            sast::Expr::CompoundIdentifier(ids) => {
+                ids.iter().map(|i| i.value.to_ascii_lowercase()).collect()
+            }
+            sast::Expr::Identifier(id) => vec![id.value.to_ascii_lowercase()],
+            _ => return,
+        };
+        let col = parts.last().map(String::as_str).unwrap_or("");
+        let oid_col = match col {
+            "indkey" => "indexrelid",
+            "conkey" => "oid",
+            _ => return,
+        };
+        let outer = if parts.len() >= 2 {
+            parts[parts.len() - 2].clone()
+        } else {
+            return;
+        };
+        let alias_name = alias
+            .as_ref()
+            .map(|a| a.name.value.clone())
+            .unwrap_or_else(|| "u".to_string());
+
+        join.relation = sast::TableFactor::Table {
+            name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(ident(
+                "_key_columns",
+            ))]),
+            alias,
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_directives: Vec::new(),
+            inheritance: None,
+        };
+        let pred = binop(
+            compound(&alias_name, "relid"),
+            sast::BinaryOperator::Eq,
+            compound(&outer, oid_col),
+        );
+        let constraint = match &mut join.join_operator {
+            sast::JoinOperator::Join(c)
+            | sast::JoinOperator::Inner(c)
+            | sast::JoinOperator::Left(c)
+            | sast::JoinOperator::LeftOuter(c)
+            | sast::JoinOperator::Right(c)
+            | sast::JoinOperator::RightOuter(c)
+            | sast::JoinOperator::FullOuter(c)
+            | sast::JoinOperator::CrossJoin(c) => Some(c),
+            _ => None,
+        };
+        if let Some(c) = constraint {
+            match c {
+                sast::JoinConstraint::On(e) => {
+                    let old = e.clone();
+                    *e = and2(old, pred);
+                }
+                other => *other = sast::JoinConstraint::On(pred),
+            }
+        }
     }
 
     fn tvf_to_derived(
@@ -3913,7 +4015,7 @@ fn tf_touches_catalog(tf: &sast::TableFactor) -> bool {
 /// factor untouched).
 fn append_ordinality(gen: GenOut, col_names: &mut Vec<String>) -> Option<sast::Query> {
     col_names.push("ordinality".to_string());
-    match gen {
+    let mut q = match gen {
         GenOut::Rows(r) => {
             let rows: Vec<Vec<sast::Expr>> = r
                 .into_iter()
@@ -3929,7 +4031,17 @@ fn append_ordinality(gen: GenOut, col_names: &mut Vec<String>) -> Option<sast::Q
             t.push(cast_null(dt_is_int8()));
             build_union_query(&GenOut::Empty(t), col_names)
         }
+    }?;
+    // N10: a UNION ALL of literal SELECTs has no guaranteed row order, so
+    // `unnest(...) WITH ORDINALITY` could emit its rows shuffled. An
+    // explicit ORDER BY on the generated column restores PostgreSQL's
+    // natural array order (the ordinality values themselves were already
+    // correct).
+    let parsed = Parser::parse_sql(&GenericDialect {}, "SELECT 1 ORDER BY ordinality").ok()?;
+    if let Some(sast::Statement::Query(oq)) = parsed.into_iter().next() {
+        q.order_by = oq.order_by;
     }
+    Some(q)
 }
 
 #[cfg(test)]

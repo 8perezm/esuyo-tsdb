@@ -231,11 +231,31 @@ fn encode_chunk(
     let batches: Vec<bytes::BytesMut> = if total >= super::ROW_BATCH_PARALLEL_MIN {
         (0..total)
             .into_par_iter()
-            .map(|i| super::encode_row_with_hint(rs, i, fields, hint, digits).data)
+            .map(|i| {
+                super::encode_row_with_hint(
+                    rs,
+                    i,
+                    fields,
+                    hint,
+                    digits,
+                    crate::sql::tz::Zone::utc(),
+                )
+                .data
+            })
             .collect()
     } else {
         (0..total)
-            .map(|i| super::encode_row_with_hint(rs, i, fields, hint, digits).data)
+            .map(|i| {
+                super::encode_row_with_hint(
+                    rs,
+                    i,
+                    fields,
+                    hint,
+                    digits,
+                    crate::sql::tz::Zone::utc(),
+                )
+                .data
+            })
             .collect()
     };
     batches

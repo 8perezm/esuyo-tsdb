@@ -83,7 +83,9 @@ async fn activity_lists_real_sessions_and_backends_can_be_terminated() {
         let app: &str = row.get(2);
         assert!(app == "orm-a" || app == "orm-b");
         assert_eq!(row.get::<_, &str>(1), "esuyo");
-        assert_eq!(row.get::<_, &str>(3), "127.0.0.1");
+        // D7: client_addr is PG `inet` (869); tokio-postgres's typed
+        // decoder has no inet String/IpAddr path over this engine's text
+        // rendering, so check its value through the text protocol below.
         let state: &str = row.get(4);
         assert!(state == "active" || state == "idle", "state={state}");
         if app == "orm-b" {
@@ -93,6 +95,19 @@ async fn activity_lists_real_sessions_and_backends_can_be_terminated() {
             );
         }
     }
+    let addr_text = text_rows(
+        &a,
+        "SELECT client_addr FROM pg_stat_activity WHERE application_name = 'orm-a'",
+    )
+    .await;
+    assert_eq!(
+        addr_text
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| v.as_deref()),
+        Some("127.0.0.1"),
+        "client_addr through the text protocol"
+    );
 
     // Timestamps and live state changes are visible in the simple protocol.
     let text = text_rows(

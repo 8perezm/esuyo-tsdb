@@ -285,6 +285,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::DeleteChunk { .. }
         | RecordKind::DeleteAbort { .. }
         | RecordKind::DropView { .. }
+        | RecordKind::CreateFunction { .. }
+        | RecordKind::DropFunction { .. }
         | RecordKind::RaftMembership { .. } => {}
     }
 }
@@ -1301,6 +1303,46 @@ impl crate::Engine {
             }
             RecordKind::DropView { name } => {
                 self.remove_view(name);
+            }
+            RecordKind::CreateFunction { name, definition } => {
+                // Functions replicate as definition text (kind 29;
+                // older binaries refuse it as CorruptLog — see
+                // USER-GUIDE). Apply parses and stores it in the
+                // same registry + `.functions/` file a standalone
+                // CREATE FUNCTION writes.
+                //
+                // Fail-soft (review F1): a definition that cannot
+                // be parsed/applied (e.g. a kind-29 record written
+                // by a pre-fix binary whose rendering did not
+                // round-trip) is skipped with a loud warning
+                // instead of failing apply — failing here poisons
+                // the leader and, because the record replays at
+                // open, makes the data directory unopenable.
+                // Leaders validate round-tripping before logging
+                // (`UserFunction::check_roundtrip`), so new records
+                // always apply; this path only absorbs legacy or
+                // hand-corrupted records. The cost is divergence
+                // (this node lacks the function) surfaced on
+                // stderr, strictly better than a bricked node.
+                let applied = (|| -> Result<()> {
+                    let func = crate::sql::udf::UserFunction::parse_definition(definition)?;
+                    if func.name != *name {
+                        return Err(Error::CorruptLog(format!(
+                            "CreateFunction name {name:?} does not match definition for {:?}",
+                            func.name
+                        )));
+                    }
+                    self.store_user_function(&func)
+                })();
+                if let Err(e) = applied {
+                    eprintln!(
+                        "warning: skipping unappliable CreateFunction record for {name:?} \
+                         (function will be missing on this node): {e}"
+                    );
+                }
+            }
+            RecordKind::DropFunction { name, signature } => {
+                self.remove_user_function_by_signature_str(name, signature);
             }
             RecordKind::Append {
                 table,
@@ -4053,50 +4095,17 @@ pub(crate) fn removed_table_name(kind: &RecordKind) -> Option<&str> {
     }
 }
 
-/// Make durable exactly the files this checkpoint certifies, then return.
+/// Write out every dirty page of the filesystem holding `root`.
 /// v1 targets Linux; elsewhere this does nothing.
-///
-/// Correctness: `checkpoint_applied` calls this before writing the durable
-/// watermark, so everything an applied record changed must reach disk first.
-/// Plain-INSERT apply only creates/modifies files under `root`: the table
-/// partitions (possibly in nested directories) and their directory entries.
-/// WAL durability is separate — every WAL write is fsynced by `Wal` before it
-/// is acked — so the checkpoint does not need to flush the WAL here. Syncing
-/// each file under `root` (fdatasync flushes data plus the metadata needed to
-/// retrieve it) and each directory on the way (fsync persists the dentry)
-/// therefore covers every page this watermark depends on. `syncfs` would also
-/// flush unrelated dirty pages owned by other processes on the same filesystem;
-/// on a busy host those can stall the insert path for seconds, which is why we
-/// bound the sync to our own data directory instead.
 pub(crate) fn sync_filesystem(root: &std::path::Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-
-        fn sync_tree(path: &std::path::Path) -> std::io::Result<()> {
-            if std::fs::metadata(path)?.is_dir() {
-                // SAFETY: `dir` lives until the fsync below returns.
-                let dir = std::fs::File::open(path)?;
-                if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                for entry in std::fs::read_dir(path)? {
-                    sync_tree(&entry?.path())?;
-                }
-            } else {
-                // SAFETY: `file` lives until the fdatasync below returns.
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)?;
-                if unsafe { libc::fdatasync(file.as_raw_fd()) } != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
+        let dir = std::fs::File::open(root)?;
+        // SAFETY: `dir` is an open descriptor for the whole call.
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-
-        sync_tree(root)?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = root;
@@ -4367,19 +4376,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    /// The throttled checkpoint must sync files and directories under the
-    /// data dir (not the whole filesystem), including nested partitions.
-    #[test]
-    fn checkpoint_sync_covers_nested_files_and_dirs() {
-        let root = std::env::temp_dir().join(format!("esuyo-sync-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("t/part")).unwrap();
-        std::fs::write(root.join("t/part/seg.bin"), b"applied").unwrap();
-        sync_filesystem(&root).unwrap();
-        assert!(sync_filesystem(&root.join("missing")).is_err());
-        std::fs::remove_dir_all(&root).unwrap();
-    }
     use crate::repl::state::{ReplConfig, ReplMode, ReplState};
     use crate::{Engine, EngineOptions};
 

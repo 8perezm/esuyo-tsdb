@@ -442,3 +442,89 @@ fn rewrite_declines_compact_interval_spellings() {
         "verbose interval did not take the rewrite"
     );
 }
+
+/// R1: every float SUM/AVG path — not just the bars fast kernel — must be
+/// compensated. With the bars fast path deliberately disarmed, the same
+/// cancellation dataset used by `fast_path_float_sums_exact` must produce
+/// the exact answers on the generic/materialised path, byte-for-byte
+/// identical whether the data is sealed or unsealed. Filtering and window
+/// `msum`/`mavg` (which use compensated add/remove) are checked too.
+#[test]
+fn generic_float_sums_exact_across_seal_and_filter() {
+    let _serial = serial();
+    set_bars_fastpath_enabled(false);
+
+    let sealed = build_exact(true);
+    let hybrid = build_exact(false);
+
+    // Same query, sealed vs unsealed partitions: identical float bits.
+    let gs = rows(&sealed, EXACT_SQL);
+    let gh = rows(&hybrid, EXACT_SQL);
+    assert_eq!(gs.len(), gh.len(), "seal-state row count");
+    for (i, (a, b)) in gs.iter().zip(gh.iter()).enumerate() {
+        for (j, (ca, cb)) in a.iter().zip(b.iter()).enumerate() {
+            cell_eq(ca.as_deref(), cb.as_deref(), &format!("seal r{i}c{j}"));
+        }
+    }
+
+    // Generic path must be accurate, not merely self-consistent.
+    for (i, (sum, avg, pq, vwap)) in [
+        (165.0f64, 13.75f64, 828.0f64, 828.0 / 55.0),
+        (4.0, 2.0, 7.0, 7.0 / 3.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = &gs[i];
+        assert_exact_float(r[2].as_deref(), *sum, &format!("generic d{i} SUM(px)"));
+        assert_exact_float(r[3].as_deref(), *avg, &format!("generic d{i} AVG(px)"));
+        assert_exact_float(r[4].as_deref(), *pq, &format!("generic d{i} SUM(px*qty)"));
+        assert_exact_float(r[6].as_deref(), *vwap, &format!("generic d{i} VWAP"));
+    }
+
+    // WHERE-filtered generic path: the +/-1e300 pair is retained (px IS NOT
+    // NULL is true for all rows), so the filter still exercises cancellation.
+    let filtered = rows(
+        &sealed,
+        "SELECT sym, date_trunc('day', ts) AS d, SUM(px) AS s, AVG(px) AS a \
+         FROM t WHERE px IS NOT NULL GROUP BY sym, date_trunc('day', ts) ORDER BY d, sym",
+    );
+    assert_eq!(filtered.len(), 2, "filtered group count");
+    assert_exact_float(filtered[0][2].as_deref(), 165.0, "filtered SUM(px)");
+    assert_exact_float(filtered[0][3].as_deref(), 13.75, "filtered AVG(px)");
+
+    set_bars_fastpath_enabled(true);
+}
+
+/// R1: sliding window `msum`/`mavg` use compensated add/remove, so a frame
+/// containing a cancelling 1e300 pair still yields the exact small sum.
+/// A naive prefix-sum difference would return 3.0 instead of 6.0 here.
+#[test]
+fn window_sliding_sum_compensated_add_remove() {
+    let _serial = serial();
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE w (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    let vals = ["1.0", "2.0", "1e300", "-1e300", "3.0"];
+    for (i, v) in vals.iter().enumerate() {
+        ok(
+            &engine,
+            &format!("INSERT INTO w VALUES ('2026-01-01 09:{i:02}:00.000000', 'S', {v})"),
+        );
+    }
+    let out = rows(
+        &engine,
+        "SELECT ts, msum(px, 5) OVER (ORDER BY ts) AS s, \
+                mavg(px, 5) OVER (ORDER BY ts) AS a FROM w ORDER BY ts",
+    );
+    assert_eq!(out.len(), 5, "window row count");
+    // The last frame spans all five rows: 1 + 2 + 1e300 - 1e300 + 3 = 6.
+    assert_exact_float(out[4][1].as_deref(), 6.0, "window msum with cancellation");
+    assert_exact_float(
+        out[4][2].as_deref(),
+        6.0 / 5.0,
+        "window mavg with cancellation",
+    );
+}
