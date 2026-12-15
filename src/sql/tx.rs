@@ -1366,10 +1366,12 @@ impl crate::Engine {
                         // The staging generation must still be staged
                         // (redo after a completed flip has no staging
                         // dir and passes via the row-count check in the
-                        // byte-move pass). Staged + already-visible rows
-                        // means a concurrent writer (or a second
-                        // NewPartition transaction) owns this partition:
-                        // flip-replacing them would lose committed rows.
+                        // byte-move pass). Staged + any live rows —
+                        // visible, or physical-but-unpublished (an
+                        // open InPlace tail) — means a concurrent
+                        // writer (or a second NewPartition transaction)
+                        // owns this partition: flip-replacing them
+                        // would lose those rows.
                         let part_root = self
                             .tx_partition_root(handle.name(), part.date)
                             .ok_or_else(|| {
@@ -1379,10 +1381,17 @@ impl crate::Engine {
                             part_root.join(partition::copy_tmp_dir_name(txid)).is_dir();
                         if staging_exists {
                             let visible = handle.row_count_for_date(part.date)? as u64;
-                            if visible != 0 {
+                            // Physical rows matter too, not just the
+                            // watermark: an open InPlace tx's tail is
+                            // physical-but-invisible (visible == 0), and
+                            // flipping CURRENT would silently discard
+                            // rows whose only copy is the live files.
+                            let physical = handle.physical_row_count_for_date(part.date)? as u64;
+                            if visible != 0 || physical != 0 {
                                 return Err(Error::LogGap(format!(
                                     "TxCommit NewPartition tx {txid} partition {}: \
-                                 staging present but visible rows = {visible} \
+                                 staging present but visible rows = {visible}, \
+                                 physical rows = {physical} \
                                  (concurrent writer owns this partition)",
                                     part.date
                                 )));
@@ -1645,6 +1654,17 @@ impl crate::Engine {
                                 row_count: part.row_count,
                                 prev_current,
                             });
+                            // Drop any cached writer BEFORE the flip,
+                            // mirroring both Segment branches above and
+                            // the NewPartition rollback: the writer's
+                            // file paths point into the superseded
+                            // generation, so a surviving writer would
+                            // append into the orphaned generation and
+                            // its cached physical row count (seeded for
+                            // the old files) would mis-seed positional
+                            // replication. The next append reopens on
+                            // the published generation.
+                            handle.drop_partition_writer(part.date)?;
                             let rows = partition::publish_new_partition(
                                 &part_root,
                                 txid,
