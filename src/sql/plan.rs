@@ -3489,18 +3489,16 @@ fn plan_insert(
     {
         return unsupported("multi-table INSERT");
     }
-    // A row alias (`INSERT INTO t AS x …`) is accepted only together
-    // with ON CONFLICT (its PG purpose: qualifying target columns in
-    // DO UPDATE); a bare alias without ON CONFLICT keeps the
-    // historical refusal.
+    // Target alias (`INSERT INTO t AS x …` / `INSERT INTO t x …`):
+    // qualifies target references in DO UPDATE/WHERE and RETURNING.
+    // GenericDialect does not parse insert aliases, so the
+    // pre-parser strips the tokens and records the alias in the
+    // TS cursor (consumed here); an AST alias (other dialects) is
+    // honored when present. Accepted for plain INSERT too (PG
+    // allows it; it is simply inert without ON CONFLICT).
     let insert_alias: Option<String> = match &ins.table_alias {
-        None => None,
-        Some(alias) => {
-            if ins.on.is_none() {
-                return unsupported("INSERT with a table alias");
-            }
-            Some(norm_ident(&alias.alias))
-        }
+        None => super::ts_syntax::lock_cursor(&base_ctx.ts).pop_insert_alias(),
+        Some(alias) => Some(norm_ident(&alias.alias)),
     };
     let table = match &ins.table {
         sast::TableObject::TableName(name) => object_name_last(name)?,

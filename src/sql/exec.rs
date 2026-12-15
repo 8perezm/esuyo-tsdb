@@ -2706,34 +2706,56 @@ pub(crate) fn batch_fault_after_log() -> Result<()> {
 /// seams deferred apply while capturing) and nothing reaches the
 /// WAL. After the log write the frame is the commit point.
 fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) -> Result<()> {
-    let entries = super::keyed::capture_take();
+    let super::keyed::CaptureFrame {
+        records: entries,
+        undo,
+    } = super::keyed::capture_take();
     if entries.is_empty() {
         return Ok(());
     }
-    batch_fault_checkpoint(BATCH_FAULT_BEFORE_LOG)?;
-    #[cfg(feature = "server")]
-    if let Some(rt) = engine.raft_runtime() {
+    // Commit point = the log write below (Batch append / Raft
+    // proposal). Any error before it must restore the local-only
+    // effects published while capturing (successor overlays — see
+    // `commit_update_replicated`); after it the frame is durable and
+    // replay/apply owns the state, so undo is dropped.
+    let mut committed = false;
+    let outcome = (|| -> Result<()> {
+        batch_fault_checkpoint(BATCH_FAULT_BEFORE_LOG)?;
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let state = engine
+                .replication()
+                .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_token(cancel)?;
+            rt.propose_blocking(entries)?;
+            committed = true;
+            batch_fault_after_log()?;
+            return Ok(());
+        }
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_token(cancel)?;
-        rt.propose_blocking(entries)?;
+        let rec = engine.log_and_apply_batch_locked(entries)?;
+        committed = true;
+        engine.wait_ack_mode(rec.seq)?;
         batch_fault_after_log()?;
-        return Ok(());
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if !committed {
+                super::keyed::capture_restore_undo(&undo);
+            }
+            Err(e)
+        }
     }
-    let state = engine
-        .replication()
-        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    check_token(cancel)?;
-    let rec = engine.log_and_apply_batch_locked(entries)?;
-    engine.wait_ack_mode(rec.seq)?;
-    batch_fault_after_log()?;
-    Ok(())
 }
 
 /// Whether the predicate is provably true for every row of
@@ -6497,6 +6519,72 @@ where
     })
 }
 
+/// Under record capture, publish this update's disk successor
+/// overlays into the handle's seeded map — WITHOUT writing patch
+/// files or pointers — so the next inner update of the same
+/// statement scans against this statement's predecessor chain.
+/// Without it, a later same-partition update builds its successor
+/// from the pre-statement overlay and, at flush, overwrites every
+/// earlier same-partition update in the batch (only the last
+/// conflicting row per partition would persist). Undo entries are
+/// recorded first; capture discard / pre-log flush abort restores
+/// them, and the flush's apply republishes the same states from
+/// the durable records. No-op when capture is inactive.
+fn publish_captured_successors(
+    engine: &crate::Engine,
+    handle: &Arc<TableHandle>,
+    staged: &[StagedUpdate],
+    txid: u64,
+) -> Result<()> {
+    if !super::keyed::capture_active() {
+        return Ok(());
+    }
+    use crate::partition::{
+        encode_updated_patches, UpdatedColumnPatch, UpdatedPointer, UpdatedState,
+    };
+    let schema = handle.schema().to_vec();
+    let mut targets: Vec<(crate::types::Date, Arc<UpdatedState>)> =
+        Vec::with_capacity(staged.len());
+    for s in staged {
+        let mut patches: Vec<UpdatedColumnPatch> = Vec::with_capacity(s.successor.len());
+        for (col_idx, positions, values) in &s.successor {
+            let def = &schema[*col_idx];
+            let symbol_ids = intern_successor_symbols(engine, def, values)?;
+            let (width, cells) =
+                crate::partition::patch_cells_from_values(def, values, symbol_ids.as_deref())?;
+            patches.push(UpdatedColumnPatch::new(
+                def.name.clone(),
+                width,
+                positions.clone(),
+                cells,
+            ));
+        }
+        let bytes = encode_updated_patches(&patches);
+        let pointer = UpdatedPointer::from_patches(
+            txid,
+            s.gen_name.clone(),
+            s.layout,
+            s.snapshot_end as u64,
+            &patches,
+            &bytes,
+        );
+        targets.push((
+            s.date,
+            Arc::new(UpdatedState::from_validated(&pointer, patches)),
+        ));
+    }
+    for (date, _) in &targets {
+        let prev = handle.updated_entry(*date);
+        super::keyed::capture_note_undo(super::keyed::CaptureUndo::Updated {
+            handle: Arc::clone(handle),
+            date: *date,
+            prev,
+        });
+    }
+    handle.publish_updated_batch(&targets);
+    Ok(())
+}
+
 /// Replicated (manual WAL or Raft) commit for a disk UPDATE
 /// (UPDATE design §7): ONE `UpdateCommit` marker carrying every
 /// partition's successor patches; apply (leader + followers + replay)
@@ -6538,8 +6626,16 @@ fn commit_update_replicated(
                     s.date
                 )));
             }
-            let current = UpdatedPointer::read_from(&s.part_root)?;
-            if current.map(|p| p.txid) != s.prev_txid {
+            // Under record capture, earlier inner updates of this
+            // statement published their successors into the seeded
+            // map only — the on-disk pointer still names the
+            // pre-statement txid. Compare against the map entry.
+            let current_txid = if super::keyed::capture_active() {
+                handle.updated_entry(s.date).flatten().map(|st| st.txid)
+            } else {
+                UpdatedPointer::read_from(&s.part_root)?.map(|p| p.txid)
+            };
+            if current_txid != s.prev_txid {
                 return Err(Error::SchemaChanged(format!(
                     "table {table:?} partition {} changed during UPDATE; retry the statement",
                     s.date
@@ -6586,7 +6682,10 @@ fn commit_update_replicated(
         check_token(cancel)?;
         update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
         rt.propose_blocking(vec![kind])?;
-        gc_superseded_update_patches(staged, txid);
+        publish_captured_successors(engine, handle, staged, txid)?;
+        if !super::keyed::capture_active() {
+            gc_superseded_update_patches(staged, txid);
+        }
         return Ok(QueryResult::Command {
             tag: "UPDATE".to_string(),
             rows_affected: total_matched,
@@ -6602,8 +6701,11 @@ fn commit_update_replicated(
     check_token(cancel)?;
     update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
     let rec = engine.log_and_apply_locked(kind)?;
+    publish_captured_successors(engine, handle, staged, txid)?;
     engine.wait_ack_mode(rec.seq)?;
-    gc_superseded_update_patches(staged, txid);
+    if !super::keyed::capture_active() {
+        gc_superseded_update_patches(staged, txid);
+    }
     Ok(QueryResult::Command {
         tag: "UPDATE".to_string(),
         rows_affected: total_matched,

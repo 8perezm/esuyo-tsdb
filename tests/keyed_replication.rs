@@ -133,6 +133,28 @@ async fn manual_replication_keyed_dml_delete_reinsert_and_ctas() {
         vec![vec![l(1), l(11)], vec![l(2), l(20)], vec![l(3), l(30)]]
     );
 
+    // K1 regression (manual): a MULTI-ROW DO UPDATE batch in one
+    // partition must persist every conflict on leader AND follower
+    // (buffered UpdateCommits compose; only the last used to land).
+    ok(
+        &leader,
+        "INSERT INTO t VALUES (1, 100), (2, 200), (3, 300) \
+         ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+    );
+    ok(
+        &leader,
+        "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3) \
+         ON CONFLICT (id) DO UPDATE SET v = t.v + EXCLUDED.v",
+    );
+    converge(&leader, &follower, &lstate, &fstate);
+    let want = vec![vec![l(1), l(101)], vec![l(2), l(202)], vec![l(3), l(303)]];
+    assert_eq!(rows(&leader, "SELECT id, v FROM t ORDER BY id"), want);
+    assert_eq!(
+        rows(&follower, "SELECT id, v FROM t ORDER BY id"),
+        want,
+        "follower must apply every buffered same-partition update"
+    );
+
     // DELETE then reinsert the same key: follower index follows.
     ok(&leader, "DELETE FROM t WHERE id = 2");
     converge(&leader, &follower, &lstate, &fstate);
@@ -155,7 +177,7 @@ async fn manual_replication_keyed_dml_delete_reinsert_and_ctas() {
     wait_seq(&fstate, lstate.applied_seq(), "follower (ctas)");
     assert_eq!(
         rows(&follower, "SELECT id, v FROM dst ORDER BY id"),
-        vec![vec![l(2), l(21)], vec![l(3), l(30)]]
+        vec![vec![l(2), l(21)], vec![l(3), l(303)]]
     );
     ok(
         &leader,
@@ -164,7 +186,7 @@ async fn manual_replication_keyed_dml_delete_reinsert_and_ctas() {
     wait_seq(&fstate, lstate.applied_seq(), "follower (ctas replace)");
     assert_eq!(
         rows(&follower, "SELECT id, v FROM dst ORDER BY id"),
-        vec![vec![l(1), l(11)]]
+        vec![vec![l(1), l(101)]]
     );
 }
 
@@ -428,10 +450,18 @@ async fn raft_keyed_dml_converges_and_enforces() {
         &leader,
         "INSERT INTO t VALUES ('2026-01-02 09:02:00', 'A', 2, 21)",
     );
+    // K1 regression (Raft): multi-row DO UPDATE with two conflicts
+    // in the 2026-01-02 partition plus one in 2026-01-01 — every
+    // conflict must persist on every node.
+    ok(
+        &leader,
+        "INSERT INTO t VALUES ('2026-01-02 10:00:00', 'A', 1, 101), ('2026-01-02 10:01:00', 'B', 2, 202), ('2026-01-02 10:02:00', 'B', 3, 303) \
+         ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+    );
 
     // Compare through a projection whose spelling is stable everywhere.
     let sql = "SELECT id, v FROM t ORDER BY id";
-    let expected = vec![vec![l(1), l(11)], vec![l(2), l(21)], vec![l(3), l(30)]];
+    let expected = vec![vec![l(1), l(101)], vec![l(2), l(202)], vec![l(3), l(303)]];
     for node in &nodes {
         wait_rows(node, sql, &expected);
     }

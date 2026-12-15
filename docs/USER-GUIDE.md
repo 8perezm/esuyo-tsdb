@@ -512,8 +512,9 @@ whose `WHERE` is false counts neither). Within one batch,
 `DO NOTHING` keeps the first occurrence and skips later duplicates;
 `DO UPDATE` meeting the same key twice in one batch errors
 (`23505` shape; PostgreSQL words this "cannot affect row a second
-time"). An optional insert alias (`INSERT INTO t AS x …`) qualifies
-target references in the `DO UPDATE` clause.
+time"). An optional insert alias (`INSERT INTO t AS x …`, or the
+bare form `INSERT INTO t x …`) qualifies target references in the
+`DO UPDATE` clause, its `WHERE`, and `RETURNING`.
 
 **Key immutability.** `UPDATE` (and `DO UPDATE`) cannot assign a
 PRIMARY KEY column — delete and re-insert instead. Assigning the
@@ -548,7 +549,9 @@ keyed table reopens keyed with its index rebuilt from the
 restored live rows.
 
 **TRUNCATE** empties one or more tables
-(`TRUNCATE [TABLE] t1[, t2 …] [RESTART IDENTITY] [IF EXISTS]`).
+(`TRUNCATE [TABLE] [IF EXISTS] t1[, t2 …] [RESTART IDENTITY]`;
+the trailing placement `… [RESTART IDENTITY] [IF EXISTS]` is
+also accepted).
 On disk the rows are tombstoned (physical space returns at
 `VACUUM`), exactly as a whole-table `DELETE`. `RESTART IDENTITY`
 resets owned serial sequences to 1; on replicated nodes the reset

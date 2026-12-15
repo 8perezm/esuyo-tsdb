@@ -3012,6 +3012,43 @@ impl TableHandle {
         }
     }
 
+    /// Current seeded `updated`-overlay map entry for `date`
+    /// (`None` = no entry; `Some(None)` = entry present, no overlay).
+    /// Used by the record-capture undo path (see `sql::keyed`) to
+    /// snapshot and later restore the exact pre-statement entry.
+    pub(crate) fn updated_entry(
+        &self,
+        date: Date,
+    ) -> Option<Option<std::sync::Arc<crate::partition::UpdatedState>>> {
+        match &self.kind {
+            TableKind::Disk(disk) => crate::lock(&disk.updated).get(&date).cloned(),
+            TableKind::Mem(_) => None,
+        }
+    }
+
+    /// Restore a seeded `updated`-overlay entry previously taken with
+    /// [`Self::updated_entry`] (removing the entry when `prev` is
+    /// `None`). Takes the publish-write gate so grouped snapshots
+    /// observe the restore atomically.
+    pub(crate) fn restore_updated_entry(
+        &self,
+        date: Date,
+        prev: Option<Option<std::sync::Arc<crate::partition::UpdatedState>>>,
+    ) {
+        if let TableKind::Disk(disk) = &self.kind {
+            let _gate = self.publish_gate.write();
+            let mut map = crate::lock(&disk.updated);
+            match prev {
+                Some(entry) => {
+                    map.insert(date, entry);
+                }
+                None => {
+                    map.remove(&date);
+                }
+            }
+        }
+    }
+
     /// Whether any partition of this (disk) table carries a live
     /// tombstone pointer with at least one deleted row. Retained for
     /// diagnostics: ALTER/REPAIR no longer refuse while this holds

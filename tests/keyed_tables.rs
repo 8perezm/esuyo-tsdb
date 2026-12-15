@@ -645,5 +645,371 @@ fn ctas_staging_orphan_removed_at_open() {
     ok(&engine, "CREATE TABLE __ctas_999_0 (id LONG)");
 }
 
+/// K1 regression (review-keyed): a multi-row ON CONFLICT DO UPDATE
+/// must persist EVERY conflicting row, not only the last one per
+/// daily partition. RETURNING reported all rows while earlier
+/// same-partition updates were silently lost (disk backend). The
+/// earlier suite missed this because its upsert tests used
+/// single-row batches or asserted RETURNING only.
+#[test]
+fn multirow_upsert_persists_every_conflict() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
+        ok(engine, "INSERT INTO t VALUES (1,50),(2,60),(3,70)");
+        let ret = value_rows(
+            engine,
+            "INSERT INTO t VALUES (1,7),(2,8),(3,9) \
+             ON CONFLICT (id) DO UPDATE SET v=EXCLUDED.v RETURNING id,v",
+        );
+        assert_eq!(
+            ret,
+            vec![vec![l(1), l(7)], vec![l(2), l(8)], vec![l(3), l(9)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT id,v FROM t ORDER BY id"),
+            vec![vec![l(1), l(7)], vec![l(2), l(8)], vec![l(3), l(9)]],
+            "stored table must match RETURNING for every conflicting row"
+        );
+        // Assignments reading the old row, mixed with a new insert.
+        let ret = value_rows(
+            engine,
+            "INSERT INTO t VALUES (1,1),(2,2),(4,40) \
+             ON CONFLICT (id) DO UPDATE SET v=t.v+EXCLUDED.v RETURNING id,v",
+        );
+        assert_eq!(
+            ret,
+            vec![vec![l(1), l(8)], vec![l(2), l(10)], vec![l(4), l(40)]]
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT id,v FROM t ORDER BY id"),
+            vec![
+                vec![l(1), l(8)],
+                vec![l(2), l(10)],
+                vec![l(3), l(9)],
+                vec![l(4), l(40)]
+            ]
+        );
+        // WHERE true for only some rows of the batch.
+        let ret = value_rows(
+            engine,
+            "INSERT INTO t VALUES (1,100),(2,200),(3,300) \
+             ON CONFLICT (id) DO UPDATE SET v=EXCLUDED.v WHERE t.v < 10 RETURNING id,v",
+        );
+        // Only rows 1 (v=8<10) and 3 (v=9<10) update; row 2 (v=10)
+        // is skipped by WHERE and absent from RETURNING.
+        assert_eq!(ret, vec![vec![l(1), l(100)], vec![l(3), l(300)]]);
+        assert_eq!(
+            value_rows(engine, "SELECT id,v FROM t ORDER BY id"),
+            vec![
+                vec![l(1), l(100)],
+                vec![l(2), l(10)],
+                vec![l(3), l(300)],
+                vec![l(4), l(40)]
+            ]
+        );
+    });
+}
+
+/// K1 across daily partitions + restart (disk): conflicts on two
+/// days in one batch — each partition's updates must all persist,
+/// and the result must survive reopen.
+#[test]
+fn multirow_upsert_cross_partition_survives_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let engine = Engine::open(dir.path()).expect("open");
+        ok(
+            &engine,
+            "CREATE TABLE t (id LONG PRIMARY KEY, v LONG, ts TIMESTAMP)",
+        );
+        ok(
+            &engine,
+            "INSERT INTO t VALUES (1,10,'2026-12-11'),(2,20,'2026-12-11'),\
+             (3,30,'2026-12-12'),(4,40,'2026-12-12')",
+        );
+        let ret = value_rows(
+            &engine,
+            "INSERT INTO t VALUES (1,1,'2026-12-11'),(2,2,'2026-12-11'),\
+             (3,3,'2026-12-12'),(4,4,'2026-12-12') \
+             ON CONFLICT (id) DO UPDATE SET v=EXCLUDED.v RETURNING id,v",
+        );
+        assert_eq!(ret.len(), 4);
+        assert_eq!(
+            value_rows(&engine, "SELECT id,v FROM t ORDER BY id"),
+            vec![
+                vec![l(1), l(1)],
+                vec![l(2), l(2)],
+                vec![l(3), l(3)],
+                vec![l(4), l(4)]
+            ],
+            "every same-partition conflict must persist, not only each partition's last"
+        );
+    }
+    let engine = Engine::open(dir.path()).expect("reopen");
+    assert_eq!(
+        value_rows(&engine, "SELECT id,v FROM t ORDER BY id"),
+        vec![
+            vec![l(1), l(1)],
+            vec![l(2), l(2)],
+            vec![l(3), l(3)],
+            vec![l(4), l(4)]
+        ],
+        "multirow upsert result must be durable across restart"
+    );
+}
+
+/// Tiny deterministic PRNG (xorshift64*) for the property test.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn range(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn small_val(&mut self) -> i64 {
+        self.range(41) as i64 - 20
+    }
+}
+
+/// K1 property test (the test that would have caught the defect):
+/// randomised batches across plain INSERT / DO NOTHING / DO UPDATE
+/// (EXCLUDED, old-row arithmetic, per-row WHERE) / UPDATE / DELETE,
+/// compared against an independent BTreeMap model after EVERY
+/// statement (whole-table SELECT + RETURNING), on both backends.
+/// Rows carry a ts day derived from the id so batches span several
+/// daily partitions.
+fn property_batches_match_dict_model(engine: &Engine, seed: u64, steps: usize) {
+    use std::collections::BTreeMap;
+    ok(
+        engine,
+        "CREATE TABLE t (id LONG PRIMARY KEY, v LONG, ts TIMESTAMP)",
+    );
+    let day = |id: i64| match id % 3 {
+        0 => "2026-12-11",
+        1 => "2026-12-12",
+        _ => "2026-12-13",
+    };
+    let mut model: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
+    let check_table = |engine: &Engine, model: &BTreeMap<i64, i64>, step: usize| {
+        let got = value_rows(engine, "SELECT id,v FROM t ORDER BY id");
+        let want: Vec<Vec<Value>> = model.iter().map(|(id, v)| vec![l(*id), l(*v)]).collect();
+        assert_eq!(got, want, "table diverged from model at step {step}");
+    };
+    for step in 0..steps {
+        // Batch of distinct ids from a small pool (forces conflicts).
+        let k = 1 + rng.range(6) as usize;
+        let mut ids: Vec<i64> = Vec::new();
+        while ids.len() < k {
+            let id = 1 + rng.range(14) as i64;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let vals: Vec<i64> = ids.iter().map(|_| rng.small_val()).collect();
+        let rows_sql: Vec<String> = ids
+            .iter()
+            .zip(&vals)
+            .map(|(id, v)| format!("({id},{v},'{}')", day(*id)))
+            .collect();
+        let batch = rows_sql.join(",");
+        match rng.range(7) {
+            0 => {
+                // Plain INSERT: all-or-nothing.
+                let sql = format!("INSERT INTO t VALUES {batch}");
+                let any_conflict = ids.iter().any(|id| model.contains_key(id));
+                match engine.execute(&sql) {
+                    Ok(_) => {
+                        assert!(
+                            !any_conflict,
+                            "plain insert over existing key succeeded at step {step}"
+                        );
+                        for (id, v) in ids.iter().zip(&vals) {
+                            model.insert(*id, *v);
+                        }
+                    }
+                    Err(Error::UniqueViolation(_)) => {
+                        assert!(
+                            any_conflict,
+                            "plain insert rejected without conflict at step {step}"
+                        );
+                    }
+                    Err(e) => panic!("plain insert step {step}: unexpected error {e}"),
+                }
+            }
+            1..=3 => {
+                // DO UPDATE variants.
+                let (set_sql, mode) = match rng.range(3) {
+                    0 => ("v=EXCLUDED.v", 0),
+                    1 => ("v=t.v+EXCLUDED.v", 1),
+                    _ => ("v=EXCLUDED.v", 2),
+                };
+                let where_sql = if mode == 2 {
+                    " WHERE EXCLUDED.v >= 0"
+                } else {
+                    ""
+                };
+                let sql = format!(
+                    "INSERT INTO t VALUES {batch} ON CONFLICT (id) DO UPDATE SET {set_sql}{where_sql} RETURNING id,v"
+                );
+                let mut want_ret: Vec<Vec<Value>> = Vec::new();
+                for (id, v) in ids.iter().zip(&vals) {
+                    match model.get(id) {
+                        None => {
+                            model.insert(*id, *v);
+                            want_ret.push(vec![l(*id), l(*v)]);
+                        }
+                        Some(old) => {
+                            let apply = mode != 2 || *v >= 0;
+                            if apply {
+                                let new = if mode == 1 { old + v } else { *v };
+                                model.insert(*id, new);
+                                want_ret.push(vec![l(*id), l(new)]);
+                            }
+                        }
+                    }
+                }
+                let got = value_rows(engine, &sql);
+                assert_eq!(got, want_ret, "RETURNING diverged at step {step} ({sql})");
+            }
+            4 => {
+                let sql = format!(
+                    "INSERT INTO t VALUES {batch} ON CONFLICT (id) DO NOTHING RETURNING id,v"
+                );
+                let mut want_ret: Vec<Vec<Value>> = Vec::new();
+                for (id, v) in ids.iter().zip(&vals) {
+                    if !model.contains_key(id) {
+                        model.insert(*id, *v);
+                        want_ret.push(vec![l(*id), l(*v)]);
+                    }
+                }
+                let got = value_rows(engine, &sql);
+                assert_eq!(
+                    got, want_ret,
+                    "DO NOTHING RETURNING diverged at step {step}"
+                );
+            }
+            5 => {
+                let id = ids[0];
+                if model.contains_key(&id) {
+                    let n = rng.small_val();
+                    ok(engine, &format!("UPDATE t SET v={n} WHERE id={id}"));
+                    model.insert(id, n);
+                }
+            }
+            _ => {
+                let id = ids[0];
+                ok(engine, &format!("DELETE FROM t WHERE id={id}"));
+                model.remove(&id);
+            }
+        }
+        check_table(engine, &model, step);
+    }
+}
+
+#[test]
+fn randomised_batches_match_dict_model_both_backends() {
+    for seed in 1..=40u64 {
+        property_batches_match_dict_model(&Engine::in_memory(), seed, 80);
+    }
+    for seed in 101..=112u64 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open disk engine");
+        property_batches_match_dict_model(&engine, seed, 40);
+    }
+}
+
+/// K2 regression: insert alias `INSERT INTO t AS x …` and the bare
+/// form `INSERT INTO t x …`, plain and upsert; the alias qualifies
+/// the existing row in DO UPDATE assignments, its WHERE, and
+/// RETURNING.
+#[test]
+fn insert_alias_qualifies_target() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, bal LONG)");
+        ok(engine, "INSERT INTO t VALUES (1,100)");
+        let ret = value_rows(
+            engine,
+            "INSERT INTO t AS x VALUES (1,25) \
+             ON CONFLICT (id) DO UPDATE SET bal=x.bal+EXCLUDED.bal RETURNING id,bal",
+        );
+        assert_eq!(ret, vec![vec![l(1), l(125)]]);
+        let ret = value_rows(
+            engine,
+            "INSERT INTO t x (id,bal) VALUES (1,1) \
+             ON CONFLICT (id) DO UPDATE SET bal=x.bal+EXCLUDED.bal \
+             WHERE x.bal > 1000 RETURNING x.id,x.bal",
+        );
+        assert_eq!(
+            ret,
+            Vec::<Vec<Value>>::new(),
+            "WHERE x.bal>1000 is false: no update"
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT id,bal FROM t"),
+            vec![vec![l(1), l(125)]]
+        );
+        // Plain inserts with alias (inert without ON CONFLICT).
+        let ret = value_rows(
+            engine,
+            "INSERT INTO t AS x VALUES (2,5) RETURNING x.id,x.bal",
+        );
+        assert_eq!(ret, vec![vec![l(2), l(5)]]);
+        ok(engine, "INSERT INTO t x (id,bal) VALUES (3,6)");
+        assert_eq!(
+            value_rows(engine, "SELECT id,bal FROM t ORDER BY id"),
+            vec![vec![l(1), l(125)], vec![l(2), l(5)], vec![l(3), l(6)]]
+        );
+    });
+}
+
+/// K3 regression: TRUNCATE accepts IF EXISTS in both placements
+/// (leading PG-style and trailing guide-style), including after
+/// RESTART/CONTINUE IDENTITY; missing tables are skipped only
+/// when IF EXISTS is present.
+#[test]
+fn truncate_if_exists_both_placements() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t1 (id LONG PRIMARY KEY, v LONG)");
+        ok(engine, "CREATE TABLE t2 (id LONG PRIMARY KEY, v LONG)");
+        let seed = |engine: &Engine| {
+            ok(engine, "INSERT INTO t1 VALUES (1,1)");
+            ok(engine, "INSERT INTO t2 VALUES (1,1)");
+        };
+        let counts = |engine: &Engine| {
+            value_rows(
+                engine,
+                "SELECT (SELECT count(*) FROM t1), (SELECT count(*) FROM t2)",
+            )
+        };
+        seed(engine);
+        ok(engine, "TRUNCATE TABLE t1, t2 IF EXISTS");
+        assert_eq!(counts(engine), vec![vec![l(0), l(0)]]);
+        seed(engine);
+        ok(engine, "TRUNCATE TABLE IF EXISTS t1, t2");
+        assert_eq!(counts(engine), vec![vec![l(0), l(0)]]);
+        seed(engine);
+        ok(engine, "TRUNCATE TABLE t1, t2 RESTART IDENTITY IF EXISTS");
+        assert_eq!(counts(engine), vec![vec![l(0), l(0)]]);
+        seed(engine);
+        ok(engine, "TRUNCATE t1, t2 CONTINUE IDENTITY IF EXISTS");
+        assert_eq!(counts(engine), vec![vec![l(0), l(0)]]);
+        // Missing table: IF EXISTS (either placement) is a no-op,
+        // without it the statement errors.
+        ok(engine, "TRUNCATE TABLE nope_missing IF EXISTS");
+        ok(engine, "TRUNCATE TABLE IF EXISTS nope_missing");
+        assert!(
+            engine.execute("TRUNCATE TABLE nope_missing").is_err(),
+            "TRUNCATE of a missing table without IF EXISTS must error"
+        );
+    });
+}
+
 // CTAS crash-boundary fault tests live in tests/keyed_ctas_crash.rs
 // (their own binary: the batch fault point is process-global).

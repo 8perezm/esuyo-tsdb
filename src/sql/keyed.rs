@@ -947,8 +947,46 @@ pub(crate) fn pk_lookup_sql(
 // statement, and different-table appends reserve positions in their
 // own partitions.
 
+/// One undo entry for a local-only effect applied while capturing
+/// (currently: a disk UPDATE successor overlay published into the
+/// handle's seeded map so later statements-within-the-statement see
+/// their predecessor — see `exec::commit_update_replicated`). The
+/// WAL records themselves are buffered, not applied, until flush;
+/// restoring these entries makes discard/pre-log abort exact again.
+pub(crate) enum CaptureUndo {
+    Updated {
+        handle: std::sync::Arc<super::catalog::TableHandle>,
+        date: crate::types::Date,
+        prev: Option<Option<std::sync::Arc<crate::partition::UpdatedState>>>,
+    },
+}
+
+/// One capture frame: buffered records plus undo entries for
+/// local-only effects published while capturing.
+pub(crate) struct CaptureFrame {
+    pub records: Vec<crate::repl::record::RecordKind>,
+    pub undo: Vec<CaptureUndo>,
+}
+
+impl CaptureFrame {
+    fn restore_undo(&self) {
+        capture_restore_undo(&self.undo);
+    }
+}
+
+/// Restore undo entries in reverse publication order.
+pub(crate) fn capture_restore_undo(undo: &[CaptureUndo]) {
+    for undo in undo.iter().rev() {
+        match undo {
+            CaptureUndo::Updated { handle, date, prev } => {
+                handle.restore_updated_entry(*date, prev.clone())
+            }
+        }
+    }
+}
+
 thread_local! {
-    static RECORD_CAPTURE: std::cell::RefCell<Vec<Vec<crate::repl::record::RecordKind>>> =
+    static RECORD_CAPTURE: std::cell::RefCell<Vec<CaptureFrame>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -956,7 +994,12 @@ thread_local! {
 /// pair with [`capture_take`] (flush) or [`capture_discard`] (abort).
 /// Nesting is supported (a stack); only the innermost buffer collects.
 pub(crate) fn capture_begin() {
-    RECORD_CAPTURE.with(|c| c.borrow_mut().push(Vec::new()));
+    RECORD_CAPTURE.with(|c| {
+        c.borrow_mut().push(CaptureFrame {
+            records: Vec::new(),
+            undo: Vec::new(),
+        })
+    });
 }
 
 pub(crate) fn capture_active() -> bool {
@@ -970,23 +1013,42 @@ pub(crate) fn capture_active() -> bool {
 pub(crate) fn capture_push(kind: crate::repl::record::RecordKind) {
     RECORD_CAPTURE.with(|c| {
         let mut stack = c.borrow_mut();
-        if let Some(buf) = stack.last_mut() {
+        if let Some(frame) = stack.last_mut() {
             match kind {
-                crate::repl::record::RecordKind::Batch { entries } => buf.extend(entries),
-                other => buf.push(other),
+                crate::repl::record::RecordKind::Batch { entries } => frame.records.extend(entries),
+                other => frame.records.push(other),
             }
         }
     });
 }
 
-/// Pop the innermost capture buffer (flush path).
-pub(crate) fn capture_take() -> Vec<crate::repl::record::RecordKind> {
-    RECORD_CAPTURE.with(|c| c.borrow_mut().pop().unwrap_or_default())
+/// Record an undo entry in the innermost capture frame (no-op when
+/// capture is inactive). Callers invoke this immediately BEFORE
+/// publishing the local-only effect it undoes.
+pub(crate) fn capture_note_undo(undo: CaptureUndo) {
+    RECORD_CAPTURE.with(|c| {
+        if let Some(frame) = c.borrow_mut().last_mut() {
+            frame.undo.push(undo);
+        }
+    });
 }
 
-/// Pop and drop the innermost capture buffer (abort path).
+/// Pop the innermost capture frame (flush path). The caller owns
+/// undo restoration: restore on any pre-commit-point error, drop
+/// once the flushed frame is durable.
+pub(crate) fn capture_take() -> CaptureFrame {
+    RECORD_CAPTURE.with(|c| {
+        c.borrow_mut().pop().unwrap_or(CaptureFrame {
+            records: Vec::new(),
+            undo: Vec::new(),
+        })
+    })
+}
+
+/// Pop the innermost capture frame (abort path): drop its records
+/// and restore every local-only effect published while capturing.
 pub(crate) fn capture_discard() {
-    let _ = capture_take();
+    capture_take().restore_undo();
 }
 
 /// RETURNING-shaped projection of one materialised row into the
@@ -1105,12 +1167,12 @@ mod tests {
             entries: vec![RecordKind::Noop, RecordKind::Noop],
         });
         let taken = capture_take();
-        assert_eq!(taken.len(), 3);
+        assert_eq!(taken.records.len(), 3);
         assert!(!capture_active());
         capture_begin();
         capture_push(RecordKind::Noop);
         capture_discard();
         assert!(!capture_active());
-        assert!(capture_take().is_empty());
+        assert!(capture_take().records.is_empty());
     }
 }
