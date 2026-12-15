@@ -3015,18 +3015,33 @@ rows:
   over many `unnest` columns, and SRFs depending on row columns are
   refused rather than expanded incorrectly. `LATERAL` is accepted
   (and behaves as a cross join) only for constant-argument TVFs;
-  row-dependent `LATERAL` TVFs are refused.
+  row-dependent `LATERAL` TVFs are refused. `LATERAL` *derived
+  tables* are supported by decorrelation (below): a comma, `JOIN` or
+  `LEFT JOIN ... ON true` lateral is rewritten to a join against a
+  derived table carrying the correlation keys, including a per-row
+  `ORDER BY ... LIMIT` inside the lateral subquery (via a window
+  ranking partitioned by the keys). An ungrouped aggregate projection
+  is the exception: an aggregate subquery always produces one row, so
+  a comma/CROSS lateral keeps the outer row when the inner group is
+  empty (`count` gives `0`, other aggregates `NULL`), just as
+  PostgreSQL does; a bare `count(...)` is coalesced to `0` on the
+  null-extended row.
 
   ```sql
   SELECT g, ord FROM generate_series(10, 12)
     WITH ORDINALITY AS t(g, ord) ORDER BY ord;
+  SELECT t.sym, s.bid FROM trades t, LATERAL
+    (SELECT q.bid FROM quotes q WHERE q.sym = t.sym
+     ORDER BY q.ts DESC LIMIT 2) s;
   ```
 - **Correlated scalar and `EXISTS` subqueries, `ANY`/`ALL`** — the
   exactly-equivalent decorrelations below run as joins/aggregates,
   so results match PostgreSQL three-valued logic including `NULL`s,
   empty inputs and duplicates, on disk and in memory. The correlated
   conjuncts must be equalities between an inner expression and an
-  outer expression (plus inner-only / outer-only conjuncts):
+  outer expression (plus inner-only / outer-only conjuncts, and — for
+  `EXISTS` and the `LIMIT 1` scalar shapes — at most one mixed
+  comparison such as `q.bid > t.px` or the as-of bound `q.ts <= t.ts`):
 
   ```sql
   SELECT t.sym,
@@ -3039,26 +3054,72 @@ rows:
   ```
 
   Supported: `EXISTS`/`NOT EXISTS` (any position in an ungrouped
-  outer select); scalar subqueries whose projection is an aggregate
+  outer select, including a *single* mixed comparison like
+  `EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.bid > t.px)`
+  or `q.bid <> t.px`, decided by per-key `MIN`/`MAX` summaries.
+  Two or more mixed conjuncts are refused with `0A000`: independent
+  per-column extrema could be satisfied by different inner rows, so
+  combining them would silently return a wrong answer);
+  scalar subqueries whose projection is an aggregate
   (`max`, `count`, … — a bare `count(...)` coalesces to `0` on the
-  empty set, as in PostgreSQL); correlated `IN`/`NOT IN` and the
+  empty set, as in PostgreSQL); non-aggregate scalar subqueries
+  with `LIMIT` — `LIMIT 1` (any `OFFSET`) takes the first row in the
+  given order (or the as-of row). `LIMIT n > 1` is NOT a first-row
+  shortcut: as in PostgreSQL it raises `21000` exactly when more
+  than one row would come back (with or without ORDER BY), and
+  returns the value when zero or one row qualifies. The latest-row-per-key
+  shape is a hash join over a `row_number()` window partitioned by
+  the correlation keys, and the as-of shapes
+
+  ```sql
+  SELECT t.ts, (SELECT q.bid FROM quotes q
+                WHERE q.sym = t.sym AND q.ts <= t.ts
+                ORDER BY q.ts DESC LIMIT 1)
+  FROM trades t;
+  ```
+
+  (preceding as-of, and the reverse/following as-of
+  `q.ts >= t.ts ORDER BY q.ts ASC LIMIT 1`) run as genuine ASOF
+  joins (sorted per-key lookup, not a nested loop of scans). If two
+  inner rows tie on the as-of key but project different values the
+  two engines may pick different tied rows: SQL leaves tie order
+  unspecified (review O1). A second, unique ORDER BY key is refused
+  rather than guessed, and ties projecting the same value agree.
+  Non-aggregate scalar subqueries *without* `LIMIT` over equality
+  correlation keys are also rewritten, with a per-key row-count
+  guard that reproduces PostgreSQL exactly: zero rows yield `NULL`,
+  one row its value, and more than one row raises the cardinality
+  error (`21000`, "more than one row returned by a subquery
+  used as an expression"). Correlated `IN`/`NOT IN` and the
   equivalent `= ANY`/`<> ALL` in `WHERE`, the SELECT list and other
   general expression positions (including under `NOT (…)` and inside
-  `CASE`) of an ungrouped outer select — but not in a grouped outer
-  `HAVING`, which stays refused; and the ordering comparisons `>`,
+  `CASE`) of an ungrouped outer select; correlated subqueries in
+  `HAVING`, `ORDER BY` and inner `JOIN ... ON` (the decorrelated
+  conjunct moves to `WHERE`, exact for inner joins; in a grouped
+  outer `HAVING`/`ORDER BY` the correlation keys must be `GROUP BY`
+  expressions, as in PostgreSQL); and the ordering comparisons `>`,
   `>=`, `<`, `<=` with `ANY`/`ALL` anywhere an expression is allowed,
-  plus `<> ANY` and `= ALL`. The empty-set identity is applied
+  plus `<> ANY` and `= ALL`, over subquery *and* array right sides
+  (`x > ANY(ARRAY[1, 2])`, `x op ANY(array_column)`) for every
+  operator. The empty-set identity is applied
   exactly: `NULL IN (empty)` is `FALSE`, `NULL NOT IN (empty)` is
   `TRUE`, likewise for `= ANY`/`<> ALL`, correlated or not.
   Uncorrelated `= ANY (SELECT …)` is `IN`, `<> ALL (SELECT …)` is
   `NOT IN`, and the other operators reduce to the same
   min/max/count summaries. Everything else stays refused with
   `0A000` rather than risking a silently wrong result: correlated
-  subqueries with non-equality outer references, inner
-  `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate shape),
-  non-aggregate scalar subqueries (PostgreSQL raises a cardinality
-  error there, which a join cannot reproduce), and wildcards in the
-  outer projection. A scalar subquery nested two levels deep may
+  subqueries with non-equality outer references beyond the shapes
+  above, inner
+  `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate and
+  `LIMIT` shapes above, and `LIMIT` inside `LATERAL`),
+  non-aggregate scalar subqueries without `LIMIT` over
+  non-equality correlation, two or more mixed (non-equality)
+  conjuncts in an `EXISTS` subquery, correlated subqueries in
+  outer-join `ON`
+  conditions, correlated subqueries in `UPDATE`/`DELETE`
+  (still refused), row-dependent `LATERAL` table functions such as
+  `generate_series(t.lo, t.hi)` (still refused), and
+  wildcards in the outer projection. A scalar subquery nested two levels deep may
   correlate directly to the outermost alias when it is an aggregate
   over equality conjuncts that do not reference the middle query
   (the innermost aggregate is decorrelated against the outer query
@@ -3500,6 +3561,13 @@ one place.
 | 7 | `TINYINT`/`MEDIUMINT`/`HUGEINT` accepted as `bigint`; `UNSIGNED` stripped | Imported DDL keeps working; PG rejects these spellings |
 | 8 | `bigint`-vs-`double` comparison follows the engine's exact total order | Can differ from PG's lossy convert-to-float8 above 2^53 |
 | 9 | Variable-tier NULL is a zero-length offset span, not a `u64::MAX` / kind-0 sentinel | Unambiguous because no value encodes to zero bytes; torn/corrupt offsets are hard errors |
+| 10 | `WITH RECURSIVE` is not implemented (`0A000`); plain `WITH` is supported | Recursive CTEs must be rewritten iteratively by the application |
+| 11 | Row order where PostgreSQL leaves it unspecified may differ | `string_agg`/`array_agg` without `ORDER BY`, `GROUP BY` output order, `GROUPING SETS`/`ROLLUP` row order and ties under `ORDER BY` follow storage order here; add an explicit `ORDER BY` for portable output |
+| 12 | `stddev`/`variance` families return `double precision` for integer and numeric inputs alike | PG returns exact `numeric` for integer/numeric arguments (see also #5) |
+| 13 | Table columns declared `TEXT` report the `varchar` OID (1043) on the wire | `TEXT`/`VARCHAR`/`SYMBOL` share one dictionary-encoded storage type; plain text *expressions* (literals, `lower`, `concat`, `to_char`, …) correctly report `text` (25) |
+| 14 | `upper`/`lower` apply Unicode case mapping regardless of database locale | Under a C-locale PostgreSQL, non-ASCII letters stay unchanged (`'café'` → `'CAFé'`); here they fold (`'CAFÉ'`) |
+| 15 | `date ± interval` is a `timestamp` bounded by the nanosecond timestamp range (1678–2262) | Intervals pushing a date outside that range error instead of producing a wider-range timestamp |
+| 16 | Textual `'NaN'`/`'Infinity'` float input: `Infinity` is preserved, `NaN` becomes NULL on storage | Same kdb+ NULL-sentinel semantics as #2; cast results computed in-flight still render as `NaN` |
 
 The fixed-tier scan path (§9.3) compares and sums same-scale
 `NUMERIC(p,s)` coefficients directly (`examples/n8_bench.rs` measures this

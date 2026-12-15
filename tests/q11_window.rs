@@ -149,11 +149,11 @@ fn q11_shape_filtered_single_symbol() {
              lead(px) OVER (PARTITION BY sym ORDER BY ts) AS leadpx \
              FROM {t} WHERE sym = 'AAA' AND ts >= '2026-01-10 00:00:00' AND ts < '2026-01-11 00:00:00' ORDER BY ts",
             vec![
-                row(&[Some("2026-01-10 00:00:01.000000"), Some("AAA"), Some("10"), None, Some("10"), Some("10"), Some("20")]),
-                row(&[Some("2026-01-10 00:00:01.000000"), Some("AAA"), Some("20"), Some("10"), Some("15"), Some("30"), None]),
-                row(&[Some("2026-01-10 00:00:02.000000"), Some("AAA"), None, Some("20"), Some("15"), Some("20"), Some("30")]),
-                row(&[Some("2026-01-10 00:00:03.000000"), Some("AAA"), Some("30"), None, Some("20"), Some("30"), Some("50")]),
-                row(&[Some("2026-01-10 00:00:04.000000"), Some("AAA"), Some("50"), Some("30"), Some("27.5"), Some("80"), None]),
+                row(&[Some("2026-01-10 00:00:01"), Some("AAA"), Some("10"), None, Some("10"), Some("10"), Some("20")]),
+                row(&[Some("2026-01-10 00:00:01"), Some("AAA"), Some("20"), Some("10"), Some("15"), Some("30"), None]),
+                row(&[Some("2026-01-10 00:00:02"), Some("AAA"), None, Some("20"), Some("15"), Some("20"), Some("30")]),
+                row(&[Some("2026-01-10 00:00:03"), Some("AAA"), Some("30"), None, Some("20"), Some("30"), Some("50")]),
+                row(&[Some("2026-01-10 00:00:04"), Some("AAA"), Some("50"), Some("30"), Some("27.5"), Some("80"), None]),
             ],
         );
         // Outer DESC + LIMIT: window values computed ASC, presented DESC.
@@ -163,8 +163,8 @@ fn q11_shape_filtered_single_symbol() {
              avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS ma20 \
              FROM {t} WHERE sym = 'AAA' AND ts >= '2026-01-10 00:00:00' AND ts < '2026-01-11 00:00:00' ORDER BY ts DESC LIMIT 2",
             vec![
-                row(&[Some("2026-01-10 00:00:04.000000"), Some("50"), Some("30"), Some("27.5")]),
-                row(&[Some("2026-01-10 00:00:03.000000"), Some("30"), None, Some("20")]),
+                row(&[Some("2026-01-10 00:00:04"), Some("50"), Some("30"), Some("27.5")]),
+                row(&[Some("2026-01-10 00:00:03"), Some("30"), None, Some("20")]),
             ],
         );
         // ASC LIMIT prefix (plain-relation conversion cap path).
@@ -173,8 +173,8 @@ fn q11_shape_filtered_single_symbol() {
             "SELECT ts, px, lag(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS lagpx \
              FROM {t} WHERE sym = 'AAA' AND ts >= '2026-01-10 00:00:00' ORDER BY ts LIMIT 2 OFFSET 1",
             vec![
-                row(&[Some("2026-01-10 00:00:01.000000"), Some("20"), Some("10")]),
-                row(&[Some("2026-01-10 00:00:02.000000"), None, Some("20")]),
+                row(&[Some("2026-01-10 00:00:01"), Some("20"), Some("10")]),
+                row(&[Some("2026-01-10 00:00:02"), None, Some("20")]),
             ],
         );
     });
@@ -191,15 +191,15 @@ fn unfiltered_several_partitions_incl_null_sym_and_null_ts() {
              avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS ma2 \
              FROM {t} ORDER BY sym, ts, qty",
             vec![
-                row(&[Some("AAA"), Some("2026-01-10 00:00:01.000000"), Some("10"), None, Some("10")]),
-                row(&[Some("AAA"), Some("2026-01-10 00:00:01.000000"), Some("20"), Some("10"), Some("15")]),
-                row(&[Some("AAA"), Some("2026-01-10 00:00:02.000000"), None, Some("20"), Some("20")]),
-                row(&[Some("AAA"), Some("2026-01-10 00:00:03.000000"), Some("30"), None, Some("30")]),
-                row(&[Some("AAA"), Some("2026-01-10 00:00:04.000000"), Some("50"), Some("30"), Some("40")]),
-                row(&[Some("BBB"), Some("2026-01-10 00:00:01.000000"), Some("100"), None, Some("100")]),
-                row(&[Some("BBB"), Some("2026-01-10 00:00:05.000000"), Some("90"), Some("100"), Some("95")]),
-                row(&[None, Some("2026-01-10 00:00:02.000000"), Some("7"), None, Some("7")]),
-                row(&[None, Some("2026-01-10 00:00:06.000000"), Some("8"), Some("7"), Some("7.5")]),
+                row(&[Some("AAA"), Some("2026-01-10 00:00:01"), Some("10"), None, Some("10")]),
+                row(&[Some("AAA"), Some("2026-01-10 00:00:01"), Some("20"), Some("10"), Some("15")]),
+                row(&[Some("AAA"), Some("2026-01-10 00:00:02"), None, Some("20"), Some("20")]),
+                row(&[Some("AAA"), Some("2026-01-10 00:00:03"), Some("30"), None, Some("30")]),
+                row(&[Some("AAA"), Some("2026-01-10 00:00:04"), Some("50"), Some("30"), Some("40")]),
+                row(&[Some("BBB"), Some("2026-01-10 00:00:01"), Some("100"), None, Some("100")]),
+                row(&[Some("BBB"), Some("2026-01-10 00:00:05"), Some("90"), Some("100"), Some("95")]),
+                row(&[None, Some("2026-01-10 00:00:02"), Some("7"), None, Some("7")]),
+                row(&[None, Some("2026-01-10 00:00:06"), Some("8"), Some("7"), Some("7.5")]),
             ],
         );
     });
@@ -423,11 +423,13 @@ fn frames_and_ranking_functions() {
              avg(qty) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS aq \
              FROM {t} WHERE sym = 'AAA' AND ts >= '2026-01-10 00:00:00' ORDER BY ts, qty",
             vec![
-                row(&[Some("1"), Some("1"), Some("1")]),
-                row(&[Some("2"), Some("3"), Some("1.5")]),
-                row(&[Some("3"), Some("5"), Some("2.5")]),
-                row(&[Some("4"), Some("7"), Some("3.5")]),
-                row(&[Some("5"), Some("9"), Some("4.5")]),
+                // avg(bigint) is full-precision numeric (scale 16),
+                // matching the engine's scalar AVG and PostgreSQL.
+                row(&[Some("1"), Some("1"), Some("1.00000000000000000000")]),
+                row(&[Some("2"), Some("3"), Some("1.5000000000000000")]),
+                row(&[Some("3"), Some("5"), Some("2.5000000000000000")]),
+                row(&[Some("4"), Some("7"), Some("3.5000000000000000")]),
+                row(&[Some("5"), Some("9"), Some("4.5000000000000000")]),
             ],
         );
     });
@@ -654,7 +656,7 @@ fn sealed_clustered_disk_agrees_with_unsealed() {
     assert_eq!(
         after[0][0],
         row(&[
-            Some("2026-01-10 00:00:01.000000"),
+            Some("2026-01-10 00:00:01"),
             Some("AAA"),
             Some("10"),
             None,

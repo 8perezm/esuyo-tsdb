@@ -1706,7 +1706,10 @@ fn sub_digits(a: &[u8], b: &[u8]) -> Vec<u8> {
 /// PostgreSQL `select_div_scale` (numeric.c): the result scale that
 /// yields at least 16 significant digits and at least either
 /// operand's display scale, clamped to `[0, 1000]`. Weights are the
-/// base-1000 weights of each operand's most significant digit.
+/// base-10000 weights of each operand's most significant digit
+/// (PG's `NumericDigit` radix), verified against PostgreSQL 18:
+/// `1/3` -> scale 20, `10/3` -> 16, `12345.6789/3` -> 16,
+/// `99999999999999.9999/3` -> 4 (see `division_pg_scale`).
 fn select_div_scale(a: &Decimal, b: &Decimal) -> i32 {
     fn weight_first(d: &Decimal) -> (i64, u32) {
         if d.is_zero() {
@@ -1714,9 +1717,9 @@ fn select_div_scale(a: &Decimal, b: &Decimal) -> i32 {
         }
         let digits = d.coeff_digits() as i64;
         let exp10 = digits - i64::from(d.scale()) - 1; // leading digit place
-        let weight = exp10.div_euclid(3);
-        let r = exp10.rem_euclid(3) as usize; // digits in the first group - 1
-                                              // First base-1000 group: (r+1) most significant coeff digits,
+        let weight = exp10.div_euclid(4);
+        let r = exp10.rem_euclid(4) as usize; // digits in the first group - 1
+                                              // First base-10000 group: (r+1) most significant coeff digits,
                                               // right-padded with zeros when the coefficient is short.
         let p = d.parts();
         let all = mag_digit_bytes(&p.mag);
@@ -1734,7 +1737,7 @@ fn select_div_scale(a: &Decimal, b: &Decimal) -> i32 {
     if f1 <= f2 {
         qweight -= 1;
     }
-    let mut rscale = 16 - qweight * 3;
+    let mut rscale = 16 - qweight * 4;
     rscale = rscale.max(i64::from(a.dscale())).max(i64::from(b.dscale()));
     rscale = rscale.clamp(0, 1000);
     rscale as i32
@@ -1969,13 +1972,17 @@ mod tests {
     fn division_pg_scale() {
         // select_div_scale vectors (PG numeric.c): at least 16
         // significant digits, at least either operand dscale.
-        let cases: [(&str, &str, &str); 6] = [
-            ("3", "3", "1.0000000000000000000"), // qweight -1 -> rscale 19
-            ("1", "3", "0.3333333333333333333"), // 19 threes
-            ("10", "3", "3.3333333333333333"),   // rscale 16
-            ("100", "3", "33.3333333333333333"), // rscale 16
-            ("1.00", "1", "1.0000000000000000000"),
-            ("0", "3", "0.0000000000000000000"),
+        let cases: [(&str, &str, &str); 8] = [
+            ("3", "3", "1.00000000000000000000"), // qweight -1 -> rscale 20
+            ("1", "3", "0.33333333333333333333"), // 20 threes
+            ("10", "3", "3.3333333333333333"),    // rscale 16
+            ("100", "3", "33.3333333333333333"),  // rscale 16
+            ("1.00", "1", "1.00000000000000000000"),
+            ("0", "3", "0.00000000000000000000"),
+            // Oracle-verified (PostgreSQL 18): 20 significant digits,
+            // and a wide-operand case whose scale collapses to 4.
+            ("2", "2", "1.00000000000000000000"),
+            ("99999999999999.9999", "3", "33333333333333.3333"),
         ];
         for (a, b, want) in cases {
             let got = d(a).div(&d(b)).unwrap().to_display_string();
@@ -1987,7 +1994,7 @@ mod tests {
         // Exact short division still shows the PG scale.
         assert_eq!(
             d("1").div(&d("2")).unwrap().to_display_string(),
-            "0.5000000000000000000"
+            "0.50000000000000000000"
         );
         assert!(matches!(d("1").div(&d("0")), Err(Error::DivisionByZero)));
         assert!(matches!(

@@ -911,7 +911,7 @@ async fn file_copy_timestamptz_uses_session_zone() {
         .expect("select ts");
     assert_eq!(
         rows,
-        vec![vec![Some("2024-01-15 17:00:00.000000+00".to_string())]],
+        vec![vec![Some("2024-01-15 17:00:00+00".to_string())]],
         "file COPY FROM must decode offset-less timestamptz in the session zone"
     );
 
@@ -931,7 +931,7 @@ async fn file_copy_timestamptz_uses_session_zone() {
     .expect("file copy to");
     let text = std::fs::read_to_string(&dst).expect("read copy-to file");
     assert!(
-        text.contains("2024-01-15 12:00:00.000000-05"),
+        text.contains("2024-01-15 12:00:00-05"),
         "file COPY TO must render in the session zone: {text:?}"
     );
 

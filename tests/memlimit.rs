@@ -134,6 +134,74 @@ fn high_cardinality_group_by_is_rejected_but_small_group_by_is_not() {
     assert_eq!(rows(&engine, "SELECT count(*) FROM ml"), 1);
 }
 
+/// Load a table whose order-statistic argument is a plain FLOAT column
+/// (the shape the typed direct path collects into raw scalar buffers).
+fn load_order_stats(engine: &Engine, rows: i64) {
+    engine
+        .execute("CREATE TABLE os (k LONG, v FLOAT)")
+        .expect("create table");
+    const BATCH: i64 = 1_000;
+    let mut loaded = 0i64;
+    while loaded < rows {
+        let n = BATCH.min(rows - loaded);
+        let mut sql = String::with_capacity(n as usize * 24 + 32);
+        sql.push_str("INSERT INTO os VALUES ");
+        for i in 0..n {
+            if i > 0 {
+                sql.push(',');
+            }
+            let k = loaded + i;
+            sql.push_str(&format!("({k},{k}.5)"));
+        }
+        match engine.execute(&sql) {
+            Ok(QueryResult::Command { .. }) => {}
+            other => panic!("insert failed: {other:?}"),
+        }
+        loaded += n;
+    }
+}
+
+#[test]
+fn order_stats_collection_is_charged_to_query_memory_limit() {
+    let engine = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 300_000,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    load_order_stats(&engine, 20_000);
+
+    // Each of these buffers one value per row (~960 KB charged), well
+    // above the 300 KB per-query budget. They must fail with 53200
+    // (ResultTooLarge) rather than ignoring the limit and growing
+    // without bound (review F1).
+    for sql in [
+        "SELECT median(v) FROM os",
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FROM os",
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY v) FROM os",
+    ] {
+        let err = engine
+            .execute(sql)
+            .expect_err("oversized collection must fail");
+        assert!(
+            matches!(err, Error::ResultTooLarge(_)),
+            "{sql}: expected ResultTooLarge, got {err:?}"
+        );
+    }
+
+    // A small collection over the same table still fits the budget.
+    assert_eq!(rows(&engine, "SELECT median(v) FROM os WHERE k < 1000"), 1);
+
+    // With the guard disabled the full-table query succeeds (and the
+    // rejected statements above did not leak their reservations).
+    let unguarded = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 0,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    load_order_stats(&unguarded, 20_000);
+    assert_eq!(rows(&unguarded, "SELECT median(v) FROM os"), 1);
+}
+
 #[cfg(feature = "server")]
 mod wire {
     use super::*;

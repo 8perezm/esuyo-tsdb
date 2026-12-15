@@ -42,40 +42,40 @@ fn at_time_zone_both_directions() {
     for (sql, want) in [
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York'",
-            "2024-01-15 17:00:00.000000+00",
+            "2024-01-15 17:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'America/New_York'",
-            "2024-07-15 16:00:00.000000+00",
+            "2024-07-15 16:00:00+00",
         ),
         // timezone() function form, same direction.
         (
             "SELECT timezone('America/New_York', TIMESTAMP '2024-01-15 12:00:00')",
-            "2024-01-15 17:00:00.000000+00",
+            "2024-01-15 17:00:00+00",
         ),
         // Reverse: timestamptz AT TIME ZONE -> plain wall timestamp.
         (
             "SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York'",
-            "2024-01-15 12:00:00.000000",
+            "2024-01-15 12:00:00",
         ),
         (
             "SELECT timezone('America/New_York', TIMESTAMPTZ '2024-01-15 17:00:00+00')",
-            "2024-01-15 12:00:00.000000",
+            "2024-01-15 12:00:00",
         ),
         // Round trip is the identity on wall times.
         (
             "SELECT (TIMESTAMP '2024-06-01 10:00:00' AT TIME ZONE 'Europe/London') \
              AT TIME ZONE 'Europe/London'",
-            "2024-06-01 10:00:00.000000",
+            "2024-06-01 10:00:00",
         ),
         // Fixed-offset zone and the Etc/GMT sign-flipped zone agree.
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE '+05:30'",
-            "2024-01-15 06:30:00.000000+00",
+            "2024-01-15 06:30:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'Etc/GMT-5'",
-            "2024-01-15 07:00:00.000000+00",
+            "2024-01-15 07:00:00+00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -105,22 +105,22 @@ fn at_time_zone_dst_gap_and_overlap_pg_rules() {
         // i.e. 07:30 UTC (wall then reads 03:30 EDT).
         (
             "SELECT TIMESTAMP '2024-03-10 02:30:00' AT TIME ZONE 'America/New_York'",
-            "2024-03-10 07:30:00.000000+00",
+            "2024-03-10 07:30:00+00",
         ),
         // Ambiguous 01:30 on fall-back day: first occurrence, EDT (-04)
         // => 05:30 UTC, not 06:30 UTC.
         (
             "SELECT TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York'",
-            "2024-11-03 05:30:00.000000+00",
+            "2024-11-03 05:30:00+00",
         ),
         // Gap edges: last valid EST second and first valid EDT second.
         (
             "SELECT TIMESTAMP '2024-03-10 01:59:59' AT TIME ZONE 'America/New_York'",
-            "2024-03-10 06:59:59.000000+00",
+            "2024-03-10 06:59:59+00",
         ),
         (
             "SELECT TIMESTAMP '2024-03-10 03:00:00' AT TIME ZONE 'America/New_York'",
-            "2024-03-10 07:00:00.000000+00",
+            "2024-03-10 07:00:00+00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -151,12 +151,12 @@ fn set_time_zone_session_semantics() {
     // Explicit-offset tstz renders in the session zone.
     assert_eq!(
         one(&e, "SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00'"),
-        "2024-01-15 12:00:00.000000-05"
+        "2024-01-15 12:00:00-05"
     );
     // Offset-less tstz text reads in the session zone.
     assert_eq!(
         one(&e, "SELECT '2024-01-15 12:00:00'::timestamptz"),
-        "2024-01-15 12:00:00.000000-05"
+        "2024-01-15 12:00:00-05"
     );
     // extract on tstz uses the session zone; plain timestamp unaffected.
     assert_eq!(
@@ -187,7 +187,7 @@ fn set_time_zone_session_semantics() {
     ok(&e, "RESET TIME ZONE");
     assert_eq!(
         one(&e, "SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00'"),
-        "2024-01-15 17:00:00.000000+00"
+        "2024-01-15 17:00:00+00"
     );
     // Unknown zone at SET time is rejected.
     let err = e
@@ -206,23 +206,23 @@ fn date_trunc_three_arg_in_zone() {
         // NY local midnight 2024-01-15 = 05:00 UTC.
         (
             "SELECT date_trunc('day', TIMESTAMPTZ '2024-01-15 17:30:00+00', 'America/New_York')",
-            "2024-01-15 05:00:00.000000+00",
+            "2024-01-15 05:00:00+00",
         ),
         // 2024-03-31 23:30 UTC is Apr 1 01:30 CEST in Berlin; the
         // April local month starts Mar 31 22:00 UTC.
         (
             "SELECT date_trunc('month', TIMESTAMPTZ '2024-03-31 23:30:00+00', 'Europe/Berlin')",
-            "2024-03-31 22:00:00.000000+00",
+            "2024-03-31 22:00:00+00",
         ),
         // 2-arg date_trunc on tstz uses the session zone (UTC here).
         (
             "SELECT date_trunc('day', TIMESTAMPTZ '2024-01-15 17:30:00+00')",
-            "2024-01-15 00:00:00.000000+00",
+            "2024-01-15 00:00:00+00",
         ),
         // Plain timestamp with explicit zone truncates the wall clock.
         (
             "SELECT date_trunc('day', TIMESTAMP '2024-01-15 17:30:00', 'America/New_York')",
-            "2024-01-15 00:00:00.000000",
+            "2024-01-15 00:00:00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -263,16 +263,16 @@ fn sample_by_time_zone_dst_days() {
         got,
         vec![
             // Mar 9 local (row at Mar 10 04:30Z = Mar 9 23:30 EST).
-            row(&[Some("2024-03-09 05:00:00.000000"), Some("1"), Some("1")]),
+            row(&[Some("2024-03-09 05:00:00"), Some("1"), Some("1")]),
             // Mar 10 local, 23-hour day: 06:00Z, 07:30Z, Mar 11 03:30Z.
-            row(&[Some("2024-03-10 05:00:00.000000"), Some("3"), Some("9")]),
+            row(&[Some("2024-03-10 05:00:00"), Some("3"), Some("9")]),
             // Mar 11 local: Mar 11 05:00Z = 01:00 EDT.
-            row(&[Some("2024-03-11 04:00:00.000000"), Some("1"), Some("5")]),
+            row(&[Some("2024-03-11 04:00:00"), Some("1"), Some("5")]),
             // Nov 3 local, 25-hour day: 04:30Z (00:30 EDT), 06:30Z
             // (01:30 EST, second occurrence), Nov 4 04:30Z (23:30 EST).
-            row(&[Some("2024-11-03 04:00:00.000000"), Some("3"), Some("21")]),
+            row(&[Some("2024-11-03 04:00:00"), Some("3"), Some("21")]),
             // Nov 4 local: Nov 4 05:30Z = 00:30 EST.
-            row(&[Some("2024-11-04 05:00:00.000000"), Some("1"), Some("9")]),
+            row(&[Some("2024-11-04 05:00:00"), Some("1"), Some("9")]),
         ]
     );
     // The same query without a zone uses UTC days (unchanged path).
@@ -282,7 +282,7 @@ fn sample_by_time_zone_dst_days() {
     );
     assert_eq!(
         utc[0],
-        row(&[Some("2024-03-10 00:00:00.000000"), Some("3")]),
+        row(&[Some("2024-03-10 00:00:00"), Some("3")]),
         "UTC bucketing must be unaffected: {utc:?}"
     );
     // Unknown SAMPLE BY zone is rejected at parse/plan time.
@@ -315,10 +315,7 @@ fn timestamptz_column_and_now_unchanged() {
     assert_eq!(
         rows(&e, "SELECT at, at::timestamp FROM m ORDER BY v"),
         vec![
-            row(&[
-                Some("2024-01-15 10:00:00.000000+00"),
-                Some("2024-01-15 10:00:00.000000"),
-            ]),
+            row(&[Some("2024-01-15 10:00:00+00"), Some("2024-01-15 10:00:00"),]),
             row(&[None, None]),
         ]
     );
@@ -335,10 +332,7 @@ fn timestamptz_column_and_now_unchanged() {
         ),
         vec![row(&[Some("1")])]
     );
-    assert_eq!(
-        one(&e, "SELECT max(at) FROM m"),
-        "2024-01-15 10:00:00.000000+00"
-    );
+    assert_eq!(one(&e, "SELECT max(at) FROM m"), "2024-01-15 10:00:00+00");
     // `timestamp with time zone` spelling is accepted too.
     ok(
         &e,
@@ -370,8 +364,8 @@ fn timestamptz_column_persists_on_disk() {
     assert_eq!(
         rows(&e, "SELECT at FROM z ORDER BY v"),
         vec![
-            row(&[Some("2024-03-10 07:30:00.000000+00")]),
-            row(&[Some("2024-11-03 05:30:00.000000+00")]),
+            row(&[Some("2024-03-10 07:30:00+00")]),
+            row(&[Some("2024-11-03 05:30:00+00")]),
         ]
     );
     drop(e);
@@ -382,8 +376,8 @@ fn timestamptz_column_persists_on_disk() {
             assert_eq!(
                 rs.to_text_rows(),
                 vec![
-                    row(&[Some("2024-03-10 07:30:00.000000+00")]),
-                    row(&[Some("2024-11-03 05:30:00.000000+00")]),
+                    row(&[Some("2024-03-10 07:30:00+00")]),
+                    row(&[Some("2024-11-03 05:30:00+00")]),
                 ]
             );
         }
@@ -417,15 +411,15 @@ fn timestamptz_column_updates_and_patch_overlay() {
             &e,
             "UPDATE z SET at = at + interval '2 hours' WHERE v = 1 RETURNING at"
         ),
-        vec![row(&[Some("2024-01-02 14:00:00.000000+00")])]
+        vec![row(&[Some("2024-01-02 14:00:00+00")])]
     );
     drop(e);
     let e2 = Engine::open(dir.path()).expect("reopen disk engine");
     assert_eq!(
         rows(&e2, "SELECT at FROM z ORDER BY v"),
         vec![
-            row(&[Some("2024-01-02 14:00:00.000000+00")]),
-            row(&[Some("2024-01-01 13:00:00.000000+00")]),
+            row(&[Some("2024-01-02 14:00:00+00")]),
+            row(&[Some("2024-01-01 13:00:00+00")]),
         ]
     );
 }
@@ -447,42 +441,42 @@ fn dst_rules_continue_past_2099() {
     for (sql, want) in [
         (
             "SELECT TIMESTAMP '2099-06-15 12:00:00' AT TIME ZONE 'America/New_York'",
-            "2099-06-15 16:00:00.000000+00",
+            "2099-06-15 16:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2100-06-15 12:00:00' AT TIME ZONE 'America/New_York'",
-            "2100-06-15 16:00:00.000000+00",
+            "2100-06-15 16:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2100-01-15 12:00:00' AT TIME ZONE 'America/New_York'",
-            "2100-01-15 17:00:00.000000+00",
+            "2100-01-15 17:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2100-06-15 12:00:00' AT TIME ZONE 'Europe/London'",
-            "2100-06-15 11:00:00.000000+00",
+            "2100-06-15 11:00:00+00",
         ),
         // Lord Howe: +11:00 DST in January, +10:30 standard in July.
         (
             "SELECT TIMESTAMP '2100-01-15 12:00:00' AT TIME ZONE 'Australia/Lord_Howe'",
-            "2100-01-15 01:00:00.000000+00",
+            "2100-01-15 01:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2100-07-15 12:00:00' AT TIME ZONE 'Australia/Lord_Howe'",
-            "2100-07-15 01:30:00.000000+00",
+            "2100-07-15 01:30:00+00",
         ),
         // Chatham: +13:45 DST in January.
         (
             "SELECT TIMESTAMP '2100-01-15 12:00:00' AT TIME ZONE 'Pacific/Chatham'",
-            "2100-01-14 22:15:00.000000+00",
+            "2100-01-14 22:15:00+00",
         ),
         // 2200 stays on the recurring rules too.
         (
             "SELECT TIMESTAMP '2200-06-15 12:00:00' AT TIME ZONE 'America/New_York'",
-            "2200-06-15 16:00:00.000000+00",
+            "2200-06-15 16:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2200-01-15 12:00:00' AT TIME ZONE 'Europe/London'",
-            "2200-01-15 12:00:00.000000+00",
+            "2200-01-15 12:00:00+00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -549,7 +543,7 @@ fn assert_mp_session_zone(e: &Engine) {
     // forms.
     assert_eq!(
         one(e, "SELECT (tz)::text FROM mp WHERE px = 2"),
-        "2024-11-03 01:30:00.000000-04"
+        "2024-11-03 01:30:00-04"
     );
     assert_eq!(
         one(e, "SELECT extract(hour FROM tz) FROM mp WHERE px = 2"),
@@ -560,7 +554,7 @@ fn assert_mp_session_zone(e: &Engine) {
             e,
             "SELECT (date_trunc('day', tz))::text FROM mp WHERE px = 2"
         ),
-        "2024-11-03 00:00:00.000000-04"
+        "2024-11-03 00:00:00-04"
     );
     assert_eq!(
         one(
@@ -572,7 +566,7 @@ fn assert_mp_session_zone(e: &Engine) {
     // The February partition (EST) renders too.
     assert_eq!(
         one(e, "SELECT (tz)::text FROM mp WHERE px = 4"),
-        "2024-02-10 00:30:00.000000-05"
+        "2024-02-10 00:30:00-05"
     );
     assert_eq!(
         one(e, "SELECT extract(hour FROM tz) FROM mp WHERE px = 4"),
@@ -582,7 +576,7 @@ fn assert_mp_session_zone(e: &Engine) {
     // And the stored instants are untouched by display zone games.
     assert_eq!(
         one(e, "SELECT (tz)::text FROM mp WHERE px = 2"),
-        "2024-11-03 05:30:00.000000+00"
+        "2024-11-03 05:30:00+00"
     );
 }
 
@@ -625,11 +619,11 @@ fn sample_by_fall_back_repeated_hour_not_merged() {
             "SELECT ts, COUNT(*) FROM sb SAMPLE BY 1h TIME ZONE 'America/New_York' ORDER BY ts"
         ),
         vec![
-            row(&[Some("2024-11-03 04:00:00.000000"), Some("2")]),
-            row(&[Some("2024-11-03 05:00:00.000000"), Some("2")]),
-            row(&[Some("2024-11-03 06:00:00.000000"), Some("2")]),
-            row(&[Some("2024-11-03 07:00:00.000000"), Some("2")]),
-            row(&[Some("2024-11-03 08:00:00.000000"), Some("2")]),
+            row(&[Some("2024-11-03 04:00:00"), Some("2")]),
+            row(&[Some("2024-11-03 05:00:00"), Some("2")]),
+            row(&[Some("2024-11-03 06:00:00"), Some("2")]),
+            row(&[Some("2024-11-03 07:00:00"), Some("2")]),
+            row(&[Some("2024-11-03 08:00:00"), Some("2")]),
         ]
     );
     // Sub-hour buckets split the repeated hour the same way.
@@ -639,8 +633,8 @@ fn sample_by_fall_back_repeated_hour_not_merged() {
     );
     assert_eq!(got.len(), 10, "30m fall buckets: {got:?}");
     assert!(got.iter().all(|r| r[1].as_deref() == Some("1")), "{got:?}");
-    assert_eq!(got[2][0].as_deref(), Some("2024-11-03 05:00:00.000000"));
-    assert_eq!(got[4][0].as_deref(), Some("2024-11-03 06:00:00.000000"));
+    assert_eq!(got[2][0].as_deref(), Some("2024-11-03 05:00:00"));
+    assert_eq!(got[4][0].as_deref(), Some("2024-11-03 06:00:00"));
 
     // FILL across the repeated hour: rows only in the first 01:00
     // (05:30Z) and the 02:00 EST bucket (07:30Z); the synthesised
@@ -657,9 +651,9 @@ fn sample_by_fall_back_repeated_hour_not_merged() {
              SAMPLE BY 1h TIME ZONE 'America/New_York' FILL(NULL) ORDER BY ts"
         ),
         vec![
-            row(&[Some("2024-11-03 05:00:00.000000"), Some("0"), Some("1")]),
-            row(&[Some("2024-11-03 06:00:00.000000"), None, Some("0")]),
-            row(&[Some("2024-11-03 07:00:00.000000"), Some("10"), Some("1")]),
+            row(&[Some("2024-11-03 05:00:00"), Some("0"), Some("1")]),
+            row(&[Some("2024-11-03 06:00:00"), None, Some("0")]),
+            row(&[Some("2024-11-03 07:00:00"), Some("10"), Some("1")]),
         ]
     );
     assert_eq!(
@@ -669,9 +663,9 @@ fn sample_by_fall_back_repeated_hour_not_merged() {
              SAMPLE BY 1h TIME ZONE 'America/New_York' FILL(LINEAR) ORDER BY ts"
         ),
         vec![
-            row(&[Some("2024-11-03 05:00:00.000000"), Some("0")]),
-            row(&[Some("2024-11-03 06:00:00.000000"), Some("5")]),
-            row(&[Some("2024-11-03 07:00:00.000000"), Some("10")]),
+            row(&[Some("2024-11-03 05:00:00"), Some("0")]),
+            row(&[Some("2024-11-03 06:00:00"), Some("5")]),
+            row(&[Some("2024-11-03 07:00:00"), Some("10")]),
         ]
     );
 }
@@ -693,9 +687,9 @@ fn sample_by_spring_forward_fill_keeps_short_day() {
              SAMPLE BY 1d TIME ZONE 'America/New_York' FILL(NULL) ORDER BY ts"
         ),
         vec![
-            row(&[Some("2024-03-09 05:00:00.000000"), Some("1"), Some("1")]),
-            row(&[Some("2024-03-10 05:00:00.000000"), None, Some("0")]),
-            row(&[Some("2024-03-11 04:00:00.000000"), Some("3"), Some("1")]),
+            row(&[Some("2024-03-09 05:00:00"), Some("1"), Some("1")]),
+            row(&[Some("2024-03-10 05:00:00"), None, Some("0")]),
+            row(&[Some("2024-03-11 04:00:00"), Some("3"), Some("1")]),
         ]
     );
     // LINEAR interpolates in bucket steps: the missing day is the
@@ -707,9 +701,9 @@ fn sample_by_spring_forward_fill_keeps_short_day() {
              SAMPLE BY 1d TIME ZONE 'America/New_York' FILL(LINEAR) ORDER BY ts"
         ),
         vec![
-            row(&[Some("2024-03-09 05:00:00.000000"), Some("1")]),
-            row(&[Some("2024-03-10 05:00:00.000000"), Some("2")]),
-            row(&[Some("2024-03-11 04:00:00.000000"), Some("3")]),
+            row(&[Some("2024-03-09 05:00:00"), Some("1")]),
+            row(&[Some("2024-03-10 05:00:00"), Some("2")]),
+            row(&[Some("2024-03-11 04:00:00"), Some("3")]),
         ]
     );
     // Hourly buckets across the spring gap synthesise exactly one
@@ -726,9 +720,9 @@ fn sample_by_spring_forward_fill_keeps_short_day() {
              SAMPLE BY 1h TIME ZONE 'America/New_York' FILL(NULL) ORDER BY ts"
         ),
         vec![
-            row(&[Some("2024-03-10 06:00:00.000000"), Some("2"), Some("1")]),
-            row(&[Some("2024-03-10 07:00:00.000000"), None, Some("0")]),
-            row(&[Some("2024-03-10 08:00:00.000000"), Some("4"), Some("1")]),
+            row(&[Some("2024-03-10 06:00:00"), Some("2"), Some("1")]),
+            row(&[Some("2024-03-10 07:00:00"), None, Some("0")]),
+            row(&[Some("2024-03-10 08:00:00"), Some("4"), Some("1")]),
         ]
     );
 }
@@ -748,9 +742,9 @@ fn sample_by_align_first_with_zone_uses_absolute_spacing() {
          ('2024-03-10 07:35:00',1)",
     );
     let want = vec![
-        row(&[Some("2024-03-10 05:35:00.000000"), Some("2")]),
-        row(&[Some("2024-03-10 06:35:00.000000"), Some("2")]),
-        row(&[Some("2024-03-10 07:35:00.000000"), Some("1")]),
+        row(&[Some("2024-03-10 05:35:00"), Some("2")]),
+        row(&[Some("2024-03-10 06:35:00"), Some("2")]),
+        row(&[Some("2024-03-10 07:35:00"), Some("1")]),
     ];
     assert_eq!(
         rows(
@@ -778,7 +772,7 @@ fn date_trunc_extended_units() {
     for (sql, want) in [
         (
             "SELECT date_trunc('milliseconds', TIMESTAMP '2024-01-15 12:00:00.123456')",
-            "2024-01-15 12:00:00.123000",
+            "2024-01-15 12:00:00.123",
         ),
         (
             "SELECT date_trunc('microseconds', TIMESTAMP '2024-01-15 12:00:00.123456')",
@@ -786,36 +780,36 @@ fn date_trunc_extended_units() {
         ),
         (
             "SELECT date_trunc('millisecond', TIMESTAMP '2024-01-15 12:00:00.123999')",
-            "2024-01-15 12:00:00.123000",
+            "2024-01-15 12:00:00.123",
         ),
         (
             "SELECT date_trunc('decade', TIMESTAMP '2024-01-15 12:00:00')",
-            "2020-01-01 00:00:00.000000",
+            "2020-01-01 00:00:00",
         ),
         (
             "SELECT date_trunc('century', TIMESTAMP '2024-01-15 12:00:00')",
-            "2001-01-01 00:00:00.000000",
+            "2001-01-01 00:00:00",
         ),
         (
             "SELECT date_trunc('millennium', TIMESTAMP '2024-01-15 12:00:00')",
-            "2001-01-01 00:00:00.000000",
+            "2001-01-01 00:00:00",
         ),
         (
             "SELECT date_trunc('decades', TIMESTAMP '1999-06-15 12:00:00')",
-            "1990-01-01 00:00:00.000000",
+            "1990-01-01 00:00:00",
         ),
         (
             "SELECT date_trunc('milliseconds', TIMESTAMPTZ '2024-01-15 17:00:00.123456+00')",
-            "2024-01-15 17:00:00.123000+00",
+            "2024-01-15 17:00:00.123+00",
         ),
         // Zoned decade start: 2020-01-01 00:00 EST = 05:00Z.
         (
             "SELECT date_trunc('decade', TIMESTAMPTZ '2024-01-15 17:30:00+00', 'America/New_York')",
-            "2020-01-01 05:00:00.000000+00",
+            "2020-01-01 05:00:00+00",
         ),
         (
             "SELECT date_trunc('centuries', TIMESTAMPTZ '2024-01-15 17:30:00+00')",
-            "2001-01-01 00:00:00.000000+00",
+            "2001-01-01 00:00:00+00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -989,44 +983,44 @@ fn zone_abbreviations_aliases_and_whitespace() {
         // stay fixed offsets.
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'CET'",
-            "2024-07-15 10:00:00.000000+00",
+            "2024-07-15 10:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'CET'",
-            "2024-01-15 11:00:00.000000+00",
+            "2024-01-15 11:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'EDT'",
-            "2024-01-15 16:00:00.000000+00",
+            "2024-01-15 16:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'EST'",
-            "2024-07-15 17:00:00.000000+00",
+            "2024-07-15 17:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'BST'",
-            "2024-07-15 11:00:00.000000+00",
+            "2024-07-15 11:00:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'IST'",
-            "2024-07-15 06:30:00.000000+00",
+            "2024-07-15 06:30:00+00",
         ),
         // Link names chrono-tz spells differently.
         (
             "SELECT TIMESTAMP '2024-06-15 12:00:00' AT TIME ZONE 'Pacific/Chatham_Islands'",
-            "2024-06-14 23:15:00.000000+00",
+            "2024-06-14 23:15:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'Pacific/Chatham_Islands'",
-            "2024-01-14 22:15:00.000000+00",
+            "2024-01-14 22:15:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'Asia/Calcutta'",
-            "2024-01-15 06:30:00.000000+00",
+            "2024-01-15 06:30:00+00",
         ),
         (
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AT TIME ZONE 'Factory'",
-            "2024-07-15 12:00:00.000000+00",
+            "2024-07-15 12:00:00+00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -1070,7 +1064,7 @@ fn asof_and_latest_on_timestamptz_designated() {
     );
     assert_eq!(
         rows(&e, "SELECT tz, px FROM alz LATEST ON tz PARTITION BY sym"),
-        vec![row(&[Some("2024-01-15 11:00:00.000000+00"), Some("2")])]
+        vec![row(&[Some("2024-01-15 11:00:00+00"), Some("2")])]
     );
     // Non-timestamp LATEST ON columns still fail.
     assert!(e
@@ -1089,18 +1083,18 @@ fn set_time_zone_interval_form_and_canonical_show() {
     assert_eq!(one(&e, "SHOW TIME ZONE"), "Asia/Kolkata");
     assert_eq!(
         one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
-        "2024-01-15 17:30:00.000000+05:30"
+        "2024-01-15 17:30:00+05:30"
     );
     ok(&e, "SET TIME ZONE INTERVAL '5 hours'");
     assert_eq!(one(&e, "SHOW TIME ZONE"), "+05");
     assert_eq!(
         one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
-        "2024-01-15 17:00:00.000000+05"
+        "2024-01-15 17:00:00+05"
     );
     ok(&e, "SET TIME ZONE INTERVAL '-5 hours -30 minutes'");
     assert_eq!(
         one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
-        "2024-01-15 06:30:00.000000-05:30"
+        "2024-01-15 06:30:00-05:30"
     );
     // Months and out-of-range offsets are refused, leaving the
     // previous zone in place.
@@ -1108,7 +1102,7 @@ fn set_time_zone_interval_form_and_canonical_show() {
     assert!(e.execute("SET TIME ZONE INTERVAL '20 hours'").is_err());
     assert_eq!(
         one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
-        "2024-01-15 06:30:00.000000-05:30"
+        "2024-01-15 06:30:00-05:30"
     );
     ok(&e, "RESET TIME ZONE");
 }
@@ -1147,8 +1141,8 @@ fn n1_group_by_date_trunc_timestamptz_designated() {
             assert_eq!(
                 got,
                 vec![
-                    row(&[Some("2024-01-14 00:00:00.000000-05"), Some("1")]),
-                    row(&[Some("2024-01-15 00:00:00.000000-05"), Some("1")]),
+                    row(&[Some("2024-01-14 00:00:00-05"), Some("1")]),
+                    row(&[Some("2024-01-15 00:00:00-05"), Some("1")]),
                 ],
                 "NY-day buckets expected"
             );
@@ -1169,14 +1163,14 @@ fn n16_date_trunc_repeated_hour_occurrence() {
             &e,
             "SELECT date_trunc('hour', TIMESTAMPTZ '2024-11-03 01:30:00-05')"
         ),
-        "2024-11-03 01:00:00.000000-05"
+        "2024-11-03 01:00:00-05"
     );
     assert_eq!(
         one(
             &e,
             "SELECT date_trunc('hour', TIMESTAMPTZ '2024-11-03 01:30:00-04')"
         ),
-        "2024-11-03 01:00:00.000000-04"
+        "2024-11-03 01:00:00-04"
     );
     // GROUP BY must keep the two fall-back hours as two buckets.
     ok(&e, "CREATE TABLE fb (ts TIMESTAMPTZ, v DOUBLE)");
@@ -1193,8 +1187,8 @@ fn n16_date_trunc_repeated_hour_occurrence() {
     assert_eq!(
         got,
         vec![
-            row(&[Some("2024-11-03 01:00:00.000000-04"), Some("1")]),
-            row(&[Some("2024-11-03 01:00:00.000000-05"), Some("1")]),
+            row(&[Some("2024-11-03 01:00:00-04"), Some("1")]),
+            row(&[Some("2024-11-03 01:00:00-05"), Some("1")]),
         ]
     );
     ok(&e, "RESET TIME ZONE");
@@ -1225,9 +1219,9 @@ fn n2_insert_offsetless_into_timestamptz_designated() {
     assert_eq!(
         got,
         vec![
-            row(&[Some("2024-01-15 17:00:00.000000+00"), Some("1")]),
-            row(&[Some("2024-01-15 17:00:00.000000+00"), Some("2")]),
-            row(&[Some("2024-01-15 17:00:00.000000+00"), Some("3")]),
+            row(&[Some("2024-01-15 17:00:00+00"), Some("1")]),
+            row(&[Some("2024-01-15 17:00:00+00"), Some("2")]),
+            row(&[Some("2024-01-15 17:00:00+00"), Some("3")]),
         ],
         "all three insert shapes must store 12:00 EST = 17:00Z"
     );
@@ -1254,7 +1248,7 @@ fn n15_date_equals_timestamptz_session_midnight() {
     );
     assert_eq!(
         one(&e, "SELECT (DATE '2024-01-15')::timestamptz::text"),
-        "2024-01-15 00:00:00.000000-05"
+        "2024-01-15 00:00:00-05"
     );
     ok(&e, "RESET TIME ZONE");
 }
@@ -1299,7 +1293,7 @@ fn n7_array_agg_temporal_types_and_rendering() {
             assert_eq!(rs.column_types, vec![SqlType::Array(1185)]);
             assert_eq!(
                 rs.to_text_rows()[0][0].as_deref(),
-                Some("{\"2024-01-15 12:00:00.000000-05\"}")
+                Some("{\"2024-01-15 12:00:00-05\"}")
             );
         }
         other => panic!("unexpected {other:?}"),
@@ -1314,10 +1308,7 @@ fn n7_array_agg_temporal_types_and_rendering() {
     match ok(&e, "SELECT array_agg(TIME '01:02:03')") {
         QueryResult::Rows(rs) => {
             assert_eq!(rs.column_types, vec![SqlType::Array(1183)]);
-            assert_eq!(
-                rs.to_text_rows()[0][0].as_deref(),
-                Some("{01:02:03.000000}")
-            );
+            assert_eq!(rs.to_text_rows()[0][0].as_deref(), Some("{01:02:03}"));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -1343,7 +1334,7 @@ fn n7_array_agg_temporal_types_and_rendering() {
     assert_eq!(one(&e, "SELECT ARRAY[1,2]::text[]"), "{1,2}");
     assert_eq!(
         one(&e, "SELECT ARRAY[TIMESTAMPTZ '2024-01-15 17:00:00+00']"),
-        "{\"2024-01-15 12:00:00.000000-05\"}"
+        "{\"2024-01-15 12:00:00-05\"}"
     );
     ok(&e, "RESET TIME ZONE");
 }
@@ -1364,9 +1355,9 @@ fn n12_generate_series_timestamptz() {
             assert_eq!(
                 rs.to_text_rows(),
                 vec![
-                    row(&[Some("2024-03-09 12:00:00.000000-05")]),
-                    row(&[Some("2024-03-10 12:00:00.000000-04")]),
-                    row(&[Some("2024-03-11 12:00:00.000000-04")]),
+                    row(&[Some("2024-03-09 12:00:00-05")]),
+                    row(&[Some("2024-03-10 12:00:00-04")]),
+                    row(&[Some("2024-03-11 12:00:00-04")]),
                 ]
             );
         }
@@ -1380,11 +1371,11 @@ fn n12_generate_series_timestamptz() {
     assert_eq!(
         got,
         vec![
-            row(&[Some("2024-11-03 00:30:00.000000-04")]),
-            row(&[Some("2024-11-03 01:30:00.000000-04")]),
-            row(&[Some("2024-11-03 01:30:00.000000-05")]),
-            row(&[Some("2024-11-03 02:30:00.000000-05")]),
-            row(&[Some("2024-11-03 03:30:00.000000-05")]),
+            row(&[Some("2024-11-03 00:30:00-04")]),
+            row(&[Some("2024-11-03 01:30:00-04")]),
+            row(&[Some("2024-11-03 01:30:00-05")]),
+            row(&[Some("2024-11-03 02:30:00-05")]),
+            row(&[Some("2024-11-03 03:30:00-05")]),
         ],
         "hourly steps are absolute, including the repeated hour (inclusive end)"
     );
@@ -1472,13 +1463,13 @@ fn n19_time_casts_anchor_2000() {
     let e = Engine::in_memory();
     assert_eq!(
         one(&e, "SELECT (TIME '12:30:00')::timestamp"),
-        "2000-01-01 12:30:00.000000"
+        "2000-01-01 12:30:00"
     );
     assert_eq!(one(&e, "SELECT (TIME '12:30:00')::date"), "2000-01-01");
     ok(&e, "SET TIME ZONE 'America/New_York'");
     assert_eq!(
         one(&e, "SELECT (TIME '12:30:00')::timestamptz::text"),
-        "2000-01-01 12:30:00.000000-05"
+        "2000-01-01 12:30:00-05"
     );
     ok(&e, "RESET TIME ZONE");
 }
@@ -1551,22 +1542,22 @@ fn t1_embedded_tzdata_offsets() {
         (
             "SELECT (TIMESTAMPTZ '1902-06-19 12:53:33+00' \
              AT TIME ZONE 'Europe/Amsterdam')::text",
-            "1902-06-19 13:13:05.000000",
+            "1902-06-19 13:13:05",
         ),
         (
             "SELECT (TIMESTAMPTZ '1967-01-15 12:00:00+00' \
              AT TIME ZONE 'Atlantic/Reykjavik')::text",
-            "1967-01-15 11:00:00.000000",
+            "1967-01-15 11:00:00",
         ),
         (
             "SELECT (TIMESTAMPTZ '1945-06-15 12:00:00+00' \
              AT TIME ZONE 'Europe/Oslo')::text",
-            "1945-06-15 14:00:00.000000",
+            "1945-06-15 14:00:00",
         ),
         (
             "SELECT (TIMESTAMPTZ '2078-01-15 12:00:00+00' \
              AT TIME ZONE 'America/Vancouver')::text",
-            "2078-01-15 05:00:00.000000",
+            "2078-01-15 05:00:00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -1624,25 +1615,25 @@ fn t5_date_plus_interval_is_timestamp() {
             &e,
             "SELECT (DATE '2024-03-09' + INTERVAL '1 day 12:00:00')::text"
         ),
-        "2024-03-10 12:00:00.000000"
+        "2024-03-10 12:00:00"
     );
     assert_eq!(
         one(&e, "SELECT (DATE '2024-03-09' + INTERVAL '12 hours')::text"),
-        "2024-03-09 12:00:00.000000"
+        "2024-03-09 12:00:00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT (DATE '2024-03-09' - INTERVAL '1 day 12:00:00')::text"
         ),
-        "2024-03-07 12:00:00.000000"
+        "2024-03-07 12:00:00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT (INTERVAL '1 day 12:00:00' + DATE '2024-03-09')::text"
         ),
-        "2024-03-10 12:00:00.000000"
+        "2024-03-10 12:00:00"
     );
     match ok(&e, "SELECT DATE '2024-03-09' + INTERVAL '12 hours'") {
         QueryResult::Rows(rs) => assert_eq!(rs.column_types, vec![SqlType::Timestamp]),
@@ -1695,28 +1686,28 @@ fn t7_percentile_cont_temporal() {
             &e,
             "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY tz) FROM med"
         ),
-        "2024-01-15 13:00:00.000000+00"
+        "2024-01-15 13:00:00+00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY tz) FROM med"
         ),
-        "2024-01-15 12:30:00.000000+00"
+        "2024-01-15 12:30:00+00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY ts) FROM med"
         ),
-        "2024-01-15 13:00:00.000000"
+        "2024-01-15 13:00:00"
     );
     assert_eq!(
         one(
             &e,
             "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY d) FROM med"
         ),
-        "2024-01-16 00:00:00.000000"
+        "2024-01-16 00:00:00"
     );
     match ok(
         &e,
@@ -1907,14 +1898,14 @@ fn t9_time_bucket_session_zone() {
             &e,
             "SELECT time_bucket('1 day', TIMESTAMPTZ '2024-11-03 04:30:00+00')"
         ),
-        "2024-11-03 00:00:00.000000-04"
+        "2024-11-03 00:00:00-04"
     );
     assert_eq!(
         one(
             &e,
             "SELECT date_trunc('day', TIMESTAMPTZ '2024-11-03 04:30:00+00')"
         ),
-        "2024-11-03 00:00:00.000000-04"
+        "2024-11-03 00:00:00-04"
     );
     ok(&e, "SET TIME ZONE 'UTC'");
 }

@@ -3017,30 +3017,69 @@ fn long_literal_expr(v: i64) -> sast::Expr {
     sast::Expr::Value(sast::Value::Number(v.to_string(), false).into())
 }
 
+/// Format a nanosecond count as seconds with exactly six fractional
+/// digits (the PostgreSQL `extract` scale for epoch/second fields,
+/// which are microsecond-quantized), rounding half away from zero.
+fn format_seconds_scale6(ns: i128) -> String {
+    let us_abs = (ns.unsigned_abs() + 500) / 1_000;
+    let sign = if ns < 0 && us_abs > 0 { "-" } else { "" };
+    format!("{sign}{}.{:06}", us_abs / 1_000_000, us_abs % 1_000_000)
+}
+
+fn numeric_literal_expr(text: String) -> sast::Expr {
+    sast::Expr::Value(sast::Value::Number(text, false).into())
+}
+
+/// `CAST(<v> AS NUMERIC)` over a long literal (the `extract` result
+/// shape for whole-unit fields).
+fn numeric_long_expr(v: i64) -> sast::Expr {
+    sast::Expr::Cast {
+        kind: sast::CastKind::DoubleColon,
+        expr: Box::new(long_literal_expr(v)),
+        data_type: sast::DataType::Numeric(sast::ExactNumberInfo::None),
+        format: None,
+    }
+}
+
 /// `extract(field FROM interval …)` / `date_part(field, interval …)`
 /// rewritten over a known nanosecond length. Returns `None` for
-/// fields this does not cover (left to fail as before).
-fn interval_extract_expr(field: &str, ns: i64) -> Option<sast::Expr> {
+/// fields this does not cover (left to fail as before). `extract`
+/// yields numeric (epoch/second at scale 6); `date_part` yields
+/// double precision, as in PostgreSQL.
+fn interval_extract_expr(field: &str, ns: i64, numeric: bool) -> Option<sast::Expr> {
     const SEC: i128 = 1_000_000_000;
     let total = i128::from(ns);
     let day = 86_400 * SEC;
+    let whole = |v: i64| {
+        if numeric {
+            numeric_long_expr(v)
+        } else {
+            long_literal_expr(v)
+        }
+    };
     Some(match field.to_ascii_lowercase().trim() {
-        "epoch" => interval_seconds_expr(ns),
-        "day" | "days" => long_literal_expr((total / day) as i64),
-        "hour" | "hours" => long_literal_expr(((total % day) / (3_600 * SEC)) as i64),
-        "minute" | "minutes" => long_literal_expr(((total % (3_600 * SEC)) / (60 * SEC)) as i64),
+        "epoch" => {
+            if numeric {
+                numeric_literal_expr(format_seconds_scale6(total))
+            } else {
+                interval_seconds_expr(ns)
+            }
+        }
+        "day" | "days" => whole((total / day) as i64),
+        "hour" | "hours" => whole(((total % day) / (3_600 * SEC)) as i64),
+        "minute" | "minutes" => whole(((total % (3_600 * SEC)) / (60 * SEC)) as i64),
         "second" | "seconds" => {
-            let rem = (total % (60 * SEC)) as f64 / SEC as f64;
-            sast::Expr::Value(
-                sast::Value::Number(
+            if numeric {
+                numeric_literal_expr(format_seconds_scale6(total % (60 * SEC)))
+            } else {
+                let rem = (total % (60 * SEC)) as f64 / SEC as f64;
+                numeric_literal_expr(
                     format!("{rem:.9}")
                         .trim_end_matches('0')
                         .trim_end_matches('.')
                         .to_string(),
-                    false,
                 )
-                .into(),
-            )
+            }
         }
         _ => return None,
     })
@@ -3268,7 +3307,7 @@ fn rewrite_expr(
     } = expr
     {
         if let Some(ns) = interval_literal_ns(inner) {
-            if let Some(replacement) = interval_extract_expr(&field.to_string(), ns) {
+            if let Some(replacement) = interval_extract_expr(&field.to_string(), ns, true) {
                 *expr = replacement;
                 return;
             }
@@ -3422,7 +3461,7 @@ fn rewrite_expr(
                 if arg_exprs.len() == 2 {
                     if let Some(field) = literal_string(arg_exprs[0]) {
                         if let Some(ns) = interval_literal_ns(arg_exprs[1]) {
-                            if let Some(replacement) = interval_extract_expr(&field, ns) {
+                            if let Some(replacement) = interval_extract_expr(&field, ns, false) {
                                 *expr = replacement;
                                 return;
                             }
@@ -3516,6 +3555,9 @@ fn rewrite_expr(
         }
     }
     // `x = ANY(ARRAY[...])` / `x = ANY('{..}'::text[])` -> IN list.
+    // Other comparison operators fold to an OR chain, which carries
+    // PostgreSQL's three-valued ANY semantics (TRUE if any comparison
+    // is true, else NULL if any is NULL, else FALSE; empty -> FALSE).
     if let sast::Expr::AnyOp {
         left,
         compare_op,
@@ -3534,10 +3576,17 @@ fn rewrite_expr(
                 };
                 return;
             }
+        } else if let Some(elems) = any_array_elems(right) {
+            let taken_left = (**left).clone();
+            let cmp = compare_op.clone();
+            *expr = fold_any_all_literal(taken_left, cmp, elems, false);
+            return;
         }
     }
     // `x <> ALL(ARRAY[...])` / `x <> ALL('{..}'::text[])` -> NOT IN
     // (pgjdbc `getSQLKeywords` filters the keyword stub this way).
+    // Other operators fold to an AND chain (FALSE if any comparison
+    // is false, else NULL if any is NULL, else TRUE; empty -> TRUE).
     if let sast::Expr::AllOp {
         left,
         compare_op,
@@ -3555,6 +3604,11 @@ fn rewrite_expr(
                 };
                 return;
             }
+        } else if let Some(elems) = any_array_elems(right) {
+            let taken_left = (**left).clone();
+            let cmp = compare_op.clone();
+            *expr = fold_any_all_literal(taken_left, cmp, elems, true);
+            return;
         }
     }
     // current_user / session_user / user / current_schema keywords.
@@ -3655,6 +3709,45 @@ fn literal_array_elems(expr: &sast::Expr) -> Option<Vec<sast::Expr>> {
         }
         _ => None,
     }
+}
+
+/// Fold `left <op> ANY/ALL(literal elems)` into an OR/AND chain of the
+/// comparison (see the call sites for the 3VL identities; the planner
+/// and executor already implement SQL AND/OR three-valued logic).
+fn fold_any_all_literal(
+    left: sast::Expr,
+    compare_op: sast::BinaryOperator,
+    elems: Vec<sast::Expr>,
+    all: bool,
+) -> sast::Expr {
+    let joiner = if all {
+        sast::BinaryOperator::And
+    } else {
+        sast::BinaryOperator::Or
+    };
+    let mut iter = elems.into_iter();
+    let Some(first) = iter.next() else {
+        // Empty set identities: ANY -> FALSE, ALL -> TRUE.
+        return sast::Expr::Value(sast::Value::Boolean(all).into());
+    };
+    let mut acc = sast::Expr::BinaryOp {
+        left: Box::new(left.clone()),
+        op: compare_op.clone(),
+        right: Box::new(first),
+    };
+    for elem in iter {
+        let cmp = sast::Expr::BinaryOp {
+            left: Box::new(left.clone()),
+            op: compare_op.clone(),
+            right: Box::new(elem),
+        };
+        acc = sast::Expr::BinaryOp {
+            left: Box::new(acc),
+            op: joiner.clone(),
+            right: Box::new(cmp),
+        };
+    }
+    acc
 }
 
 fn any_array_elems(right: &sast::Expr) -> Option<Vec<sast::Expr>> {
@@ -10335,7 +10428,7 @@ mod tests {
                 assert_eq!(rs.column_types, vec![SqlType::TimestampTz]);
                 assert_eq!(
                     rs.to_text_rows(),
-                    vec![vec![Some("2024-01-15 06:30:00.000000+00".into())]]
+                    vec![vec![Some("2024-01-15 06:30:00+00".into())]]
                 );
             }
             other => panic!("expected rows, got {other:?}"),
@@ -10637,8 +10730,9 @@ mod tests {
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '60 seconds') FROM t"
-            )[0][0],
-            Value::Float(60.0)
+            )[0][0]
+                .to_text(),
+            Some("60.000000".to_string())
         );
         assert_eq!(
             rows_of(&e, "SELECT date_part('epoch', interval '1 hour') FROM t")[0][0],
@@ -10648,8 +10742,9 @@ mod tests {
             rows_of(
                 &e,
                 "SELECT extract(day from interval '2 days 3 hours') FROM t"
-            )[0][0],
-            Value::Long(2)
+            )[0][0]
+                .to_text(),
+            Some("2".to_string())
         );
         assert_eq!(
             rows_of(&e, "SELECT ts + interval '1 day' FROM t")[0][0],
@@ -10669,28 +10764,31 @@ mod tests {
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '-1 day 2 hours') FROM t"
-            )[0][0],
-            Value::Float(-79_200.0)
+            )[0][0]
+                .to_text(),
+            Some("-79200.000000".to_string())
         );
         assert_eq!(
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '-1 day -2 hours') FROM t"
-            )[0][0],
-            Value::Float(-93_600.0)
+            )[0][0]
+                .to_text(),
+            Some("-93600.000000".to_string())
         );
         assert_eq!(
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '1 day -2 hours') FROM t"
-            )[0][0],
-            Value::Float(79_200.0)
+            )[0][0]
+                .to_text(),
+            Some("79200.000000".to_string())
         );
         // Calendar units in `epoch` follow PostgreSQL's convention
         // (1 month = 30 days) via PgInterval::total_ns_pg.
         assert_eq!(
-            rows_of(&e, "SELECT extract(epoch from interval '1 month') FROM t")[0][0],
-            Value::Float(2_592_000.0)
+            rows_of(&e, "SELECT extract(epoch from interval '1 month') FROM t")[0][0].to_text(),
+            Some("2592000.000000".to_string())
         );
     }
 

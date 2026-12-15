@@ -68,6 +68,27 @@ fn count(engine: &Engine, table: &str) -> i64 {
     }
 }
 
+/// 100 rows into `t (a LONG, v LONG)`: `a = 1` on 49 rows, `a = 2`
+/// on one row, the rest unique; `v` is unique. Used by the EXPLAIN
+/// gate repros — a = 1 is too common to seek, a = 2 is selective.
+fn seed_heavy_a(engine: &Engine) {
+    let mut bulk = String::from("INSERT INTO t VALUES ");
+    for i in 1..=100i64 {
+        if i > 1 {
+            bulk.push_str(", ");
+        }
+        let a = if i == 2 {
+            2
+        } else if i <= 50 {
+            1
+        } else {
+            i
+        };
+        bulk.push_str(&format!("({a}, {i})"));
+    }
+    ok(engine, &bulk);
+}
+
 /// EXPLAIN text of `sql` (a SELECT) joined into one string.
 fn explain_text(engine: &Engine, sql: &str) -> String {
     text_rows(engine, sql)
@@ -77,17 +98,31 @@ fn explain_text(engine: &Engine, sql: &str) -> String {
         .join("\n")
 }
 
-/// Poll EXPLAIN until the background build for `idx` reports ready
-/// (the probe SELECT must be boundable by the index).
+/// Cumulative `idx_scan` for `idx` from `pg_stat_user_indexes`.
+fn idx_scan(engine: &Engine, idx: &str) -> i64 {
+    let rows = value_rows(
+        engine,
+        &format!("SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = '{idx}'"),
+    );
+    match &rows[0][0] {
+        Value::Long(n) => *n,
+        other => panic!("idx_scan not Long: {other:?}"),
+    }
+}
+
+/// Poll until the background build for `idx` is no longer reported as
+/// building. The executor's ≤10% selectivity gate means EXPLAIN may
+/// legitimately decline to claim an Index Scan even for a ready index
+/// (e.g. a 2-row table), so readiness is observed by the *absence* of
+/// the `(index … building)` annotation. Executing the probe is what
+/// schedules lazy builds, so keep doing that each iteration (EXPLAIN
+/// alone must not mutate anything).
 fn wait_index_ready(engine: &Engine, probe_sql: &str, idx: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        // Execute the probe too: actual queries are what schedule
-        // lazy background builds for partitions created after the
-        // index (EXPLAIN alone must not mutate anything).
         let _ = engine.execute(probe_sql);
         let plan = explain_text(engine, &format!("EXPLAIN {probe_sql}"));
-        if plan.contains(&format!("Index Scan using {idx}")) && plan.contains("(ready)") {
+        if !plan.contains(&format!("index {idx} building")) {
             return;
         }
         assert!(
@@ -888,7 +923,16 @@ fn catalog_rows_for_secondary_indexes() {
 fn explain_text_shows_index_scan() {
     both_backends(|engine| {
         ok(engine, "CREATE TABLE t (a LONG, v LONG)");
-        ok(engine, "INSERT INTO t VALUES (1, 10), (2, 20)");
+        // 100 rows with unique `a` so the a = 1 point seek (1 row)
+        // passes the executor's ≤10% selectivity gate.
+        let mut bulk = String::from("INSERT INTO t VALUES ");
+        for i in 1..=100i64 {
+            if i > 1 {
+                bulk.push_str(", ");
+            }
+            bulk.push_str(&format!("({i}, {})", i * 10));
+        }
+        ok(engine, &bulk);
         let plan = |sql: &str| explain_text(engine, sql);
         let before = plan("EXPLAIN SELECT v FROM t WHERE a = 1");
         assert!(!before.contains("Index Scan"), "no index yet:\n{before}");
@@ -916,6 +960,304 @@ fn explain_text_shows_index_scan() {
         ok(engine, "DROP INDEX idx_t_a");
         let dropped = plan("EXPLAIN SELECT v FROM t WHERE a = 1");
         assert!(!dropped.contains("Index Scan"), "after drop:\n{dropped}");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// EXPLAIN vs executor: selectivity gate and index choice (review F1/F2).
+// ---------------------------------------------------------------------------
+
+/// Review F1: `a = 1` matches ~half the table so the executor declines
+/// the seek and `idx_scan` must not move. EXPLAIN (text, JSON and
+/// ANALYZE) must not claim `ix_a`; selective predicates must still
+/// claim it and increment the counter.
+#[test]
+fn explain_matches_executor_selectivity_gate() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (a LONG, v LONG)");
+        seed_heavy_a(engine);
+        ok(engine, "CREATE INDEX ix_a ON t (a)");
+        wait_index_ready(engine, "SELECT v FROM t WHERE a = 2", "ix_a");
+
+        let unselective = [
+            "SELECT v FROM t WHERE a = 1",          // 49 / 100 rows
+            "SELECT v FROM t WHERE a IN (1, 2, 3)", // 51 / 100 rows
+            "SELECT v FROM t WHERE a >= 1",         // 100 / 100 rows
+        ];
+        for sql in unselective {
+            let plan = explain_text(engine, &format!("EXPLAIN {sql}"));
+            assert!(
+                !plan.contains("Index Scan") && !plan.contains("ix_a"),
+                "gate must decline the seek for {sql}:\n{plan}"
+            );
+            let json = explain_text(engine, &format!("EXPLAIN (FORMAT JSON) {sql}"));
+            assert!(
+                !json.contains("Index Scan") && !json.contains("ix_a"),
+                "JSON gate must decline for {sql}:\n{json}"
+            );
+            let analyze = explain_text(engine, &format!("EXPLAIN ANALYZE {sql}"));
+            assert!(
+                !analyze.contains("Index Scan"),
+                "ANALYZE must not claim a declined seek for {sql}:\n{analyze}"
+            );
+            let before = idx_scan(engine, "ix_a");
+            let _ = value_rows(engine, sql);
+            assert_eq!(
+                idx_scan(engine, "ix_a"),
+                before,
+                "idx_scan moved for a declined seek: {sql}"
+            );
+        }
+
+        for sql in [
+            "SELECT v FROM t WHERE a = 2",
+            "SELECT v FROM t WHERE a = 999",
+        ] {
+            let plan = explain_text(engine, &format!("EXPLAIN {sql}"));
+            assert!(
+                plan.contains("Index Scan using ix_a"),
+                "selective plan for {sql}:\n{plan}"
+            );
+            let json = explain_text(engine, &format!("EXPLAIN (FORMAT JSON) {sql}"));
+            assert!(
+                json.contains("Index Scan") && json.contains("ix_a"),
+                "selective JSON plan for {sql}:\n{json}"
+            );
+            let before = idx_scan(engine, "ix_a");
+            let _ = value_rows(engine, sql);
+            assert_eq!(
+                idx_scan(engine, "ix_a"),
+                before + 1,
+                "selective seek must increment idx_scan: {sql}"
+            );
+        }
+    });
+}
+
+/// Review F2 (and three indexes): with several indexes EXPLAIN must
+/// name the one execution seeks through — the first whose gate passes,
+/// not the first usable index in registration order.
+#[test]
+fn explain_names_the_index_executor_uses() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (a LONG, v LONG, w LONG)");
+        let mut bulk = String::from("INSERT INTO t VALUES ");
+        for i in 1..=100i64 {
+            if i > 1 {
+                bulk.push_str(", ");
+            }
+            let a = if i <= 50 { 1 } else { i };
+            let w = if i <= 90 { 9 } else { i };
+            bulk.push_str(&format!("({a}, {i}, {w})"));
+        }
+        ok(engine, &bulk);
+        ok(engine, "CREATE INDEX ix_a2 ON t (a)");
+        ok(engine, "CREATE INDEX ix_v2 ON t (v)");
+        ok(engine, "CREATE INDEX ix_w2 ON t (w)");
+        wait_index_ready(engine, "SELECT v FROM t WHERE a = 51", "ix_a2");
+        wait_index_ready(engine, "SELECT a FROM t WHERE v = 7", "ix_v2");
+        wait_index_ready(engine, "SELECT a FROM t WHERE w = 91", "ix_w2");
+
+        // a = 1 (50 rows) and w = 9 (90 rows) fail the gate; v = 7
+        // (one row) passes, so execution uses ix_v2.
+        let sql = "SELECT a FROM t WHERE a = 1 AND v = 7 AND w = 9";
+        let plan = explain_text(engine, &format!("EXPLAIN {sql}"));
+        assert!(plan.contains("Index Scan using ix_v2"), "plan:\n{plan}");
+        assert!(
+            !plan.contains("ix_a2") && !plan.contains("ix_w2"),
+            "wrong index in plan:\n{plan}"
+        );
+        let json = explain_text(engine, &format!("EXPLAIN (FORMAT JSON) {sql}"));
+        assert!(json.contains("ix_v2"), "json:\n{json}");
+        assert!(
+            !json.contains("ix_a2") && !json.contains("ix_w2"),
+            "wrong json index:\n{json}"
+        );
+
+        let (a0, v0, w0) = (
+            idx_scan(engine, "ix_a2"),
+            idx_scan(engine, "ix_v2"),
+            idx_scan(engine, "ix_w2"),
+        );
+        let _ = value_rows(engine, sql);
+        assert_eq!(idx_scan(engine, "ix_v2"), v0 + 1, "ix_v2 should seek");
+        assert_eq!(idx_scan(engine, "ix_a2"), a0, "ix_a2 must not seek");
+        assert_eq!(idx_scan(engine, "ix_w2"), w0, "ix_w2 must not seek");
+    });
+}
+
+/// A composite index obeys the same gate: both columns bound is
+/// selective, leading column alone (50 rows) is not.
+#[test]
+fn explain_composite_index_gate() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (a LONG, b LONG, v LONG)");
+        let mut bulk = String::from("INSERT INTO t VALUES ");
+        for i in 1..=100i64 {
+            if i > 1 {
+                bulk.push_str(", ");
+            }
+            let a = if i <= 50 { 1 } else { i };
+            bulk.push_str(&format!("({a}, {i}, {i})"));
+        }
+        ok(engine, &bulk);
+        ok(engine, "CREATE INDEX ix_ab ON t (a, b)");
+        wait_index_ready(engine, "SELECT v FROM t WHERE a = 51 AND b = 51", "ix_ab");
+
+        let selective = "SELECT v FROM t WHERE a = 1 AND b = 7";
+        let plan = explain_text(engine, &format!("EXPLAIN {selective}"));
+        assert!(
+            plan.contains("Index Scan using ix_ab"),
+            "selective composite plan:\n{plan}"
+        );
+        let before = idx_scan(engine, "ix_ab");
+        let _ = value_rows(engine, selective);
+        assert_eq!(idx_scan(engine, "ix_ab"), before + 1);
+
+        let wide = "SELECT v FROM t WHERE a = 1";
+        let plan = explain_text(engine, &format!("EXPLAIN {wide}"));
+        assert!(
+            !plan.contains("Index Scan"),
+            "leading-column-only plan:\n{plan}"
+        );
+        let json = explain_text(engine, &format!("EXPLAIN (FORMAT JSON) {wide}"));
+        assert!(
+            !json.contains("Index Scan") && !json.contains("ix_ab"),
+            "leading-column-only json:\n{json}"
+        );
+        let before = idx_scan(engine, "ix_ab");
+        let _ = value_rows(engine, wide);
+        assert_eq!(idx_scan(engine, "ix_ab"), before);
+    });
+}
+
+/// A ts range plus an indexed equality still names and uses the index
+/// when the indexed predicate is selective, and declines it when wide.
+#[test]
+fn explain_ts_range_with_index_gate() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE c (ts TIMESTAMP, sym SYMBOL, acct LONG) CLUSTER BY (sym)",
+        );
+        let mut bulk = String::from("INSERT INTO c VALUES ");
+        for i in 1..=100i64 {
+            if i > 1 {
+                bulk.push_str(", ");
+            }
+            let day = if i <= 50 { 1 } else { 2 };
+            let ts = format!("'2026-01-0{day} 00:00:{:02}'", i % 60);
+            bulk.push_str(&format!("({ts}, 'S{}', {i})", i % 4));
+        }
+        ok(engine, &bulk);
+        ok(engine, "CREATE INDEX ix_acct ON c (acct)");
+        wait_index_ready(engine, "SELECT ts FROM c WHERE acct = 7", "ix_acct");
+
+        let sql = "SELECT sym FROM c WHERE ts >= '2026-01-01 00:00:00' AND acct = 7";
+        let plan = explain_text(engine, &format!("EXPLAIN {sql}"));
+        assert!(plan.contains("Index Scan using ix_acct"), "plan:\n{plan}");
+        let before = idx_scan(engine, "ix_acct");
+        let _ = value_rows(engine, sql);
+        // Two partitions (sealed day 1 + tail day 2) each seek once.
+        assert!(
+            idx_scan(engine, "ix_acct") > before,
+            "indexed ts-range query must seek"
+        );
+
+        let wide = "SELECT sym FROM c WHERE ts >= '2026-01-01 00:00:00' AND acct <= 100";
+        let plan = explain_text(engine, &format!("EXPLAIN {wide}"));
+        assert!(!plan.contains("Index Scan"), "wide plan:\n{plan}");
+    });
+}
+
+/// IN lists: a list covering half the table declines; a small list
+/// passes, is named in JSON, and increments idx_scan.
+#[test]
+fn explain_in_list_gate() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (a LONG, v LONG)");
+        seed_heavy_a(engine);
+        ok(engine, "CREATE INDEX ix_a ON t (a)");
+        wait_index_ready(engine, "SELECT v FROM t WHERE a = 2", "ix_a");
+
+        let wide = "SELECT v FROM t WHERE a IN (1, 2, 3)";
+        let plan = explain_text(engine, &format!("EXPLAIN {wide}"));
+        assert!(!plan.contains("Index Scan"), "wide IN plan:\n{plan}");
+        let before = idx_scan(engine, "ix_a");
+        let _ = value_rows(engine, wide);
+        assert_eq!(idx_scan(engine, "ix_a"), before);
+
+        let narrow = "SELECT v FROM t WHERE a IN (2, 51)";
+        let plan = explain_text(engine, &format!("EXPLAIN {narrow}"));
+        assert!(
+            plan.contains("Index Scan using ix_a"),
+            "narrow IN plan:\n{plan}"
+        );
+        let json = explain_text(engine, &format!("EXPLAIN (FORMAT JSON) {narrow}"));
+        assert!(json.contains("ix_a"), "narrow IN json:\n{json}");
+        let before = idx_scan(engine, "ix_a");
+        let _ = value_rows(engine, narrow);
+        assert_eq!(idx_scan(engine, "ix_a"), before + 1);
+    });
+}
+
+/// The gate flips as data changes: a point seek is used while the
+/// value is rare, and is declined (text, JSON and ANALYZE) once
+/// enough rows carry it.
+#[test]
+fn explain_gate_flips_as_data_changes() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (a LONG, v LONG)");
+        let mut bulk = String::from("INSERT INTO t VALUES ");
+        for i in 1..=100i64 {
+            if i > 1 {
+                bulk.push_str(", ");
+            }
+            let a = if i == 1 { 1 } else { i + 1 };
+            bulk.push_str(&format!("({a}, {i})"));
+        }
+        ok(engine, &bulk);
+        ok(engine, "CREATE INDEX ix_a ON t (a)");
+        wait_index_ready(engine, "SELECT v FROM t WHERE a = 1", "ix_a");
+
+        let sql = "SELECT v FROM t WHERE a = 1";
+        let plan = explain_text(engine, &format!("EXPLAIN {sql}"));
+        assert!(
+            plan.contains("Index Scan using ix_a"),
+            "before flip:\n{plan}"
+        );
+        let before = idx_scan(engine, "ix_a");
+        let _ = value_rows(engine, sql);
+        assert_eq!(idx_scan(engine, "ix_a"), before + 1);
+
+        // 50 more a = 1 rows: 51 / 150 > 10%, so the gate flips.
+        let mut bulk = String::from("INSERT INTO t VALUES ");
+        for i in 1..=50i64 {
+            if i > 1 {
+                bulk.push_str(", ");
+            }
+            bulk.push_str(&format!("(1, {})", 1000 + i));
+        }
+        ok(engine, &bulk);
+        let plan = explain_text(engine, &format!("EXPLAIN {sql}"));
+        assert!(!plan.contains("Index Scan"), "after flip:\n{plan}");
+        let json = explain_text(engine, &format!("EXPLAIN (FORMAT JSON) {sql}"));
+        assert!(
+            !json.contains("Index Scan") && !json.contains("ix_a"),
+            "after flip json:\n{json}"
+        );
+        let analyze = explain_text(engine, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(
+            !analyze.contains("Index Scan"),
+            "after flip analyze:\n{analyze}"
+        );
+        let before = idx_scan(engine, "ix_a");
+        let _ = value_rows(engine, sql);
+        assert_eq!(
+            idx_scan(engine, "ix_a"),
+            before,
+            "idx_scan moved after the gate flipped"
+        );
     });
 }
 

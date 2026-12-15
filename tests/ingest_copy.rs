@@ -453,7 +453,7 @@ async fn copy_to_stdout_formats_over_raw_socket() {
     let text = String::from_utf8(data).expect("utf8");
     // Timestamp text rendering carries microseconds (Value::to_text).
     assert!(
-        text.starts_with("2026-12-11 10:00:00.000000\tAAPL\t1.5\t3\n"),
+        text.starts_with("2026-12-11 10:00:00\tAAPL\t1.5\t3\n"),
         "{text:?}"
     );
     assert!(text.contains("M,B"), "{text:?}");
