@@ -1768,7 +1768,14 @@ rows:
   Integer series follow PostgreSQL direction/step rules (a positive
   step from a larger start yields no rows); `::bigint` arguments pick
   the `bigint` overload and Describe reports `integer`/`bigint`
-  accordingly. Timestamp series require the step argument; date
+  accordingly. A double-precision series is supported when at least
+  one argument is a float and every argument is numeric
+  (`generate_series(1.0, 2.0, 0.5)` → `1.0, 1.5, 2.0`, reported as
+  `double precision` by Describe), with the same direction rules.
+  Bound parameters fold to constants everywhere a constant is
+  required, including inside subqueries and CTEs, as `unnest` ARRAY
+  elements, as a whole-array `unnest($1)` parameter (text or binary
+  array format), and as a `generate_series` step. Timestamp series require the step argument; date
   bounds cast to `timestamp` as in PostgreSQL, negative steps walk
   backwards, and calendar steps (`1 month`, `1 quarter`, `1 year`)
   add months iteratively with PostgreSQL's day clamping
@@ -1777,7 +1784,8 @@ rows:
   `unnest` of several arrays pads shorter ones with `NULL`;
   `unnest(ARRAY[]::integer[])` is a typed zero-row result. A `NULL`
   bound yields zero rows of the correctly typed result. A zero step
-  is an error (`step size must not be zero`, as in PostgreSQL).
+  is an error (`step size must not be zero`, SQLSTATE `22023`, as in
+  PostgreSQL).
   Expansion is bounded *before* any row is built: a spine whose row
   count exceeds 100,000 rows, or whose estimated size exceeds the
   per-query memory limit, is refused with `53200` (query memory
@@ -1814,9 +1822,14 @@ rows:
   outer select); scalar subqueries whose projection is an aggregate
   (`max`, `count`, … — a bare `count(...)` coalesces to `0` on the
   empty set, as in PostgreSQL); correlated `IN`/`NOT IN` and the
-  equivalent `= ANY`/`<> ALL` in a top-level `WHERE` conjunct; and
-  the ordering comparisons `>`, `>=`, `<`, `<=` with `ANY`/`ALL`
-  anywhere an expression is allowed, plus `<> ANY` and `= ALL`.
+  equivalent `= ANY`/`<> ALL` in `WHERE`, the SELECT list and other
+  general expression positions (including under `NOT (…)` and inside
+  `CASE`) of an ungrouped outer select — but not in a grouped outer
+  `HAVING`, which stays refused; and the ordering comparisons `>`,
+  `>=`, `<`, `<=` with `ANY`/`ALL` anywhere an expression is allowed,
+  plus `<> ANY` and `= ALL`. The empty-set identity is applied
+  exactly: `NULL IN (empty)` is `FALSE`, `NULL NOT IN (empty)` is
+  `TRUE`, likewise for `= ANY`/`<> ALL`, correlated or not.
   Uncorrelated `= ANY (SELECT …)` is `IN`, `<> ALL (SELECT …)` is
   `NOT IN`, and the other operators reduce to the same
   min/max/count summaries. Everything else stays refused with
@@ -1824,9 +1837,14 @@ rows:
   subqueries with non-equality outer references, inner
   `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate shape),
   non-aggregate scalar subqueries (PostgreSQL raises a cardinality
-  error there, which a join cannot reproduce), wildcards in the
-  outer projection, and correlated `= ANY` in the SELECT list (a
-  membership test min/max summaries cannot decide).
+  error there, which a join cannot reproduce), and wildcards in the
+  outer projection. A scalar subquery nested two levels deep may
+  correlate directly to the outermost alias when it is an aggregate
+  over equality conjuncts that do not reference the middle query
+  (the innermost aggregate is decorrelated against the outer query
+  and cross-joined into the middle one); other shapes that skip a
+  correlation level are refused with a message naming the outer
+  alias.
 - **`count(DISTINCT (a, b, …))`** — in an ungrouped aggregate select
   this counts distinct tuples with PostgreSQL semantics: duplicates
   collapse with `NULL` components comparing equal, and a tuple whose

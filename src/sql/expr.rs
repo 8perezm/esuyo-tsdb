@@ -2306,7 +2306,7 @@ pub fn apply_function_scalar(
             // the catalog stubs are stored as literal text).
             let l = args.first().copied().unwrap_or(ScalarRef::Null);
             let r = args.get(1).copied().unwrap_or(ScalarRef::Null);
-            if l.is_null() || r.is_null() {
+            if r.is_null() {
                 return Ok(Value::Null);
             }
             let arr = scalar_to_text_string(r, dict).unwrap_or_default();
@@ -2315,6 +2315,14 @@ pub fn apply_function_scalar(
                 .strip_prefix('{')
                 .and_then(|s| s.strip_suffix('}'))
                 .unwrap_or(t);
+            // Empty array: `x = ANY('{}')` is FALSE even when x is NULL
+            // (PostgreSQL empty-set identity).
+            if inner.trim().is_empty() {
+                return Ok(Value::Bool(false));
+            }
+            if l.is_null() {
+                return Ok(Value::Null);
+            }
             let mut saw_null = false;
             if !inner.trim().is_empty() {
                 for raw in inner.split(',') {
@@ -4538,8 +4546,14 @@ fn typed_in_tri(
     chunk: &ChunkView<'_>,
 ) -> Option<Vec<i8>> {
     let len = chunk.len;
+    // Empty list: PostgreSQL's quantified-comparison identity decides
+    // before the NULL left operand matters (`x IN (∅)` is FALSE and
+    // `x NOT IN (∅)` is TRUE even when `x` is NULL).
+    let empty_list = elems.is_empty();
     let finish = |found: bool, saw_null_elem: bool, is_null_left: bool| -> i8 {
-        if is_null_left {
+        if empty_list {
+            tri_hit(negated)
+        } else if is_null_left {
             -1
         } else if found {
             tri_hit(!negated)
@@ -4568,7 +4582,7 @@ fn typed_in_tri(
             s.iter()
                 .map(|&idx| {
                     if idx == SYMBOL_NULL {
-                        -1
+                        finish(false, saw_null_elem, true)
                     } else {
                         finish(set.contains(&idx), saw_null_elem, false)
                     }
@@ -4590,7 +4604,7 @@ fn typed_in_tri(
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             out.push(match col.get(i) {
-                None => -1,
+                None => finish(false, saw_null_elem, true),
                 Some(x) => finish(set.contains(&x), saw_null_elem, false),
             });
         }
@@ -4619,7 +4633,7 @@ fn typed_in_tri(
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             out.push(match col.get(i) {
-                None => -1,
+                None => finish(false, saw_null_elem, true),
                 Some(x) => finish(set.contains(&x), saw_null_elem, false),
             });
         }
@@ -4639,7 +4653,7 @@ fn typed_in_tri(
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             out.push(match col.get(i) {
-                None => -1,
+                None => finish(false, saw_null_elem, true),
                 Some(x) => finish(set.contains(&x), saw_null_elem, false),
             });
         }
@@ -5344,7 +5358,13 @@ fn eval_in_list(
             let mut out = Vec::with_capacity(sym_slice.len());
             for &idx in sym_slice {
                 if idx == SYMBOL_NULL {
-                    out.push(None);
+                    // Empty list: identity (FALSE / TRUE) wins over the
+                    // NULL left operand, as in PostgreSQL.
+                    out.push(if elems.is_empty() {
+                        Some(negated)
+                    } else {
+                        None
+                    });
                     continue;
                 }
                 let found = resolved
@@ -5367,7 +5387,13 @@ fn eval_in_list(
     for i in 0..chunk.len {
         let left = lv.get_scalar(i, chunk.dict);
         if left.is_null() {
-            out.push(None);
+            // Empty list: `x IN (∅)` is FALSE / `x NOT IN (∅)` TRUE
+            // even for NULL x (PostgreSQL empty-set identity).
+            out.push(if elems.is_empty() {
+                Some(negated)
+            } else {
+                None
+            });
             continue;
         }
         let mut found = false;
@@ -5522,7 +5548,9 @@ pub fn eval_group_expr(
         } => {
             let lv = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
             let left = value_scalar(&lv);
-            if left.is_null() {
+            // Empty list decides by identity (FALSE / TRUE) before the
+            // NULL left operand matters; fall through to the loop.
+            if left.is_null() && !list.is_empty() {
                 return Ok(Value::Null);
             }
             let mut found = false;

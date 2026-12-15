@@ -634,17 +634,9 @@ fn refused_correlated_shapes_stay_errors() {
         matches!(err, Error::Unsupported(_)),
         "expected Unsupported, got {err:?}"
     );
-    // Correlated = ANY in the projection is a membership test min/max
-    // summaries cannot decide; refused rather than guessed.
-    let err = e
-        .execute(
-            "SELECT t.id, t.qty = ANY (SELECT l.lvl FROM levels l WHERE l.sym = t.sym) FROM trades t",
-        )
-        .expect_err("correlated = ANY in projection must be refused");
-    assert!(
-        matches!(err, Error::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
-    );
+    // Correlated = ANY in the projection is supported (exact
+    // three-valued membership via per-key joins); covered by
+    // `related_in_truth_table` / `correlated_in_projection_values`.
     // Row-dependent SRF arguments are not expanded.
     let err = e
         .execute("SELECT generate_series(1, qty) FROM trades t")
@@ -874,5 +866,475 @@ fn disk_engine_spine_correlated_and_distinct() {
              (SELECT 1 FROM ev y WHERE y.sym = x.sym AND y.qty = 5)"
         ),
         vec![vec![Value::Long(0)]]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F1: exact three-valued truth table for IN / NOT IN / ANY / ALL
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tri {
+    T,
+    F,
+    N,
+}
+
+fn tri_not(t: Tri) -> Tri {
+    match t {
+        Tri::T => Tri::F,
+        Tri::F => Tri::T,
+        Tri::N => Tri::N,
+    }
+}
+
+fn tri_cmp(op: &str, left: Option<i64>, elem: Option<i64>) -> Tri {
+    let (Some(l), Some(r)) = (left, elem) else {
+        return Tri::N;
+    };
+    let b = match op {
+        "=" => l == r,
+        "<>" => l != r,
+        ">" => l > r,
+        "<" => l < r,
+        ">=" => l >= r,
+        "<=" => l <= r,
+        _ => unreachable!(),
+    };
+    if b {
+        Tri::T
+    } else {
+        Tri::F
+    }
+}
+
+/// PostgreSQL quantified comparison: ANY is FALSE on the empty set,
+/// ALL is TRUE on the empty set, before the left operand matters.
+fn tri_quantified(op: &str, any: bool, left: Option<i64>, set: &[Option<i64>]) -> Tri {
+    let mut saw_null = false;
+    if any {
+        for e in set {
+            match tri_cmp(op, left, *e) {
+                Tri::T => return Tri::T,
+                Tri::N => saw_null = true,
+                Tri::F => {}
+            }
+        }
+        if saw_null {
+            Tri::N
+        } else {
+            Tri::F
+        }
+    } else {
+        for e in set {
+            match tri_cmp(op, left, *e) {
+                Tri::F => return Tri::F,
+                Tri::N => saw_null = true,
+                Tri::T => {}
+            }
+        }
+        if saw_null {
+            Tri::N
+        } else {
+            Tri::T
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Form {
+    In,
+    NotIn,
+    Any(&'static str),
+    All(&'static str),
+}
+
+fn form_sql(form: Form, left_sql: &str, subquery_sql: &str) -> String {
+    match form {
+        Form::In => format!("{left_sql} IN ({subquery_sql})"),
+        Form::NotIn => format!("{left_sql} NOT IN ({subquery_sql})"),
+        Form::Any(op) => format!("{left_sql} {op} ANY ({subquery_sql})"),
+        Form::All(op) => format!("{left_sql} {op} ALL ({subquery_sql})"),
+    }
+}
+
+fn form_expected(form: Form, left: Option<i64>, set: &[Option<i64>]) -> Tri {
+    match form {
+        Form::In => tri_quantified("=", true, left, set),
+        Form::NotIn => tri_not(tri_quantified("=", true, left, set)),
+        Form::Any(op) => tri_quantified(op, true, left, set),
+        Form::All(op) => tri_quantified(op, false, left, set),
+    }
+}
+
+fn tri_value(t: Tri) -> Value {
+    match t {
+        Tri::T => Value::Bool(true),
+        Tri::F => Value::Bool(false),
+        Tri::N => Value::Null,
+    }
+}
+
+fn case_code(t: Tri) -> i64 {
+    match t {
+        Tri::T => 1,
+        Tri::F => 0,
+        Tri::N => 2,
+    }
+}
+
+#[test]
+fn in_any_all_truth_table() {
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE o (id LONG, v LONG)");
+    ok(&e, "INSERT INTO o VALUES (1, NULL), (2, 1), (3, 5)");
+    ok(&e, "CREATE TABLE s (v LONG)");
+    ok(&e, "CREATE TABLE s2 (k LONG, v LONG)");
+    let lefts: [Option<i64>; 3] = [None, Some(1), Some(5)];
+    let left_sqls = ["NULL", "1", "5"];
+    let sets: &[&[Option<i64>]] = &[
+        &[],
+        &[None],
+        &[Some(1)],
+        &[Some(5)],
+        &[Some(1), None],
+        &[Some(9)],
+        &[Some(1), Some(9)],
+    ];
+    let forms = [
+        Form::In,
+        Form::NotIn,
+        Form::Any("="),
+        Form::Any("<>"),
+        Form::Any(">"),
+        Form::Any("<"),
+        Form::Any(">="),
+        Form::Any("<="),
+        Form::All("="),
+        Form::All("<>"),
+        Form::All(">"),
+        Form::All("<"),
+        Form::All(">="),
+        Form::All("<="),
+    ];
+    for set in sets {
+        ok(&e, "DELETE FROM s");
+        ok(&e, "DELETE FROM s2");
+        for v in *set {
+            let vs = v.map_or_else(|| "NULL".to_string(), |n| n.to_string());
+            ok(&e, &format!("INSERT INTO s VALUES ({vs})"));
+            for k in 1..=3_i64 {
+                ok(&e, &format!("INSERT INTO s2 VALUES ({k}, {vs})"));
+            }
+        }
+        for (left, left_sql) in lefts.iter().zip(left_sqls.iter()) {
+            for form in forms {
+                for negated in [false, true] {
+                    let raw = form_expected(form, *left, set);
+                    let exp = if negated { tri_not(raw) } else { raw };
+                    let wrap = |sql: String| {
+                        if negated {
+                            format!("NOT ({sql})")
+                        } else {
+                            sql
+                        }
+                    };
+                    // Uncorrelated: SELECT list value.
+                    let expr = wrap(form_sql(form, left_sql, "SELECT v FROM s"));
+                    let rows = value_rows(&e, &format!("SELECT {expr}"));
+                    assert_eq!(rows, vec![vec![tri_value(exp)]], "uncorr select {expr}");
+                    // Uncorrelated: CASE distinguishes T/F/N.
+                    let rows = value_rows(
+                        &e,
+                        &format!(
+                            "SELECT CASE WHEN {expr} THEN 1 WHEN NOT ({expr}) THEN 0 ELSE 2 END"
+                        ),
+                    );
+                    assert_eq!(
+                        rows,
+                        vec![vec![Value::Long(case_code(exp))]],
+                        "uncorr case {expr}"
+                    );
+                    // Uncorrelated: WHERE keeps the row iff TRUE.
+                    let rows = value_rows(&e, &format!("SELECT 1 WHERE {expr}"));
+                    let want: Vec<Vec<Value>> = if exp == Tri::T {
+                        vec![vec![Value::Long(1)]]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(rows, want, "uncorr where {expr}");
+                    // Uncorrelated: HAVING.
+                    let rows = value_rows(&e, &format!("SELECT count(*) FROM o HAVING {expr}"));
+                    let want: Vec<Vec<Value>> = if exp == Tri::T {
+                        vec![vec![Value::Long(3)]]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(rows, want, "uncorr having {expr}");
+                }
+            }
+        }
+        // Correlated: outer rows carry lefts [NULL, 1, 5] in id order.
+        for form in forms {
+            for negated in [false, true] {
+                let wrap = |sql: String| {
+                    if negated {
+                        format!("NOT ({sql})")
+                    } else {
+                        sql
+                    }
+                };
+                let expr = wrap(form_sql(form, "o.v", "SELECT v FROM s2 WHERE s2.k = o.id"));
+                // SELECT list + CASE.
+                let rows = value_rows(
+                    &e,
+                    &format!(
+                        "SELECT o.id, {expr}, CASE WHEN {expr} THEN 1 WHEN NOT ({expr}) THEN 0 ELSE 2 END \
+                         FROM o ORDER BY o.id"
+                    ),
+                );
+                assert_eq!(rows.len(), 3, "corr rows {expr}");
+                for (row, left) in rows.iter().zip(lefts.iter()) {
+                    let raw = form_expected(form, *left, set);
+                    let exp = if negated { tri_not(raw) } else { raw };
+                    assert_eq!(
+                        row[1],
+                        tri_value(exp),
+                        "corr select {expr} left={left:?} set={set:?}"
+                    );
+                    assert_eq!(
+                        row[2],
+                        Value::Long(case_code(exp)),
+                        "corr case {expr} left={left:?} set={set:?}"
+                    );
+                }
+                // WHERE.
+                let got = ids(
+                    &e,
+                    &format!("SELECT o.id FROM o WHERE {expr} ORDER BY o.id"),
+                );
+                let want: Vec<i64> = lefts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, l)| {
+                        let raw = form_expected(form, *l, set);
+                        let exp = if negated { tri_not(raw) } else { raw };
+                        (exp == Tri::T).then_some(i as i64 + 1)
+                    })
+                    .collect();
+                assert_eq!(got, want, "corr where {expr} set={set:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn correlated_in_projection_values() {
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE t (id LONG, sym SYMBOL, qty LONG)");
+    ok(&e, "CREATE TABLE l (sym SYMBOL, lvl LONG)");
+    ok(
+        &e,
+        "INSERT INTO t VALUES (1, 'A', 5), (2, 'B', NULL), (3, 'C', 1), (4, 'D', 7)",
+    );
+    ok(
+        &e,
+        "INSERT INTO l VALUES ('A', 5), ('A', NULL), ('C', 1), ('C', 9)",
+    );
+    // A: [5,NULL] -> eqANY= T, <>ALL = NOT IN = F (match found)
+    // B: [] -> eqANY = F, <>ALL = T (empty-set identity, NULL left too)
+    // C: [1,9] -> eqANY for qty=1 is T... qty is 1 -> T; use id4 D: [] -> F/T
+    let rows = value_rows(
+        &e,
+        "SELECT t.id, t.qty = ANY (SELECT l.lvl FROM l WHERE l.sym = t.sym), \
+         t.qty NOT IN (SELECT l.lvl FROM l WHERE l.sym = t.sym) FROM t ORDER BY t.id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Long(1), Value::Bool(true), Value::Bool(false)],
+            vec![Value::Long(2), Value::Bool(false), Value::Bool(true)],
+            vec![Value::Long(3), Value::Bool(true), Value::Bool(false)],
+            vec![Value::Long(4), Value::Bool(false), Value::Bool(true)],
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F2-F4: parameter folding in constant-required positions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn params_fold_in_tvf_and_subquery_positions() {
+    let e = Engine::in_memory();
+    let rows_of = |r: QueryResult| match r {
+        QueryResult::Rows(rs) => rs.rows(),
+        other => panic!("{other:?}"),
+    };
+    // F2: step bound as an int parameter (with and without OID hint).
+    let rows = rows_of(
+        e.execute_params_typed(
+            "SELECT r FROM generate_series(1, 9, $1) s(r) ORDER BY r",
+            &[Value::Long(2)],
+            &[Some(23)],
+        )
+        .expect("step param"),
+    );
+    assert_eq!(longs(&rows), vec![1, 3, 5, 7, 9]);
+    let rows = rows_of(
+        e.execute_params(
+            "SELECT r FROM generate_series(1, 9, $1) s(r) ORDER BY r",
+            &[Value::Long(3)],
+        )
+        .expect("step param unhinted"),
+    );
+    assert_eq!(longs(&rows), vec![1, 4, 7]);
+    // Describe for the step-parameter form (must not trip on dummy 0).
+    let p = e
+        .prepare_typed("SELECT r FROM generate_series(1, 9, $1) s(r)", &[Some(23)])
+        .expect("describe step param");
+    assert_eq!(p.param_count, 1);
+    assert_eq!(p.result_columns[0].ty, SqlType::Int);
+    let p = e
+        .prepare("SELECT r FROM generate_series(1, 9, $1) s(r)")
+        .expect("describe step param unhinted");
+    assert_eq!(p.param_count, 1);
+    // F3: parameter inside an unnest ARRAY, and a whole-array parameter.
+    let rows = rows_of(
+        e.execute_params_typed(
+            "SELECT u FROM unnest(ARRAY[1, 2, $1]) AS t(u) ORDER BY u",
+            &[Value::Long(3)],
+            &[Some(23)],
+        )
+        .expect("unnest array param"),
+    );
+    assert_eq!(longs(&rows), vec![1, 2, 3]);
+    let rows = rows_of(
+        e.execute_params_typed(
+            "SELECT u FROM unnest($1) AS t(u) ORDER BY u",
+            &[Value::Text("{1,2,3}".to_string())],
+            &[Some(1020)],
+        )
+        .expect("whole-array param"),
+    );
+    assert_eq!(longs(&rows), vec![1, 2, 3]);
+    let p = e
+        .prepare_typed("SELECT u FROM unnest($1) AS t(u)", &[Some(1020)])
+        .expect("describe whole-array param");
+    assert_eq!(p.param_count, 1);
+    assert_eq!(p.result_columns[0].ty, SqlType::Long);
+    // F4: TVF parameter inside a scalar subquery and inside a CTE.
+    let rows = rows_of(
+        e.execute_params_typed(
+            "SELECT (SELECT max(r) FROM generate_series(1, $1) s(r))",
+            &[Value::Long(5)],
+            &[Some(23)],
+        )
+        .expect("subquery series param"),
+    );
+    assert_eq!(rows, vec![vec![Value::Long(5)]]);
+    let rows = rows_of(
+        e.execute_params_typed(
+            "WITH g AS (SELECT r FROM generate_series(1, $1) s(r)) SELECT max(r) FROM g",
+            &[Value::Long(4)],
+            &[Some(23)],
+        )
+        .expect("cte series param"),
+    );
+    assert_eq!(rows, vec![vec![Value::Long(4)]]);
+    let p = e
+        .prepare_typed(
+            "SELECT (SELECT max(r) FROM generate_series(1, $1) s(r))",
+            &[Some(23)],
+        )
+        .expect("describe subquery series param");
+    assert_eq!(p.param_count, 1);
+}
+
+// ---------------------------------------------------------------------------
+// F6: float generate_series; F5: two-level correlation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn float_series_and_zero_step() {
+    let e = Engine::in_memory();
+    let rows = value_rows(
+        &e,
+        "SELECT r FROM generate_series(1.0, 2.0, 0.5) s(r) ORDER BY r",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Float(1.0)],
+            vec![Value::Float(1.5)],
+            vec![Value::Float(2.0)],
+        ]
+    );
+    // Wrong direction: no rows.
+    assert!(value_rows(&e, "SELECT r FROM generate_series(2.0, 1.0, 0.5) s(r)").is_empty());
+    // Negative step.
+    let rows = value_rows(
+        &e,
+        "SELECT r FROM generate_series(2.0, 1.0, -0.5) s(r) ORDER BY r DESC",
+    );
+    assert_eq!(rows.len(), 3);
+    // Zero step refused like the integer form.
+    let err = e
+        .execute("SELECT r FROM generate_series(1.0, 2.0, 0.0) s(r)")
+        .expect_err("zero float step must error");
+    assert!(
+        matches!(&err, Error::TypeError(m) if m.contains("step size must not be zero")),
+        "expected step-size TypeError, got {err:?}"
+    );
+    // Describe types the float series as FLOAT8.
+    let p = e
+        .prepare("SELECT r FROM generate_series(1.0, 2.0, 0.5) s(r)")
+        .expect("describe float series");
+    assert_eq!(p.result_columns[0].ty, SqlType::Float);
+}
+
+#[test]
+fn nested_correlation_to_outermost_alias() {
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE ot2 (id LONG, k LONG, k2 LONG)");
+    ok(&e, "CREATE TABLE it2 (id LONG, k LONG, k2 LONG, v LONG)");
+    ok(
+        &e,
+        "INSERT INTO ot2 VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300)",
+    );
+    ok(
+        &e,
+        "INSERT INTO it2 VALUES (1, 1, 100, 50), (2, 1, 200, 70), (3, 1, 999, 10)",
+    );
+    // Inner (j) correlates straight to the outermost alias (ot2.k2),
+    // skipping the middle level (i).
+    let rows = value_rows(
+        &e,
+        "SELECT ot2.id, (SELECT max(i.v) FROM it2 i WHERE i.k = ot2.k \
+         AND i.v > (SELECT min(j.v) FROM it2 j WHERE j.k2 = ot2.k2)) \
+         FROM ot2 ORDER BY ot2.id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Long(1), Value::Long(70)],
+            vec![Value::Long(2), Value::Null],
+            vec![Value::Long(3), Value::Null],
+        ]
+    );
+    // Shape the skip-level planner cannot decorrelate exactly (the
+    // innermost query also references the middle alias): a clear
+    // refusal naming the outer alias, never `42703 unknown column`.
+    let err = e
+        .execute(
+            "SELECT ot2.id, (SELECT max(i.v) FROM it2 i WHERE i.k = ot2.k \
+             AND i.v > (SELECT min(j.v) FROM it2 j WHERE j.k2 = ot2.k2 AND j.k = i.k)) \
+             FROM ot2",
+        )
+        .expect_err("mid-alias-referencing skip-level shape must be refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ot2") && !msg.contains("42703"),
+        "refusal must name the outer alias, got: {msg}"
     );
 }

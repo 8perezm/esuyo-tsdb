@@ -130,7 +130,7 @@ pub(crate) fn rewrite(engine: &crate::Engine, stmt: &mut sast::Statement) -> Res
     let rw = Rewriter {
         memory_limit: engine.options().query_memory_limit_bytes,
     };
-    match stmt {
+    let result = match stmt {
         sast::Statement::Query(q) => rw.process_query(q, &HashSet::new()),
         sast::Statement::Insert(ins) => match &mut ins.source {
             Some(src) => rw.process_query(src, &HashSet::new()),
@@ -141,7 +141,8 @@ pub(crate) fn rewrite(engine: &crate::Engine, stmt: &mut sast::Statement) -> Res
             None => Ok(()),
         },
         _ => Ok(()),
-    }
+    };
+    result.and_then(|()| check_skip_level_stmt(stmt))
 }
 
 struct Rewriter {
@@ -542,7 +543,11 @@ fn eval_const(expr: &sast::Expr) -> Option<ConstVal> {
                                 return Some(ConstVal::Long(n, i32::try_from(n).is_ok()));
                             }
                         }
-                        return None;
+                        // A float magnitude (`-0.5`) falls through to
+                        // the generic negation below.
+                        if !text.contains(['.', 'e', 'E']) {
+                            return None;
+                        }
                     }
                 }
             }
@@ -646,7 +651,31 @@ fn eval_cast(
                 let _ = inner_expr;
                 Some(inner)
             }
-            ConstVal::Text(text) => parse_array_text_const(text).map(ConstVal::Array),
+            ConstVal::Text(text) => parse_array_text_const(text).map(|elems| {
+                // Keep the cast's element flavour: `::bigint[]`
+                // elements stay int8 (not int4), `::double
+                // precision[]` elements become floats.
+                let elems = if head.contains("BIGINT") || head.contains("INT8") {
+                    elems
+                        .into_iter()
+                        .map(|e| match e {
+                            ConstVal::Long(v, _) => ConstVal::Long(v, false),
+                            other => other,
+                        })
+                        .collect()
+                } else if head.contains("DOUBLE") || head.contains("FLOAT8") {
+                    elems
+                        .into_iter()
+                        .map(|e| match e {
+                            ConstVal::Long(v, _) => ConstVal::Float(v as f64),
+                            other => other,
+                        })
+                        .collect()
+                } else {
+                    elems
+                };
+                ConstVal::Array(elems)
+            }),
             _ => None,
         };
     }
@@ -1000,6 +1029,61 @@ fn gen_series(
         }
         return Ok(Some((GenOut::Rows(rows), "generate_series".into())));
     }
+    // Double-precision overload: at least one float argument and every
+    // argument numeric (`generate_series(1.0, 2.0, 0.5)`), as
+    // PostgreSQL's numeric/double series. Rows are emitted as
+    // `value::double precision` literals so Describe reports FLOAT8.
+    // The count is computed before any row is built (with a small
+    // epsilon so an exactly-reachable endpoint is included despite
+    // binary rounding, e.g. span 0.3 by step 0.1).
+    let all_numeric = args
+        .iter()
+        .all(|a| matches!(a, ConstVal::Long(..) | ConstVal::Float(_) | ConstVal::Null));
+    let any_float = args.iter().any(|a| matches!(a, ConstVal::Float(_)));
+    if all_numeric && any_float {
+        let dt_double = sast::DataType::Double(sast::ExactNumberInfo::None);
+        if any_null {
+            return Ok(Some((
+                GenOut::Empty(vec![cast_null(dt_double)]),
+                "generate_series".into(),
+            )));
+        }
+        let num = |a: &ConstVal| -> f64 {
+            match a {
+                ConstVal::Long(v, _) => *v as f64,
+                ConstVal::Float(f) => *f,
+                _ => 0.0,
+            }
+        };
+        let lo = num(&args[0]);
+        let hi = num(&args[1]);
+        let step: f64 = if args.len() == 3 { num(&args[2]) } else { 1.0 };
+        if step == 0.0 {
+            return Err(Error::TypeError("step size must not be zero".to_string()));
+        }
+        let directed = (step > 0.0 && lo <= hi) || (step < 0.0 && lo >= hi);
+        if !directed {
+            return Ok(Some((
+                GenOut::Empty(vec![cast_null(dt_double)]),
+                "generate_series".into(),
+            )));
+        }
+        let ratio = (hi - lo).abs() / step.abs() + 1e-9;
+        if !ratio.is_finite() || ratio > MAX_TVF_POINTS as f64 {
+            check_points(MAX_TVF_POINTS + 1, limit, "generate_series")?;
+        }
+        let count = ratio.floor() as u128 + 1;
+        check_points(count, limit, "generate_series")?;
+        let mut rows = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let v = lo + step * i as f64;
+            rows.push(vec![cast_to(
+                sast::Expr::Value(sast::Value::Number(format!("{v}"), false).into()),
+                dt_double.clone(),
+            )]);
+        }
+        return Ok(Some((GenOut::Rows(rows), "generate_series".into())));
+    }
     // Timestamp overload (dates cast to timestamp, as in PostgreSQL).
     // PostgreSQL requires the step argument for timestamps.
     if args.len() != 3 {
@@ -1139,10 +1223,17 @@ fn gen_unnest(
     if args.is_empty() {
         return Ok(None);
     }
-    let mut arrays: Vec<&Vec<ConstVal>> = Vec::with_capacity(args.len());
+    // A whole-array parameter reaches us as PostgreSQL array text
+    // (`'{1,2,3}'`, possibly via a cast the folder already handled);
+    // parse it like the cast path does.
+    let mut arrays: Vec<Vec<ConstVal>> = Vec::with_capacity(args.len());
     for a in args {
         match a {
-            ConstVal::Array(v) => arrays.push(v),
+            ConstVal::Array(v) => arrays.push(v.clone()),
+            ConstVal::Text(t) => match parse_array_text_const(t.trim()) {
+                Some(v) => arrays.push(v),
+                None => return Ok(None),
+            },
             _ => return Ok(None),
         }
     }
@@ -1858,6 +1949,283 @@ fn plan_scalar(
     })
 }
 
+/// Two-level correlated scalar decorrelation (review F5): the middle
+/// scalar subquery's WHERE holds a conjunct containing a further
+/// scalar subquery that is correlated directly to the *outer* query
+/// (skipping the middle level), e.g.
+/// `(SELECT max(v) FROM it i WHERE i.k = o.k AND i.v >
+///   (SELECT min(v) FROM it j WHERE j.k2 = o.k2))`.
+/// The innermost aggregate is computed as a derived table grouped by
+/// its (outer) correlation keys and CROSS JOINed inside the middle
+/// derived table; the middle derived table then groups by its own
+/// correlation keys PLUS the innermost keys, and the outer join's ON
+/// additionally matches the innermost keys against the outer
+/// expressions. For a given outer row the threshold depends only on
+/// the outer-correlated keys, so the extra grouping partitions the
+/// middle aggregate exactly; a missing innermost group (empty set)
+/// leaves no matching middle group, so the scalar is NULL — exactly
+/// PostgreSQL (the conjunct is never true against a NULL threshold).
+/// Only this exactly-equivalent shape is supported: the innermost
+/// subquery must be an aggregate scalar correlated to the outer
+/// query by equalities alone, must not reference the middle aliases,
+/// and must not be a bare `count` (whose empty-set 0 would need a
+/// group row for keys with no inner rows). Anything else is declined
+/// here and refused with a clear message by the post-pass in
+/// `rewrite` (never a misleading unknown-column error).
+fn plan_scalar_skip_level(
+    cand: &sast::Expr,
+    sel: &sast::Select,
+    outer: &HashSet<String>,
+    pos: Pos,
+) -> Option<CorrOut> {
+    let sast::Expr::Subquery(q_mid) = cand else {
+        return None;
+    };
+    if pos == Pos::Proj && !outer_nonagg(sel) {
+        return None;
+    }
+    let inner_sel = inner_select(q_mid)?;
+    if inner_sel.having.is_some() || grouped(inner_sel) {
+        return None;
+    }
+    let projection = single_proj_expr(inner_sel)?;
+    if has_outer_qualified(&projection, outer) || contains_subquery(&projection) {
+        return None;
+    }
+    let (agg, win) = agg_window_flags(&projection);
+    if win || !agg {
+        return None;
+    }
+    let mid_aliases = inner_aliases_of(q_mid);
+    if mid_aliases.is_empty() || mid_aliases.iter().any(|a| outer.contains(a)) {
+        return None;
+    }
+    struct NestedPlan {
+        derived_q: sast::Query,
+        alias: String,
+        key_cols: Vec<String>,
+        outer_exprs: Vec<sast::Expr>,
+    }
+    let mut conjuncts: Vec<sast::Expr> = Vec::new();
+    if let Some(sel_e) = &inner_sel.selection {
+        corr_split_and(sel_e, &mut conjuncts);
+    }
+    let mut pairs: Vec<(sast::Expr, sast::Expr)> = Vec::new();
+    let mut inner_only: Vec<sast::Expr> = Vec::new();
+    let mut outer_only: Vec<sast::Expr> = Vec::new();
+    let mut nested: Vec<NestedPlan> = Vec::new();
+    let mut used: HashSet<String> = outer.clone();
+    used.extend(mid_aliases.iter().cloned());
+    for c0 in &conjuncts {
+        let c = strip_nested(c0).clone();
+        // Classify subquery-bearing conjuncts: exactly one scalar
+        // subquery node, and no EXISTS / IN-subquery / ANY / ALL.
+        let mut subs: Vec<sast::Expr> = Vec::new();
+        let mut bad = false;
+        let _ = walk_expr_read(&c, &mut |e: &sast::Expr| {
+            match e {
+                sast::Expr::Subquery(_) => subs.push(e.clone()),
+                sast::Expr::Exists { .. }
+                | sast::Expr::In {
+                    target: sast::InTarget::Subquery(_),
+                    ..
+                }
+                | sast::Expr::AnyOp { .. }
+                | sast::Expr::AllOp { .. } => bad = true,
+                _ => {}
+            }
+            Ok(())
+        });
+        if bad || subs.len() > 1 {
+            return None;
+        }
+        if subs.len() == 1 {
+            let sub_node = subs.into_iter().next().expect("one");
+            let sast::Expr::Subquery(s_q) = &sub_node else {
+                return None;
+            };
+            // The innermost subquery must not reference the middle
+            // aliases at any depth.
+            let s_text = s_q.to_string().to_ascii_lowercase();
+            if mid_aliases
+                .iter()
+                .any(|a| text_refs_alias(&s_text, &a.to_ascii_lowercase()))
+            {
+                return None;
+            }
+            let info_s = analyze_corr(s_q, outer, true)?;
+            if info_s.inner_grouped
+                || info_s.inner_having
+                || !info_s.outer_only.is_empty()
+                || info_s.inner_only.iter().any(contains_subquery)
+                || info_s
+                    .pairs
+                    .iter()
+                    .any(|(i_e, o_e)| contains_subquery(i_e) || contains_subquery(o_e))
+            {
+                return None;
+            }
+            let s_sel = inner_select(s_q)?;
+            let s_proj = single_proj_expr(s_sel)?;
+            if has_outer_qualified(&s_proj, outer) || contains_subquery(&s_proj) {
+                return None;
+            }
+            let (s_agg, s_win) = agg_window_flags(&s_proj);
+            if s_win || !s_agg {
+                return None;
+            }
+            // A bare count's empty-set 0 cannot be represented by a
+            // missing cross-join group (see module note above).
+            if matches!(
+                strip_nested(&s_proj),
+                sast::Expr::Function(f) if obj_last(&f.name) == "count"
+            ) {
+                return None;
+            }
+            let s_aliases = inner_aliases_of(s_q);
+            let mut taken = used.clone();
+            taken.extend(s_aliases.iter().cloned());
+            let nalias = fresh_alias(&taken, &HashSet::new());
+            used.insert(nalias.clone());
+            let j = nested.len();
+            let mut proj_s: Vec<sast::SelectItem> = Vec::new();
+            let mut key_cols: Vec<String> = Vec::new();
+            for (k, (ie, _)) in info_s.pairs.iter().enumerate() {
+                let col = format!("__nk{j}_{k}");
+                proj_s.push(proj_as(ie.clone(), &col));
+                key_cols.push(col);
+            }
+            proj_s.push(proj_as(s_proj.clone(), "__o"));
+            let derived_s = build_derived(s_q, &info_s, proj_s, false, true, false);
+            nested.push(NestedPlan {
+                derived_q: derived_s,
+                alias: nalias.clone(),
+                key_cols,
+                outer_exprs: info_s.pairs.iter().map(|(_, o)| o.clone()).collect(),
+            });
+            let mut conj = c.clone();
+            if !replace_first_eq(&mut conj, &sub_node, &compound(&nalias, "__o")) {
+                return None;
+            }
+            // After substitution the conjunct may reference only the
+            // middle aliases and the innermost derived alias.
+            let (qualified, _) = corr_refs(&conj);
+            if qualified
+                .iter()
+                .any(|qq| !mid_aliases.contains(qq) && qq != &nalias)
+            {
+                return None;
+            }
+            inner_only.push(conj);
+            continue;
+        }
+        // No subquery: mirror analyze_corr's classification.
+        use SideClass::{Const, Inner, Outer};
+        match &c {
+            sast::Expr::BinaryOp {
+                left,
+                op: sast::BinaryOperator::Eq,
+                right,
+            } => {
+                let lc = side_class(left, &mid_aliases, outer);
+                let rc = side_class(right, &mid_aliases, outer);
+                match (lc, rc) {
+                    (Inner, Outer) => pairs.push(((**left).clone(), (**right).clone())),
+                    (Outer, Inner) => pairs.push(((**right).clone(), (**left).clone())),
+                    (Inner, Inner) | (Inner, Const) | (Const, Inner) | (Const, Const) => {
+                        inner_only.push(c.clone())
+                    }
+                    (Outer, Outer) | (Outer, Const) | (Const, Outer) => outer_only.push(c.clone()),
+                    _ => return None,
+                }
+            }
+            _ => match side_class(&c, &mid_aliases, outer) {
+                SideClass::Inner | SideClass::Const => inner_only.push(c.clone()),
+                SideClass::Outer => outer_only.push(c.clone()),
+                SideClass::Mixed => return None,
+            },
+        }
+    }
+    if nested.is_empty() || (pairs.is_empty() && outer_only.is_empty()) {
+        return None;
+    }
+    let info_mid = CorrInfo {
+        pairs,
+        inner_only,
+        outer_only,
+        inner_grouped: false,
+        inner_having: false,
+    };
+    let mut taken = used.clone();
+    taken.extend(mid_aliases.iter().cloned());
+    let alias = fresh_alias(&taken, &mid_aliases);
+    let mut proj = key_projection(&info_mid);
+    for np in &nested {
+        for col in &np.key_cols {
+            proj.push(proj_as(compound(&np.alias, col), col));
+        }
+    }
+    proj.push(proj_as(projection.clone(), "__o"));
+    let mut derived_mid = build_derived(q_mid, &info_mid, proj, false, true, false);
+    {
+        let sast::SetExpr::Select(sel_m) = &mut *derived_mid.body else {
+            return None;
+        };
+        let first = sel_m.from.first_mut()?;
+        for np in &nested {
+            first.joins.push(sast::Join {
+                relation: sast::TableFactor::Derived {
+                    lateral: false,
+                    subquery: Box::new(np.derived_q.clone()),
+                    alias: Some(sast::TableAlias {
+                        explicit: false,
+                        name: ident(&np.alias),
+                        columns: Vec::new(),
+                        at: None,
+                    }),
+                    sample: None,
+                },
+                global: false,
+                join_operator: sast::JoinOperator::CrossJoin(sast::JoinConstraint::None),
+            });
+        }
+        if let sast::GroupByExpr::Expressions(exprs, _) = &mut sel_m.group_by {
+            for np in &nested {
+                for col in &np.key_cols {
+                    exprs.push(compound(&np.alias, col));
+                }
+            }
+        }
+    }
+    let mut on = on_for_pairs(&alias, &info_mid);
+    for np in &nested {
+        for (col, oe) in np.key_cols.iter().zip(np.outer_exprs.iter()) {
+            on = and2(
+                on,
+                binop(compound(&alias, col), sast::BinaryOperator::Eq, oe.clone()),
+            );
+        }
+    }
+    let out_col = compound(&alias, "__o");
+    let is_count = matches!(
+        strip_nested(&projection),
+        sast::Expr::Function(f) if obj_last(&f.name) == "count"
+    );
+    let replacement = if is_count {
+        case_expr(vec![(is_null(out_col.clone()), long_lit(0))], out_col)
+    } else {
+        out_col
+    };
+    Some(CorrOut {
+        joins: vec![JoinSpec {
+            derived: derived_mid,
+            alias,
+            on,
+        }],
+        replacement,
+    })
+}
+
 fn plan_any_corr(
     cand: &sast::Expr,
     sel: &sast::Select,
@@ -1879,9 +2247,15 @@ fn plan_any_corr(
         _ => unreachable!(),
     };
     let q = as_subquery(right)?;
+    // The CASE template references the left operand repeatedly; a
+    // subquery-carrying left must be decorrelated first (next pass).
+    if contains_subquery(&left) {
+        return None;
+    }
     use sast::BinaryOperator as B;
     // `= ANY` / `<> ALL` are decided by membership, not summaries:
-    // they are handled in WHERE-conjunct position by plan_in_like.
+    // they are handled by plan_in_like (WHERE conjuncts and general
+    // expression positions alike).
     if (quant_any && op == B::Eq) || (!quant_any && op == B::NotEq) {
         return None;
     }
@@ -1930,6 +2304,12 @@ fn plan_in_like(
     negated: bool,
     outer: &HashSet<String>,
 ) -> Option<CorrOut> {
+    // The left operand is referenced several times below (join ON plus
+    // the CASE); a left operand carrying its own subquery must first
+    // be decorrelated by the scalar planner (next loop iteration).
+    if contains_subquery(left) {
+        return None;
+    }
     let info = analyze_corr(q, outer, false)?;
     if info.inner_grouped || info.inner_having {
         return None;
@@ -1940,31 +2320,16 @@ fn plan_in_like(
         return None;
     }
     let inner_aliases = inner_aliases_of(q);
-    if !negated {
-        let alias = fresh_alias(outer, &inner_aliases);
-        let mut proj = key_projection(&info);
-        proj.push(proj_as(v.clone(), "__v"));
-        proj.push(proj_as(long_lit(1), "__m"));
-        let derived = build_derived(q, &info, proj, true, false, false);
-        let mut on = on_for_pairs(&alias, &info);
-        on = and2(
-            on,
-            binop(
-                compound(&alias, "__v"),
-                sast::BinaryOperator::Eq,
-                left.clone(),
-            ),
-        );
-        return Some(CorrOut {
-            joins: vec![JoinSpec {
-                derived,
-                alias: alias.clone(),
-                on,
-            }],
-            replacement: is_not_null(compound(&alias, "__m")),
-        });
-    }
-    // NOT IN: an equality-marker join plus a per-key has-NULL join.
+    // Both IN and NOT IN use an equality-marker join plus a per-key
+    // has-NULL join, and an exactly-three-valued CASE (the earlier
+    // boolean replacements were only WHERE-filter-equivalent: they
+    // returned FALSE where PostgreSQL returns NULL for a NULL left
+    // operand or a NULL element in a non-empty set, which leaks into
+    // the SELECT list / CASE / HAVING positions). The CASE checks the
+    // empty correlated set (`__m_b IS NULL`, i.e. no group row matched
+    // the correlation keys) BEFORE the NULL-left branch, reproducing
+    // PostgreSQL's empty-set identity: `x IN (∅)` is FALSE and
+    // `x NOT IN (∅)` is TRUE even when `x` is NULL.
     let alias_a = fresh_alias(outer, &inner_aliases);
     let mut outer_a = outer.clone();
     outer_a.insert(alias_a.clone());
@@ -1993,22 +2358,26 @@ fn plan_in_like(
     proj_b.push(proj_as(hasnull_agg, "__hn"));
     let derived_b = build_derived(q, &info, proj_b, false, true, false);
     let on_b = on_for_pairs(&alias_b, &info);
-    let replacement = and2(
-        is_null(compound(&alias_a, "__m")),
-        and2(
-            or2(
-                is_null(compound(&alias_b, "__m")),
+    let (on_match, on_empty) = if negated {
+        (false, true)
+    } else {
+        (true, false)
+    };
+    let replacement = case_expr(
+        vec![
+            (is_not_null(compound(&alias_a, "__m")), bool_lit(on_match)),
+            (is_null(compound(&alias_b, "__m")), bool_lit(on_empty)),
+            (is_null(left.clone()), null_lit()),
+            (
                 binop(
                     compound(&alias_b, "__hn"),
-                    sast::BinaryOperator::Eq,
+                    sast::BinaryOperator::Gt,
                     long_lit(0),
                 ),
+                null_lit(),
             ),
-            or2(
-                is_null(compound(&alias_b, "__m")),
-                is_not_null(left.clone()),
-            ),
-        ),
+        ],
+        bool_lit(on_empty),
     );
     Some(CorrOut {
         joins: vec![
@@ -2051,6 +2420,45 @@ fn plan_where_in_like(conjunct: &sast::Expr, outer: &HashSet<String>) -> Option<
     }
 }
 
+/// Correlated `IN` / `NOT IN` / `= ANY` / `<> ALL` in a general
+/// expression position (inside `NOT(...)`, `CASE`, the projection,
+/// ...), as opposed to the top-level WHERE conjunct fast path in
+/// `plan_where_in_like`. The replacement is the exact three-valued
+/// CASE from `plan_in_like`, so NULL-producing positions (SELECT
+/// list, CASE results) match PostgreSQL, not just WHERE filtering.
+fn plan_in_like_expr(
+    cand: &sast::Expr,
+    sel: &sast::Select,
+    outer: &HashSet<String>,
+    pos: Pos,
+) -> Option<CorrOut> {
+    use sast::BinaryOperator as B;
+    if pos == Pos::Proj && !outer_nonagg(sel) {
+        return None;
+    }
+    match strip_nested(cand) {
+        sast::Expr::In {
+            expr,
+            target: sast::InTarget::Subquery(q),
+            negated,
+            global: false,
+        } => plan_in_like(expr, q, *negated, outer),
+        sast::Expr::AnyOp {
+            left,
+            compare_op: B::Eq,
+            right,
+            ..
+        } => plan_in_like(left, as_subquery(right)?, false, outer),
+        sast::Expr::AllOp {
+            left,
+            compare_op: B::NotEq,
+            right,
+            ..
+        } => plan_in_like(left, as_subquery(right)?, true, outer),
+        _ => None,
+    }
+}
+
 /// Collect candidate nodes of the wanted kinds in `expr` (post-order,
 /// clones). Subquery *interiors* are not walked (they are not Expr
 /// children), so candidates are exactly this level's nodes.
@@ -2060,6 +2468,14 @@ fn collect_candidates(expr: &sast::Expr, what: u32) -> Vec<sast::Expr> {
         let hit = match what {
             0 => matches!(e, sast::Expr::Exists { .. }),
             1 => matches!(e, sast::Expr::AnyOp { .. } | sast::Expr::AllOp { .. }),
+            3 => matches!(
+                e,
+                sast::Expr::In {
+                    target: sast::InTarget::Subquery(_),
+                    global: false,
+                    ..
+                }
+            ),
             _ => matches!(e, sast::Expr::Subquery(_)),
         };
         if hit {
@@ -2876,6 +3292,20 @@ fn try_field_planners(
             return Some((cand, out));
         }
     }
+    // Membership forms the summaries cannot decide: correlated
+    // `= ANY` / `<> ALL` and `IN` / `NOT IN` in general positions
+    // (projection, CASE, NOT(...)). `plan_any_corr` declines the
+    // first two; this planner owns them with the exact CASE.
+    for cand in collect_candidates(expr, 1) {
+        if let Some(out) = plan_in_like_expr(&cand, sel, outer, pos) {
+            return Some((cand, out));
+        }
+    }
+    for cand in collect_candidates(expr, 3) {
+        if let Some(out) = plan_in_like_expr(&cand, sel, outer, pos) {
+            return Some((cand, out));
+        }
+    }
     // Scalar candidates that are the right operand of an ANY/ALL are
     // handled by plan_any_corr above; skip them here even when that
     // planner refused (the planner's Unsupported stays, loudly).
@@ -2893,6 +3323,14 @@ fn try_field_planners(
     for cand in collect_candidates(expr, 2) {
         if !any_rights.is_empty() && any_rights.contains(&cand.to_string()) {
             continue;
+        }
+        // Two-level correlated scalar first: `plan_scalar` would
+        // happily decorrelate the middle query alone and strand the
+        // innermost subquery (still referencing the outer alias)
+        // inside the derived table. The skip-level planner declines
+        // every shape without such a conjunct, so this order is safe.
+        if let Some(out) = plan_scalar_skip_level(&cand, sel, outer, pos) {
+            return Some((cand, out));
         }
         if let Some(out) = plan_scalar(&cand, sel, outer, pos) {
             return Some((cand, out));
@@ -3069,6 +3507,406 @@ fn transform_any_uncorr_select(
     }
 }
 
+// --- Skip-level correlation refusal (review F5) ---------------------------
+//
+// After decorrelation, any remaining subquery whose own level
+// references an alias from an enclosing query *above its immediate
+// parent* is a two-or-more-levels-up correlation the rewrites could
+// not reproduce exactly (see `plan_scalar_skip_level` for the one
+// supported shape). Left alone, the planner reports it as a bare
+// `unknown column: "k2"` naming no alias. Refuse it here with a
+// message naming the alias and the problem. Catalog-shaped selects
+// are exempt: the legacy pg_compat catalog rewrite that runs after
+// this pass owns those shapes.
+
+fn check_skip_level_stmt(stmt: &sast::Statement) -> Result<()> {
+    let mut stack: Vec<HashSet<String>> = Vec::new();
+    match stmt {
+        sast::Statement::Query(q) => check_skip_query(q, &mut stack),
+        sast::Statement::Insert(ins) => match &ins.source {
+            Some(src) => check_skip_query(src, &mut stack),
+            None => Ok(()),
+        },
+        sast::Statement::CreateTable(ct) => match &ct.query {
+            Some(q) => check_skip_query(q, &mut stack),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+fn check_skip_query(q: &sast::Query, stack: &mut Vec<HashSet<String>>) -> Result<()> {
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            check_skip_query(&cte.query, stack)?;
+        }
+    }
+    check_skip_set_expr(&q.body, stack)?;
+    if let Some(order) = &q.order_by {
+        if let sast::OrderByKind::Expressions(items) = &order.kind {
+            let (parent, touches) = match q.body.as_ref() {
+                sast::SetExpr::Select(sel) => (sel_aliases(sel), select_touches_catalog(sel)),
+                _ => (HashSet::new(), false),
+            };
+            for item in items {
+                check_skip_expr(&item.expr, stack, &parent, touches)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_skip_set_expr(body: &sast::SetExpr, stack: &mut Vec<HashSet<String>>) -> Result<()> {
+    match body {
+        sast::SetExpr::Select(sel) => check_skip_select(sel, stack),
+        sast::SetExpr::Query(q) => check_skip_query(q, stack),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            check_skip_set_expr(left, stack)?;
+            check_skip_set_expr(right, stack)
+        }
+        sast::SetExpr::Values(v) => {
+            for row in &v.rows {
+                for e in &row.content {
+                    check_skip_expr(e, stack, &HashSet::new(), false)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_skip_select(sel: &sast::Select, stack: &mut Vec<HashSet<String>>) -> Result<()> {
+    let scope = sel_aliases(sel);
+    let touches = select_touches_catalog(sel);
+    for item in &sel.projection {
+        match item {
+            sast::SelectItem::UnnamedExpr(e) | sast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                check_skip_expr(e, stack, &scope, touches)?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(e) = &sel.selection {
+        check_skip_expr(e, stack, &scope, touches)?;
+    }
+    if let Some(h) = &sel.having {
+        check_skip_expr(h, stack, &scope, touches)?;
+    }
+    if let sast::GroupByExpr::Expressions(exprs, _) = &sel.group_by {
+        for e in exprs {
+            check_skip_expr(e, stack, &scope, touches)?;
+        }
+    }
+    if let Some(e) = &sel.qualify {
+        check_skip_expr(e, stack, &scope, touches)?;
+    }
+    for tfj in &sel.from {
+        check_skip_twj(tfj, stack, &scope, touches)?;
+    }
+    Ok(())
+}
+
+fn check_skip_twj(
+    tfj: &sast::TableWithJoins,
+    stack: &mut Vec<HashSet<String>>,
+    parent: &HashSet<String>,
+    touches: bool,
+) -> Result<()> {
+    check_skip_factor(&tfj.relation, stack, parent, touches)?;
+    for j in &tfj.joins {
+        check_skip_factor(&j.relation, stack, parent, touches)?;
+        let on_exprs: Vec<&sast::Expr> = match &j.join_operator {
+            sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) => vec![e],
+            sast::JoinOperator::AsOf {
+                match_condition, ..
+            } => vec![match_condition],
+            _ => Vec::new(),
+        };
+        for e in on_exprs {
+            check_skip_expr(e, stack, parent, touches)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_skip_factor(
+    tf: &sast::TableFactor,
+    stack: &mut Vec<HashSet<String>>,
+    parent: &HashSet<String>,
+    touches: bool,
+) -> Result<()> {
+    match tf {
+        sast::TableFactor::Derived { subquery, .. } => {
+            stack.push(parent.clone());
+            let r = check_skip_query(subquery, stack);
+            stack.pop();
+            r
+        }
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => check_skip_twj(table_with_joins, stack, parent, touches),
+        sast::TableFactor::TableFunction { expr, .. } => {
+            check_skip_expr(expr, stack, parent, touches)
+        }
+        sast::TableFactor::Function { args, .. } => {
+            for a in args {
+                if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                    check_skip_expr(e, stack, parent, touches)?;
+                }
+            }
+            Ok(())
+        }
+        sast::TableFactor::Table {
+            args: Some(targs), ..
+        } => {
+            for a in &targs.args {
+                if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                    check_skip_expr(e, stack, parent, touches)?;
+                }
+            }
+            Ok(())
+        }
+        sast::TableFactor::UNNEST { array_exprs, .. } => {
+            for e in array_exprs {
+                check_skip_expr(e, stack, parent, touches)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_skip_expr(
+    expr: &sast::Expr,
+    stack: &mut Vec<HashSet<String>>,
+    parent: &HashSet<String>,
+    parent_touches_catalog: bool,
+) -> Result<()> {
+    let mut found: Vec<sast::Query> = Vec::new();
+    let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
+        match e {
+            sast::Expr::Subquery(q) => found.push((**q).clone()),
+            sast::Expr::Exists { subquery, .. } => found.push((**subquery).clone()),
+            sast::Expr::In {
+                target: sast::InTarget::Subquery(q),
+                ..
+            } => found.push((**q).clone()),
+            _ => {}
+        }
+        Ok(())
+    });
+    if found.is_empty() {
+        return Ok(());
+    }
+    let skip: HashSet<String> = stack.iter().flat_map(|s| s.iter().cloned()).collect();
+    for inner_q in &found {
+        if !parent_touches_catalog && !query_touches_catalog(inner_q) && !skip.is_empty() {
+            let refs = own_level_refs_query(inner_q);
+            if let Some(alias) = refs.iter().find(|a| skip.contains(*a)) {
+                return Err(Error::Unsupported(format!(
+                    "nested correlated subquery references outer alias \"{alias}\" two or more \
+                     levels up; correlation to a non-immediate enclosing query is not \
+                     supported here (correlate through the middle query, or restructure \
+                     the subquery)"
+                )));
+            }
+        }
+        stack.push(parent.clone());
+        let r = check_skip_query(inner_q, stack);
+        stack.pop();
+        r?;
+    }
+    Ok(())
+}
+
+fn add_expr_refs(expr: &sast::Expr, out: &mut HashSet<String>) {
+    let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
+        let (qualified, _) = corr_refs(e);
+        out.extend(qualified);
+        Ok(())
+    });
+}
+
+fn own_level_refs_query(q: &sast::Query) -> HashSet<String> {
+    let mut out = own_level_refs_set_expr(&q.body);
+    if let Some(order) = &q.order_by {
+        if let sast::OrderByKind::Expressions(items) = &order.kind {
+            for item in items {
+                add_expr_refs(&item.expr, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn own_level_refs_set_expr(body: &sast::SetExpr) -> HashSet<String> {
+    let mut out = HashSet::new();
+    match body {
+        sast::SetExpr::Select(sel) => {
+            for item in &sel.projection {
+                match item {
+                    sast::SelectItem::UnnamedExpr(e)
+                    | sast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                        add_expr_refs(e, &mut out);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(e) = &sel.selection {
+                add_expr_refs(e, &mut out);
+            }
+            if let Some(h) = &sel.having {
+                add_expr_refs(h, &mut out);
+            }
+            if let sast::GroupByExpr::Expressions(exprs, _) = &sel.group_by {
+                for e in exprs {
+                    add_expr_refs(e, &mut out);
+                }
+            }
+            if let Some(e) = &sel.qualify {
+                add_expr_refs(e, &mut out);
+            }
+            for tfj in &sel.from {
+                own_level_refs_twj(tfj, &mut out);
+            }
+        }
+        sast::SetExpr::Query(q) => out.extend(own_level_refs_query(q)),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            out.extend(own_level_refs_set_expr(left));
+            out.extend(own_level_refs_set_expr(right));
+        }
+        sast::SetExpr::Values(v) => {
+            for row in &v.rows {
+                for e in &row.content {
+                    add_expr_refs(e, &mut out);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn own_level_refs_twj(tfj: &sast::TableWithJoins, out: &mut HashSet<String>) {
+    own_level_refs_factor(&tfj.relation, out);
+    for j in &tfj.joins {
+        own_level_refs_factor(&j.relation, out);
+        match &j.join_operator {
+            sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
+            | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) => {
+                add_expr_refs(e, out);
+            }
+            sast::JoinOperator::AsOf {
+                match_condition, ..
+            } => add_expr_refs(match_condition, out),
+            _ => {}
+        }
+    }
+}
+
+fn own_level_refs_factor(tf: &sast::TableFactor, out: &mut HashSet<String>) {
+    match tf {
+        // Derived interiors are a deeper level; not own-level refs.
+        sast::TableFactor::Derived { .. } => {}
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => own_level_refs_twj(table_with_joins, out),
+        sast::TableFactor::TableFunction { expr, .. } => add_expr_refs(expr, out),
+        sast::TableFactor::Function { args, .. } => {
+            for a in args {
+                if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                    add_expr_refs(e, out);
+                }
+            }
+        }
+        sast::TableFactor::Table {
+            args: Some(targs), ..
+        } => {
+            for a in &targs.args {
+                if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                    add_expr_refs(e, out);
+                }
+            }
+        }
+        sast::TableFactor::UNNEST { array_exprs, .. } => {
+            for e in array_exprs {
+                add_expr_refs(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn query_touches_catalog(q: &sast::Query) -> bool {
+    match q.body.as_ref() {
+        sast::SetExpr::Select(sel) => select_touches_catalog(sel),
+        sast::SetExpr::Query(inner) => query_touches_catalog(inner),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            set_expr_touches_catalog(left) || set_expr_touches_catalog(right)
+        }
+        _ => false,
+    }
+}
+
+fn set_expr_touches_catalog(body: &sast::SetExpr) -> bool {
+    match body {
+        sast::SetExpr::Select(sel) => select_touches_catalog(sel),
+        sast::SetExpr::Query(q) => query_touches_catalog(q),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            set_expr_touches_catalog(left) || set_expr_touches_catalog(right)
+        }
+        _ => false,
+    }
+}
+
+fn select_touches_catalog(sel: &sast::Select) -> bool {
+    sel.from.iter().any(|tfj| {
+        tf_touches_catalog(&tfj.relation)
+            || tfj.joins.iter().any(|j| tf_touches_catalog(&j.relation))
+    })
+}
+
+fn tf_touches_catalog(tf: &sast::TableFactor) -> bool {
+    match tf {
+        sast::TableFactor::Table { name, .. } => name.0.iter().any(|part| {
+            if let sast::ObjectNamePart::Identifier(id) = part {
+                let n = id.value.to_ascii_lowercase();
+                n.starts_with("pg_")
+                    || matches!(
+                        n.as_str(),
+                        "pg_catalog"
+                            | "information_schema"
+                            | "tables"
+                            | "columns"
+                            | "schemata"
+                            | "table_constraints"
+                            | "key_column_usage"
+                    )
+            } else {
+                false
+            }
+        }),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            tf_touches_catalog(&table_with_joins.relation)
+                || table_with_joins
+                    .joins
+                    .iter()
+                    .any(|j| tf_touches_catalog(&j.relation))
+        }
+        _ => false,
+    }
+}
+
 /// Append the ordinality column to generated TVF rows. The generated
 /// query is rebuilt from the row expressions plus a 1-based counter.
 /// Returns `None` when the template cannot be built (caller leaves the
@@ -3167,5 +4005,65 @@ mod tests {
             ),
             Err(Error::ResultTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn float_series_count_direction_and_zero_step() {
+        let out = gen_series(
+            &[
+                ConstVal::Float(1.0),
+                ConstVal::Float(2.0),
+                ConstVal::Float(0.5),
+            ],
+            u64::MAX / 4,
+            false,
+        )
+        .expect("ok")
+        .expect("some");
+        match out.0 {
+            GenOut::Rows(rows) => {
+                assert_eq!(rows.len(), 3);
+                let vals: Vec<String> = rows.iter().map(|r| r[0].to_string()).collect();
+                assert!(vals[0].contains("1"), "{vals:?}");
+                assert!(vals[1].contains("1.5"), "{vals:?}");
+                assert!(vals[2].contains("2"), "{vals:?}");
+            }
+            GenOut::Empty(_) => panic!("rows expected"),
+        }
+        // Wrong direction: typed empty result, no rows.
+        let out = gen_series(
+            &[
+                ConstVal::Float(2.0),
+                ConstVal::Float(1.0),
+                ConstVal::Float(0.5),
+            ],
+            u64::MAX / 4,
+            false,
+        )
+        .expect("ok")
+        .expect("some");
+        assert!(matches!(out.0, GenOut::Empty(_)));
+        // Zero float step is refused like the integer form.
+        assert!(matches!(
+            gen_series(
+                &[
+                    ConstVal::Float(1.0),
+                    ConstVal::Float(2.0),
+                    ConstVal::Float(0.0),
+                ],
+                u64::MAX / 4,
+                false,
+            ),
+            Err(Error::TypeError(_))
+        ));
+        // NULL float bound: typed empty result.
+        let out = gen_series(
+            &[ConstVal::Null, ConstVal::Float(2.0), ConstVal::Float(0.5)],
+            u64::MAX / 4,
+            false,
+        )
+        .expect("ok")
+        .expect("some");
+        assert!(matches!(out.0, GenOut::Empty(_)));
     }
 }
