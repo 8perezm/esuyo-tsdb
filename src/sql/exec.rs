@@ -3424,7 +3424,13 @@ fn execute_delete(
             deleted: None,
         };
         let conjuncts = mutation_conjuncts(where_expr);
-        let use_index = !mutation_legacy_scan() && engine.use_attributes();
+        // A sequence-allocating WHERE (nextval/DEFAULT) evaluates
+        // per candidate row: index narrowing would change how many
+        // values it allocates, and parallel chunks would allocate
+        // them in nondeterministic order. Keep the legacy sequential
+        // full scan for such predicates.
+        let seq_sensitive = where_expr.is_some_and(expr_uses_sequence);
+        let use_index = !seq_sensitive && !mutation_legacy_scan() && engine.use_attributes();
         let sel = mutation_selection(
             &handle, *date, schema, &source, designated, &pruning, &conjuncts, dict, now_ns,
             use_index,
@@ -3441,69 +3447,71 @@ fn execute_delete(
         let yield_between_chunks =
             gentle_scan || std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
         let scan_chunks = || -> Result<Vec<DeleteChunkHits>> {
-            tasks
-                .par_iter()
-                .map(|task| -> Result<DeleteChunkHits> {
-                    check_token(cancel)?;
-                    // `or_chunk_bytes` needs byte-aligned starts. Only
-                    // full-scan chunks are guaranteed aligned; an index
-                    // slice may start mid-byte, so it takes the safe
-                    // per-position path instead.
-                    let byte_range = match &task.kind {
-                        MutationTaskKind::Range(r) => r.start % 8 == 0,
-                        MutationTaskKind::Positions(_) => false,
-                    };
-                    with_mutation_chunk(
-                        &source,
-                        schema,
-                        referenced_cols,
-                        &task.kind,
-                        dict,
-                        now_ns,
-                        |chunk, phys| {
-                            // The fused single-comparison predicate is the
-                            // SELECT kernel's: `FusedPred::test` is false
-                            // for NULL/NaN, the same keep set as
-                            // `eval_tri == 1` (§10.2).
-                            let mask = where_mask_pred(where_expr, chunk)?;
-                            if byte_range {
-                                Ok(DeleteChunkHits::Bytes(
-                                    phys[0] as usize,
-                                    delete_chunk_pred_bytes(&mask, chunk.len),
-                                ))
-                            } else {
-                                let mut out = Vec::new();
-                                for (i, &p) in phys.iter().enumerate() {
-                                    // `bm` was seeded from the predecessor
-                                    // tombstone state, so the merge below
-                                    // excludes already-deleted rows.
-                                    if mask.test(i) {
-                                        out.push(p);
-                                    }
-                                }
-                                Ok(DeleteChunkHits::Positions(out))
-                            }
-                        },
-                    )
-                    .map_err(|e| {
-                        // A seal also removes the files of the generation it
-                        // replaced, if this column was not mapped yet.
-                        if live_generation_name(&part_root) == snap.partition.generation_name() {
-                            e
-                        } else {
-                            Error::SchemaChanged(format!(
-                                "table {table:?} partition {date} changed layout during DELETE \
-                             (a seal raced the scan); retry the statement"
+            let scan_one = |task: &MutationTask<'_>| -> Result<DeleteChunkHits> {
+                check_token(cancel)?;
+                // `or_chunk_bytes` needs byte-aligned starts. Only
+                // full-scan chunks are guaranteed aligned; an index
+                // slice may start mid-byte, so it takes the safe
+                // per-position path instead.
+                let byte_range = match &task.kind {
+                    MutationTaskKind::Range(r) => r.start % 8 == 0,
+                    MutationTaskKind::Positions(_) => false,
+                };
+                with_mutation_chunk(
+                    &source,
+                    schema,
+                    referenced_cols,
+                    &task.kind,
+                    dict,
+                    now_ns,
+                    |chunk, phys| {
+                        // The fused single-comparison predicate is the
+                        // SELECT kernel's: `FusedPred::test` is false
+                        // for NULL/NaN, the same keep set as
+                        // `eval_tri == 1` (§10.2).
+                        let mask = where_mask_pred(where_expr, chunk)?;
+                        if byte_range {
+                            Ok(DeleteChunkHits::Bytes(
+                                phys[0] as usize,
+                                delete_chunk_pred_bytes(&mask, chunk.len),
                             ))
+                        } else {
+                            let mut out = Vec::new();
+                            for (i, &p) in phys.iter().enumerate() {
+                                // `bm` was seeded from the predecessor
+                                // tombstone state, so the merge below
+                                // excludes already-deleted rows.
+                                if mask.test(i) {
+                                    out.push(p);
+                                }
+                            }
+                            Ok(DeleteChunkHits::Positions(out))
                         }
-                    })
-                    .inspect(|_hits| {
-                        if yield_between_chunks {
-                            std::thread::yield_now();
-                        }
-                    })
+                    },
+                )
+                .map_err(|e| {
+                    // A seal also removes the files of the generation it
+                    // replaced, if this column was not mapped yet.
+                    if live_generation_name(&part_root) == snap.partition.generation_name() {
+                        e
+                    } else {
+                        Error::SchemaChanged(format!(
+                            "table {table:?} partition {date} changed layout during DELETE \
+                             (a seal raced the scan); retry the statement"
+                        ))
+                    }
                 })
-                .collect::<Result<Vec<DeleteChunkHits>>>()
+                .inspect(|_hits| {
+                    if yield_between_chunks {
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            if seq_sensitive {
+                tasks.iter().map(scan_one).collect()
+            } else {
+                tasks.par_iter().map(scan_one).collect()
+            }
         };
         let chunk_hits = match scan_pool {
             Some(pool) => pool.install(scan_chunks)?,
@@ -4731,7 +4739,9 @@ fn scan_update_partition(
     // Serial allocation (`DEFAULT` / `nextval`) is order-sensitive:
     // keep the original sequential evaluation so results are identical
     // to the pre-parallel executor. The legacy knob forces the same.
-    let legacy = mutation_legacy_scan() || assignments.iter().any(|(_, e)| expr_uses_sequence(e));
+    let legacy = mutation_legacy_scan()
+        || assignments.iter().any(|(_, e)| expr_uses_sequence(e))
+        || where_expr.is_some_and(expr_uses_sequence);
     let use_index = !legacy && engine.use_attributes();
     let sel = mutation_selection(
         handle, date, schema, &source, designated, pruning, conjuncts, dict, now_ns, use_index,
@@ -4923,8 +4933,16 @@ fn execute_update(
     // predecessor overlay), so scan them in parallel and merge the
     // per-partition results in date order. `ESUYO_MUTATION_LEGACY_SCAN`
     // keeps the old sequential full scan for differential tests.
+    // Sequence-allocating expressions (SET ... = DEFAULT / nextval,
+    // or the same in WHERE) are order-sensitive across partitions
+    // too: parallel scans would allocate serial values in
+    // nondeterministic partition order, so they stay sequential here
+    // exactly as scan_update_partition keeps them sequential (and
+    // index-free) within a partition.
     let conjuncts = mutation_conjuncts(where_expr);
-    let parallel_parts = !mutation_legacy_scan() && parts.len() > 1;
+    let seq_sensitive = assignments.iter().any(|(_, e)| expr_uses_sequence(e))
+        || where_expr.is_some_and(expr_uses_sequence);
+    let parallel_parts = !mutation_legacy_scan() && !seq_sensitive && parts.len() > 1;
     let scan_part = |(date, snap): &(Date, super::catalog::DiskSnapshot)| {
         scan_update_partition(
             engine,
