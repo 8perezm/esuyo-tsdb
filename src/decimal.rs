@@ -1043,9 +1043,10 @@ impl Decimal {
 
     /// PG `numeric_send` format: `ndigits u16 BE`, `weight i16 BE`,
     /// `sign u16 BE` (0x0000 +, 0x4000 −, 0xC000 NaN, 0xD000 +Inf,
-    /// 0xF000 −Inf), `dscale u16 BE`, then base-1000 digits `i16 BE`.
-    /// Trailing zero groups are stripped exactly as PG's
-    /// `strip_var` (zero itself sends `ndigits = 0`).
+    /// 0xF000 −Inf), `dscale u16 BE`, then base-10000 digits `i16 BE`
+    /// (PostgreSQL's `NBASE = 10000`; each group holds four decimal
+    /// digits and is in `0..10000`). Trailing zero groups are stripped
+    /// exactly as PG's `strip_var` (zero itself sends `ndigits = 0`).
     pub fn to_pg_binary(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(16);
         match self {
@@ -1097,26 +1098,27 @@ impl Decimal {
             let b = before as usize;
             (digits[..b].to_string(), digits[b..].to_string())
         };
-        // Base-1000 groups.
+        // Base-10000 groups (PostgreSQL NBASE = 10000, four decimal
+        // digits per 16-bit group).
         let mut groups: Vec<u16> = Vec::new();
         let int_bytes = int_part.as_bytes();
-        let first_len = int_bytes.len() % 3;
+        let first_len = int_bytes.len() % 4;
         let mut idx = 0usize;
         if first_len > 0 {
             groups.push(parse_group(&int_bytes[..first_len]));
             idx = first_len;
         }
         while idx < int_bytes.len() {
-            groups.push(parse_group(&int_bytes[idx..idx + 3]));
-            idx += 3;
+            groups.push(parse_group(&int_bytes[idx..idx + 4]));
+            idx += 4;
         }
         let int_groups = groups.len() as i64;
         let frac_bytes = frac_part.as_bytes();
         let mut fi = 0usize;
         while fi < frac_bytes.len() {
-            let end = (fi + 3).min(frac_bytes.len());
+            let end = (fi + 4).min(frac_bytes.len());
             let mut chunk = frac_bytes[fi..end].to_vec();
-            while chunk.len() < 3 {
+            while chunk.len() < 4 {
                 chunk.push(b'0');
             }
             groups.push(parse_group(&chunk));
@@ -1183,7 +1185,7 @@ impl Decimal {
         let mut groups: Vec<u16> = Vec::with_capacity(ndigits);
         for i in 0..ndigits {
             let g = rd16(8 + i * 2);
-            if g >= 1000 {
+            if g >= 10000 {
                 return Err(bad("digit out of range"));
             }
             groups.push(g);
@@ -1205,17 +1207,17 @@ impl Decimal {
                 let s = g.to_string();
                 digits.extend_from_slice(s.as_bytes());
             } else {
-                digits.extend_from_slice(format!("{g:03}").as_bytes());
+                digits.extend_from_slice(format!("{g:04}").as_bytes());
             }
         }
         for _ in ndigits..total_groups {
-            digits.extend_from_slice(b"000");
+            digits.extend_from_slice(b"0000");
         }
-        // Fractional decimal digits: 3 per group past the integer
+        // Fractional decimal digits: 4 per group past the integer
         // groups (weight+1 of them, signed so stripped leading
         // fraction groups under a negative weight still count:
-        // weight -4 with one present group → scale 12).
-        let scale = (3 * (total_groups as i64 - (weight + 1))) as i32;
+        // weight -4 with one present group → scale 16).
+        let scale = (4 * (total_groups as i64 - (weight + 1))) as i32;
         // Truncate digits beyond dscale like PG recv (trunc_var keeps
         // value digits but display scale is the header dscale; digits
         // past dscale are dropped toward zero).
@@ -2085,10 +2087,10 @@ mod tests {
                 .map(|b| format!("{b:02x}"))
                 .collect()
         };
-        // 1.5: ndigits2 weight0 sign0 dscale1 digits [1, 500]
-        assert_eq!(hex(&d("1.5")), "0002000000000001000101f4");
+        // 1.5: ndigits2 weight0 sign0 dscale1 digits [1, 5000] (NBASE=10000)
+        assert_eq!(hex(&d("1.5")), "000200000000000100011388");
         // -1.5: sign 0x4000
-        assert_eq!(hex(&d("-1.5")), "0002000040000001000101f4");
+        assert_eq!(hex(&d("-1.5")), "000200004000000100011388");
         // 0: ndigits0
         assert_eq!(hex(&Decimal::zero(0)), "0000000000000000");
         // 0.00: ndigits0 weight0 sign0 dscale2
@@ -2097,8 +2099,10 @@ mod tests {
         assert_eq!(hex(&Decimal::Nan), "00000000c0000000");
         assert_eq!(hex(&Decimal::PosInf), "00000000d0000000");
         assert_eq!(hex(&Decimal::NegInf), "00000000f0000000");
-        // 1000: trailing zero group stripped -> ndigits1 weight1 digit[1]
-        assert_eq!(hex(&d("1000")), "00010001000000000001");
+        // 1000: fits in one base-10000 group -> ndigits1 weight0 digit[1000]
+        assert_eq!(hex(&d("1000")), "000100000000000003e8");
+        // 10000: trailing zero group stripped -> ndigits1 weight1 digit[1]
+        assert_eq!(hex(&d("10000")), "00010001000000000001");
         // Round trips incl. specials and big values.
         for s in [
             "0",
@@ -2128,8 +2132,13 @@ mod tests {
         }
         // Invalid inputs.
         assert!(Decimal::from_pg_binary(&[0, 1]).is_err());
-        // digit group 1000 (0x03e8) is out of range
-        assert!(Decimal::from_pg_binary(&hex_bytes("000100000000000003e8")).is_err());
+        // digit group 10000 (0x2710) is out of range for NBASE=10000
+        assert!(Decimal::from_pg_binary(&hex_bytes("00010000000000002710")).is_err());
+        // A genuine PG binary vector with a base-10000 digit >= 1000 decodes.
+        assert_eq!(
+            Decimal::from_pg_binary(&hex_bytes("000200000000000100011388")).unwrap(),
+            d("1.5")
+        );
         let mut bad_sign = d("1").to_pg_binary();
         bad_sign[5] = 0x80;
         assert!(Decimal::from_pg_binary(&bad_sign).is_err());

@@ -18825,6 +18825,7 @@ fn append_result_columns(dst: &mut Vec<ResultColumn>, src: Vec<ResultColumn>) ->
             (ResultColumn::Float(a), ResultColumn::Float(mut b)) => a.append(&mut b),
             (ResultColumn::Timestamp(a), ResultColumn::Timestamp(mut b)) => a.append(&mut b),
             (ResultColumn::Numeric(a), ResultColumn::Numeric(mut b)) => a.append(&mut b),
+            (ResultColumn::Uuid(a), ResultColumn::Uuid(mut b)) => a.append(&mut b),
             (ResultColumn::Text(a), ResultColumn::Text(mut b)) => a.append(&mut b),
             (ResultColumn::Symbol { ids: a, .. }, ResultColumn::Symbol { ids: b, .. }) => {
                 a.extend(b)
@@ -32047,6 +32048,7 @@ fn merge_result_column(dst: &mut ResultColumn, src: ResultColumn) -> Result<()> 
         (ResultColumn::Text(a), ResultColumn::Text(b)) => a.extend(b),
         (ResultColumn::Timestamp(a), ResultColumn::Timestamp(b)) => a.extend(b),
         (ResultColumn::Numeric(a), ResultColumn::Numeric(b)) => a.extend(b),
+        (ResultColumn::Uuid(a), ResultColumn::Uuid(b)) => a.extend(b),
         (ResultColumn::Symbol { ids: a, .. }, ResultColumn::Symbol { ids: b, .. }) => a.extend(b),
         _ => {
             return Err(Error::TypeError(
@@ -36415,6 +36417,49 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Regression (differential harness): a UUID result column must survive
+    /// the column-wise chunk append/merge paths.  Both helpers previously
+    /// omitted the `Uuid` arm and failed with an internal column-kind
+    /// mismatch whenever a query projected UUIDs from more than one chunk.
+    #[test]
+    fn result_column_chunk_append_and_merge_preserve_uuid() {
+        use crate::uuid::Uuid;
+        let u1 = Uuid::from_bytes([1u8; 16]);
+        let u2 = Uuid::from_bytes([2u8; 16]);
+        let u3 = Uuid::from_bytes([3u8; 16]);
+
+        // append_result_columns: the first chunk seeds an empty destination,
+        // the second extends the existing (Uuid) column.
+        let mut dst: Vec<ResultColumn> = Vec::new();
+        append_result_columns(&mut dst, vec![ResultColumn::Uuid(vec![Some(u1), None])])
+            .expect("append first uuid chunk");
+        append_result_columns(&mut dst, vec![ResultColumn::Uuid(vec![Some(u2), Some(u3)])])
+            .expect("append second uuid chunk");
+        assert_eq!(dst.len(), 1);
+        match &dst[0] {
+            ResultColumn::Uuid(v) => {
+                assert_eq!(v, &vec![Some(u1), None, Some(u2), Some(u3)])
+            }
+            other => panic!("expected uuid column, got {other:?}"),
+        }
+
+        // merge_result_column: same-variant extend.
+        let mut merged = ResultColumn::Uuid(vec![Some(u1)]);
+        merge_result_column(&mut merged, ResultColumn::Uuid(vec![None, Some(u3)]))
+            .expect("merge uuid chunk");
+        match &merged {
+            ResultColumn::Uuid(v) => assert_eq!(v, &vec![Some(u1), None, Some(u3)]),
+            other => panic!("expected uuid column, got {other:?}"),
+        }
+
+        // A genuine variant mismatch still errors rather than corrupting.
+        let mut bad = ResultColumn::Uuid(vec![Some(u1)]);
+        assert!(
+            merge_result_column(&mut bad, ResultColumn::Long(vec![Some(1)])).is_err(),
+            "mismatched column kinds must be rejected"
+        );
+    }
 
     #[test]
     fn mutation_tasks_expand_every_selection_variant_in_order() {
