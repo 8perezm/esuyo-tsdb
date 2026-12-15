@@ -922,6 +922,14 @@ fn parse_admin(argv: &[String]) -> Result<AdminArgs, String> {
 }
 
 fn main() -> ExitCode {
+    // F2: preallocation crosses RLIMIT_FSIZE on the first WAL record.
+    // With the default disposition SIGXFSZ kills the process; ignoring
+    // it turns the write into a normal EFBIG the statement can report,
+    // leaving the node alive. User-space only, no signal handler logic.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
     // glibc arena limits (MALLOC_ARENA_MAX / mallopt) are deliberately not
     // set here: measured caps cost too much throughput under parallel scans
     // and 32-client INSERTs (see docs/OPERATIONS.md §5). Operators who need

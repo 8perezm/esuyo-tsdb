@@ -28,6 +28,80 @@ use std::time::Duration;
 use super::record::{decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind};
 use crate::error::{Error, Result};
 
+/// Test-only fault injection for segment creation and truncation.
+///
+/// Compiled only in debug/test builds; the release server binary has no
+/// hook at all (no env var, no code path). Stages:
+/// 1 = after temp segment create, 2 = during zero-fill, 3 = after
+/// preallocation before rename, 4 = after rename before dir fsync,
+/// 5 = during truncate_after's keep-segment preallocation.
+#[cfg(any(test, debug_assertions))]
+mod fault {
+    use std::cell::Cell;
+
+    // Thread-local so parallel unit tests cannot disarm each other's
+    // fault. The release server has no such state at all.
+    thread_local! {
+        static STAGE: Cell<u8> = const { Cell::new(0) };
+        static HITS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub fn arm(stage: u8) {
+        STAGE.with(|s| s.set(stage));
+        HITS.with(|h| h.set(0));
+    }
+    pub fn disarm() {
+        STAGE.with(|s| s.set(0));
+    }
+    pub fn hits() -> u64 {
+        HITS.with(|h| h.get())
+    }
+    pub fn check(stage: u8) -> std::io::Result<()> {
+        let armed = STAGE.with(|s| s.get() == stage);
+        if armed {
+            HITS.with(|h| h.set(h.get() + 1));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!("injected segment fault at stage {stage}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Arm a fault at one of the segment-creation stages (debug builds only).
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn set_segment_fault(stage: u8) {
+    fault::arm(stage);
+}
+/// Remove an armed segment fault (debug builds only).
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn clear_segment_fault() {
+    fault::disarm();
+}
+/// Number of times an armed fault fired (debug builds only).
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn segment_fault_hits() -> u64 {
+    fault::hits()
+}
+
+/// Count of failed segment preallocations since process start. A failure
+/// is never fatal now: appends fall back to the old grow-on-write path,
+/// but operators need to see that the fast path is disabled.
+static PREALLOC_WARNINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_prealloc_failure() {
+    PREALLOC_WARNINGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Total failed preallocations in this process (metric backend).
+pub fn prealloc_warn_count() -> u64 {
+    PREALLOC_WARNINGS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Grow a WAL segment to its full configured size with *real* zero writes
 /// before it is used. On ext4 a fallocate'd range is an unwritten extent:
 /// the first write to each block still updates extent metadata, which would
@@ -43,10 +117,15 @@ fn preallocate_segment(file: &File, logical_len: u64, segment_bytes: u64) -> std
     if logical_len >= segment_bytes || file.metadata()?.len() >= segment_bytes {
         return Ok(());
     }
-    let zeros = [0u8; 1 << 20];
+    // 8 MiB chunks: same total work as one big write, but no huge
+    // kernel write and a bounded per-chunk fault-injection point (F7/F8).
+    const CHUNK: u64 = 8 * 1024 * 1024;
+    let zeros = vec![0u8; CHUNK as usize];
     let mut at = logical_len;
     while at < segment_bytes {
-        let n = (segment_bytes - at).min(zeros.len() as u64) as usize;
+        #[cfg(any(test, debug_assertions))]
+        fault::check(2)?;
+        let n = (segment_bytes - at).min(CHUNK) as usize;
         file.write_all_at(&zeros[..n], at)?;
         at += n as u64;
     }
@@ -61,6 +140,48 @@ fn preallocate_segment(
     _segment_bytes: u64,
 ) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Remove a file that was never published into the segment map and make
+/// the removal durable. Used on every failed segment-creation path so a
+/// partially preallocated file can never be reopened at its physical
+/// size as if it held records (F5).
+fn unlink_and_sync_dir(dir: &Path, path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    let _ = crate::partition::sync_dir(dir);
+}
+
+/// Remove temporary segment files and `.seg` files that are not in the
+/// in-memory segment map. Returns true if anything was removed (caller
+/// must fsync the directory). This is what makes it safe to clear a
+/// sticky `broken` after a failed segment creation (F5).
+fn sweep_orphans(dir: &Path, segments: &BTreeMap<u64, SegmentInfo>) -> bool {
+    let mut removed = false;
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        let n = name.to_string_lossy();
+        let is_tmp = n.starts_with(".wal-new-") && n.ends_with(".tmp");
+        let is_orphan_seg = p.extension().map(|x| x == "seg").unwrap_or(false)
+            && parse_segment_name(&n)
+                .map(|first| !segments.contains_key(&first))
+                .unwrap_or(false);
+        if is_tmp || is_orphan_seg {
+            match fs::remove_file(&p) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {}
+            }
+        }
+    }
+    removed
 }
 
 /// Clear the bytes a failed append may have left at the logical tail.
@@ -86,17 +207,21 @@ fn rollback_tail(file: &File, start: u64, len: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Commit-time WAL sync. On Linux the segment is pre-sized, so appends
-/// do not change its size and `fdatasync` is enough to make the records
-/// durable. Everywhere else the file still grows on append, so the size
-/// metadata needs a full `fsync` (preallocation is a no-op there).
-fn wal_sync(file: &File) -> std::io::Result<()> {
+/// A short (not pre-sized) segment changes its size on append, so its
+/// commits need the full `fsync`. A pre-sized segment only overwrites
+/// already-synced extents and can use `fdatasync`.
+fn wal_sync_mode(file: &File, presized: bool) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        file.sync_data()
+        if presized {
+            file.sync_data()
+        } else {
+            file.sync_all()
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = presized;
         file.sync_all()
     }
 }
@@ -228,6 +353,16 @@ struct SegmentInfo {
     last_seq: u64, // 0 when empty
 }
 
+/// A pre-sized, fsynced segment staged under a temporary name. Renaming
+/// it into place at rotation is cheap; the 8/64 MiB zero-fill happens in
+/// a background thread once the active segment is half full, off the
+/// commit critical path (F8).
+#[derive(Default)]
+struct StandbyState {
+    busy: bool,
+    path: Option<PathBuf>,
+}
+
 struct WalInner {
     dir: PathBuf,
     config: WalConfig,
@@ -236,6 +371,16 @@ struct WalInner {
     writer: Option<File>,
     active_first: u64, // 0 = none open yet
     active_len: u64,
+    /// Whether the active segment is fully pre-sized. When false (a
+    /// preallocation failed, e.g. ENOSPC/EFBIG), appends use the old
+    /// grow-on-write path and commit sync is the full `fsync`; a later
+    /// append retries the preallocation lazily, so the WAL recovers
+    /// in-session once space returns (F3/F9).
+    presized: bool,
+    /// Background-prepared successor segment (F8).
+    standby: Arc<Mutex<StandbyState>>,
+    /// Appends since the last (failed) preallocation retry.
+    prealloc_retry_in: u32,
     first_seq: u64, // first retained seq; equals base+1 when empty/reset
     next_seq: u64,
     last_seq: u64,
@@ -518,6 +663,9 @@ impl Wal {
         if removed_empty_segment {
             crate::partition::sync_dir(&dir)?;
         }
+        if sweep_orphans(&dir, &segments) {
+            crate::partition::sync_dir(&dir)?;
+        }
         let (first_seq, next_seq, last_seq) = if let Some((&f, _)) = segments.iter().next() {
             let last = segments
                 .values()
@@ -540,16 +688,28 @@ impl Wal {
                 prev = f;
             }
         }
-        let (active_first, active_len, writer) = if let Some((&f, info)) = segments.iter().last() {
-            // Writes go to an explicit logical offset (the file is pre-sized
-            // to segment_bytes), not to the physical end of the file.
-            let mut file = OpenOptions::new().read(true).write(true).open(&info.path)?;
-            preallocate_segment(&file, info.file_len, segment_bytes)?;
-            file.seek(SeekFrom::Start(info.file_len))?;
-            (f, info.file_len, Some(file))
-        } else {
-            (0, 0, None)
-        };
+        let (active_first, active_len, writer, presized) =
+            if let Some((&f, info)) = segments.iter().last() {
+                // Writes go to an explicit logical offset, not to the physical
+                // end of the file. Preallocation failure is NON-FATAL (F3):
+                // keep the writer at the logical end and fall back to the old
+                // grow-on-write + fsync path until it can be retried.
+                let mut file = OpenOptions::new().read(true).write(true).open(&info.path)?;
+                let presized = match preallocate_segment(&file, info.file_len, segment_bytes) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        note_prealloc_failure();
+                        if cfg!(any(test, debug_assertions)) {
+                            eprintln!("warning: WAL preallocation deferred: {e}");
+                        }
+                        false
+                    }
+                };
+                file.seek(SeekFrom::Start(info.file_len))?;
+                (f, info.file_len, Some(file), presized)
+            } else {
+                (0, 0, None, true)
+            };
         let wal = Arc::new(Wal {
             inner: Arc::new(Mutex::new(WalInner {
                 dir: dir.clone(),
@@ -559,6 +719,9 @@ impl Wal {
                 writer,
                 active_first,
                 active_len,
+                presized,
+                standby: Arc::new(Mutex::new(StandbyState::default())),
+                prealloc_retry_in: 64,
                 first_seq,
                 next_seq,
                 last_seq,
@@ -620,6 +783,7 @@ impl Wal {
                 let generation = g.sync_generation;
                 let writer_clone = g.writer.as_ref().and_then(|w| w.try_clone().ok());
                 let fault = g.fault_fsync;
+                let presized = g.presized;
                 drop(g);
                 // Capture the sync outcome: a failed fsync must NOT
                 // advance `synced_seq` (that would release committers
@@ -634,7 +798,7 @@ impl Wal {
                     match writer_clone {
                         Some(mut w) => w
                             .flush()
-                            .and_then(|()| wal_sync(&w))
+                            .and_then(|()| wal_sync_mode(&w, presized))
                             .inspect(|()| crate::note_insert_fsync()),
                         None => Ok(()),
                     }
@@ -737,55 +901,188 @@ impl Wal {
             .collect()
     }
 
+    /// Logical WAL bytes (sum of segment logical ends). This is the
+    /// number retention enforces and the number the metric reports;
+    /// the active segment may be physically larger because of F8/F7
+    /// preallocation.
+    pub fn logical_bytes(&self) -> u64 {
+        self.lock().segments.values().map(|s| s.file_len).sum()
+    }
+
+    /// Stage the successor segment's zero-fill in a background thread
+    /// once the active segment is half full. Rotation then only renames
+    /// the prepared file (plus a directory fsync), removing the ~80 ms
+    /// zero-fill from the WAL-lock critical path (F8).
+    fn maybe_prepare_standby(g: &WalInner) {
+        if !g.presized || g.active_len.saturating_mul(2) < g.config.segment_bytes {
+            return;
+        }
+        let st = g.standby.clone();
+        {
+            let mut s = st.lock().unwrap_or_else(|p| p.into_inner());
+            if s.busy || s.path.is_some() {
+                return;
+            }
+            s.busy = true;
+        }
+        let dir = g.dir.clone();
+        let seg_bytes = g.config.segment_bytes;
+        std::thread::spawn(move || {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let temp = dir.join(format!(
+                ".wal-new-standby-{}-{}.tmp",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ));
+            let res = (|| -> std::io::Result<()> {
+                let f = OpenOptions::new()
+                    .create_new(true)
+                    .read(true)
+                    .write(true)
+                    .open(&temp)?;
+                preallocate_segment(&f, 0, seg_bytes)?;
+                f.sync_all()
+            })();
+            let mut s = st.lock().unwrap_or_else(|p| p.into_inner());
+            s.busy = false;
+            match res {
+                Ok(()) => s.path = Some(temp),
+                Err(_) => {
+                    note_prealloc_failure();
+                    let _ = fs::remove_file(&temp);
+                }
+            }
+        });
+    }
+
     fn open_segment_locked(g: &mut WalInner, first_seq: u64) -> Result<()> {
+        // F5: create the segment under a temporary name. Only after the
+        // zero-fill, the segment fsync and the directory fsync do we rename
+        // it into its final `.seg` name. A failure at any step removes the
+        // temporary file, so no orphan is ever visible to a later append
+        // (and a crash leaves at most a `.wal-new-*.tmp`, which open and
+        // truncate_after sweep). The logical offset of a brand-new segment
+        // is ALWAYS 0, never `metadata().len()`.
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = g.dir.join(segment_name(first_seq));
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if let Err(e) = preallocate_segment(&file, len, g.config.segment_bytes) {
-            let msg = format!("wal segment preallocation failed: {e}");
-            g.fail_kind = Some(e.kind());
-            g.broken = Some(msg.clone());
-            g.sync_error = Some(msg);
-            g.writer = Some(file);
-            g.active_first = first_seq;
-            g.active_len = len;
-            return Err(e.into());
+        if path.exists() {
+            if g.segments.contains_key(&first_seq) {
+                return Err(corrupt(format!(
+                    "wal segment {first_seq} already exists in the segment map"
+                )));
+            }
+            // Orphan from an older binary / earlier failed creation.
+            unlink_and_sync_dir(&g.dir, &path);
         }
-        file.seek(SeekFrom::Start(len))?;
-        // F-02: a newly created segment's directory entry must be
-        // synced before any record written into it can be acked:
-        // without the dir sync, power loss can lose the entry while
-        // the (synced) file contents are gone with it, silently
-        // dropping acked records. Mark broken so a retry on this
-        // instance cannot write into the unsynced segment either
-        // (reopen discards a zero-length trailing segment).
+        // Prefer a segment staged by the background thread (F8): its
+        // zero-fill and file fsync are already done, so rotation only
+        // pays for the rename + directory fsync.
+        let staged = match g.standby.lock() {
+            Ok(mut s) => s.path.take(),
+            Err(p) => p.into_inner().path.take(),
+        };
+        let fresh_temp = || {
+            g.dir.join(format!(
+                ".wal-new-{}-{}-{}.tmp",
+                std::process::id(),
+                first_seq,
+                TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ))
+        };
+        // A truncate/reset orphan sweep may have removed a staged file
+        // while the standby still held its path; fall back to creating
+        // a fresh temporary segment in that case.
+        let mut from_standby = false;
+        let mut opened = None;
+        let temp = if let Some(p) = staged {
+            match OpenOptions::new().read(true).write(true).open(&p) {
+                Ok(f) => {
+                    from_standby = true;
+                    opened = Some(f);
+                    p
+                }
+                Err(_) => fresh_temp(),
+            }
+        } else {
+            fresh_temp()
+        };
+        let mut file = match opened {
+            Some(f) => f,
+            None => OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&temp)?,
+        };
+        #[cfg(any(test, debug_assertions))]
+        if let Err(e) = fault::check(1) {
+            unlink_and_sync_dir(&g.dir, &temp);
+            return Self::fail_segment_open(g, first_seq, Error::Io(e));
+        }
+        let mut presized = true;
+        let prealloc_res = if from_standby {
+            Ok(())
+        } else {
+            preallocate_segment(&file, 0, g.config.segment_bytes)
+        };
+        if prealloc_res.is_err() {
+            note_prealloc_failure();
+            // Degrade gracefully: a short segment is still appendable
+            // in place with the old grow-on-write + fsync path (F3/F9).
+            drop(file);
+            unlink_and_sync_dir(&g.dir, &temp);
+            presized = false;
+            file = match OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&temp)
+            {
+                Ok(f) => f,
+                Err(e2) => return Self::fail_segment_open(g, first_seq, Error::Io(e2)),
+            };
+        }
+        #[cfg(any(test, debug_assertions))]
+        if let Err(e) = fault::check(3) {
+            drop(file);
+            unlink_and_sync_dir(&g.dir, &temp);
+            return Self::fail_segment_open(g, first_seq, Error::Io(e));
+        }
+        // The zero-filled extents must be durable before the directory
+        // entry becomes durable and before any frame is written into it.
+        if let Err(e) = file.sync_all() {
+            drop(file);
+            unlink_and_sync_dir(&g.dir, &temp);
+            return Self::fail_segment_open(g, first_seq, Error::Io(e));
+        }
+        if let Err(e) = fs::rename(&temp, &path) {
+            drop(file);
+            unlink_and_sync_dir(&g.dir, &temp);
+            return Self::fail_segment_open(g, first_seq, Error::Io(e));
+        }
+        #[cfg(any(test, debug_assertions))]
+        if let Err(e) = fault::check(4) {
+            drop(file);
+            unlink_and_sync_dir(&g.dir, &path);
+            return Self::fail_segment_open(g, first_seq, Error::Io(e));
+        }
         if let Err(e) = crate::partition::sync_dir(&g.dir) {
-            let msg = format!("wal segment creation dir sync failed: {e}");
-            g.fail_kind = Some(match &e {
-                Error::Io(io) => io.kind(),
-                _ => std::io::ErrorKind::Other,
-            });
-            g.broken = Some(msg.clone());
-            g.sync_error = Some(msg);
-            g.writer = Some(file);
-            g.active_first = first_seq;
-            g.active_len = len;
-            return Err(e);
+            drop(file);
+            unlink_and_sync_dir(&g.dir, &path);
+            return Self::fail_segment_open(g, first_seq, e);
         }
+        file.seek(SeekFrom::Start(0))?;
         g.writer = Some(file);
         g.active_first = first_seq;
-        g.active_len = len;
+        g.active_len = 0;
+        g.presized = presized;
+        g.prealloc_retry_in = 64;
         g.segments.insert(
             first_seq,
             SegmentInfo {
                 first_seq,
                 path,
-                file_len: len,
+                file_len: 0,
                 last_seq: first_seq.saturating_sub(1),
             },
         );
@@ -793,6 +1090,22 @@ impl Wal {
             g.first_seq = first_seq;
         }
         Ok(())
+    }
+
+    /// A failed segment creation must never leave a writer or an entry in
+    /// the segment map: the file was removed (or never visible), so the
+    /// only safe state is sticky-broken with no active segment. Orphan
+    /// sweep in `truncate_after`/`reset_to` clears `broken` safely.
+    fn fail_segment_open(g: &mut WalInner, _first_seq: u64, e: Error) -> Result<()> {
+        let msg = format!("wal segment creation failed: {e}");
+        g.fail_kind = Some(match &e {
+            Error::Io(io) => io.kind(),
+            _ => std::io::ErrorKind::Other,
+        });
+        g.broken = Some(msg.clone());
+        g.sync_error = Some(msg);
+        g.writer = None;
+        Err(e)
     }
 
     /// Append a new record with the next seq. Returns the stored record.
@@ -901,11 +1214,12 @@ impl Wal {
                 let target = g.dirty_seq;
                 let generation = g.sync_generation;
                 let writer_clone = g.writer.as_ref().and_then(|w| w.try_clone().ok());
+                let presized = g.presized;
                 drop(g);
                 let sync_result: std::result::Result<(), std::io::Error> = match writer_clone {
                     Some(mut w) => w
                         .flush()
-                        .and_then(|()| wal_sync(&w))
+                        .and_then(|()| wal_sync_mode(&w, presized))
                         .inspect(|()| crate::note_insert_fsync()),
                     None => Ok(()),
                 };
@@ -1019,11 +1333,33 @@ impl Wal {
                         "injected fsync failure (rotation sync)",
                     ))
                 } else {
-                    w.flush().and_then(|()| wal_sync(&w))
+                    w.flush().and_then(|()| wal_sync_mode(&w, g.presized))
                 };
                 match sync_res {
                     Ok(()) => {
                         crate::note_insert_fsync();
+                        drop(w);
+                        // F1: a sealed segment must be byte-identical in
+                        // form to what the previous binary writes: shrink
+                        // its preallocated zero slack to the logical end
+                        // and fsync BEFORE the successor becomes active.
+                        // Only the active segment keeps a zero tail.
+                        if g.presized {
+                            let sealed = g.dir.join(segment_name(g.active_first));
+                            let logical_len = g.active_len;
+                            let shrink = (|| -> std::io::Result<()> {
+                                let f = OpenOptions::new().write(true).open(&sealed)?;
+                                f.set_len(logical_len)?;
+                                f.sync_all()
+                            })();
+                            if let Err(e) = shrink {
+                                let msg = e.to_string();
+                                g.fail_kind = Some(e.kind());
+                                g.sync_error = Some(format!("wal segment shrink failed: {msg}"));
+                                g.broken = Some(format!("wal segment shrink failed: {msg}"));
+                                return Err(Error::Io(e));
+                            }
+                        }
                     }
                     Err(e) => {
                         let msg = e.to_string();
@@ -1036,6 +1372,27 @@ impl Wal {
                 }
             }
             Self::open_segment_locked(g, record.seq)?;
+        }
+        // F9: retry the fast path lazily. A failed preallocation no
+        // longer poisons the WAL: writes use fsync until the retry
+        // succeeds once space comes back.
+        if !g.presized {
+            g.prealloc_retry_in = g.prealloc_retry_in.saturating_sub(1);
+            if g.prealloc_retry_in == 0 {
+                let logical = g.active_len;
+                let seg_bytes = g.config.segment_bytes;
+                let res = match g.writer.as_mut() {
+                    Some(w) => preallocate_segment(w, logical, seg_bytes),
+                    None => Ok(()),
+                };
+                match res {
+                    Ok(()) => g.presized = true,
+                    Err(_) => {
+                        note_prealloc_failure();
+                        g.prealloc_retry_in = 64;
+                    }
+                }
+            }
         }
         let seg_first = g.active_first;
         let offset = g.active_len;
@@ -1109,6 +1466,7 @@ impl Wal {
         }
         g.dirty = true;
         g.dirty_seq = record.seq;
+        Self::maybe_prepare_standby(g);
         match g.config.sync {
             WalSync::Always => {
                 if g.fault_fsync {
@@ -1118,9 +1476,10 @@ impl Wal {
                     )));
                 }
                 if inline_always_sync {
+                    let presized = g.presized;
                     if let Some(w) = g.writer.as_mut() {
                         w.flush()?;
-                        wal_sync(w)?;
+                        wal_sync_mode(w, presized)?;
                     }
                     g.synced_seq = record.seq;
                     g.dirty = false;
@@ -1402,14 +1761,22 @@ impl Wal {
                 "injected fsync failure (fault_fsync)",
             )));
         }
+        // F6: with no writer there is nothing to sync. Advancing
+        // `synced_seq` here would ack an unsynced tail (snapshot
+        // capture / Raft startup call this).
+        let presized = g.presized;
+        let mut synced = false;
         if let Some(w) = g.writer.as_mut() {
             w.flush()?;
-            wal_sync(w)?;
+            wal_sync_mode(w, presized)?;
             crate::note_insert_fsync();
+            synced = true;
         }
-        g.dirty = false;
-        g.synced_seq = g.last_seq;
-        g.sync_error = None;
+        if synced {
+            g.dirty = false;
+            g.synced_seq = g.last_seq;
+            g.sync_error = None;
+        }
         Ok(())
     }
 
@@ -1417,87 +1784,93 @@ impl Wal {
     pub fn truncate_after(&self, seq: u64) -> Result<()> {
         let mut g = self.lock();
         if seq >= g.last_seq {
+            // Still sweep orphans: an earlier failed segment creation
+            // may have left one even when there is nothing to truncate.
+            sweep_orphans(&g.dir, &g.segments);
             return Ok(());
         }
-        // Close the append writer BEFORE truncating/deleting segment
-        // files. On Windows an append-only handle cannot set_len
-        // (FILE_APPEND_DATA has no truncate access; the call fails and
-        // was previously ignored, leaving the divergent tail in the
-        // file while the index pointed at the truncated offset), and
-        // remove_file on an open handle fails too.
         g.writer.take();
-        // Find segment containing seq.
         let keep_seg = g.index.get(&seq).map(|e| e.segment_first);
         let new_len_in_keep: Option<u64> = g.index.get(&seq).map(|e| e.offset + e.total_len);
-        // Remove index entries > seq.
         let keys: Vec<u64> = g.index.keys().copied().filter(|&k| k > seq).collect();
+        let seg_firsts: Vec<u64> = g.segments.keys().copied().collect();
+        let seg_bytes = g.config.segment_bytes;
+        let mut io_err: Option<std::io::Error> = None;
+
+        // 1. Truncate the kept segment to the logical end only. The
+        // zero-fill happens LAST (step 5): a failure there is then only
+        // a lost optimisation, not a state-machine corruption (F4/F6).
+        let mut truncated_len = None;
+        if let (Some(kf), Some(nl)) = (keep_seg, new_len_in_keep) {
+            let path = g.dir.join(segment_name(kf));
+            match (|| -> std::io::Result<()> {
+                let f = OpenOptions::new().write(true).open(&path)?;
+                f.set_len(nl)?;
+                f.sync_all()
+            })() {
+                Ok(()) => truncated_len = Some(nl),
+                Err(e) => io_err = Some(e),
+            }
+        }
+        // 2. Delete later (or all) segments, and any orphan files not
+        // present in the in-memory map. Clearing `broken` is only safe
+        // once these are gone (F5).
+        let mut deleted_any = false;
+        for f in &seg_firsts {
+            if keep_seg.map(|kf| *f > kf).unwrap_or(true) {
+                let path = g.dir.join(segment_name(*f));
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        if io_err.is_none() {
+                            io_err = Some(e);
+                        }
+                    }
+                }
+                deleted_any = true;
+                g.segments.remove(f);
+            }
+        }
+        deleted_any |= sweep_orphans(&g.dir, &g.segments);
+        if deleted_any || truncated_len.is_some() {
+            if let Err(e) = crate::partition::sync_dir(&g.dir) {
+                if io_err.is_none() {
+                    io_err = Some(std::io::Error::other(e.to_string()));
+                }
+            }
+        }
+
+        // 3. Commit the logical state unconditionally, even on an I/O
+        // error: index, writer, active_len, last_seq and next_seq always
+        // agree with what is on disk. Never leave writer=None with stale
+        // offsets (F4).
         for k in &keys {
             g.index.remove(k);
         }
-        // Delete/truncate segment files.
-        let mut deleted_any = false;
-        let seg_firsts: Vec<u64> = g.segments.keys().copied().collect();
-        for f in seg_firsts {
-            match keep_seg {
-                Some(kf) if f == kf => {
-                    if let Some(nl) = new_len_in_keep {
-                        let path = g.dir.join(segment_name(f));
-                        // Writer was closed above; truncate via a fresh
-                        // write handle and fail loudly on error (a silent
-                        // no-op would desynchronise index offsets from
-                        // the physical file).
-                        let file = OpenOptions::new().write(true).open(&path)?;
-                        file.set_len(nl)?;
-                        file.sync_all()?;
-                        preallocate_segment(&file, nl, g.config.segment_bytes)?;
-                        drop(file);
-                        if let Some(info) = g.segments.get_mut(&f) {
-                            info.file_len = nl;
-                            info.last_seq = seq;
-                        }
-                        g.active_first = f;
-                        g.active_len = nl;
-                        if g.writer.is_none() {
-                            let mut w = OpenOptions::new().read(true).write(true).open(&path)?;
-                            w.seek(SeekFrom::Start(nl))?;
-                            g.writer = Some(w);
-                        }
-                    }
-                }
-                Some(kf) if f > kf => {
-                    let path = g.dir.join(segment_name(f));
-                    match fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                    deleted_any = true;
-                    g.segments.remove(&f);
-                }
-                None => {
-                    // seq is before first retained: clear all retained.
-                    let path = g.dir.join(segment_name(f));
-                    match fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                    deleted_any = true;
-                    g.segments.remove(&f);
-                }
-                _ => {}
+        if let (Some(kf), Some(nl)) = (keep_seg, truncated_len) {
+            if let Some(info) = g.segments.get_mut(&kf) {
+                info.file_len = nl;
+                info.last_seq = seq;
             }
-        }
-        // F-04: deletions must be journaled before the truncation
-        // is reported (a resurrected divergent segment must not
-        // reappear after power loss).
-        if deleted_any {
-            crate::partition::sync_dir(&g.dir)?;
-        }
-        if keep_seg.is_none() {
-            g.writer.take();
+            g.active_first = kf;
+            g.active_len = nl;
+            let path = g.dir.join(segment_name(kf));
+            match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(mut w) => {
+                    let _ = w.seek(SeekFrom::Start(nl));
+                    g.writer = Some(w);
+                }
+                Err(e) => {
+                    if io_err.is_none() {
+                        io_err = Some(e);
+                    }
+                }
+            }
+        } else {
             g.active_first = 0;
             g.active_len = 0;
+            g.writer = None;
             g.first_seq = seq + 1;
         }
         g.last_seq = seq;
@@ -1508,7 +1881,36 @@ impl Wal {
         g.sync_error = None;
         g.broken = None;
         g.sync_generation = g.sync_generation.wrapping_add(1);
-        Ok(())
+
+        // 4. Re-extend the kept segment last. Failure is non-fatal: the
+        // segment stays appendable on the old grow-on-write path and a
+        // later append retries (F9). An earlier I/O error is still
+        // reported, but with consistent state and sticky `broken`.
+        g.presized = false;
+        g.prealloc_retry_in = 64;
+        if let Some(e) = io_err.as_ref() {
+            g.fail_kind = Some(e.kind());
+            g.broken = Some(format!("wal truncate_after failed: {e}"));
+            g.sync_error = Some(format!("wal truncate_after failed: {e}"));
+        } else if truncated_len.is_some() {
+            #[cfg(any(test, debug_assertions))]
+            let injected = fault::check(5).is_err();
+            #[cfg(not(any(test, debug_assertions)))]
+            let injected = false;
+            let logical = g.active_len;
+            if injected {
+                note_prealloc_failure();
+            } else if let Some(w) = g.writer.as_mut() {
+                match preallocate_segment(w, logical, seg_bytes) {
+                    Ok(()) => g.presized = true,
+                    Err(_) => note_prealloc_failure(),
+                }
+            }
+        }
+        match io_err {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     /// Delete whole segments whose last seq is < `before_seq`.
@@ -1621,9 +2023,10 @@ impl Wal {
                 )));
             }
             let mut synced_ok = false;
+            let presized = g.presized;
             if let Some(mut w) = g.writer.take() {
                 if first_err.is_none() {
-                    match w.flush().and_then(|()| wal_sync(&w)) {
+                    match w.flush().and_then(|()| wal_sync_mode(&w, presized)) {
                         Err(e) => {
                             first_err = Some(Error::Io(e));
                         }
@@ -1914,6 +2317,148 @@ mod tests {
             assert!(wal.read_at(seq).expect("read").is_none());
         }
         wal.close().expect("close");
+    }
+
+    #[test]
+    fn failed_segment_creation_leaves_no_orphan_and_recovers_after_truncate() {
+        // F5: a failed creation must not leave a file that a later
+        // append reopens at its physical (preallocated) length. The
+        // acked records before and after the truncate must survive a
+        // restart, and no zero gap may appear in the segment.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = || WalConfig {
+            segment_bytes: 4096,
+            sync: WalSync::Always,
+        };
+        let wal = Wal::open(dir.path(), cfg()).expect("open");
+        // Create and commit the first segment before arming the fault,
+        // otherwise the first append fails while creating segment 1.
+        let mut healthy = 0u64;
+        for _ in 0..5 {
+            wal.append(RecordKind::Noop, 1).expect("seed append");
+            healthy += 1;
+        }
+        set_segment_fault(1);
+        let mut failed = false;
+        for _ in 0..500 {
+            match wal.append(RecordKind::Noop, 1) {
+                Ok(r) => {
+                    assert_eq!(r.seq, healthy + 1);
+                    healthy += 1;
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        clear_segment_fault();
+        assert!(failed && healthy > 2, "rotation fault must fire");
+        assert!(
+            segment_fault_hits() > 0,
+            "fault hook must have been exercised"
+        );
+        // No `.seg` file or temp file may have been published by the
+        // failed creation; the map and the directory must agree.
+        let seg_count = fs::read_dir(dir.path())
+            .expect("dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.ends_with(".seg") || (n.starts_with(".wal-new-") && n.ends_with(".tmp"))
+            })
+            .count();
+        assert_eq!(
+            seg_count,
+            wal.segment_infos().len(),
+            "no orphan segment or temp file"
+        );
+        // In-session heal: truncate to before the failed append; this
+        // clears `broken` after sweeping orphans.
+        wal.truncate_after(healthy - 1).expect("truncate heals");
+        let healed = wal.append(RecordKind::Noop, 1).expect("append after heal");
+        assert_eq!(healed.seq, healthy);
+        wal.close().expect("close");
+        let wal = Wal::open(dir.path(), cfg()).expect("restart");
+        assert_eq!(wal.last_seq(), healthy);
+        for seq in 1..=healthy {
+            assert!(
+                wal.read_at(seq).expect("read").is_some(),
+                "acked seq {seq} survived"
+            );
+        }
+        wal.close().expect("close2");
+    }
+
+    #[test]
+    fn sealed_segments_are_shrunk_to_logical_end_at_rotation() {
+        // F1: only the active segment may keep zero slack. A sealed
+        // segment must be byte-identical in form to main's output so a
+        // downgrade can open a multi-segment directory.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = || WalConfig {
+            segment_bytes: 4096,
+            sync: WalSync::Always,
+        };
+        {
+            let wal = Wal::open(dir.path(), cfg()).expect("open");
+            for _ in 0..400 {
+                wal.append(RecordKind::Noop, 1).expect("append");
+            }
+            wal.close().expect("close");
+        }
+        let infos = {
+            let wal = Wal::open(dir.path(), cfg()).expect("reopen");
+            let infos = wal.segment_infos();
+            wal.close().expect("close");
+            infos
+        };
+        assert!(infos.len() > 2, "expected several segments: {infos:?}");
+        for &(first, last, logical) in &infos[..infos.len() - 1] {
+            let physical = fs::metadata(dir.path().join(segment_name(first)))
+                .expect("stat")
+                .len();
+            assert_eq!(
+                physical, logical,
+                "sealed segment {first} (last seq {last}) must have no zero slack"
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_after_prealloc_failure_does_not_poison_appends() {
+        // F4/F9: a failed zero-fill is an optimisation failure, not a
+        // state-machine failure. Appends continue in place and the log
+        // is exact after a restart.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = || WalConfig {
+            segment_bytes: 1 << 20,
+            sync: WalSync::Always,
+        };
+        let wal = Wal::open(dir.path(), cfg()).expect("open");
+        for _ in 0..20 {
+            wal.append(RecordKind::Noop, 1).expect("append");
+        }
+        set_segment_fault(5);
+        wal.truncate_after(10)
+            .expect("truncate with injected failure");
+        clear_segment_fault();
+        assert!(segment_fault_hits() > 0);
+        let r = wal
+            .append(RecordKind::Noop, 1)
+            .expect("append after failure");
+        assert_eq!(r.seq, 11);
+        for seq in 12..=20 {
+            assert!(wal.read_at(seq).expect("read").is_none());
+        }
+        wal.close().expect("close");
+        let wal = Wal::open(dir.path(), cfg()).expect("restart");
+        assert_eq!(wal.last_seq(), 11);
+        for seq in 1..=11 {
+            assert!(wal.read_at(seq).expect("read").is_some());
+        }
+        wal.close().expect("close2");
     }
 
     #[test]
