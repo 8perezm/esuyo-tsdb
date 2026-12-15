@@ -1753,14 +1753,14 @@ pub(crate) fn rewrite_lock_clause_strengths(sql: &str) -> String {
 /// Make a FROM-less locking clause (`SELECT 1 FOR UPDATE`, which
 /// PostgreSQL accepts) parseable by sqlparser: without a FROM
 /// clause sqlparser consumes the `FOR` as a bare column alias
-/// and then chokes on `UPDATE`. For a statement that is a
-/// `SELECT`/`WITH` with a trailing locking clause and no
-/// top-level `FROM`, insert a dummy one-row FROM source before
-/// the clause (`SELECT 1 FROM (SELECT 1 AS ...) AS ... FOR
-/// UPDATE`). The dummy source contributes no locked table
+/// and then chokes on `UPDATE`. For every `SELECT` scope that has
+/// a top-level locking clause and no top-level `FROM` (including
+/// scalar subqueries), insert a dummy one-row FROM source before
+/// the first clause keyword (`SELECT 1 FROM (SELECT 1 AS ...) AS
+/// ... FOR UPDATE`). The dummy source contributes no locked table
 /// (lock acquisition resolves real tables only) and cannot be
-/// referenced by the FROM-less projection. Anything not exactly
-/// matching that shape is returned unchanged.
+/// referenced by the FROM-less projection. Set operations are left
+/// unchanged (locking clauses on them are rejected at plan time).
 pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
     #[derive(PartialEq)]
     enum St {
@@ -1791,9 +1791,24 @@ pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
             None
         }
     }
-    // (start, end, lowercase word, paren depth at word start)
+    #[derive(Clone, Copy, PartialEq)]
+    enum TokKind {
+        Word,
+        LParen,
+        RParen,
+        Semi,
+    }
+    struct Tok {
+        start: usize,
+        kind: TokKind,
+        /// Paren nesting *inside* which this token sits (a closing
+        /// paren is recorded at the outer level).
+        depth: i32,
+        /// Lowercase unquoted word (empty for punctuation).
+        word: String,
+    }
     let bytes = sql.as_bytes();
-    let mut words: Vec<(usize, usize, String, i32)> = Vec::new();
+    let mut tokens: Vec<Tok> = Vec::new();
     let mut state = St::Normal;
     let mut depth: i32 = 0;
     let mut i = 0usize;
@@ -1822,10 +1837,30 @@ pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
                         None => i += 1,
                     }
                 } else if b == b'(' {
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::LParen,
+                        depth,
+                        word: String::new(),
+                    });
                     depth += 1;
                     i += 1;
                 } else if b == b')' {
                     depth -= 1;
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::RParen,
+                        depth,
+                        word: String::new(),
+                    });
+                    i += 1;
+                } else if b == b';' {
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::Semi,
+                        depth,
+                        word: String::new(),
+                    });
                     i += 1;
                 } else if b.is_ascii_alphabetic() || b == b'_' {
                     let start = i;
@@ -1833,7 +1868,12 @@ pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
                     {
                         i += 1;
                     }
-                    words.push((start, i, sql[start..i].to_ascii_lowercase(), depth));
+                    tokens.push(Tok {
+                        start,
+                        kind: TokKind::Word,
+                        depth,
+                        word: sql[start..i].to_ascii_lowercase(),
+                    });
                 } else {
                     i += 1;
                 }
@@ -1890,108 +1930,89 @@ pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
             }
         }
     }
-    if words.is_empty() || (words[0].2 != "select" && words[0].2 != "with") {
-        return sql.to_string();
-    }
-    let word = |idx: usize| words.get(idx).map(|w| w.2.as_str());
-    // First top-level FOR UPDATE/SHARE.
-    let mut for_idx = None;
-    for (idx, w) in words.iter().enumerate() {
-        if w.3 == 0
-            && w.2 == "for"
-            && matches!(
-                words.get(idx + 1).map(|n| n.2.as_str()),
-                Some("update" | "share")
-            )
-        {
-            for_idx = Some(idx);
-            break;
-        }
-    }
-    let Some(for_idx) = for_idx else {
-        return sql.to_string();
-    };
-    // FROM-less only: no top-level FROM before the clause.
-    if words[..for_idx].iter().any(|w| w.3 == 0 && w.2 == "from") {
-        return sql.to_string();
-    }
-    // Consume the trailing locking clause(s):
-    // FOR (UPDATE|SHARE) [OF name[.name...]] [NOWAIT | SKIP LOCKED] ...
-    let mut j = for_idx;
-    let end = loop {
-        if word(j) != Some("for") || !matches!(word(j + 1), Some("update") | Some("share")) {
-            return sql.to_string();
-        }
-        j += 2;
-        if word(j) == Some("of") {
-            j += 1;
-            // Table/alias name: one word, then any `.word` parts.
-            if j >= words.len() {
-                return sql.to_string();
-            }
-            let mut prev_end = words[j].1;
-            j += 1;
-            while j < words.len() && sql[prev_end..words[j].0].trim() == "." {
-                prev_end = words[j].1;
-                j += 1;
-            }
-        }
-        if word(j) == Some("nowait") {
-            j += 1;
-        } else if word(j) == Some("skip") && word(j + 1) == Some("locked") {
-            j += 2;
-        }
-        let clause_end = words[j - 1].1;
-        if word(j) == Some("for") {
+    let mut inserts: Vec<usize> = Vec::new();
+    for sel_idx in 0..tokens.len() {
+        if tokens[sel_idx].kind != TokKind::Word || tokens[sel_idx].word != "select" {
             continue;
         }
-        break clause_end;
-    };
-    // Only whitespace/semicolons/comments may follow the clause.
-    {
-        let rest = &sql[end..];
-        let rb = rest.as_bytes();
-        let mut k = 0usize;
-        let mut ok = true;
-        while k < rb.len() {
-            match rb[k] {
-                b'-' if rb.get(k + 1) == Some(&b'-') => {
-                    while k < rb.len() && rb[k] != b'\n' {
-                        k += 1;
+        let base = tokens[sel_idx].depth;
+        // Scope ends at the enclosing `)` or at a top-level `;`.
+        let end = ((sel_idx + 1)..tokens.len())
+            .find(|&j| {
+                tokens[j].depth < base
+                    || (tokens[j].kind == TokKind::Semi && tokens[j].depth == base)
+            })
+            .unwrap_or(tokens.len());
+        let direct: Vec<usize> = (sel_idx..end)
+            .filter(|&k| tokens[k].depth == base)
+            .collect();
+        if direct
+            .iter()
+            .any(|&k| tokens[k].kind == TokKind::Word && tokens[k].word == "from")
+        {
+            continue;
+        }
+        if direct.iter().any(|&k| {
+            tokens[k].kind == TokKind::Word
+                && matches!(tokens[k].word.as_str(), "union" | "intersect" | "except")
+        }) {
+            continue;
+        }
+        let mut has_lock = false;
+        for &k in &direct {
+            if tokens[k].kind == TokKind::Word && tokens[k].word == "for" {
+                if let Some(next) = tokens.get(k + 1) {
+                    if next.kind == TokKind::Word
+                        && next.depth == base
+                        && (next.word == "update" || next.word == "share")
+                    {
+                        has_lock = true;
+                        break;
                     }
-                }
-                b'/' if rb.get(k + 1) == Some(&b'*') => {
-                    k += 2;
-                    let mut d = 1usize;
-                    while k < rb.len() && d > 0 {
-                        if rb[k] == b'/' && rb.get(k + 1) == Some(&b'*') {
-                            d += 1;
-                            k += 2;
-                        } else if rb[k] == b'*' && rb.get(k + 1) == Some(&b'/') {
-                            d -= 1;
-                            k += 2;
-                        } else {
-                            k += 1;
-                        }
-                    }
-                }
-                b' ' | b'\t' | b'\n' | b'\r' | b';' => k += 1,
-                _ => {
-                    ok = false;
-                    break;
                 }
             }
         }
-        if !ok {
-            return sql.to_string();
+        if !has_lock {
+            continue;
+        }
+        const CLAUSE_WORDS: &[&str] = &[
+            "from",
+            "where",
+            "group",
+            "having",
+            "window",
+            "order",
+            "limit",
+            "offset",
+            "fetch",
+            "for",
+            "union",
+            "intersect",
+            "except",
+        ];
+        let Some(first_clause) = direct.iter().copied().find(|&k| {
+            tokens[k].kind == TokKind::Word && CLAUSE_WORDS.contains(&tokens[k].word.as_str())
+        }) else {
+            continue;
+        };
+        let pos = tokens[first_clause].start;
+        if !inserts.contains(&pos) {
+            inserts.push(pos);
         }
     }
-    let for_start = words[for_idx].0;
-    format!(
-        "{} FROM (SELECT 1 AS _esuyo_lock_one) AS _esuyo_lock_src {}",
-        &sql[..for_start],
-        &sql[for_start..]
-    )
+    if inserts.is_empty() {
+        return sql.to_string();
+    }
+    inserts.sort_unstable();
+    let mut out = String::with_capacity(sql.len() + inserts.len() * 64);
+    let mut cursor = 0usize;
+    for pos in inserts {
+        out.push_str(&sql[cursor..pos]);
+        out.push_str(" FROM (SELECT 1 AS _esuyo_lock_one) AS _esuyo_lock_src ");
+        cursor = pos;
+    }
+    out.push_str(&sql[cursor..]);
+    out
 }
 
 /// Rewrite `FROM pg_listening_channels()` table factors to a
@@ -9780,37 +9801,64 @@ mod tests {
             "SELECT 1 FOR UPDATE NOWAIT",
             "select 1 for share skip locked",
             "SELECT 1 FOR UPDATE OF t",
+            "SELECT 1 FOR UPDATE OF \"x\"",
             "SELECT 42 FOR UPDATE; -- trailing comment",
+            "SELECT 1 FOR UPDATE LIMIT 1",
+            "SELECT 1 LIMIT 1 FOR UPDATE",
+            "SELECT (SELECT 1 FOR UPDATE)",
         ] {
             let out = rewrite_fromless_locking_clause(sql);
             assert!(out.contains("_esuyo_lock_src"), "{sql} -> {out}");
         }
+        // LIMIT before the locking clause: the dummy FROM goes before
+        // LIMIT, not before FOR (review round 2).
+        let lim = rewrite_fromless_locking_clause("SELECT 1 LIMIT 1 FOR UPDATE");
+        assert!(
+            lim.contains("_esuyo_lock_src LIMIT 1 FOR UPDATE"),
+            "LIMIT-before-FOR rewrite: {lim}"
+        );
         // Multi-clause: only the first FOR gets the dummy FROM.
         let multi = rewrite_fromless_locking_clause("SELECT 1 FOR UPDATE FOR SHARE");
         assert_eq!(multi.matches("_esuyo_lock_src").count(), 1, "{multi}");
 
         // Unchanged shapes: with FROM, no locking clause, string
-        // literals, FROM in a subquery only counts at depth 0 —
-        // and non-SELECT statements.
+        // literals, and non-SELECT statements.
         for sql in [
             "SELECT * FROM t FOR UPDATE",
             "SELECT 1",
             "SELECT 'for update'",
             "SELECT 'x' FOR UPDATE FROM t",
             "UPDATE t SET x = 1 FOR UPDATE",
-            "SELECT * FROM (SELECT 1 FOR UPDATE) AS s",
         ] {
             assert_eq!(rewrite_fromless_locking_clause(sql), sql, "{sql}");
         }
+        // Nested FROM-less scalar/derived subqueries are rewritten in
+        // place (review round 2: `SELECT (SELECT 1 FOR UPDATE)`).
+        let nested = rewrite_fromless_locking_clause("SELECT * FROM (SELECT 1 FOR UPDATE) AS s");
+        assert_eq!(nested.matches("_esuyo_lock_src").count(), 1, "{nested}");
 
         // End to end: the rewritten FROM-less form executes and
         // the plain FROM form still locks (covered on the wire
         // in tests/notify_lock_wire.rs).
         let e = crate::Engine::in_memory();
-        for sql in ["SELECT 1 FOR UPDATE", "SELECT 1 FOR SHARE NOWAIT"] {
+        for sql in [
+            "SELECT 1 FOR UPDATE",
+            "SELECT 1 FOR SHARE NOWAIT",
+            "SELECT 1 FOR UPDATE LIMIT 1",
+            "SELECT 1 LIMIT 1 FOR UPDATE",
+            "SELECT (SELECT 1 FOR UPDATE)",
+        ] {
             match e.execute(sql).expect("executes") {
                 QueryResult::Rows(rs) => assert_eq!(rs.row_count(), 1, "{sql}"),
                 other => panic!("{sql}: expected rows, got {other:?}"),
+            }
+        }
+        // Unknown `OF` relation is PostgreSQL's 42P01 (review round
+        // 2: was 42804).
+        for sql in ["SELECT 1 FOR UPDATE OF x", "SELECT 1 FOR UPDATE OF \"x\""] {
+            match e.execute(sql) {
+                Err(crate::Error::TableNotFound(name)) => assert_eq!(name, "x", "{sql}"),
+                other => panic!("{sql}: expected TableNotFound(x), got {other:?}"),
             }
         }
     }

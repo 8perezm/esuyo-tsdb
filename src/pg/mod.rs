@@ -969,6 +969,11 @@ struct SessionState {
     /// Shared cancel watcher arming the active COPY IN's token
     /// (current-token registration cleared at CopyDone/CopyFail).
     copy_shared: Option<Arc<CancelShared>>,
+    /// True once the first extended-protocol message of the current
+    /// Sync cycle pumped pending NOTIFYs (review round 2 N4: pending
+    /// notifications precede the cycle's first response, while
+    /// mid-cycle pumps stay suppressed).
+    ext_notify_pumped: bool,
 }
 
 struct DeferredExecutes {
@@ -1600,7 +1605,7 @@ fn split_top_level(sql: &str) -> Vec<String> {
                     }
                 } else if b == b';' {
                     let piece = sql[start..i].trim();
-                    if !piece.is_empty() {
+                    if sql_has_content(piece) {
                         pieces.push(piece.to_string());
                     }
                     i += 1;
@@ -1666,10 +1671,47 @@ fn split_top_level(sql: &str) -> Vec<String> {
         }
     }
     let piece = sql[start..].trim();
-    if !piece.is_empty() {
+    if sql_has_content(piece) {
         pieces.push(piece.to_string());
     }
     pieces
+}
+
+/// True when `sql` has at least one byte outside whitespace and
+/// comments. A comment-only tail (`SELECT 1; -- note`) is not a
+/// statement: PostgreSQL executes just the first statement instead
+/// of failing with "expected exactly one SQL statement".
+fn sql_has_content(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => i += 1,
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 fn dollar_tag_len(bytes: &[u8], start: usize) -> Option<usize> {
@@ -1721,9 +1763,15 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             "42P20"
         }
-        EngineError::TypeError(msg) if msg.starts_with("invalid input syntax for type json") => {
-            // PostgreSQL reports malformed json/jsonb input as 22P02
-            // (invalid_text_representation), not a generic type error.
+        EngineError::TypeError(msg)
+            if msg.starts_with("invalid input syntax for type ")
+                || (msg.starts_with("invalid ") && msg.contains(" literal:")) =>
+        {
+            // PostgreSQL reports malformed literal/parameter input for
+            // any type as 22P02 (invalid_text_representation), not a
+            // generic type mismatch (review round 2: deferred INSERT
+            // decode must match PG's 22P02; engine literal decode
+            // phrases some errors as "invalid long literal: ...").
             "22P02"
         }
         EngineError::TypeError(msg) => {
@@ -4311,6 +4359,19 @@ async fn await_blocking_with_grace<T>(
 /// keeps a pathological schema-churn loop finite.
 const SCHEMA_CHANGED_RETRIES: u32 = 16;
 
+/// Only INSERT statements are safely retried on `SchemaChanged`
+/// inside the server (review fix 2: live INSERT storms during ALTER).
+/// UPDATE/DELETE racing ALTER/DROP/RENAME/TRUNCATE must surface the
+/// documented retryable `40001` to the client instead of silently
+/// re-running against the new handle (review round 2 N2).
+fn schema_changed_retry_allowed(sql: &str) -> bool {
+    let s = strip_leading_comments(sql);
+    let word_end = s
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+        .unwrap_or(s.len());
+    s[..word_end].eq_ignore_ascii_case("insert")
+}
+
 /// Typed failure of one blocking engine run: either the engine's
 /// own error (variant preserved, so callers can distinguish
 /// `SchemaChanged` from a same-SQLSTATE `OutcomeUnknown`) or a
@@ -5226,7 +5287,11 @@ where
         };
         match run {
             Ok(qr) => break Ok(qr),
-            Err(e) if e.is_schema_changed() && attempt < SCHEMA_CHANGED_RETRIES => {
+            Err(e)
+                if e.is_schema_changed()
+                    && schema_changed_retry_allowed(sql)
+                    && attempt < SCHEMA_CHANGED_RETRIES =>
+            {
                 tokio::time::sleep(Duration::from_millis(1u64 << attempt.min(4))).await;
                 continue;
             }
@@ -6482,6 +6547,11 @@ impl CopyHandler for EsuyoCopyHandler {
                 client
                     .send(PgWireBackendMessage::CommandComplete(tag.into()))
                     .await?;
+                // Review round 2 N4: pending notifications are delivered
+                // after CopyDone's CommandComplete and before the
+                // ReadyForQuery pgwire sends for a simple-protocol COPY
+                // (never while COPY IN is still in progress).
+                pump_notifications_for_client(client, &self.inner).await?;
                 Ok(())
             }
         }
@@ -6575,6 +6645,11 @@ impl SimpleQueryHandler for Backend {
             }
             let mut transaction_status = client.transaction_status();
             client.set_state(pgwire::api::PgWireConnectionState::QueryInProgress);
+            // Review round 2 N4: notifications queued before this
+            // simple query precede its first response in PostgreSQL
+            // (A, T, D, C, E/Z); self-NOTIFYs generated by this query
+            // are still delivered after CommandComplete below.
+            pump_notifications_for_client(client, &self.inner).await?;
             let query_string = query.query;
             let is_empty = query_string.chars().all(|c| c == ';' || c.is_whitespace());
             if is_empty {
@@ -6693,6 +6768,7 @@ impl SimpleQueryHandler for Backend {
             g.deferred_execute_seq = 0;
             g.deferred_no_data.clear();
             g.deferred_parse_complete_after.clear();
+            g.ext_notify_pumped = false;
         }
         let pieces = split_top_level(query);
         // COPY FROM STDIN in a multi-statement simple query cannot be
@@ -7157,6 +7233,8 @@ where
             if client.transaction_status() == TransactionStatus::Transaction {
                 client.set_transaction_status(TransactionStatus::Error);
             }
+            let sid = lock_session(&session).seq_session_id;
+            inner.engine.explicit_tx_mark_aborted(sid);
             Ok((true, 0))
         }
     }
@@ -7263,6 +7341,7 @@ impl ExtendedQueryHandler for Backend {
         if lock_session(&session).skip_until_sync {
             return Ok(());
         }
+        pump_notifications_at_ext_start(client, &self.inner, &session).await?;
         let defer_pc = {
             let g = lock_session(&session);
             g.deferred.is_some() && client.transaction_status() != TransactionStatus::Error
@@ -7274,6 +7353,7 @@ impl ExtendedQueryHandler for Backend {
             flush_deferred(&self.inner, client).await?;
             if let Err(e) = store_parsed_statement(client, &message, self.query_parser()).await {
                 lock_session(&session).skip_until_sync = true;
+                mark_extended_error(client, &self.inner);
                 return Err(e);
             }
             client
@@ -7293,9 +7373,7 @@ impl ExtendedQueryHandler for Backend {
                 g.deferred_no_data.clear();
                 g.deferred_parse_complete_after.clear();
             }
-            if client.transaction_status() == TransactionStatus::Transaction {
-                client.set_transaction_status(TransactionStatus::Error);
-            }
+            mark_extended_error(client, &self.inner);
             return Err(match flush_result {
                 Err(flush_err) => flush_err,
                 Ok(_) => e,
@@ -7344,13 +7422,24 @@ impl ExtendedQueryHandler for Backend {
         let session = session_state(client, &self.inner.engine);
         let skip = lock_session(&session).skip_until_sync;
         let tx_error = client.transaction_status() == TransactionStatus::Error;
+        if !skip {
+            pump_notifications_at_ext_start(client, &self.inner, &session).await?;
+        }
 
         let mut suppress = false;
         let mut suppress_sql = String::new();
         let mut suppress_hints: Vec<Option<u32>> = Vec::new();
         match client.portal_store().get_statement(statement_name) {
             Some(Entry::Value(statement)) => {
-                let portal = Portal::try_new(&message, statement)?;
+                let portal = match Portal::try_new(&message, statement) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if !skip {
+                            mark_extended_error(client, &self.inner);
+                        }
+                        return Err(e);
+                    }
+                };
                 suppress = is_unnamed_portal(message.portal_name.as_deref())
                     && !skip
                     && !tx_error
@@ -7373,6 +7462,9 @@ impl ExtendedQueryHandler for Backend {
             }
             Some(Entry::Empty) => {
                 if !message.parameters.is_empty() {
+                    if !skip {
+                        mark_extended_error(client, &self.inner);
+                    }
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         SEVERITY_ERROR.to_owned(),
                         "08P01".to_owned(),
@@ -7385,7 +7477,12 @@ impl ExtendedQueryHandler for Backend {
                 }
                 client.portal_store().put_empty_portal(portal_name);
             }
-            None => return Err(PgWireError::StatementNotFound(statement_name.to_owned())),
+            None => {
+                if !skip {
+                    mark_extended_error(client, &self.inner);
+                }
+                return Err(PgWireError::StatementNotFound(statement_name.to_owned()));
+            }
         }
 
         if suppress {
@@ -7437,6 +7534,7 @@ impl ExtendedQueryHandler for Backend {
         if lock_session(&session).skip_until_sync {
             return Ok(());
         }
+        pump_notifications_at_ext_start(client, &self.inner, &session).await?;
         let portal_name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
         let portal = if is_unnamed_portal(message.name.as_deref()) {
             match client.portal_store().get_portal(portal_name) {
@@ -7476,9 +7574,7 @@ impl ExtendedQueryHandler for Backend {
                             g.deferred_no_data.clear();
                             g.deferred_parse_complete_after.clear();
                         }
-                        if client.transaction_status() == TransactionStatus::Transaction {
-                            client.set_transaction_status(TransactionStatus::Error);
-                        }
+                        mark_extended_error(client, &self.inner);
                         return Ok(());
                     }
                     Ok((values, hints)) => {
@@ -7590,6 +7686,10 @@ impl ExtendedQueryHandler for Backend {
                 return Ok(());
             }
         }
+        {
+            let session = session_state(client, &self.inner.engine);
+            pump_notifications_at_ext_start(client, &self.inner, &session).await?;
+        }
         // Deferred Describe(portal) (Phase 7d, Bug #16): the
         // canonical pipelined shape is Bind -> Describe -> Execute
         // per row against the unnamed portal. When this bind was
@@ -7665,6 +7765,7 @@ impl ExtendedQueryHandler for Backend {
             g.deferred_execute_seq = 0;
             g.deferred_no_data.clear();
             g.deferred_parse_complete_after.clear();
+            g.ext_notify_pumped = false;
         }
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
         // Review N4: notifications queued during this extended
@@ -7697,7 +7798,10 @@ impl ExtendedQueryHandler for Backend {
         let session = session_state(client, &self.inner.engine);
         let params = match decode_params_in_session_zone(portal, &session) {
             Ok(p) => Some(p),
-            Err(info) => return Ok(Response::Error(Box::new(info))),
+            Err(info) => {
+                mark_extended_error(client, &self.inner);
+                return Ok(Response::Error(Box::new(info)));
+            }
         };
         clear_aborted_for_rollback_to(client, &parsed.sql);
         let resp = handle_sql(
@@ -8022,6 +8126,51 @@ where
     Ok(())
 }
 
+/// Pump pending notifications once at the start of an extended-protocol
+/// cycle, before its first response (review round 2 N4: queued `A`
+/// precedes `ParseComplete`/`ErrorResponse`). Later messages in the
+/// same Sync cycle do not pump here.
+async fn pump_notifications_at_ext_start<C>(
+    client: &mut C,
+    inner: &Arc<ServerInner>,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let first = {
+        let mut g = lock_session(session);
+        if g.ext_notify_pumped {
+            false
+        } else {
+            g.ext_notify_pumped = true;
+            true
+        }
+    };
+    if first {
+        pump_notifications_for_client(client, inner).await?;
+    }
+    Ok(())
+}
+
+/// Set PostgreSQL's aborted-transaction status and release the failed
+/// statement's locks/notifications immediately on an extended-protocol
+/// error path (review round 2 N1). Handlers that return `PgWireError`
+/// directly bypass `handle_sql`'s cleanup, so every such path calls this.
+fn mark_extended_error<C>(client: &mut C, inner: &Arc<ServerInner>)
+where
+    C: ClientInfo,
+{
+    let session = session_state(client, &inner.engine);
+    let sid = lock_session(&session).seq_session_id;
+    if client.transaction_status() == TransactionStatus::Transaction {
+        client.set_transaction_status(TransactionStatus::Error);
+    }
+    inner.engine.explicit_tx_mark_aborted(sid);
+}
+
 /// Send every pending `LISTEN` notification for this connection's
 /// session as `NotificationResponse` (`'A'`) messages. Called only
 /// at points where no other backend output is outstanding: after
@@ -8238,8 +8387,12 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
                 break;
             }
         }
-        notify_pump_ok = at_sync_point;
-        if at_sync_point && !pump_pending_notifications(&mut socket, &inner).await {
+        notify_pump_ok = at_sync_point
+            && !matches!(
+                socket.codec().client_info.state,
+                pgwire::api::PgWireConnectionState::CopyInProgress(_)
+            );
+        if notify_pump_ok && !pump_pending_notifications(&mut socket, &inner).await {
             break;
         }
         if is_cancel {
@@ -8503,6 +8656,16 @@ mod tests {
         assert_eq!(parts.len(), 1);
         assert!(split_top_level(" ; ; ").is_empty());
         assert!(split_top_level("").is_empty());
+        // Comment-only pieces are not statements (`SELECT 1; -- note`).
+        assert_eq!(
+            split_top_level("SELECT 1; -- trailing comment"),
+            vec!["SELECT 1".to_string()]
+        );
+        assert_eq!(
+            split_top_level("SELECT 1 /* done */; /* tail */"),
+            vec!["SELECT 1 /* done */".to_string()]
+        );
+        assert!(split_top_level("-- only a comment").is_empty());
     }
 
     #[test]

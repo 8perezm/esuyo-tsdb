@@ -589,9 +589,9 @@ impl crate::Engine {
                     if sources.iter().any(|(q, u)| q == name || u == name) {
                         Ok(matched)
                     } else {
-                        Err(Error::TypeError(format!(
-                            "relation {name:?} does not exist"
-                        )))
+                        // PostgreSQL: 42P01 "relation ... does not exist"
+                        // (review round 2: was 42804).
+                        Err(Error::TableNotFound(name.clone()))
                     }
                 }
             }

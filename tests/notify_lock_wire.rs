@@ -1726,3 +1726,328 @@ async fn listen_on_replica_local_only_and_gateway_to_leader() {
     cluster.leader.stop_pg().await;
     cluster.replica.stop_pg().await;
 }
+
+// ---------------------------------------------------------------------------
+// Review round 2 regressions (N1, N2, N4, N5, N6)
+// ---------------------------------------------------------------------------
+
+fn bind_frame_params(portal: &str, stmt: &str, params: &[Option<&str>]) -> Vec<u8> {
+    let mut body = cstr(portal);
+    body.extend_from_slice(&cstr(stmt));
+    body.extend_from_slice(&0i16.to_be_bytes()); // all text formats
+    body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+    for p in params {
+        match p {
+            Some(v) => {
+                body.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                body.extend_from_slice(v.as_bytes());
+            }
+            None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+        }
+    }
+    body.extend_from_slice(&0i16.to_be_bytes()); // all text results
+    frame(b'B', &body)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extended_errors_abort_block_and_release_locks() {
+    // N1 round 2: an extended-protocol Parse error and a deferred
+    // INSERT parameter decode error inside an explicit block must
+    // both abort it (ready status E), use 22P02 for the decode error
+    // like PG18, and release the earlier FOR UPDATE lock immediately.
+    let (addr, handle) = start_server(seeded_engine()).await;
+    let mut setup = raw_connect(addr).await;
+    let msgs = raw_simple(&mut setup, "CREATE TABLE ins (id LONG, v DOUBLE)").await;
+    assert!(error_code(&msgs).is_none(), "create ins: {msgs:?}");
+
+    let mut locker = raw_connect(addr).await;
+    let mut other = raw_connect(addr).await;
+
+    // Extended Parse syntax error.
+    raw_simple(&mut locker, "BEGIN").await;
+    let msgs = raw_simple(&mut locker, "SELECT * FROM t FOR UPDATE").await;
+    assert!(error_code(&msgs).is_none(), "lock: {msgs:?}");
+    let mut wire = parse_frame("", "SELECT * FROM");
+    wire.extend(frame(b'S', &[]));
+    locker.write_all(&wire).await.expect("write parse error");
+    let msgs = read_until_ready(&mut locker).await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("42601"),
+        "Parse syntax error: {msgs:?}"
+    );
+    assert_eq!(ready_status(&msgs), b'E', "aborted status: {msgs:?}");
+    let msgs = raw_simple(&mut other, "SELECT * FROM t FOR UPDATE NOWAIT").await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "locks must be released at extended Parse error: {msgs:?}"
+    );
+    raw_simple(&mut locker, "ROLLBACK").await;
+
+    // Deferred fast-INSERT parameter decode error: 22P02, lock released.
+    raw_simple(&mut locker, "BEGIN").await;
+    let msgs = raw_simple(&mut locker, "SELECT * FROM t FOR UPDATE").await;
+    assert!(error_code(&msgs).is_none(), "lock: {msgs:?}");
+    let mut wire = parse_frame("", "INSERT INTO ins (id, v) VALUES ($1, $2)");
+    wire.extend(bind_frame_params("", "", &[Some("abc"), Some("1.5")]));
+    wire.extend(execute_frame("", 0));
+    wire.extend(frame(b'S', &[]));
+    locker.write_all(&wire).await.expect("write decode error");
+    let msgs = read_until_ready(&mut locker).await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("22P02"),
+        "deferred decode error code: {msgs:?}"
+    );
+    assert_eq!(ready_status(&msgs), b'E', "aborted status: {msgs:?}");
+    let msgs = raw_simple(&mut other, "SELECT * FROM t FOR UPDATE NOWAIT").await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "locks must be released at deferred decode error: {msgs:?}"
+    );
+    raw_simple(&mut locker, "ROLLBACK").await;
+
+    drop(locker);
+    drop(other);
+    drop(setup);
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_writes_fail_commit_after_replacing_ddl() {
+    // N2 round 2: DROP+CREATE, CREATE OR REPLACE and TRUNCATE race
+    // explicit-block writes; COMMIT must return retryable 40001
+    // instead of reporting success after silently losing the write.
+    let (addr, handle) = start_server(engine_with_tables(&["t1", "t2", "t3"])).await;
+
+    let mut b = raw_connect(addr).await;
+
+    // 1. immediate UPDATE + DROP + CREATE same name.
+    let mut a = raw_connect(addr).await;
+    raw_simple(&mut a, "BEGIN").await;
+    let msgs = raw_simple(&mut a, "UPDATE t1 SET v = 99 WHERE id = 1").await;
+    assert!(error_code(&msgs).is_none(), "UPDATE t1: {msgs:?}");
+    for sql in [
+        "DROP TABLE t1",
+        "CREATE TABLE t1 (ts TIMESTAMP, id LONG, v DOUBLE)",
+        "INSERT INTO t1 VALUES ('2026-12-12 10:00:00', 2, 200)",
+    ] {
+        let msgs = raw_simple(&mut b, sql).await;
+        assert!(error_code(&msgs).is_none(), "{sql}: {msgs:?}");
+    }
+    let msgs = raw_simple(&mut a, "COMMIT").await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("40001"),
+        "UPDATE + DROP/CREATE commit: {msgs:?}"
+    );
+
+    // 2. immediate DELETE + TRUNCATE.
+    let mut a = raw_connect(addr).await;
+    raw_simple(&mut a, "BEGIN").await;
+    let msgs = raw_simple(&mut a, "DELETE FROM t2 WHERE id = 1").await;
+    assert!(error_code(&msgs).is_none(), "DELETE t2: {msgs:?}");
+    let msgs = raw_simple(&mut b, "TRUNCATE TABLE t2").await;
+    assert!(error_code(&msgs).is_none(), "TRUNCATE t2: {msgs:?}");
+    let msgs = raw_simple(&mut a, "COMMIT").await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("40001"),
+        "DELETE + TRUNCATE commit: {msgs:?}"
+    );
+
+    // 3. staged INSERT + CREATE OR REPLACE.
+    let mut a = raw_connect(addr).await;
+    raw_simple(&mut a, "BEGIN").await;
+    let msgs = raw_simple(
+        &mut a,
+        "INSERT INTO t3 VALUES ('2026-12-12 10:00:00', 2, 200)",
+    )
+    .await;
+    assert!(error_code(&msgs).is_none(), "INSERT t3: {msgs:?}");
+    let msgs = raw_simple(
+        &mut b,
+        "CREATE OR REPLACE TABLE t3 (ts TIMESTAMP, id LONG, v DOUBLE)",
+    )
+    .await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "CREATE OR REPLACE t3: {msgs:?}"
+    );
+    let msgs = raw_simple(&mut a, "COMMIT").await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("40001"),
+        "staged INSERT + CREATE OR REPLACE commit: {msgs:?}"
+    );
+
+    drop(a);
+    drop(b);
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ddl_locks_cover_create_or_replace_seal_compress() {
+    // N6 round 2: CREATE OR REPLACE TABLE, SEAL TABLE and
+    // COMPRESS TABLE all take ACCESS EXCLUSIVE and wait behind an
+    // explicit FOR UPDATE lock.
+    let engine = Engine::in_memory();
+    for sql in [
+        "CREATE TABLE cr (ts TIMESTAMP, id LONG, v DOUBLE)",
+        "INSERT INTO cr VALUES ('2026-12-11 10:00:00', 1, 1.5)",
+        "CREATE TABLE sc (ts TIMESTAMP, sym SYMBOL, v DOUBLE) CLUSTER BY (sym)",
+        "INSERT INTO sc VALUES ('2026-12-10 10:00:00', 'A', 1.0)",
+    ] {
+        engine
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("seed {sql}: {e}"));
+    }
+    let (addr, handle) = start_server(Arc::new(engine)).await;
+
+    async fn blocked_then_release(
+        addr: SocketAddr,
+        table: &str,
+        ddl: &'static str,
+        expect_ok: bool,
+    ) {
+        let mut locker = raw_connect(addr).await;
+        raw_simple(&mut locker, "BEGIN").await;
+        let msgs = raw_simple(&mut locker, &format!("SELECT * FROM {table} FOR UPDATE")).await;
+        assert!(error_code(&msgs).is_none(), "lock {table}: {msgs:?}");
+        let pending = spawn_query(raw_connect(addr).await, ddl);
+        assert_still_blocked(&pending, ddl).await;
+        raw_simple(&mut locker, "COMMIT").await;
+        let (_stream, msgs) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap_or_else(|_| panic!("{ddl} must complete after holder commits"))
+            .expect("ddl task");
+        if expect_ok {
+            assert!(error_code(&msgs).is_none(), "{ddl}: {msgs:?}");
+        }
+        drop(locker);
+    }
+
+    blocked_then_release(
+        addr,
+        "cr",
+        "CREATE OR REPLACE TABLE cr (ts TIMESTAMP, id LONG, v DOUBLE)",
+        true,
+    )
+    .await;
+    blocked_then_release(addr, "sc", "SEAL TABLE sc FOR DATE '2026-12-10'", true).await;
+    // COMPRESS TABLE requires a disk-backed table, so its in-memory
+    // execution errors after the lock; the lock wait is what we test.
+    blocked_then_release(addr, "sc", "COMPRESS TABLE sc FOR DATE '2026-12-10'", false).await;
+
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fromless_shape_fixes_and_trailing_comment() {
+    // N5 round 2: LIMIT placement, quoted OF relation (42P01),
+    // scalar subquery locking, and comment-only trailing pieces.
+    let (addr, handle) = start_server(seeded_engine()).await;
+    let mut conn = raw_connect(addr).await;
+    for sql in [
+        "SELECT 1 FOR UPDATE LIMIT 1",
+        "SELECT 1 LIMIT 1 FOR UPDATE",
+        "SELECT (SELECT 1 FOR UPDATE)",
+        "SELECT 1; -- trailing comment",
+    ] {
+        let msgs = raw_simple(&mut conn, sql).await;
+        assert!(error_code(&msgs).is_none(), "{sql}: {msgs:?}");
+        assert_eq!(data_rows(&msgs).len(), 1, "{sql} rows: {msgs:?}");
+    }
+    for sql in ["SELECT 1 FOR UPDATE OF x", "SELECT 1 FOR UPDATE OF \"x\""] {
+        let msgs = raw_simple(&mut conn, sql).await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("42P01"),
+            "{sql}: {msgs:?}"
+        );
+    }
+    drop(conn);
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_from_stdin_defers_pending_notification_until_done() {
+    // N4 round 2: a queued notification must not be pumped while
+    // COPY FROM STDIN is still in progress; it is delivered after
+    // CopyDone's CommandComplete (C, A, Z).
+    let (addr, handle) = start_server(seeded_engine()).await;
+    let mut listener = raw_connect(addr).await;
+    raw_simple(&mut listener, "LISTEN c").await;
+    let mut sender = raw_connect(addr).await;
+
+    listener
+        .write_all(&frame(b'Q', &cstr("COPY t FROM STDIN")))
+        .await
+        .expect("write COPY");
+    let m0 = read_until_any(&mut listener, b"GE", "CopyInResponse").await;
+    assert_eq!(m0.last().map(|m| m.0), Some(b'G'), "COPY start: {m0:?}");
+
+    let msgs = raw_simple(&mut sender, "NOTIFY c, 'duringcopy'").await;
+    assert!(error_code(&msgs).is_none(), "NOTIFY: {msgs:?}");
+    let mid = read_msg_timeout(&mut listener, Duration::from_millis(250)).await;
+    assert!(
+        mid.is_none(),
+        "notification must not be pushed mid-CopyIn: {mid:?}"
+    );
+
+    listener
+        .write_all(&frame(b'd', b"2026-12-12 10:00:00\tAAPL\t10.0\t1\n"))
+        .await
+        .expect("write CopyData");
+    listener
+        .write_all(&frame(b'c', &[]))
+        .await
+        .expect("write CopyDone");
+    let msgs = read_until_ready(&mut listener).await;
+    assert!(error_code(&msgs).is_none(), "COPY done: {msgs:?}");
+    let kinds = msg_kinds(&msgs);
+    let pos = |k: u8| kinds.iter().position(|x| *x == k);
+    assert!(
+        pos(b'C').is_some() && pos(b'A').is_some() && pos(b'Z').is_some(),
+        "C/A/Z all present: {kinds:?} {msgs:?}"
+    );
+    assert!(
+        pos(b'C').unwrap() < pos(b'A').unwrap() && pos(b'A').unwrap() < pos(b'Z').unwrap(),
+        "order must be C, A, Z after CopyDone: {kinds:?}"
+    );
+    let body = msgs[pos(b'A').unwrap()].1.clone();
+    assert_eq!(parse_notification(&body).2, "duringcopy");
+
+    drop(listener);
+    drop(sender);
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_notification_precedes_extended_parse_error() {
+    // N4 round 2: a queued notification precedes the cycle's first
+    // response (A before E/Z on an extended Parse error).
+    let (addr, handle) = start_server(seeded_engine()).await;
+    let mut listener = raw_connect(addr).await;
+    raw_simple(&mut listener, "LISTEN wc").await;
+    let mut sender = raw_connect(addr).await;
+    let msgs = raw_simple(&mut sender, "NOTIFY wc, 'p1'").await;
+    assert!(error_code(&msgs).is_none(), "NOTIFY: {msgs:?}");
+    let mut wire = parse_frame("", "SELECT * FROM");
+    wire.extend(frame(b'S', &[]));
+    listener.write_all(&wire).await.expect("write extended");
+    let msgs = read_until_ready(&mut listener).await;
+    let kinds = msg_kinds(&msgs);
+    assert_eq!(error_code(&msgs).as_deref(), Some("42601"), "{msgs:?}");
+    let pos_a = kinds.iter().position(|x| *x == b'A');
+    let pos_e = kinds.iter().position(|x| *x == b'E').expect("E");
+    assert!(
+        pos_a.is_some_and(|p| p < pos_e),
+        "A must precede E: {kinds:?} {msgs:?}"
+    );
+    assert_eq!(parse_notification(&msgs[pos_a.unwrap()].1).2, "p1");
+    raw_simple(&mut listener, "ROLLBACK").await;
+    drop(listener);
+    drop(sender);
+    handle.shutdown().await;
+}

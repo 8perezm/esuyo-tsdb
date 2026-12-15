@@ -36,6 +36,7 @@ use super::proto::{
 };
 use super::{CancelRegistry, CancelTarget, ClusterState, GatewayConfig, NodeInfo, PidAllocator};
 use crate::pg::AuthMode;
+use crate::repl::state::Role;
 
 /// Overall deadline for the pre-authentication phase (startup packet,
 /// negotiation requests, and the password/SCRAM exchange). A peer that
@@ -150,6 +151,57 @@ fn batch_listen_cmd(msgs: &[FrontendMsg]) -> Option<ListenCmd> {
         }
     }
     found
+}
+
+/// Whether one SQL statement is an UNLISTEN (of any channel or `*`).
+fn is_unlisten_sql(sql: &str) -> bool {
+    let s = strip_leading_comments(sql);
+    let word_end = s
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+        .unwrap_or(s.len());
+    s[..word_end].eq_ignore_ascii_case("UNLISTEN")
+}
+
+/// Whether a batch contains any UNLISTEN statement (simple Query
+/// pieces or extended Parse queries). Used to recover a session whose
+/// LISTEN pin was lost: every statement errors with `08006` until the
+/// client acknowledges the lost subscription with `UNLISTEN`.
+fn batch_has_unlisten(msgs: &[FrontendMsg]) -> bool {
+    for msg in msgs {
+        match msg.tag {
+            b'Q' => {
+                if let Some(text) = parse_query(&msg.payload) {
+                    if split_statements(&text).iter().any(|p| is_unlisten_sql(p)) {
+                        return true;
+                    }
+                }
+            }
+            b'P' => {
+                if let Some((_, query)) = parse_parse(&msg.payload) {
+                    if is_unlisten_sql(&query) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A LISTEN pin is only deliverable while its backend node is a
+/// healthy leader/standalone node: notifications are node-local to
+/// the backend session that registered the LISTEN, so a demoted or
+/// dead node can no longer deliver the leader's notifications.
+fn listen_role_healthy(healthy: bool, role: Option<Role>) -> bool {
+    healthy && matches!(role, Some(Role::Leader) | Some(Role::Standalone))
+}
+
+fn listen_pin_is_stale(infos: &[NodeInfo], pin: usize) -> bool {
+    match infos.iter().find(|i| i.idx == pin) {
+        Some(info) => !listen_role_healthy(info.healthy, info.role),
+        None => true,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -327,6 +379,11 @@ struct Session {
     /// not survive a leader failover onto a different node: the
     /// registration lived on the old leader's backend session.
     listen_pin: Option<usize>,
+    /// The pinned LISTEN backend was lost (leader failover / demotion
+    /// / transport failure). Every statement fails with `08006` until
+    /// the client issues `UNLISTEN`, which acknowledges the lost
+    /// subscription and clears the error state (review round 2).
+    listen_lost: bool,
     consistency: Consistency,
     last_write_seq: u64,
     /// Raw SQL of session SETs to replay onto backend connections.
@@ -969,6 +1026,7 @@ pub async fn handle_connection(
         tx_status: b'I',
         tx_pin: None,
         listen_pin: None,
+        listen_lost: false,
         consistency,
         last_write_seq: 0,
         session_sets: Vec::new(),
@@ -2359,6 +2417,29 @@ impl Session {
         let plan = self.plan_batch(msgs);
         let sync_only = batch_sync_only(msgs);
         let sync_terminated = batch_sync_terminated(msgs);
+        let unlisten_batch = batch_has_unlisten(msgs);
+        // A lost LISTEN subscription makes the connection unusable
+        // until the client acknowledges it with UNLISTEN (review
+        // round 2): every other statement fails with 08006 instead of
+        // silently running with the listener gone.
+        if self.listen_lost {
+            if unlisten_batch {
+                self.listen_lost = false;
+                self.listen_pin = None;
+            } else {
+                self.log("LISTEN pin lost; refusing batch until UNLISTEN");
+                let _ = self
+                    .respond_error(
+                        write,
+                        "08006",
+                        "ERROR",
+                        "LISTEN subscription lost (pinned backend failed or \
+                         lost leadership); issue UNLISTEN to recover",
+                    )
+                    .await;
+                return;
+            }
+        }
 
         // --- gateway-virtual batches ---
         if plan.virtual_batch {
@@ -2401,6 +2482,38 @@ impl Session {
 
         let infos = self.cluster.snapshot().await;
         let leader = self.leader(&infos);
+        // Review round 2 HIGH: invalidate a LISTEN pin whose node is
+        // no longer a healthy leader/standalone node (e.g. an old
+        // leader resumed as a Raft follower). Its backend session's
+        // LISTEN registration can no longer receive the new leader's
+        // notifications, so surface the loss instead of silently
+        // pinning reads to the demoted node forever.
+        if let Some(pin) = self.listen_pin {
+            if listen_pin_is_stale(&infos, pin) {
+                self.listen_pin = None;
+                if unlisten_batch {
+                    self.listen_lost = false;
+                } else {
+                    self.listen_lost = true;
+                    self.log(&format!(
+                        "LISTEN pin on node {pin} stale (role={:?} leader={:?}); \
+                         returning 08006 until UNLISTEN",
+                        infos.get(pin).and_then(|i| i.role.map(|r| r.as_str())),
+                        leader
+                    ));
+                    let _ = self
+                        .respond_error(
+                            write,
+                            "08006",
+                            "ERROR",
+                            "LISTEN subscription lost: pinned backend is no \
+                             longer a healthy leader; issue UNLISTEN to recover",
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
         let consistency = self.effective_consistency(&plan);
         let pinned = self
             .tx_pin
@@ -2469,8 +2582,14 @@ impl Session {
                     // LISTEN pins this session to the backend that
                     // registered it; UNLISTEN * releases the pin.
                     match plan.listen_cmd {
-                        Some(ListenCmd::Listen) => self.listen_pin = Some(node),
-                        Some(ListenCmd::UnlistenAll) => self.listen_pin = None,
+                        Some(ListenCmd::Listen) => {
+                            self.listen_pin = Some(node);
+                            self.listen_lost = false;
+                        }
+                        Some(ListenCmd::UnlistenAll) => {
+                            self.listen_pin = None;
+                            self.listen_lost = false;
+                        }
                         None => {}
                     }
                     // Track extended-protocol error-skip state for
@@ -2533,11 +2652,14 @@ impl Session {
                     }
                     // A listen pin to a node that is no longer the
                     // leader is dead (its backend session holds the
-                    // registration): drop it so later batches can
-                    // re-route. Inside a transaction the tx pin
-                    // dominates and is left alone.
-                    if self.tx_pin.is_none() && self.listen_pin == Some(node) {
+                    // registration): drop it and mark the
+                    // subscription lost so later batches error with
+                    // 08006 until the client issues UNLISTEN. Inside
+                    // a transaction the tx pin still dominates the
+                    // route decision.
+                    if self.listen_pin == Some(node) {
                         self.listen_pin = None;
+                        self.listen_lost = true;
                     }
                     let _ = self
                         .respond_error(write, "57P03", "ERROR", "no leader available")
@@ -2575,6 +2697,7 @@ impl Session {
                     }
                     if self.listen_pin == Some(node) {
                         self.listen_pin = None;
+                        self.listen_lost = true;
                     }
                     if self.tx_status == b'T' {
                         self.tx_status = b'E';
@@ -2836,6 +2959,81 @@ mod tests {
         assert_eq!(batch_listen_cmd(&[q("NOTIFY trades, 'x'")]), None);
         assert_eq!(batch_listen_cmd(&[q("SELECT listen FROM t")]), None);
         assert_eq!(batch_listen_cmd(&[]), None);
+    }
+
+    #[test]
+    fn lost_listen_detection_and_recovery_gate() {
+        let q = |sql: &str| {
+            let mut payload = sql.as_bytes().to_vec();
+            payload.push(0);
+            FrontendMsg {
+                tag: b'Q',
+                payload,
+                raw: vec![],
+            }
+        };
+        let p = |sql: &str| {
+            let mut payload = vec![0u8];
+            payload.extend_from_slice(sql.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&0i16.to_be_bytes());
+            FrontendMsg {
+                tag: b'P',
+                payload,
+                raw: vec![],
+            }
+        };
+        // Any UNLISTEN (channel or `*`) acknowledges a lost pin.
+        for sql in ["UNLISTEN *", "  -- note\nUNLISTEN trades"] {
+            assert!(is_unlisten_sql(sql), "{sql}");
+            assert!(batch_has_unlisten(&[q(sql)]), "{sql}");
+        }
+        assert!(batch_has_unlisten(&[q("SELECT 1; UNLISTEN trades")]));
+        assert!(batch_has_unlisten(&[p("UNLISTEN ch")]));
+        // Quoted literal / other commands do not recover.
+        assert!(!is_unlisten_sql("SELECT 'UNLISTEN *'"));
+        assert!(!batch_has_unlisten(&[q("LISTEN ch")]));
+        assert!(!batch_has_unlisten(&[q("NOTIFY ch, 'x'")]));
+        assert!(!batch_has_unlisten(&[q("SELECT 1")]));
+        assert!(!batch_has_unlisten(&[]));
+
+        // A LISTEN pin is deliverable only on a healthy leader or
+        // standalone node (review round 2: stale pins are
+        // invalidated on snapshot, including a resumed demoted
+        // former leader).
+        assert!(listen_role_healthy(true, Some(Role::Leader)));
+        assert!(listen_role_healthy(true, Some(Role::Standalone)));
+        assert!(!listen_role_healthy(true, Some(Role::Replica)));
+        assert!(!listen_role_healthy(true, Some(Role::Fenced)));
+        assert!(!listen_role_healthy(true, None));
+        assert!(!listen_role_healthy(false, Some(Role::Leader)));
+
+        let node = |idx: usize, role: Option<Role>, healthy: bool| NodeInfo {
+            idx,
+            spec: crate::gateway::NodeSpec::parse("127.0.0.1:1@127.0.0.1:2").expect("spec"),
+            role,
+            term: 1,
+            healthy,
+            applied_seq: 0,
+            last_seq: 0,
+            lag_records: 0,
+            lag_ms: 0,
+            reads: 0,
+            writes: 0,
+            in_flight: 0,
+        };
+        let infos = vec![
+            node(0, Some(Role::Replica), true),
+            node(1, Some(Role::Leader), true),
+            node(2, Some(Role::Leader), false),
+            node(3, Some(Role::Standalone), true),
+        ];
+        // Demoted former leader and unhealthy/missing pins are stale.
+        assert!(listen_pin_is_stale(&infos, 0));
+        assert!(!listen_pin_is_stale(&infos, 1));
+        assert!(listen_pin_is_stale(&infos, 2));
+        assert!(!listen_pin_is_stale(&infos, 3));
+        assert!(listen_pin_is_stale(&infos, 99));
     }
 
     #[test]

@@ -897,6 +897,25 @@ pub fn execute_plan<'a>(
     };
     let writer_sid = super::sequences::current_session_id();
     let writer_in_tx = writer_sid != 0 && engine.explicit_tx_is_active(writer_sid);
+    // Review round 2 N2: capture the writer's target handle identity
+    // and layout generation before execution. A racing ALTER/DROP/
+    // RENAME/TRUNCATE invalidates it; the statement fails with
+    // retryable SchemaChanged (40001) instead of returning a
+    // downstream schema/lookup error or "ok", and an explicit block
+    // records the touch so COMMIT re-validates it.
+    let touch_table: Option<&str> = writer_table.or(match plan {
+        LogicalPlan::Insert(ins) => Some(ins.table.as_str()),
+        _ => None,
+    });
+    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || writer_table.is_some() {
+        touch_table.and_then(|t| engine.lookup_table(t).ok())
+    } else {
+        None
+    };
+    let touched_layout_generation = touched_handle
+        .as_ref()
+        .map(|h| h.layout_generation())
+        .unwrap_or(0);
     let mut writer_new = false;
     if let Some(table) = writer_table {
         if let super::locks::AcquireOutcome::Granted { preexisting } = engine.acquire_current_lock(
@@ -1245,6 +1264,43 @@ pub fn execute_plan<'a>(
             "SELECT is dispatched by the engine entry point".into(),
         )),
     };
+    // Review round 2 N2: if DDL raced this writer statement, surface
+    // a retryable 40001 in every case — before the fix a DROP/RENAME
+    // produced 42P01, DROP COLUMN 42804, and ALTER/SEAL could return
+    // success after retrying internally. Cancellation keeps its own
+    // SQLSTATE so statement timeout still reports 57014.
+    let handle_invalidated = match (touch_table, &touched_handle) {
+        (Some(table), Some(handle)) => {
+            handle.is_retired()
+                || handle.layout_generation() != touched_layout_generation
+                || !engine
+                    .lookup_table(table)
+                    .is_ok_and(|cur| Arc::ptr_eq(&cur, handle))
+        }
+        _ => false,
+    };
+    let result = if handle_invalidated && !matches!(result, Err(Error::Cancelled(_))) {
+        match result {
+            Err(Error::SchemaChanged(msg)) => Err(Error::SchemaChanged(msg)),
+            _ => Err(Error::SchemaChanged(format!(
+                "table {:?} changed during the statement (ALTER/DROP/RENAME/TRUNCATE \
+                 raced it); retry the statement",
+                touch_table.unwrap_or("?")
+            ))),
+        }
+    } else {
+        result
+    };
+    if writer_in_tx && result.is_ok() {
+        if let (Some(table), Some(handle)) = (touch_table, &touched_handle) {
+            engine.explicit_tx_record_touched(
+                writer_sid,
+                table,
+                Arc::clone(handle),
+                touched_layout_generation,
+            );
+        }
+    }
     if writer_new && !writer_in_tx {
         if let Some(table) = writer_table {
             engine
@@ -1298,6 +1354,23 @@ fn ddl_lock_tables(engine: &crate::Engine, plan: &LogicalPlan) -> Vec<String> {
             for n in names {
                 push_existing(n, &mut out);
             }
+        }
+        // Review round 2 N6: CREATE OR REPLACE replaces/drops an
+        // existing table (same effect as DROP TABLE) and SEAL /
+        // COMPRESS rewrite the table's partition layout; all take
+        // ACCESS EXCLUSIVE against explicit FOR UPDATE/SHARE holders.
+        LogicalPlan::Create {
+            name,
+            or_replace: true,
+            ..
+        }
+        | LogicalPlan::CreateTableAs {
+            name,
+            or_replace: true,
+            ..
+        } => push_existing(name, &mut out),
+        LogicalPlan::Seal { table, .. } | LogicalPlan::Compress { table, .. } => {
+            push_existing(table, &mut out)
         }
         LogicalPlan::Truncate { tables, .. } => {
             for t in tables {
@@ -3860,6 +3933,7 @@ fn execute_delete(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
 
     // Pruning (§5.2): an unknown-symbol conjunct empties the
@@ -4223,6 +4297,7 @@ fn execute_delete(
             &staged,
             txid,
             schema_version,
+            layout_generation,
             now_ns,
             total_newly,
             cancel,
@@ -4267,6 +4342,11 @@ fn execute_delete(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during DELETE; retry the statement"
             )));
         }
         for s in &staged {
@@ -4418,6 +4498,7 @@ fn execute_delete_mem(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
 
     let schema = handle.schema();
@@ -4576,6 +4657,11 @@ fn execute_delete_mem(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during DELETE; retry the statement"
             )));
         }
         Ok(())
@@ -5159,6 +5245,7 @@ fn commit_delete_replicated(
     staged: &[StagedDelete],
     txid: u64,
     schema_version: u64,
+    layout_generation: u64,
     now_ns: i64,
     total_newly: u64,
     cancel: Option<&CancelToken>,
@@ -5175,6 +5262,7 @@ fn commit_delete_replicated(
                 .lookup_table(table)
                 .is_ok_and(|h| Arc::ptr_eq(&h, handle))
             || handle.schema_version() != schema_version
+            || handle.layout_generation() != layout_generation
         {
             return Err(Error::SchemaChanged(format!(
                 "table {table:?} changed during DELETE; retry the statement"
@@ -6221,6 +6309,7 @@ fn execute_update(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
     let capture_cols = returning_columns(returning);
     let assigned_cols: BTreeSet<usize> = assignments.iter().map(|(c, _)| *c).collect();
@@ -6458,6 +6547,7 @@ fn execute_update(
             &staged,
             txid,
             schema_version,
+            layout_generation,
             now_ns,
             total_matched,
             cancel,
@@ -6550,6 +6640,11 @@ fn execute_update(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during UPDATE; retry the statement"
             )));
         }
         for (i, s) in staged.iter().enumerate() {
@@ -6706,6 +6801,7 @@ fn execute_update_mem(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
     let schema = handle.schema();
     let capture_cols = returning_columns(returning);
@@ -6903,6 +6999,11 @@ fn execute_update_mem(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during UPDATE; retry the statement"
             )));
         }
         Ok(())
@@ -7128,6 +7229,7 @@ fn commit_update_replicated(
     staged: &[StagedUpdate],
     txid: u64,
     schema_version: u64,
+    layout_generation: u64,
     now_ns: i64,
     total_matched: u64,
     cancel: Option<&CancelToken>,
@@ -7142,6 +7244,7 @@ fn commit_update_replicated(
                 .lookup_table(table)
                 .is_ok_and(|h| Arc::ptr_eq(&h, handle))
             || handle.schema_version() != schema_version
+            || handle.layout_generation() != layout_generation
         {
             return Err(Error::SchemaChanged(format!(
                 "table {table:?} changed during UPDATE; retry the statement"
@@ -7989,6 +8092,10 @@ fn execute_truncate(
             Err(e) => return Err(e),
         };
         let schema = handle.schema().to_vec();
+        // Signal in-flight writers that the table contents are being
+        // replaced (review round 2 N2): their commit recheck observes
+        // the generation bump and aborts with retryable 40001.
+        handle.bump_layout_generation();
         let result = execute_delete(
             engine,
             name,
@@ -8006,6 +8113,10 @@ fn execute_truncate(
         // (Replicated applies rebuild it too; on the leader this
         // clear is exact because the delete just committed.)
         handle.pk_index().clear();
+        // In-place content replacement (review round 2 N2): an
+        // explicit block that wrote this table before the TRUNCATE
+        // must not COMMIT silently against the truncated state.
+        handle.bump_layout_generation();
         if restart_identity {
             for def in &schema {
                 if let Some(ColumnDefault::NextVal(seq_id)) = def.default {
