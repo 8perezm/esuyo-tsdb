@@ -1428,6 +1428,47 @@ async fn live_subscribe_after_engine_restart_skips_history() {
     drop(server);
 }
 
+/// An explicit `FROM_SEQ s, FROM_ORDINAL 0` is the documented cursor for
+/// "resume at the first row of commit s" (PUBSUB §4.2/§4.3). Internally the
+/// producer writes `(s, 0)` to mean "s fully consumed", so without a separate
+/// flag it starts at s+1 and silently drops the whole commit — exactly the
+/// one-batch gap the soak found. The first row of `s` must be delivered.
+#[tokio::test]
+async fn explicit_from_ordinal_zero_delivers_the_first_row_of_the_commit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, repl) = disk_engine(dir.path());
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'A')")
+        .expect("insert A");
+    let seq_a = repl.wal().expect("wal").last_seq();
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:01', 'B')")
+        .expect("insert B");
+
+    let (addr, server) = server_with(Arc::clone(&engine)).await;
+    let sub = connect(addr).await;
+    let stmt = sub
+        .prepare(&format!(
+            "COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, \
+             FROM_SEQ {seq_a}, FROM_ORDINAL 0)"
+        ))
+        .await
+        .expect("prepare explicit ordinal-0 resume");
+    let mut stream = Box::pin(sub.copy_out(&stmt).await.expect("copy_out"));
+    let rows = read_rows(&mut stream, 2, 15).await;
+    let syms: Vec<String> = rows.iter().map(|r| text_field(r, 5)).collect();
+    assert_eq!(
+        syms,
+        vec!["A".to_string(), "B".to_string()],
+        "FROM_ORDINAL 0 must deliver the first row of its own commit, not skip it"
+    );
+    drop(stream);
+    drop(server);
+}
+
 /// Regression: in-memory (live-only) subscriptions have no WAL
 /// records to carry an invalidation. An ALTER swaps the handle and
 /// feeds into the old hub stop; the producer must notice the swap
