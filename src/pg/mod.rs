@@ -787,8 +787,48 @@ impl StartupHandler for EnumStartupHandler {
             StartupKind::Md5(h) => h.on_startup(client, message).await,
             StartupKind::Cleartext(h) => h.on_startup(client, message).await,
             StartupKind::Trust(h) => h.on_startup(client, message).await,
-        }
+        }?;
+        register_pg_session(client);
+        Ok(())
     }
+}
+
+/// Extension slot that keeps a backend's `pg_stat_activity` RAII guard
+/// alive for exactly as long as the pgwire connection. The field is
+/// intentionally never read: dropping it is the whole point.
+#[allow(dead_code)]
+struct PgSessionRegistration(crate::sql::sessions::SessionGuard);
+
+/// Publish one pgwire connection in the shared session registry so SQL
+/// (`pg_stat_activity`, `pg_cancel_backend`) can see it. The guard is
+/// stored in client extensions: disconnect drops it and removes the row.
+fn register_pg_session<C>(client: &C)
+where
+    C: ClientInfo,
+{
+    let extensions = client.session_extensions();
+    if extensions.get::<PgSessionRegistration>().is_some() {
+        return;
+    }
+    let (pid, _) = client.pid_and_secret_key();
+    let addr = client.socket_addr();
+    let metadata = client.metadata();
+    let user = metadata
+        .get(pgwire::api::METADATA_USER)
+        .cloned()
+        .unwrap_or_else(|| "esuyo".to_string());
+    let app = metadata
+        .get("application_name")
+        .cloned()
+        .unwrap_or_default();
+    let guard = crate::sql::sessions::registry().register(
+        pid,
+        user,
+        app,
+        addr.ip().to_string(),
+        Some(i32::from(addr.port())),
+    );
+    extensions.insert::<PgSessionRegistration>(PgSessionRegistration(guard));
 }
 
 // ---------------------------------------------------------------------------
@@ -3287,6 +3327,11 @@ where
         Some(d) => CancelToken::with_timeout(d),
         None => CancelToken::new(),
     });
+    // SQL-level `pg_cancel_backend(pid)` reaches the same token a wire
+    // CancelRequest cancels. No-op when this is an embedded client with
+    // no registered backend.
+    let (pid, _) = client.pid_and_secret_key();
+    crate::sql::sessions::registry().set_token(pid, Arc::clone(&token));
     // Arm on the real handle kept by `install_cancel_routing`, NOT
     // on the `Arc<ConnectionHandle>` extension pgwire reads: calling
     // `start_query()` on the latter would drop pgwire's in-flight
@@ -3451,6 +3496,15 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let started = std::time::Instant::now();
+    let backend_pid = client.pid_and_secret_key().0;
+    let sessions = crate::sql::sessions::registry();
+    if sessions.is_terminated(backend_pid) {
+        return Response::Error(Box::new(err_info(
+            "57014",
+            "terminating connection due to administrator command".into(),
+        )));
+    }
+    sessions.set_query(backend_pid, sql);
     let session_kind = match classify(sql) {
         SessionCmd::Set(_) => Some(crate::ops::StatementKind::Set),
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
@@ -3490,6 +3544,7 @@ where
             .metrics_registry()
             .record_statement(kind, is_error, started.elapsed(), 0);
     }
+    sessions.set_idle(backend_pid);
     resp
 }
 

@@ -1732,6 +1732,109 @@ by the transaction — a `WARNING` notice says so, and a later
 failed block discards all staged rows and reports `ROLLBACK`, as in
 PostgreSQL. See [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
 
+## Catalog and monitoring views for clients
+
+ORMs, Grafana, DBeaver, pgAdmin and pgjdbc discover schema and activity
+through a fixed set of `information_schema` and `pg_catalog` queries. These
+are served as live virtual tables: they are rebuilt from engine metadata on
+every catalog query, in both the embedded engine (`:memory:`) and the
+server, and they report the same types through Describe in the simple and
+extended protocols. Nothing is guessed: unavailable values are `NULL`, not
+a plausible zero.
+
+```sql
+-- SQLAlchemy inspector / pgjdbc DatabaseMetaData
+SELECT * FROM information_schema.tables WHERE table_schema = 'public';
+SELECT column_name, ordinal_position, data_type
+  FROM information_schema.columns WHERE table_name = 'trades' ORDER BY ordinal_position;
+SELECT * FROM information_schema.table_constraints;
+SELECT * FROM information_schema.key_column_usage;
+SELECT * FROM information_schema.constraint_column_usage;
+SELECT * FROM information_schema.referential_constraints;
+SELECT * FROM pg_catalog.pg_constraint;   -- same constraints, PG column names
+SELECT * FROM pg_catalog.pg_index;         -- PK / UNIQUE backing indexes
+SELECT * FROM information_schema.sequences;
+SELECT * FROM pg_catalog.pg_class WHERE relkind = 'S';   -- psql \ds
+SELECT * FROM information_schema.views;   -- empty: CREATE VIEW is unsupported
+
+-- psql \d / \dt use these (already supported)
+SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c
+  LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relkind = 'r';
+
+-- Monitoring (Grafana / pgAdmin-lite)
+SELECT pid, usename, application_name, client_addr, state, query,
+       query_start, backend_start FROM pg_stat_activity;
+SELECT * FROM pg_stat_database;
+SELECT * FROM pg_stat_user_tables;
+SELECT * FROM pg_stat_statements;   -- statement *kinds*, never raw SQL text
+SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
+```
+
+`pg_stat_activity` lists the **real** pgwire connections: their pid, the
+startup `user` / `application_name`, peer address, `active` / `idle` state,
+current statement text and start timestamps. The row is removed when the
+connection drops. `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`
+accept a backend of the calling user and return `true` when it was
+signalled, `false` for an unknown pid or another user's backend;
+termination makes every later statement on that backend fail with SQLSTATE
+`57014` until it reconnects. Embedded engines have no connections, so the
+view is empty there.
+
+`pg_stat_user_tables` reports `n_live_tup` from the engine's visible row
+count and `n_tup_ins` / `n_tup_upd` / `n_tup_del` from per-table counters
+maintained on the storage publish paths (relaxed atomics, one add per
+batch — INSERT throughput is unchanged). `last_vacuum` is set by a real
+VACUUM and is `NULL` until one happens. On a replicated leader the
+apply-side append also counts as an insert on that node; a replica counts
+the rows it applies. Statistics the engine does not collect (`seq_scan`,
+`n_dead_tup`, column histogram) are `NULL`, never invented.
+`pg_stat_statements` is deliberately keyed by statement *kind* because the
+metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
+
+### The designated timestamp / partition column
+
+PostgreSQL has no direct equivalent, so the engine exposes it as one extra
+virtual relation rather than faking a constraint:
+
+```sql
+SELECT table_name, designated_timestamp, cluster_by, row_count,
+       partition_count, schema_version FROM esuyo_table_info;
+```
+
+`designated_timestamp` is the ordinary `TIMESTAMP` column that keys the
+daily partitions (`DATE` columns never do); it is `NULL` for an unpartitioned
+table. (`information_schema.views`, `routines`, `parameters`, `statistics`
+and `pg_locks` are truthfully empty: this branch has no CREATE VIEW, no
+user-defined routines, no ANALYZE data and no user-visible lock manager.)
+
+### Wiring PRIMARY KEYs from the keyed-table branch
+
+This branch does not yet accept table constraints in `CREATE TABLE` — the
+keyed-table work is owned by another worker and is not merged here. No
+constraint is invented from column types: `table_constraints` and friends
+are empty today. Every view is generated from the engine's declared
+metadata, so when the keyed-table branch lands it only has to call one
+method at CREATE/ALTER time:
+
+```rust
+use esuyo_tsdb::sql::catalog_meta::{ConstraintKind, TableConstraint};
+
+engine.set_table_constraints(
+    "trades",
+    vec![TableConstraint::new("trades", ConstraintKind::PrimaryKey,
+                              vec!["ts".into()])],
+)?;
+```
+
+`information_schema.table_constraints`, `key_column_usage`,
+`constraint_column_usage`, `referential_constraints`, `pg_constraint` and
+`pg_index` then report the real PRIMARY KEY / UNIQUE / FOREIGN KEY rows with
+no further change to any view. See the module docs in
+`src/sql/catalog_meta.rs`. Expectations are checked independently by
+`tests/catalog_meta.rs` and the Python model in
+`tests/fixtures/catalog_meta_model.py`.
+
 ## Replication (manual leader/replica)
 
 For a small cluster you operate yourself: one leader accepts writes,

@@ -389,7 +389,7 @@ async fn psql16_describe_table_columns() {
     // Missing relation detail lookups used by other meta-commands
     // must error informatively, never panic.
     let err = client
-        .simple_query("SELECT * FROM pg_catalog.pg_stat_user_tables")
+        .simple_query("SELECT * FROM pg_catalog.pg_stat_no_such_relation")
         .await;
     assert!(err.is_err(), "unknown catalog table must error");
 

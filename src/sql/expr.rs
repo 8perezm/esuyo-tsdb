@@ -2445,6 +2445,23 @@ pub fn apply_function_scalar(
         "current_database" => Ok(Value::Text("esuyo".into())),
         "current_schema" => Ok(Value::Text("public".into())),
         "pg_backend_pid" => Ok(Value::Long(i64::from(std::process::id()))),
+        // Backend administration. Like PostgreSQL these take a pid and
+        // return whether the target was signalled; another user's backend
+        // is refused. `current_user` is the single engine role.
+        "pg_cancel_backend" | "pg_terminate_backend" => {
+            let pid = args.first().copied().unwrap_or(ScalarRef::Null);
+            let pid = match scalar_as_i64(pid) {
+                Some(p) => p,
+                None => return Ok(Value::Null),
+            };
+            let reg = super::sessions::registry();
+            let ok = if name == "pg_cancel_backend" {
+                reg.cancel_as(pid as i32, "esuyo")
+            } else {
+                reg.terminate_as(pid as i32, "esuyo")
+            };
+            Ok(Value::Bool(ok))
+        }
         "current_user" | "session_user" | "user" => Ok(Value::Text("esuyo".into())),
         "greatest" | "least" => {
             // Postgres semantics: NULL arguments are ignored; the result
