@@ -4015,7 +4015,7 @@ fn tf_touches_catalog(tf: &sast::TableFactor) -> bool {
 /// factor untouched).
 fn append_ordinality(gen: GenOut, col_names: &mut Vec<String>) -> Option<sast::Query> {
     col_names.push("ordinality".to_string());
-    match gen {
+    let mut q = match gen {
         GenOut::Rows(r) => {
             let rows: Vec<Vec<sast::Expr>> = r
                 .into_iter()
@@ -4031,7 +4031,17 @@ fn append_ordinality(gen: GenOut, col_names: &mut Vec<String>) -> Option<sast::Q
             t.push(cast_null(dt_is_int8()));
             build_union_query(&GenOut::Empty(t), col_names)
         }
+    }?;
+    // N10: a UNION ALL of literal SELECTs has no guaranteed row order, so
+    // `unnest(...) WITH ORDINALITY` could emit its rows shuffled. An
+    // explicit ORDER BY on the generated column restores PostgreSQL's
+    // natural array order (the ordinality values themselves were already
+    // correct).
+    let parsed = Parser::parse_sql(&GenericDialect {}, "SELECT 1 ORDER BY ordinality").ok()?;
+    if let Some(sast::Statement::Query(oq)) = parsed.into_iter().next() {
+        q.order_by = oq.order_by;
     }
+    Some(q)
 }
 
 #[cfg(test)]

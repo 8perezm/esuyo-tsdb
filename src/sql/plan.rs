@@ -2301,26 +2301,22 @@ fn plan_create(
                     column_level_pk.push(norm_ident(&col.name));
                 }
                 sast::ColumnOption::Null | sast::ColumnOption::NotNull => {
-                    let cname = norm_ident(&col.name);
-                    // Option order is free (`NOT NULL PRIMARY KEY` and
-                    // `PRIMARY KEY NOT NULL` both occur), so look at
-                    // the whole option list, not just what was seen.
-                    let col_has_pk = col
-                        .options
-                        .iter()
-                        .any(|o| matches!(o.option, sast::ColumnOption::PrimaryKey(_)));
-                    if !col_has_pk && !table_level_pk.contains(&cname) {
-                        return unsupported(format!(
-                            "column option {} on {:?} in CREATE TABLE",
-                            opt.option, col.name.value
-                        ));
-                    }
+                    // NOT NULL / NULL are accepted on every column (N13).
+                    // Storage is unchanged; PK columns are already reported
+                    // NOT NULL by the catalog views (see pg_compat.rs).
                 }
                 _ => {
-                    return unsupported(format!(
-                        "column options on {:?} in CREATE TABLE",
-                        col.name.value
-                    ));
+                    // `REFERENCES <table>(<cols>)` (and other metadata-only
+                    // column options clients emit in DDL) are accepted as
+                    // no-ops so CREATE TABLE succeeds (N13). They are not
+                    // enforced and do not yet produce FK catalog metadata.
+                    let text = opt.option.to_string().to_ascii_uppercase();
+                    if !text.contains("REFERENCES") && !text.contains("FOREIGN KEY") {
+                        return unsupported(format!(
+                            "column options on {:?} in CREATE TABLE",
+                            col.name.value
+                        ));
+                    }
                 }
             }
         }
@@ -2791,7 +2787,13 @@ fn convert_alter_operations(
                         });
                     }
                     other => {
-                        return unsupported(format!("ALTER COLUMN {other}"));
+                        // `SET NOT NULL` / `DROP NOT NULL` are accepted as
+                        // metadata-only no-ops (N13), like clients' DDL
+                        // migration scripts expect.
+                        let text = other.to_string().to_ascii_uppercase();
+                        if !text.contains("NOT NULL") {
+                            return unsupported(format!("ALTER COLUMN {other}"));
+                        }
                     }
                 }
             }
@@ -8736,6 +8738,14 @@ fn comparable(a: SqlType, b: SqlType) -> bool {
     if is_textish(a) && is_textish(b) {
         return true;
     }
+    // Catalog key vectors (pg_index.indkey / pg_constraint.conkey) are
+    // Symbol columns whose `unnest(...)` stub returns integer attnums.
+    // Allow the numeric-vs-Symbol comparison the reflection join needs;
+    // Text-vs-numeric stays strict (matches PostgreSQL's untyped-literal
+    // behaviour and the psql16 error fixtures).
+    if (a.is_numeric() && b == SqlType::Symbol) || (a == SqlType::Symbol && b.is_numeric()) {
+        return true;
+    }
     (a == SqlType::Timestamp && b == SqlType::Text)
         || (a == SqlType::Text && b == SqlType::Timestamp)
         || (a == SqlType::Timestamp && b == SqlType::Timestamp)
@@ -12340,6 +12350,13 @@ impl<'a> ExprPlanner<'a> {
                 arity((1, 2))?;
                 SqlType::Text
             }
+            "to_regtype" => {
+                // The regtype OID is carried as a Long in catalog queries;
+                // `::regtype::text` (used by psycopg's type query) casts to
+                // Long then Text, both of which are already supported.
+                arity((1, 1))?;
+                SqlType::Long
+            }
             "pg_encoding_to_char" => {
                 arity((1, 1))?;
                 SqlType::Text
@@ -12383,6 +12400,12 @@ impl<'a> ExprPlanner<'a> {
             }
             "array_upper" | "array_length" => {
                 arity((2, 2))?;
+                SqlType::Long
+            }
+            "generate_subscripts" => {
+                // SRF used by SQLAlchemy reflection in a SELECT target list;
+                // the scalar stub returns the first subscript (Long).
+                arity((2, 3))?;
                 SqlType::Long
             }
             "cardinality" => {

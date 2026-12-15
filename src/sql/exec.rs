@@ -11660,10 +11660,12 @@ pub(crate) fn returning_result(
         column_names.push(item.name.clone());
         column_types.push(item.expr.ty());
     }
+    let column_oids = wire_oids_for_query(&column_names, &column_types);
     Ok(ResultSet {
         column_names,
         columns,
         column_types,
+        column_oids,
     })
 }
 
@@ -14862,10 +14864,15 @@ fn sort_collected(
         for (k, o) in order_by.iter().enumerate() {
             let av = a.1.get(k).unwrap_or(&Value::Null);
             let bv = b.1.get(k).unwrap_or(&Value::Null);
-            let mut ord = if av.is_null() != bv.is_null() {
-                // PostgreSQL default: NULLS FIRST for DESC, NULLS LAST for ASC.
+            // NULL placement is independent of the ASC/DESC direction of
+            // the non-NULL values (the same rule `compare_key` uses for a
+            // plain ORDER BY). Reversing the NULL comparison for DESC, as
+            // this helper did before, inverted an explicit DESC NULLS
+            // FIRST/LAST clause. The default is PostgreSQL's: NULLS FIRST
+            // for DESC, NULLS LAST for ASC.
+            if av.is_null() != bv.is_null() {
                 let nulls_first = o.nulls_first.unwrap_or(o.desc);
-                if av.is_null() {
+                let ord = if av.is_null() {
                     if nulls_first {
                         std::cmp::Ordering::Less
                     } else {
@@ -14875,15 +14882,18 @@ fn sort_collected(
                     std::cmp::Ordering::Greater
                 } else {
                     std::cmp::Ordering::Less
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
                 }
             } else {
-                compare_values(av, bv, dict)
-            };
-            if o.desc {
-                ord = ord.reverse();
-            }
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
+                let mut ord = compare_values(av, bv, dict);
+                if o.desc {
+                    ord = ord.reverse();
+                }
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
             }
         }
         std::cmp::Ordering::Equal
@@ -21540,6 +21550,22 @@ fn gather_result_columns(
     Ok(out)
 }
 
+/// Compute per-column wire OID overrides from the catalog view
+/// definitions for a query's output columns (D7). The result is stored on
+/// `ResultSet::column_oids` and used by the pgwire Describe builder.
+fn wire_oids_for_query(names: &[String], types: &[SqlType]) -> Vec<Option<u32>> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            super::pg_catalog_schema::wire_oid_for_column(
+                name,
+                types.get(i).copied().unwrap_or(SqlType::Null),
+            )
+        })
+        .collect()
+}
+
 /// Copy rows `[start, start+n)` of `rs` into a standalone `ResultSet`.
 /// The pending batch is index-addressed (never drained from the front):
 /// `Vec::drain(..n)` would shift the whole remaining batch on every
@@ -21573,6 +21599,7 @@ fn clone_result_slice(rs: &ResultSet, start: usize, n: usize) -> ResultSet {
         column_names: rs.column_names.clone(),
         columns,
         column_types: rs.column_types.clone(),
+        column_oids: rs.column_oids.clone(),
     }
 }
 
@@ -21734,6 +21761,7 @@ fn finalize_direct_chunks(
             column_names: plan.output_names(),
             columns: cols,
             column_types: plan.output_types(),
+            column_oids: wire_oids_for_query(&plan.output_names(), &plan.output_types()),
         });
     }
     let nk = plan.order_by.len();
@@ -21859,6 +21887,7 @@ fn finalize_direct_chunks(
             column_names: plan.output_names(),
             columns: cols,
             column_types: plan.output_types(),
+            column_oids: wire_oids_for_query(&plan.output_names(), &plan.output_types()),
         });
     }
     merge_sort_cancellable(&mut perm, |&a, &b| cmp_rows(a as usize, b as usize), cancel)?;
@@ -21874,6 +21903,7 @@ fn finalize_direct_chunks(
         column_names: plan.output_names(),
         columns: cols,
         column_types: plan.output_types(),
+        column_oids: wire_oids_for_query(&plan.output_names(), &plan.output_types()),
     })
 }
 
@@ -23898,6 +23928,7 @@ fn try_plain_relation_result(
         column_names: plan.output_names(),
         columns: cols,
         column_types: plan.output_types(),
+        column_oids: wire_oids_for_query(&plan.output_names(), &plan.output_types()),
     }))
 }
 
@@ -27562,7 +27593,8 @@ fn finish_sample_by(
                 return Ok(ResultSet {
                     column_names: out_plan.output_names(),
                     columns,
-                    column_types: tys,
+                    column_types: tys.clone(),
+                    column_oids: wire_oids_for_query(&out_plan.output_names(), &tys),
                 });
             }
         }
@@ -36035,6 +36067,7 @@ fn try_build_window_join_columns<'s>(
     Some(Ok(ResultSet {
         column_names: plan.output_names(),
         columns,
+        column_oids: wire_oids_for_query(&plan.output_names(), &types),
         column_types: types,
     }))
 }
@@ -36191,6 +36224,7 @@ fn entries_to_result_set_par(plan: &SelectPlan, mut entries: Vec<Entry>) -> Resu
     Ok(ResultSet {
         column_names: plan.output_names(),
         columns,
+        column_oids: wire_oids_for_query(&plan.output_names(), &types),
         column_types: types,
     })
 }
@@ -40039,10 +40073,12 @@ fn execute_union(
             if union.offset > 0 || union.limit.is_some() {
                 slice_result_columns(&mut cols, union.offset, union.limit);
             }
+            let column_oids = wire_oids_for_query(&names, &union.output_types);
             return Ok(ResultSet {
                 column_names: names,
                 columns: cols,
                 column_types: union.output_types.clone(),
+                column_oids,
             });
         }
     }

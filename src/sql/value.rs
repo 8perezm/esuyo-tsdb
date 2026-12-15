@@ -680,6 +680,11 @@ pub struct ResultSet {
     /// Declared output types (aligned with `column_names` when
     /// non-empty; carries numeric typmods to the wire layer).
     pub column_types: Vec<SqlType>,
+    /// Per-column PostgreSQL wire OID overrides from catalog view
+    /// definitions (`None` = derive the OID from the result column's
+    /// logical/storage type as before). This carries catalog OIDs such as
+    /// oid=26, name=19, int2vector=22 through to RowDescription.
+    pub column_oids: Vec<Option<u32>>,
 }
 
 impl ResultSet {
@@ -713,6 +718,7 @@ impl ResultSet {
             column_names,
             columns,
             column_types: types.to_vec(),
+            column_oids: Vec::new(),
         })
     }
 
@@ -748,6 +754,7 @@ impl ResultSet {
             column_names,
             columns,
             column_types: types.to_vec(),
+            column_oids: Vec::new(),
         })
     }
 
@@ -760,6 +767,7 @@ impl ResultSet {
                 .collect(),
             column_names,
             column_types: types.to_vec(),
+            column_oids: Vec::new(),
         }
     }
 
