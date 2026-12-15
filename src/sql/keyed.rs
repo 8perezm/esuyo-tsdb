@@ -907,7 +907,7 @@ pub(crate) fn value_sql_literal(v: &Value) -> String {
         }
         Value::TimestampTz(ns) => format!(
             "TIMESTAMPTZ '{}'",
-            crate::sql::value::format_timestamptz_ns_precision(*ns, 9)
+            crate::sql::value::format_timestamptz_ns_precision(*ns, crate::sql::tz::Zone::utc(), 9)
         ),
         Value::Interval(iv) => format!("INTERVAL '{}'", crate::sql::tz::format_interval_pg(*iv)),
         Value::Numeric(d) => d.to_display_string(),
