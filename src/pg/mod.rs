@@ -1313,6 +1313,10 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
                 "22003"
             } else if msg.contains("division by zero") {
                 "22012"
+            } else if msg.contains("ntile argument") || msg.contains("nth_value argument") {
+                // PostgreSQL: invalid_parameter_value for a
+                // non-positive ntile/nth_value argument.
+                "22023"
             } else {
                 "42804"
             }

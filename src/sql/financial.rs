@@ -729,6 +729,20 @@ pub(crate) fn compute_window_generic(
                     };
                 }
             }
+            AggFunc::Median => {
+                // `mmed(x, n)`: median (same rule as the `median`
+                // aggregate) of the non-NULL values in the trailing
+                // `n`-row window; NULL when the window has none.
+                for pos in 0..m {
+                    checked(base + pos)?;
+                    let l = pos.saturating_sub(win - 1);
+                    let vals: Vec<Value> = (l..=pos)
+                        .map(|p| value_at(p).clone())
+                        .filter(|v| !v.is_null() && !matches!(v, Value::Float(f) if f.is_nan()))
+                        .collect();
+                    result[sorted[pos]] = super::exec::median_value(&vals, dict)?;
+                }
+            }
             _ => {
                 return Err(Error::Unsupported(format!(
                     "moving window aggregate {}",
@@ -799,6 +813,119 @@ pub(crate) fn compute_window_generic(
                     last = cur.clone();
                 }
                 result[pos] = last.clone();
+            }
+        }
+        WindowFunc::Prds => {
+            // Running product over the partition prefix (kdb+
+            // `prds`). A NULL (or NaN/special) input poisons the
+            // running product from that row on: the product with a
+            // NULL is NULL, and every later cumulative product
+            // includes it. Integer products accumulate in i128 and
+            // overflow is an error, never a clamped value.
+            let is_nullish = |v: &Value| {
+                v.is_null()
+                    || matches!(v, Value::Float(f) if f.is_nan())
+                    || matches!(v, Value::Numeric(d) if d.is_special())
+            };
+            if matches!(def.ty, SqlType::Numeric(_)) {
+                let mut acc: Option<Decimal> = None;
+                let mut poisoned = false;
+                for (pos, &row) in sorted.iter().enumerate() {
+                    checked(base + pos)?;
+                    let cur = &arg_vals[row];
+                    if poisoned || is_nullish(cur) {
+                        poisoned = true;
+                        result[row] = Value::Null;
+                        continue;
+                    }
+                    let d = as_decimal(cur)?;
+                    acc = Some(match acc {
+                        None => d,
+                        Some(a) => a.mul(&d)?,
+                    });
+                    result[row] = Value::Numeric(acc.clone().expect("just set"));
+                }
+            } else if matches!(def.ty, SqlType::Long) {
+                let mut acc: Option<i128> = None;
+                let mut poisoned = false;
+                for (pos, &row) in sorted.iter().enumerate() {
+                    checked(base + pos)?;
+                    let cur = &arg_vals[row];
+                    if poisoned || is_nullish(cur) {
+                        poisoned = true;
+                        result[row] = Value::Null;
+                        continue;
+                    }
+                    let x: i128 = match cur {
+                        Value::Long(v) => i128::from(*v),
+                        Value::Numeric(d) => d.coeff_i128_at_scale(0).ok_or_else(|| {
+                            Error::TypeError(
+                                "prds integer argument has a non-integral value".into(),
+                            )
+                        })?,
+                        Value::Float(f) if f.fract() == 0.0 && f.is_finite() => *f as i128,
+                        _ => {
+                            return Err(Error::TypeError(
+                                "prds integer argument has a non-integral value".into(),
+                            ));
+                        }
+                    };
+                    let next = match acc {
+                        None => x,
+                        Some(a) => a.checked_mul(x).ok_or_else(|| {
+                            Error::Overflow("prds running product overflowed i128".into())
+                        })?,
+                    };
+                    acc = Some(next);
+                    result[row] = if next >= i128::from(i64::MIN) && next <= i128::from(i64::MAX) {
+                        Value::Long(next as i64)
+                    } else {
+                        return Err(Error::Overflow(
+                            "prds running product overflowed bigint".into(),
+                        ));
+                    };
+                }
+            } else {
+                let mut acc: Option<f64> = None;
+                let mut poisoned = false;
+                for (pos, &row) in sorted.iter().enumerate() {
+                    checked(base + pos)?;
+                    let cur = &arg_vals[row];
+                    if poisoned || is_nullish(cur) {
+                        poisoned = true;
+                        result[row] = Value::Null;
+                        continue;
+                    }
+                    let x = num(cur)
+                        .ok_or_else(|| Error::TypeError("prds argument must be numeric".into()))?;
+                    acc = Some(match acc {
+                        None => x,
+                        Some(a) => a * x,
+                    });
+                    result[row] = float_value(acc.expect("just set"));
+                }
+            }
+        }
+        WindowFunc::Differ => {
+            // `true` for the first row of the partition and wherever
+            // the value differs from the previous row (`IS DISTINCT
+            // FROM`: NULL vs value differs, NULL vs NULL does not).
+            let nullish = |v: &Value| v.is_null() || matches!(v, Value::Float(f) if f.is_nan());
+            let mut prev: Option<Value> = None;
+            for (pos, &row) in sorted.iter().enumerate() {
+                checked(base + pos)?;
+                let cur = &arg_vals[row];
+                result[row] = Value::Bool(match &prev {
+                    None => true,
+                    Some(p) => {
+                        if nullish(p) || nullish(cur) {
+                            nullish(p) != nullish(cur)
+                        } else {
+                            compare_values(p, cur, dict) != std::cmp::Ordering::Equal
+                        }
+                    }
+                });
+                prev = Some(cur.clone());
             }
         }
         _ => {
