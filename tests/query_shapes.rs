@@ -137,11 +137,12 @@ fn filter_grouped_and_errors() {
         assert!(engine
             .execute("SELECT abs(qty) FILTER (WHERE up) FROM trades")
             .is_err());
-        // array_agg keeps NULLs in this engine, so FILTER on it is
-        // refused rather than rewritten wrongly.
-        assert!(engine
-            .execute("SELECT array_agg(px) FILTER (WHERE up) FROM trades")
-            .is_err());
+        // array_agg keeps genuine NULLs, so FILTER is supported: only
+        // rows where `up` is true contribute (px 10, 30, 40, 50).
+        assert_eq!(
+            text_rows(engine, "SELECT array_agg(px) FILTER (WHERE up) FROM trades"),
+            vec![row(&[some("{10,30,40,50}")])]
+        );
     });
 }
 

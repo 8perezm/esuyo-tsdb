@@ -4017,6 +4017,40 @@ pub(crate) fn apply_rename_table_record(
                     Some(oh.pk_index().clone()),
                 )?
             };
+            // A table rename does not rename its constraints in PostgreSQL:
+            // `kr_pkey` stays `kr_pkey` after `ALTER TABLE kr RENAME TO x`.
+            // The freshly built handle starts with an empty ConstraintStore,
+            // so carry the old declared constraints over, retargeting only
+            // the `table` field (the names, including generated ones like
+            // `<old>_pkey`, are preserved verbatim).
+            let mut carried: Vec<crate::sql::catalog_meta::TableConstraint> = oh
+                .constraints()
+                .into_iter()
+                .map(|mut c| {
+                    c.table = new_name.to_string();
+                    c
+                })
+                .collect();
+            // Keyed tables often have no stored constraint: the catalog view
+            // generates `<table>_pkey` on the fly from `primary_key()`. Seed
+            // it here using the OLD name so the generated name is preserved.
+            if oh.is_keyed()
+                && !carried.iter().any(|c| {
+                    c.table == new_name
+                        && c.kind == crate::sql::catalog_meta::ConstraintKind::PrimaryKey
+                })
+            {
+                let mut pk = crate::sql::catalog_meta::TableConstraint::new(
+                    oh.name(),
+                    crate::sql::catalog_meta::ConstraintKind::PrimaryKey,
+                    oh.primary_key().to_vec(),
+                );
+                pk.table = new_name.to_string();
+                carried.push(pk);
+            }
+            if !carried.is_empty() {
+                new_handle.set_constraints(carried);
+            }
             new_handle.seed_visible_map(oh.visible_map_snapshot());
             // Subscription cursor horizon carries over the rename
             // (see `swap_table_handle`): without this a LIVE

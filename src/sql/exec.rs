@@ -14806,7 +14806,10 @@ fn update_agg(
     match def.func {
         AggFunc::Ext(_) => {
             if let AggKind::Ext(st) = &mut state.kind {
-                st.update(args, dict)?;
+                // `order_vals` feeds inline ORDER BY inside collecting
+                // aggregates (json_agg/jsonb_agg); other extension states
+                // ignore it.
+                st.update(args, order_vals, dict)?;
             }
             Ok(())
         }
@@ -14817,6 +14820,14 @@ fn update_agg(
             Ok(())
         }
         AggFunc::ArrayAgg => {
+            // A FILTER (WHERE p) is carried as a trailing boolean operand
+            // (see `plan_aggregate`): skip rows the filter rejects without
+            // inserting a NULL element, while keeping genuine NULL inputs.
+            if let Some(flag) = args.get(1).copied().flatten() {
+                if !matches!(flag, Value::Bool(true)) {
+                    return Ok(());
+                }
+            }
             // array_agg keeps NULLs (unlike the other aggregates).
             let Some(value) = arg else { return Ok(()) };
             if let Some(seen) = &mut state.seen {
@@ -27623,6 +27634,13 @@ fn compute_window_columns_generic(
             .iter()
             .map(|i| eval_over_relation(rel, &i.expr, dict, now_ns, cancel))
             .collect::<Result<Vec<_>>>()?;
+        // Inline ORDER BY inside `array_agg(... ORDER BY ...) OVER (...)`:
+        // these keys order the collected array only, not the frame.
+        let collect_order_vals: Vec<Vec<Value>> = def
+            .collect_order
+            .iter()
+            .map(|i| eval_over_relation(rel, &i.expr, dict, now_ns, cancel))
+            .collect::<Result<Vec<_>>>()?;
         let arg_vals: Vec<Value> = match &def.arg {
             Some(a) => eval_over_relation(rel, a, dict, now_ns, cancel)?,
             None => vec![Value::Null; n],
@@ -28227,6 +28245,73 @@ fn compute_window_columns_generic(
                                         })
                                         .collect();
                                     median_value(&vals, dict)?
+                                }
+                                None => Value::Null,
+                            };
+                        }
+                    }
+                    AggFunc::ArrayAgg => {
+                        // Collect the frame's values (NULLs kept, like
+                        // array_agg) and emit them as a PostgreSQL array
+                        // literal. An inline `ORDER BY` inside the call
+                        // orders the collected values without changing the
+                        // window frame (`collect_order`).
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = match frame_range(pos) {
+                                Some((l, r)) => {
+                                    let mut items: Vec<(Value, Vec<Value>)> = (l..=r)
+                                        .map(|p| {
+                                            let rr = sorted[p];
+                                            (
+                                                arg_vals[rr].clone(),
+                                                collect_order_vals
+                                                    .iter()
+                                                    .map(|v| v[rr].clone())
+                                                    .collect(),
+                                            )
+                                        })
+                                        .collect();
+                                    if !collect_order_vals.is_empty() {
+                                        items.sort_by(|a, b| {
+                                            for (k, o) in def.collect_order.iter().enumerate() {
+                                                let av = a.1.get(k).unwrap_or(&Value::Null);
+                                                let bv = b.1.get(k).unwrap_or(&Value::Null);
+                                                if av.is_null() != bv.is_null() {
+                                                    let nulls_first =
+                                                        o.nulls_first.unwrap_or(o.desc);
+                                                    let ord = if av.is_null() {
+                                                        if nulls_first {
+                                                            std::cmp::Ordering::Less
+                                                        } else {
+                                                            std::cmp::Ordering::Greater
+                                                        }
+                                                    } else if nulls_first {
+                                                        std::cmp::Ordering::Greater
+                                                    } else {
+                                                        std::cmp::Ordering::Less
+                                                    };
+                                                    if ord != std::cmp::Ordering::Equal {
+                                                        return ord;
+                                                    }
+                                                } else {
+                                                    let mut ord = compare_values(av, bv, dict);
+                                                    if o.desc {
+                                                        ord = ord.reverse();
+                                                    }
+                                                    if ord != std::cmp::Ordering::Equal {
+                                                        return ord;
+                                                    }
+                                                }
+                                            }
+                                            std::cmp::Ordering::Equal
+                                        });
+                                    }
+                                    let vals: Vec<Value> =
+                                        items.into_iter().map(|(v, _)| v).collect();
+                                    Value::Text(format_pg_array_literal(&vals))
                                 }
                                 None => Value::Null,
                             };

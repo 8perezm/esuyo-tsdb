@@ -2763,8 +2763,26 @@ fn decode_params(
     let mut values = Vec::with_capacity(portal.parameters.len());
     let mut hints = Vec::with_capacity(portal.parameters.len());
     for (i, raw) in portal.parameters.iter().enumerate() {
-        let hint_type = portal.statement.parameter_types.get(i).cloned().flatten();
-        let oid = hint_type.map(|t| t.oid());
+        // Use the effective (possibly inferred) parameter types here too:
+        // asyncpg sends no Parse types but its binary parameter bytes must be
+        // decoded with the same OIDs reported in ParameterDescription.
+        let hint_type = portal
+            .statement
+            .statement
+            .param_types
+            .get(i)
+            .copied()
+            .flatten()
+            .or_else(|| {
+                portal
+                    .statement
+                    .parameter_types
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .map(|t| t.oid())
+            });
+        let oid = hint_type;
         hints.push(oid.filter(|o| *o != 0));
         let value = match raw {
             None => Value::Null,
@@ -2790,7 +2808,12 @@ fn decode_params(
 #[derive(Debug, Clone)]
 struct PgStatement {
     sql: String,
+    /// Type OIDs supplied by the client in Parse (usually empty for asyncpg).
     param_oids: Vec<Option<u32>>,
+    /// Effective parameter types used for both ParameterDescription and
+    /// binary/text parameter decoding. Includes types inferred from casts
+    /// and column comparisons when the client supplied no hints (N9).
+    param_types: Vec<Option<u32>>,
 }
 
 struct PgQueryParser {
@@ -2882,15 +2905,31 @@ impl QueryParser for PgQueryParser {
                 return Err(PgWireError::UserError(Box::new(map_engine_error(&e))));
             }
         }
+        // Infer effective parameter types once at Parse time so binary
+        // parameter decoding (which has no access to the engine) uses the
+        // same types as the ParameterDescription sent to the client.
+        let param_types = self
+            .inner
+            .engine
+            .prepare_typed(sql, &param_oids)
+            .map(|p| p.param_types)
+            .unwrap_or_else(|_| param_oids.clone());
         Ok(Some(PgStatement {
             sql: sql.to_string(),
             param_oids,
+            param_types,
         }))
     }
 
     fn get_parameter_types(&self, stmt: &Self::Statement) -> PgWireResult<Vec<Type>> {
-        let count = match self.inner.engine.prepare_typed(&stmt.sql, &stmt.param_oids) {
-            Ok(prepared) => prepared.param_count,
+        // Keep the prepared result: its `param_types` carry inferred types
+        // (explicit casts / column comparisons) for clients like asyncpg
+        // that send no OID hints. Reporting from the raw hints instead would
+        // label every parameter OID 705 (unknown), which makes asyncpg refuse
+        // to bind temporal arguments.
+        let prepared = self.inner.engine.prepare_typed(&stmt.sql, &stmt.param_oids);
+        let count = match &prepared {
+            Ok(p) => p.param_count,
             Err(_) => placeholder_scan_count(&stmt.sql).max(stmt.param_oids.len()),
         };
         if count > crate::sql::pg_compat::MAX_PLACEHOLDER_PARAMS {
@@ -2904,7 +2943,10 @@ impl QueryParser for PgQueryParser {
         }
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let oid = stmt.param_oids.get(i).copied().flatten();
+            let oid = match &prepared {
+                Ok(p) => p.param_types.get(i).copied().flatten(),
+                Err(_) => stmt.param_types.get(i).copied().flatten(),
+            };
             out.push(match oid {
                 Some(o) => Type::from_oid(o).unwrap_or(Type::UNKNOWN),
                 None => Type::UNKNOWN,

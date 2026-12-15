@@ -313,3 +313,421 @@ async fn sqlalchemy_key_reflection_join() {
     .await;
     assert_eq!(flat(&r), vec!["id"], "SQLAlchemy PK reflection join: {r:?}");
 }
+
+/// N2: `_pg_expandarray(indkey)` as a pgjdbc-style projection SRF must
+/// expand a multi-column primary key into one row per key column with the
+/// correct 1-based KEY_SEQ (not NULL, and not a cross product).
+#[tokio::test(flavor = "multi_thread")]
+async fn n2_pgjdbc_get_primary_keys_multicolumn() {
+    let (client, _server) =
+        start(&["CREATE TABLE mc (ts TIMESTAMP, a LONG, b SYMBOL, PRIMARY KEY (a, b))"]).await;
+    let r = rows(
+        &client,
+        "SELECT a.attname AS COLUMN_NAME, \
+            (information_schema._pg_expandarray(i.indkey)).n AS KEY_SEQ, \
+            ci.relname AS PK_NAME \
+         FROM pg_catalog.pg_class ct \
+         JOIN pg_catalog.pg_attribute a ON (ct.oid = a.attrelid) \
+         JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) \
+         JOIN pg_catalog.pg_index i ON (a.attrelid = i.indrelid) \
+         JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) \
+         WHERE n.nspname='public' AND ct.relname='mc' AND i.indisprimary \
+         ORDER BY 2",
+    )
+    .await;
+    assert_eq!(r.len(), 2, "N2 PK rows: {r:?}");
+    assert_eq!(r[0][0].as_deref(), Some("a"), "N2 col 1: {r:?}");
+    assert_eq!(r[0][1].as_deref(), Some("1"), "N2 KEY_SEQ 1: {r:?}");
+    assert_eq!(r[1][0].as_deref(), Some("b"), "N2 col 2: {r:?}");
+    assert_eq!(r[1][1].as_deref(), Some("2"), "N2 KEY_SEQ 2: {r:?}");
+}
+
+/// N3: pgjdbc getIndexInfo's ORDINAL_POSITION from `_pg_expandarray` must be
+/// a real 1-based ordinal; the same SRF inside `pg_get_indexdef` resolves.
+#[tokio::test(flavor = "multi_thread")]
+async fn n3_pgjdbc_get_index_info_ordinal() {
+    let (client, _server) = start(&[
+        "CREATE TABLE mi (ts TIMESTAMP, a LONG, sym SYMBOL, PRIMARY KEY (a, sym)) CLUSTER BY (sym)",
+    ])
+    .await;
+    let r = rows(
+        &client,
+        "SELECT ci.relname AS INDEX_NAME, \
+            (information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION \
+         FROM pg_catalog.pg_class ct \
+         JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) \
+         JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid) \
+         JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) \
+         WHERE n.nspname='public' AND ct.relname='mi' ORDER BY 2",
+    )
+    .await;
+    let ords: Vec<&str> = r
+        .iter()
+        .map(|x| x[1].as_deref().unwrap_or("NULL"))
+        .collect();
+    assert_eq!(ords, vec!["1", "2"], "N3 ordinals: {r:?}");
+}
+
+/// SQLAlchemy key reflection over a two-column key via
+/// `unnest(indkey) WITH ORDINALITY` returns both columns in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlalchemy_multicolumn_key_reflection() {
+    let (client, _server) =
+        start(&["CREATE TABLE sm (ts TIMESTAMP, a LONG, b SYMBOL, PRIMARY KEY (a, b))"]).await;
+    let r = rows(
+        &client,
+        "SELECT a.attname, u.ordinality \
+         FROM pg_index i \
+         JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS u(attnum, ordinality) ON true \
+         JOIN pg_attribute a ON (a.attrelid = i.indrelid AND a.attnum = u.attnum) \
+         WHERE i.indrelid = (SELECT oid FROM pg_class WHERE relname='sm') \
+         ORDER BY u.ordinality",
+    )
+    .await;
+    assert_eq!(r.len(), 2, "SQLAlchemy multicol key rows: {r:?}");
+    assert_eq!(r[0][0].as_deref(), Some("a"), "{r:?}");
+    assert_eq!(r[1][0].as_deref(), Some("b"), "{r:?}");
+}
+
+/// SQLAlchemy 2.x `get_pk_constraint` reflection uses TWO row-dependent
+/// projection SRFs in one subquery — `unnest(pg_index.indkey)` and
+/// `generate_subscripts(pg_index.indkey, 1)` — which PostgreSQL zips. The
+/// resulting `array_agg(attname ORDER BY ord)` must list both key columns in
+/// order. This is the verbatim shape (minus unused description/opts columns)
+/// emitted by SQLAlchemy's `_constraint_query`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlalchemy_get_pk_constraint_projection_srfs() {
+    let (client, _server) =
+        start(&["CREATE TABLE sa_refl (ts TIMESTAMP, a LONG, b SYMBOL, PRIMARY KEY (a, b))"]).await;
+    let r = rows(
+        &client,
+        "SELECT attr.conrelid, \
+            array_agg(CAST(attr.attname AS TEXT) ORDER BY attr.ord) AS cols, \
+            attr.conname \
+         FROM ( \
+           SELECT con.conrelid AS conrelid, con.conname AS conname, \
+                  con.ord AS ord, pg_catalog.pg_attribute.attname AS attname \
+           FROM pg_catalog.pg_attribute \
+           JOIN ( \
+             SELECT pg_catalog.pg_constraint.conrelid AS conrelid, \
+                    pg_catalog.pg_constraint.conname AS conname, \
+                    unnest(pg_catalog.pg_index.indkey) AS attnum, \
+                    generate_subscripts(pg_catalog.pg_index.indkey, 1) AS ord \
+             FROM pg_catalog.pg_constraint \
+             JOIN pg_catalog.pg_index \
+               ON pg_catalog.pg_constraint.conindid = pg_catalog.pg_index.indexrelid \
+             WHERE pg_catalog.pg_constraint.contype = 'p' \
+               AND pg_catalog.pg_constraint.conrelid IN ( \
+                 SELECT oid FROM pg_catalog.pg_class WHERE relname = 'sa_refl' \
+               ) \
+           ) AS con \
+             ON pg_catalog.pg_attribute.attnum = con.attnum \
+            AND pg_catalog.pg_attribute.attrelid = con.conrelid \
+         ) AS attr \
+         GROUP BY attr.conrelid, attr.conname \
+         ORDER BY attr.conrelid, attr.conname",
+    )
+    .await;
+    assert_eq!(r.len(), 1, "SQLAlchemy PK reflection rows: {r:?}");
+    assert_eq!(r[0][1].as_deref(), Some("{a,b}"), "PK cols in order: {r:?}");
+    assert!(r[0][2].as_deref().is_some(), "PK constraint name: {r:?}");
+
+    // SQLAlchemy reads pg_index.indnkeyatts (PG11+) to decide which reflected
+    // columns are key columns vs INCLUDE columns; without it the whole key
+    // lands in postgresql_include and constrained_columns is empty.
+    let r = rows(
+        &client,
+        "SELECT i.indnkeyatts, i.indnullsnotdistinct \
+         FROM pg_index i \
+         WHERE i.indrelid = (SELECT oid FROM pg_class WHERE relname = 'sa_refl')",
+    )
+    .await;
+    assert_eq!(r[0][0].as_deref(), Some("2"), "indnkeyatts: {r:?}");
+    assert!(r[0][1].as_deref().is_some(), "indnullsnotdistinct: {r:?}");
+
+    // Edge case: a single-column key still expands to exactly one row, and
+    // the zipped SRFs must not produce a NULL/empty cols value.
+    client
+        .simple_query("CREATE TABLE sa_refl_one (ts TIMESTAMP, id LONG PRIMARY KEY)")
+        .await
+        .unwrap();
+    let r = rows(
+        &client,
+        "SELECT array_agg(CAST(attr.attname AS TEXT) ORDER BY attr.ord) AS cols \
+         FROM ( \
+           SELECT con.conrelid AS conrelid, con.ord AS ord, \
+                  pg_catalog.pg_attribute.attname AS attname \
+           FROM pg_catalog.pg_attribute \
+           JOIN ( \
+             SELECT pg_catalog.pg_constraint.conrelid AS conrelid, \
+                    unnest(pg_catalog.pg_index.indkey) AS attnum, \
+                    generate_subscripts(pg_catalog.pg_index.indkey, 1) AS ord \
+             FROM pg_catalog.pg_constraint \
+             JOIN pg_catalog.pg_index \
+               ON pg_catalog.pg_constraint.conindid = pg_catalog.pg_index.indexrelid \
+             WHERE pg_catalog.pg_constraint.contype = 'p' \
+               AND pg_catalog.pg_constraint.conrelid IN ( \
+                 SELECT oid FROM pg_catalog.pg_class WHERE relname = 'sa_refl_one' \
+               ) \
+           ) AS con \
+             ON pg_catalog.pg_attribute.attnum = con.attnum \
+            AND pg_catalog.pg_attribute.attrelid = con.conrelid \
+         ) AS attr",
+    )
+    .await;
+    assert_eq!(r[0][0].as_deref(), Some("{id}"), "single-col PK: {r:?}");
+}
+
+/// N8: `array_agg(...) FILTER (WHERE ...)` excludes rejected rows entirely
+/// (without inserting NULL elements), including genuine NULL inputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn n8_array_agg_filter() {
+    let (client, _server) = start(&["CREATE TABLE n8 (v LONG)"]).await;
+    client
+        .simple_query("INSERT INTO n8 VALUES (1),(2),(3),(NULL)")
+        .await
+        .unwrap();
+    let r = rows(&client, "SELECT array_agg(v) FILTER (WHERE v>1) FROM n8").await;
+    assert_eq!(r[0][0].as_deref(), Some("{2,3}"), "N8 filter: {r:?}");
+    let r = rows(&client, "SELECT array_agg(v) FILTER (WHERE v>9) FROM n8").await;
+    assert!(r[0][0].is_none(), "N8 empty filter must be NULL: {r:?}");
+    // Genuine NULLs are kept when the filter passes them.
+    let r = rows(
+        &client,
+        "SELECT array_agg(v) FILTER (WHERE v IS NULL) FROM n8",
+    )
+    .await;
+    assert_eq!(r[0][0].as_deref(), Some("{NULL}"), "N8 NULL kept: {r:?}");
+}
+
+/// N9: inline ORDER BY in json_agg/jsonb_agg and window array_agg forms.
+#[tokio::test(flavor = "multi_thread")]
+async fn n9_ordered_json_and_window_array_agg() {
+    let (client, _server) = start(&["CREATE TABLE n9 (v LONG)"]).await;
+    client
+        .simple_query("INSERT INTO n9 VALUES (3),(1),(2)")
+        .await
+        .unwrap();
+    let r = rows(&client, "SELECT json_agg(v ORDER BY v) FROM n9").await;
+    assert_eq!(
+        r[0][0].as_deref(),
+        Some("[1, 2, 3]"),
+        "json_agg ORDER: {r:?}"
+    );
+    let r = rows(&client, "SELECT jsonb_agg(v ORDER BY v DESC) FROM n9").await;
+    assert_eq!(
+        r[0][0].as_deref(),
+        Some("[3, 2, 1]"),
+        "jsonb_agg ORDER: {r:?}"
+    );
+    let r = rows(&client, "SELECT array_agg(v) OVER (ORDER BY v) FROM n9").await;
+    // `simple_query` returns rows in scan order, not window order, so
+    // compare the set of frame results.
+    let frames: std::collections::BTreeSet<String> =
+        r.iter().map(|x| x[0].clone().unwrap_or_default()).collect();
+    let want: std::collections::BTreeSet<String> = ["{1}", "{1,2}", "{1,2,3}"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(frames, want, "window array_agg cumulative: {r:?}");
+    let r = rows(
+        &client,
+        "SELECT array_agg(v ORDER BY v DESC) OVER () FROM n9",
+    )
+    .await;
+    for row in &r {
+        assert_eq!(
+            row[0].as_deref(),
+            Some("{3,2,1}"),
+            "array_agg ORDER OVER: {r:?}"
+        );
+    }
+}
+
+/// N14: renaming a keyed table preserves the generated PK constraint name.
+#[tokio::test(flavor = "multi_thread")]
+async fn n14_rename_keeps_pk_constraint_name() {
+    let (client, _server) = start(&["CREATE TABLE kr (id LONG PRIMARY KEY)"]).await;
+    client
+        .simple_query("ALTER TABLE kr RENAME TO kr_renamed")
+        .await
+        .unwrap();
+    let r = rows(
+        &client,
+        "SELECT conname FROM pg_constraint WHERE conrelid = \
+         (SELECT oid FROM pg_class WHERE relname='kr_renamed')",
+    )
+    .await;
+    assert_eq!(flat(&r), vec!["kr_pkey"], "N14 constraint name: {r:?}");
+}
+
+/// asyncpg resolves these builtin types from pg_type at connect time.
+#[tokio::test(flavor = "multi_thread")]
+async fn asyncpg_pg_type_rows_present() {
+    let (client, _server) = start(&[]).await;
+    let cases = [
+        ("char", 18, 0),
+        ("int2vector", 22, 21),
+        ("int2[]", 1005, 21),
+        ("oidvector", 30, 26),
+        ("oid[]", 1028, 26),
+        ("inet", 869, 0),
+    ];
+    for (name, oid, elem) in cases {
+        let r = rows(
+            &client,
+            &format!("SELECT oid,typelem FROM pg_type WHERE typname='{name}'"),
+        )
+        .await;
+        let oid_s = oid.to_string();
+        let elem_s = elem.to_string();
+        assert_eq!(r.len(), 1, "pg_type row for {name}: {r:?}");
+        assert_eq!(
+            r[0][0].as_deref(),
+            Some(oid_s.as_str()),
+            "{name} oid: {r:?}"
+        );
+        assert_eq!(
+            r[0][1].as_deref(),
+            Some(elem_s.as_str()),
+            "{name} typelem: {r:?}"
+        );
+    }
+}
+
+/// N16: rolled-back DML keeps the cumulative counters but must not leave
+/// `n_live_tup` overstating the (empty) table.
+#[tokio::test(flavor = "multi_thread")]
+async fn n16_rollback_live_tup_zero() {
+    let (client, _server) = start(&["CREATE TABLE rb (ts TIMESTAMP, v LONG)"]).await;
+    for sql in [
+        "BEGIN",
+        "INSERT INTO rb VALUES ('2026-12-11 10:00:00',1),('2026-12-11 10:01:00',2)",
+        "UPDATE rb SET v=9 WHERE v=1",
+        "DELETE FROM rb WHERE v=2",
+        "ROLLBACK",
+    ] {
+        client.simple_query(sql).await.unwrap();
+    }
+    let r = rows(
+        &client,
+        "SELECT n_tup_ins,n_tup_upd,n_tup_del,n_live_tup FROM pg_stat_user_tables WHERE relname='rb'",
+    )
+    .await;
+    assert_eq!(
+        flat(&r),
+        vec!["2", "1", "1", "0"],
+        "N16 rolled-back stats: {r:?}"
+    );
+}
+
+/// review-tz2 N8: `pg_type` must publish every common temporal / array / JSON
+/// type with its real PostgreSQL oid, typlen, typcategory, typelem and
+/// typarray. pgjdbc resolves type names (N10) and asyncpg array codecs from
+/// exactly these rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn tz_n8_pg_type_temporal_and_array_rows() {
+    let (client, _server) = start(&[]).await;
+    // oid, typname, typlen, typcategory, typelem, typarray
+    let want: &[(i64, &str, &str, &str, &str, &str)] = &[
+        (1082, "date", "4", "D", "0", "1182"),
+        (1083, "time", "8", "D", "0", "1183"),
+        (1114, "timestamp", "8", "D", "0", "1115"),
+        (1184, "timestamptz", "8", "D", "0", "1185"),
+        (1186, "interval", "16", "T", "0", "1187"),
+        (1266, "timetz", "12", "D", "0", "1270"),
+        (1182, "_date", "-1", "A", "1082", "0"),
+        (1183, "_time", "-1", "A", "1083", "0"),
+        (1115, "_timestamp", "-1", "A", "1114", "0"),
+        (1185, "_timestamptz", "-1", "A", "1184", "0"),
+        (1187, "_interval", "-1", "A", "1186", "0"),
+        (1270, "_timetz", "-1", "A", "1266", "0"),
+        (1009, "_text", "-1", "A", "25", "0"),
+        (114, "json", "-1", "U", "0", "199"),
+        (3802, "jsonb", "-1", "U", "0", "3807"),
+        (199, "_json", "-1", "A", "114", "0"),
+        (3807, "_jsonb", "-1", "A", "3802", "0"),
+    ];
+    let r = rows(
+        &client,
+        "SELECT oid, typname, typlen, typcategory, typelem, typarray FROM pg_type \
+         WHERE oid IN (1082,1083,1114,1184,1186,1266,1182,1183,1115,1185,1187,1270,1009,114,3802,199,3807) \
+         ORDER BY oid",
+    )
+    .await;
+    assert_eq!(r.len(), want.len(), "pg_type temporal rows: {r:?}");
+    let by_oid: std::collections::HashMap<i64, &Vec<Option<String>>> = r
+        .iter()
+        .map(|row| (row[0].as_deref().unwrap().parse::<i64>().unwrap(), row))
+        .collect();
+    for (oid, name, len, cat, elem, array) in want.iter().copied() {
+        let row = by_oid[&oid];
+        assert_eq!(row[1].as_deref(), Some(name), "typname for {oid}: {row:?}");
+        assert_eq!(row[2].as_deref(), Some(len), "typlen for {oid}: {row:?}");
+        assert_eq!(
+            row[3].as_deref(),
+            Some(cat),
+            "typcategory for {oid}: {row:?}"
+        );
+        assert_eq!(row[4].as_deref(), Some(elem), "typelem for {oid}: {row:?}");
+        assert_eq!(
+            row[5].as_deref(),
+            Some(array),
+            "typarray for {oid}: {row:?}"
+        );
+    }
+    // N10: pgjdbc looks up the type name by oid; these must not be NULL.
+    for (oid, name) in [(1186i64, "interval"), (1114, "timestamp"), (1082, "date")] {
+        let r = rows(
+            &client,
+            &format!("SELECT typname FROM pg_type WHERE oid = {oid}"),
+        )
+        .await;
+        assert_eq!(
+            r[0][0].as_deref(),
+            Some(name),
+            "pgTypeName for {oid}: {r:?}"
+        );
+    }
+}
+
+/// review-tz2 N9: clients that send no parameter OID hints (asyncpg) must get
+/// a typed ParameterDescription rather than OID 705. Casts and comparisons
+/// against typed columns are unambiguous; context-free placeholders stay
+/// unknown and explicit client hints are never overwritten.
+#[tokio::test(flavor = "multi_thread")]
+async fn tz_n9_parameter_type_inference() {
+    let engine = Engine::in_memory();
+    engine
+        .execute("CREATE TABLE tzp (ts TIMESTAMPTZ, d DATE, tm TIME, sym SYMBOL)")
+        .expect("create");
+    for (sql, want) in [
+        ("SELECT $1::timestamptz", Some(1184)),
+        ("SELECT $1::date", Some(1082)),
+        ("SELECT $1::time", Some(1083)),
+        ("SELECT $1::interval", Some(1186)),
+        ("SELECT sym FROM tzp WHERE ts >= $1", Some(1184)),
+    ] {
+        let p = engine
+            .prepare(sql)
+            .unwrap_or_else(|e| panic!("prepare {sql}: {e}"));
+        assert_eq!(p.param_types, vec![want], "{sql}: {p:?}");
+    }
+    // Edge: no inferrable context stays unknown. Non-temporal column
+    // comparisons keep the historical untyped-text behaviour.
+    for sql in [
+        "SELECT $1",
+        "SELECT sym FROM tzp WHERE d = $1",
+        "SELECT sym FROM tzp WHERE tm = $1",
+    ] {
+        let p = engine
+            .prepare(sql)
+            .unwrap_or_else(|e| panic!("prepare {sql}: {e}"));
+        assert_eq!(p.param_types, vec![None], "{sql}: {p:?}");
+    }
+    // Edge: an explicit client hint wins over inference.
+    let p = engine
+        .prepare_typed("SELECT sym FROM tzp WHERE ts >= $1", &[Some(1114)])
+        .expect("prepare hinted");
+    assert_eq!(p.param_types, vec![Some(1114)], "explicit hint: {p:?}");
+}

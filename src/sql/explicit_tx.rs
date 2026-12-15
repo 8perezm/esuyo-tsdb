@@ -95,6 +95,11 @@ pub(crate) struct ExplicitTxState {
     /// A statement failed inside this block: PostgreSQL then reports
     /// `idle in transaction (aborted)` until COMMIT/ROLLBACK (N12).
     aborted: bool,
+    /// Live row count of every user table when the block began. A
+    /// ROLLBACK uses this to correct `n_live_tup` for UPDATE/DELETE that
+    /// ran immediately (they published staged rows and cannot be undone
+    /// in storage, but must not overstate the estimate — review N16).
+    live_at_begin: BTreeMap<String, usize>,
 }
 
 /// Normalise a savepoint name the way PostgreSQL folds identifiers:
@@ -192,8 +197,25 @@ impl crate::Engine {
     /// BEGIN inside a block is a no-op here — the wire layer owns
     /// the “already in progress” notice, as in PostgreSQL).
     pub(crate) fn explicit_tx_begin(&self, session_id: u64) {
+        // Snapshot logical live counts so a later ROLLBACK can restore the
+        // estimate even though non-tx UPDATE/DELETE were applied in place.
+        let mut live_at_begin = BTreeMap::new();
+        {
+            let catalog = self
+                .catalog()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (name, handle) in catalog.iter() {
+                if !crate::sql::pg_compat::is_virtual_name(name) {
+                    live_at_begin.insert(name.clone(), handle.row_count_total());
+                }
+            }
+        }
         let mut map = self.explicit_txs_lock();
-        map.entry(session_id).or_default();
+        let st = map.entry(session_id).or_default();
+        if st.live_at_begin.is_empty() {
+            st.live_at_begin = live_at_begin;
+        }
         self.explicit_tx_any_active.store(true, Ordering::Relaxed);
     }
 
@@ -583,7 +605,24 @@ impl crate::Engine {
         if map.is_empty() {
             self.explicit_tx_any_active.store(false, Ordering::Relaxed);
         }
-        removed.map_or_else(Vec::new, |st| st.non_tx_effects)
+        let st = match removed {
+            Some(st) => st,
+            None => return Vec::new(),
+        };
+        // N16: a rolled-back block must not leave n_live_tup overstating the
+        // live rows. UPDATE/DELETE ran immediately (and published staged
+        // INSERTs first), so storage still holds their effects; apply a
+        // logical correction that restores the pre-block live count.
+        for (name, before) in &st.live_at_begin {
+            if let Ok(handle) = self.lookup_table(name) {
+                let after = handle.row_count_total();
+                let delta = *before as i64 - after as i64;
+                if delta != 0 {
+                    handle.table_stats().add_live_adjust(delta);
+                }
+            }
+        }
+        st.non_tx_effects
     }
 
     /// Publish every staged table all-or-nothing through the

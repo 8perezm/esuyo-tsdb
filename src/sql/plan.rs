@@ -883,6 +883,10 @@ pub struct WindowDef {
     pub partition_by: Vec<Expr>,
     /// `ORDER BY` keys.
     pub order_by: Vec<WindowOrder>,
+    /// Inline `ORDER BY` inside the `array_agg(... ORDER BY ...)` call with
+    /// `OVER`. These keys order the collected array but do not affect the
+    /// window's partitioning or frame (unlike `order_by`).
+    pub collect_order: Vec<WindowOrder>,
     /// Explicit frame, when given.
     pub frame: Option<WindowFrame>,
     /// Result type.
@@ -6711,6 +6715,7 @@ fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
         default: None,
         partition_by: distinct_on,
         order_by: win_order,
+        collect_order: Vec::new(),
         frame: None,
         ty: SqlType::Long,
     });
@@ -12125,10 +12130,14 @@ impl<'a> ExprPlanner<'a> {
             if !f.within_group.is_empty() {
                 return unsupported("WITHIN GROUP combined with OVER");
             }
-            if !agg_order.is_empty() {
+            // Inline `ORDER BY` inside `array_agg(... ORDER BY ...)` is
+            // allowed with OVER: it orders the collected array without
+            // changing the window frame. Other window aggregates keep the
+            // refusal (their frame semantics would be ambiguous).
+            if !agg_order.is_empty() && name != "array_agg" {
                 return unsupported("inline ORDER BY with OVER");
             }
-            return self.plan_window(&name, &arg_asts, distinct, over, filter_expr);
+            return self.plan_window(&name, &arg_asts, distinct, over, filter_expr, agg_order);
         }
 
         if let Some(agg) = AggFunc::from_name(&name) {
@@ -12154,7 +12163,10 @@ impl<'a> ExprPlanner<'a> {
                 return self.plan_financial_aggregate(agg, &arg_asts, &[], filter_expr);
             }
             if let AggFunc::Ext(ext) = agg {
-                if !agg_order.is_empty() {
+                // `json_agg`/`jsonb_agg` are collecting aggregates and
+                // honour inline ORDER BY (like array_agg/string_agg).
+                let json_ordered = matches!(ext, ExtAggFunc::JsonAgg | ExtAggFunc::JsonbAgg);
+                if !agg_order.is_empty() && !json_ordered {
                     return unsupported(format!("inline ORDER BY with {name}"));
                 }
                 // FILTER is folded into the first argument with the same
@@ -12163,7 +12175,7 @@ impl<'a> ExprPlanner<'a> {
                 // never contributes — including the two-argument functions
                 // (max_by/min_by, twap, regr_*) whose second operand is
                 // non-NULL: they check the first operand before using it.
-                return self.plan_ext_aggregate(ext, &arg_asts, distinct, &filter_expr);
+                return self.plan_ext_aggregate(ext, &arg_asts, distinct, &filter_expr, agg_order);
             }
             return self.plan_aggregate(agg, &arg_asts, distinct, filter_expr, agg_order);
         }
@@ -12602,6 +12614,7 @@ impl<'a> ExprPlanner<'a> {
         distinct: bool,
         over: &sast::WindowType,
         filter: Option<Expr>,
+        agg_order: Vec<AggregateOrder>,
     ) -> Result<Expr> {
         let raw_spec = match over {
             sast::WindowType::WindowSpec(spec) => spec.clone(),
@@ -12617,7 +12630,7 @@ impl<'a> ExprPlanner<'a> {
         // aggregates or nested windows.
         let saved_allow_window = self.allow_window;
         self.allow_window = false;
-        let planned = self.plan_window_inner(name, arg_asts, distinct, &spec, filter);
+        let planned = self.plan_window_inner(name, arg_asts, distinct, &spec, filter, agg_order);
         self.allow_window = saved_allow_window;
         planned
     }
@@ -12629,6 +12642,7 @@ impl<'a> ExprPlanner<'a> {
         distinct: bool,
         spec: &sast::WindowSpec,
         filter: Option<Expr>,
+        agg_order: Vec<AggregateOrder>,
     ) -> Result<Expr> {
         // FILTER is folded into the value argument of the aggregate
         // window functions (sum/avg/min/max/count and the moving
@@ -13052,9 +13066,10 @@ impl<'a> ExprPlanner<'a> {
                         | AggFunc::VarSamp
                         | AggFunc::VarPop
                         | AggFunc::Median
+                        | AggFunc::ArrayAgg
                 ) {
                     return unsupported(format!(
-                        "window aggregate {} (only sum/avg/min/max/count/stddev/variance/median are supported)",
+                        "window aggregate {} (only sum/avg/min/max/count/stddev/variance/median/array_agg are supported)",
                         agg.as_str()
                     ));
                 }
@@ -13095,9 +13110,17 @@ impl<'a> ExprPlanner<'a> {
                             agg.as_str()
                         ));
                     }
-                    let a = wrap_filter_arg(&filter, arg_expr(self, 0)?);
+                    let a = if agg == AggFunc::ArrayAgg && filter.is_some() {
+                        // The collecting window kernel keeps NULLs, so the
+                        // CASE-wrap used for other window aggregates would
+                        // insert spurious NULL elements.
+                        return unsupported("array_agg FILTER with OVER");
+                    } else {
+                        wrap_filter_arg(&filter, arg_expr(self, 0)?)
+                    };
                     let ty = match agg {
                         AggFunc::Count => SqlType::Long,
+                        AggFunc::ArrayAgg => SqlType::Array(array_oid_for(a.ty())),
                         AggFunc::Sum => {
                             require_numeric(a.ty(), "sum")?;
                             numeric_result_ty(a.ty())
@@ -13128,6 +13151,14 @@ impl<'a> ExprPlanner<'a> {
             }
         };
 
+        let collect_order: Vec<WindowOrder> = agg_order
+            .into_iter()
+            .map(|o| WindowOrder {
+                expr: o.expr,
+                desc: o.desc,
+                nulls_first: o.nulls_first,
+            })
+            .collect();
         Ok(self.register_window(WindowDef {
             func,
             arg,
@@ -13136,6 +13167,7 @@ impl<'a> ExprPlanner<'a> {
             default,
             partition_by,
             order_by,
+            collect_order,
             frame,
             ty,
         }))
@@ -13151,6 +13183,7 @@ impl<'a> ExprPlanner<'a> {
         arg_asts: &[sast::FunctionArg],
         distinct: bool,
         filter: &Option<Expr>,
+        order_by: Vec<AggregateOrder>,
     ) -> Result<Expr> {
         let name = func.as_str();
         let is_json = matches!(
@@ -13290,7 +13323,7 @@ impl<'a> ExprPlanner<'a> {
             arg: Some(first),
             extra_args: extra,
             delim: None,
-            order_by: Vec::new(),
+            order_by,
             distinct,
             star: false,
             ty,
@@ -13450,11 +13483,6 @@ impl<'a> ExprPlanner<'a> {
         if !order_by.is_empty() && !matches!(func, AggFunc::ArrayAgg | AggFunc::StringAgg) {
             return unsupported(format!("inline ORDER BY with {}", func.as_str()));
         }
-        if filter.is_some() && func == AggFunc::ArrayAgg {
-            // This engine's array_agg keeps NULLs, so the CASE-wrap
-            // rewrite would wrongly insert NULL elements; refuse.
-            return unsupported("array_agg with FILTER clause");
-        }
         let star = arg_asts.len() == 1
             && matches!(
                 &arg_asts[0],
@@ -13537,7 +13565,19 @@ impl<'a> ExprPlanner<'a> {
             _ => return unsupported("named arguments in aggregate calls"),
         };
         let arg = self.plan(arg_ast, false)?;
-        let arg = wrap_filter_arg(&filter, arg);
+        // `array_agg` keeps NULL inputs as array elements, so folding
+        // FILTER into the argument with `CASE WHEN p THEN arg END` would
+        // insert spurious NULLs. Instead carry the filter's boolean as a
+        // trailing operand; the array_agg kernel skips rows whose flag is
+        // not TRUE (exactly PostgreSQL's FILTER semantics) while keeping
+        // genuine NULL inputs. Every other aggregate keeps the CASE wrap.
+        let mut filter_extra: Vec<Expr> = Vec::new();
+        let arg = if func == AggFunc::ArrayAgg && filter.is_some() {
+            filter_extra.push(filter.clone().expect("checked above"));
+            arg
+        } else {
+            wrap_filter_arg(&filter, arg)
+        };
         let ty = match func {
             AggFunc::Count => SqlType::Long,
             AggFunc::Sum => {
@@ -13582,7 +13622,7 @@ impl<'a> ExprPlanner<'a> {
         let def = AggregateDef {
             func,
             arg: Some(arg),
-            extra_args: Vec::new(),
+            extra_args: filter_extra,
             delim: agg_delim,
             order_by,
             distinct,

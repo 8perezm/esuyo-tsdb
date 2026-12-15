@@ -190,9 +190,12 @@ impl crate::Engine {
                 "statement requires {param_count} parameters, exceeding the maximum of {MAX_PLACEHOLDER_PARAMS}"
             )));
         }
-        let hints: Vec<Option<u32>> = (0..param_count)
+        let mut hints: Vec<Option<u32>> = (0..param_count)
             .map(|i| param_oids.get(i).copied().flatten())
             .collect();
+        // asyncpg sends no parameter OIDs: infer typed slots from explicit
+        // casts and column comparisons so ParameterDescription is not OID 705.
+        infer_param_types(&stmt, self, &mut hints);
         // Plan with dummy literals; unknown-typed slots are tried as
         // NULL, then Long, Text and Timestamp so both `WHERE ts > $1`
         // and `LIMIT $1` plan successfully. Later modes (4, 5) retry
@@ -545,6 +548,234 @@ fn dummy_value(oid: Option<u32>) -> Value {
         }
         _ => Value::Null,
     }
+}
+
+/// PG parameter OID for a user column, honouring the typmod-encoded
+/// temporal kinds (DATE / TIME / TIMESTAMPTZ are all physically TIMESTAMP).
+fn column_param_oid(col: &crate::ColumnDef) -> u32 {
+    if col.is_date() {
+        return 1082;
+    }
+    if col.is_time() {
+        return 1083;
+    }
+    if col.is_timestamptz() {
+        return 1184;
+    }
+    match col.ty {
+        ColumnType::Bool => 16,
+        ColumnType::Short => 21,
+        ColumnType::Int => 23,
+        ColumnType::Long => 20,
+        ColumnType::Real => 700,
+        ColumnType::Float => 701,
+        ColumnType::Symbol => 25,
+        ColumnType::Timestamp => 1114,
+        ColumnType::Numeric => 1700,
+        ColumnType::Uuid => 2950,
+    }
+}
+
+/// PG parameter OID for an explicit cast target (`$1::timestamptz`).
+///
+/// Only temporal types are inferred: other casts keep the historical
+/// OID-705 behaviour so clients that pass text values for e.g. `::uuid`
+/// or `CAST(... AS smallint)` continue to work via server-side coercion.
+fn data_type_param_oid(dt: &sast::DataType) -> Option<u32> {
+    match dt {
+        // sqlparser yields `Tz` for the `timestamptz` spelling and
+        // `WithTimeZone` for `TIMESTAMP WITH TIME ZONE`; both are 1184.
+        sast::DataType::Timestamp(_, sast::TimezoneInfo::WithTimeZone | sast::TimezoneInfo::Tz) => {
+            Some(1184)
+        }
+        sast::DataType::Timestamp(_, _) => Some(1114),
+        sast::DataType::Date => Some(1082),
+        sast::DataType::Time(_, sast::TimezoneInfo::WithTimeZone | sast::TimezoneInfo::Tz) => {
+            Some(1266)
+        }
+        sast::DataType::Time(_, _) => Some(1083),
+        sast::DataType::Interval { .. } => Some(1186),
+        // PostgreSQL temporal aliases are parsed as custom type names.
+        sast::DataType::Custom(name, _) => {
+            let n = name
+                .0
+                .last()
+                .map(|p| p.to_string().to_ascii_lowercase())
+                .unwrap_or_default();
+            match n.as_str() {
+                "date" => Some(1082),
+                "time" => Some(1083),
+                "timetz" => Some(1266),
+                "timestamp" => Some(1114),
+                "timestamptz" | "timestamp with time zone" => Some(1184),
+                "interval" => Some(1186),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn placeholder_slot(e: &sast::Expr) -> Option<usize> {
+    match e {
+        sast::Expr::Nested(inner) => placeholder_slot(inner),
+        sast::Expr::Value(v) => match &v.value {
+            sast::Value::Placeholder(p) => placeholder_index(p).and_then(|n| n.checked_sub(1)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// (optional qualifier, column name) for an identifier expression.
+fn column_ref_name(e: &sast::Expr) -> Option<(Option<String>, String)> {
+    match e {
+        sast::Expr::Identifier(id) => Some((None, id.value.to_ascii_lowercase())),
+        sast::Expr::CompoundIdentifier(ids) => {
+            let name = ids.last()?.value.to_ascii_lowercase();
+            let qual = if ids.len() >= 2 {
+                Some(ids[ids.len() - 2].value.to_ascii_lowercase())
+            } else {
+                None
+            };
+            Some((qual, name))
+        }
+        sast::Expr::Nested(inner) => column_ref_name(inner),
+        _ => None,
+    }
+}
+
+/// (alias, columns) for the user tables in a statement's FROM clauses.
+/// Resolving against these rather than all tables avoids falsely treating an
+/// unqualified `ts` as ambiguous when only one table in the query has it.
+fn from_table_columns(
+    stmt: &sast::Statement,
+    users: &[UserInfo],
+) -> Vec<(String, Vec<crate::ColumnDef>)> {
+    fn collect(
+        q: &sast::Query,
+        users: &[UserInfo],
+        out: &mut Vec<(String, Vec<crate::ColumnDef>)>,
+    ) {
+        if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+            for tfj in &sel.from {
+                let factors =
+                    std::iter::once(&tfj.relation).chain(tfj.joins.iter().map(|j| &j.relation));
+                for tf in factors {
+                    if let sast::TableFactor::Table { name, alias, .. } = tf {
+                        let tname = name
+                            .0
+                            .last()
+                            .map(|p| p.to_string().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if let Some(u) = users.iter().find(|u| u.name.eq_ignore_ascii_case(&tname))
+                        {
+                            let a = alias
+                                .as_ref()
+                                .map(|a| a.name.value.to_ascii_lowercase())
+                                .unwrap_or_else(|| tname.clone());
+                            out.push((a, u.schema.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let sast::Statement::Query(q) = stmt {
+        collect(q, users, &mut out);
+    }
+    out
+}
+
+/// Fill unhinted parameter slots with a type inferred from unambiguous
+/// syntactic context. asyncpg sends no parameter OIDs and trusts the server's
+/// `ParameterDescription`; without this every parameter is reported as OID
+/// 705 (unknown) and asyncpg refuses to bind temporal (and other typed)
+/// arguments. Two unambiguous contexts are recognised:
+///
+///   * an explicit cast — `$1::timestamptz` has type 1184;
+///   * a comparison against a typed column — `WHERE ts >= $1` with `ts`
+///     TIMESTAMPTZ has type 1184.
+///
+/// A column whose type differs across the tables referenced by the query is
+/// left unknown rather than guessed.
+fn infer_param_types(stmt: &sast::Statement, engine: &crate::Engine, hints: &mut [Option<u32>]) {
+    if hints.iter().all(|h| h.is_some()) {
+        return;
+    }
+    let users = gather_users(engine);
+    let tables = from_table_columns(stmt, &users);
+    let resolve = |qualifier: Option<&str>, name: &str| -> Option<u32> {
+        let candidates: Vec<&Vec<crate::ColumnDef>> = match qualifier {
+            Some(q) => tables
+                .iter()
+                .filter(|(a, _)| a.eq_ignore_ascii_case(q))
+                .map(|(_, cols)| cols)
+                .collect(),
+            None => tables.iter().map(|(_, cols)| cols).collect(),
+        };
+        let mut found: Option<u32> = None;
+        for cols in candidates {
+            if let Some(c) = cols.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+                let oid = column_param_oid(c);
+                match found {
+                    None => found = Some(oid),
+                    Some(prev) if prev != oid => return None,
+                    _ => {}
+                }
+            }
+        }
+        found
+    };
+    let _ = walk_statement(stmt, &mut |e: &sast::Expr| {
+        // `$1::type`
+        if let sast::Expr::Cast {
+            expr, data_type, ..
+        } = e
+        {
+            if let Some(slot) = placeholder_slot(expr).and_then(|i| hints.get_mut(i)) {
+                if slot.is_none() {
+                    *slot = data_type_param_oid(data_type);
+                }
+            }
+        }
+        // `col <cmp> $1` / `$1 <cmp> col`
+        if let sast::Expr::BinaryOp { left, op, right } = e {
+            let cmp = matches!(
+                op,
+                sast::BinaryOperator::Eq
+                    | sast::BinaryOperator::NotEq
+                    | sast::BinaryOperator::Lt
+                    | sast::BinaryOperator::LtEq
+                    | sast::BinaryOperator::Gt
+                    | sast::BinaryOperator::GtEq
+            );
+            if cmp {
+                let pair = [
+                    (placeholder_slot(left), column_ref_name(right)),
+                    (placeholder_slot(right), column_ref_name(left)),
+                ];
+                for (slot_idx, col) in pair {
+                    if let (Some(i), Some((qual, name))) = (slot_idx, col) {
+                        if let Some(slot) = hints.get_mut(i) {
+                            if slot.is_none() {
+                                // Only a TIMESTAMPTZ column comparison is
+                                // unambiguous enough to type a parameter:
+                                // plain timestamp/uuid/smallint columns are
+                                // historically bound as untyped text by
+                                // clients and must keep working.
+                                if resolve(qual.as_deref(), &name) == Some(1184) {
+                                    *slot = Some(1184);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2844,6 +3075,21 @@ fn rewrite_expr(
             *expr = sast::Expr::Value(sast::Value::SingleQuotedString("public".to_string()).into());
             return;
         }
+        // An `_pg_expandarray(...)` composite is expanded into real key rows
+        // by the TVF layer (`tvf::transform_expandarray_srf`). Leave its
+        // `.x`/`.n` field accesses intact so that rewrite can see them.
+        let mut has_expandarray = false;
+        let _ = walk_expr_read(root, &mut |x: &sast::Expr| {
+            if let sast::Expr::Function(f) = x {
+                if func_last_name(f) == "_pg_expandarray" {
+                    has_expandarray = true;
+                }
+            }
+            Ok(())
+        });
+        if has_expandarray {
+            return;
+        }
         // pgjdbc metadata queries subscript / field-access catalog
         // array columns (`con.confkey[pos.n]`,
         // `(information_schema._pg_expandarray(i.indkey)).n`,
@@ -2908,13 +3154,11 @@ fn rewrite_expr(
     // a two-element literal array; the ANY rewrite below turns it into IN.
     if let sast::Expr::Function(f) = expr {
         let name = func_last_name(f);
-        // `information_schema._pg_expandarray(<catalog array>)`: the
-        // virtual catalogs it expands (`pg_index`, `pg_constraint`, …)
-        // are empty stubs, and the `.x`/`.n` field accesses over its
-        // result are degraded to NULL by the CompoundFieldAccess
-        // rewrite above — NULL here keeps the whole shape NULL.
-        if catalog_only && name == "_pg_expandarray" {
-            *expr = sast::Expr::Value(sast::Value::Null.into());
+        // `_pg_expandarray(<catalog key vector>)` is a set-returning
+        // function expanded by the TVF layer into `(x, n)` rows over
+        // `_key_columns`. Do not degrade it here: pgjdbc's getPrimaryKeys
+        // and getIndexInfo rely on `.n` for KEY_SEQ / ORDINAL_POSITION.
+        if name == "_pg_expandarray" {
             return;
         }
         // `date_part('epoch', interval '…')` (function form of the
@@ -5904,7 +6148,14 @@ fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
     snapshot
         .into_iter()
         .map(|(_key, handle)| UserInfo {
-            row_count: handle.row_count_total(),
+            // `n_live_tup` is a logical estimate: undo the correction from
+            // rolled-back non-tx DML (review N16) while the physical row
+            // count still reflects those applied statements.
+            row_count: {
+                let adj = handle.table_stats().live_adjust();
+                let live = handle.row_count_total() as i64 + adj;
+                live.max(0) as usize
+            },
             schema: handle.schema().to_vec(),
             // The catalog key is lowercased; the handle keeps the exact
             // spelling (quoted mixed-case identifiers retain their case).
@@ -7072,7 +7323,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- pg_type ---
-    let builtin_types: [(i64, &str, i64, &str); 16] = [
+    let builtin_types: [(i64, &str, i64, &str); 14] = [
         (16, "bool", 1, "B"),
         (20, "int8", 8, "N"),
         (21, "int2", 2, "N"),
@@ -7082,8 +7333,6 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         (701, "float8", 8, "N"),
         (1042, "bpchar", -1, "S"),
         (1043, "varchar", -1, "S"),
-        (1114, "timestamp", 8, "D"),
-        (1184, "timestamptz", 8, "D"),
         (19, "name", 64, "S"),
         (26, "oid", 4, "N"),
         (2205, "regclass", 4, "N"),
@@ -7162,6 +7411,93 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     nul(),
                 ]
             })
+            // Extra builtin types asyncpg discovers at connect time. Without
+            // these rows `conn.fetchval` for char/int2vector/int2[]/oidvector/
+            // oid[]/inet returns None and asyncpg has no codec, even though
+            // the column OIDs the wire layer emits are real. `typelem` marks
+            // the array/vector element OID; `typinput = -1` is the same
+            // never-equal regproc sentinel used for `array_in` elsewhere, so
+            // asyncpg's `typinput='pg_catalog.array_in'::regproc` array
+            // detection recognises the array forms.
+            .chain(
+                [
+                    // oid, name, typlen, byval, category, typelem, typarray, typinput, align
+                    (18i64, "char", 1i64, true, "S", 0i64, 1002i64, 0i64, "c"),
+                    (22, "int2vector", -2, false, "A", 21, 0, 0, "i"),
+                    (1005, "int2[]", -1, false, "A", 21, 0, -1, "i"),
+                    (30, "oidvector", -2, false, "A", 26, 0, 0, "i"),
+                    (1028, "oid[]", -1, false, "A", 26, 0, -1, "i"),
+                    (869, "inet", -1, false, "I", 0, 0, 0, "i"),
+                    // Temporal scalars (review-tz2 N8). `typelem`/`typarray`
+                    // are the real PostgreSQL OIDs so clients that resolve
+                    // type names / array element types from pg_type work.
+                    // oid, name, typlen, byval, category, typelem, typarray, typinput, align
+                    (1082, "date", 4, true, "D", 0, 1182, 0, "i"),
+                    (1083, "time", 8, true, "D", 0, 1183, 0, "i"),
+                    (1114, "timestamp", 8, true, "D", 0, 1115, 0, "i"),
+                    (1184, "timestamptz", 8, true, "D", 0, 1185, 0, "i"),
+                    (1186, "interval", 16, false, "T", 0, 1187, 0, "i"),
+                    (1266, "timetz", 12, false, "D", 0, 1270, 0, "i"),
+                    // Array types (category 'A', typelem = element oid).
+                    (1182, "_date", -1, false, "A", 1082, 0, -1, "i"),
+                    (1183, "_time", -1, false, "A", 1083, 0, -1, "i"),
+                    (1115, "_timestamp", -1, false, "A", 1114, 0, -1, "i"),
+                    (1185, "_timestamptz", -1, false, "A", 1184, 0, -1, "i"),
+                    (1187, "_interval", -1, false, "A", 1186, 0, -1, "i"),
+                    (1270, "_timetz", -1, false, "A", 1266, 0, -1, "i"),
+                    (1009, "_text", -1, false, "A", 25, 0, -1, "i"),
+                    (1000, "_bool", -1, false, "A", 16, 0, -1, "i"),
+                    (1007, "_int4", -1, false, "A", 23, 0, -1, "i"),
+                    (1016, "_int8", -1, false, "A", 20, 0, -1, "i"),
+                    (1021, "_float4", -1, false, "A", 700, 0, -1, "i"),
+                    (1022, "_float8", -1, false, "A", 701, 0, -1, "i"),
+                    (1014, "_bpchar", -1, false, "A", 1042, 0, -1, "i"),
+                    (1015, "_varchar", -1, false, "A", 1043, 0, -1, "i"),
+                    (1231, "_numeric", -1, false, "A", 1700, 0, -1, "i"),
+                    (2951, "_uuid", -1, false, "A", 2950, 0, -1, "i"),
+                    // JSON types and their arrays (review-tz2 N8).
+                    (114, "json", -1, false, "U", 0, 199, 0, "i"),
+                    (3802, "jsonb", -1, false, "U", 0, 3807, 0, "i"),
+                    (199, "_json", -1, false, "A", 114, 0, -1, "i"),
+                    (3807, "_jsonb", -1, false, "A", 3802, 0, -1, "i"),
+                ]
+                .into_iter()
+                .map(|(oid, name, len, byval, cat, elem, array, input, align)| {
+                    vec![
+                        lng(oid),
+                        txt(name),
+                        lng(NS_PG_CATALOG),
+                        lng(10),
+                        lng(len),
+                        boolean(byval),
+                        txt("b"),
+                        txt(cat),
+                        boolean(false),
+                        boolean(true),
+                        txt(","),
+                        lng(0),
+                        lng(elem),
+                        lng(array),
+                        lng(input),
+                        lng(0),
+                        lng(0),
+                        lng(0),
+                        lng(0),
+                        lng(0),
+                        lng(0),
+                        txt(align),
+                        txt("p"),
+                        boolean(false),
+                        lng(0),
+                        lng(-1),
+                        lng(0),
+                        lng(0),
+                        nul(),
+                        nul(),
+                        nul(),
+                    ]
+                }),
+            )
             .collect(),
     ));
 
@@ -7392,6 +7728,11 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("indclass", ColumnType::Symbol),
             col("indexprs", ColumnType::Symbol),
             col("indpred", ColumnType::Symbol),
+            // PostgreSQL 11+ / 15+ columns read by SQLAlchemy 2.x and
+            // pgjdbc. INCLUDE columns are not modelled, so indnkeyatts
+            // equals indnatts and NULLS NOT DISTINCT is always false.
+            col("indnkeyatts", ColumnType::Long),
+            col("indnullsnotdistinct", ColumnType::Bool),
         ],
         // One index per PRIMARY KEY / UNIQUE constraint. Clients
         // (SQLAlchemy get_indexes, pgjdbc getIndexInfo) read these
@@ -7454,6 +7795,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     nul(),
                     nul(),
                     nul(),
+                    lng(col_positions.len() as i64), // indnkeyatts
+                    boolean(false),                  // indnullsnotdistinct
                 ]
             })
             .collect(),
@@ -8342,6 +8685,11 @@ fn virtual_schema(name: &str) -> Vec<ColumnDef> {
             col("indclass", ColumnType::Symbol),
             col("indexprs", ColumnType::Symbol),
             col("indpred", ColumnType::Symbol),
+            // PostgreSQL 11+ / 15+ columns read by SQLAlchemy 2.x and
+            // pgjdbc. INCLUDE columns are not modelled, so indnkeyatts
+            // equals indnatts and NULLS NOT DISTINCT is always false.
+            col("indnkeyatts", ColumnType::Long),
+            col("indnullsnotdistinct", ColumnType::Bool),
         ],
         "pg_constraint" => vec![
             col("oid", ColumnType::Long),

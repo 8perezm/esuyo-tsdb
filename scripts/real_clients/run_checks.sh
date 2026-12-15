@@ -34,7 +34,14 @@ else:
 PYEOF
 [ $? -ne 0 ] && { echo "SERVER START FAILED"; cat "$LOG"; exit 99; }
 
-PSQL="$T/pgclient/usr/lib/postgresql/16/bin/psql"
+# Prefer a real psql 18 if one was installed under ~/bench/tools; fall
+# back to the psql 16 release already present.
+if [ -x "$T/pgclient/usr/lib/postgresql/18/bin/psql" ]; then
+  PSQL="${PSQL:-$T/pgclient/usr/lib/postgresql/18/bin/psql}"
+else
+  PSQL="${PSQL:-$T/pgclient/usr/lib/postgresql/16/bin/psql}"
+fi
+export PATH="$T/jdk21/bin:$PATH"
 export LD_LIBRARY_PATH="$T/libpq/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PGPASSWORD=review-catalog2-secret-1234567890
 echo "=== SETUP TABLES (before psql introspection) ==="
@@ -42,13 +49,18 @@ echo "=== SETUP TABLES (before psql introspection) ==="
   "CREATE TABLE IF NOT EXISTS trades (ts TIMESTAMP, id LONG PRIMARY KEY, sym SYMBOL)" 2>&1
 "$PSQL" -h 127.0.0.1 -p "$PORT" -U esuyo -d esuyo -c \
   "CREATE TABLE IF NOT EXISTS noix (ts TIMESTAMP, v LONG)" 2>&1
+# Keyed (2-column PK) and CLUSTER BY tables for psql meta-command checks.
+"$PSQL" -h 127.0.0.1 -p "$PORT" -U esuyo -d esuyo -c \
+  "CREATE TABLE IF NOT EXISTS keyed (ts TIMESTAMP, a LONG, b SYMBOL, PRIMARY KEY (a, b))" 2>&1
+"$PSQL" -h 127.0.0.1 -p "$PORT" -U esuyo -d esuyo -c \
+  "CREATE TABLE IF NOT EXISTS cl (ts TIMESTAMP, sym SYMBOL, v LONG) CLUSTER BY (sym)" 2>&1
 # CREATE VIEW IF NOT EXISTS is not a supported spelling; the view already
 # existing from a prior run is fine, so silence that setup-only error.
 "$PSQL" -h 127.0.0.1 -p "$PORT" -U esuyo -d esuyo -c \
   "CREATE VIEW IF NOT EXISTS vw_trades AS SELECT ts, id FROM trades" >/dev/null 2>&1 || true
 
 echo "=== PSQL META-COMMANDS ==="
-for cmd in '\dt' '\dv' '\di' '\d trades' '\d+' '\df' '\l' '\dn' '\du'; do
+for cmd in '\dt' '\dv' '\di' '\d trades' '\d keyed' '\d+ keyed' '\d cl' '\d+ cl' '\d+' '\df' '\l' '\dn' '\du'; do
   echo "--- $cmd ---"
   timeout 30 "$PSQL" -h 127.0.0.1 -p "$PORT" -U esuyo -d esuyo -c "$cmd" 2>&1 | head -25
 done
