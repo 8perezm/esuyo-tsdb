@@ -460,6 +460,9 @@ struct WritersState {
     clock: u64,
     open_files: usize,
     dirty_evicted: HashSet<Date>,
+    /// The compression count at which each partition was last seen
+    /// to be uncompressed (see `refuse_if_compressed_since_checked`).
+    uncompressed_at: HashMap<Date, u64>,
 }
 
 impl WritersState {
@@ -726,6 +729,14 @@ impl Table {
         }
     }
 
+    /// Whether `date` is currently auto-seal-held (an in-place COPY
+    /// tail is open on it). Vacuum publish consults the same hold:
+    /// flipping the generation would scramble the invisible tail's
+    /// recorded coordinates exactly like a seal permutation would.
+    pub(crate) fn auto_seal_hold(&self, date: Date) -> bool {
+        crate::lock(&self.auto_seal_holds).contains(&date)
+    }
+
     /// Hold (or release) the `append`-triggered auto-seal of
     /// `date` for one in-flight standalone DELETE scan (see the
     /// `delete_holds` field). Refcounted: balanced set/release
@@ -820,6 +831,23 @@ impl Table {
     pub(crate) fn partition_generation_is_compressed(&self, date: Date) -> bool {
         let storage = resolve_storage_dir(&self.partition_path(date));
         crate::compression::generation_is_compressed(&storage)
+    }
+
+    /// [`Self::refuse_if_compressed`] for the INSERT path, which must
+    /// not make file system calls per statement: the disk is read
+    /// again only after something in this process was compressed.
+    fn refuse_if_compressed_since_checked(&self, date: Date) -> Result<()> {
+        // Read before looking, so a concurrent publish forces another
+        // look next time.
+        let count = crate::compression::compressions_published();
+        if crate::lock(&self.writers).uncompressed_at.get(&date) == Some(&count) {
+            return Ok(());
+        }
+        self.refuse_if_compressed(date)?;
+        crate::lock(&self.writers)
+            .uncompressed_at
+            .insert(date, count);
+        Ok(())
     }
 
     fn refuse_if_compressed(&self, date: Date) -> Result<()> {
@@ -1233,12 +1261,7 @@ impl Table {
         if path.join(".closed").exists() {
             return Err(Error::PartitionClosed(date));
         }
-        // Checked only when no writer is open: compression drops the
-        // writer first, and these are file system calls that would
-        // otherwise be paid on every INSERT.
-        if !crate::lock(&self.writers).contains(date) {
-            self.refuse_if_compressed(date)?;
-        }
+        self.refuse_if_compressed_since_checked(date)?;
         let mut writers = crate::lock(&self.writers);
         if writers.contains(date) {
             writers.touch(date);
@@ -1365,11 +1388,8 @@ impl Table {
             return Err(Error::PartitionClosed(date));
         }
         // Even with `.closed` lost, a compressed live generation
-        // must never gain raw column files (I7). Not needed, and not
-        // paid for, when a writer is already open.
-        if !crate::lock(&self.writers).contains(date) {
-            self.refuse_if_compressed(date)?;
-        }
+        // must never gain raw column files (I7).
+        self.refuse_if_compressed_since_checked(date)?;
         let materialized = self.materialize(columns)?;
         let rows = materialized.first().map_or(0, ColumnData::len);
         // Phase 7a auto-seal trigger: the first batch landing in a
@@ -1695,6 +1715,138 @@ impl Table {
             )));
         }
         crate::compression::check_compressible(&root, &self.schema, true)
+    }
+
+    /// Flush + drop `date`'s writer and return `(partition_root,
+    /// schema)` for a lock-free vacuum build/prediction.
+    pub(crate) fn prepare_vacuum(&self, date: Date) -> Result<(PathBuf, Vec<ColumnDef>)> {
+        self.ensure_writable()?;
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        let was_dirty: bool;
+        {
+            let mut writers = crate::lock(&self.writers);
+            was_dirty = writers.take_dirty(date);
+            if let Some(mut writer) = writers.remove(date) {
+                writer.sync_all()?;
+            }
+        }
+        if was_dirty {
+            self.sync_partition_files(date)?;
+        }
+        Ok((root, self.schema.clone()))
+    }
+
+    /// `(source_desc, expected_desc)` for a replicated vacuum of
+    /// `date` (leader prediction; equal descs = nothing to log).
+    pub(crate) fn vacuum_source_desc(
+        &self,
+        date: Date,
+    ) -> Result<(
+        crate::partition::LayoutDesc,
+        crate::partition::LayoutDesc,
+        usize,
+    )> {
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        crate::vacuum::predict_vacuum_desc(&root, &self.schema)
+    }
+
+    /// Synchronously vacuum `date`: build lock-free, publish under
+    /// the writers guard. No-op when nothing is reclaimable.
+    pub fn vacuum_partition(&self, date: Date) -> Result<crate::vacuum::VacuumOutcome> {
+        self.ensure_writable()?;
+        let (root, schema) = self.prepare_vacuum(date)?;
+        for _ in 0..3 {
+            let fence = crate::vacuum::vacuum_fence_of(&root, &schema, self.schema_version())?;
+            let below = fence
+                .deleted
+                .as_ref()
+                .map_or(0, |d| d.deleted_below(fence.rows));
+            if below == 0 {
+                return Ok(crate::vacuum::VacuumOutcome {
+                    rows: fence.rows,
+                    generation: fence.generation,
+                    deleted_removed: 0,
+                    elapsed_ms: 0,
+                    already_vacuumed: true,
+                    superseded_cleanup: Vec::new(),
+                });
+            }
+            let built = crate::vacuum::build_vacuum_generation(&root, &schema, fence, true)?;
+            let tmp_dir = built.tmp_dir.clone();
+            let decoded_dir = built.decoded_dir.clone();
+            let result = self.with_writers_for_seal(date, || {
+                crate::vacuum::publish_built_vacuum(&root, &schema, built, true)
+            });
+            match result {
+                Ok(mut o) => {
+                    // Writers guard released: deferred superseded
+                    // cleanup runs here, never under the guard.
+                    crate::vacuum::run_superseded_cleanup(&o.superseded_cleanup);
+                    o.superseded_cleanup.clear();
+                    return Ok(o);
+                }
+                Err(Error::SchemaChanged(_)) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    if let Some(d) = &decoded_dir {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    if let Some(d) = &decoded_dir {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(Error::SchemaChanged(format!(
+            "partition {} changed during vacuum; retry VACUUM",
+            root.display()
+        )))
+    }
+
+    /// Like [`Self::compress_source_desc`] but an *open* partition is
+    /// not an error: the SQL `COMPRESS TABLE` preflight uses this for
+    /// older-than-newest dates it will close itself as part of the
+    /// command (the close is logged/replicated separately, exactly
+    /// like `Engine::close_partition`). The tombstone refusal still
+    /// applies here; callers that will seal-vacuum via the close
+    /// consult [`Self::has_live_tombstone`] instead.
+    pub(crate) fn compress_source_desc_maybe_open(
+        &self,
+        date: Date,
+    ) -> Result<Option<crate::partition::LayoutDesc>> {
+        let root = self.partition_path(date);
+        if !root.is_dir() {
+            return Err(Error::Unsupported(format!(
+                "partition {} for table {:?} does not exist",
+                root.display(),
+                self.name
+            )));
+        }
+        crate::compression::check_compressible(&root, &self.schema, false)
+    }
+
+    /// Whether `date` carries a live tombstone pointer (see
+    /// [`crate::compression::partition_has_live_tombstone`]).
+    pub(crate) fn has_live_tombstone(&self, date: Date) -> Result<bool> {
+        crate::compression::partition_has_live_tombstone(&self.partition_path(date), &self.schema)
     }
 
     /// Current layout descriptor of `date`'s partition.
@@ -2249,6 +2401,12 @@ mod tests {
 
         // Lose the marker: the fence must not depend on it.
         fs::remove_file(part_path.join(".closed")).expect("remove closed marker");
+        // The engine's compress path drops the partition writer before
+        // publishing the compressed generation (the append fence in
+        // `append` only pays the manifest check when no writer is
+        // open); this test compressed the directory directly, so drop
+        // the still-cached writer the same way before asserting.
+        table.drop_writer_for_date(date).expect("drop writer");
         assert!(
             matches!(
                 table.append_columns(date, batch(base_ts + 9_999, 1.0)),

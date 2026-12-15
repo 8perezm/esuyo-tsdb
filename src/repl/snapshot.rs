@@ -162,6 +162,8 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
             || s.starts_with(".compress-tmp-")
             || s.starts_with(".alter-decoded-")
             || s.starts_with(".seal-decoded-")
+            || s.starts_with(".vacuum-tmp-")
+            || s.starts_with(".vacuum-decoded-")
             || s.starts_with(".compression.tmp")
             || s.contains(".alter-tmp")
         {
@@ -176,12 +178,21 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
 
 fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-        for entry in fs::read_dir(dir)? {
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>, is_root: bool) -> Result<()> {
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            // A subdirectory unlinked by a background cleanup sweep
+            // (superseded generations are removed outside the
+            // seal-publish guard) since its parent was listed: skip
+            // the vanished subtree. The root itself must exist.
+            Err(e) if !is_root && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in rd {
             let entry = entry?;
             let path = entry.path();
             if path.is_dir() {
-                visit(&path, out)?;
+                visit(&path, out, false)?;
             } else if path.is_file() {
                 out.push(path);
             }
@@ -189,7 +200,7 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
         Ok(())
     }
     if root.is_dir() {
-        visit(root, &mut out)?;
+        visit(root, &mut out, true)?;
     }
     out.sort();
     Ok(out)
@@ -204,8 +215,24 @@ fn rel_string(root: &Path, path: &Path) -> String {
 }
 
 /// Create a snapshot of `engine`'s data files into `dest_dir`, returning
-/// its manifest. The repl write lock is held for the copy so the seq in
-/// the manifest matches the files exactly.
+/// its manifest. Two phases:
+///
+/// 1. *Capture* (pipeline barrier + repl write lock + snapshot gate
+///    held): settle background seal/vacuum publishes, flush writers,
+///    and record the manifest seq, visible counts, per-file copy
+///    limits, the file list, and the bytes of every file that can
+///    change non-append-only (pointers, tombstone/patch payloads,
+///    staging, schema/catalog files). This is the only phase that
+///    stalls INSERTs, and it is metadata-sized.
+/// 2. *Copy* (locks released; the seal-publish guard and a catalog
+///    read guard stay held, so generation flips and DDL cannot move
+///    files under the copy): append-only column prefixes are copied
+///    capped at the captured limits — concurrent INSERTs extend the
+///    files past those limits, which the copy simply does not read —
+///    and captured bytes are written verbatim. The manifest is
+///    therefore exactly the tree at the captured seq while INSERTs
+///    keep flowing (their records sit after `seq` and replay on the
+///    follower after install, as with any post-snapshot write).
 pub fn create_snapshot(
     engine: &crate::Engine,
     state: &ReplState,
@@ -235,10 +262,27 @@ pub fn create_snapshot(
     // either lock (nor `seal_publish`, taken below only AFTER the
     // drain, so the worker cannot be blocked on it while we wait).
     crate::bg_seal::wait_all_settled(&root);
-    // Also block generation flips from the background seal worker: its
-    // publish does not take `repl_write_lock`, so without this guard it
-    // could rename/delete generation files while we walk and copy them.
+    // Same drain for background VACUUM publishes: a `VacuumPartition`
+    // record advances `applied_seq` at schedule time, so capturing seq
+    // with its flip still pending would copy pre-vacuum files under a
+    // seq that already includes the record (the follower would then
+    // skip the record on replay and miss the publish entirely).
+    crate::bg_vacuum::wait_all_settled(&root);
+    // Also block generation flips from the background seal/vacuum
+    // workers: their publishes do not take `repl_write_lock`, so
+    // without this guard they could rename/delete generation files
+    // while we walk and copy them. Held through the phase-2 copy:
+    // publishes wait, but INSERT appends (which never flip a
+    // generation) keep flowing.
     let _seal_pub = crate::cluster::seal_publish_guard();
+    // Block DDL (CREATE/DROP/ALTER take the catalog write lock) for
+    // the whole snapshot: a DROP deleting a table directory mid-copy
+    // would tear the captured tree. INSERTs only read the catalog, so
+    // they are unaffected. Held to the end of the function.
+    let _catalog_read = match engine.catalog().read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
     let _gate = state.snapshot_gate_write();
     // Blocked-seq manifest (design §5.4 / A3): while a COPY
     // transaction is open, its `TX_CHUNK` records sit at/after
@@ -263,6 +307,10 @@ pub fn create_snapshot(
     // tx's tail), and only the visible prefix may be copied, or the
     // follower would expose uncommitted rows it can never truncate.
     let mut trunc_limits: HashMap<String, u64> = HashMap::new();
+    // Storage dirs whose generation is compressed (immutable while
+    // the seal-publish guard above is held): their files are copied
+    // in phase 2 capped at their captured lengths.
+    let mut compressed_storage_rels: HashSet<String> = HashSet::new();
     let mut visible_section: Vec<SnapshotVisible> = Vec::new();
     {
         let catalog = match engine.catalog().read() {
@@ -294,19 +342,20 @@ pub fn create_snapshot(
                 let Ok(storage_rel) = storage.strip_prefix(&root) else {
                     continue;
                 };
+                let storage_rel_s = storage_rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
                 // Compressed generation: NEVER truncate its files to
                 // the visible prefix — encoded columns have no raw
                 // file, and RAW siblings in a mixed generation must
                 // keep manifest length (tombstone rows stay physical
                 // for bitmap positions even when invisible).
                 if crate::compression::generation_is_compressed(&storage) {
+                    compressed_storage_rels.insert(storage_rel_s);
                     continue;
                 }
-                let storage_rel_s = storage_rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
                 for def in handle.schema() {
                     let offsets_rel = format!("{storage_rel_s}/{}", def.name);
                     if def.is_variable_numeric() {
@@ -380,7 +429,49 @@ pub fn create_snapshot(
             }
         }
     }
-    let mut entries = Vec::new();
+    // Referenced UPDATE patch files (UPDATE design §7 mirror of the
+    // bitmap rule above): a `.upd-<txid>.bin` is data ONLY when a
+    // `.updated` pointer in the same tree references it.
+    let mut referenced_patches = std::collections::HashSet::new();
+    for f in &files {
+        if f.file_name()
+            .is_some_and(|n| n == crate::partition::UPDATED_POINTER_FILE)
+        {
+            if let Ok(Some(ptr)) =
+                crate::partition::UpdatedPointer::read_from(f.parent().unwrap_or(&root))
+            {
+                referenced_patches
+                    .insert(f.with_file_name(crate::partition::updated_patch_file_name(ptr.txid)));
+            }
+        }
+    }
+    // Phase 1 (still locked): build the copy plan. Append-only files
+    // (live column files, capped at their visible-prefix limits, and
+    // immutable generation/compressed files, capped at their captured
+    // lengths) are copied in phase 2, after the locks drop. Every
+    // other file — pointers, referenced tombstone/patch payloads,
+    // open-tx staging, schema/catalog files — can change
+    // non-append-only (rename flips, supersede deletes, abort
+    // cleanup) once writes resume, so its bytes are captured now.
+    enum CopyBytes {
+        Captured(Vec<u8>),
+        Capped(u64),
+    }
+    struct CopyItem {
+        rel: PathBuf,
+        rel_s: String,
+        bytes: CopyBytes,
+        /// Generation-class file (under a `gen-*` dir or a compressed
+        /// storage dir): the deferred superseded-generation cleanup
+        /// sweep unlinks these OUTSIDE the seal-publish guard, so one
+        /// can vanish between the walk and the copy. A vanished file
+        /// is safe to skip — cleanup only unlinks superseded
+        /// generations, and the generation referenced at capture
+        /// cannot flip while this snapshot holds the guard. Live
+        /// (truncation-capped) files keep the strict error path.
+        vanish_ok: bool,
+    }
+    let mut plan: Vec<CopyItem> = Vec::new();
     for file in files {
         let rel = file.strip_prefix(&root).unwrap_or(&file).to_path_buf();
         if is_skipped_rel(&rel, &open_txids) {
@@ -390,7 +481,11 @@ pub fn create_snapshot(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if fname.ends_with(".bm.tmp") || fname == ".deleted.tmp" {
+        if fname.ends_with(".bm.tmp")
+            || fname == ".deleted.tmp"
+            || fname.ends_with(".bin.tmp")
+            || fname == ".updated.tmp"
+        {
             continue;
         }
         if fname.starts_with(".del-")
@@ -399,19 +494,118 @@ pub fn create_snapshot(
         {
             continue;
         }
-        let rel_s = rel_string(&root, &file);
-        let mut bytes = fs::read(&file)?;
-        if let Some(limit) = trunc_limits.get(&rel_s) {
-            bytes.truncate((*limit).min(bytes.len() as u64) as usize);
+        if fname.starts_with(".upd-")
+            && fname.ends_with(".bin")
+            && !referenced_patches.contains(&file)
+        {
+            continue;
         }
+        let rel_s = rel_string(&root, &file);
+        let is_pointer_or_payload = fname == crate::partition::DELETED_POINTER_FILE
+            || fname == crate::partition::UPDATED_POINTER_FILE
+            || fname.starts_with(".del-")
+            || fname.starts_with(".upd-")
+            || crate::partition::tx_staging_txid(&fname).is_some();
+        let under_gen_dir = rel
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with("gen-"));
+        let under_compressed = compressed_storage_rels
+            .iter()
+            .any(|s| rel_s.starts_with(&format!("{s}/")));
+        let vanish_ok = under_gen_dir || under_compressed;
+        let bytes = if !is_pointer_or_payload {
+            if let Some(limit) = trunc_limits.get(&rel_s) {
+                CopyBytes::Capped(*limit)
+            } else if vanish_ok {
+                match fs::metadata(&file) {
+                    Ok(m) => CopyBytes::Capped(m.len()),
+                    // Superseded generation unlinked by the deferred
+                    // cleanup sweep since the walk: not referenced by
+                    // the captured tree, so skipping it is exact.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                CopyBytes::Captured(fs::read(&file)?)
+            }
+        } else {
+            CopyBytes::Captured(fs::read(&file)?)
+        };
+        plan.push(CopyItem {
+            rel,
+            rel_s,
+            bytes,
+            vanish_ok,
+        });
+    }
+    // Phase 1 complete: the manifest seq, visible limits, file list
+    // and captured bytes all describe the same instant. Release the
+    // barrier and repl write lock so INSERTs resume; `_gate`
+    // (snapshot gate WRITE), `_seal_pub` (no generation flips) and
+    // `_catalog_read` (no DDL) stay held through the phase-2 copy.
+    // The gate blocks every apply EXCEPT append-class records
+    // (Append/TxChunk/delete-staging — see `apply_log_record_inner`):
+    // INSERTs keep flowing into the files past the captured limits,
+    // while destructive applies that unlink or rename live files
+    // (DROP TABLE deletes partition dirs before unregistering from
+    // the catalog; RENAME renames dirs before the catalog swap)
+    // queue behind the copy instead of tearing it. Phase-1
+    // consistency is unaffected: appends were already excluded by
+    // the barrier + repl write lock held above, which every apply
+    // path also takes.
+    drop(_wlock);
+    drop(_barrier);
+    let mut entries = Vec::new();
+    for item in plan {
+        let bytes = match item.bytes {
+            CopyBytes::Captured(b) => b,
+            CopyBytes::Capped(limit) => {
+                // Read at most the captured prefix: concurrent appends
+                // extend the live file past it and are not read. A
+                // file that shrank below the limit (invisible-tail
+                // rollback) copies short — the manifest records the
+                // actual bytes, and install replays from `seq`.
+                let mut f = match fs::File::open(root.join(&item.rel)) {
+                    Ok(f) => f,
+                    // Superseded generation unlinked by the deferred
+                    // cleanup sweep after capture: not referenced by
+                    // the captured tree, so omit it from the manifest.
+                    Err(e) if item.vanish_ok && e.kind() == std::io::ErrorKind::NotFound => {
+                        continue
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let mut buf = Vec::new();
+                // Read in slices and yield between them while an
+                // INSERT stream is flowing (same signal as the gentle
+                // DELETE scan): an unpaced copy of a large tree would
+                // otherwise trade the old lock stall for diffuse
+                // disk/CPU contention on every concurrent INSERT.
+                let mut chunk = vec![0u8; 256 * 1024];
+                let mut remaining = limit;
+                while remaining > 0 {
+                    let want = (remaining.min(chunk.len() as u64)) as usize;
+                    let n = f.read(&mut chunk[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    remaining -= n as u64;
+                    if crate::delete_sched::inserts_active() {
+                        std::thread::yield_now();
+                    }
+                }
+                buf
+            }
+        };
         let crc = crc32c(&bytes);
-        let dest = dest_dir.join(&rel);
+        let dest = dest_dir.join(&item.rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(&dest, &bytes)?;
         entries.push(SnapshotEntry {
-            path: rel_s,
+            path: item.rel_s,
             len: bytes.len() as u64,
             crc,
         });

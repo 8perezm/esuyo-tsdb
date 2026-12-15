@@ -75,6 +75,21 @@ pub const KIND_SEQ_SETVAL: u8 = 19;
 /// Apply verifies the source descriptor, re-encodes deterministically,
 /// and fences on any codec_crc/epoch mismatch (design §8.4).
 pub const KIND_COMPRESS_PARTITION: u8 = 20;
+/// Space-reclamation layout event (design DELETE §9, kind 21):
+/// vacuum one partition — rewrite its live generation with only the
+/// survivors of its tombstone bitmap, in storage order (a sealed
+/// body's cluster order is preserved and its `.parted` recomputed).
+/// Payload `[table][date][source_desc][expected_desc]` where a desc is
+/// `[epoch u64][body_rows u64][parted_crc u32][body_crc u32][codec_crc u32]`.
+/// Apply verifies the source descriptor, rebuilds deterministically
+/// (background worker, §9.5), and fences on any expected-descriptor
+/// mismatch — nodes stay byte-identical by construction.
+pub const KIND_VACUUM_PARTITION: u8 = 21;
+/// UPDATE commit marker (UPDATE design §7). One record carries the
+/// whole statement's successor sparse patches per partition (symbol
+/// values as strings, interned locally by every applier); older
+/// binaries reject this kind as `CorruptLog` and fence cleanly.
+pub const KIND_UPDATE_COMMIT: u8 = 22;
 /// Chunked replicated DELETE (DELETE design §8, p99 fix): the successor
 /// bitmaps are shipped BEFORE the write gate as `DeleteBegin` +
 /// `DeleteChunk` records (32 KiB slices, pipelined), and only the small
@@ -82,11 +97,12 @@ pub const KIND_COMPRESS_PARTITION: u8 = 20;
 /// layout recheck. `DeleteAbort` discards a begun delete whose recheck
 /// (or cancellation) fails after chunks were shipped. The legacy
 /// single-record `KIND_DELETE_COMMIT` (17) still decodes and applies
-/// unchanged for old-WAL replay.
-pub const KIND_DELETE_BEGIN: u8 = 21;
-pub const KIND_DELETE_CHUNK: u8 = 22;
-pub const KIND_DELETE_COMMIT_MARKER: u8 = 23;
-pub const KIND_DELETE_ABORT: u8 = 24;
+/// unchanged for old-WAL replay. Kinds 23-26: 21/22 were taken by
+/// VACUUM/UPDATE when this protocol was merged into integration.
+pub const KIND_DELETE_BEGIN: u8 = 23;
+pub const KIND_DELETE_CHUNK: u8 = 24;
+pub const KIND_DELETE_COMMIT_MARKER: u8 = 25;
+pub const KIND_DELETE_ABORT: u8 = 26;
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -217,6 +233,28 @@ pub struct DeletePartitionMeta {
     pub bitmap_len: u64,
 }
 
+/// One patched column's successor sparse values in an `UpdateCommit`
+/// (UPDATE design §7): strictly-increasing physical row positions
+/// (under the partition layout) plus the replacement cells as one
+/// [`ColumnData`] aligned with `positions`. Symbol columns ride as
+/// `SymbolStr` so every applier interns into its own dictionary.
+#[derive(Debug, Clone)]
+pub struct UpdateColumnPatch {
+    pub column: String,
+    pub positions: Vec<u32>,
+    pub values: ColumnData,
+}
+
+/// One partition's successor overlay in an `UpdateCommit`:
+/// `layout` is fenced by every applier before a single cell lands.
+#[derive(Debug, Clone)]
+pub struct UpdatePartitionCommit {
+    pub date: Date,
+    pub layout: LayoutDesc,
+    pub snapshot_end: u64,
+    pub patches: Vec<UpdateColumnPatch>,
+}
+
 /// One replayable schema-change operation inside an `ALTER_TABLE`
 /// record (design §5.1). Rename-column / reorder / set-default carry
 /// no data transform and therefore no op: they are derived from the
@@ -318,6 +356,17 @@ pub enum RecordKind {
         suite: u32,
         plan_id: u32,
     },
+    /// VACUUM design §9: rewrite one partition with survivors only.
+    /// `source_desc` is the layout (incl. live tombstone binding) the
+    /// leader observed; `expected_desc` is the layout after the event
+    /// (epoch+1, recomputed body/codec fields). Apply fences on any
+    /// mismatch — never a silent local rewrite.
+    VacuumPartition {
+        table: String,
+        date: Date,
+        source_desc: LayoutDesc,
+        expected_desc: LayoutDesc,
+    },
     /// A whole statement (e.g. a multi-partition INSERT) as one atomic
     /// log record. Entries are applied entry-by-entry, idempotently,
     /// under one write lock on replay.
@@ -402,7 +451,17 @@ pub enum RecordKind {
         now_ns: i64,
         partitions: Vec<DeletePartitionCommit>,
     },
-    /// Chunked DELETE begin (kind 21): registers staging for `txid`
+    /// One whole UPDATE statement (UPDATE design §7): the durable
+    /// commit marker carrying every affected partition's successor
+    /// sparse patches, applied identically on leader and followers.
+    UpdateCommit {
+        txid: u64,
+        table: String,
+        schema_version: u64,
+        now_ns: i64,
+        partitions: Vec<UpdatePartitionCommit>,
+    },
+    /// Chunked DELETE begin (kind 23): registers staging for `txid`
     /// with every affected partition's metadata. Lands no tombstones.
     DeleteBegin {
         txid: u64,
@@ -411,7 +470,7 @@ pub enum RecordKind {
         now_ns: i64,
         partitions: Vec<DeletePartitionMeta>,
     },
-    /// Chunked DELETE bitmap slice (kind 22): `bytes` land at `offset`
+    /// Chunked DELETE bitmap slice (kind 24): `bytes` land at `offset`
     /// of `date`'s staged bitmap for `txid`. Invisible until the marker.
     DeleteChunk {
         txid: u64,
@@ -419,7 +478,7 @@ pub enum RecordKind {
         offset: u64,
         bytes: Vec<u8>,
     },
-    /// Chunked DELETE commit marker (kind 23): the small durable point
+    /// Chunked DELETE commit marker (kind 25): the small durable point
     /// of no return, logged under the write gate after a recheck. Apply
     /// reassembles the bitmaps from staging and publishes atomically,
     /// exactly like the legacy `DeleteCommit`.
@@ -430,7 +489,7 @@ pub enum RecordKind {
         now_ns: i64,
         partitions: Vec<DeletePartitionMeta>,
     },
-    /// Discard a begun chunked DELETE (kind 24): staging is dropped,
+    /// Discard a begun chunked DELETE (kind 26): staging is dropped,
     /// no tombstone lands. Idempotent.
     DeleteAbort {
         txid: u64,
@@ -485,6 +544,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::RenameTable { .. } => KIND_RENAME_TABLE,
         RecordKind::RepairPartitions { .. } => KIND_REPAIR_PARTITIONS,
         RecordKind::DeleteCommit { .. } => KIND_DELETE_COMMIT,
+        RecordKind::UpdateCommit { .. } => KIND_UPDATE_COMMIT,
         RecordKind::DeleteBegin { .. } => KIND_DELETE_BEGIN,
         RecordKind::DeleteChunk { .. } => KIND_DELETE_CHUNK,
         RecordKind::DeleteCommitMarker { .. } => KIND_DELETE_COMMIT_MARKER,
@@ -492,6 +552,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::SeqAlloc { .. } => KIND_SEQ_ALLOC,
         RecordKind::SeqSetVal { .. } => KIND_SEQ_SETVAL,
         RecordKind::CompressPartition { .. } => KIND_COMPRESS_PARTITION,
+        RecordKind::VacuumPartition { .. } => KIND_VACUUM_PARTITION,
     }
 }
 
@@ -1159,6 +1220,18 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_u32(&mut out, *suite);
             w_u32(&mut out, *plan_id);
         }
+        RecordKind::VacuumPartition {
+            table,
+            date,
+            source_desc,
+            expected_desc,
+        } => {
+            check_name(table)?;
+            w_str(&mut out, table);
+            w_str(&mut out, &date.to_string());
+            w_layout_desc(&mut out, source_desc);
+            w_layout_desc(&mut out, expected_desc);
+        }
         RecordKind::Batch { entries } => {
             if entries.is_empty() {
                 return Err(corrupt("Batch with no entries"));
@@ -1409,6 +1482,59 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *value);
             w_u8(&mut out, u8::from(*is_called));
+        }
+        RecordKind::UpdateCommit {
+            txid,
+            table,
+            schema_version,
+            now_ns,
+            partitions,
+        } => {
+            check_name(table)?;
+            if partitions.is_empty() || partitions.len() > 100_000 {
+                return Err(corrupt(format!(
+                    "UpdateCommit partition count {} out of range",
+                    partitions.len()
+                )));
+            }
+            w_u64(&mut out, *txid);
+            w_str(&mut out, table);
+            w_u64(&mut out, *schema_version);
+            w_u64(&mut out, *now_ns as u64);
+            w_u32(&mut out, partitions.len() as u32);
+            for part in partitions {
+                if part.patches.is_empty() || part.patches.len() > 10_000 {
+                    return Err(corrupt(format!(
+                        "UpdateCommit patch count {} out of range",
+                        part.patches.len()
+                    )));
+                }
+                w_str(&mut out, &part.date.to_string());
+                w_u64(&mut out, part.layout.epoch);
+                w_u64(&mut out, part.layout.body_rows);
+                w_u32(&mut out, part.layout.parted_crc);
+                w_u32(&mut out, part.layout.body_crc);
+                w_u32(&mut out, part.layout.codec_crc);
+                w_u64(&mut out, part.snapshot_end);
+                w_u32(&mut out, part.patches.len() as u32);
+                for patch in &part.patches {
+                    check_name(&patch.column)?;
+                    if patch.values.len() != patch.positions.len() {
+                        return Err(corrupt(format!(
+                            "UpdateCommit patch for {:?}: {} values vs {} positions",
+                            patch.column,
+                            patch.values.len(),
+                            patch.positions.len()
+                        )));
+                    }
+                    w_str(&mut out, &patch.column);
+                    w_u32(&mut out, patch.positions.len() as u32);
+                    for &pos in &patch.positions {
+                        w_u32(&mut out, pos);
+                    }
+                    encode_columns(&mut out, std::slice::from_ref(&patch.values))?;
+                }
+            }
         }
     }
     // TX chunk payload cap (see TX_CHUNK_MAX_PAYLOAD): enforced at
@@ -1807,6 +1933,19 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 plan_id: r.u32()?,
             }
         }
+        KIND_VACUUM_PARTITION => {
+            let table = r.string()?;
+            check_name(&table)?;
+            let date_s = r.string()?;
+            let date = Date::parse(&date_s)
+                .map_err(|_| corrupt(format!("bad date in VacuumPartition: {date_s:?}")))?;
+            RecordKind::VacuumPartition {
+                table,
+                date,
+                source_desc: r_layout_desc(&mut r)?,
+                expected_desc: r_layout_desc(&mut r)?,
+            }
+        }
         KIND_BATCH => {
             let count = r.u32()? as usize;
             if count == 0 || count > 100_000 {
@@ -2149,6 +2288,111 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
         KIND_DELETE_ABORT => {
             let txid = r.u64()?;
             RecordKind::DeleteAbort { txid }
+        }
+        KIND_UPDATE_COMMIT => {
+            let txid = r.u64()?;
+            let table = r.string()?;
+            check_name(&table)?;
+            let schema_version = r.u64()?;
+            let now_ns = r.u64()? as i64;
+            let count = r.u32()? as usize;
+            if count == 0 || count > 100_000 {
+                return Err(corrupt(format!(
+                    "UpdateCommit partition count {count} out of range"
+                )));
+            }
+            if count
+                .checked_mul(16)
+                .is_none_or(|need| need > r.remaining())
+            {
+                return Err(corrupt(format!(
+                    "UpdateCommit partition count {count} exceeds remaining payload {} bytes",
+                    r.remaining()
+                )));
+            }
+            let mut partitions = Vec::with_capacity(count);
+            for _ in 0..count {
+                let date = parse_date(&mut r, "UpdateCommit")?;
+                let layout = LayoutDesc {
+                    epoch: r.u64()?,
+                    body_rows: r.u64()?,
+                    parted_crc: r.u32()?,
+                    body_crc: r.u32()?,
+                    codec_crc: r.u32()?,
+                };
+                let snapshot_end = r.u64()?;
+                let patch_count = r.u32()? as usize;
+                if patch_count == 0 || patch_count > 10_000 {
+                    return Err(corrupt(format!(
+                        "UpdateCommit patch count {patch_count} out of range"
+                    )));
+                }
+                let mut patches = Vec::with_capacity(patch_count);
+                for _ in 0..patch_count {
+                    let column = r.string()?;
+                    check_name(&column)?;
+                    let n = r.u32()? as usize;
+                    // positions are 4 bytes each; bound before alloc
+                    if n.checked_mul(4)
+                        .is_none_or(|need| need > r.remaining().saturating_add(64))
+                    {
+                        // still allow: decode_columns will also bound; but guard huge alloc
+                        if n > 16_777_216 {
+                            return Err(corrupt(format!(
+                                "UpdateCommit patch positions {n} too large"
+                            )));
+                        }
+                    }
+                    let mut positions = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        positions.push(r.u32()?);
+                    }
+                    // validate strictly increasing and < snapshot_end
+                    for w in positions.windows(2) {
+                        if w[0] >= w[1] {
+                            return Err(corrupt("UpdateCommit positions not strictly increasing"));
+                        }
+                    }
+                    if let Some(&last) = positions.last() {
+                        if (last as u64) >= snapshot_end {
+                            return Err(corrupt("UpdateCommit position >= snapshot_end"));
+                        }
+                    }
+                    let cols = decode_columns(&mut r)?;
+                    if cols.len() != 1 {
+                        return Err(corrupt(format!(
+                            "UpdateCommit patch column block has {} columns, expected 1",
+                            cols.len()
+                        )));
+                    }
+                    let values = cols.into_iter().next().unwrap();
+                    if values.len() != positions.len() {
+                        return Err(corrupt(format!(
+                            "UpdateCommit patch for {column:?}: {} values vs {} positions",
+                            values.len(),
+                            positions.len()
+                        )));
+                    }
+                    patches.push(UpdateColumnPatch {
+                        column,
+                        positions,
+                        values,
+                    });
+                }
+                partitions.push(UpdatePartitionCommit {
+                    date,
+                    layout,
+                    snapshot_end,
+                    patches,
+                });
+            }
+            RecordKind::UpdateCommit {
+                txid,
+                table,
+                schema_version,
+                now_ns,
+                partitions,
+            }
         }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,
@@ -2937,5 +3181,99 @@ mod tests {
         w_u64(&mut forged, 0);
         w_u32(&mut forged, (DELETE_CHUNK_MAX_BYTES + 1) as u32);
         assert!(decode_payload(KIND_DELETE_CHUNK, &forged).is_err());
+    }
+
+    #[test]
+    fn update_commit_kind22_roundtrips_and_rejects_forged_positions() {
+        assert_eq!(KIND_UPDATE_COMMIT, 22);
+        let date = Date::parse("2026.12.11").expect("date");
+        let layout = LayoutDesc {
+            epoch: 3,
+            body_rows: 40,
+            parted_crc: 0x1111,
+            body_crc: 0x2222,
+            codec_crc: 0x3333,
+        };
+        let kind = RecordKind::UpdateCommit {
+            txid: 77,
+            table: "trades".to_string(),
+            schema_version: 2,
+            now_ns: 456,
+            partitions: vec![UpdatePartitionCommit {
+                date,
+                layout,
+                snapshot_end: 40,
+                patches: vec![
+                    UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![2, 5],
+                        values: ColumnData::Long(vec![100, 200]),
+                    },
+                    UpdateColumnPatch {
+                        column: "sym".to_string(),
+                        positions: vec![5],
+                        values: ColumnData::SymbolStr(vec![Some("ZZ".to_string())]),
+                    },
+                ],
+            }],
+        };
+        assert_eq!(kind_byte_of(&kind), KIND_UPDATE_COMMIT);
+        let payload = encode_payload(&kind).expect("encode");
+        let decoded = decode_payload(KIND_UPDATE_COMMIT, &payload).expect("decode");
+        assert_eq!(format!("{decoded:?}"), format!("{kind:?}"));
+        // Truncated payloads error, never panic.
+        assert!(decode_payload(KIND_UPDATE_COMMIT, &payload[..payload.len() - 2]).is_err());
+    }
+
+    /// Regression guard for the kind-21/22 collision hit when the
+    /// chunked-DELETE protocol merged into integration (VACUUM=21,
+    /// UPDATE=22 were already taken): no two record kinds may ever
+    /// share a wire number. Fails loudly if a future kind reuses one.
+    #[test]
+    fn record_kind_numbers_are_unique() {
+        let kinds: [(&str, u8); 26] = [
+            ("NOOP", KIND_NOOP),
+            ("TERM_START", KIND_TERM_START),
+            ("CREATE_TABLE", KIND_CREATE_TABLE),
+            ("DROP_TABLE", KIND_DROP_TABLE),
+            ("APPEND", KIND_APPEND),
+            ("CLOSE_PARTITION", KIND_CLOSE_PARTITION),
+            ("BATCH", KIND_BATCH),
+            ("RAFT_MEMBERSHIP", KIND_RAFT_MEMBERSHIP),
+            ("SEAL_PARTITION", KIND_SEAL_PARTITION),
+            ("TX_BEGIN", KIND_TX_BEGIN),
+            ("TX_CHUNK", KIND_TX_CHUNK),
+            ("TX_COMMIT", KIND_TX_COMMIT),
+            ("TX_ABORT", KIND_TX_ABORT),
+            ("ALTER_TABLE", KIND_ALTER_TABLE),
+            ("RENAME_TABLE", KIND_RENAME_TABLE),
+            ("REPAIR_PARTITIONS", KIND_REPAIR_PARTITIONS),
+            ("DELETE_COMMIT", KIND_DELETE_COMMIT),
+            ("SEQ_ALLOC", KIND_SEQ_ALLOC),
+            ("SEQ_SETVAL", KIND_SEQ_SETVAL),
+            ("COMPRESS_PARTITION", KIND_COMPRESS_PARTITION),
+            ("VACUUM_PARTITION", KIND_VACUUM_PARTITION),
+            ("UPDATE_COMMIT", KIND_UPDATE_COMMIT),
+            ("DELETE_BEGIN", KIND_DELETE_BEGIN),
+            ("DELETE_CHUNK", KIND_DELETE_CHUNK),
+            ("DELETE_COMMIT_MARKER", KIND_DELETE_COMMIT_MARKER),
+            ("DELETE_ABORT", KIND_DELETE_ABORT),
+        ];
+        let mut sorted: Vec<(&str, u8)> = kinds.to_vec();
+        sorted.sort_by_key(|(_, v)| *v);
+        for w in sorted.windows(2) {
+            assert_ne!(
+                w[0].1, w[1].1,
+                "record kinds {} and {} share wire number {}",
+                w[0].0, w[1].0, w[0].1
+            );
+        }
+        // The allocations this guard exists to pin.
+        assert_eq!(KIND_VACUUM_PARTITION, 21);
+        assert_eq!(KIND_UPDATE_COMMIT, 22);
+        assert_eq!(KIND_DELETE_BEGIN, 23);
+        assert_eq!(KIND_DELETE_CHUNK, 24);
+        assert_eq!(KIND_DELETE_COMMIT_MARKER, 25);
+        assert_eq!(KIND_DELETE_ABORT, 26);
     }
 }

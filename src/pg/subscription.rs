@@ -713,6 +713,7 @@ fn entry_row_count(entry: &RecordKind, plan: &Plan, seq: u64) -> u64 {
         } if plan.matches(table, seq) => partitions.iter().map(|p| p.row_count).sum(),
         RecordKind::DeleteCommit { table, .. } if plan.matches(table, seq) => 1,
         RecordKind::DeleteCommitMarker { table, .. } if plan.matches(table, seq) => 1,
+        RecordKind::UpdateCommit { table, .. } if plan.matches(table, seq) => 1,
         RecordKind::AlterTable { table, .. } | RecordKind::DropTable { name: table }
             if event_matches(plan, table, seq) =>
         {
@@ -755,6 +756,19 @@ fn decode_entry(
             }
         }
         RecordKind::DeleteCommit { table, .. } | RecordKind::DeleteCommitMarker { table, .. } => {
+            if plan.matches(table, seq) {
+                emit_control(
+                    'D',
+                    format!("rebase:{table}:{seq}"),
+                    plan,
+                    seq,
+                    ordinal,
+                    skip_below,
+                    out,
+                );
+            }
+        }
+        RecordKind::UpdateCommit { table, .. } => {
             if plan.matches(table, seq) {
                 emit_control(
                     'D',
@@ -1529,7 +1543,7 @@ pub(crate) fn start_subscription(
                                 }
                             }
                         }
-                        TickKind::Delete => {
+                        TickKind::Delete | TickKind::Update => {
                             if skip > 1 {
                                 send_error(&tx, &ordinal_overflow_error(t.seq, skip, 1)).await;
                                 end = true;

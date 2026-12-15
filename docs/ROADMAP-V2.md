@@ -25,7 +25,6 @@ These are the gaps most likely to be noticed by a financial user.
 
 | Item | Detail | Source |
 |---|---|---|
-| `UPDATE` | Not supported at all. kdb+ has `update`, and it is as basic as `DELETE`, which version 1 does support. | Gap |
 | Real transactions | `BEGIN` and `ROLLBACK` are accepted, but `ROLLBACK` does not undo writes. | Limit |
 | User accounts and privileges | One configured user, no per-table permissions, no separate admin credential. | Gap |
 | Online backup | Backup needs the server stopped. Also no backup encryption. | Gap |

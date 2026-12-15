@@ -1170,6 +1170,24 @@ impl ReplState {
         starts
     }
 
+    /// Seed the positional counter for one `(table, date)` key with
+    /// an explicit next-`start_row`, replacing any entry. Used by the
+    /// chunked mem-DELETE commit at the moment its marker is
+    /// appended (submit lock + pipeline barrier held, counters just
+    /// cleared by the barrier drain): the marker will physically
+    /// shrink the mem partition when it applies, but its
+    /// fsync+apply finish runs off-lock, so an INSERT reserving in
+    /// that window would otherwise seed from the still-unshrunk
+    /// physical count and hand out a `start_row` the apply then
+    /// (correctly) rejects as a log gap. Seeding the post-shrink
+    /// count here makes those reservations name the positions the
+    /// columns will have when the INSERT's turn comes — the marker
+    /// is ahead of them in WAL order and applies first.
+    pub(crate) fn pipeline_seed_entry(&self, table: &str, date: Date, value: u64) {
+        let mut g = self.lock_inner();
+        g.pipeline_entries.insert((table.to_string(), date), value);
+    }
+
     /// Undo a reservation whose statement never reached the WAL
     /// (preflight failure, or a WAL append that indexed nothing):
     /// subtract the rows again and drop the in-flight count. Caller
@@ -1567,6 +1585,41 @@ mod tests {
         state
             .set_applied_persisted(5)
             .expect("persist after disarm");
+    }
+
+    /// A mem-DELETE marker seeds the post-shrink positional counter
+    /// at append time (barrier held): an INSERT reserving after the
+    /// barrier drops but before the marker's off-lock finish applies
+    /// must use the seeded post-shrink `start_row`, not its physical
+    /// seed read from the still-unshrunk columns (which would
+    /// LogGap-poison at apply, the marker being ahead of it in WAL
+    /// order). Once the pipeline drains idle the counter clears and
+    /// the next reserve reseeds from the physical count as usual.
+    #[test]
+    fn pipeline_seed_entry_wins_over_physical_seed_until_idle_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        let date = Date::parse("2026.12.11").expect("date");
+        state.pipeline_seed_entry("m", date, 59);
+        let starts = state.pipeline_reserve(&[("m".to_string(), date, 1, 62)]);
+        assert_eq!(starts, vec![59], "seeded post-shrink counter must win");
+        let starts = state.pipeline_reserve(&[("m".to_string(), date, 1, 62)]);
+        assert_eq!(starts, vec![60]);
+        // Keys the marker did not seed still take the caller's seed.
+        let other = state.pipeline_reserve(&[("other".to_string(), date, 2, 7)]);
+        assert_eq!(other, vec![7]);
+        // Drain to idle: counters clear, next reserve reseeds.
+        state.pipeline_complete();
+        state.pipeline_complete();
+        state.pipeline_complete();
+        let _submit = state.pipeline_submit_lock();
+        state.pipeline_clear_if_idle();
+        let starts = state.pipeline_reserve(&[("m".to_string(), date, 1, 59)]);
+        assert_eq!(
+            starts,
+            vec![59],
+            "idle clear must reseed from physical count"
+        );
     }
 
     /// A layout fence must survive a restart, and must only clear once

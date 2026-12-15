@@ -259,3 +259,114 @@ fn seal_after_scan_aborts_with_logged_delete_abort() {
     assert_eq!(deleted, 4);
     assert_eq!(count(&engine, "t"), 0);
 }
+
+fn sum_px(engine: &Engine, table: &str) -> f64 {
+    match engine
+        .execute(&format!("SELECT SUM(px) FROM {table}"))
+        .expect("sum")
+    {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(esuyo_tsdb::Value::Float(v)) => *v,
+            other => panic!("unexpected {other:?}"),
+        },
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Cross-feature convergence after the kind renumbering: a
+/// multi-chunk DELETE over a table carrying an UPDATE overlay,
+/// followed by VACUUM, replays from the leader WAL onto a fresh
+/// replica with identical visible state at every stage — the
+/// chunked tombstone publish, the overlay bake at vacuum, and the
+/// generation flip must all agree.
+#[test]
+fn chunked_delete_with_update_overlay_then_vacuum_converges() {
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    leader
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    // 300k rows => 37_500-byte bitmap > one 32 KiB chunk.
+    const ROWS: usize = 300_000;
+    for base in (0..ROWS).step_by(2_000) {
+        let mut sql = String::from("INSERT INTO trades VALUES ");
+        for i in base..(base + 2_000).min(ROWS) {
+            if i > base {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!(
+                "('2026-12-11 10:00:00', 'S{}', {})",
+                i % 4,
+                i as f64
+            ));
+        }
+        leader.execute(&sql).expect("seed batch");
+    }
+    // UPDATE overlay on the tail rows (some later deleted, some kept).
+    leader
+        .execute("UPDATE trades SET px = px + 1000000 WHERE px >= 299900")
+        .expect("update overlay");
+    // Chunked DELETE (multi-chunk bitmap) over the overlaid table.
+    let deleted = match leader.execute("DELETE FROM trades WHERE sym = 'S2'") {
+        Ok(QueryResult::Command { rows_affected, .. }) => rows_affected,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(deleted, (ROWS / 4) as u64);
+    leader
+        .execute("VACUUM TABLE trades FOR DATE '2026-12-11'")
+        .expect("vacuum");
+
+    // Wait for the leader's background vacuum publish (pointers GC'd).
+    let lpart = ldir.path().join("2026.12.11").join("trades");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while lpart.join(".deleted").exists() || lpart.join(".updated").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "leader vacuum did not publish in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let expected_count = count(&leader, "trades");
+    let expected_sum = sum_px(&leader, "trades");
+    assert_eq!(expected_count, (ROWS * 3 / 4) as i64);
+
+    // Replay the whole leader WAL onto a fresh replica.
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 100_000).expect("read leader wal");
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.kind, RecordKind::DeleteChunk { .. })),
+        "expected chunked delete records in leader WAL"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.kind, RecordKind::UpdateCommit { .. })),
+        "expected UpdateCommit in leader WAL"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.kind, RecordKind::VacuumPartition { .. })),
+        "expected VacuumPartition in leader WAL"
+    );
+    let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    for rec in &records {
+        replica.apply_log_record(rec).expect("replica replay");
+    }
+    // Replica vacuum is background too: wait for its publish, then
+    // compare visible state (count + overlay-baked sum).
+    let rpart = rdir.path().join("2026.12.11").join("trades");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rpart.join(".deleted").exists() || rpart.join(".updated").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "replica vacuum did not publish in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(count(&replica, "trades"), expected_count);
+    assert_eq!(sum_px(&replica, "trades"), expected_sum);
+}

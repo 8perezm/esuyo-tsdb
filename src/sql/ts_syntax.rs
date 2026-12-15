@@ -126,6 +126,15 @@ pub struct CompressSpec {
     pub date: Option<crate::types::Date>,
 }
 
+/// One extracted whole-statement `VACUUM` (DELETE design §9):
+/// `VACUUM [ANALYZE|(ANALYZE|VERBOSE)] [TABLE] t[, ...] [FOR DATE '…']`.
+/// Empty `tables` = every table. Parsed only at statement start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VacuumSpec {
+    pub tables: Vec<String>,
+    pub date: Option<crate::types::Date>,
+}
+
 /// One whole-statement custom `ALTER TABLE` extension form
 /// (design §4.2, task B3), extracted by [`preparse`] exactly like
 /// `SEAL TABLE`: the statement text is replaced by a dummy
@@ -174,6 +183,9 @@ pub struct TsExtras {
     /// `COMPRESS TABLE …` statement (COMPRESSION §6); likewise
     /// replaced by a dummy `SELECT 1`.
     pub compress: Option<CompressSpec>,
+    /// `VACUUM …` whole statement (DELETE design §9); likewise
+    /// replaced by a dummy `SELECT 1`. Statement-start only.
+    pub vacuum: Option<VacuumSpec>,
     /// Whole-statement custom `ALTER TABLE …` extension (design
     /// §4.2, task B3); likewise replaced by a dummy `SELECT 1`.
     pub alter: Option<AlterSpec>,
@@ -1799,6 +1811,99 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                         .map(|t| t.end)
                         .unwrap_or(sql.len());
                     extras.compress = Some(CompressSpec { table, date });
+                    edits.push(Edit {
+                        start: tok.start,
+                        end,
+                        replacement: "SELECT 1".to_string(),
+                    });
+                    i = j;
+                    continue;
+                }
+                // ---- VACUUM … (DELETE design §9; statement-start only) ----
+                if upper == "VACUUM" && depth == 0 && i == 0 && extras.vacuum.is_none() {
+                    let mut j = i + 1;
+                    // Optional parenthesised options: (ANALYZE|VERBOSE [, ...])
+                    if is_sym(toks.get(j), b'(') {
+                        let group_end = skip_balanced(&toks, j);
+                        if group_end > toks.len() {
+                            return Err(Error::Parse("unterminated VACUUM options".to_string()));
+                        }
+                        j = group_end;
+                    } else if is_word(sql, toks.get(j), "ANALYZE")
+                        || is_word(sql, toks.get(j), "VERBOSE")
+                    {
+                        j += 1;
+                    }
+                    if is_word(sql, toks.get(j), "TABLE") {
+                        j += 1;
+                    }
+                    let mut tables: Vec<String> = Vec::new();
+                    loop {
+                        if j >= toks.len() || is_sym(toks.get(j), b';') {
+                            break;
+                        }
+                        if is_word(sql, toks.get(j), "FOR") {
+                            break;
+                        }
+                        let name_tok = toks.get(j).copied().ok_or_else(|| {
+                            Error::Parse("VACUUM expects a table name".to_string())
+                        })?;
+                        let mut part = ident_name(sql, &name_tok).ok_or_else(|| {
+                            Error::Parse("VACUUM expects a table name".to_string())
+                        })?;
+                        j += 1;
+                        while is_sym(toks.get(j), b'.') {
+                            let nt = toks.get(j + 1).copied().ok_or_else(|| {
+                                Error::Parse("VACUUM expects a table name".to_string())
+                            })?;
+                            part = ident_name(sql, &nt).ok_or_else(|| {
+                                Error::Parse("VACUUM expects a table name".to_string())
+                            })?;
+                            j += 2;
+                        }
+                        tables.push(part);
+                        if is_sym(toks.get(j), b',') {
+                            j += 1;
+                            if j >= toks.len() || is_sym(toks.get(j), b';') {
+                                return Err(Error::Parse(
+                                    "VACUUM table list ends with a comma".to_string(),
+                                ));
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    let mut date = None;
+                    if is_word(sql, toks.get(j), "FOR") {
+                        if !is_word(sql, toks.get(j + 1), "DATE") {
+                            return Err(Error::Parse(
+                                "VACUUM ... FOR must be followed by DATE".to_string(),
+                            ));
+                        }
+                        let date_tok = toks.get(j + 2).copied().ok_or_else(|| {
+                            Error::Parse("FOR DATE expects a date string literal".to_string())
+                        })?;
+                        if date_tok.kind != TokKind::Str {
+                            return Err(Error::Parse(
+                                "FOR DATE expects a date string literal like '2026-01-01'"
+                                    .to_string(),
+                            ));
+                        }
+                        let raw = unquote_string_token(tok_text(sql, &date_tok));
+                        let dotted = raw.replace('-', ".");
+                        let parsed = crate::types::Date::parse(&dotted).map_err(|_| {
+                            Error::Parse(format!(
+                                "invalid FOR DATE {raw:?} (expected 'YYYY-MM-DD')"
+                            ))
+                        })?;
+                        date = Some(parsed);
+                        j += 3;
+                    }
+                    let end = toks
+                        .get(j.saturating_sub(1))
+                        .map(|t| t.end)
+                        .unwrap_or(tok.end);
+                    extras.vacuum = Some(VacuumSpec { tables, date });
                     edits.push(Edit {
                         start: tok.start,
                         end,

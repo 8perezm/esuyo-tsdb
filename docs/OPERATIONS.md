@@ -275,13 +275,36 @@ the survivors:
   is logged (`SealPartition`) and applied by every node, so reclamation
   happens at the same log position everywhere. An `ALTER TABLE` that
   rewrites the generation also drops the tombstones it carries forward.
-  This is the only reclamation path in v1 — operators already run seals
-  routinely, so deletes are followed by the rewrite the storage engine
-  has always done.
-- **No `VACUUM TABLE` statement** exists in v1, and there is no
-  background sweep: reclamation is driven by seal/close and ALTER
-  rewrites, not by a SQL command or a timer. Open partitions are never
-  vacuumed.
+- **`VACUUM` statement:** `VACUUM [TABLE] t[, ...] [FOR DATE 'YYYY-MM-DD']`
+  (options `(ANALYZE)`/`(VERBOSE)` accepted and ignored; bare `VACUUM`
+  targets every table; without `FOR DATE`, every partition of the
+  table). It rewrites each tombstoned partition with survivors only —
+  open, closed, plain, clustered (order preserved, `.parted`
+  recomputed) and compressed (decoded, filtered, re-compressed)
+  partitions alike — while INSERTs keep flowing (the rewrite builds
+  off-lock in the background; only the flip is a short guarded
+  publish). The statement waits for its publishes and returns the bare
+  PG tag `VACUUM`. It is crash-safe at every step (a failed build,
+  e.g. disk-full, leaves the old generation and its tombstones fully
+  intact) and idempotent. On in-memory tables it is a successful
+  no-op (mem DELETE already reclaims at publish). What it does **not**
+  reclaim: symbol-dictionary entries (append-only; a symbol whose
+  rows all died keeps its slot).
+- **Auto-vacuum sweep (opt-in, off by default):** by default the
+  sweep never reclaims anything — the default waste ratio is `1.0`,
+  which no partition can exceed, so there is no unrequested ~2x disk
+  rewrite at open / after DELETEs / on the periodic timer, and no
+  sweep latency on the DELETE path. Opt in by lowering the ratio
+  (e.g. `ESUYO_VACUUM_MIN_RATIO=0.2`): then, at engine open, after
+  each successful `DELETE`, and on a periodic timer
+  (`ESUYO_VACUUM_SWEEP_SECS`, default 60), partitions whose tombstone
+  waste exceeds the configured ratio **and 10 MiB** are vacuumed in
+  the background (`EngineOptions::vacuum_min_waste_ratio` /
+  `vacuum_min_waste_bytes`, env overrides
+  `ESUYO_VACUUM_MIN_RATIO` / `ESUYO_VACUUM_MIN_BYTES`). On replicated
+  nodes only the leader sweeps, logging a `VacuumPartition` record
+  (kind 21) per partition; followers apply it deterministically and
+  never sweep locally, so every node's files stay byte-identical.
 
 A partition can therefore be logically empty while its files stay large.
 That is expected; check logical size with `SELECT COUNT(*)`, not `du`.
@@ -332,7 +355,8 @@ representation for `p > 38` and unconstrained columns), `.repl_state`
 fields such as `synced_seq` and `needs_snapshot`, `.seq` sequence
 high-water files, `.deleted` pointers / bitmaps and `.layout`
 descriptors, new WAL record kinds (DELETE commit 17, sequence
-allocation 18, explicit `setval` 19), numeric data tags (8–10) and
+allocation 18, explicit `setval` 19, compression layout event 20,
+vacuum layout event 21), numeric data tags (8–10) and
 the UUID column data tag 12 (replication protocol v4; older peers are
 refused at handshake), cluster generations, and Raft state. A data directory is
 **not** version-stamped as a whole; the rules below come from each

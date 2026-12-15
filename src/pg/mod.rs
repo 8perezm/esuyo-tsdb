@@ -1310,6 +1310,11 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
+        // A newline/CR in a SYMBOL/VARCHAR/TEXT value is rejected by the
+        // line-based symbol dictionary: that is bad input data, not an
+        // engine fault. Only the dictionary-capacity case is internal.
+        EngineError::InvalidSymbol(msg) if msg.contains("dictionary exceeds") => "XX000",
+        EngineError::InvalidSymbol(_) => "22023",
         // PostgreSQL's errcode_for_file_access() maps both ENOSPC
         // (StorageFull) and EDQUOT (QuotaExceeded) to 53100 disk_full.
         EngineError::Io(e)
@@ -1978,20 +1983,26 @@ fn returning_command_tag(sql: &str) -> Option<&'static str> {
         .is_some_and(|p| p.eq_ignore_ascii_case("delete"))
     {
         Some("DELETE")
+    } else if head
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("update"))
+    {
+        Some("UPDATE")
     } else {
         None
     }
 }
 
 fn command_tag(tag: &str, rows_affected: u64) -> Tag {
-    // PostgreSQL prints the count for INSERT and DELETE even at 0
-    // (`INSERT 0 0`, `DELETE 0`); every other tag omits a zero count
-    // (design §2.4/§15). INSERT keeps its three-field oid form.
+    // PostgreSQL prints the count for INSERT, UPDATE and DELETE even
+    // at 0 (`INSERT 0 0`, `UPDATE 0`, `DELETE 0`); every other tag
+    // omits a zero count (design §2.4/§15). INSERT keeps its
+    // three-field oid form.
     if tag == "INSERT" {
         Tag::new("INSERT")
             .with_oid(0)
             .with_rows(rows_affected as usize)
-    } else if tag == "DELETE" || rows_affected > 0 {
+    } else if tag == "DELETE" || tag == "UPDATE" || rows_affected > 0 {
         Tag::new(tag).with_rows(rows_affected as usize)
     } else {
         Tag::new(tag)
@@ -6403,6 +6414,18 @@ mod tests {
             code_of(&EngineError::Io(std::io::Error::from(
                 std::io::ErrorKind::NotFound
             ))),
+            "XX000"
+        );
+        // A newline in a text/symbol value is a data error (22023), not an
+        // internal fault; dictionary exhaustion stays internal (XX000).
+        assert_eq!(
+            code_of(&EngineError::InvalidSymbol("line1\nline2".to_string())),
+            "22023"
+        );
+        assert_eq!(
+            code_of(&EngineError::InvalidSymbol(
+                "symbol dictionary exceeds u32 indexes".to_string()
+            )),
             "XX000"
         );
     }

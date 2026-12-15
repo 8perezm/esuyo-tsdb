@@ -1,13 +1,17 @@
 # Column compression for closed partitions (KDB-PARITY item 9)
 
-Status: **foundation implemented, integration still DESIGN ONLY.** §15 task 1
-(the self-contained codecs, block framing, `.cz` container and manifest) is
-implemented in `src/compress/` and changes no existing read/write path. Tasks
-2–10 (manifest wiring into `Partition`, row-count migration, generation builders,
-publish, replication, policy, docs rollout and the 1B-row gates) remain
-unimplemented; this document reports no compression numbers of its own except
-the small-scale micro-benchmark described in Appendix C. All other performance
-figures below are either existing measurements from `BENCHMARKS.md` (cited) or
+Status: **implemented (codecs, read path, publish, SQL, replication).**
+`src/compress/` (codecs/block framing/`.cz`/manifest), manifest wiring into
+`Partition`, the generation publish in `src/compression.rs`, the SQL
+`COMPRESS TABLE` statement (which auto-closes older open partitions as part
+of the statement — §6.1/§6.5/§8), kind-20 replication, and snapshot support
+are all in tree and tested (`tests/compression_sql.rs`,
+`scripts/check_compress_sql.py`). Still **not** implemented: the periodic
+background sweep/policy config (§6.3/§15 task 7), the seal/vacuum piggyback
+writer mode (§6.2), and the 1B-row performance gates (§15 task 10); this
+document reports no compression numbers of its own except the small-scale
+micro-benchmark described in Appendix C. All other performance figures
+below are either existing measurements from `BENCHMARKS.md` (cited) or
 **targets to validate** (labelled as such).
 
 It builds on `docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md` (cited as
@@ -531,10 +535,25 @@ decode as the named follow-up. This keeps the owner's priority intact.
 
 ### 6.1 Eligibility (all must hold)
 
-1. Partition is **sealed or closed** (`.parted` present or `.closed` marker),
-   i.e. no append tail can grow (DELETE §13.3).
-2. Not the newest/open date; `CURRENT` names a generation built by this
-   process or one whose descriptor is already certified (§8.4).
+1. Partition is **closed** (`.closed` marker) by the time it is encoded.
+   As implemented, sealing alone is *not* sufficient: a sealed clustered
+   partition can still accept late rows into an append tail, and a
+   compressed generation cannot be appended to (I7). `check_compressible`
+   therefore requires the `.closed` marker before encoding. The SQL
+   `COMPRESS TABLE` statement supplies it itself for older-than-newest
+   dates: the statement first closes such a partition (`Table::close_partition`
+   locally; a logged `ClosePartition` record on a replicated leader — §8.2)
+   and only then compresses it. A clustered close seals (vacuum-filtering
+   any tombstones) before writing `.closed`; an unclustered close just
+   flushes and marks. There is still no `CLOSE TABLE` SQL statement.
+2. Not the newest **open** date-with-rows. The newest day may still receive
+   rows, so SQL `COMPRESS TABLE` never auto-closes it: naming it explicitly
+   while open (and not already compressed) is refused with a "newest"
+   message, and the unqualified form skips it while compressing every
+   older eligible day (reporting the newly-compressed count; 0 when there
+   is nothing new). A newest day that is already closed stays eligible.
+   The library/apply encoders additionally require `CURRENT` to name a
+   generation whose descriptor is certified (§8.4).
 3. No live tombstone pointer bound to the generation — **or** compression is
    piggybacking the seal/vacuum rewrite that already filtered corpses (§6.2).
 4. Row/byte size above `min_rows`/`min_bytes` (D10).
@@ -596,9 +615,22 @@ DELETE §18:
 ### 6.5 Late rows
 
 - **Late row for an open date:** ordinary append; that partition is raw (I1).
-- **Late row for a closed/sealed date:** rejected today with
-  `Error::PartitionClosed` (`src/sql/exec.rs:1257`, cited in DELETE §13.3).
-  v1 keeps that. There is no append into a compressed generation (I7).
+  In particular the newest open day keeps accepting INSERTs while older
+  days are being closed/compressed by `COMPRESS TABLE` (standalone
+  encoding is lock-free; only close/publish take the commit lock briefly.
+  In replicated modes the statement runs under the pipeline barrier/gate
+  like `SEAL`, so pipelined INSERTs queue behind it for its duration).
+- **Late row for a closed/compressed date:** **refused** with
+  `Error::PartitionClosed` (SQLSTATE `55000`): "partition … is closed:
+  late rows for a closed/compressed date are refused (a closed partition
+  is immutable and there is no reopen; …)". There is no append into a
+  compressed generation (I7) and **no reopen**. If late rows for such a
+  day are needed afterwards, either (a) send them to a newer (open) date
+  or a separate table, or (b) restore a backup taken *before* the
+  partition was closed, re-apply the late rows there, then re-close and
+  re-compress. Never hand-delete the `.closed` marker: on a replicated
+  cluster that would diverge nodes, and the generation may already be
+  encoded.
 - **Replication replay:** an `Append`/`TX_CHUNK` arriving for a partition
   whose live generation is compressed is a **layout divergence** (a record
   from before the compression should have been applied before it in seq
@@ -655,7 +687,7 @@ fences the compressor, never produces a half-representation.
 
 | Pair | Rule |
 |---|---|
-| Compress ↔ INSERT/COPY on same date | Impossible in v1: candidate must be closed/sealed; INSERT gets `PartitionClosed`. |
+| Compress ↔ INSERT/COPY on same date | SQL `COMPRESS TABLE` auto-closes older-than-newest open dates first (logged `ClosePartition` when replicated), then compresses; the newest open day is refused/skipped. Once closed, INSERT/COPY for that date get `PartitionClosed` (55000) — see §6.5 for the late-row options. |
 | Compress ↔ DELETE | Background build discarded if a DELETE publishes before the recheck; after publish, bitmap applies to decoded slices normally. |
 | Compress ↔ SEAL/CLOSE/VACUUM | Piggyback on the same rewrite, or fence/discard if a layout event interleaves. |
 | Compress ↔ ALTER | Schema-version and descriptor recheck; discard and retry; hardlink audit (I5). |
@@ -694,6 +726,19 @@ shipping bytes is a measured follow-up, not v1.
 - **Leader sweep** proposes the record under the same gate used by
   `repl_seal` (`src/sql/exec.rs:606-641`), then applies locally through the
   *same* apply path as followers (no leader-only branch).
+- **SQL `COMPRESS TABLE` (close-before-compress).** Under the pipeline
+  barrier + write gate/lock the leader first runs the §6.1 preflight
+  (partition exists, seal column valid, no unvacuumable live tombstone,
+  no open COPY transaction touching a candidate — all validated *before*
+  anything is logged), then logs one `ClosePartition` per still-open
+  candidate date and waits for it to be applied/acked and for `.closed`
+  to have actually landed, and only then records each
+  `CompressPartition` with the post-close source descriptor. Followers
+  therefore apply seal+close then compress deterministically at the same
+  log positions; no new WAL kind was needed. A crash between the two
+  phases is retryable: the retry finds the day closed and goes straight
+  to the compress phase. `rows_affected` is the number of partitions the
+  statement newly compressed.
 - **Apply** (`src/repl/apply.rs`, `apply_kind_locked`):
   1. Compare `source_desc` to the local `.layout` cache. Mismatch ⇒ **fence**
      (DELETE §8.4.5): apply nothing, halt `applied_seq`, poison with a
@@ -856,7 +901,7 @@ or selective gate blocks enabling compression by default (D1).
 | D6 | Triggers | Piggyback seal/close/vacuum + background sweep of old raw generations; no ad-hoc compression of open dates. |
 | D7 | Late rows | Keep `PartitionClosed`; no append into compressed generations; reopen is a future rewrite. |
 | D8 | DELETE composition | Sweep requires **no live tombstone**; piggyback path filters corpses; otherwise discard+retry. |
-| D9 | Ops surface | Background-only in v1; no `COMPRESS TABLE` SQL. Metrics via `/metrics`. |
+| D9 | Ops surface | Implemented as the `COMPRESS TABLE [t] [FOR DATE '…']` SQL statement plus `/metrics`. Encoding requires a `.closed` partition; SQL `COMPRESS TABLE` closes older-than-newest `open` partitions itself as part of the statement (logged `ClosePartition` when replicated — §8.2) and refuses/skips the newest open day, so SQL-only clients can compress. There is still no standalone `CLOSE TABLE` statement. |
 | D10 | Minimum size | Skip columns <1,048,576 raw bytes (tunable); RAW if best payload ≥95% of raw. |
 | D11 | Kind number / format | Kind **20**; `.layout` v2 adds `codec_crc`; v1 lines unchanged for raw generations. |
 | D12 | Decoded cache | `decoded_cache_bytes` default 512 MB, LRU between statements (tune with data). |
@@ -994,10 +1039,20 @@ mmap-counter proof that raw reads did not slow down.
   (D13); lax versioning would fence clusters spuriously after an upgrade.
 - **`lz4_flex` dependency** is new to this tree; if CI rejects it, the LZ4 id
   becomes `RAW` until a vetted alternative lands — no correctness change.
+- **Delivered since this design was written:** `COMPRESS TABLE` SQL
+  (`src/sql/ts_syntax.rs`, `src/sql/exec.rs`, `tests/compression_sql.rs`,
+  `scripts/check_compress_sql.py`), including the §6.1 auto-close of
+  older-than-newest open partitions as a logged `ClosePartition` ahead
+  of each kind-20 record (§8.2), so SQL-only clients can compress. The
+  encoder itself still only ever encodes a `.closed` generation.
 - **Deferred work:** range-scoped decode (§5.4), Gorilla/zstd tiers (§3.2),
-  reopen-for-late-rows (§6.5), user-facing `COMPRESS TABLE`, compressing the
-  variable numeric tier and the shared symbol dictionary. Each needs its own
-  design update before implementation.
+  reopen-for-late-rows (§6.5 — late rows for a closed/compressed day are
+  refused; see §6.5 for the send-to-a-newer-date / restore-a-pre-close-
+  backup options), a standalone SQL `CLOSE` statement, the periodic
+  background sweep/policy (§6.3) and seal/vacuum piggyback writer mode
+  (§6.2), compressing the variable numeric tier (currently copied raw)
+  and the shared symbol dictionary. Each needs its own design update
+  before implementation.
 
 ---
 

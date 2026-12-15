@@ -2545,6 +2545,28 @@ impl RaftRuntime {
         Ok(starts)
     }
 
+    /// Seed the positional counter for one `(table, date)` key with
+    /// an explicit next-`start_row` (no-op if an entry already
+    /// exists). Used by the chunked mem-DELETE commit at the moment
+    /// its marker is proposed (write gate + pipeline barrier held,
+    /// counters just cleared by the barrier): the marker will
+    /// physically shrink the mem partition when the SM applies it,
+    /// but the commit+apply await runs off-gate, so an INSERT
+    /// reserving in that window must seed from the post-shrink
+    /// count, not the still-unshrunk physical count its `start_row`
+    /// would then be rejected as a log gap at apply. The marker is
+    /// ahead of such INSERTs in log order and applies first.
+    pub fn pipeline_seed_entry(&self, table: &str, date: Date, value: u64) {
+        let mut inner = self.lock_pipeline_inner();
+        inner
+            .entries
+            .entry((table.to_string(), date))
+            .or_insert(PipeEntry {
+                next_start: value,
+                in_flight: 0,
+            });
+    }
+
     /// Record completion of one reserved submission (one entry per
     /// (table, date) key, duplicates allowed). `ok=false` poisons
     /// the pipeline: the next reserver drains, resyncs via
