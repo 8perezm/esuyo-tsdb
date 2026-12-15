@@ -130,6 +130,15 @@ pub fn format_attrs_full(
     if let Some(col) = cluster {
         out.push_str(&format!("cluster {col}\n"));
     }
+    // Integrity trailer: CRC32C over every preceding byte. The
+    // `.attrs.tmp` recovery (`attrs_text_well_formed`) requires it,
+    // so a torn temp that happens to end exactly at a line boundary
+    // (a prefix of the record lines, which the line-shape check
+    // alone cannot distinguish from a complete file) is discarded
+    // instead of installed over a healthy `.attrs`. Generic parsers
+    // skip `#` lines, so older readers ignore the trailer.
+    let crc = crate::partition::crc32c_fast(out.as_bytes());
+    out.push_str(&format!("#end {crc:08x}\n"));
     out
 }
 
@@ -213,15 +222,42 @@ pub fn write_attrs_atomic_full(
 
 /// Strict shape check for a complete `.attrs` rendering: exact
 /// header line, then only complete `sorted`/`grouped`/`cluster`
-/// record lines, each newline-terminated (a torn write fails).
+/// record lines, each newline-terminated, then the `#end <crc>`
+/// integrity trailer over all preceding bytes (see
+/// `format_attrs_full`). The trailer is what separates a complete
+/// temp from a torn write that happens to end at a line boundary:
+/// a newline-terminated prefix of the record lines passes the
+/// shape check alone and must NOT be installed over a healthy
+/// `.attrs`. Temps written before the trailer existed fail here
+/// and are discarded (the previous `.attrs` stands and the repair
+/// path recomputes flags as needed) — safe, if conservative.
 fn attrs_text_well_formed(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix("# esuyo-tsdb partition attributes v1\n") else {
+    const HEADER: &str = "# esuyo-tsdb partition attributes v1\n";
+    let Some(rest) = text.strip_prefix(HEADER) else {
         return false;
     };
-    if !rest.is_empty() && !rest.ends_with('\n') {
+    if !rest.ends_with('\n') {
         return false;
     }
-    rest.lines().all(|line| {
+    // Locate the trailer: the last line, `#end <8 hex>`.
+    let (body, trailer_hex) = if let Some(hex) = rest.strip_prefix("#end ") {
+        ("", hex.trim_end_matches('\n'))
+    } else if let Some(idx) = rest.rfind("\n#end ") {
+        (&rest[..idx + 1], rest[idx + 6..].trim_end_matches('\n'))
+    } else {
+        return false;
+    };
+    let Ok(want) = u32::from_str_radix(trailer_hex, 16) else {
+        return false;
+    };
+    if trailer_hex.len() != 8 {
+        return false;
+    }
+    let covered = &text.as_bytes()[..HEADER.len() + body.len()];
+    if crate::partition::crc32c_fast(covered) != want {
+        return false;
+    }
+    body.lines().all(|line| {
         let mut p = line.split_whitespace();
         matches!(
             (p.next(), p.next(), p.next(), p.next()),
@@ -948,6 +984,41 @@ mod tests {
         )
         .expect("write torn tmp");
         recover_attrs_tmp(p).expect("recover torn tmp");
+        assert!(!p.join(".attrs.tmp").exists());
+        let text = std::fs::read_to_string(p.join(".attrs")).expect("attrs kept");
+        assert_eq!(parse_attrs(&text).get("ts"), Some(&true));
+
+        // Torn exactly at a line boundary: a newline-terminated
+        // prefix of a complete rendering (record line present,
+        // trailer and cluster line missing). The line-shape check
+        // alone would install this over the healthy `.attrs`,
+        // losing the cluster line — the `#end` CRC must reject it.
+        std::fs::write(
+            p.join(".attrs.tmp"),
+            "# esuyo-tsdb partition attributes v1\nsorted ts 1\n",
+        )
+        .expect("write line-boundary torn tmp");
+        recover_attrs_tmp(p).expect("recover line-boundary torn tmp");
+        assert!(!p.join(".attrs.tmp").exists());
+        let text = std::fs::read_to_string(p.join(".attrs")).expect("attrs kept");
+        assert_eq!(
+            read_cluster(p),
+            Some("sym".to_string()),
+            "line-boundary torn tmp must not replace the healthy .attrs"
+        );
+        assert_eq!(parse_attrs(&text).get("ts"), Some(&true));
+
+        // Complete rendering with a corrupted trailer CRC: discard.
+        let mut bad = format_attrs_cluster(&flags, Some("sym"));
+        let crc_at = bad.rfind("#end ").expect("trailer");
+        let flip = if bad.as_bytes()[crc_at + 5] == b'0' {
+            "1"
+        } else {
+            "0"
+        };
+        bad.replace_range(crc_at + 5..crc_at + 6, flip);
+        std::fs::write(p.join(".attrs.tmp"), bad).expect("write bad-crc tmp");
+        recover_attrs_tmp(p).expect("recover bad-crc tmp");
         assert!(!p.join(".attrs.tmp").exists());
         let text = std::fs::read_to_string(p.join(".attrs")).expect("attrs kept");
         assert_eq!(parse_attrs(&text).get("ts"), Some(&true));

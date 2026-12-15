@@ -229,6 +229,16 @@ fn schedule(
     });
     // Duplicate record delivery/replay: already scheduled for this seq.
     if record_seq > 0 && record_seq <= slot.last_record_seq {
+        // If that earlier job already settled successfully, any
+        // clamp a deferred-then-drained duplicate registered for
+        // this seq will never see a worker pass to release it —
+        // release it here instead of freezing retention at the
+        // seq forever. A still-in-flight original keeps its clamp.
+        let done = Arc::clone(&slot.done);
+        drop(state);
+        if settled_ok(&done) {
+            crate::bg_seal::note_seal_published_for(&root, record_seq);
+        }
         return;
     }
     if record_seq > slot.last_record_seq {
@@ -434,6 +444,14 @@ fn mark_done(
     cv.notify_all();
 }
 
+/// Whether `signal` settled successfully: done with no recorded
+/// error. Only a successful settle may release the record's
+/// seal-watermark clamp (see the worker).
+fn settled_ok(signal: &DoneSignal) -> bool {
+    let done = signal.0.lock().expect("bg-vacuum done");
+    done.done && done.error.is_none()
+}
+
 fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
     for mut job in rx {
         let tx_ref = &tx;
@@ -452,11 +470,16 @@ fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
                 None,
             );
         }
-        // Release the seal-watermark clamp once settled. The
+        // Release the seal-watermark clamp only on a successful
+        // settle (publish durable or deterministic no-op). The
         // auto-seal-hold requeue path returns WITHOUT marking
         // done: the requeued job is still in flight and must stay
-        // clamped (its own worker pass releases it).
-        if job.record_seq > 0 && job.done.0.lock().expect("bg-vacuum done").done {
+        // clamped (its own worker pass releases it). A failed
+        // settle must also stay clamped — releasing it let a
+        // checkpoint advance the seal watermark past the vacuum
+        // record and retention purge its redo, diverging this
+        // node's layout from the leader's silently.
+        if job.record_seq > 0 && settled_ok(&job.done) {
             crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
         }
     }
@@ -746,4 +769,42 @@ fn publish(
 fn stats_add(f: impl FnOnce(&mut BgVacuumStats)) {
     let mut state = coord().state.lock().expect("bg-vacuum state");
     f(&mut state.stats);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signal(done: bool, error: Option<(std::io::ErrorKind, String)>) -> DoneSignal {
+        Arc::new((
+            Mutex::new(VacDone {
+                done,
+                error,
+                outcome: None,
+            }),
+            Condvar::new(),
+        ))
+    }
+
+    /// The seal-watermark clamp may only be released on a
+    /// successful settle. Releasing on failure (the previous
+    /// behavior) let a checkpoint advance `seal_synced_seq` past
+    /// a vacuum record whose publish never landed, and retention
+    /// could then purge the record — the publish's redo — while
+    /// peers vacuumed normally: silent layout divergence.
+    #[test]
+    fn settled_ok_requires_done_without_error() {
+        assert!(!settled_ok(&signal(false, None)), "in flight");
+        assert!(
+            settled_ok(&signal(true, None)),
+            "published / deterministic no-op settles ok"
+        );
+        assert!(
+            !settled_ok(&signal(
+                true,
+                Some((std::io::ErrorKind::Other, "boom".into()))
+            )),
+            "failed settle must keep the clamp for restart replay"
+        );
+    }
 }

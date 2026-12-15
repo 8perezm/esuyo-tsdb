@@ -560,6 +560,22 @@ fn parse_snapshot_manifest(body: &[u8]) -> Result<SnapshotManifest> {
             });
         }
     }
+    // Snapshot-base identity section (absent in older senders):
+    // [present u32][crc u32 if present] — the creator's record-at-
+    // `seq` CRC the installer's overlap probe verifies against.
+    let mut base_record_crc = None;
+    if r.remaining() > 0 {
+        let present = r.u32()?;
+        base_record_crc = match present {
+            0 => None,
+            1 => Some(r.u32()?),
+            other => {
+                return Err(Error::Repl(format!(
+                    "snapshot base_record_crc flag {other} invalid"
+                )));
+            }
+        };
+    }
     Ok(SnapshotManifest {
         seq,
         term,
@@ -567,6 +583,7 @@ fn parse_snapshot_manifest(body: &[u8]) -> Result<SnapshotManifest> {
         visible,
         open_tx,
         tables,
+        base_record_crc,
     })
 }
 
@@ -1191,6 +1208,14 @@ async fn send_snapshot(
         w_str(&mut payload, t.cluster_by.as_deref().unwrap_or(""));
         w_str(&mut payload, &t.schema_hex);
     }
+    // Snapshot-base identity section (see `parse_snapshot_manifest`).
+    match manifest.base_record_crc {
+        Some(crc) => {
+            w_u32(&mut payload, 1);
+            w_u32(&mut payload, crc);
+        }
+        None => w_u32(&mut payload, 0),
+    }
     if write_secure_frame(write, tx, MSG_SNAPSHOT_MANIFEST, &payload)
         .await
         .is_err()
@@ -1329,6 +1354,11 @@ pub(crate) struct ClientSession {
     /// Leader WAL last seq from the Welcome fields (manual-failover
     /// divergence probe in `follower_session`).
     pub(crate) welcome_last_seq: u64,
+    /// Leader WAL first (retained) seq from the Welcome fields: the
+    /// probe record must still be retained leader-side, otherwise
+    /// subscribing from it would be answered with a snapshot on
+    /// every reconnect.
+    pub(crate) welcome_first_seq: u64,
     tx: TxState,
     rx: RxState,
 }
@@ -1433,7 +1463,7 @@ pub(crate) async fn connect_client_on_stream(
     let mut rr = Reader::new(&body2);
     let welcome_term = rr.u64()?;
     let _applied = rr.u64()?;
-    let _first = rr.u64()?;
+    let welcome_first_seq = rr.u64()?;
     let welcome_last_seq = rr.u64()?;
     let welcome_node_id = rr.string()?;
     let proof_server = rr.bytes()?;
@@ -1466,6 +1496,7 @@ pub(crate) async fn connect_client_on_stream(
         welcome_term,
         welcome_node_id,
         welcome_last_seq,
+        welcome_first_seq,
         tx: TxState::new(key_c2s),
         rx: RxState::new(key_s2c),
     })
@@ -1605,15 +1636,20 @@ async fn follower_loop(
 /// readable) a different encoded kind; two branches can share a
 /// term value after independent promotions, so term alone is not
 /// identity. A record at our applied seq that is NOT in our WAL
-/// cannot be verified: snapshot install resets the WAL to the
-/// snapshot base (no record at the base seq) and retention can
-/// compact the applied record away. In manual mode that is
-/// treated as diverged (resync from this leader's snapshot)
-/// rather than streaming its records onto an unverified base —
-/// mixed-history apply corrupts rows silently while ACKs keep
-/// flowing, and acked writes are lost when this node is later
-/// promoted. Raft mode keeps the term-only check when the local
-/// record is unavailable (Raft log matching governs there).
+/// is the snapshot-base case: install reset the WAL to the base
+/// seq, so no local record exists to compare. The installed
+/// base's identity (`ReplState::snapshot_base`: creator's term +
+/// record-at-base CRC from the manifest) verifies it instead —
+/// a successor that shares the term value but holds a different
+/// record at the base seq still diverges by CRC. A base with no
+/// stored identity (legacy snapshot created before
+/// `base_record_crc` existed) is unverifiable in manual mode and
+/// treated as diverged (resync) rather than streaming records
+/// onto an unverified base — mixed-history apply corrupts rows
+/// silently while ACKs keep flowing, and acked writes are lost
+/// when this node is later promoted. Raft mode keeps the
+/// term-only check when the local record is unavailable (Raft
+/// log matching governs there).
 fn overlap_record_diverged(state: &ReplState, record: &crate::LogRecord) -> bool {
     let Some(wal) = state.wal() else {
         return false;
@@ -1630,12 +1666,55 @@ fn overlap_record_diverged(state: &ReplState, record: &crate::LogRecord) -> bool
                 );
             !same
         }
-        Ok(None) => !state.is_raft_mode() && record.seq == state.applied_seq(),
+        Ok(None) => {
+            if state.is_raft_mode() || record.seq != state.applied_seq() {
+                false
+            } else {
+                match state
+                    .snapshot_base()
+                    .filter(|(base_seq, _, _)| *base_seq == record.seq)
+                {
+                    Some((_, base_term, base_crc)) => {
+                        if record.term != base_term {
+                            true
+                        } else if let Some(crc) = base_crc {
+                            match crate::repl::record::encode_payload(&record.kind) {
+                                Ok(p) => crate::repl::log::crc32c(&p) != crc,
+                                Err(_) => true,
+                            }
+                        } else {
+                            // Legacy base (no CRC recorded): term is
+                            // the only verification available; a
+                            // same-term record streams on exactly as
+                            // before base identity existed.
+                            false
+                        }
+                    }
+                    // No stored base identity: unverifiable.
+                    None => true,
+                }
+            }
+        }
         Err(_) => match wal.term_at(record.seq) {
             Some(t) => t != record.term,
             None => false,
         },
     }
+}
+
+/// Whether an overlap probe of our record at `applied` can be
+/// verified locally (see `overlap_record_diverged`): our WAL
+/// still holds the record, or the installed snapshot base at
+/// `applied` carries a stored identity. When neither holds, a
+/// probe could only resync (manual mode) — `follower_session`
+/// probes those only on a term change, as before.
+fn probe_verifiable(state: &ReplState, applied: u64) -> bool {
+    if let Some(wal) = state.wal() {
+        if wal.term_at(applied).is_some() {
+            return true;
+        }
+    }
+    matches!(state.snapshot_base(), Some((seq, _, _)) if seq == applied)
 }
 
 async fn follower_session(
@@ -1660,13 +1739,26 @@ async fn follower_session(
     //   records this leader does not have: force a snapshot.
     // * leader term advanced (a promotion happened) — resubscribe
     //   from our last applied seq so the leader resends that one
-    //   record; the overlap term check below fences + resyncs when
-    //   its term differs from ours for the same seq. A merely
-    //   lagging follower's probe record is a shared-prefix record
-    //   (term equal) and streaming continues normally.
+    //   record; the overlap check below fences + resyncs when it
+    //   differs from ours for the same seq. A merely lagging
+    //   follower's probe record is a shared-prefix record and
+    //   streaming continues normally.
+    // The term-change trigger alone misses a successor that
+    // shares our term value (independent promotions bump to the
+    // same term; a snapshot base installed from a dead leader is
+    // then streamed onto by a different history undetected), so
+    // the probe also fires whenever the record at `applied` is
+    // locally verifiable (`probe_verifiable`: WAL record or
+    // snapshot-base identity) and still retained leader-side
+    // (`welcome_first_seq <= applied`). Unverifiable bases keep
+    // the term-change-only probe: resyncing on every reconnect
+    // without an identity to verify against would loop.
     let manual_probe = !state.is_raft_mode() && local_applied > 0;
     let leader_behind = manual_probe && session.welcome_last_seq < local_applied;
-    let probe_last = manual_probe && !leader_behind && session.welcome_term != local_term;
+    let probe_last = manual_probe
+        && !leader_behind
+        && local_applied >= session.welcome_first_seq
+        && (session.welcome_term != local_term || probe_verifiable(state, local_applied));
     let from = if probe_last {
         local_applied
     } else {
@@ -1757,6 +1849,19 @@ async fn follower_session(
                             return Err(refuse_undecodable_record(state, &e));
                         }
                     };
+                    // Hold the repl write lock across the overlap
+                    // re-check, `append_at`, and apply: a concurrent
+                    // manual `promote` also takes it for its whole
+                    // truncate-tail + TermStart-append + apply
+                    // sequence. Without the lock spanning append_at,
+                    // promote could truncate this record's seq and
+                    // reuse it for TermStart between our WAL append
+                    // and our apply — the stale record would then
+                    // apply ghost rows the new leader's log does not
+                    // contain (promote's truncation narrowed that
+                    // race to append-vs-apply; this closes it).
+                    // The lock drops at every continue/break below.
+                    let _repl_lock = engine.repl_write_lock().lock();
                     // Divergence: overlapping seq whose record differs
                     // from ours at the same seq (see
                     // `overlap_record_diverged`).
@@ -1794,7 +1899,7 @@ async fn follower_session(
                     } else {
                         return Err(Error::Repl("follower WAL not open".into()));
                     }
-                    match engine.apply_log_record(&record) {
+                    match engine.apply_log_record_locked(&record) {
                         Ok(()) => {}
                         Err(Error::LogGap(_)) => {
                             // Store position moved (e.g. torn recovery needed
@@ -2096,12 +2201,43 @@ mod tests {
         );
 
         // (3) Snapshot-base state: WAL reset to base 2, applied 2,
-        // no WAL record at seq 2. Even a byte-identical leader
-        // record is unverifiable -> manual mode resyncs.
+        // no WAL record at seq 2 and no stored base identity.
+        // Even a byte-identical leader record is unverifiable ->
+        // manual mode resyncs.
         wal.reset_to(2).expect("reset to snapshot base");
         assert!(
             overlap_record_diverged(&state, &noop(2, 1)),
             "unverifiable snapshot-base probe must diverged in manual mode"
+        );
+
+        // (4) Snapshot base WITH stored identity (the manifest's
+        // term + record-at-base CRC, as install now persists): the
+        // probe verifies against the CRC, so a successor sharing
+        // the term value but holding a different record at the
+        // base seq still diverges — the residual hole the
+        // term-only probe missed — while the genuine successor's
+        // identical record streams on without a resync loop.
+        let base_crc = crate::repl::log::crc32c(
+            &crate::repl::record::encode_payload(&RecordKind::Noop).expect("encode noop"),
+        );
+        state
+            .set_snapshot_base(2, 1, Some(base_crc))
+            .expect("store snapshot base");
+        assert!(
+            !overlap_record_diverged(&state, &noop(2, 1)),
+            "identical record at a CRC-verified snapshot base must not diverged"
+        );
+        assert!(
+            overlap_record_diverged(&state, &other),
+            "same-term different record at snapshot base must diverged by CRC"
+        );
+        assert!(
+            overlap_record_diverged(&state, &noop(2, 9)),
+            "different-term record at snapshot base must diverged"
+        );
+        assert!(
+            probe_verifiable(&state, 2),
+            "CRC-verified snapshot base must count as probe-verifiable"
         );
 
         // Raft mode: unverifiable probe keeps the lenient path.
@@ -2223,6 +2359,39 @@ mod tests {
         assert_eq!(m.open_tx[0].next_chunk_seq, 1);
         assert_eq!(m.open_tx[0].partitions[0].placement, 2);
         assert_eq!(m.open_tx[0].partitions[0].rows_so_far, 5);
+        assert_eq!(
+            m.base_record_crc, None,
+            "absent base section parses as None"
+        );
+        // Catalog + snapshot-base identity sections round-trip.
+        let mut body = Vec::new();
+        w_u64(&mut body, 11);
+        w_u64(&mut body, 5);
+        w_u32(&mut body, 0); // entries
+        w_u32(&mut body, 0); // visible
+        w_u32(&mut body, 0); // open_tx
+        w_u32(&mut body, 1); // tables
+        w_str(&mut body, "t");
+        w_u64(&mut body, 7);
+        w_u64(&mut body, 2);
+        w_str(&mut body, "");
+        w_str(&mut body, "00");
+        w_u32(&mut body, 1); // base_record_crc present
+        w_u32(&mut body, 0xCAFE);
+        let m = parse_snapshot_manifest(&body).expect("manifest with base identity");
+        assert_eq!(m.tables.len(), 1);
+        assert_eq!(m.tables[0].cluster_by, None);
+        assert_eq!(m.base_record_crc, Some(0xCAFE));
+        // An invalid base-record flag is rejected, not misparsed.
+        let mut body = Vec::new();
+        w_u64(&mut body, 11);
+        w_u64(&mut body, 5);
+        w_u32(&mut body, 0);
+        w_u32(&mut body, 0);
+        w_u32(&mut body, 0);
+        w_u32(&mut body, 0); // tables
+        w_u32(&mut body, 9); // bogus present flag
+        assert!(parse_snapshot_manifest(&body).is_err());
         // An absurd section count is rejected, not allocated.
         let mut body = Vec::new();
         w_u64(&mut body, 7);

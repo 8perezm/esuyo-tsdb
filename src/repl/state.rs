@@ -238,11 +238,36 @@ struct Inner {
     /// covering it and when this node (as follower) sent such an
     /// ack. Unlike `replicas` (in-memory, resets every term), this
     /// survives promotions and restarts (persisted with the state
-    /// file, written at the next checkpoint). An operator must not
+    /// file, opportunistically throttled — see
+    /// `acked_floor_persisted`). An operator must not
     /// promote a replica whose `applied_seq` is below a dead
     /// leader's floor: the acked suffix above the candidate's
     /// applied seq would be truncated even though seqs line up.
     acked_floor: u64,
+    /// `acked_floor` as of the last state-file persist that included
+    /// it, and when that persist happened (ms epoch). Acks raise the
+    /// floor in memory on every Entries/ack frame; persisting per
+    /// frame would add a state-file fsync to the replicated-INSERT
+    /// path, so `note_*_ack` persists at most every
+    /// `ACKED_FLOOR_PERSIST_INTERVAL_MS` (or every 4096 seqs of
+    /// advance) — bounding the crash-loss window for the floor to
+    /// ~100 ms of acked writes instead of "since the last unrelated
+    /// checkpoint", which on a plain-INSERT workload may be never.
+    acked_floor_persisted: u64,
+    acked_floor_persist_ms: u128,
+    /// Identity of the snapshot base this node installed most
+    /// recently: `(seq, term, crc32c of the encoded record at seq on
+    /// the snapshot creator)`. Snapshot install resets the WAL to
+    /// the base seq, so the follower holds no local record at
+    /// `applied_seq == seq` to verify against a successor leader's
+    /// probe record; the stored CRC is that verification. `None`
+    /// crc = creator could not supply one (legacy snapshot): only
+    /// the term is verifiable then. Cleared when the log/tree is
+    /// discarded wholesale (`forget_synced`,
+    /// `force_set_applied_persisted`) and re-set by install.
+    snap_base_seq: u64,
+    snap_base_term: u64,
+    snap_base_crc: Option<u32>,
     wal: Option<Arc<Wal>>,
     /// Set when a leader-side apply failed after its WAL record was
     /// appended and the rollback (partition truncate + WAL truncate)
@@ -382,6 +407,11 @@ impl ReplState {
             leader_addr: config.leader_addr.clone(),
             replicas: BTreeMap::new(),
             acked_floor: 0,
+            acked_floor_persisted: 0,
+            acked_floor_persist_ms: 0,
+            snap_base_seq: 0,
+            snap_base_term: 0,
+            snap_base_crc: None,
             wal: None,
             apply_poisoned: false,
             apply_poison_reason: None,
@@ -526,6 +556,25 @@ impl ReplState {
                 "acked_floor" => {
                     if let Ok(n) = v.trim().parse() {
                         g.acked_floor = n;
+                        g.acked_floor_persisted = n;
+                        // The throttle window starts at load: the
+                        // just-read value is by definition persisted.
+                        g.acked_floor_persist_ms = now_ms();
+                    }
+                }
+                "snap_base_seq" => {
+                    if let Ok(n) = v.trim().parse() {
+                        g.snap_base_seq = n;
+                    }
+                }
+                "snap_base_term" => {
+                    if let Ok(n) = v.trim().parse() {
+                        g.snap_base_term = n;
+                    }
+                }
+                "snap_base_crc" => {
+                    if let Ok(n) = u32::from_str_radix(v.trim(), 16) {
+                        g.snap_base_crc = Some(n);
                     }
                 }
                 "leader" => {
@@ -581,8 +630,22 @@ impl ReplState {
                 id
             ));
         }
+        let snap_base = if g.snap_base_seq > 0 {
+            match g.snap_base_crc {
+                Some(crc) => format!(
+                    "snap_base_seq={}\nsnap_base_term={}\nsnap_base_crc={crc:08x}\n",
+                    g.snap_base_seq, g.snap_base_term
+                ),
+                None => format!(
+                    "snap_base_seq={}\nsnap_base_term={}\n",
+                    g.snap_base_seq, g.snap_base_term
+                ),
+            }
+        } else {
+            String::new()
+        };
         let body = format!(
-            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nseal_synced_seq={}\nlast_write_seq={}\nacked_floor={}\nleader={}\nneeds_snapshot_seq={}\nneeds_snapshot_reason={}\n{}",
+            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nseal_synced_seq={}\nlast_write_seq={}\nacked_floor={}\nleader={}\nneeds_snapshot_seq={}\nneeds_snapshot_reason={}\n{}{}",
             g.mode.as_str(),
             g.role.as_str(),
             g.term,
@@ -595,6 +658,7 @@ impl ReplState {
             g.leader_addr.clone().unwrap_or_default(),
             g.needs_snapshot_seq,
             g.needs_snapshot_reason.clone().unwrap_or_default(),
+            snap_base,
             epochs
         );
         {
@@ -896,6 +960,15 @@ impl ReplState {
             // submitted-seq high-water named the discarded log.
             g.pipeline_entries.clear();
             g.pipeline_last_submitted_seq = 0;
+            // Wholesale discard: acked seqs named the discarded log;
+            // a stale cross-history floor would block legitimate
+            // promotion of the resynced node until its new log grew
+            // past a dead history's seqs.
+            g.acked_floor = g.acked_floor.min(seq);
+            g.acked_floor_persisted = g.acked_floor;
+            g.snap_base_seq = 0;
+            g.snap_base_term = 0;
+            g.snap_base_crc = None;
             self.persist_locked(&g)?;
         }
         self.changed.notify_all();
@@ -939,6 +1012,14 @@ impl ReplState {
             if seq > g.applied_seq {
                 g.applied_seq = seq;
             }
+            // Same cross-history clamp as the wholesale discard: a
+            // snapshot install replaces the tree (and log prefix) at
+            // `seq`; acks above `seq` belonged to the replaced
+            // history and must not keep this node's floor — and
+            // thus the operator's promotion gate — pinned above its
+            // new applied seq.
+            g.acked_floor = g.acked_floor.min(seq);
+            g.acked_floor_persisted = g.acked_floor;
             self.persist_locked(&g)?;
         }
         self.changed.notify_all();
@@ -1020,6 +1101,11 @@ impl ReplState {
         // a barrier in the new one.
         g.pipeline_entries.clear();
         g.pipeline_last_submitted_seq = 0;
+        // The snapshot base the old tree was installed from no longer
+        // describes the replacement tree; install re-sets it.
+        g.snap_base_seq = 0;
+        g.snap_base_term = 0;
+        g.snap_base_crc = None;
     }
 
     /// Up to which record the data was already on disk at startup.
@@ -1236,6 +1322,57 @@ impl ReplState {
         }
     }
 
+    /// Persist the cross-term acked floor opportunistically after
+    /// it advanced: at most once per 100 ms (or per 4096 seqs of
+    /// advance) per node, so a sudden kill loses at most ~100 ms of
+    /// acked writes from the persisted floor instead of everything
+    /// since the last unrelated checkpoint (plain-INSERT workloads
+    /// checkpoint rarely — see `acked_floor_persisted`). Caller
+    /// holds the inner lock and has just raised the floor.
+    /// Best-effort: a failed persist leaves the in-memory floor
+    /// exact (status/promote warnings read it) and retries on the
+    /// next advance once the interval elapses.
+    fn maybe_persist_acked_floor(&self, g: &mut Inner) {
+        if g.acked_floor <= g.acked_floor_persisted {
+            return;
+        }
+        let now = now_ms();
+        let due = now.saturating_sub(g.acked_floor_persist_ms) >= 100
+            || g.acked_floor - g.acked_floor_persisted >= 4096;
+        if due && self.persist_locked(g).is_ok() {
+            g.acked_floor_persisted = g.acked_floor;
+            g.acked_floor_persist_ms = now;
+        }
+    }
+
+    /// Record the identity of the snapshot base just installed:
+    /// the creator's `(seq, term, record-at-seq CRC)` from the
+    /// manifest. Persisted so the manual-failover overlap probe can
+    /// verify a successor leader's record at the base seq after a
+    /// restart (the WAL holds no record there — install reset it).
+    pub(crate) fn set_snapshot_base(&self, seq: u64, term: u64, crc: Option<u32>) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            g.snap_base_seq = seq;
+            g.snap_base_term = term;
+            g.snap_base_crc = crc;
+            self.persist_locked(&g)?;
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// The installed snapshot base identity, if any (see
+    /// `set_snapshot_base`).
+    pub(crate) fn snapshot_base(&self) -> Option<(u64, u64, Option<u32>)> {
+        let g = self.lock_inner();
+        if g.snap_base_seq > 0 {
+            Some((g.snap_base_seq, g.snap_base_term, g.snap_base_crc))
+        } else {
+            None
+        }
+    }
+
     pub fn note_replica_ack(&self, node_id: &str, acked_seq: u64, term: u64) {
         {
             let mut g = self.lock_inner();
@@ -1259,6 +1396,7 @@ impl ReplState {
             if acked_seq > g.acked_floor {
                 g.acked_floor = acked_seq;
             }
+            self.maybe_persist_acked_floor(&mut g);
         }
         self.changed.notify_all();
     }
@@ -1273,6 +1411,7 @@ impl ReplState {
         if seq > g.acked_floor {
             g.acked_floor = seq;
         }
+        self.maybe_persist_acked_floor(&mut g);
     }
 
     /// The cross-term client-acked floor (see `acked_floor`): the
@@ -1841,6 +1980,97 @@ mod tests {
             reopened.client_acked_floor(),
             1800,
             "acked floor did not survive the state-file round trip"
+        );
+    }
+
+    /// The acked floor must reach disk promptly after it advances
+    /// (throttled, not per frame, and not only at unrelated
+    /// checkpoints): a sudden kill must not lose everything acked
+    /// since the last checkpoint, or an operator reading the
+    /// restarted leader's floor could promote below writes that
+    /// were client-acked. The first advance after open persists
+    /// immediately; an advance inside the throttle window stays
+    /// in memory until the next checkpoint/persist.
+    #[test]
+    fn acked_floor_persists_promptly_without_explicit_checkpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(root.clone(), ReplConfig::default()).expect("state");
+        state.note_own_ack(4242);
+        // No persist_state() call: drop and reopen — the throttled
+        // persist on the first advance must have landed it.
+        drop(state);
+        let reopened = ReplState::new(root.clone(), ReplConfig::default()).expect("reopen");
+        assert_eq!(
+            reopened.client_acked_floor(),
+            4242,
+            "first acked-floor advance was not persisted promptly"
+        );
+        // Inside the throttle window a further advance is memory-only
+        // until an explicit persist.
+        reopened.note_replica_ack("peer", 4300, 3);
+        drop(reopened);
+        let reopened = ReplState::new(root, ReplConfig::default()).expect("reopen2");
+        assert_eq!(
+            reopened.client_acked_floor(),
+            4242,
+            "throttled advance should not have persisted yet"
+        );
+    }
+
+    /// Installing a snapshot at `seq` (or discarding the log
+    /// wholesale) clamps a stale acked floor from the replaced
+    /// history to `seq`: the dead history's acked seqs must not
+    /// pin the resynced node's floor — and the operator's
+    /// promotion gate — above its new applied seq forever.
+    #[test]
+    fn acked_floor_clamped_on_snapshot_install_and_discard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        state.note_own_ack(900);
+        assert_eq!(state.client_acked_floor(), 900);
+        state.set_applied_persisted(500).expect("install base 500");
+        assert_eq!(
+            state.client_acked_floor(),
+            500,
+            "install must clamp the replaced history's floor to the base seq"
+        );
+        state.note_own_ack(800);
+        state
+            .force_set_applied_persisted(0)
+            .expect("wholesale discard");
+        assert_eq!(
+            state.client_acked_floor(),
+            0,
+            "wholesale discard must reset the floor with the log"
+        );
+    }
+
+    /// The snapshot-base identity round-trips through the state
+    /// file (the overlap probe needs it after a restart, when the
+    /// WAL still holds no record at the base seq).
+    #[test]
+    fn snapshot_base_identity_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(root.clone(), ReplConfig::default()).expect("state");
+        assert_eq!(state.snapshot_base(), None);
+        state
+            .set_snapshot_base(77, 3, Some(0xDEAD_BEEF))
+            .expect("set base");
+        assert_eq!(state.snapshot_base(), Some((77, 3, Some(0xDEAD_BEEF))));
+        drop(state);
+        let reopened = ReplState::new(root, ReplConfig::default()).expect("reopen");
+        assert_eq!(
+            reopened.snapshot_base(),
+            Some((77, 3, Some(0xDEAD_BEEF))),
+            "snapshot base identity did not survive restart"
+        );
+        reopened.forget_synced();
+        assert_eq!(
+            reopened.snapshot_base(),
+            None,
+            "forget_synced must clear the replaced tree's base identity"
         );
     }
 

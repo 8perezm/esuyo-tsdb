@@ -2293,6 +2293,12 @@ impl crate::Engine {
                     vac_seq,
                     expected_desc,
                 );
+                if handle.is_in_memory() {
+                    // Mem scheduling is a synchronous no-op (no
+                    // worker pass will ever release the clamp the
+                    // deferral registered).
+                    unpend(vac_seq);
+                }
                 continue;
             }
             if kind == 2 {
@@ -2306,6 +2312,12 @@ impl crate::Engine {
                             target_rows,
                             expected_epoch,
                         )?;
+                        if handle.is_in_memory() {
+                            // Mem seals run synchronously inside
+                            // the schedule call; no bg worker will
+                            // release the deferral's clamp.
+                            unpend(record_seq);
+                        }
                     }
                     Err(e) => {
                         eprintln!(

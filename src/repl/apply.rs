@@ -459,7 +459,43 @@ impl crate::Engine {
             .as_ref()
             .is_some_and(|s| record.seq <= s.applied_seq())
             && self.record_is_stale(&record.kind, record.seq);
-        if !stale_replay {
+        // Ghost record from a truncated tail: `seq` is already
+        // applied, yet the WAL slot at `seq` now holds a DIFFERENT
+        // record (a promote truncated the unapplied tail this
+        // record came from and reused the seq for TermStart, or a
+        // snapshot reset rewrote the prefix). Applying it would
+        // land rows/effects no log record contains — visible
+        // divergence that a restart then silently replays
+        // differently. The manual follower now holds the repl
+        // lock across append_at+apply so promote cannot interleave
+        // there; this identity guard is the defence in depth for
+        // every other caller/order (Raft apply, replay helpers).
+        // Genuine replays read the record from the very WAL slot
+        // compared here, so they always match and apply normally;
+        // an unavailable WAL slot (compacted/reset) proves nothing
+        // and never skips.
+        let ghost_record = record.seq > floor
+            && state.as_ref().is_some_and(|s| {
+                record.seq <= s.applied_seq()
+                    && s.wal().is_some_and(|wal| {
+                        wal.read_at(record.seq).ok().flatten().is_some_and(|local| {
+                            // Both-unencodable proves nothing
+                            // (identical kinds encode-fail alike);
+                            // exactly-one-encodable means the
+                            // shapes differ.
+                            let payload_differs = match (
+                                crate::repl::record::encode_payload(&local.kind),
+                                crate::repl::record::encode_payload(&record.kind),
+                            ) {
+                                (Ok(a), Ok(b)) => a != b,
+                                (Err(_), Err(_)) => false,
+                                _ => true,
+                            };
+                            local.term != record.term || payload_differs
+                        })
+                    })
+            });
+        if !stale_replay && !ghost_record {
             match &record.kind {
                 // Re-applying history that is already on disk: only
                 // what rebuilds a still-open transaction runs.

@@ -107,6 +107,16 @@ pub struct SnapshotManifest {
     /// Install registers these handles and seeds their name
     /// epochs. Empty for v1 manifests.
     pub tables: Vec<SnapshotTable>,
+    /// CRC32C of the creator's encoded WAL record at `seq` (the
+    /// snapshot base), when the creator still held that record.
+    /// Install reset the follower's WAL to `seq`, so the follower
+    /// has no local record at the base to verify a successor
+    /// leader's probe record against; this CRC (with `term`) is
+    /// that verification — it catches a diverged snapshot base
+    /// even when the successor's term value coincides with the
+    /// snapshot's. `None` for v1 manifests and when the creator's
+    /// WAL no longer retained the base record.
+    pub base_record_crc: Option<u32>,
 }
 
 /// One catalog table carried in the manifest (§5.4 `table` lines).
@@ -688,6 +698,20 @@ pub fn create_snapshot(
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
+    // Snapshot-base identity for the installer's overlap probe
+    // (see `base_record_crc`): CRC over the encoded record at
+    // `seq` while this node still holds it. Retention may already
+    // have compacted it away — then the probe falls back to the
+    // term-only check for this base.
+    let base_record_crc = match state.wal() {
+        Some(wal) => wal
+            .read_at(seq)
+            .ok()
+            .flatten()
+            .and_then(|rec| crate::repl::record::encode_payload(&rec.kind).ok())
+            .map(|payload| crc32c(&payload)),
+        None => None,
+    };
     let manifest = SnapshotManifest {
         seq,
         term,
@@ -695,6 +719,7 @@ pub fn create_snapshot(
         visible: visible_section,
         open_tx: open_tx_section,
         tables: tables_section,
+        base_record_crc,
     };
     write_manifest_file(dest_dir, &manifest)?;
     Ok(manifest)
@@ -707,6 +732,9 @@ pub fn create_snapshot(
 /// manifest without the sections parses with empty sections.
 pub(crate) fn manifest_text(manifest: &SnapshotManifest) -> String {
     let mut body = format!("seq={}\nterm={}\n", manifest.seq, manifest.term);
+    if let Some(crc) = manifest.base_record_crc {
+        body.push_str(&format!("base_crc={crc:08x}\n"));
+    }
     for e in &manifest.entries {
         body.push_str(&format!("file {:08x} {} {}\n", e.crc, e.len, e.path));
     }
@@ -752,6 +780,7 @@ pub fn read_manifest_file(dir: &Path) -> Result<SnapshotManifest> {
 pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
     let mut seq = 0u64;
     let mut term = 0u64;
+    let mut base_record_crc: Option<u32> = None;
     let mut entries = Vec::new();
     let mut visible = Vec::new();
     let mut open_tx: Vec<SnapshotOpenTx> = Vec::new();
@@ -768,6 +797,11 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
                 .trim()
                 .parse()
                 .map_err(|_| Error::CorruptLog("bad snapshot term".into()))?;
+        } else if let Some(v) = line.strip_prefix("base_crc=") {
+            base_record_crc = Some(
+                u32::from_str_radix(v.trim(), 16)
+                    .map_err(|_| Error::CorruptLog("bad snapshot base_crc".into()))?,
+            );
         } else if let Some(rest) = line.strip_prefix("file ") {
             let mut parts = rest.splitn(3, ' ');
             let crc_s = parts.next().unwrap_or("");
@@ -912,6 +946,7 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
         visible,
         open_tx,
         tables,
+        base_record_crc,
     })
 }
 
@@ -1316,6 +1351,12 @@ pub fn install_snapshot(
     }
     // Persists the re-seeded epochs; the watermark is already there.
     state.set_applied_persisted(manifest.seq)?;
+    // Record the installed base's identity for the overlap probe:
+    // the WAL was reset to `manifest.seq`, so this follower holds
+    // no record at the base to compare a successor leader's probe
+    // record against — the manifest's term + base-record CRC are
+    // the verification (see `SnapshotManifest::base_record_crc`).
+    state.set_snapshot_base(manifest.seq, manifest.term, manifest.base_record_crc)?;
     // A layout fence is satisfied only by a snapshot at or past the
     // offending record: the installed tree then carries the leader's
     // exact layout AND that record's effects. A snapshot taken before
@@ -1439,6 +1480,7 @@ mod tests {
             visible: Vec::new(),
             open_tx: Vec::new(),
             tables: Vec::new(),
+            base_record_crc: None,
         };
         assert!(verify_dir_against_manifest(&inside, &manifest).is_err());
         std::fs::write(inside.join("a.txt"), outside_bytes).expect("write inside");
@@ -1453,6 +1495,7 @@ mod tests {
             visible: Vec::new(),
             open_tx: Vec::new(),
             tables: Vec::new(),
+            base_record_crc: None,
         };
         verify_dir_against_manifest(&inside, &ok).expect("valid manifest verifies");
     }
@@ -1500,6 +1543,7 @@ mod tests {
                     },
                 ],
             }],
+            base_record_crc: Some(0x1234_5678),
             tables: vec![
                 SnapshotTable {
                     name: "trades".to_string(),
@@ -1531,7 +1575,9 @@ mod tests {
         assert!(manifest.visible.is_empty());
         assert!(manifest.open_tx.is_empty());
         assert!(manifest.tables.is_empty());
+        assert_eq!(manifest.base_record_crc, None);
         // Malformed section lines are loud, not silently dropped.
+        assert!(parse_manifest("seq=1\nterm=1\nbase_crc=zz\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\ntable t xyz 1 - 00\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\ntable t 1 1 - zz\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\nvisible trades 2026.12.11\n").is_err());

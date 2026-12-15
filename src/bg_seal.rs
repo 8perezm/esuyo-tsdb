@@ -357,6 +357,8 @@ fn pause(_point: u32) {}
 fn fence_of(root: &Path, table: &Table, schema_version: u64) -> Result<Fence> {
     let col = table
         .cluster_by()
+        .map(str::to_string)
+        .or_else(|| crate::attributes::read_cluster(root))
         .ok_or_else(|| Error::Unsupported("no CLUSTER BY".into()))?;
     let idx = table
         .schema()
@@ -456,8 +458,23 @@ fn schedule(
         // second generation past every peer on some later record.
         let expected = fence.expected_epoch;
         drop(state);
+        // If this record's publish is already durably settled (the
+        // heal completed a torn publish, or the live epoch already
+        // reached the record's expected epoch), release any clamp
+        // a deferred-then-drained schedule registered for it: no
+        // worker pass will ever run for this duplicate to release
+        // it, and a leaked pending seq freezes WAL retention at
+        // that seq forever. A still-queued/in-flight original job
+        // keeps its clamp — its worker releases on settle.
+        let mut settled = false;
         if let Some(expected) = expected {
-            heal_torn_publish_at(&root, &cluster_col, &schema, &fence, expected);
+            settled = heal_torn_publish_at(&root, &cluster_col, &schema, &fence, expected)
+                || crate::partition::current_layout_desc(&root)
+                    .map(|d| d.epoch >= expected)
+                    .unwrap_or(false);
+        }
+        if settled {
+            note_seal_published_for(&root, record_seq);
         }
         return;
     }
@@ -591,7 +608,13 @@ pub(crate) fn schedule_handle_at(
     let Some(table) = handle.disk_table_clone() else {
         return Ok(());
     };
-    let Some(cluster_col) = handle.cluster_by().map(str::to_string) else {
+    // Effective seal column (table CLUSTER BY, else the disk
+    // partition's own persisted cluster line) — the same source
+    // `validate_sealable` uses. Table-level only here used to
+    // silently no-op partition-line seals: the record applied
+    // everywhere, no node ever published, and a deferred drain
+    // additionally leaked the record's seal-watermark clamp.
+    let Some(cluster_col) = handle.seal_column_for_date(date) else {
         return Ok(());
     };
     let root = table.partition_path_bg(date);
@@ -739,6 +762,14 @@ pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
 
 fn signal_done(signal: &DoneSignal) -> bool {
     signal.0.lock().expect("bg-seal done").done
+}
+
+/// Whether `signal` settled successfully: done with no recorded
+/// error. Only a successful settle may release the record's
+/// seal-watermark clamp (see the worker).
+fn settled_ok(signal: &DoneSignal) -> bool {
+    let done = signal.0.lock().expect("bg-seal done");
+    done.done && done.error.is_none()
 }
 
 /// Wait until `signal` settles (the worker always marks it — including
@@ -899,11 +930,17 @@ fn worker(rx: Receiver<Job>) {
                 )),
             );
         }
-        // The job settled (every process_job exit marks done): its
-        // publish is on disk or it deterministically no-oped, so
-        // the seal watermark may advance past this record at the
-        // next checkpoint.
-        if job.record_seq > 0 && job.done.0.lock().expect("bg-seal done").done {
+        // Release the seal-watermark clamp only when the job
+        // settled SUCCESSFULLY (publish on disk or deterministic
+        // no-op). A failed job — retries exhausted, publish IO
+        // error, worker panic — must keep the clamp: releasing it
+        // would let the next checkpoint advance `seal_synced_seq`
+        // past the record and retention purge it, losing the
+        // publish's redo forever and diverging this node's layout
+        // from its peers silently. Keeping the clamp replays the
+        // record after a restart (the dual-watermark design); the
+        // seq stays pending in memory until then.
+        if job.record_seq > 0 && settled_ok(&job.done) {
             note_seal_published_for(&job.root, job.record_seq);
         }
     }
@@ -1495,4 +1532,42 @@ fn same_state(a: &Fence, b: &Fence) -> bool {
 fn stats_add(f: impl FnOnce(&mut BgSealStats)) {
     let mut state = coord().state.lock().expect("bg-seal state");
     f(&mut state.stats);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signal(done: bool, error: Option<(std::io::ErrorKind, String)>) -> DoneSignal {
+        Arc::new((Mutex::new(SealDone { done, error }), Condvar::new()))
+    }
+
+    /// The seal-watermark clamp may only be released on a
+    /// successful settle. Releasing on failure (the previous
+    /// behavior) let a checkpoint advance `seal_synced_seq` past
+    /// a seal record whose publish never landed, and retention
+    /// could then purge the record — the publish's redo — while
+    /// peers sealed normally: silent layout divergence.
+    #[test]
+    fn settled_ok_requires_done_without_error() {
+        assert!(!settled_ok(&signal(false, None)), "in flight");
+        assert!(
+            settled_ok(&signal(true, None)),
+            "published / deterministic no-op settles ok"
+        );
+        assert!(
+            !settled_ok(&signal(
+                true,
+                Some((std::io::ErrorKind::Other, "boom".into()))
+            )),
+            "failed settle must keep the clamp for restart replay"
+        );
+        assert!(
+            !settled_ok(&signal(
+                false,
+                Some((std::io::ErrorKind::Other, "boom".into()))
+            )),
+            "error recorded but not done is not settled"
+        );
+    }
 }
