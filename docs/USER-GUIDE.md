@@ -117,9 +117,12 @@ Column types are `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
 `SMALLSERIAL`/`SERIAL`/`BIGSERIAL` add a generated sequence. Widths,
 aliases, aggregate result types, and the Raft-mode refusal of serial
 are in [Integer, numeric and serial types](#integer-numeric-and-serial-types).
-Column decorations such as `PRIMARY KEY`, `NOT NULL` or `DEFAULT` in
+`PRIMARY KEY` column/table decorations in `CREATE TABLE` are
+supported — see [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
+Other column options such as `NOT NULL` or `DEFAULT` in
 `CREATE TABLE` are not supported (a serial column is implicitly
-`NOT NULL` through its sequence default).
+`NOT NULL` through its sequence default; use
+`ALTER TABLE ... SET DEFAULT` for defaults).
 
 The first `TIMESTAMP` column is the table's *designated* time column:
 each row is routed to the daily partition named by its UTC date, and
@@ -584,13 +587,168 @@ SELECT * FROM schema_demo2 LIMIT 1;
 []
 ```
 
+## Keyed tables: PRIMARY KEY, ON CONFLICT, TRUNCATE, CTAS, UPDATE … FROM, DELETE … USING, views
+
+A table may declare a `PRIMARY KEY` (column-level or one
+table-level constraint), giving it PostgreSQL uniqueness semantics:
+
+```sql
+CREATE TABLE accounts (id LONG PRIMARY KEY, bal NUMERIC(19,2));
+CREATE TABLE legs (a LONG, b LONG, amt LONG, PRIMARY KEY (a, b));
+```
+
+Key columns may be `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
+`SYMBOL`/`VARCHAR`/`TEXT`, `TIMESTAMP`, `NUMERIC` or `UUID`
+(`REAL`/`DOUBLE` keys are refused with `0A000`: their on-disk NULL
+sentinel is NaN, which cannot take part in a NOT NULL key). The
+constraint is named `{table}_pkey`, as in PostgreSQL.
+
+**Enforcement.** Duplicate keys fail the whole statement with
+`23505` (`duplicate key value violates unique constraint
+"{table}_pkey"`), including duplicates inside one multi-row
+`INSERT`. A `NULL` in any key column fails with `23502`. Keys are
+checked across *all* daily partitions. Tables without a key are
+unaffected and pay nothing for the check.
+
+Each keyed table maintains an in-memory index of its live keys, so
+a keyed `INSERT`/`ON CONFLICT` costs O(batch) — flat no matter how
+large the table grows (rebuilding the index from live rows happens
+at open, snapshot install, and after row-removing commits;
+`UPDATE` never changes keys). The index is memory-bounded (at most
+4,000,000 keys and 256 MiB of encoded key bytes per table): an
+`INSERT` that would exceed the bound fails cleanly with `53400`
+before anything is logged, and a table whose index cannot be rebuilt
+within the bound at open falls back to exact scan enforcement
+(correct, just slower) rather than failing to open.
+
+```sql
+INSERT INTO accounts VALUES (1, 100.00);
+INSERT INTO accounts VALUES (1, 50.00);
+-- ERROR: duplicate key value violates unique constraint "accounts_pkey" (23505)
+```
+
+**Upsert.** `INSERT … ON CONFLICT` infers the PRIMARY KEY (a column
+list naming exactly the key columns, `ON CONSTRAINT {table}_pkey`,
+or no target for `DO NOTHING`). A target that does not match the
+key is `42P10`; `DO UPDATE` without a target is refused.
+
+```sql
+INSERT INTO accounts VALUES (1, 25.00)
+  ON CONFLICT (id) DO UPDATE SET bal = accounts.bal + EXCLUDED.bal
+  RETURNING id, bal;
+```
+
+Unqualified column references in `DO UPDATE` mean the existing
+(target) row, as in PostgreSQL; `EXCLUDED.col` is the proposed row.
+`DO UPDATE … WHERE` is evaluated per conflicting row. `RETURNING`
+reports inserted and updated rows merged in input order;
+`rows_affected` counts inserted + updated rows (a `DO UPDATE`
+whose `WHERE` is false counts neither). Within one batch,
+`DO NOTHING` keeps the first occurrence and skips later duplicates;
+`DO UPDATE` meeting the same key twice in one batch errors
+(`23505` shape; PostgreSQL words this "cannot affect row a second
+time"). An optional insert alias (`INSERT INTO t AS x …`, or the
+bare form `INSERT INTO t x …`) qualifies target references in the
+`DO UPDATE` clause, its `WHERE`, and `RETURNING`.
+
+**Key immutability.** `UPDATE` (and `DO UPDATE`) cannot assign a
+PRIMARY KEY column — delete and re-insert instead. Assigning the
+designated timestamp column is refused as before. `ALTER TABLE`
+cannot `DROP`, `RENAME` or retype a key column (`2BP01`);
+`ADD COLUMN`, `SET DEFAULT` and `REORDER COLUMNS` are fine.
+`COPY` into a keyed table is refused (`0A000`): COPY lands through
+a path that bypasses key enforcement, so use
+`INSERT … ON CONFLICT` for bulk upserts.
+
+**Persistence and replication.** On disk the key is stored as
+stable column ids in `<root>/{table}.primarykey` (next to
+`.cluster`), rewritten atomically at CREATE and removed by DROP;
+`RENAME TABLE` renames it along. In the WAL, `CreateTable` records
+for keyed tables carry the key ids in a trailing block that is
+written *only* when a key exists — unkeyed `CREATE` payloads are
+byte-identical to older builds. **Older binaries meeting a keyed
+`CreateTable` record fail the whole record decode (trailing
+bytes) and fence the node with `CorruptLog` — never a silent
+ignore.** Upgrade every node before creating keyed tables on a
+replicated cluster; a fenced node must be rebuilt/rejoined on the
+new binary. The same applies to view records (kinds 27/28 below).
+
+*Atomic upserts:* on replicated nodes (manual WAL and Raft) an
+upsert that updates is buffered and flushed as ONE `Batch`
+frame/entry — the `UpdateCommit`(s) and `Append`(s) commit or abort
+together on the leader, after restart replay, and on every
+follower. There is no crash window between the updates and the
+inserts. Backups are plain tree copies (`.primarykey` travels
+with the tree and lock state is excluded), so a backup-restored
+keyed table reopens keyed with its index rebuilt from the
+restored live rows.
+
+**TRUNCATE** empties one or more tables
+(`TRUNCATE [TABLE] [IF EXISTS] t1[, t2 …] [RESTART IDENTITY]`;
+the trailing placement `… [RESTART IDENTITY] [IF EXISTS]` is
+also accepted).
+On disk the rows are tombstoned (physical space returns at
+`VACUUM`), exactly as a whole-table `DELETE`. `RESTART IDENTITY`
+resets owned serial sequences to 1; on replicated nodes the reset
+is queued as a sequence op and becomes visible to followers with
+the leader's next logged write. `CONTINUE IDENTITY`, `CASCADE`
+and `RESTRICT` are accepted and ignored (there are no foreign
+keys); `TRUNCATE … PARTITION` and `ON CLUSTER` are refused.
+
+**CREATE TABLE AS** derives the schema from the query's output
+names/types (`CREATE TABLE t AS SELECT …`, optionally with an
+explicit renames list `CREATE TABLE t (a, b) AS SELECT …`;
+`IF NOT EXISTS` / `OR REPLACE` work as for `CREATE TABLE`).
+Text outputs are stored as dictionary text (`SYMBOL`). Duplicate
+or invalid output column names fail schema validation. Rows are
+loaded into a staging table (`__ctas_<pid>_<n>`) and published by
+renaming it into place — the rename is the commit point, so a
+crash before it leaves the final name untouched (an `OR REPLACE`
+target keeps its old contents) and the staging orphan is removed
+at next open; on replicated nodes the publish (drop of the
+replaced name + rename) rides one atomic `Batch` frame/entry.
+One residual window: on a *standalone* node with `OR REPLACE`, a
+crash exactly between dropping the old table and the rename
+loses the old table (the new one never appears) rather than
+publishing a partial one. Do not create user tables named with
+the reserved `__ctas_` prefix — discovery deletes them as
+staging orphans.
+
+**UPDATE … FROM** and **DELETE … USING** take exactly one plain
+source table (no joins, subqueries or views as the source);
+`SET`/`WHERE` may reference both tables, `RETURNING` sees the
+target row only. `UPDATE … FROM` errors when more than one source
+row matches a target row (as in PostgreSQL); `DELETE … USING`
+deletes on the first match. Target rows are matched back by
+PRIMARY KEY equality on keyed tables, or by null-safe full-row
+equality on unkeyed tables — so on an unkeyed table whose rows can
+be fully identical, one statement may touch every identical twin
+(PostgreSQL distinguishes them by `ctid`; this engine cannot).
+
+**Views.** `CREATE [OR REPLACE] VIEW name AS <query>` stores the
+defining query (validated at CREATE) and expands it at plan time
+wherever the view appears in `FROM`/joins; views over views work
+(depth-capped at 16). Definitions persist in
+`<root>/.views/{name}.sql`, travel with snapshots, and replicate
+as WAL kinds 27/28 — **older binaries refuse them as
+`CorruptLog`**, same upgrade rule as keyed tables. Views are
+read-only (`INSERT`/`UPDATE`/`DELETE` naming a view fails),
+explicit view column lists and materialized views are refused,
+and there is no dependency protection: dropping a table under a
+view leaves the view defined but its queries failing until the
+table exists again. `DROP VIEW [IF EXISTS] name[, …]` removes
+definitions.
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over
 psql, psycopg, JDBC, or any client that speaks `COPY FROM STDIN` /
 `TO STDOUT` (the gateway forwards it too; see
 [Gateway](#the-gateway)). Server-side file paths
-(`COPY t FROM '/path/file'`) are not supported.
+(`COPY t FROM '/path/file'`) are not supported. `COPY` into a
+table with a `PRIMARY KEY` is refused (`0A000`) — see
+[Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views);
+use `INSERT … ON CONFLICT` there.
 
 With psql, `\copy` is the client-side form (it streams the file over
 `COPY FROM STDIN`):
@@ -1869,10 +2027,15 @@ each verified against the code/tests on this branch:
 - **Unsupported SQL:** `MERGE`, correlated
   subqueries in general (narrow catalog-query rewrites for psql/JDBC
   exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)), recursive CTEs,
-  `CREATE TABLE AS`, temporary tables, table/column
-  constraints and column options (`PRIMARY KEY`, `NOT NULL`, `DEFAULT`,
-  …), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`, server-side
-  cursors (`DECLARE`), `COPY (SELECT …)`, server-side `COPY` files.
+  temporary tables, table constraints other than
+  `PRIMARY KEY` and column options other than `PRIMARY KEY`
+  (`NOT NULL`, `DEFAULT`, … in `CREATE TABLE`; use `ALTER` for
+  defaults), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`,
+  server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  `COPY` files, `COPY` into keyed tables. `PRIMARY KEY`,
+  `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`, `UPDATE … FROM`,
+  `DELETE … USING` and views **are** supported — see
+  [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
   Unknown features fail with `0A000` and the connection stays usable.
 - **Types and values:** storage widths are `bool` 1 B (no NULL),
   `smallint` 2 B, `integer` 4 B, `long`/`timestamp`/`float` 8 B,

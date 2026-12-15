@@ -48,6 +48,81 @@ pub enum LogicalPlan {
         or_replace: bool,
         /// `CLUSTER BY (<col>)` symbol column (Phase 7a).
         cluster_by: Option<String>,
+        /// PRIMARY KEY column names in key order (empty = unkeyed).
+        /// Keyed tables: see `super::keyed` / USER-GUIDE "Keyed tables".
+        primary_key: Vec<String>,
+    },
+    /// `CREATE TABLE <name> [(<col>[, ...])] AS <query>`
+    /// (PG `CREATE TABLE AS`): the storage schema is derived at
+    /// execution from the query's output names/types; optional
+    /// explicit column names rename the outputs positionally.
+    CreateTableAs {
+        /// Table name (normalized).
+        name: String,
+        /// `IF NOT EXISTS` was given.
+        if_not_exists: bool,
+        /// `OR REPLACE` was given.
+        or_replace: bool,
+        /// `CLUSTER BY (<col>)` symbol column (Phase 7a).
+        cluster_by: Option<String>,
+        /// Explicit output column names, or `None` to derive them.
+        explicit_columns: Option<Vec<String>>,
+        /// The source query.
+        query: Box<QueryPlan>,
+    },
+    /// `TRUNCATE [TABLE] <name>[, ...] [RESTART IDENTITY]`.
+    Truncate {
+        /// Table names (normalized).
+        tables: Vec<String>,
+        /// `RESTART IDENTITY` was given (reset owned serial sequences).
+        restart_identity: bool,
+        /// `IF EXISTS` was given.
+        if_exists: bool,
+    },
+    /// `CREATE [OR REPLACE] VIEW <name> AS <query>`: the defining
+    /// query is stored as SQL text and expanded at plan time.
+    CreateView {
+        /// View name (normalized).
+        name: String,
+        /// Defining query SQL text.
+        query_sql: String,
+        /// `OR REPLACE` was given.
+        or_replace: bool,
+    },
+    /// `DROP VIEW [IF EXISTS] <name>[, ...]`.
+    DropView {
+        /// View names (normalized).
+        names: Vec<String>,
+        /// `IF EXISTS` was given.
+        if_exists: bool,
+    },
+    /// `UPDATE <table> SET ... FROM <source> [WHERE ...]`:
+    /// assignments/WHERE are planned over the combined
+    /// target++source scope (source columns offset by the target
+    /// width) and materialised per matched pair at execution.
+    UpdateFrom {
+        /// Target table name (normalized).
+        table: String,
+        /// Source table name (normalized; alias lives in the plan's
+        /// combined columns only).
+        source_table: String,
+        /// `(target column index, combined-scope expression)`.
+        assignments: Vec<(usize, Expr)>,
+        /// Combined-scope predicate (`None` = cross product).
+        where_expr: Option<Expr>,
+        /// `RETURNING` projection over the target (post-update) row.
+        returning: Vec<ProjectionItem>,
+    },
+    /// `DELETE FROM <table> USING <source> [WHERE ...]`.
+    DeleteUsing {
+        /// Target table name (normalized).
+        table: String,
+        /// Source table name (normalized).
+        source_table: String,
+        /// Combined-scope predicate (`None` = cross product).
+        where_expr: Option<Expr>,
+        /// `RETURNING` projection over the target (deleted) row.
+        returning: Vec<ProjectionItem>,
     },
     /// `SEAL TABLE <t> [FOR DATE '<date>']` (Phase 7a).
     Seal {
@@ -546,6 +621,35 @@ pub struct InsertPlan {
     /// RETURNING clause). Planned against the target table schema;
     /// pgjdbc's generated-keys support appends `RETURNING *`.
     pub returning: Vec<ProjectionItem>,
+    /// `ON CONFLICT` action (keyed tables), or `None` for a plain
+    /// INSERT (NULL/duplicate keys are hard errors).
+    pub on_conflict: Option<OnConflictPlan>,
+}
+
+/// A planned `INSERT … ON CONFLICT …` action. The conflict target
+/// was validated at plan time against the target's PRIMARY KEY;
+/// `DO UPDATE` expressions are planned over the combined scope
+/// (target columns `0..n`, `EXCLUDED` columns `n..2n`) and rewritten
+/// per conflicting row at execution (`super::keyed::substitute_excluded`).
+#[derive(Debug, Clone)]
+pub struct OnConflictPlan {
+    /// What to do with a conflicting proposed row.
+    pub action: OnConflictActionPlan,
+}
+
+/// The `DO NOTHING` / `DO UPDATE` half of an `ON CONFLICT` clause.
+#[derive(Debug, Clone)]
+pub enum OnConflictActionPlan {
+    /// Skip the conflicting row (and its RETURNING output).
+    DoNothing,
+    /// Apply these assignments to the existing row when the optional
+    /// combined-scope condition holds; otherwise skip the row.
+    DoUpdate {
+        /// `(target column index, combined-scope expression)`.
+        assignments: Vec<(usize, Expr)>,
+        /// Combined-scope `WHERE` limiting the update.
+        where_expr: Option<Expr>,
+    },
 }
 
 /// Where `INSERT` rows come from.
@@ -1148,6 +1252,9 @@ pub(crate) struct PlanCtx {
     /// Shared cursor over pre-parser-extracted time-series clauses,
     /// consumed in textual order as planning proceeds.
     pub ts: SharedTsCursor,
+    /// View-expansion depth (recursive-view guard; see
+    /// `plan_table_factor`).
+    pub view_depth: usize,
 }
 
 impl Default for PlanCtx {
@@ -1156,6 +1263,7 @@ impl Default for PlanCtx {
             ctes: Vec::new(),
             outer: Vec::new(),
             ts: std::sync::Arc::new(std::sync::Mutex::new(TsCursor::empty())),
+            view_depth: 0,
         }
     }
 }
@@ -1168,6 +1276,7 @@ impl PlanCtx {
             ctes: self.ctes.clone(),
             outer,
             ts: std::sync::Arc::clone(&self.ts),
+            view_depth: self.view_depth,
         }
     }
 
@@ -1942,12 +2051,15 @@ pub fn plan_statement(
         ctes: Vec::new(),
         outer: Vec::new(),
         ts,
+        view_depth: 0,
     };
     match stmt {
         sast::Statement::Query(query) => Ok(LogicalPlan::Select(Box::new(plan_query(
             engine, query, &base_ctx,
         )?))),
-        sast::Statement::CreateTable(ct) => plan_create(ct, &base_ctx.ts),
+        sast::Statement::CreateTable(ct) => plan_create(engine, ct, &base_ctx),
+        sast::Statement::Truncate(tr) => plan_truncate(tr),
+        sast::Statement::CreateView(cv) => plan_create_view(engine, cv, &base_ctx),
         sast::Statement::AlterTable(at) => plan_alter_statement(engine, at, &base_ctx.ts),
         sast::Statement::Insert(ins) => plan_insert(engine, ins, &base_ctx),
         sast::Statement::Delete(del) => plan_delete(engine, del, &base_ctx),
@@ -1963,17 +2075,21 @@ pub fn plan_statement(
             if *purge || *temporary {
                 return unsupported("DROP ... PURGE/TEMPORARY");
             }
-            if *object_type != sast::ObjectType::Table {
-                return unsupported("DROP of non-table objects");
-            }
-            let mut table_names = Vec::with_capacity(names.len());
+            let mut obj_names = Vec::with_capacity(names.len());
             for name in names {
-                table_names.push(object_name_last(name)?);
+                obj_names.push(object_name_last(name)?);
             }
-            Ok(LogicalPlan::Drop {
-                names: table_names,
-                if_exists: *if_exists,
-            })
+            match object_type {
+                sast::ObjectType::Table => Ok(LogicalPlan::Drop {
+                    names: obj_names,
+                    if_exists: *if_exists,
+                }),
+                sast::ObjectType::View => Ok(LogicalPlan::DropView {
+                    names: obj_names,
+                    if_exists: *if_exists,
+                }),
+                _ => unsupported("DROP of non-table/view objects"),
+            }
         }
         sast::Statement::Explain {
             analyze,
@@ -2072,24 +2188,114 @@ fn checked_numeric_typmod(ty: ColumnType, typmod: i32) -> Result<i32> {
     })
 }
 
-fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPlan> {
+fn plan_create(
+    engine: &crate::Engine,
+    ct: &sast::CreateTable,
+    ctx: &PlanCtx,
+) -> Result<LogicalPlan> {
     if ct.temporary {
         return unsupported("CREATE TEMPORARY TABLE");
     }
-    if ct.query.is_some() {
-        return unsupported("CREATE TABLE AS (CTAS)");
-    }
-    if !ct.constraints.is_empty() {
-        return unsupported("table constraints in CREATE TABLE");
-    }
+    let ts = &ctx.ts;
     let name = object_name_last(&ct.name)?;
+    // CREATE TABLE AS (CTAS): schema derived from the query at
+    // execution. An explicit parenthesised column list renames the
+    // outputs; table constraints (incl. PRIMARY KEY) are not
+    // supported on the AS form.
+    if let Some(query) = &ct.query {
+        if !ct.constraints.is_empty() {
+            return unsupported("table constraints in CREATE TABLE AS");
+        }
+        let explicit_columns = if ct.columns.is_empty() {
+            None
+        } else {
+            let mut cols = Vec::with_capacity(ct.columns.len());
+            for col in &ct.columns {
+                if !col.options.is_empty() {
+                    return unsupported("column options in CREATE TABLE AS column list");
+                }
+                cols.push(norm_ident(&col.name));
+            }
+            Some(cols)
+        };
+        let cluster_by = super::ts_syntax::lock_cursor(ts).pop_cluster_by();
+        return Ok(LogicalPlan::CreateTableAs {
+            name,
+            if_not_exists: ct.if_not_exists,
+            or_replace: ct.or_replace,
+            cluster_by,
+            explicit_columns,
+            query: Box::new(plan_query(engine, query, ctx)?),
+        });
+    }
+    // Table-level constraints: exactly one PRIMARY KEY (…) is
+    // supported (keyed tables); every other table constraint keeps
+    // the historical refusal.
+    let mut table_level_pk: Vec<String> = Vec::new();
+    for constraint in &ct.constraints {
+        match constraint {
+            sast::TableConstraint::PrimaryKey(pk) => {
+                if !pk.include.is_empty() || !pk.index_options.is_empty() {
+                    return unsupported("PRIMARY KEY INCLUDE/index options in CREATE TABLE");
+                }
+                if !table_level_pk.is_empty() {
+                    return type_error("multiple primary keys specified for table");
+                }
+                for ic in &pk.columns {
+                    match &ic.column.expr {
+                        AstExpr::Identifier(id) => table_level_pk.push(norm_ident(id)),
+                        AstExpr::CompoundIdentifier(_) => {
+                            return unsupported("qualified column names in PRIMARY KEY constraint");
+                        }
+                        _ => {
+                            return unsupported(
+                                "non-identifier expressions in PRIMARY KEY constraint",
+                            );
+                        }
+                    }
+                }
+                if table_level_pk.is_empty() {
+                    return type_error("PRIMARY KEY constraint has no columns");
+                }
+            }
+            _ => return unsupported("table constraints in CREATE TABLE"),
+        }
+    }
     let mut schema = Vec::with_capacity(ct.columns.len());
+    // PRIMARY KEY detection: column-level `PRIMARY KEY` options plus
+    // the table-level constraint above. `NOT NULL` (PG's usual
+    // companion spelling) is accepted on key columns only; every
+    // other column option keeps the historical refusal.
+    let mut column_level_pk: Vec<String> = Vec::new();
     for col in &ct.columns {
-        if !col.options.is_empty() {
-            return unsupported(format!(
-                "column options on {:?} in CREATE TABLE",
-                col.name.value
-            ));
+        for opt in &col.options {
+            match &opt.option {
+                sast::ColumnOption::PrimaryKey(_) => {
+                    column_level_pk.push(norm_ident(&col.name));
+                }
+                sast::ColumnOption::Null | sast::ColumnOption::NotNull => {
+                    let cname = norm_ident(&col.name);
+                    // Option order is free (`NOT NULL PRIMARY KEY` and
+                    // `PRIMARY KEY NOT NULL` both occur), so look at
+                    // the whole option list, not just what was seen.
+                    let col_has_pk = col
+                        .options
+                        .iter()
+                        .any(|o| matches!(o.option, sast::ColumnOption::PrimaryKey(_)));
+                    if !col_has_pk && !table_level_pk.contains(&cname) {
+                        return unsupported(format!(
+                            "column option {} on {:?} in CREATE TABLE",
+                            opt.option, col.name.value
+                        ));
+                    }
+                }
+                _ => {
+                    return unsupported(format!(
+                        "column options on {:?} in CREATE TABLE",
+                        col.name.value
+                    ));
+                }
+            }
         }
         let sql_ty = sql_type_from_data_type(&col.data_type)?;
         let storage_ty = sql_ty
@@ -2139,12 +2345,111 @@ fn plan_create(ct: &sast::CreateTable, ts: &SharedTsCursor) -> Result<LogicalPla
             }
         }
     }
+    // Resolve the PRIMARY KEY (column-level spellings first, then the
+    // table-level constraint): both together, or the same column
+    // twice, is PostgreSQL's "multiple primary keys" error. Unknown
+    // columns are UnknownColumn; REAL/FLOAT keys are refused clearly
+    // (their storage NULL sentinel is NaN, which cannot participate
+    // in a NOT NULL key — see USER-GUIDE "Keyed tables").
+    let mut primary_key: Vec<String> = Vec::new();
+    for cand in column_level_pk.iter().chain(table_level_pk.iter()) {
+        match schema.iter().find(|c| &c.name == cand) {
+            Some(def) => primary_key.push(def.name.clone()),
+            None => {
+                return Err(Error::UnknownColumn(format!(
+                    "column {cand:?} named in PRIMARY KEY does not exist"
+                )));
+            }
+        }
+    }
+    if !primary_key.is_empty() {
+        let mut seen: Vec<String> = Vec::new();
+        for col_name in &primary_key {
+            if seen.contains(col_name) {
+                return type_error("multiple primary keys specified for table");
+            }
+            seen.push(col_name.clone());
+        }
+        if !column_level_pk.is_empty() && !table_level_pk.is_empty() {
+            return type_error("multiple primary keys specified for table");
+        }
+        for col_name in &primary_key {
+            let def = schema
+                .iter()
+                .find(|c| &c.name == col_name)
+                .expect("resolved above");
+            if matches!(def.ty, ColumnType::Real | ColumnType::Float) {
+                return unsupported(format!(
+                    "PRIMARY KEY on REAL/FLOAT column {col_name:?} is not supported (use an integer, text, timestamp, numeric or uuid key)"
+                ));
+            }
+        }
+    }
     Ok(LogicalPlan::Create {
         name,
         schema,
         if_not_exists: ct.if_not_exists,
         or_replace: ct.or_replace,
         cluster_by,
+        primary_key,
+    })
+}
+
+/// Plan `TRUNCATE [TABLE] <name>[, ...] [RESTART IDENTITY]`.
+fn plan_truncate(tr: &sast::Truncate) -> Result<LogicalPlan> {
+    if tr.partitions.is_some() {
+        return unsupported("TRUNCATE ... PARTITION");
+    }
+    if tr.on_cluster.is_some() {
+        return unsupported("TRUNCATE ... ON CLUSTER");
+    }
+    // CASCADE/RESTRICT are accepted and ignored: this engine has no
+    // foreign keys, and views are not cascade-dropped (see GUIDE).
+    let mut tables = Vec::with_capacity(tr.table_names.len());
+    for target in &tr.table_names {
+        tables.push(object_name_last(&target.name)?);
+    }
+    if tables.is_empty() {
+        return type_error("TRUNCATE has no tables");
+    }
+    let restart_identity = matches!(tr.identity, Some(sast::TruncateIdentityOption::Restart));
+    Ok(LogicalPlan::Truncate {
+        tables,
+        restart_identity,
+        if_exists: tr.if_exists,
+    })
+}
+
+/// Plan `CREATE [OR REPLACE] VIEW <name> AS <query>`. The defining
+/// query is validated by planning it now (PostgreSQL validates view
+/// definitions at CREATE) and stored as SQL text for plan-time
+/// expansion. Materialized/secure views and explicit column lists
+/// are unsupported.
+fn plan_create_view(
+    engine: &crate::Engine,
+    cv: &sast::CreateView,
+    ctx: &PlanCtx,
+) -> Result<LogicalPlan> {
+    if cv.materialized {
+        return unsupported("CREATE MATERIALIZED VIEW");
+    }
+    if cv.secure || cv.or_alter || cv.temporary || cv.with_no_schema_binding || cv.copy_grants {
+        return unsupported("CREATE VIEW modifiers (SECURE/OR ALTER/TEMP/…)");
+    }
+    if cv.to.is_some() || cv.params.is_some() || !cv.cluster_by.is_empty() {
+        return unsupported("CREATE VIEW ... TO / algorithm params / CLUSTER BY");
+    }
+    if !cv.columns.is_empty() {
+        return unsupported("CREATE VIEW with an explicit column list");
+    }
+    let name = object_name_last(&cv.name)?;
+    // Validate now: replan the parsed query (expansion included, so
+    // views over views validate transitively).
+    plan_query(engine, &cv.query, ctx)?;
+    Ok(LogicalPlan::CreateView {
+        name,
+        query_sql: cv.query.to_string(),
+        or_replace: cv.or_replace,
     })
 }
 
@@ -2563,6 +2868,16 @@ fn plan_alter_actions(
         None => None,
     };
     let initial_designated = designated_col_id(&initial);
+    // Stable ids of the PRIMARY KEY columns: ALTER must never drop,
+    // rename or retype them (the `.primarykey` file and the WAL
+    // CreateTable payload address key columns by id, and keyed
+    // enforcement assumes the key still names live columns).
+    let pk_ids: Vec<u32> = handle
+        .primary_key()
+        .iter()
+        .filter_map(|name| initial.iter().find(|c| &c.name == name))
+        .map(|c| c.id)
+        .collect();
     let mut working = initial.clone();
     let mut cluster_id: Option<u32> = initial_cluster_idx.map(|i| initial[i].id);
     // Monotonic: a DROP then ADD of the same name in one statement
@@ -2647,6 +2962,11 @@ fn plan_alter_actions(
                         "cannot drop the clustered column {col_name:?}"
                     )));
                 }
+                if pk_ids.contains(&id) {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot drop PRIMARY KEY column {col_name:?} (drop the table's PRIMARY KEY first — not supported; see USER-GUIDE)"
+                    )));
+                }
                 working.remove(idx);
                 ops.push(AlterOp::DropColumn { id });
                 actions.push(AlterAction::DropColumn {
@@ -2707,6 +3027,11 @@ fn plan_alter_actions(
                         )));
                     }
                 }
+                if pk_ids.contains(&id) {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot rename PRIMARY KEY column {col_name:?} (keyed ALTERs that move key columns are refused; see USER-GUIDE)"
+                    )));
+                }
                 working[idx].name = new.clone();
                 actions.push(AlterAction::RenameColumn {
                     column: col_name,
@@ -2738,6 +3063,21 @@ fn plan_alter_actions(
                         ));
                     }
                     continue;
+                }
+                if pk_ids.contains(&id) {
+                    // Identity retype without USING is a noop (same
+                    // shape as the clustered-column rule below);
+                    // anything else would silently change key
+                    // encoding/equality, so it is refused.
+                    let identity = using.is_none()
+                        && new_ty == old_ty
+                        && (new_ty != ColumnType::Numeric || old_typmod == new_typmod);
+                    if identity {
+                        continue;
+                    }
+                    return Err(Error::DependentColumn(format!(
+                        "cannot retype PRIMARY KEY column {col_name:?} (key columns keep their type on keyed tables; see USER-GUIDE)"
+                    )));
                 }
                 if cluster_id == Some(id) && new_ty != ColumnType::Symbol {
                     return Err(Error::DependentColumn(format!(
@@ -3287,9 +3627,8 @@ fn plan_insert(
     ins: &sast::Insert,
     base_ctx: &PlanCtx,
 ) -> Result<LogicalPlan> {
-    if ins.on.is_some() {
-        return unsupported("INSERT ... ON CONFLICT");
-    }
+    // `ins.on` (ON CONFLICT / ON DUPLICATE KEY) is planned further
+    // down, once the target handle (schema + PRIMARY KEY) is known.
     if !ins.assignments.is_empty() {
         return unsupported("INSERT ... SET assignments");
     }
@@ -3323,9 +3662,17 @@ fn plan_insert(
     {
         return unsupported("multi-table INSERT");
     }
-    if ins.table_alias.is_some() {
-        return unsupported("INSERT with a table alias");
-    }
+    // Target alias (`INSERT INTO t AS x …` / `INSERT INTO t x …`):
+    // qualifies target references in DO UPDATE/WHERE and RETURNING.
+    // GenericDialect does not parse insert aliases, so the
+    // pre-parser strips the tokens and records the alias in the
+    // TS cursor (consumed here); an AST alias (other dialects) is
+    // honored when present. Accepted for plain INSERT too (PG
+    // allows it; it is simply inert without ON CONFLICT).
+    let insert_alias: Option<String> = match &ins.table_alias {
+        None => super::ts_syntax::lock_cursor(&base_ctx.ts).pop_insert_alias(),
+        Some(alias) => Some(norm_ident(&alias.alias)),
+    };
     let table = match &ins.table {
         sast::TableObject::TableName(name) => object_name_last(name)?,
         _ => return unsupported("INSERT target must be a table name"),
@@ -3382,11 +3729,13 @@ fn plan_insert(
             // Plan RETURNING items against the target table schema
             // (pgjdbc generated keys appends `RETURNING *`).
             let schema = engine.lookup_table(&table)?.schema().to_vec();
+            let qualifier = insert_alias.clone().unwrap_or_else(|| table.clone());
+            let underlying = insert_alias.as_ref().map(|_| table.clone());
             let columns: Vec<CombinedColumn> = schema
                 .iter()
                 .map(|def| CombinedColumn {
-                    qualifier: table.clone(),
-                    underlying: None,
+                    qualifier: qualifier.clone(),
+                    underlying: underlying.clone(),
                     name: def.name.clone(),
                     ty: SqlType::from_column_def(def),
                 })
@@ -3394,12 +3743,394 @@ fn plan_insert(
             plan_returning_items(engine, items, &columns, base_ctx)?
         }
     };
+    let on_conflict = match &ins.on {
+        None => None,
+        Some(on) => Some(plan_on_conflict(
+            engine,
+            on,
+            &table,
+            insert_alias.as_deref(),
+            base_ctx,
+        )?),
+    };
     Ok(LogicalPlan::Insert(Box::new(InsertPlan {
         table,
         target_columns,
         source,
         returning,
+        on_conflict,
     })))
+}
+
+/// Plan an `INSERT … ON CONFLICT` clause against the target's
+/// PRIMARY KEY. Target validation mirrors PostgreSQL inference:
+/// the conflict target (columns as a set, or the constraint name
+/// `{table}_pkey`) must match the table's PRIMARY KEY exactly —
+/// anything else is [`Error::ConflictTargetMismatch`] (42P10), and
+/// ON CONFLICT on an unkeyed table likewise. `DO UPDATE`
+/// assignments/WHERE are planned over the combined scope
+/// target++EXCLUDED; unqualified references name the target row
+/// (PG rule), which the AST rewrite below arranges by qualifying
+/// bare column identifiers with the target qualifier before
+/// planning (the combined resolver would otherwise call them
+/// ambiguous).
+fn plan_on_conflict(
+    engine: &crate::Engine,
+    on: &sast::OnInsert,
+    table: &str,
+    insert_alias: Option<&str>,
+    ctx: &PlanCtx,
+) -> Result<OnConflictPlan> {
+    let oc = match on {
+        sast::OnInsert::OnConflict(oc) => oc,
+        sast::OnInsert::DuplicateKeyUpdate(_) => {
+            return unsupported("INSERT ... ON DUPLICATE KEY UPDATE");
+        }
+        _ => return unsupported("INSERT ... ON CONFLICT (unsupported form)"),
+    };
+    let handle = engine.lookup_table(table)?;
+    let schema = handle.schema().to_vec();
+    let pk_names: Vec<String> = handle.primary_key().to_vec();
+    let pk_constraint = super::keyed::pk_constraint_name(handle.name());
+    // Validate the conflict target (when given) against the PK.
+    match &oc.conflict_target {
+        None => {
+            if matches!(oc.action, sast::OnConflictAction::DoUpdate(_)) {
+                return unsupported("ON CONFLICT DO UPDATE requires a conflict target");
+            }
+            if pk_names.is_empty() {
+                // `ON CONFLICT DO NOTHING` without a target on an
+                // unkeyed table is a no-op in PG (nothing can
+                // conflict); accept it as plain DO NOTHING.
+            }
+        }
+        Some(sast::ConflictTarget::Columns { columns, predicate }) => {
+            if predicate.is_some() {
+                return unsupported("ON CONFLICT with a partial-index predicate");
+            }
+            let wanted: Vec<String> = columns.iter().map(norm_ident).collect();
+            let mut sorted_wanted = wanted.clone();
+            sorted_wanted.sort();
+            let mut sorted_pk = pk_names.clone();
+            sorted_pk.sort();
+            if sorted_wanted != sorted_pk || pk_names.is_empty() {
+                return Err(Error::ConflictTargetMismatch(format!(
+                    "ON CONFLICT ({}) has no matching unique index on table {table:?} (PRIMARY KEY is {})",
+                    wanted.join(", "),
+                    if pk_names.is_empty() {
+                        "absent".to_string()
+                    } else {
+                        pk_names.join(", ")
+                    }
+                )));
+            }
+        }
+        Some(sast::ConflictTarget::OnConstraint(name)) => {
+            let cname = object_name_last(name)?;
+            if pk_names.is_empty() || cname != pk_constraint {
+                return Err(Error::ConflictTargetMismatch(format!(
+                    "constraint {cname:?} does not exist (PRIMARY KEY constraint is {pk_constraint:?})"
+                )));
+            }
+        }
+    }
+    // Combined scope: target columns first (qualifier = alias or
+    // table name), then EXCLUDED columns under qualifier "excluded".
+    let qualifier = insert_alias.unwrap_or(table).to_string();
+    let underlying = insert_alias.map(|_| table.to_string());
+    let mut combined = columns_from_schema(&schema, &qualifier, underlying);
+    combined.extend(schema.iter().map(|def| CombinedColumn {
+        qualifier: "excluded".to_string(),
+        underlying: None,
+        name: def.name.clone(),
+        ty: SqlType::from_column_def(def),
+    }));
+    let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
+    let qualify = |ast: &AstExpr| qualify_unqualified_refs(ast, &qualifier, &target_names);
+    let designated = handle.designated_ts_index();
+    let pk_indexes = handle.primary_key_indexes();
+    match &oc.action {
+        sast::OnConflictAction::DoNothing => Ok(OnConflictPlan {
+            action: OnConflictActionPlan::DoNothing,
+        }),
+        sast::OnConflictAction::DoUpdate(du) => {
+            if pk_names.is_empty() {
+                return Err(Error::ConflictTargetMismatch(
+                    "ON CONFLICT DO UPDATE requires a PRIMARY KEY on the target table".into(),
+                ));
+            }
+            if du.assignments.is_empty() {
+                return type_error("ON CONFLICT DO UPDATE has no SET assignments");
+            }
+            let empty_aliases: HashMap<String, Expr> = HashMap::new();
+            let mut assignments: Vec<(usize, Expr)> = Vec::with_capacity(du.assignments.len());
+            let mut seen_targets: Vec<usize> = Vec::new();
+            for assignment in &du.assignments {
+                let col_idx = match &assignment.target {
+                    sast::AssignmentTarget::ColumnName(name) => {
+                        let col_name = object_name_last(name)?;
+                        match schema.iter().position(|c| c.name == col_name) {
+                            Some(idx) => idx,
+                            None => {
+                                return type_error(format!(
+                                    "column {col_name:?} of relation {table:?} does not exist"
+                                ));
+                            }
+                        }
+                    }
+                    sast::AssignmentTarget::Tuple(_) => {
+                        return unsupported("tuple assignment in ON CONFLICT DO UPDATE SET");
+                    }
+                };
+                if pk_indexes.contains(&col_idx) {
+                    return type_error(format!(
+                        "cannot update PRIMARY KEY column {:?} in ON CONFLICT DO UPDATE (key columns are immutable on keyed tables; see USER-GUIDE)",
+                        schema[col_idx].name
+                    ));
+                }
+                if Some(col_idx) == designated {
+                    return type_error(format!(
+                        "cannot update designated timestamp column {:?} (it keys the daily partitions)",
+                        schema[col_idx].name
+                    ));
+                }
+                if seen_targets.contains(&col_idx) {
+                    return type_error(format!(
+                        "multiple assignments to column {:?}",
+                        schema[col_idx].name
+                    ));
+                }
+                seen_targets.push(col_idx);
+                let planned = if is_default_expr(&assignment.value) {
+                    Expr::Default
+                } else {
+                    let rewritten = qualify(&assignment.value);
+                    let mut aggregates: Vec<AggregateDef> = Vec::new();
+                    let mut windows: Vec<WindowDef> = Vec::new();
+                    let mut planner = ExprPlanner {
+                        depth: 0,
+                        columns: &combined,
+                        engine,
+                        ctx,
+                        aliases: &empty_aliases,
+                        alias_mode: false,
+                        aggregates: &mut aggregates,
+                        windows: &mut windows,
+                        allow_window: false,
+                    };
+                    let planned = planner.plan(&rewritten, false)?;
+                    if !aggregates.is_empty() || !windows.is_empty() {
+                        return unsupported(
+                            "aggregates/window functions in ON CONFLICT DO UPDATE SET clause",
+                        );
+                    }
+                    planned
+                };
+                if expr_contains_subquery(&planned) {
+                    return unsupported("subqueries in ON CONFLICT DO UPDATE SET clause");
+                }
+                assignments.push((col_idx, planned));
+            }
+            let where_expr = match &du.selection {
+                Some(ast) => {
+                    let rewritten = qualify(ast);
+                    let mut aggregates: Vec<AggregateDef> = Vec::new();
+                    let mut windows: Vec<WindowDef> = Vec::new();
+                    let mut planner = ExprPlanner {
+                        depth: 0,
+                        columns: &combined,
+                        engine,
+                        ctx,
+                        aliases: &empty_aliases,
+                        alias_mode: false,
+                        aggregates: &mut aggregates,
+                        windows: &mut windows,
+                        allow_window: false,
+                    };
+                    let planned = planner.plan(&rewritten, false)?;
+                    if !aggregates.is_empty() || !windows.is_empty() {
+                        return unsupported(
+                            "aggregates/window functions in ON CONFLICT DO UPDATE WHERE clause",
+                        );
+                    }
+                    match planned.ty() {
+                        SqlType::Bool | SqlType::Null => Some(planned),
+                        other => {
+                            return type_error(format!(
+                                "WHERE clause must be boolean, got {other}"
+                            ));
+                        }
+                    }
+                }
+                None => None,
+            };
+            if where_expr.as_ref().is_some_and(expr_contains_subquery) {
+                return unsupported("subqueries in ON CONFLICT DO UPDATE WHERE clause");
+            }
+            Ok(OnConflictPlan {
+                action: OnConflictActionPlan::DoUpdate {
+                    assignments,
+                    where_expr,
+                },
+            })
+        }
+    }
+}
+
+/// Qualify bare (unqualified) column identifiers that name a target
+/// column with `qualifier`, recursively over the common expression
+/// shapes. Already-qualified references (`EXCLUDED.x`, `t.x`) and
+/// non-column identifiers pass through. This implements PG's rule
+/// that unqualified names in `ON CONFLICT DO UPDATE` refer to the
+/// target row even though `EXCLUDED` shares the column names.
+fn qualify_unqualified_refs(ast: &AstExpr, qualifier: &str, target_names: &[String]) -> AstExpr {
+    match ast {
+        AstExpr::Identifier(id) => {
+            let wanted = norm_ident(id);
+            let hit = target_names.iter().any(|n| {
+                n == &wanted || (id.quote_style.is_none() && n.eq_ignore_ascii_case(&wanted))
+            });
+            if hit {
+                AstExpr::CompoundIdentifier(vec![sast::Ident::new(qualifier), id.clone()])
+            } else {
+                ast.clone()
+            }
+        }
+        AstExpr::CompoundIdentifier(_) | AstExpr::Wildcard(_) => ast.clone(),
+        AstExpr::BinaryOp { left, op, right } => AstExpr::BinaryOp {
+            left: Box::new(qualify_unqualified_refs(left, qualifier, target_names)),
+            op: op.clone(),
+            right: Box::new(qualify_unqualified_refs(right, qualifier, target_names)),
+        },
+        AstExpr::UnaryOp { op, expr } => AstExpr::UnaryOp {
+            op: *op,
+            expr: Box::new(qualify_unqualified_refs(expr, qualifier, target_names)),
+        },
+        AstExpr::Nested(e) => AstExpr::Nested(Box::new(qualify_unqualified_refs(
+            e,
+            qualifier,
+            target_names,
+        ))),
+        AstExpr::IsNull(e) => AstExpr::IsNull(Box::new(qualify_unqualified_refs(
+            e,
+            qualifier,
+            target_names,
+        ))),
+        AstExpr::IsNotNull(e) => AstExpr::IsNotNull(Box::new(qualify_unqualified_refs(
+            e,
+            qualifier,
+            target_names,
+        ))),
+        AstExpr::Cast {
+            kind,
+            expr,
+            data_type,
+            format,
+        } => AstExpr::Cast {
+            kind: kind.clone(),
+            expr: Box::new(qualify_unqualified_refs(expr, qualifier, target_names)),
+            data_type: data_type.clone(),
+            format: format.clone(),
+        },
+        AstExpr::IsDistinctFrom(a, b) => AstExpr::IsDistinctFrom(
+            Box::new(qualify_unqualified_refs(a, qualifier, target_names)),
+            Box::new(qualify_unqualified_refs(b, qualifier, target_names)),
+        ),
+        AstExpr::IsNotDistinctFrom(a, b) => AstExpr::IsNotDistinctFrom(
+            Box::new(qualify_unqualified_refs(a, qualifier, target_names)),
+            Box::new(qualify_unqualified_refs(b, qualifier, target_names)),
+        ),
+        AstExpr::Case {
+            case_token,
+            end_token,
+            operand,
+            conditions,
+            else_result,
+        } => AstExpr::Case {
+            case_token: case_token.clone(),
+            end_token: end_token.clone(),
+            operand: operand
+                .as_ref()
+                .map(|e| Box::new(qualify_unqualified_refs(e, qualifier, target_names))),
+            conditions: conditions
+                .iter()
+                .map(|when| sast::CaseWhen {
+                    condition: qualify_unqualified_refs(&when.condition, qualifier, target_names),
+                    result: qualify_unqualified_refs(&when.result, qualifier, target_names),
+                })
+                .collect(),
+            else_result: else_result
+                .as_ref()
+                .map(|e| Box::new(qualify_unqualified_refs(e, qualifier, target_names))),
+        },
+        AstExpr::In {
+            expr,
+            target,
+            negated,
+            global,
+        } => AstExpr::In {
+            expr: Box::new(qualify_unqualified_refs(expr, qualifier, target_names)),
+            target: match target {
+                sast::InTarget::List(list) => sast::InTarget::List(
+                    list.iter()
+                        .map(|e| qualify_unqualified_refs(e, qualifier, target_names))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            negated: *negated,
+            global: *global,
+        },
+        AstExpr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => AstExpr::Between {
+            expr: Box::new(qualify_unqualified_refs(expr, qualifier, target_names)),
+            negated: *negated,
+            low: Box::new(qualify_unqualified_refs(low, qualifier, target_names)),
+            high: Box::new(qualify_unqualified_refs(high, qualifier, target_names)),
+        },
+        AstExpr::Like {
+            expr,
+            pattern,
+            escape_char,
+            negated,
+            any,
+        } => AstExpr::Like {
+            expr: Box::new(qualify_unqualified_refs(expr, qualifier, target_names)),
+            pattern: Box::new(qualify_unqualified_refs(pattern, qualifier, target_names)),
+            escape_char: escape_char.clone(),
+            negated: *negated,
+            any: *any,
+        },
+        AstExpr::ILike {
+            expr,
+            pattern,
+            escape_char,
+            negated,
+            any,
+        } => AstExpr::ILike {
+            expr: Box::new(qualify_unqualified_refs(expr, qualifier, target_names)),
+            pattern: Box::new(qualify_unqualified_refs(pattern, qualifier, target_names)),
+            escape_char: escape_char.clone(),
+            negated: *negated,
+            any: *any,
+        },
+        AstExpr::Function(func) => {
+            let mut func = func.clone();
+            if let sast::FunctionArguments::List(list) = &mut func.args {
+                for arg in &mut list.args {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = arg {
+                        *e = qualify_unqualified_refs(e, qualifier, target_names);
+                    }
+                }
+            }
+            AstExpr::Function(func)
+        }
+        _ => ast.clone(),
+    }
 }
 
 /// Plan the `RETURNING` list of an `INSERT` or a `DELETE` against the
@@ -3573,9 +4304,8 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
     if !del.tables.is_empty() {
         return unsupported("multi-table DELETE");
     }
-    if del.using.is_some() {
-        return unsupported("DELETE ... USING");
-    }
+    // DELETE ... USING delegates after the shared surface checks
+    // below (see the settings check).
     if del.output.is_some() {
         return unsupported("DELETE ... OUTPUT");
     }
@@ -3593,6 +4323,9 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
     }
     if del.settings.is_some() {
         return unsupported("DELETE ... SETTINGS");
+    }
+    if del.using.is_some() {
+        return plan_delete_using(engine, del, ctx);
     }
     let targets = match &del.from {
         sast::FromTable::WithFromKeyword(tables) | sast::FromTable::WithoutKeyword(tables) => {
@@ -3738,9 +4471,8 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
 /// the column default per row (serial `nextval` allocates there).
 #[allow(clippy::too_many_lines)]
 fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Result<LogicalPlan> {
-    if upd.from.is_some() {
-        return unsupported("UPDATE ... FROM");
-    }
+    // UPDATE ... FROM delegates after the shared surface checks
+    // below (see the joins check).
     if upd.output.is_some() {
         return unsupported("UPDATE ... OUTPUT");
     }
@@ -3764,6 +4496,9 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
     }
     if !upd.table.joins.is_empty() {
         return unsupported("UPDATE with JOIN");
+    }
+    if upd.from.is_some() {
+        return plan_update_from(engine, upd, ctx);
     }
     let (table, alias_name, col_aliases) = match &upd.table.relation {
         sast::TableFactor::Table {
@@ -3820,9 +4555,12 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
     let mut columns = columns_from_schema(&schema, &qualifier, underlying);
     apply_column_aliases(&mut columns, &col_aliases)?;
     let designated = handle.designated_ts_index();
+    let pk_indexes = handle.primary_key_indexes();
 
     // Resolve SET targets first (schema positions, duplicate and
-    // designated-timestamp rejection).
+    // designated-timestamp rejection). PRIMARY KEY columns are
+    // immutable on keyed tables (updating a key in place would move
+    // the row's identity; delete + re-insert instead).
     let mut targets: Vec<usize> = Vec::with_capacity(upd.assignments.len());
     for assignment in &upd.assignments {
         let col_idx = match &assignment.target {
@@ -3846,6 +4584,12 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
         if Some(col_idx) == designated {
             return type_error(format!(
                 "cannot update designated timestamp column {:?} (it keys the daily partitions)",
+                schema[col_idx].name
+            ));
+        }
+        if pk_indexes.contains(&col_idx) {
+            return type_error(format!(
+                "cannot update PRIMARY KEY column {:?} (key columns are immutable on keyed tables; delete and re-insert instead)",
                 schema[col_idx].name
             ));
         }
@@ -3947,6 +4691,317 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
         assignments,
         where_expr,
         referenced_cols,
+        returning,
+    })
+}
+
+/// Parse one plain-table `TableFactor` (optional alias + column
+/// aliases): returns `(table name, qualifier, underlying, col_aliases)`.
+/// Shared by `UPDATE … FROM` / `DELETE … USING` target and source
+/// parsing; every other factor shape is a clear
+/// [`Error::Unsupported`].
+fn parse_plain_table_factor(
+    factor: &sast::TableFactor,
+    role: &str,
+) -> Result<(String, String, Option<String>, Vec<String>)> {
+    match factor {
+        sast::TableFactor::Table {
+            name,
+            alias,
+            args,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_directives,
+            inheritance,
+        } => {
+            if args.is_some() {
+                return unsupported(format!("table-valued function as {role}"));
+            }
+            if inheritance.is_some() {
+                return unsupported(format!("{role} ONLY / inheritance markers"));
+            }
+            if *with_ordinality
+                || !with_hints.is_empty()
+                || version.is_some()
+                || !partitions.is_empty()
+                || json_path.is_some()
+                || sample.is_some()
+                || !index_directives.is_empty()
+            {
+                return unsupported(format!(
+                    "{role} table decorations (hints/partitions/sample)"
+                ));
+            }
+            let table = object_name_last(name)?;
+            let (alias_name, col_aliases): (Option<String>, Vec<String>) = match alias {
+                Some(a) => (
+                    Some(norm_ident(&a.name)),
+                    a.columns.iter().map(|c| norm_ident(&c.name)).collect(),
+                ),
+                None => (None, Vec::new()),
+            };
+            let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
+            let underlying = alias_name.as_ref().map(|_| table.clone());
+            Ok((table, qualifier, underlying, col_aliases))
+        }
+        other => unsupported(format!("{role} must be a plain table: {other}")),
+    }
+}
+
+/// Parse a single-entry `TableWithJoins` list (exactly one plain
+/// table, no joins) — the only `FROM`/`USING` source shape this
+/// engine accepts (see USER-GUIDE). Returns the combined columns for
+/// the named table (alias applied) plus the table name.
+fn parse_single_plain_source(
+    engine: &crate::Engine,
+    list: &[sast::TableWithJoins],
+    role: &str,
+) -> Result<(String, Vec<CombinedColumn>)> {
+    if list.len() != 1 {
+        return unsupported(format!(
+            "{role} requires exactly one source table, got {}",
+            list.len()
+        ));
+    }
+    let entry = &list[0];
+    if !entry.joins.is_empty() {
+        return unsupported(format!("{role} with JOIN"));
+    }
+    let (table, qualifier, underlying, col_aliases) =
+        parse_plain_table_factor(&entry.relation, role)?;
+    if engine.view_query(&table).is_some() {
+        return unsupported(format!(
+            "views as {role} source are not supported (use the underlying table)"
+        ));
+    }
+    let handle = engine.lookup_table(&table)?;
+    let schema = handle.schema().to_vec();
+    let mut columns = columns_from_schema(&schema, &qualifier, underlying);
+    apply_column_aliases(&mut columns, &col_aliases)?;
+    Ok((table, columns))
+}
+
+/// Plan one combined-scope expression (target columns `0..n`, source
+/// columns `n..`) with the standard SELECT-WHERE planner rules plus
+/// the explicit aggregate/window/subquery rejections. `what` names
+/// the clause in error messages.
+fn plan_combined_expr(
+    engine: &crate::Engine,
+    combined: &[CombinedColumn],
+    ast: &AstExpr,
+    ctx: &PlanCtx,
+    what: &str,
+) -> Result<Expr> {
+    let empty_aliases: HashMap<String, Expr> = HashMap::new();
+    let mut aggregates: Vec<AggregateDef> = Vec::new();
+    let mut windows: Vec<WindowDef> = Vec::new();
+    let mut planner = ExprPlanner {
+        depth: 0,
+        columns: combined,
+        engine,
+        ctx,
+        aliases: &empty_aliases,
+        alias_mode: false,
+        aggregates: &mut aggregates,
+        windows: &mut windows,
+        allow_window: false,
+    };
+    let planned = planner.plan(ast, false)?;
+    if !aggregates.is_empty() || !windows.is_empty() {
+        return unsupported(format!("aggregates/window functions in {what} clause"));
+    }
+    Ok(planned)
+}
+
+/// Plan `UPDATE <target> SET … FROM <source> [WHERE …] [RETURNING …]`.
+/// The surface checks shared with plain UPDATE already ran in
+/// [`plan_update`]; here the source is parsed (exactly one plain
+/// table), SET/WHERE are planned over the combined scope, and
+/// RETURNING over the target only (PostgreSQL rules). Assignment
+/// targets resolve against the target schema; designated-timestamp
+/// and PRIMARY KEY targets are refused exactly as in plain UPDATE.
+#[allow(clippy::too_many_lines)]
+fn plan_update_from(
+    engine: &crate::Engine,
+    upd: &sast::Update,
+    ctx: &PlanCtx,
+) -> Result<LogicalPlan> {
+    let from_list: &[sast::TableWithJoins] = match &upd.from {
+        Some(sast::UpdateTableFromKind::BeforeSet(list))
+        | Some(sast::UpdateTableFromKind::AfterSet(list)) => list,
+        None => return type_error("UPDATE ... FROM has no FROM clause"),
+    };
+    if upd.assignments.is_empty() {
+        return type_error("UPDATE has no SET assignments");
+    }
+    let (table, qualifier, underlying, col_aliases) =
+        parse_plain_table_factor(&upd.table.relation, "UPDATE target")?;
+    let handle = engine.lookup_table(&table)?;
+    let schema = handle.schema().to_vec();
+    let mut target_columns = columns_from_schema(&schema, &qualifier, underlying);
+    apply_column_aliases(&mut target_columns, &col_aliases)?;
+    let (source_table, source_columns) =
+        parse_single_plain_source(engine, from_list, "UPDATE ... FROM")?;
+    let mut combined = target_columns.clone();
+    combined.extend(source_columns);
+    let designated = handle.designated_ts_index();
+    let pk_indexes = handle.primary_key_indexes();
+
+    let mut targets: Vec<usize> = Vec::with_capacity(upd.assignments.len());
+    for assignment in &upd.assignments {
+        let col_idx = match &assignment.target {
+            sast::AssignmentTarget::ColumnName(name) => {
+                let col_name = object_name_last(name)?;
+                match target_columns.iter().position(|c| c.name == col_name) {
+                    Some(idx) => idx,
+                    None => {
+                        return type_error(format!(
+                            "column {col_name:?} of relation {table:?} does not exist"
+                        ));
+                    }
+                }
+            }
+            sast::AssignmentTarget::Tuple(_) => {
+                return unsupported("tuple assignment in UPDATE SET");
+            }
+        };
+        if Some(col_idx) == designated {
+            return type_error(format!(
+                "cannot update designated timestamp column {:?} (it keys the daily partitions)",
+                schema[col_idx].name
+            ));
+        }
+        if pk_indexes.contains(&col_idx) {
+            return type_error(format!(
+                "cannot update PRIMARY KEY column {:?} (key columns are immutable on keyed tables; delete and re-insert instead)",
+                schema[col_idx].name
+            ));
+        }
+        if targets.contains(&col_idx) {
+            return type_error(format!(
+                "multiple assignments to column {:?}",
+                schema[col_idx].name
+            ));
+        }
+        targets.push(col_idx);
+    }
+    let mut assignments: Vec<(usize, Expr)> = Vec::with_capacity(upd.assignments.len());
+    for (assignment, &col_idx) in upd.assignments.iter().zip(targets.iter()) {
+        let planned = if is_default_expr(&assignment.value) {
+            Expr::Default
+        } else {
+            plan_combined_expr(
+                engine,
+                &combined,
+                &assignment.value,
+                ctx,
+                "UPDATE ... FROM SET",
+            )?
+        };
+        if expr_contains_subquery(&planned) {
+            return unsupported("subqueries in UPDATE ... FROM SET clause");
+        }
+        assignments.push((col_idx, planned));
+    }
+    let where_expr = match &upd.selection {
+        Some(ast) => {
+            let planned = plan_combined_expr(engine, &combined, ast, ctx, "UPDATE ... FROM WHERE")?;
+            match planned.ty() {
+                SqlType::Bool | SqlType::Null => Some(planned),
+                other => {
+                    return type_error(format!("WHERE clause must be boolean, got {other}"));
+                }
+            }
+        }
+        None => None,
+    };
+    if where_expr.as_ref().is_some_and(expr_contains_subquery) {
+        return unsupported("subqueries in UPDATE ... FROM WHERE clause");
+    }
+    let returning = match &upd.returning {
+        None => Vec::new(),
+        Some(items) => plan_returning_items(engine, items, &target_columns, ctx)?,
+    };
+    if returning.iter().any(|p| p.expr.contains_aggregate()) {
+        return unsupported("aggregates in UPDATE ... FROM RETURNING");
+    }
+    Ok(LogicalPlan::UpdateFrom {
+        table,
+        source_table,
+        assignments,
+        where_expr,
+        returning,
+    })
+}
+
+/// Plan `DELETE FROM <target> USING <source> [WHERE …] [RETURNING …]`.
+/// Mirrors [`plan_update_from`]: one plain source table, WHERE over
+/// the combined scope, RETURNING over the target only.
+fn plan_delete_using(
+    engine: &crate::Engine,
+    del: &sast::Delete,
+    ctx: &PlanCtx,
+) -> Result<LogicalPlan> {
+    let using_list: &[sast::TableWithJoins] = del
+        .using
+        .as_deref()
+        .ok_or_else(|| Error::TypeError("DELETE ... USING has no USING clause".into()))?;
+    let targets = match &del.from {
+        sast::FromTable::WithFromKeyword(tables) | sast::FromTable::WithoutKeyword(tables) => {
+            tables
+        }
+    };
+    if targets.len() != 1 {
+        return unsupported(format!(
+            "DELETE must name exactly one target table, got {}",
+            targets.len()
+        ));
+    }
+    let target = &targets[0];
+    if !target.joins.is_empty() {
+        return unsupported("DELETE with JOIN");
+    }
+    let (table, qualifier, underlying, col_aliases) =
+        parse_plain_table_factor(&target.relation, "DELETE target")?;
+    let handle = engine.lookup_table(&table)?;
+    let schema = handle.schema().to_vec();
+    let mut target_columns = columns_from_schema(&schema, &qualifier, underlying);
+    apply_column_aliases(&mut target_columns, &col_aliases)?;
+    let (source_table, source_columns) =
+        parse_single_plain_source(engine, using_list, "DELETE ... USING")?;
+    let mut combined = target_columns.clone();
+    combined.extend(source_columns);
+    let where_expr = match &del.selection {
+        Some(ast) => {
+            let planned =
+                plan_combined_expr(engine, &combined, ast, ctx, "DELETE ... USING WHERE")?;
+            match planned.ty() {
+                SqlType::Bool | SqlType::Null => Some(planned),
+                other => {
+                    return type_error(format!("WHERE clause must be boolean, got {other}"));
+                }
+            }
+        }
+        None => None,
+    };
+    if where_expr.as_ref().is_some_and(expr_contains_subquery) {
+        return unsupported("subqueries in DELETE ... USING WHERE clause");
+    }
+    let returning = match &del.returning {
+        None => Vec::new(),
+        Some(items) => plan_returning_items(engine, items, &target_columns, ctx)?,
+    };
+    if returning.iter().any(|p| p.expr.contains_aggregate()) {
+        return unsupported("aggregates in DELETE ... USING RETURNING");
+    }
+    Ok(LogicalPlan::DeleteUsing {
+        table,
+        source_table,
+        where_expr,
         returning,
     })
 }
@@ -5148,6 +6203,53 @@ fn plan_table_factor(
                     cols,
                 ));
             }
+            // View expansion: a stored view name in FROM plans as its
+            // defining query (a derived-table source), with the view
+            // name (or the use-site alias) as qualifier. Depth-capped
+            // so a recursive view definition fails instead of
+            // looping. Views in non-FROM positions (UPDATE/DELETE
+            // targets, FROM/USING sources) stay table-only: those
+            // planners never reach this branch.
+            if let Some(view_sql) = engine.view_query(&table) {
+                if ctx.view_depth >= 16 {
+                    return type_error("view expansion too deep (recursive view definition?)");
+                }
+                let mut stmts = sqlparser::parser::Parser::parse_sql(
+                    &sqlparser::dialect::GenericDialect {},
+                    &view_sql,
+                )
+                .map_err(|e| {
+                    Error::Parse(format!("view {table:?} definition does not parse: {e}"))
+                })?;
+                let view_query_ast = match stmts.drain(..).next() {
+                    Some(sast::Statement::Query(q)) => q,
+                    _ => {
+                        return Err(Error::TypeError(format!(
+                            "view {table:?} definition is not a query"
+                        )));
+                    }
+                };
+                let mut inner_ctx = ctx.clone();
+                inner_ctx.view_depth = ctx.view_depth + 1;
+                inner_ctx.ctes.clear();
+                inner_ctx.outer.clear();
+                let query = plan_query(engine, &view_query_ast, &inner_ctx)?;
+                let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
+                let mut cols = query.output_columns();
+                for col in &mut cols {
+                    col.qualifier = qualifier.clone();
+                    col.underlying = Some(table.clone());
+                }
+                apply_column_aliases(&mut cols, &col_aliases)?;
+                return Ok((
+                    SourcePlan::Derived {
+                        query: Box::new(query),
+                        qualifier,
+                        column_aliases: col_aliases,
+                    },
+                    cols,
+                ));
+            }
             let handle = engine.lookup_table(&table)?;
             let schema = handle.schema().to_vec();
             let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
@@ -5840,7 +6942,7 @@ fn plan_from_clause(
     if from.len() == 1 && from[0].joins.is_empty() {
         if let sast::TableFactor::Table { name, .. } = &from[0].relation {
             let table = object_name_last(name)?;
-            if ctx.lookup_cte(&table).is_none() {
+            if ctx.lookup_cte(&table).is_none() && engine.view_query(&table).is_none() {
                 let (source, cols) = plan_table_factor(engine, &from[0].relation, ctx)?;
                 match source {
                     SourcePlan::Table { name: tname, .. } => {
@@ -11633,9 +12735,9 @@ mod tests {
         let e = std_engine();
         // Clauses the generic parser surfaces on the Delete node:
         // each must be Unsupported at plan time (§2.1/D10), never a
-        // silent approximation.
+        // silent approximation. (A plain `DELETE ... USING <table>`
+        // is supported now — see tests/keyed_tables.rs.)
         for sql in [
-            "DELETE FROM t USING t AS u WHERE u.n > 1",
             "DELETE FROM t, t WHERE n > 1",
             "DELETE FROM ONLY t WHERE n > 1",
             "DELETE FROM t AS x JOIN t AS y ON x.n = y.n WHERE x.n > 1",
