@@ -83,9 +83,10 @@ use super::plan::{
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
 use super::value::{
-    date_of_timestamp_ns, day_start_ns, decimal_to_i64_round, float_to_i64_round, format_float,
-    format_timestamp_ns, parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns, ExecStats,
-    QueryResult, ResultColumn, ResultSet, SqlType, Value,
+    date_of_timestamp_ns, day_start_ns, decimal_to_i64_round, float_to_i64_round, format_date_ns,
+    format_float, format_time_ns, format_timestamp_ns, format_timestamptz_ns, parse_date_ns,
+    parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns, ExecStats, QueryResult, ResultColumn,
+    ResultSet, SqlType, Value,
 };
 
 /// Rows per parallel chunk task.
@@ -9222,11 +9223,34 @@ impl PartitionedColumns {
                     )),
                     RawScalar::Timestamp(ns) => Ok((date_of_timestamp_ns(*ns)?, Some(*ns))),
                     RawScalar::Text(t) => {
-                        let ns = parse_timestamp_ns(t)?;
+                        // The designated column stores this ns
+                        // directly (push_row fast path), so parse it
+                        // exactly as column_append would: offset-less
+                        // text into a TIMESTAMPTZ column reads in the
+                        // session zone; DATE takes its calendar day.
+                        let def = &self.schema[didx];
+                        let ns = if def.is_timestamptz() {
+                            parse_timestamptz_ns(t, super::tz::current_zone())?
+                        } else if def.is_date() {
+                            parse_date_ns(t)?
+                        } else if def.is_time() {
+                            parse_time_ns(t)?
+                        } else {
+                            parse_timestamp_ns(t)?
+                        };
                         Ok((date_of_timestamp_ns(ns)?, Some(ns)))
                     }
                     RawScalar::OwnedText(t) => {
-                        let ns = parse_timestamp_ns(t)?;
+                        let def = &self.schema[didx];
+                        let ns = if def.is_timestamptz() {
+                            parse_timestamptz_ns(t, super::tz::current_zone())?
+                        } else if def.is_date() {
+                            parse_date_ns(t)?
+                        } else if def.is_time() {
+                            parse_time_ns(t)?
+                        } else {
+                            parse_timestamp_ns(t)?
+                        };
                         Ok((date_of_timestamp_ns(ns)?, Some(ns)))
                     }
                     other => Err(Error::TypeError(format!(
@@ -12448,6 +12472,12 @@ pub(crate) enum FastCast {
     Float,
     Text,
     Timestamp,
+    /// `::timestamptz`: offset-less text reads in the session zone.
+    TimestampTz,
+    /// `::date`: calendar-day parse.
+    Date,
+    /// `::time`: time-of-day parse.
+    Time,
     Numeric,
 }
 
@@ -12924,11 +12954,10 @@ impl<'a> FastCursor<'a> {
             "text" | "varchar" | "char" | "character" | "character varying" | "name" | "citext" => {
                 FastCast::Text
             }
-            "timestamp"
-            | "timestamptz"
-            | "timestamp without time zone"
-            | "timestamp with time zone"
-            | "date" => FastCast::Timestamp,
+            "timestamp" | "timestamp without time zone" => FastCast::Timestamp,
+            "timestamptz" | "timestamp with time zone" => FastCast::TimestampTz,
+            "date" => FastCast::Date,
+            "time" | "time without time zone" => FastCast::Time,
             _ => return None,
         })
     }
@@ -13324,6 +13353,41 @@ fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<
                 other.kind()
             ))),
         },
+        FastCast::TimestampTz => match &raw {
+            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(*ns)),
+            RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_timestamptz_ns(
+                t,
+                super::tz::current_zone(),
+            )?)),
+            RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_timestamptz_ns(
+                t,
+                super::tz::current_zone(),
+            )?)),
+            other => Err(Error::TypeError(format!(
+                "cannot use {} as a timestamptz",
+                other.kind()
+            ))),
+        },
+        FastCast::Date => match &raw {
+            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(
+                crate::sql::value::start_of_day_ns(*ns),
+            )),
+            RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_date_ns(t)?)),
+            RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_date_ns(t)?)),
+            other => Err(Error::TypeError(format!(
+                "cannot use {} as a date",
+                other.kind()
+            ))),
+        },
+        FastCast::Time => match &raw {
+            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(ns.rem_euclid(86_400_000_000_000))),
+            RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_time_ns(t)?)),
+            RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_time_ns(t)?)),
+            other => Err(Error::TypeError(format!(
+                "cannot use {} as a time",
+                other.kind()
+            ))),
+        },
     }
 }
 
@@ -13335,6 +13399,9 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
     const OID_FLOAT: [u32; 2] = [700, 701];
     const OID_TEXT: [u32; 5] = [25, 1043, 1042, 19, 18];
     const OID_TS: [u32; 3] = [1114, 1184, 1082];
+    const OID_TIMESTAMPTZ: u32 = 1184;
+    const OID_DATE: u32 = 1082;
+    const OID_TIME: u32 = 1083;
     Ok(match value {
         Value::Null => RawScalar::Null,
         Value::Bool(b) => RawScalar::Bool(*b),
@@ -13353,7 +13420,15 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
             }
         }
         Value::Text(s) => {
-            if matches!(hint, Some(o) if OID_TS.contains(&o)) {
+            if hint == Some(OID_TIMESTAMPTZ) {
+                // Offset-less text into a timestamptz parameter reads
+                // in the session zone, as PostgreSQL.
+                RawScalar::Timestamp(parse_timestamptz_ns(s, super::tz::current_zone())?)
+            } else if hint == Some(OID_DATE) {
+                RawScalar::Timestamp(parse_date_ns(s)?)
+            } else if hint == Some(OID_TIME) {
+                RawScalar::Timestamp(parse_time_ns(s)?)
+            } else if matches!(hint, Some(o) if OID_TS.contains(&o)) {
                 RawScalar::Timestamp(parse_timestamp_ns(s)?)
             } else if matches!(hint, Some(o) if OID_INT.contains(&o)) {
                 RawScalar::Long(s.trim().parse::<i64>().map_err(|_| {
@@ -15770,7 +15845,13 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
                 let mut items = values.clone();
                 sort_collected(&mut items, &def.order_by, dict);
                 let vals: Vec<Value> = items.into_iter().map(|(v, _)| v).collect();
-                Value::Text(format_pg_array_literal(&vals))
+                // Element rendering follows the *planned* element
+                // type: temporal values arrive type-erased as
+                // Value::Timestamp, so DATE/TIME/TIMESTAMPTZ elements
+                // must be formatted by their declared type (session
+                // zone for TIMESTAMPTZ), as PostgreSQL does.
+                let elem_ty = def.arg.as_ref().map_or(SqlType::Null, |a| a.ty());
+                Value::Text(format_pg_array_literal(&vals, elem_ty))
             }
         }
         AggKind::StrList(values, delim) => match delim {
@@ -16040,7 +16121,8 @@ fn ns_midpoint(x: i64, y: i64) -> i64 {
 
 /// Render collected values as a PostgreSQL array literal (`{1,2,NULL}`),
 /// quoting elements that contain separators/whitespace or read as NULL.
-fn format_pg_array_literal(values: &[Value]) -> String {
+/// Temporal elements render by the planned element type `elem_ty`.
+fn format_pg_array_literal(values: &[Value], elem_ty: SqlType) -> String {
     let mut out = String::from("{");
     for (i, v) in values.iter().enumerate() {
         if i > 0 {
@@ -16050,7 +16132,16 @@ fn format_pg_array_literal(values: &[Value]) -> String {
             out.push_str("NULL");
             continue;
         }
-        let s = v.to_text().unwrap_or_default();
+        let s = match (v, elem_ty) {
+            (Value::Timestamp(ns) | Value::Date(ns), SqlType::Date) => format_date_ns(*ns),
+            (Value::Timestamp(ns) | Value::Time(ns), SqlType::Time) => format_time_ns(*ns),
+            (Value::Timestamp(ns) | Value::TimestampTz(ns), SqlType::TimestampTz) => {
+                format_timestamptz_ns(*ns, super::tz::current_zone())
+            }
+            (Value::Timestamp(ns), SqlType::Timestamp) => format_timestamp_ns(*ns),
+            (Value::Interval(iv), _) => super::tz::format_interval_pg(*iv),
+            _ => v.to_text().unwrap_or_default(),
+        };
         let needs_quote = s.is_empty()
             || s.eq_ignore_ascii_case("NULL")
             || s.chars()
@@ -25203,6 +25294,15 @@ fn rewrite_sym_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> O
     let table = plan.table.as_ref()?;
     let handle = engine.lookup_table(table).ok()?;
     let ts_idx = handle.designated_ts_index()?;
+    // A TIMESTAMPTZ designated column must keep the generic GROUP BY
+    // path: the SAMPLE BY rewrite produces a zoneless `timestamp`
+    // bucket column (OID 1114, wall-time labels), but PostgreSQL
+    // wants timestamptz buckets (OID 1184) labelled in the session
+    // zone. Correctness first; per-zone date_trunc kernels keep the
+    // generic path fast.
+    if handle.schema()[ts_idx].is_timestamptz() {
+        return None;
+    }
     let sym_pos = plan.group_by.iter().position(|e| {
         matches!(
             e,
@@ -27086,19 +27186,20 @@ fn compute_window_column_fast(
                 } else if let WindowFunc::Agg(func) = &def.func {
                     let is_avg = matches!(func, AggFunc::Avg);
                     let fr = def.frame.as_ref().unwrap();
-                    // Trailing / unbounded frames keep the exact
-                    // prefix recurrence (`pref += x or 0`, cnt
-                    // likewise, output `pref[r+1] - pref[l]`) while
-                    // avoiding the per-segment `m+1` prefix vectors:
-                    // `UnboundedPreceding..CurrentRow` (and
-                    // `Preceding(k)..CurrentRow` with `k >= m`, where
-                    // the frame clamps to the segment start) needs
-                    // only running scalars; a smaller `Preceding(k)`
-                    // keeps the last `k+1` prefix pairs in a rotating
-                    // ring. Offsets above `i64::MAX` keep the old
-                    // prefix-vector path below (its `as i64` frame
-                    // arithmetic is preserved verbatim there), as do
-                    // all other frames.
+                    // Trailing / unbounded frames keep a compensated
+                    // running accumulator while avoiding the per-segment
+                    // `m+1` prefix vectors: `UnboundedPreceding..CurrentRow`
+                    // (and `Preceding(k)..CurrentRow` with `k >= m`, where
+                    // the frame clamps to the segment start) needs only
+                    // running scalars; a smaller `Preceding(k)` keeps a
+                    // compensated sliding sum of the frame (add the
+                    // entering row, compensated-subtract the leaving row).
+                    // All other frames keep compensated prefix accumulators
+                    // and subtract with `CompensatedSum::diff`. Plain f64
+                    // prefixes discard the small part of a frame when a
+                    // large pair cancels (F2). Offsets above `i64::MAX`
+                    // also keep the prefix path below (its `as i64` frame
+                    // arithmetic is preserved verbatim there).
                     let trailing_k: Option<Option<u64>> = match (&fr.start, &fr.end) {
                         (FrameBound::UnboundedPreceding, FrameBound::CurrentRow) => Some(None),
                         (FrameBound::Preceding(k), FrameBound::CurrentRow)
@@ -27126,65 +27227,66 @@ fn compute_window_column_fast(
                         };
                         match mode {
                             Trail::Unbounded => {
-                                let mut pref = 0f64;
+                                let mut acc = CompensatedSum::default();
                                 let mut cnt = 0u64;
                                 for (i, &x) in vals[gs..ge].iter().enumerate() {
                                     if cancelled_at(gs + i) {
                                         return None;
                                     }
-                                    pref += if x.is_nan() { 0.0 } else { x };
-                                    cnt += if x.is_nan() { 0 } else { 1 };
+                                    if !x.is_nan() {
+                                        acc.push(x);
+                                        cnt += 1;
+                                    }
                                     if cnt > 0 {
-                                        outv[gs + i] =
-                                            if is_avg { pref / cnt as f64 } else { pref };
+                                        let s = acc.total();
+                                        outv[gs + i] = if is_avg { s / cnt as f64 } else { s };
                                     }
                                 }
                             }
                             Trail::Ring(k) => {
-                                // Ring of prefix pairs pref[i] (before
-                                // row i); cap k+1 retains pref[i-k]
-                                // for the frame start. Slot rotates
-                                // per row; the lag slot is
-                                // (slot + 1) % cap == (i - k) % cap.
-                                let cap = k + 1;
-                                let mut ring: Vec<(f64, u64)> = vec![(0.0, 0); cap];
-                                let mut pref = 0f64;
+                                // `ROWS BETWEEN k PRECEDING AND CURRENT ROW`:
+                                // a compensated sliding sum of the frame.
+                                // Adding/removing avoids the lossy difference
+                                // of two corrupted f64 prefixes.
+                                let mut acc = CompensatedSum::default();
                                 let mut cnt = 0u64;
-                                let mut slot = 0usize;
                                 for (i, &x) in vals[gs..ge].iter().enumerate() {
                                     if cancelled_at(gs + i) {
                                         return None;
                                     }
-                                    ring[slot] = (pref, cnt);
-                                    pref += if x.is_nan() { 0.0 } else { x };
-                                    cnt += if x.is_nan() { 0 } else { 1 };
-                                    let (lag_pref, lag_cnt) = if i >= k {
-                                        let lag_slot = if slot + 1 == cap { 0 } else { slot + 1 };
-                                        ring[lag_slot]
-                                    } else {
-                                        (0.0, 0)
-                                    };
-                                    let c = cnt - lag_cnt;
-                                    if c > 0 {
-                                        let s = pref - lag_pref;
-                                        outv[gs + i] = if is_avg { s / c as f64 } else { s };
+                                    if !x.is_nan() {
+                                        acc.push(x);
+                                        cnt += 1;
                                     }
-                                    slot = if slot + 1 == cap { 0 } else { slot + 1 };
+                                    if i > k {
+                                        let old = vals[gs + i - k - 1];
+                                        if !old.is_nan() {
+                                            acc.push(-old);
+                                            cnt -= 1;
+                                        }
+                                    }
+                                    if cnt > 0 {
+                                        let s = acc.total();
+                                        outv[gs + i] = if is_avg { s / cnt as f64 } else { s };
+                                    }
                                 }
                             }
                             Trail::Prefix => {
-                                // Identical recurrence to the generic
-                                // path: pref[i+1] = pref[i] + (x or 0).
-                                let mut pref = vec![0f64; m + 1];
+                                // Compensated prefix accumulators; the frame
+                                // is subtracted with a compensated diff.
+                                let mut pref = vec![CompensatedSum::default(); m + 1];
                                 let mut cnt = vec![0u64; m + 1];
                                 for i in 0..m {
                                     if cancelled_at(gs + i) {
                                         return None;
                                     }
                                     let x = vals[gs + i];
-                                    let (v, c) = if x.is_nan() { (0.0, 0u64) } else { (x, 1u64) };
-                                    pref[i + 1] = pref[i] + v;
-                                    cnt[i + 1] = cnt[i] + c;
+                                    pref[i + 1] = pref[i];
+                                    cnt[i + 1] = cnt[i];
+                                    if !x.is_nan() {
+                                        pref[i + 1].push(x);
+                                        cnt[i + 1] += 1;
+                                    }
                                 }
                                 let mi = m as i64;
                                 for i in 0..m {
@@ -27216,7 +27318,7 @@ fn compute_window_column_fast(
                                         let r = r_raw.min(mi - 1) as usize;
                                         let c = cnt[r + 1] - cnt[l];
                                         if c > 0 {
-                                            let s = pref[r + 1] - pref[l];
+                                            let s = CompensatedSum::diff(pref[r + 1], pref[l]);
                                             outv[gs + i] = if is_avg { s / c as f64 } else { s };
                                         }
                                     }
@@ -27637,15 +27739,18 @@ fn compute_window_column_fast(
                     let Some(arg) = &arg_col else {
                         return None;
                     };
-                    let mut pref = vec![0f64; m + 1];
+                    let mut pref = vec![CompensatedSum::default(); m + 1];
                     let mut cnt = vec![0u64; m + 1];
                     for (i, &row) in sorted.iter().enumerate() {
                         if cancelled_at(i) {
                             return None;
                         }
                         let (v, c) = arg.num_f64(row as usize);
-                        pref[i + 1] = pref[i] + v;
+                        pref[i + 1] = pref[i];
                         cnt[i + 1] = cnt[i] + c;
+                        if c > 0 {
+                            pref[i + 1].push(v);
+                        }
                     }
                     for (pos, &row) in sorted.iter().enumerate() {
                         if cancelled_at(pos) {
@@ -27653,7 +27758,7 @@ fn compute_window_column_fast(
                         }
                         let v = match frame_range(pos) {
                             Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                WVal::F(pref[r + 1] - pref[l])
+                                WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]))
                             }
                             _ => WVal::Null,
                         };
@@ -27696,15 +27801,18 @@ fn compute_window_column_fast(
                     let Some(arg) = &arg_col else {
                         return None;
                     };
-                    let mut pref = vec![0f64; m + 1];
+                    let mut pref = vec![CompensatedSum::default(); m + 1];
                     let mut cnt = vec![0u64; m + 1];
                     for (i, &row) in sorted.iter().enumerate() {
                         if cancelled_at(i) {
                             return None;
                         }
                         let (v, c) = arg.num_f64(row as usize);
-                        pref[i + 1] = pref[i] + v;
+                        pref[i + 1] = pref[i];
                         cnt[i + 1] = cnt[i] + c;
+                        if c > 0 {
+                            pref[i + 1].push(v);
+                        }
                     }
                     for (pos, &row) in sorted.iter().enumerate() {
                         if cancelled_at(pos) {
@@ -27714,7 +27822,7 @@ fn compute_window_column_fast(
                             Some((l, r)) => {
                                 let c = cnt[r + 1] - cnt[l];
                                 if c > 0 {
-                                    WVal::F((pref[r + 1] - pref[l]) / c as f64)
+                                    WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64)
                                 } else {
                                     WVal::Null
                                 }
@@ -28069,7 +28177,7 @@ fn window_range_frames(
                     })
                 }
             }
-            Value::Timestamp(ns) => {
+            Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) => {
                 if float_mode {
                     let xf = *ns as f64;
                     RangeKey::F(if desc { -xf } else { xf })
@@ -28530,7 +28638,7 @@ fn compute_window_columns_generic(
                         }
                     }
                     AggFunc::Sum if matches!(def.ty, SqlType::Float | SqlType::Real) => {
-                        let mut pref = vec![0f64; m + 1];
+                        let mut pref = vec![CompensatedSum::default(); m + 1];
                         let mut cnt = vec![0u64; m + 1];
                         for (i, &row) in sorted.iter().enumerate() {
                             if i & (CHUNK_ROWS - 1) == 0 {
@@ -28541,8 +28649,11 @@ fn compute_window_columns_generic(
                                 Value::Long(x) => (*x as f64, 1u64),
                                 _ => (0.0, 0u64),
                             };
-                            pref[i + 1] = pref[i] + v;
+                            pref[i + 1] = pref[i];
                             cnt[i + 1] = cnt[i] + c;
+                            if c > 0 {
+                                pref[i + 1].push(v);
+                            }
                         }
                         for (pos, &row) in sorted.iter().enumerate() {
                             if pos & (CHUNK_ROWS - 1) == 0 {
@@ -28550,7 +28661,7 @@ fn compute_window_columns_generic(
                             }
                             result[row] = match frame_range(pos) {
                                 Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                    Value::Float(pref[r + 1] - pref[l])
+                                    Value::Float(CompensatedSum::diff(pref[r + 1], pref[l]))
                                 }
                                 _ => Value::Null,
                             };
@@ -28611,7 +28722,7 @@ fn compute_window_columns_generic(
                         window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, true)?;
                     }
                     AggFunc::Avg => {
-                        let mut pref = vec![0f64; m + 1];
+                        let mut pref = vec![CompensatedSum::default(); m + 1];
                         let mut cnt = vec![0u64; m + 1];
                         for (i, &row) in sorted.iter().enumerate() {
                             if i & (CHUNK_ROWS - 1) == 0 {
@@ -28622,8 +28733,11 @@ fn compute_window_columns_generic(
                                 Value::Long(x) => (*x as f64, 1u64),
                                 _ => (0.0, 0u64),
                             };
-                            pref[i + 1] = pref[i] + v;
+                            pref[i + 1] = pref[i];
                             cnt[i + 1] = cnt[i] + c;
+                            if c > 0 {
+                                pref[i + 1].push(v);
+                            }
                         }
                         for (pos, &row) in sorted.iter().enumerate() {
                             if pos & (CHUNK_ROWS - 1) == 0 {
@@ -28633,7 +28747,9 @@ fn compute_window_columns_generic(
                                 Some((l, r)) => {
                                     let c = cnt[r + 1] - cnt[l];
                                     if c > 0 {
-                                        Value::Float((pref[r + 1] - pref[l]) / c as f64)
+                                        Value::Float(
+                                            CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64,
+                                        )
                                     } else {
                                         Value::Null
                                     }

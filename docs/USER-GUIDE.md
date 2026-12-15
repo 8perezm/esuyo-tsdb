@@ -420,6 +420,36 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   (like `TIMESTAMPTZ - TIMESTAMPTZ`) returns an `interval` of whole
   days plus a same-sign time remainder. `INTERVAL` columns are **not** supported — `CREATE
   TABLE` refuses them; intervals are expression values only.
+- **Round-2 temporal details.** `SET LOCAL TIME ZONE ...` applies only
+  inside a transaction block (warning `25001` and no-op in autocommit)
+  and reverts at both `COMMIT` and `ROLLBACK`. `date_trunc` on a
+  `TIMESTAMPTZ` is occurrence-aware in a fall-back overlap: the second
+  `01:30` truncates to the second `01:00` (EST), so `GROUP BY
+  date_trunc('hour', ts)` keeps the two repeated hours apart.
+  `date_trunc(unit, interval)` truncates the interval itself,
+  `make_interval(...)` accepts both named (`years => 1`) and positional
+  arguments, and `age(a, b)` computes the symbolic difference, as in
+  PostgreSQL. `extract` also accepts `decade`/`century`/`millennium`
+  (with PostgreSQL's truncating interval rules) and `julian`.
+  Interval typmods mask fields PostgreSQL-style:
+  `INTERVAL '1 day 2:03:04' HOUR TO MINUTE` → `1 day 02:03:00`
+  (fields above the leading one are kept; smaller fields are cut).
+  `generate_series` has a `timestamptz` overload returning real
+  `TIMESTAMPTZ` rows (OID 1184): month/day steps are wall-clock steps
+  in the session zone, time steps are absolute (so an hourly series
+  visits both occurrences of a repeated hour). `DATE = TIMESTAMPTZ`
+  compares at session-zone midnight (`(DATE '2024-01-15')::timestamptz`
+  is midnight in the session zone), `TIME` casts anchor at
+  `2000-01-01` (`TIME '12:30'::timestamp` → `2000-01-01 12:30:00`),
+  and window `RANGE ... PRECEDING` frames work over
+  `TIMESTAMPTZ`/`DATE` orderings. `to_json`/`to_jsonb` render temporal
+  values in PostgreSQL's forms (`2024-01-15T12:00:00-05:00` for
+  `timestamptz`, `06:30:15` for `time`). `ARRAY[...]` constructors and
+  `::date[]`/`::timestamptz[]`/`::time[]`/`::interval[]`/`::text[]`
+  casts are supported, with the PostgreSQL array element OIDs.
+  Binary `COPY` uses the PostgreSQL wire widths: `DATE` is a 4-byte
+  day count since 2000-01-01 (both directions) and `INTERVAL` COPY TO
+  emits the 16-byte (time, days, months) triple.
 
 See [Limits](#limits-and-differences-from-postgresql) for the remaining
 small deviations (for example `timezone(zone, time)` returning the
@@ -1760,19 +1790,29 @@ states merge in deterministic task order, so results are byte-identical
 at any rayon thread count. Ordered-set percentiles likewise use
 introselect on large groups instead of a full sort.
 
-**Floating-point sums depend on evaluation order.** IEEE-754 addition is
-not associative, so the low bits of a `double`/`real` `sum`/`avg` (and of
-`sum(x*y)`, VWAP and the financial aggregates above) can change with the
-order in which rows are accumulated — physical row order, partition seal
-state, where chunk boundaries fall, or whether a parallel/parted plan is
-used. The daily-bars/VWAP fast kernels use compensated (Neumaier)
-summation, so their result is the correctly-rounded-or-near sum — within
-one ULP of the exact arithmetic sum — and is stable across runs, rayon
-thread counts, seal state and restarts. Other float paths accumulate in
-a deterministic task order. PostgreSQL behaves the same way: `sum` and
-`avg` can differ in the last bit between serial and parallel plans, so
-the low bits of a float aggregate are not a stable value to rely on. Use
-`NUMERIC` when an order-independent, exact decimal sum is required.
+**Floating-point sums are compensated and order-independent.** Every float
+`sum`/`avg` — plain, `WHERE`-filtered, `GROUP BY`, `HAVING`, `SAMPLE BY`,
+the daily-bars/VWAP fast kernels, and `SUM/AVG(x) OVER (...)` window frames
+(running, `ROWS`/`RANGE` moving and full frames, with `PARTITION BY` and
+NULL skipping) — uses one shared three-tier Neumaier accumulator. Its
+result is the correctly-rounded-or-near sum (within one ULP of exact
+arithmetic) and is byte-identical across physical row order, partition seal
+state, chunk boundaries, rayon thread counts and restarts. Partial states
+merge their rounding residuals, including compensated subtraction of the
+row leaving a sliding window frame, so a large `+1e300`/`-1e300` pair
+cannot discard the small values in the same frame.
+
+**Overflow semantics.** Before an addition would overflow the accumulator,
+all tiers are rescaled by a power of two, so a later value of the opposite
+sign can bring a finite total back into range. A sum such as
+`1e308 + 1e308 - 1e308` therefore returns the exact finite `1e308` on
+*every* path, never `NULL` and never `Infinity`. A total that is genuinely
+too large to represent (for example `1e308 + 1e308`) returns `Infinity`
+(`-Infinity` for the negative case) on every path, consistent with
+PostgreSQL's `float8` sum — it is never reported as `NULL`. Only an actual
+`Infinity` input propagates a non-finite result; as in PostgreSQL, mixing
+`+Infinity` and `-Infinity` yields `NULL`. Use `NUMERIC` when an exact
+decimal sum is required.
 
 ### Covariance and correlation
 
