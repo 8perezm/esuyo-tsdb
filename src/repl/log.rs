@@ -91,9 +91,48 @@ const fn build_table() -> [u32; 256] {
     table
 }
 static CRC_TABLE: [u32; 256] = build_table();
+
+/// Slicing-by-8 tables derived from [`CRC_TABLE`]: `CRC_TABLES[k+1][i]`
+/// is the effect of pushing byte `i` through `k + 1` additional
+/// zero-shift steps, so eight data bytes can be folded into the CRC
+/// with eight lookups instead of a byte-at-a-time loop. Startup scans
+/// CRC every WAL frame, so this is several times faster on the
+/// multi-gigabyte restart path; the byte loop remains for the tail.
+const fn build_crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        tables[0][i] = CRC_TABLE[i];
+        let mut j = 1usize;
+        while j < 8 {
+            let prev = tables[j - 1][i];
+            tables[j][i] = CRC_TABLE[(prev & 0xFF) as usize] ^ (prev >> 8);
+            j += 1;
+        }
+        i += 1;
+    }
+    tables
+}
+static CRC_TABLES: [[u32; 256]; 8] = build_crc_tables();
+
 pub fn crc32c(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        // Reflected CRC: the next eight bytes XOR into the low word,
+        // then each table folds one byte lane of the combined value.
+        let x = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let y = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC_TABLES[7][(x & 0xFF) as usize]
+            ^ CRC_TABLES[6][((x >> 8) & 0xFF) as usize]
+            ^ CRC_TABLES[5][((x >> 16) & 0xFF) as usize]
+            ^ CRC_TABLES[4][((x >> 24) & 0xFF) as usize]
+            ^ CRC_TABLES[3][(y & 0xFF) as usize]
+            ^ CRC_TABLES[2][((y >> 8) & 0xFF) as usize]
+            ^ CRC_TABLES[1][((y >> 16) & 0xFF) as usize]
+            ^ CRC_TABLES[0][((y >> 24) & 0xFF) as usize];
+    }
+    for &b in remainder {
         let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
         crc = CRC_TABLE[idx] ^ (crc >> 8);
     }
@@ -173,7 +212,16 @@ pub const FRAME_VERSION_V2_FLAG: u8 = 0x80;
 
 pub struct Wal {
     inner: Arc<Mutex<WalInner>>,
-    wake: Arc<Condvar>,
+    /// Wakes the background flusher thread only. Appends signal this
+    /// with `notify_one`: the flusher is the sole waiter, and waking
+    /// every synced-seq waiter on every append (the old shared-condvar
+    /// behaviour) turned concurrent committers into a thundering herd
+    /// that re-checked and re-slept per append.
+    flusher_wake: Arc<Condvar>,
+    /// Wakes committers blocked in `wait_synced` when a sync wave
+    /// lands (or fails / closes). Signalled as a broadcast: every
+    /// wave releases potentially all of its committers at once.
+    synced_wake: Arc<Condvar>,
     flusher: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub dir: PathBuf,
     #[cfg(feature = "server")]
@@ -444,7 +492,8 @@ impl Wal {
                 fault_rotation_fsync: false,
                 broken: None,
             })),
-            wake: Arc::new(Condvar::new()),
+            flusher_wake: Arc::new(Condvar::new()),
+            synced_wake: Arc::new(Condvar::new()),
             flusher: Mutex::new(None),
             dir,
             #[cfg(feature = "server")]
@@ -463,7 +512,8 @@ impl Wal {
 
     fn start_flusher(&self) {
         let inner = Arc::clone(&self.inner);
-        let wake = Arc::clone(&self.wake);
+        let wake = Arc::clone(&self.flusher_wake);
+        let synced_wake = Arc::clone(&self.synced_wake);
         let handle = std::thread::spawn(move || loop {
             let mut g = match inner.lock() {
                 Ok(x) => x,
@@ -528,7 +578,7 @@ impl Wal {
                         }
                     }
                 }
-                wake.notify_all();
+                synced_wake.notify_all();
                 continue;
             }
             // Nothing to sync (or a sync is already in flight on this
@@ -729,13 +779,67 @@ impl Wal {
             if g.closed {
                 return Err(Error::Repl("wal closed while waiting for sync".to_string()));
             }
-            let (g2, _) = match self.wake.wait_timeout(g, Duration::from_millis(100)) {
+            // Inline sync leader: when no fsync wave is in flight,
+            // this committer runs the wave itself instead of waking
+            // the flusher thread and sleeping on a condvar for it.
+            // The thread-hop cost two condvar wakeups (here and back)
+            // per statement — at low concurrency that dominated the
+            // fsync itself. The claim is the same `sync_in_flight`
+            // flag the flusher uses, the fsync runs off-lock on a
+            // cloned writer, and waiters arriving mid-wave keep
+            // coalescing exactly as before; a waiter whose seq lands
+            // past this wave's target simply becomes the next leader.
+            // Failure recording mirrors the flusher exactly (sticky
+            // `sync_error`, no `synced_seq` advance, generation guard
+            // against a concurrent truncate/reset).
+            if matches!(g.config.sync, WalSync::Batch | WalSync::Always)
+                && g.dirty_seq > g.synced_seq
+                && !g.sync_in_flight
+                && g.sync_error.is_none()
+                && !g.fault_fsync
+                && g.broken.is_none()
+            {
+                g.sync_in_flight = true;
+                let target = g.dirty_seq;
+                let generation = g.sync_generation;
+                let writer_clone = g.writer.as_ref().and_then(|w| w.try_clone().ok());
+                drop(g);
+                let sync_result: std::result::Result<(), std::io::Error> = match writer_clone {
+                    Some(mut w) => w
+                        .flush()
+                        .and_then(|()| w.sync_all())
+                        .inspect(|()| crate::note_insert_fsync()),
+                    None => Ok(()),
+                };
+                let mut g2 = self.lock();
+                g2.sync_in_flight = false;
+                match sync_result {
+                    Ok(()) => {
+                        if g2.sync_generation == generation && target > g2.synced_seq {
+                            g2.synced_seq = target;
+                        }
+                        if g2.dirty_seq <= g2.synced_seq {
+                            g2.dirty = false;
+                        }
+                    }
+                    Err(e) => {
+                        if g2.sync_generation == generation && g2.sync_error.is_none() {
+                            g2.fail_kind = Some(e.kind());
+                            g2.sync_error = Some(e.to_string());
+                        }
+                    }
+                }
+                self.synced_wake.notify_all();
+                g = g2;
+                continue;
+            }
+            let (g2, _) = match self.synced_wake.wait_timeout(g, Duration::from_millis(100)) {
                 Ok(x) => x,
                 Err(p) => p.into_inner(),
             };
             g = g2;
             // Safety kick in case the flusher missed a notification.
-            self.wake.notify_all();
+            self.flusher_wake.notify_one();
         }
     }
 
@@ -923,7 +1027,17 @@ impl Wal {
                 g.dirty = false;
             }
         }
-        self.wake.notify_all();
+        // Wake the flusher only on the replica (`append_at`) path:
+        // leader appends (`append` / `append_no_wait`) are always
+        // followed by `wait_synced` on the appending thread, which
+        // claims the sync wave inline (see `wait_synced`). Notifying
+        // the flusher there too would race that claim — the flusher
+        // often wins, reintroducing the two thread hops the inline
+        // leader exists to remove. The flusher's 50 ms timeout loop
+        // remains as the safety net for any wave nobody waits on.
+        if inline_always_sync {
+            self.flusher_wake.notify_one();
+        }
         self.notify_append_waiters();
         Ok(())
     }
@@ -1148,7 +1262,8 @@ impl Wal {
                 g.sync_error = None;
             }
         }
-        self.wake.notify_all();
+        self.flusher_wake.notify_one();
+        self.synced_wake.notify_all();
     }
 
     #[cfg(any(test, feature = "fault-inject"))]
@@ -1418,7 +1533,8 @@ impl Wal {
             g.closed = true;
             g.dirty = false;
         }
-        self.wake.notify_all();
+        self.flusher_wake.notify_all();
+        self.synced_wake.notify_all();
         if let Ok(mut slot) = self.flusher.lock() {
             if let Some(h) = slot.take() {
                 let _ = h.join();
@@ -1440,7 +1556,8 @@ impl Drop for Wal {
         if let Ok(mut g) = self.inner.lock() {
             g.closed = true;
         }
-        self.wake.notify_all();
+        self.flusher_wake.notify_all();
+        self.synced_wake.notify_all();
     }
 }
 
@@ -1502,6 +1619,77 @@ mod tests {
         // CRC32C("123456789") = 0xE3069283
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0);
+    }
+
+    #[test]
+    fn crc32c_slicing_matches_byte_loop() {
+        // The slicing-by-8 fast path must agree with the byte-at-a-time
+        // recurrence on every length class (empty, tail-only, exact
+        // chunks, chunk+tail) — a lane-order slip only shows past the
+        // first eight bytes.
+        fn reference(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+                crc = CRC_TABLE[idx] ^ (crc >> 8);
+            }
+            crc ^ 0xFFFF_FFFF
+        }
+        let mut state = 0x1234_5678u32;
+        let mut buf = vec![0u8; 4097];
+        for b in &mut buf {
+            // xorshift32 filler covering all byte values repeatedly.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *b = (state & 0xFF) as u8;
+        }
+        for len in [
+            0usize, 1, 7, 8, 9, 15, 16, 17, 31, 64, 100, 255, 256, 1024, 4097,
+        ] {
+            assert_eq!(
+                crc32c(&buf[..len]),
+                reference(&buf[..len]),
+                "crc mismatch at len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_batch_appends_all_sync() {
+        // Many committers race the inline sync leader / flusher:
+        // every append must return durably (its seq synced), seqs
+        // stay contiguous, and nothing hangs or loses a record.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let wal = Arc::clone(&wal);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..50 {
+                    wal.append(RecordKind::Noop, 1).expect("append");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("committer thread");
+        }
+        assert_eq!(wal.last_seq(), 400);
+        assert_eq!(wal.synced_seq(), 400, "all appends durable on return");
+        for seq in 1..=400u64 {
+            assert!(
+                wal.read_at(seq).expect("read").is_some(),
+                "seq {seq} stored"
+            );
+        }
+        wal.close().expect("close");
     }
 
     #[test]

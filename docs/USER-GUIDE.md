@@ -870,26 +870,47 @@ replaced atomically. `SUBSCRIBE` remains STDOUT-only.
 Security properties (all enforced at open time, not by a separate check):
 
 * paths are resolved one component at a time with `openat(O_NOFOLLOW)`;
-  symlinks (even ones pointing back inside) and `..` that escapes the
-  copy dir are refused;
+  symlinks are never followed (a final-component symlink is refused, and
+  `WITH (OVERWRITE)` replaces the link itself rather than its target),
+  and `..` that escapes the copy dir is refused;
 * only regular files are accepted — FIFOs, device files (`/dev/*`),
   `/proc/*`, directories and sockets are refused;
+* `COPY FROM` also refuses a file with more than one hard link: confinement
+  is by pathname, so a hardlink in the copy dir could otherwise expose a
+  file whose content lives outside it. Keep the copy dir on a filesystem
+  the operator controls, and do not share it with untrusted writers;
 * NUL bytes, control characters, non-UTF-8 names and paths over 4096
   bytes (or components over 255) are refused;
 * a file larger than `--copy-file-max-bytes` (default 1 GiB) is refused
   from `fstat` on the opened descriptor, and growth during the load also
   fails the statement;
 * `COPY TO` writes mode-0600 data to a temporary file in the same
-  directory, fsyncs it, then publishes it with an atomic
-  `renameat2(RENAME_NOREPLACE)` (or `renameat` with `OVERWRITE`);
+  directory named `.esuyo-copy-<pid>-<counter>-<nanos>-<attempt:03x>`
+  (decimal numbers, then three lowercase hex digits), fsyncs it, then
+  publishes it with an atomic `renameat2(RENAME_NOREPLACE)` (or
+  `renameat` with `OVERWRITE`). A process killed mid-copy can leave that
+  temp file behind; at startup the server removes only entries matching
+  that exact name pattern and only if they are regular files — symlinks
+  are never followed and nothing else in the copy dir is touched. Do not
+  share one copy dir between two servers;
 * the same cancellation and all-or-nothing transaction semantics as
   `COPY FROM STDIN` apply; statement privileges are unchanged (the
   server currently has a single authenticated user, treated as
   superuser; writes are additionally gated by leader/standalone role);
+* `COPY FROM` is refused inside an explicit transaction block, and `COPY TO`
+  is refused with `0A000` while the session has staged rows (commit first)
+  — neither form silently reads or omits uncommitted writes;
 * in replicated modes only the leader reads/writes the file — followers
-  apply replicated rows and never open local files. The gateway treats
-  these statements as ordinary leader-bound writes and passes them
-  through; the client sends no CopyData and receives no CopyOutResponse.
+  refuse `COPY TO` with `25006` before touching any file, and apply
+  replicated rows without opening local files. The gateway treats these
+  statements as ordinary leader-bound writes and passes them through; the
+  client sends no CopyData and receives no CopyOutResponse.
+
+Operator note: the server has one authenticated user, so any client that
+can connect can use the copy dir. With `--auth trust` (loopback only) any
+local process can connect without a password; avoid a world-writable copy
+dir, and avoid `--copy-dir /` on `:memory:` engines, which would expose any
+regular file the server OS user can read (bounded by the size limit).
 
 Files are streamed with large buffered reads/writes, so memory stays
 bounded and there are no per-row syscalls. INSERT performance is
@@ -1436,6 +1457,20 @@ fall back to the generic collecting kernel. In both cases partial
 states merge in deterministic task order, so results are byte-identical
 at any rayon thread count. Ordered-set percentiles likewise use
 introselect on large groups instead of a full sort.
+
+**Floating-point sums depend on evaluation order.** IEEE-754 addition is
+not associative, so the low bits of a `double`/`real` `sum`/`avg` (and of
+`sum(x*y)`, VWAP and the financial aggregates above) can change with the
+order in which rows are accumulated — physical row order, partition seal
+state, where chunk boundaries fall, or whether a parallel/parted plan is
+used. The daily-bars/VWAP fast kernels use compensated (Neumaier)
+summation, so their result is the correctly-rounded-or-near sum — within
+one ULP of the exact arithmetic sum — and is stable across runs, rayon
+thread counts, seal state and restarts. Other float paths accumulate in
+a deterministic task order. PostgreSQL behaves the same way: `sum` and
+`avg` can differ in the last bit between serial and parallel plans, so
+the low bits of a float aggregate are not a stable value to rely on. Use
+`NUMERIC` when an order-independent, exact decimal sum is required.
 
 ### Covariance and correlation
 
@@ -2172,14 +2207,18 @@ rows:
   ```
 - **`EXPLAIN`** — one text column named `QUERY PLAN` describing the
   planned shape (scans, joins, filters, grouping, ordering, limits).
-  Only `FORMAT TEXT` is supported; other formats and options are
-  refused rather than approximated. `EXPLAIN ANALYZE` executes the
-  statement and appends measured rows scanned/returned, partitions
-  scanned and execution time lines.
+  `FORMAT TEXT` and `FORMAT JSON` are supported; other formats
+  (`YAML`, `XML`) are refused rather than approximated. `FORMAT JSON`
+  emits a PostgreSQL-shaped JSON array with a `Plan` object, returned
+  as `varchar` (OID 1043), not the `json` type (OID 114) — see
+  [Report-style SQL](#report-style-sql-pivot-unpivot-explain-json-and-compatibility).
+  `EXPLAIN ANALYZE` executes the statement and appends measured rows
+  scanned/returned, partitions scanned and execution time lines.
 
   ```sql
   EXPLAIN SELECT sym, count(*) FROM trades GROUP BY sym;
   EXPLAIN (ANALYZE, FORMAT TEXT) SELECT count(*) FROM trades;
+  EXPLAIN (FORMAT JSON) SELECT sym, count(*) FROM trades GROUP BY sym;
   ```
 - **Table-valued functions in `FROM`** — `generate_series` and `unnest`
   with constant arguments (literals, or parameters bound through the
@@ -2281,6 +2320,201 @@ rows:
   (`SELECT a, count(DISTINCT (a, b)) … GROUP BY a`) is refused with
   `0A000` instead of guessing a per-group answer.
 
+## JSON and array aggregates and functions
+
+PostgreSQL-compatible JSON and array aggregates/functions are available
+on both in-memory and on-disk tables (including sealed/updated rows).
+
+**JSON aggregates** — `json_agg`, `jsonb_agg`, `json_object_agg(key,
+value)`, `jsonb_object_agg(key, value)`. They support `FILTER (WHERE
+…)` and `DISTINCT`, plain and grouped/`SAMPLE BY` aggregation:
+
+```sql
+SELECT json_agg(v) FROM trades;
+SELECT jsonb_agg(DISTINCT sym) FROM trades;
+SELECT json_object_agg(sym, qty) FROM trades WHERE qty IS NOT NULL;
+SELECT json_agg(px) FILTER (WHERE up) FROM trades;
+```
+
+**JSON scalar functions/operators** — `to_json`, `to_jsonb`,
+`json_build_object`, `jsonb_build_object`, `json_extract_path`,
+`json_extract_path_text`, the `->` (JSON) and `->>` (text) operators,
+and `::json` / `::jsonb` casts:
+
+```sql
+SELECT to_json('he said "hi"'::text);          -- "he said \"hi\""
+SELECT json_build_object('a', 1, 'b', 2);      -- {"a" : 1, "b" : 2}
+SELECT '{"a":[10,20]}'::json -> 'a' ->> 1;     -- 20
+SELECT '{ "b" : 2, "a" : 1 }'::jsonb;          -- {"a": 1, "b": 2}
+```
+
+**Array aggregates/functions** — `array_agg` (keeps NULL elements),
+`string_agg(delim)`, `array_to_string`, `string_to_array`,
+`cardinality`, `array_length` / `array_upper`, `array_position`,
+`array_cat`, `array_append` and `array_prepend`. `array_agg` and
+`string_agg` support `DISTINCT`:
+
+```sql
+SELECT array_agg(DISTINCT sym) FROM trades;
+SELECT array_to_string(array_agg(sym), ', ') FROM trades;
+SELECT cardinality('{1,2,3}');                 -- 3
+SELECT string_to_array('a,b,,c', ',');         -- {a,b,"",c}
+```
+
+**Result types on the wire.** The result text is PostgreSQL's own
+text representation, and the declared result type carries the exact
+OID so clients that decode by OID (e.g. psycopg) get native JSON
+objects and arrays rather than plain strings: `json` = 114, `jsonb`
+= 3802, and arrays use the element-type array OID (`_int8` = 1016,
+`_int4` = 1007, `_text` = 1009, …). All are variable-width (RowDescription
+typlen `-1`). There is no `json`/`jsonb`/array *column* storage type:
+these values are carried as text internally and parsed by the client
+according to the reported OID. If a client requests **binary** result
+format, `jsonb` and array fields are still reported and encoded as
+*text* (so the client uses its text loader) — the engine does not
+produce their real PostgreSQL binary encodings. `json`'s binary form
+is its raw text, so it works in either format.
+
+**Text formatting and NULL semantics.** `json` preserves input/key
+order and PostgreSQL's `"key" : value` spacing; `jsonb` canonicalises
+(sorts keys by (length, bytes), last duplicate key wins, converts
+exponent-form numbers such as `1e2` to plain `100`) and uses
+`"key": value`; array elements are comma-separated. A `double
+precision` entering JSON follows PostgreSQL's `float8out` rule:
+scientific notation with a signed, at-least-two-digit exponent when
+the decimal exponent is below −4 or above 15 (`1e16` → `1e+16`,
+`1e-5` → `1e-05`), plain decimal otherwise (`1e15` →
+`1000000000000000`). `json_agg` / `jsonb_agg` turn SQL NULL inputs
+into JSON `null` and return SQL NULL on an empty group; object keys
+may not be NULL (the scalar `*_build_object` builders refuse a NULL
+key with `42804`, like `json_object_agg`); `array_agg` keeps NULL
+elements; `string_agg` skips them. FILTER removes rows entirely
+(without inserting a JSON null), and `DISTINCT` keeps one of each
+value. A float `NaN` is this engine's NULL sentinel, so `to_json`
+renders it as JSON `null`; `NUMERIC` specials are real values and
+render as JSON strings such as `"NaN"`.
+
+**Caveats:** an `ORDER BY` *inside* an aggregate call
+(`array_agg(x ORDER BY y)`, `json_agg(x ORDER BY y)`) is parsed but
+refused (`0A000`) rather than silently ignored — use a subquery with
+`ORDER BY` instead. Aggregate element order otherwise follows scan /
+task order and can change across a parallel merge, a seal, or between
+a leader and its replicas (see [Limits](#limits-and-differences-from-postgresql));
+add a deterministic `ORDER BY` on the outer query when order matters.
+Malformed JSON/array input is refused (`22P02` / a type error), never
+silently returned as NULL. Expected text in the tests is derived from
+PostgreSQL's documented output rules and an independent Python model
+(`tests/sql/json_model.py`); native psycopg decoding is exercised by
+the review harness in text format, and the binary-format fallback for
+jsonb/arrays is covered by both a wire-level unit test and the harness.
+
+## Report-style SQL: PIVOT, UNPIVOT, EXPLAIN JSON and compatibility
+
+These report-oriented features work on disk and in-memory tables,
+across day partitions, with NULLs and empty input, sealed/unsealed and
+deleted/updated rows, and on both the simple and extended (prepared)
+protocols. Extended-protocol `Describe` reports the same column names
+and wire types the query returns, so a client can bind and display the
+result without executing it.
+
+### PIVOT
+
+`PIVOT` turns rows into columns: one output column per value in an
+explicit `IN` list, each holding an aggregate. The SQL-standard form
+is a table factor in `FROM`:
+
+```sql
+SELECT * FROM trades
+  PIVOT (sum(qty) FOR sym IN ('AAPL' AS aapl, 'MSFT' AS msft));
+```
+
+Non-pivot, non-aggregate columns become the implicit `GROUP BY` keys.
+Multiple aggregates are allowed and are named `<value>_<aggregate>`:
+
+```sql
+SELECT d, "AAPL_sum_qty", "AAPL_count_qty"
+FROM trades PIVOT (sum(qty), count(qty) FOR sym IN ('AAPL','MSFT'));
+```
+
+A DuckDB-style statement form is also accepted and rewritten to the
+same plan; it requires an explicit `GROUP BY`:
+
+```sql
+PIVOT trades ON sym IN ('AAPL','MSFT') USING sum(qty) GROUP BY d;
+```
+
+`PIVOT IN (ANY)` and `IN (SELECT ...)` are refused (`0A000`) — dynamic
+column lists are not supported, so list the values explicitly. At most
+256 generated columns are allowed. `NULL` aggregate inputs follow
+normal aggregate semantics (`sum` ignores NULLs and is NULL when no
+row matches; `count` is 0). With no input rows the result is empty but
+the schema is still reported. String `GROUP BY` keys are inferred as
+`SYMBOL` internally; both `SYMBOL` and `TEXT` are `varchar` (OID 1043)
+on the wire, so `Describe` matches PostgreSQL.
+
+### UNPIVOT
+
+`UNPIVOT` is the inverse: it turns columns into rows, one row per
+listed column, with a value column and a name column:
+
+```sql
+SELECT * FROM wide UNPIVOT (qty FOR sym IN (aapl, msft));
+```
+
+NULLs are excluded by default; `INCLUDE NULLS` keeps them as rows with
+a NULL value:
+
+```sql
+SELECT * FROM wide UNPIVOT INCLUDE NULLS (qty FOR sym IN (aapl, msft));
+```
+
+### `EXPLAIN (FORMAT JSON)`
+
+`FORMAT JSON` emits a PostgreSQL-shaped JSON array with a `Plan`
+object (`Node Type`, `Relation Name`, `Plans`, …); `ANALYZE` adds
+`Actual Rows`/`Actual Loops` and a top-level `Execution Time`. The
+column is `QUERY PLAN` of type `varchar` (OID 1043), not `json` (OID
+114), because the engine has no JSON type. `FORMAT YAML`/`XML` are
+refused.
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT * FROM trades;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM trades;
+```
+
+### FETCH and other compatibility shapes
+
+- `FETCH FIRST|NEXT n ROWS ONLY` lowers to `LIMIT` (optionally with
+  `OFFSET`); `WITH TIES` and `PERCENT` are refused. `LIMIT ALL` also
+  works. `VALUES` is usable as a query source.
+- `GROUPING()`/`GROUPING_ID()`, `IS DISTINCT FROM`, simple `CASE`,
+  `||` with NULL propagation, regex `~`/`~*`, `ILIKE`, `position()`
+  and `BETWEEN SYMMETRIC` work as in PostgreSQL.
+- Row constructors compare lexicographically with PostgreSQL NULL
+  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. Comparing rows of
+  different lengths is a type error.
+- `ORDER BY expr USING <|>|<=|>=` maps to `ASC`/`DESC` (with `<=` and
+  `>=` behaving the same as `<` and `>`); other operators are refused.
+- Scalar helpers: `to_hex(n)`, `md5(text)`, `translate(s, from, to)`,
+  `overlay(s PLACING r FROM i [FOR n])`,
+  `format(...)` (`%s`, `%d`, `%f`, `%.Nf`, `%I`, `%L`, `%%`; width and
+  position forms are refused), `LIKE ... ESCAPE`, `SIMILAR TO` /
+  `NOT SIMILAR TO`.
+- `TABLESAMPLE` is refused (`0A000`) rather than silently returning
+  all rows. `encode()`/`decode()` are refused because `BYTEA` is not
+  supported — use `to_hex()`/`md5()` for hex output.
+
+```sql
+SELECT sym, qty FROM trades ORDER BY qty USING <;
+SELECT md5('abc'), to_hex(255), translate('abcde','abc','XY');
+SELECT 'a_c%d' LIKE 'a\_c\%d' ESCAPE '\';   -- t
+SELECT 5 BETWEEN SYMMETRIC 10 AND 1;       -- t
+SELECT sym FROM trades FETCH FIRST 2 ROWS ONLY;
+```
+
+See `tests/report_sql.rs` for examples checked against an independent
+Python model.
+
 ## Limits and differences from PostgreSQL
 
 Differences that will bite if you assume stock PostgreSQL behaviour,
@@ -2350,6 +2584,14 @@ each verified against the code/tests on this branch:
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
   [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
   Unknown features fail with `0A000` and the connection stays usable.
+- **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` is refused
+  rather than silently returning all rows; `encode()`/`decode()` are
+  refused (no `BYTEA`). Dynamic `PIVOT` (`IN (ANY)`, `IN (SELECT …)`)
+  and DuckDB `PIVOT` without an explicit `IN` list/`GROUP BY` are
+  refused; `WITH TIES`/`PERCENT` on `FETCH`, `FORMAT YAML`/`XML` on
+  `EXPLAIN`, and non-`< > <= >=` ordering operators in `ORDER BY ...
+  USING` are refused. See
+  [Report-style SQL](#report-style-sql-pivot-unpivot-explain-json-and-compatibility).
 - **Types and values:** storage widths are `bool` 1 B (no NULL),
   `smallint` 2 B, `integer` 4 B, `long`/`timestamp`/`float` 8 B,
   `real` 4 B, `numeric(p,s)` 8 B (`p ≤ 18`) or 16 B (`19 ≤ p ≤ 38`),

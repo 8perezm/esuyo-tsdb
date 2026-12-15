@@ -1288,6 +1288,18 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 scalar_kind(s)
             ))),
         },
+        // A cast to `json`/`jsonb` validates the text and keeps its
+        // PostgreSQL text-format representation (canonical for jsonb).
+        SqlType::Json | SqlType::Jsonb => match scalar_to_text_string(s, dict) {
+            None => Ok(Value::Null),
+            Some(text) => Ok(Value::Text(super::json_value::normalize_json_text(
+                &text,
+                target == SqlType::Jsonb,
+            )?)),
+        },
+        SqlType::Array(_) => Err(Error::Unsupported(
+            "CAST to an array type is not supported; use an ARRAY[...] literal".into(),
+        )),
     }
 }
 
@@ -1723,6 +1735,7 @@ fn session_setting_value(key: &str) -> String {
 pub fn apply_function_scalar(
     name: &str,
     args: &[ScalarRef<'_>],
+    arg_tys: &[SqlType],
     ty: SqlType,
     dict: &SymSnapshot,
     now_ns: i64,
@@ -1763,7 +1776,13 @@ pub fn apply_function_scalar(
         "pg_typeof" => {
             // Report the PostgreSQL spelling of the argument's runtime
             // kind. Integer literals are i64 in this engine, hence
-            // `bigint` (truthful for the value actually stored).
+            // `bigint` (truthful for the value actually stored). DATE
+            // values share their i64 storage with TIMESTAMP, so the
+            // runtime kind cannot tell them apart: use the planned type
+            // for that case (make_date and ::date must report `date`).
+            if matches!(arg_tys.first().copied(), Some(SqlType::Date)) {
+                return Ok(Value::Text("date".to_string()));
+            }
             let name = match args.first().copied().unwrap_or(ScalarRef::Null) {
                 ScalarRef::Null => "unknown",
                 ScalarRef::Bool(_) => "boolean",
@@ -1998,9 +2017,65 @@ pub fn apply_function_scalar(
                         }
                         match chars.next() {
                             Some('%') => out.push('%'),
-                            Some(kind @ ('s' | 'I' | 'L')) => {
+                            Some('.') => {
+                                // Precision form `%.Nf` (and `%.Ns`).
+                                let mut prec = String::new();
+                                while let Some(d) = chars.peek() {
+                                    if d.is_ascii_digit() {
+                                        prec.push(*d);
+                                        chars.next();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let kind = chars.next();
                                 let a = args.get(argi).copied().unwrap_or(ScalarRef::Null);
                                 argi += 1;
+                                let p = prec.parse::<usize>().unwrap_or(6).min(100);
+                                match (kind, a) {
+                                    (Some('f'), ScalarRef::Null) => out.push_str("NULL"),
+                                    (Some('f'), v) => {
+                                        let f = scalar_as_f64(v).unwrap_or(0.0);
+                                        out.push_str(&format!("{f:.p$}"));
+                                    }
+                                    (Some('s' | 'd' | 'I' | 'L'), v) => {
+                                        let s = scalar_to_text_string(v, dict).unwrap_or_default();
+                                        let s: String = s.chars().take(p).collect();
+                                        out.push_str(&s);
+                                    }
+                                    (other, _) => {
+                                        return Err(Error::Unsupported(format!(
+                                            "format() specifier %.{prec}{other:?}"
+                                        )))
+                                    }
+                                }
+                            }
+                            Some(kind @ ('s' | 'I' | 'L' | 'd' | 'f')) => {
+                                let a = args.get(argi).copied().unwrap_or(ScalarRef::Null);
+                                argi += 1;
+                                if kind == 'd' || kind == 'f' {
+                                    // PostgreSQL %d / %f format numeric
+                                    // arguments; %f uses six decimals.
+                                    if a.is_null() {
+                                        out.push_str("NULL");
+                                    } else if kind == 'd' {
+                                        match scalar_as_i64(a) {
+                                            Some(n) => out.push_str(&n.to_string()),
+                                            None => out.push_str(
+                                                &scalar_as_f64(a)
+                                                    .map(|f| (f as i64).to_string())
+                                                    .unwrap_or_default(),
+                                            ),
+                                        }
+                                    } else {
+                                        out.push_str(
+                                            &scalar_as_f64(a)
+                                                .map(|f| format!("{f:.6}"))
+                                                .unwrap_or_default(),
+                                        );
+                                    }
+                                    continue;
+                                }
                                 let s = scalar_to_text_string(a, dict);
                                 match kind {
                                     's' => out.push_str(&s.unwrap_or_default()),
@@ -2180,21 +2255,98 @@ pub fn apply_function_scalar(
             }
         }
         "array_to_string" => {
-            // args already substituted as a single comma-joined literal by
-            // pg_compat rewrite in most paths; here handle (text, delim).
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             let delim = args.get(1).copied().unwrap_or(ScalarRef::Null);
-            if x.is_null() {
+            if x.is_null() || delim.is_null() {
                 return Ok(Value::Null);
             }
-            let d = scalar_to_text_string(delim, dict).unwrap_or_default();
             let s = scalar_to_text_string(x, dict).unwrap_or_default();
-            // s may be a PG array literal {a,b,c}; strip braces.
-            let inner = s.trim().trim_start_matches('{').trim_end_matches('}');
-            if inner.is_empty() && !s.contains('{') {
-                return Ok(Value::Text(s));
+            let d = scalar_to_text_string(delim, dict).unwrap_or_default();
+            // Refuse malformed array literals rather than silently returning
+            // NULL (which would look like a valid empty result).
+            super::array_value::require_array(&s, "array_to_string")?;
+            let null_s = args
+                .get(2)
+                .copied()
+                .and_then(|n| scalar_to_text_string(n, dict));
+            Ok(
+                super::array_value::array_to_string(&s, &d, null_s.as_deref())
+                    .map_or(Value::Null, Value::Text),
+            )
+        }
+        "string_to_array" => {
+            let text = args.first().copied().unwrap_or(ScalarRef::Null);
+            let delim = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if text.is_null() || delim.is_null() {
+                return Ok(Value::Null);
             }
-            Ok(Value::Text(inner.replace(',', &d)))
+            let s = scalar_to_text_string(text, dict).unwrap_or_default();
+            let d = scalar_to_text_string(delim, dict).unwrap_or_default();
+            let null_s = args
+                .get(2)
+                .copied()
+                .and_then(|n| scalar_to_text_string(n, dict));
+            Ok(Value::Text(super::array_value::format(
+                &super::array_value::string_to_array(&s, &d, null_s.as_deref()),
+            )))
+        }
+        "cardinality" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_to_text_string(x, dict) {
+                None => Ok(Value::Null),
+                Some(s) => {
+                    let elements = super::array_value::require_array(&s, "cardinality")?;
+                    Ok(Value::Long(elements.len() as i64))
+                }
+            }
+        }
+        "array_position" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            let needle = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if x.is_null() || needle.is_null() {
+                return Ok(Value::Null);
+            }
+            let s = scalar_to_text_string(x, dict).unwrap_or_default();
+            let n = scalar_to_text_string(needle, dict).unwrap_or_default();
+            let start = args.get(2).copied().and_then(scalar_as_i64).unwrap_or(1);
+            let elements = super::array_value::require_array(&s, "array_position")?;
+            Ok(elements
+                .iter()
+                .skip((start - 1).max(0) as usize)
+                .position(|e| e.as_deref() == Some(n.as_str()))
+                .map(|i| Value::Long(i as i64 + start.max(1)))
+                .unwrap_or(Value::Null))
+        }
+        "array_cat" => {
+            let mut out: Vec<Option<String>> = Vec::new();
+            for arg in args {
+                if let Some(s) = scalar_to_text_string(*arg, dict) {
+                    out.extend(super::array_value::require_array(&s, "array_cat")?);
+                }
+            }
+            Ok(Value::Text(super::array_value::format(&out)))
+        }
+        "array_append" | "array_prepend" => {
+            // PostgreSQL: array_append(anyarray, anyelement) but
+            // array_prepend(anyelement, anyarray) — the element comes first.
+            let (arr, elem) = if name == "array_prepend" {
+                (args.get(1).copied(), args.first().copied())
+            } else {
+                (args.first().copied(), args.get(1).copied())
+            };
+            let arr = arr.unwrap_or(ScalarRef::Null);
+            let s = scalar_to_text_string(arr, dict).unwrap_or_default();
+            let mut out = super::array_value::require_array(&s, name)?;
+            let value = match elem {
+                None => None,
+                Some(e) => scalar_to_text_string(e, dict),
+            };
+            if name == "array_prepend" {
+                out.insert(0, value);
+            } else {
+                out.push(value);
+            }
+            Ok(Value::Text(super::array_value::format(&out)))
         }
         "array_upper" => {
             // Dimension 1 only: count top-level elements of the PG
@@ -2744,6 +2896,140 @@ pub fn apply_function_scalar(
             };
             Ok(Value::Text(slice.iter().collect()))
         }
+        "to_json" | "to_jsonb" => {
+            // PostgreSQL `to_json`/`to_jsonb` of a scalar: numbers and
+            // booleans stay JSON scalars, everything else (including text)
+            // is escaped into a JSON string. A value already typed json or
+            // jsonb is inserted verbatim (canonicalised for jsonb).
+            let canonical = name == "to_jsonb";
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            let xt = arg_tys.first().copied().unwrap_or(SqlType::Null);
+            let value = x.to_value(dict);
+            Ok(Value::Text(super::json_value::sql_to_json(
+                &value,
+                if canonical {
+                    SqlType::Jsonb
+                } else {
+                    SqlType::Json
+                },
+                xt == SqlType::Json || xt == SqlType::Jsonb,
+            )?))
+        }
+        "json_build_object" | "jsonb_build_object" => {
+            // Variadic alternating key/value pairs. Keys are coerced to text,
+            // values converted as per to_json/to_jsonb — except a value
+            // already carrying json/jsonb type, which is inserted verbatim.
+            let canonical = name == "jsonb_build_object";
+            if !args.len().is_multiple_of(2) {
+                return Err(Error::TypeError(format!(
+                    "{name} requires an even number of arguments"
+                )));
+            }
+            let mut members: Vec<(String, String)> = Vec::with_capacity(args.len() / 2);
+            for (i, pair) in args.chunks(2).enumerate() {
+                // Object keys may not be NULL (same rule and SQLSTATE as
+                // json_object_agg); a NULL value is fine and becomes null.
+                let key = scalar_to_text_string(pair[0], dict).ok_or_else(|| {
+                    Error::TypeError(format!("null value not allowed as {name} object key"))
+                })?;
+                let vt = arg_tys.get(2 * i + 1).copied().unwrap_or(SqlType::Null);
+                let fragment = super::json_value::sql_to_json(
+                    &pair[1].to_value(dict),
+                    if canonical {
+                        SqlType::Jsonb
+                    } else {
+                        SqlType::Json
+                    },
+                    vt == SqlType::Json || vt == SqlType::Jsonb,
+                )?;
+                // Last duplicate key wins, as in PostgreSQL.
+                if let Some(existing) = members.iter_mut().find(|(k, _)| *k == key) {
+                    existing.1 = fragment;
+                } else {
+                    members.push((key, fragment));
+                }
+            }
+            if canonical {
+                members.sort_by(|a, b| {
+                    a.0.len()
+                        .cmp(&b.0.len())
+                        .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+                });
+            }
+            let mut out = String::from("{");
+            for (i, (key, fragment)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                super::json_value::escape_json_string(key, &mut out);
+                out.push_str(if canonical { ": " } else { " : " });
+                out.push_str(fragment);
+            }
+            out.push('}');
+            Ok(Value::Text(out))
+        }
+        "json_extract_path"
+        | "jsonb_extract_path"
+        | "json_extract_path_text"
+        | "jsonb_extract_path_text" => {
+            if args.len() < 2 {
+                return Err(Error::TypeError(format!(
+                    "{name} requires at least 2 arguments"
+                )));
+            }
+            let text = match scalar_to_text_string(args[0], dict) {
+                None => return Ok(Value::Null),
+                Some(t) => t,
+            };
+            let mut path: Vec<super::json_value::PathStep> = Vec::new();
+            for step in &args[1..] {
+                if let Some(i) = scalar_as_i64(*step) {
+                    path.push(super::json_value::PathStep::Index(i));
+                } else {
+                    match scalar_to_text_string(*step, dict) {
+                        Some(k) => path.push(super::json_value::PathStep::Key(k)),
+                        None => return Ok(Value::Null),
+                    }
+                }
+            }
+            let found = super::json_value::extract_from_text(&text, &path)?;
+            let as_text = name.ends_with("_text");
+            Ok(match found {
+                None => Value::Null,
+                Some(ref v) if as_text => {
+                    super::json_value::as_text(v).map_or(Value::Null, Value::Text)
+                }
+                Some(v) => Value::Text(if name.starts_with("jsonb") {
+                    v.to_jsonb_text()
+                } else {
+                    v.to_json_text()
+                }),
+            })
+        }
+        "__json_get" | "__json_get_text" => {
+            // Internal helpers for the `->` / `->>` operators.
+            let text = match scalar_to_text_string(args[0], dict) {
+                None => return Ok(Value::Null),
+                Some(t) => t,
+            };
+            let step = match args.get(1).copied().unwrap_or(ScalarRef::Null) {
+                ScalarRef::Null => return Ok(Value::Null),
+                ScalarRef::Long(i) => super::json_value::PathStep::Index(i),
+                s => match scalar_to_text_string(s, dict) {
+                    Some(t) => super::json_value::PathStep::Key(t),
+                    None => return Ok(Value::Null),
+                },
+            };
+            let found = super::json_value::extract_from_text(&text, &[step])?;
+            let as_text = name == "__json_get_text";
+            Ok(match found {
+                None => Value::Null,
+                Some(ref v) if as_text => {
+                    super::json_value::as_text(v).map_or(Value::Null, Value::Text)
+                }
+                Some(v) => Value::Text(v.to_json_text()),
+            })
+        }
         other => match apply_extra(other, args, ty, dict, now_ns)? {
             Some(value) => Ok(value),
             None => Err(Error::Unsupported(format!("function {other}"))),
@@ -3278,16 +3564,18 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                 })
                 .collect(),
         ),
-        SqlType::Text | SqlType::Symbol => Vector::TextVec(
-            values
-                .into_iter()
-                .map(|v| match v {
-                    Value::Null => None,
-                    Value::Text(s) => Some(s),
-                    other => other.to_text(),
-                })
-                .collect(),
-        ),
+        SqlType::Text | SqlType::Symbol | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
+            Vector::TextVec(
+                values
+                    .into_iter()
+                    .map(|v| match v {
+                        Value::Null => None,
+                        Value::Text(s) => Some(s),
+                        other => other.to_text(),
+                    })
+                    .collect(),
+            )
+        }
         SqlType::Null => Vector::TextVec(values.into_iter().map(|_| None).collect()),
         SqlType::Uuid => Vector::UuidVec(
             values
@@ -5248,6 +5536,7 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                 values.push(apply_function_scalar(
                     name,
                     &scalars,
+                    &args.iter().map(|a| a.ty()).collect::<Vec<_>>(),
                     *ty,
                     chunk.dict,
                     chunk.now_ns,
@@ -5797,7 +6086,14 @@ pub fn eval_group_expr(
                 )?);
             }
             let scalars: Vec<ScalarRef<'_>> = values.iter().map(value_scalar).collect();
-            apply_function_scalar(name, &scalars, *ty, dict, now_ns)
+            apply_function_scalar(
+                name,
+                &scalars,
+                &args.iter().map(|a| a.ty()).collect::<Vec<_>>(),
+                *ty,
+                dict,
+                now_ns,
+            )
         }
         Expr::Extract { field, expr } => {
             let v = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
@@ -5805,6 +6101,7 @@ pub fn eval_group_expr(
             apply_function_scalar(
                 "extract",
                 &scalars,
+                &[SqlType::Text, SqlType::Timestamp],
                 if extract_float_field(field, 0).is_some() {
                     SqlType::Float
                 } else {
