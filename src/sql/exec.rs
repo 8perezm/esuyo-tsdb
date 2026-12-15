@@ -8263,6 +8263,80 @@ impl<'a> RawScalar<'a> {
         }
     }
 
+    /// Convert one typed result cell straight into a borrowed scalar,
+    /// skipping the `Value` + `String` round-trip of
+    /// `RawScalar::from_value(&column_value(col, i))`. Every arm mirrors
+    /// that pair exactly (Date widens to Timestamp, NULL sentinels and
+    /// out-of-range cells become NULL, text is borrowed from the column
+    /// arena), so INSERT..SELECT can push 10M rows without allocating a
+    /// `Vec<Value>`, a `Vec<RawScalar>` or a cloned text `String` per row.
+    pub(crate) fn from_result_column(col: &'a crate::ResultColumn, i: usize) -> Self {
+        use crate::ResultColumn as RC;
+        match col {
+            RC::Bool(v) => match v.get(i) {
+                Some(Some(b)) => RawScalar::Bool(*b),
+                _ => RawScalar::Null,
+            },
+            RC::Short(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::Long(i64::from(*x)),
+                _ => RawScalar::Null,
+            },
+            RC::Int(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::Long(i64::from(*x)),
+                _ => RawScalar::Null,
+            },
+            RC::Long(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::Long(*x),
+                _ => RawScalar::Null,
+            },
+            RC::Real(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::Float(f64::from(*x)),
+                _ => RawScalar::Null,
+            },
+            RC::Float(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::Float(*x),
+                _ => RawScalar::Null,
+            },
+            RC::Text(v) => match v.get(i) {
+                Some(Some(s)) => RawScalar::Text(s.as_str()),
+                _ => RawScalar::Null,
+            },
+            RC::Symbol { .. } => match col.as_text_at(i) {
+                Some(Some(s)) => RawScalar::Text(s),
+                _ => RawScalar::Null,
+            },
+            RC::Timestamp(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::Timestamp(*x),
+                _ => RawScalar::Null,
+            },
+            // DATE is stored as midnight ns; the raw executor layer is
+            // type-erased and retags it, matching `Value::Date` handling.
+            RC::Date(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::Timestamp(*x),
+                _ => RawScalar::Null,
+            },
+            // TIME/TIMESTAMPTZ travel as their storage ns, like `Value`.
+            RC::Time(v) | RC::TimestampTz(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::Timestamp(*x),
+                _ => RawScalar::Null,
+            },
+            // INTERVAL has no storage column; render PG text so a
+            // typed target column fails with a type error, not a zero.
+            RC::Interval(v) => match v.get(i) {
+                Some(Some(iv)) => RawScalar::OwnedText(crate::sql::tz::format_interval_pg(*iv)),
+                _ => RawScalar::Null,
+            },
+            RC::Numeric(v) => match v.get(i) {
+                Some(Some(d)) => RawScalar::Numeric(d.clone()),
+                _ => RawScalar::Null,
+            },
+            RC::Uuid(v) => match v.get(i) {
+                Some(Some(u)) => RawScalar::Uuid(*u),
+                _ => RawScalar::Null,
+            },
+        }
+    }
+
     fn kind(&self) -> &'static str {
         match self {
             RawScalar::Null => "null",
@@ -11468,11 +11542,20 @@ pub(crate) fn build_insert_partitions(
             };
             let rs = execute_query(engine, select, dict, now_ns, &mut inner_stats)?;
             stats.check_cancel()?;
-            for (ri, row) in rs.rows().iter().enumerate() {
+            // Push straight from the columnar result set: `rs.rows()`
+            // would build one `Vec<Value>` and clone every text/symbol
+            // cell per row (50M allocations for a 10M-row INSERT..SELECT).
+            // One reusable scratch vector borrows each cell instead.
+            let nrows = rs.row_count();
+            let mut scalars: Vec<RawScalar<'_>> = Vec::with_capacity(rs.columns.len());
+            for ri in 0..nrows {
                 if ri & (CHUNK_ROWS - 1) == 0 {
                     stats.check_cancel()?;
                 }
-                let scalars: Vec<RawScalar<'_>> = row.iter().map(RawScalar::from_value).collect();
+                scalars.clear();
+                for col in &rs.columns {
+                    scalars.push(RawScalar::from_result_column(col, ri));
+                }
                 builder.push_row(&scalars)?;
             }
         }
@@ -24757,13 +24840,15 @@ fn rewrite_sym_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> O
     let table = plan.table.as_ref()?;
     let handle = engine.lookup_table(table).ok()?;
     let ts_idx = handle.designated_ts_index()?;
-    // A TIMESTAMPTZ designated column must keep the generic GROUP BY
-    // path: the SAMPLE BY rewrite produces a zoneless `timestamp`
-    // bucket column (OID 1114, wall-time labels), but PostgreSQL
-    // wants timestamptz buckets (OID 1184) labelled in the session
-    // zone. Correctness first; per-zone date_trunc kernels keep the
-    // generic path fast.
-    if handle.schema()[ts_idx].is_timestamptz() {
+    // The fixed-width bucket kernels are UTC-aligned and emit plain
+    // timestamps. A TIMESTAMPTZ column must be truncated in the session
+    // zone and keep its type (incl. DST crossings), so leave those
+    // queries on the generic path.
+    if !handle
+        .schema()
+        .get(ts_idx)
+        .is_some_and(|c| c.is_timestamp_column() && !c.is_timestamptz())
+    {
         return None;
     }
     let sym_pos = plan.group_by.iter().position(|e| {
@@ -24817,6 +24902,97 @@ fn rewrite_sym_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> O
     Some(out)
 }
 
+/// Rewrite `GROUP BY <time bucket>` (a single bucket key, no other group
+/// keys) into an equivalent keyless `SAMPLE BY` plan so the streaming
+/// bucket kernel handles plain hour/minute bucket aggregates. This is the
+/// no-symbol companion to [`rewrite_sym_time_bucket_group`]: Q5-Q8/Q14 in
+/// the performance suite use `GROUP BY date_trunc('hour'/'minute', ts)`
+/// with no symbol key and previously took the materialised GROUP BY path.
+///
+/// The bucket expression in the projection/ORDER BY becomes a bare
+/// reference to the designated timestamp, which `sample_synthetic_parts`
+/// then replaces with the synthetic bucket column. Anything this cannot
+/// prove equivalent (other keys, HAVING, DISTINCT, LIMIT/OFFSET, fill,
+/// non-epoch-aligned buckets) returns `None` and keeps the generic path.
+fn rewrite_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> Option<SelectPlan> {
+    #[cfg(feature = "fault-inject")]
+    if !bars_fastpath_enabled() {
+        return None;
+    }
+    if plan.sample_by.is_some()
+        || plan.latest_on.is_some()
+        || plan.source.is_some()
+        || !plan.windows.is_empty()
+        || plan.group_by.len() != 1
+        || plan.having.is_some()
+        || plan.distinct
+        || plan.limit.is_some()
+        || plan.offset != 0
+        || plan.table.is_none()
+    {
+        return None;
+    }
+    // Only exact integer aggregates take this path. The generic typed
+    // GROUP BY kernel accumulates float AVG in 64Ki-row partial sums,
+    // while a direct bucket scan sums all rows into one f64; those differ
+    // by tens of ULP. First/Last/Min/Max likewise prefer the generic
+    // typed OHLC path. Leave every such shape untouched.
+    if plan
+        .aggregates
+        .iter()
+        .any(|d| !matches!(d.func, AggFunc::Count | AggFunc::Sum))
+    {
+        return None;
+    }
+    let table = plan.table.as_ref()?;
+    let handle = engine.lookup_table(table).ok()?;
+    let ts_idx = handle.designated_ts_index()?;
+    // Same zoned-truncation guard as the symbol-keyed rewrite: only a
+    // plain TIMESTAMP column may take the UTC-aligned bucket kernels.
+    if !handle
+        .schema()
+        .get(ts_idx)
+        .is_some_and(|c| c.is_timestamp_column() && !c.is_timestamptz())
+    {
+        return None;
+    }
+    let bucket_expr = &plan.group_by[0];
+    let interval = sym_bucket_interval(bucket_expr, ts_idx)?;
+    if interval <= 0 || crate::sql::value::NS_PER_DAY % interval != 0 {
+        return None;
+    }
+    let mut out = plan.clone();
+    let ts_ref = Expr::Column {
+        idx: ts_idx,
+        name: plan
+            .columns
+            .get(ts_idx)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "ts".to_string()),
+        ty: SqlType::Timestamp,
+    };
+    let replace_bucket = |e: &Expr| -> Expr {
+        rewrite_expr_nodes(e, &|node| (node == bucket_expr).then(|| ts_ref.clone()))
+    };
+    for item in &mut out.projection {
+        item.expr = replace_bucket(&item.expr);
+    }
+    for item in &mut out.order_by {
+        item.expr = replace_bucket(&item.expr);
+    }
+    out.group_by = Vec::new();
+    out.sample_by = Some(SamplePlan {
+        interval_ns: interval,
+        fill: FillSpec::None,
+        align_first: false,
+        ts_idx,
+        key_cols: Vec::new(),
+        zone: None,
+    });
+    out.is_aggregate = true;
+    Some(out)
+}
+
 /// Execute a planned query (single `SELECT` or `UNION [ALL]`). Scalar
 /// and `IN`/`EXISTS` subqueries (already verified uncorrelated by the
 /// planner) are executed once here and rewritten to literals before
@@ -24848,6 +25024,11 @@ pub fn execute_query(
             let rewritten = rewrite_select_plan(engine, sel, dict, now_ns, stats)?;
             if rewritten.sample_by.is_none() {
                 if let Some(bucketed) = rewrite_sym_time_bucket_group(engine, &rewritten) {
+                    #[cfg(feature = "fault-inject")]
+                    note_bars_fastpath_hit();
+                    return execute_sample_by(engine, &bucketed, dict, now_ns, stats);
+                }
+                if let Some(bucketed) = rewrite_time_bucket_group(engine, &rewritten) {
                     #[cfg(feature = "fault-inject")]
                     note_bars_fastpath_hit();
                     return execute_sample_by(engine, &bucketed, dict, now_ns, stats);
@@ -31621,6 +31802,240 @@ fn sample_by_materialized_rows(
     Ok((rs.rows(), group_by, out_plan))
 }
 
+/// Keyless bucket kernel for clustered (symbol-partitioned) tables.
+///
+/// `try_sample_by_parted` needs a single symbol key and
+/// `try_sample_by_streaming` needs globally ts-sorted partitions, so a
+/// plain `GROUP BY date_trunc('hour', ts)` over symbol-clustered data
+/// would otherwise materialise the entire relation. This kernel scans the
+/// sealed partitions directly in storage order and accumulates into a
+/// small `BTreeMap` keyed by bucket index. Rows are visited in exactly the
+/// same order as the generic GROUP BY executor (partition order, then
+/// storage row order), using the same `AggState`/`update_agg` accumulators,
+/// so results -- including FIRST/LAST and compensated float sums -- are
+/// bit-identical to the generic path. Anything it cannot prove equivalent
+/// returns `None` and leaves the generic path untouched.
+fn try_sample_by_parted_nokey(
+    engine: &crate::Engine,
+    plan: &SelectPlan,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Option<Result<ResultSet>> {
+    #[cfg(feature = "fault-inject")]
+    if !bars_fastpath_enabled() {
+        return None;
+    }
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    let sample = plan.sample_by.as_ref()?;
+    if !sample.key_cols.is_empty()
+        || sample.align_first
+        || plan.source.is_some()
+        || !plan.windows.is_empty()
+        || !matches!(sample.fill, FillSpec::None)
+        || plan.aggregates.is_empty()
+    {
+        return None;
+    }
+    if sample.interval_ns <= 0 || crate::sql::value::NS_PER_DAY % sample.interval_ns != 0 {
+        return None;
+    }
+    // Plain column (or count(*)) aggregates over built-in types only.
+    if plan.aggregates.iter().any(|d| {
+        d.distinct
+            || !matches!(
+                d.func,
+                AggFunc::Count
+                    | AggFunc::Sum
+                    | AggFunc::Avg
+                    | AggFunc::Min
+                    | AggFunc::Max
+                    | AggFunc::First
+                    | AggFunc::Last
+            )
+            || !matches!(&d.arg, None | Some(Expr::Column { .. }))
+    }) {
+        return None;
+    }
+    let table = plan.table.as_ref()?;
+    let handle = match engine.lookup_table(table) {
+        Ok(h) => h,
+        Err(e) => return Some(Err(e)),
+    };
+    // In-memory tables and staged overlay rows have no sealed snapshot
+    // this kernel can trust; the generic path handles both.
+    if handle.is_in_memory() || engine.explicit_tx_has_staged_current(handle.name()) {
+        return None;
+    }
+    if handle.designated_ts_index() != Some(sample.ts_idx) {
+        return None;
+    }
+    let schema = handle.schema().to_vec();
+    // Defense in depth: a direct UTC bucket scan is only equivalent for
+    // plain TIMESTAMP. TIMESTAMPTZ needs zone-aware truncation and the
+    // timestamptz result type, which this kernel cannot produce.
+    if !schema
+        .get(sample.ts_idx)
+        .is_some_and(|c| c.is_timestamp_column() && !c.is_timestamptz())
+    {
+        return None;
+    }
+    let saved_stats = stats.clone();
+    let all_dates = match handle.list_dates() {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    let pruning = prune_partitions(plan, Some(sample.ts_idx), dict_ref, now_ns);
+    // An unresolved symbol in WHERE makes the correct result empty; that
+    // case is decided by the generic path, not by a direct column scan.
+    if pruning.unknown_symbol {
+        *stats = saved_stats;
+        return None;
+    }
+    let scanned_dates: Vec<Date> = all_dates
+        .iter()
+        .copied()
+        .filter(|date| date_in_pruning(*date, &pruning))
+        .collect();
+    let mut sources: Vec<PartitionSource<'_>> = Vec::new();
+    // Keep the partitions alive for the whole scan: `PartitionSource`
+    // borrows them, while `disk_snapshots_grouped` yields owned handles.
+    let mut snapshots: Vec<Arc<crate::Partition>> = Vec::new();
+    let mut snap_rows: Vec<usize> = Vec::new();
+    for snap in handle.disk_snapshots_grouped(&scanned_dates) {
+        let snap = match snap {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        // Tombstones are applied by the generic path's mask, which this
+        // direct column scan does not consult.
+        if snap
+            .partition
+            .deleted_state()
+            .is_some_and(|d| d.any_deleted_in(0..snap.row_count))
+        {
+            *stats = saved_stats;
+            return None;
+        }
+        snap_rows.push(snap.row_count);
+        snapshots.push(Arc::clone(&snap.partition));
+    }
+    for (part, &rc) in snapshots.iter().zip(snap_rows.iter()) {
+        sources.push(PartitionSource::Disk {
+            partition: part.as_ref(),
+            row_count: rc,
+            deleted: part.deleted_state().cloned(),
+        });
+    }
+    if sources.is_empty() {
+        *stats = saved_stats;
+        return None;
+    }
+
+    let run = || -> Result<Vec<Vec<Value>>> {
+        let mut grouped: std::collections::BTreeMap<i64, Vec<AggState>> =
+            std::collections::BTreeMap::new();
+        let defs = &plan.aggregates;
+        for source in &sources {
+            let ts_all: &[i64] = match source.column_slice(&schema, sample.ts_idx) {
+                Ok(ColumnSlice::Timestamp(v)) => v,
+                _ => return Err(internal_err("keyless sample: designated ts unavailable")),
+            };
+            let mut start = 0usize;
+            while start < source.row_count() {
+                stats.check_cancel()?;
+                let end = (start + CHUNK_ROWS).min(source.row_count());
+                let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
+                let mask = where_mask(plan.where_expr.as_ref(), &chunk)?;
+                let mut arg_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(defs.len());
+                for def in defs.iter() {
+                    match &def.arg {
+                        Some(a) => arg_vecs.push(Some(eval_expr(a, &chunk)?)),
+                        None => arg_vecs.push(None),
+                    }
+                }
+                for i in 0..chunk.len {
+                    if !mask.get(i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let ts = ts_all.get(start + i).copied().unwrap_or(i64::MIN);
+                    let bucket = if ts == i64::MIN {
+                        i64::MIN
+                    } else {
+                        bucket_start_ns(ts, sample.interval_ns, 0)
+                    };
+                    let states = grouped
+                        .entry(bucket)
+                        .or_insert_with(|| defs.iter().map(fresh_agg_state).collect());
+                    for (j, def) in defs.iter().enumerate() {
+                        let mut owned: [Option<Value>; 2] = [None, None];
+                        if let Some(v) = arg_vecs.get(j) {
+                            if let Some(vector) = v.as_ref() {
+                                owned[0] = Some(vector.get_value(i, dict_ref));
+                            }
+                        }
+                        let args = [owned[0].as_ref(), owned[1].as_ref()];
+                        if let Some(state) = states.get_mut(j) {
+                            update_agg(state, def, &args, &[], dict_ref)?;
+                        }
+                    }
+                }
+                start = end;
+            }
+        }
+        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(grouped.len());
+        for (bucket, states) in grouped {
+            let mut row: Vec<Value> = Vec::with_capacity(1 + states.len());
+            row.push(if bucket == i64::MIN {
+                Value::Null
+            } else {
+                Value::Timestamp(bucket)
+            });
+            for (state, def) in states.iter().zip(defs.iter()) {
+                row.push(finalize_agg(state, def, dict_ref)?);
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    };
+
+    let rows_out = match run() {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    stats.partitions_total += all_dates.len();
+    stats.partitions_scanned += sources.len();
+    if handle.is_in_memory() {
+        stats.columns_opened = plan
+            .referenced_columns
+            .iter()
+            .filter_map(|&idx| plan.schema.get(idx))
+            .map(|c| c.name.clone())
+            .collect();
+    } else {
+        let mut opened: Vec<String> = Vec::new();
+        for source in &sources {
+            for name in source.opened_columns() {
+                if !opened.contains(&name) {
+                    opened.push(name);
+                }
+            }
+        }
+        stats.columns_opened = opened;
+    }
+    let (_, _, group_by, out_plan) = sample_synthetic_parts(plan, sample, plan.columns.len());
+    Some(finish_sample_by(
+        plan,
+        sample,
+        &group_by,
+        &out_plan,
+        rows_out,
+        dict_ref,
+        now_ns,
+        stats.cancel_token(),
+    ))
+}
+
 fn execute_sample_by(
     engine: &crate::Engine,
     plan: &SelectPlan,
@@ -31638,6 +32053,12 @@ fn execute_sample_by(
     // are not fixed-width epoch buckets).
     if sample.zone.is_none() {
         if let Some(result) = try_sample_by_parted(engine, plan, dict, now_ns, stats) {
+            #[cfg(feature = "fault-inject")]
+            note_bars_fastpath_hit();
+            return result;
+        }
+        // Keyless buckets over clustered (symbol-partitioned) partitions.
+        if let Some(result) = try_sample_by_parted_nokey(engine, plan, dict, now_ns, stats) {
             #[cfg(feature = "fault-inject")]
             note_bars_fastpath_hit();
             return result;
