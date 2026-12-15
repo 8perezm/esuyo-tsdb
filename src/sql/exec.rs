@@ -15468,6 +15468,12 @@ enum AggKind {
         /// `true` = stddev (sqrt), `false` = variance.
         sqrt: bool,
     },
+    /// Collected deduplicated non-NULL values for `DISTINCT`
+    /// `Sum`/`Avg`/stddev/variance (generic path only). Per-chunk
+    /// partial sums cannot be merged across chunks — the same value
+    /// appearing in two chunks would be summed twice — so the fold
+    /// into the plain accumulator is deferred to finalize.
+    DistinctValues(Vec<Value>),
     /// Collected non-NULL values for `median` (generic path only).
     Median(Vec<Value>),
     /// Collected values (NULLs included) for `array_agg` (generic path).
@@ -15536,8 +15542,10 @@ struct AggState {
     seen: Option<HashSet<KeyVal>>,
 }
 
-fn fresh_agg_state(def: &AggregateDef) -> AggState {
-    let kind = match def.func {
+/// Accumulator kind for a non-distinct aggregate; also the fold
+/// target for [`AggKind::DistinctValues`] at finalize.
+fn plain_accum_kind(def: &AggregateDef) -> AggKind {
+    match def.func {
         AggFunc::Count => AggKind::Count(0),
         AggFunc::Sum => {
             // sum(real) accumulates in f64 and rounds to f32 at
@@ -15591,6 +15599,30 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
         | AggFunc::CovarPop
         | AggFunc::Corr => AggKind::Financial(FinAggState::new(def)),
         AggFunc::Ext(ext) => AggKind::Ext(ExtAggState::new(ext, def)),
+    }
+}
+
+fn fresh_agg_state(def: &AggregateDef) -> AggState {
+    // DISTINCT sum/avg/stddev/variance collect their deduplicated
+    // values instead of accumulating: per-chunk partial sums cannot
+    // be merged across chunks (a value present in two chunks would
+    // be summed twice), so `merge_agg` union-dedups the collections
+    // and `finalize_agg` folds them through the plain accumulator.
+    // (`COUNT(DISTINCT)` merges via the seen-set size and min/max
+    // are idempotent across chunks, so they keep their plain kinds.)
+    let kind = if def.distinct
+        && matches!(
+            def.func,
+            AggFunc::Sum
+                | AggFunc::Avg
+                | AggFunc::StddevSamp
+                | AggFunc::StddevPop
+                | AggFunc::VarSamp
+                | AggFunc::VarPop
+        ) {
+        AggKind::DistinctValues(Vec::new())
+    } else {
+        plain_accum_kind(def)
     };
     AggState {
         kind,
@@ -15768,6 +15800,11 @@ fn update_agg(
                 (AggKind::Median(values), AggFunc::Median) => {
                     values.push(value.clone());
                 }
+                (AggKind::DistinctValues(values), _) => {
+                    // Already deduplicated by the seen-set check
+                    // above; the fold happens at finalize.
+                    values.push(value.clone());
+                }
                 _ => {
                     return Err(Error::TypeError(
                         "aggregate state kind mismatch (internal)".into(),
@@ -15808,6 +15845,21 @@ fn float_value_to_i128(f: f64) -> Result<i128> {
 }
 
 fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()> {
+    // Collecting distinct aggregates (`DistinctValues`, and the
+    // `array_agg`/`string_agg` lists under DISTINCT) must drop src
+    // values already present in dst, so snapshot dst's seen set
+    // before the union below.
+    let dst_seen_before: Option<HashSet<KeyVal>> = if dst.seen.is_some()
+        && matches!(
+            (&dst.kind, &src.kind),
+            (AggKind::DistinctValues(_), AggKind::DistinctValues(_))
+                | (AggKind::List(_), AggKind::List(_))
+                | (AggKind::StrList(_, _), AggKind::StrList(_, _))
+        ) {
+        dst.seen.clone()
+    } else {
+        None
+    };
     if let (Some(dst_seen), Some(src_seen)) = (&mut dst.seen, &src.seen) {
         dst_seen.extend(src_seen.iter().cloned());
     }
@@ -15891,10 +15943,28 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
         (AggKind::Median(dst), AggKind::Median(mut src)) => {
             dst.append(&mut src);
         }
+        (AggKind::DistinctValues(dst_vals), AggKind::DistinctValues(src_vals)) => {
+            match &dst_seen_before {
+                Some(before) => {
+                    for v in src_vals {
+                        if !before.contains(&KeyVal::of(&v)) {
+                            dst_vals.push(v);
+                        }
+                    }
+                }
+                None => dst_vals.extend(src_vals),
+            }
+        }
         (AggKind::List(dst), AggKind::List(mut src)) => {
+            if let Some(before) = &dst_seen_before {
+                src.retain(|(v, _)| !before.contains(&KeyVal::of(v)));
+            }
             dst.append(&mut src);
         }
         (AggKind::StrList(dst, _), AggKind::StrList(mut src, _)) => {
+            if let Some(before) = &dst_seen_before {
+                src.retain(|(v, _)| !before.contains(&KeyVal::of(v)));
+            }
             dst.append(&mut src);
         }
         (AggKind::Financial(dst), AggKind::Financial(src)) => {
@@ -16034,6 +16104,20 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
                 let var = (*m2 / denom as f64).max(0.0);
                 float_value(if *sqrt { var.sqrt() } else { var })
             }
+        }
+        AggKind::DistinctValues(values) => {
+            // Fold the deduplicated values through the plain
+            // accumulator (`seen: None`: already deduplicated) so the
+            // result — typed sum domain, avg division scale, Welford
+            // state — matches the non-distinct aggregate exactly.
+            let mut tmp = AggState {
+                kind: plain_accum_kind(def),
+                seen: None,
+            };
+            for v in values {
+                update_agg(&mut tmp, def, &[Some(v)], &[], dict)?;
+            }
+            finalize_agg(&tmp, def, dict)?
         }
         AggKind::Median(values) => median_value(values, dict)?,
         AggKind::Financial(st) => st.finalize(dict)?,
@@ -26536,6 +26620,19 @@ fn rewrite_expr_nodes(expr: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
             plan: plan.clone(),
             negated: *negated,
         },
+        Expr::AnyAllSubquery {
+            expr,
+            op,
+            all,
+            plan,
+            elem_ty,
+        } => Expr::AnyAllSubquery {
+            expr: Box::new(rec(expr)),
+            op: *op,
+            all: *all,
+            plan: plan.clone(),
+            elem_ty: *elem_ty,
+        },
         Expr::StrictNull { args, body, ty } => Expr::StrictNull {
             args: args.iter().map(rec).collect(),
             body: Box::new(rec(body)),
@@ -34194,7 +34291,17 @@ fn try_latest_on_fast(
 /// kind does not already match the planned type.
 fn literal_for_type(value: Value, ty: SqlType) -> Expr {
     if value.is_null() {
-        return Expr::Literal(Value::Null);
+        // Preserve the planned type: a bare NULL literal types as
+        // `unknown` (varchar on the wire), but `(SELECT int_col ...)`
+        // must report int4 even when the value is NULL.
+        return if ty == SqlType::Null {
+            Expr::Literal(Value::Null)
+        } else {
+            Expr::Cast {
+                expr: Box::new(Expr::Literal(Value::Null)),
+                target: ty,
+            }
+        };
     }
     let fits = matches!(
         (ty, &value),
@@ -34306,6 +34413,54 @@ fn rewrite_expr(
                 expr: Box::new(rewritten),
                 list,
                 negated: *negated,
+            }
+        }
+        Expr::AnyAllSubquery {
+            expr: inner,
+            op,
+            all,
+            plan,
+            elem_ty,
+        } => {
+            // Materialise the subquery once and fold comparisons:
+            // ANY -> OR chain, ALL -> AND chain. The executor's
+            // AND/OR three-valued logic gives PostgreSQL ANY/ALL
+            // NULL semantics; empty sets fold to the identity
+            // (ANY -> FALSE, ALL -> TRUE).
+            let rewritten = rewrite_expr(engine, inner, dict, now_ns, stats)?;
+            let rs = execute_query(engine, plan, dict, now_ns, stats)?;
+            let values: Vec<Value> = rs
+                .rows()
+                .into_iter()
+                .map(|r| r.into_iter().next().unwrap_or(Value::Null))
+                .collect();
+            if values.is_empty() {
+                Expr::Literal(Value::Bool(*all))
+            } else {
+                let joiner = if *all { BinaryOp::And } else { BinaryOp::Or };
+                let mut iter = values.into_iter();
+                let first = iter.next().expect("non-empty");
+                let mut acc = Expr::Binary {
+                    op: *op,
+                    left: Box::new(rewritten.clone()),
+                    right: Box::new(literal_for_type(first, *elem_ty)),
+                    ty: SqlType::Bool,
+                };
+                for v in iter {
+                    let cmp = Expr::Binary {
+                        op: *op,
+                        left: Box::new(rewritten.clone()),
+                        right: Box::new(literal_for_type(v, *elem_ty)),
+                        ty: SqlType::Bool,
+                    };
+                    acc = Expr::Binary {
+                        op: joiner,
+                        left: Box::new(acc),
+                        right: Box::new(cmp),
+                        ty: SqlType::Bool,
+                    };
+                }
+                acc
             }
         }
         Expr::Exists { plan, negated } => {
@@ -39041,6 +39196,7 @@ fn collect_bare_left_columns(plan: &SelectPlan, lwidth: usize) -> Result<Vec<Exp
             }
             Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
             Expr::InSubquery { expr, .. } => stack.push(expr),
+            Expr::AnyAllSubquery { expr, .. } => stack.push(expr),
             Expr::StrictNull { args, body, .. } => {
                 for a in args {
                     stack.push(a);
@@ -45367,13 +45523,13 @@ mod tests {
             ),
             vec![
                 vec![
-                    tomb_some("2026-12-11 00:00:00.000000"),
+                    tomb_some("2026-12-11 00:00:00"),
                     tomb_some("AAA"),
                     tomb_some("2"),
                     tomb_some("30"),
                 ],
                 vec![
-                    tomb_some("2026-12-11 00:00:00.000000"),
+                    tomb_some("2026-12-11 00:00:00"),
                     tomb_some("BBB"),
                     tomb_some("2"),
                     tomb_some("90"),
@@ -45965,7 +46121,7 @@ mod tests {
         );
 
         // SAMPLE BY 1h bucket sums.
-        let bucket_of = |ts: &str| format!("{}:00:00.000000", &ts[..13]);
+        let bucket_of = |ts: &str| format!("{}:00:00", &ts[..13]);
         let mut sampled: std::collections::BTreeMap<(String, String), (usize, i64)> =
             std::collections::BTreeMap::new();
         for r in &live {

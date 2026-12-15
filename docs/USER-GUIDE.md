@@ -3283,6 +3283,13 @@ one place.
 | 7 | `TINYINT`/`MEDIUMINT`/`HUGEINT` accepted as `bigint`; `UNSIGNED` stripped | Imported DDL keeps working; PG rejects these spellings |
 | 8 | `bigint`-vs-`double` comparison follows the engine's exact total order | Can differ from PG's lossy convert-to-float8 above 2^53 |
 | 9 | Variable-tier NULL is a zero-length offset span, not a `u64::MAX` / kind-0 sentinel | Unambiguous because no value encodes to zero bytes; torn/corrupt offsets are hard errors |
+| 10 | `WITH RECURSIVE` is not implemented (`0A000`); plain `WITH` is supported | Recursive CTEs must be rewritten iteratively by the application |
+| 11 | Row order where PostgreSQL leaves it unspecified may differ | `string_agg`/`array_agg` without `ORDER BY`, `GROUP BY` output order, `GROUPING SETS`/`ROLLUP` row order and ties under `ORDER BY` follow storage order here; add an explicit `ORDER BY` for portable output |
+| 12 | `stddev`/`variance` families return `double precision` for integer and numeric inputs alike | PG returns exact `numeric` for integer/numeric arguments (see also #5) |
+| 13 | Table columns declared `TEXT` report the `varchar` OID (1043) on the wire | `TEXT`/`VARCHAR`/`SYMBOL` share one dictionary-encoded storage type; plain text *expressions* (literals, `lower`, `concat`, `to_char`, …) correctly report `text` (25) |
+| 14 | `upper`/`lower` apply Unicode case mapping regardless of database locale | Under a C-locale PostgreSQL, non-ASCII letters stay unchanged (`'café'` → `'CAFé'`); here they fold (`'CAFÉ'`) |
+| 15 | `date ± interval` is a `timestamp` bounded by the nanosecond timestamp range (1678–2262) | Intervals pushing a date outside that range error instead of producing a wider-range timestamp |
+| 16 | Textual `'NaN'`/`'Infinity'` float input: `Infinity` is preserved, `NaN` becomes NULL on storage | Same kdb+ NULL-sentinel semantics as #2; cast results computed in-flight still render as `NaN` |
 
 The fixed-tier scan path (§9.3) compares and sums same-scale
 `NUMERIC(p,s)` coefficients directly (`examples/n8_bench.rs` measures this

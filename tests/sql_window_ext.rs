@@ -855,43 +855,38 @@ fn sealed_cross_partition_disk() {
         vec![
             row(&[
                 Some("A"),
-                Some("2026-12-11 09:30:00.000000"),
+                Some("2026-12-11 09:30:00"),
                 Some("1"),
                 Some("10")
             ]),
             row(&[
                 Some("A"),
-                Some("2026-12-11 09:31:00.000000"),
+                Some("2026-12-11 09:31:00"),
                 Some("2"),
                 Some("60")
             ]),
             row(&[
                 Some("A"),
-                Some("2026-12-11 09:31:00.000000"),
+                Some("2026-12-11 09:31:00"),
                 Some("3"),
                 Some("60")
             ]),
+            row(&[Some("A"), Some("2026-12-11 09:33:00"), Some("4"), None]),
             row(&[
                 Some("A"),
-                Some("2026-12-11 09:33:00.000000"),
-                Some("4"),
-                None
-            ]),
-            row(&[
-                Some("A"),
-                Some("2026-12-11 09:35:00.000000"),
+                Some("2026-12-11 09:35:00"),
                 Some("5"),
                 Some("50")
             ]),
             row(&[
                 Some("B"),
-                Some("2026-12-11 09:30:00.000000"),
+                Some("2026-12-11 09:30:00"),
                 Some("10"),
                 Some("100")
             ]),
             row(&[
                 Some("B"),
-                Some("2026-12-11 09:32:00.000000"),
+                Some("2026-12-11 09:32:00"),
                 Some("20"),
                 Some("90")
             ]),
@@ -916,7 +911,7 @@ fn sealed_cross_partition_disk() {
         vec![
             row(&[
                 Some("A"),
-                Some("2026-12-11 09:30:00.000000"),
+                Some("2026-12-11 09:30:00"),
                 Some("1"),
                 Some("10"),
                 Some("30"),
@@ -924,7 +919,7 @@ fn sealed_cross_partition_disk() {
             ]),
             row(&[
                 Some("A"),
-                Some("2026-12-11 09:31:00.000000"),
+                Some("2026-12-11 09:31:00"),
                 Some("2"),
                 Some("60"),
                 Some("30"),
@@ -932,7 +927,7 @@ fn sealed_cross_partition_disk() {
             ]),
             row(&[
                 Some("A"),
-                Some("2026-12-11 09:31:00.000000"),
+                Some("2026-12-11 09:31:00"),
                 Some("3"),
                 Some("60"),
                 Some("30"),
@@ -940,7 +935,7 @@ fn sealed_cross_partition_disk() {
             ]),
             row(&[
                 Some("A"),
-                Some("2026-12-11 09:33:00.000000"),
+                Some("2026-12-11 09:33:00"),
                 Some("4"),
                 None,
                 Some("30"),
@@ -948,7 +943,7 @@ fn sealed_cross_partition_disk() {
             ]),
             row(&[
                 Some("A"),
-                Some("2026-12-11 09:35:00.000000"),
+                Some("2026-12-11 09:35:00"),
                 Some("5"),
                 Some("50"),
                 Some("30"),
@@ -956,7 +951,7 @@ fn sealed_cross_partition_disk() {
             ]),
             row(&[
                 Some("A"),
-                Some("2026-12-12 09:30:00.000000"),
+                Some("2026-12-12 09:30:00"),
                 Some("6"),
                 Some("60"),
                 Some("30"),
@@ -964,7 +959,7 @@ fn sealed_cross_partition_disk() {
             ]),
             row(&[
                 Some("B"),
-                Some("2026-12-11 09:30:00.000000"),
+                Some("2026-12-11 09:30:00"),
                 Some("10"),
                 Some("100"),
                 Some("95"),
@@ -972,7 +967,7 @@ fn sealed_cross_partition_disk() {
             ]),
             row(&[
                 Some("B"),
-                Some("2026-12-11 09:32:00.000000"),
+                Some("2026-12-11 09:32:00"),
                 Some("20"),
                 Some("90"),
                 Some("95"),
@@ -1120,7 +1115,7 @@ fn median_far_apart_timestamps_no_overflow() {
         // rounded 1975-01-01 00:00:00).
         assert_eq!(
             text_rows(engine, "SELECT MEDIAN(ts) FROM far"),
-            vec![row(&[Some("1975-01-01 12:00:00.000000")])]
+            vec![row(&[Some("1975-01-01 12:00:00")])]
         );
         // DATE columns keep their DATE type (date fix), so the median of
         // two far-apart days is a DATE; the important point is that the
@@ -1138,8 +1133,8 @@ fn median_far_apart_timestamps_no_overflow() {
                  FROM far ORDER BY ts"
             ),
             vec![
-                row(&[Some("1700-01-01 00:00:00.000000")]),
-                row(&[Some("1975-01-01 12:00:00.000000")]),
+                row(&[Some("1700-01-01 00:00:00")]),
+                row(&[Some("1975-01-01 12:00:00")]),
             ]
         );
 

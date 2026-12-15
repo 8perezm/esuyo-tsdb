@@ -67,7 +67,7 @@ fn extract_all_parts_match_hand_computed_values() {
                 Some("10"),
                 Some("0"),
                 Some("0"),
-                Some("0")
+                Some("0.000000")
             ]),
             row(&[
                 Some("2"),
@@ -76,7 +76,7 @@ fn extract_all_parts_match_hand_computed_values() {
                 Some("10"),
                 Some("0"),
                 Some("59"),
-                Some("59")
+                Some("59.000000")
             ]),
             row(&[
                 Some("3"),
@@ -85,7 +85,7 @@ fn extract_all_parts_match_hand_computed_values() {
                 Some("10"),
                 Some("1"),
                 Some("0"),
-                Some("0")
+                Some("0.000000")
             ]),
             row(&[
                 Some("4"),
@@ -94,7 +94,7 @@ fn extract_all_parts_match_hand_computed_values() {
                 Some("10"),
                 Some("23"),
                 Some("30"),
-                Some("15")
+                Some("15.000000")
             ]),
             row(&[
                 Some("5"),
@@ -103,7 +103,7 @@ fn extract_all_parts_match_hand_computed_values() {
                 Some("31"),
                 Some("12"),
                 Some("45"),
-                Some("30")
+                Some("30.000000")
             ]),
             row(&[Some("6"), None, None, None, None, None, None]),
         ]

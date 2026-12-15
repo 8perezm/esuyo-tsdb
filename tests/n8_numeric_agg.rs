@@ -524,7 +524,7 @@ fn numeric_sample_by_aggs() {
         got,
         vec![
             vec![
-                some("2026-12-11 10:00:00.000000"),
+                some("2026-12-11 10:00:00"),
                 some("A"),
                 some("4.00"),
                 some(&avg_a10),
@@ -533,7 +533,7 @@ fn numeric_sample_by_aggs() {
                 some("2")
             ],
             vec![
-                some("2026-12-11 10:00:00.000000"),
+                some("2026-12-11 10:00:00"),
                 some("B"),
                 some("10.00"),
                 some(&avg_b10),
@@ -542,7 +542,7 @@ fn numeric_sample_by_aggs() {
                 some("1")
             ],
             vec![
-                some("2026-12-11 11:00:00.000000"),
+                some("2026-12-11 11:00:00"),
                 some("A"),
                 some("4.00"),
                 some(&avg_a11),
@@ -551,7 +551,7 @@ fn numeric_sample_by_aggs() {
                 some("1")
             ],
             vec![
-                some("2026-12-11 11:00:00.000000"),
+                some("2026-12-11 11:00:00"),
                 some("B"),
                 some("-1.00"),
                 some(&avg_b11),
