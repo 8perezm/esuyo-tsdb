@@ -872,3 +872,69 @@ async fn attack_07_component_swapped_to_symlink_during_load() {
     }
     r.server.shutdown().await;
 }
+
+/// N3: server-side file COPY honours the session zone — offset-less
+/// TIMESTAMPTZ text on COPY FROM reads in the session zone, and COPY
+/// TO renders timestamptz values in the session zone.
+#[tokio::test]
+async fn file_copy_timestamptz_uses_session_zone() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    let src = copy.path().join("tz.csv");
+    write(&src, b"ts,sym,px\n2024-01-15 12:00:00,A,1\n");
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let client = connect(r.addr).await;
+
+    query(
+        &client,
+        "CREATE TABLE tzf (ts TIMESTAMPTZ, sym SYMBOL, px DOUBLE)",
+    )
+    .await
+    .expect("create tzf");
+    query(&client, "SET TIME ZONE 'America/New_York'")
+        .await
+        .expect("set zone");
+    let got = tag(
+        &client,
+        &format!(
+            "COPY tzf FROM {} WITH (FORMAT csv, HEADER MATCH)",
+            lit(&src)
+        ),
+    )
+    .await
+    .expect("file copy from");
+    assert_eq!(got, "COPY 1");
+
+    // Stored instant is 12:00 EST = 17:00Z.
+    query(&client, "SET TIME ZONE 'UTC'").await.expect("utc");
+    let rows = query(&client, "SELECT ts::text FROM tzf")
+        .await
+        .expect("select ts");
+    assert_eq!(
+        rows,
+        vec![vec![Some("2024-01-15 17:00:00.000000+00".to_string())]],
+        "file COPY FROM must decode offset-less timestamptz in the session zone"
+    );
+
+    // COPY TO file renders in the session zone (New York here).
+    query(&client, "SET TIME ZONE 'America/New_York'")
+        .await
+        .expect("set zone");
+    let dst = copy.path().join("tz-out.csv");
+    tag(
+        &client,
+        &format!(
+            "COPY (SELECT ts FROM tzf) TO {} WITH (FORMAT csv, HEADER)",
+            lit(&dst)
+        ),
+    )
+    .await
+    .expect("file copy to");
+    let text = std::fs::read_to_string(&dst).expect("read copy-to file");
+    assert!(
+        text.contains("2024-01-15 12:00:00.000000-05"),
+        "file COPY TO must render in the session zone: {text:?}"
+    );
+
+    query(&client, "RESET TIME ZONE").await.expect("reset zone");
+    r.server.shutdown().await;
+}

@@ -1137,13 +1137,20 @@ fn array_elem_data_type(oid: u32) -> Option<sast::DataType> {
     Some(match oid {
         1000 => sast::DataType::Boolean,
         1005 => sast::DataType::SmallInt(None),
-        1007 | 1010 => sast::DataType::Int(None),
+        1007 => sast::DataType::Int(None),
         1009 | 1015 | 1014 => sast::DataType::Text,
-        1020 => sast::DataType::Int8(None),
+        // 1020: this engine's legacy int8[] alias (see decode_binary).
+        1016 | 1020 => sast::DataType::Int8(None),
         1021 => sast::DataType::Float(sast::ExactNumberInfo::None),
         1022 => sast::DataType::Double(sast::ExactNumberInfo::None),
-        1115 | 1185 => sast::DataType::Timestamp(None, sast::TimezoneInfo::None),
-        1083 => sast::DataType::Date,
+        1115 => sast::DataType::Timestamp(None, sast::TimezoneInfo::None),
+        1185 => sast::DataType::Timestamp(None, sast::TimezoneInfo::WithTimeZone),
+        1182 => sast::DataType::Date,
+        1183 => sast::DataType::Time(None, sast::TimezoneInfo::None),
+        1187 => sast::DataType::Interval {
+            fields: None,
+            precision: None,
+        },
         1231 => sast::DataType::Numeric(sast::ExactNumberInfo::None),
         2951 => sast::DataType::Uuid,
         _ => return None,
@@ -1519,30 +1526,39 @@ fn generate_series_values_from_nums(nums: &[i64]) -> Option<sast::Query> {
         sast::Statement::Query(q) => *q,
         _ => return None,
     };
-    let mut bodies: std::collections::VecDeque<Box<sast::SetExpr>> =
-        std::collections::VecDeque::new();
+    let mut bodies: Vec<sast::SetExpr> = Vec::new();
     for chunk in rows.chunks(32) {
         let sql = chunk.join(" UNION ALL ");
         let parsed = sqlparser::parser::Parser::parse_sql(&dialect, &sql).ok()?;
         match parsed.into_iter().next()? {
             sast::Statement::Query(q) => {
                 let sast::Query { body, .. } = *q;
-                bodies.push_back(body);
+                bodies.push(*body);
             }
             _ => return None,
         }
     }
-    while bodies.len() > 1 {
-        let left = bodies.pop_front()?;
-        let right = bodies.pop_front()?;
-        bodies.push_back(Box::new(sast::SetExpr::SetOperation {
-            left,
-            right,
-            op: sast::SetOperator::Union,
-            set_quantifier: sast::SetQuantifier::All,
-        }));
+    // Recursive-halving combine: balanced (depth log2 n) and
+    // order-preserving. A FIFO-queue combine rotates the rows
+    // (generate_series(1,10) came back 5..10,1..4).
+    fn combine_halving(mut bodies: Vec<sast::SetExpr>) -> Option<Box<sast::SetExpr>> {
+        match bodies.len() {
+            0 => None,
+            1 => bodies.into_iter().next().map(Box::new),
+            n => {
+                let right = bodies.split_off(n / 2);
+                let left = combine_halving(bodies)?;
+                let right = combine_halving(right)?;
+                Some(Box::new(sast::SetExpr::SetOperation {
+                    left,
+                    right,
+                    op: sast::SetOperator::Union,
+                    set_quantifier: sast::SetQuantifier::All,
+                }))
+            }
+        }
     }
-    outer.body = bodies.pop_front()?;
+    outer.body = combine_halving(bodies)?;
     Some(outer)
 }
 
@@ -2863,10 +2879,34 @@ pub(crate) fn interval_literal_ns(expr: &sast::Expr) -> Option<i64> {
     }
 }
 
+/// Interval typmod field range parsed from a printed type head
+/// (`INTERVAL`, `INTERVAL DAY`, `INTERVAL HOUR TO MINUTE`):
+/// `(leading, last)` field indexes per
+/// [`crate::sql::tz::interval_field_index`].
+fn interval_typmod_from_head(head: &str) -> (Option<i64>, Option<i64>) {
+    let mut toks = head.split_whitespace();
+    let _ = toks.next(); // INTERVAL
+    let first = toks.next();
+    match first {
+        None => (None, None),
+        Some(tok) => {
+            let lead = crate::sql::tz::interval_field_index(tok);
+            let last = match toks.next() {
+                Some(to) if to.eq_ignore_ascii_case("to") => {
+                    toks.next().and_then(crate::sql::tz::interval_field_index)
+                }
+                _ => None,
+            };
+            (lead, last)
+        }
+    }
+}
+
 /// If `expr` is an interval literal (`interval '…'`, `'…'::interval`,
 /// optionally signed/nested), return its three-field PostgreSQL
 /// value. The `INTERVAL '1' DAY` leading-field form keeps its unit
-/// (the quoted text alone would read as seconds).
+/// (the quoted text alone would read as seconds), and an explicit
+/// field-range typmod masks the value as PostgreSQL does.
 pub(crate) fn interval_literal_full(expr: &sast::Expr) -> Option<crate::sql::tz::PgInterval> {
     match expr {
         sast::Expr::Nested(inner) => interval_literal_full(inner),
@@ -2891,15 +2931,31 @@ pub(crate) fn interval_literal_full(expr: &sast::Expr) -> Option<crate::sql::tz:
                 }
             }
             let text = text_of(&iv.value)?;
-            let full = if iv.last_field.is_some() {
-                text
-            } else {
-                match &iv.leading_field {
-                    Some(lead) => format!("{text} {}", lead.to_string().to_ascii_lowercase()),
-                    None => text,
+            // The leading field supplies the unit ONLY for a bare
+            // number (`INTERVAL '1' DAY`); a value that already
+            // carries units (`INTERVAL '1 day' DAY`) parses as-is.
+            // Appending the unit unconditionally produced "1 day day".
+            let fs = text.trim();
+            let bare_number = fs.parse::<f64>().is_ok();
+            let full = match &iv.leading_field {
+                Some(lead) if bare_number => {
+                    format!("{text} {}", lead.to_string().to_ascii_lowercase())
                 }
+                _ => text,
             };
-            crate::sql::tz::parse_interval_full(&full)
+            let parsed = crate::sql::tz::parse_interval_full(&full)?;
+            // Apply the explicit field-range typmod (leading/last).
+            let lead_idx = iv
+                .leading_field
+                .as_ref()
+                .and_then(|f| crate::sql::tz::interval_field_index(&f.to_string()));
+            let last_idx = iv
+                .last_field
+                .as_ref()
+                .and_then(|f| crate::sql::tz::interval_field_index(&f.to_string()));
+            Some(crate::sql::tz::apply_interval_typmod(
+                parsed, lead_idx, last_idx,
+            ))
         }
         sast::Expr::TypedString(ts) => {
             let head = ts.data_type.to_string().to_ascii_uppercase();
@@ -2908,7 +2964,9 @@ pub(crate) fn interval_literal_full(expr: &sast::Expr) -> Option<crate::sql::tz:
                 return None;
             }
             let text = ts.value.clone().into_string()?;
-            crate::sql::tz::parse_interval_full(&text)
+            let parsed = crate::sql::tz::parse_interval_full(&text)?;
+            let (lead, last) = interval_typmod_from_head(head);
+            Some(crate::sql::tz::apply_interval_typmod(parsed, lead, last))
         }
         sast::Expr::Cast {
             expr: inner,
@@ -2924,7 +2982,9 @@ pub(crate) fn interval_literal_full(expr: &sast::Expr) -> Option<crate::sql::tz:
                 sast::Expr::Value(v) => v.value.clone().into_string()?,
                 other => return interval_literal_full(other),
             };
-            crate::sql::tz::parse_interval_full(&text)
+            let parsed = crate::sql::tz::parse_interval_full(&text)?;
+            let (lead, last) = interval_typmod_from_head(head);
+            Some(crate::sql::tz::apply_interval_typmod(parsed, lead, last))
         }
         _ => None,
     }
@@ -5027,7 +5087,7 @@ pub(crate) fn stmt_mentions_wait_for_seq(stmt: &sast::Statement) -> bool {
     found
 }
 
-fn expr_children_read(expr: &sast::Expr) -> Vec<&sast::Expr> {
+pub(crate) fn expr_children_read(expr: &sast::Expr) -> Vec<&sast::Expr> {
     let mut out: Vec<&sast::Expr> = Vec::new();
     collect_children_read(expr, &mut out);
     out
@@ -5955,10 +6015,18 @@ fn generated_catalog_schema(name: &str) -> Option<Vec<ColumnDef>> {
 }
 
 /// Legacy columns retained on top of the generated PG16 header schema
-/// (appended at the end). Currently none are required — add entries
-/// here when a query needs a column the PG16.16 header does not have.
-fn catalog_extra_columns(_name: &str) -> Vec<(&'static str, ColumnType)> {
-    Vec::new()
+/// (appended at the end, matched by name when rows are reordered).
+/// Add entries here when a query needs a column the PG16.16 header
+/// does not have.
+fn catalog_extra_columns(name: &str) -> Vec<(&'static str, ColumnType)> {
+    match name {
+        // `pronargtypes` was removed from the PG16 pg_proc header
+        // but psql `\df` (and older clients) still select it
+        // (review N14); the hand-written virtual pg_proc schema
+        // already carries it, so planning must agree.
+        "pg_proc" => vec![("pronargtypes", ColumnType::Symbol)],
+        _ => Vec::new(),
+    }
 }
 
 /// Re-express rows built against `old` schema under `new` schema

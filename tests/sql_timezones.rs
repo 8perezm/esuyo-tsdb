@@ -1106,3 +1106,432 @@ fn set_time_zone_interval_form_and_canonical_show() {
     );
     ok(&e, "RESET TIME ZONE");
 }
+
+// ---------------------------------------------------------------------------
+// Round-2 review (review-tz2) regressions
+// ---------------------------------------------------------------------------
+
+/// N1: `GROUP BY sym, date_trunc('day', tstz)` on a TIMESTAMPTZ
+/// designated column must group by session-zone days with a
+/// timestamptz bucket column — not by zoneless SAMPLE BY buckets.
+#[test]
+fn n1_group_by_date_trunc_timestamptz_designated() {
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE m (ts TIMESTAMPTZ, sym SYMBOL, v DOUBLE)");
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    // 02:00Z = Jan 14 21:00 EST (previous NY day); 12:00Z = Jan 15
+    // 07:00 EST. UTC-day grouping would merge them into one bucket.
+    ok(
+        &e,
+        "INSERT INTO m VALUES \
+         (TIMESTAMPTZ '2024-01-15 02:00:00+00', 'A', 1), \
+         (TIMESTAMPTZ '2024-01-15 12:00:00+00', 'A', 2)",
+    );
+    match ok(
+        &e,
+        "SELECT date_trunc('day', ts) AS d, count(*) FROM m GROUP BY sym, d ORDER BY d",
+    ) {
+        QueryResult::Rows(rs) => {
+            assert_eq!(
+                rs.column_types[0],
+                SqlType::TimestampTz,
+                "bucket column must be timestamptz (OID 1184)"
+            );
+            let got = rs.to_text_rows();
+            assert_eq!(
+                got,
+                vec![
+                    row(&[Some("2024-01-14 00:00:00.000000-05"), Some("1")]),
+                    row(&[Some("2024-01-15 00:00:00.000000-05"), Some("1")]),
+                ],
+                "NY-day buckets expected"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// N16: date_trunc picks the occurrence of an ambiguous wall time
+/// that is not after the instant (01:30 EST -> 01:00 EST, not EDT).
+#[test]
+fn n16_date_trunc_repeated_hour_occurrence() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('hour', TIMESTAMPTZ '2024-11-03 01:30:00-05')"
+        ),
+        "2024-11-03 01:00:00.000000-05"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('hour', TIMESTAMPTZ '2024-11-03 01:30:00-04')"
+        ),
+        "2024-11-03 01:00:00.000000-04"
+    );
+    // GROUP BY must keep the two fall-back hours as two buckets.
+    ok(&e, "CREATE TABLE fb (ts TIMESTAMPTZ, v DOUBLE)");
+    ok(
+        &e,
+        "INSERT INTO fb VALUES \
+         (TIMESTAMPTZ '2024-11-03 05:30:00+00', 1), \
+         (TIMESTAMPTZ '2024-11-03 06:30:00+00', 2)",
+    );
+    let got = rows(
+        &e,
+        "SELECT date_trunc('hour', ts) AS h, count(*) FROM fb GROUP BY h ORDER BY h",
+    );
+    assert_eq!(
+        got,
+        vec![
+            row(&[Some("2024-11-03 01:00:00.000000-04"), Some("1")]),
+            row(&[Some("2024-11-03 01:00:00.000000-05"), Some("1")]),
+        ]
+    );
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// N2: offset-less text into a TIMESTAMPTZ designated column reads in
+/// the session zone — bare literal, cast, typed literal (fast INSERT
+/// shapes included).
+#[test]
+fn n2_insert_offsetless_into_timestamptz_designated() {
+    let e = Engine::in_memory();
+    ok(
+        &e,
+        "CREATE TABLE t2 (ts TIMESTAMPTZ, v DOUBLE) PARTITION BY DAY(ts)",
+    );
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    ok(&e, "INSERT INTO t2 VALUES ('2024-01-15 12:00:00', 1)");
+    ok(
+        &e,
+        "INSERT INTO t2 VALUES ('2024-01-15 12:00:00'::timestamptz, 2)",
+    );
+    ok(
+        &e,
+        "INSERT INTO t2 VALUES (TIMESTAMPTZ '2024-01-15 12:00:00', 3)",
+    );
+    ok(&e, "RESET TIME ZONE");
+    let got = rows(&e, "SELECT ts::text, v FROM t2 ORDER BY v");
+    assert_eq!(
+        got,
+        vec![
+            row(&[Some("2024-01-15 17:00:00.000000+00"), Some("1")]),
+            row(&[Some("2024-01-15 17:00:00.000000+00"), Some("2")]),
+            row(&[Some("2024-01-15 17:00:00.000000+00"), Some("3")]),
+        ],
+        "all three insert shapes must store 12:00 EST = 17:00Z"
+    );
+}
+
+/// N15: DATE = TIMESTAMPTZ compares at session-zone midnight.
+#[test]
+fn n15_date_equals_timestamptz_session_midnight() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT DATE '2024-01-15' = TIMESTAMPTZ '2024-01-15 05:00:00+00'"
+        ),
+        "t"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT DATE '2024-01-15' = TIMESTAMPTZ '2024-01-15 00:00:00+00'"
+        ),
+        "f"
+    );
+    assert_eq!(
+        one(&e, "SELECT (DATE '2024-01-15')::timestamptz::text"),
+        "2024-01-15 00:00:00.000000-05"
+    );
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// N6: to_json/to_jsonb render temporal values in PostgreSQL forms.
+#[test]
+fn n6_to_json_temporal_forms() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    for (sql, want) in [
+        (
+            "SELECT to_json(TIMESTAMPTZ '2024-01-15 17:00:00+00')",
+            "\"2024-01-15T12:00:00-05:00\"",
+        ),
+        (
+            "SELECT to_jsonb(TIMESTAMPTZ '2024-01-15 17:00:00+00')",
+            "\"2024-01-15T12:00:00-05:00\"",
+        ),
+        ("SELECT to_json(DATE '2024-01-15')", "\"2024-01-15\""),
+        ("SELECT to_json(TIME '06:30:15')", "\"06:30:15\""),
+        (
+            "SELECT to_json(TIMESTAMP '2024-01-15 12:00:00')",
+            "\"2024-01-15T12:00:00\"",
+        ),
+        (
+            "SELECT jsonb_build_object('t', TIMESTAMPTZ '2024-01-15 17:00:00+00')",
+            "{\"t\": \"2024-01-15T12:00:00-05:00\"}",
+        ),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+    }
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// N7 + N13: array element OIDs and typed element rendering.
+#[test]
+fn n7_array_agg_temporal_types_and_rendering() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    match ok(&e, "SELECT array_agg(TIMESTAMPTZ '2024-01-15 17:00:00+00')") {
+        QueryResult::Rows(rs) => {
+            assert_eq!(rs.column_types, vec![SqlType::Array(1185)]);
+            assert_eq!(
+                rs.to_text_rows()[0][0].as_deref(),
+                Some("{\"2024-01-15 12:00:00.000000-05\"}")
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match ok(&e, "SELECT array_agg(DATE '2024-01-15')") {
+        QueryResult::Rows(rs) => {
+            assert_eq!(rs.column_types, vec![SqlType::Array(1182)]);
+            assert_eq!(rs.to_text_rows()[0][0].as_deref(), Some("{2024-01-15}"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match ok(&e, "SELECT array_agg(TIME '01:02:03')") {
+        QueryResult::Rows(rs) => {
+            assert_eq!(rs.column_types, vec![SqlType::Array(1183)]);
+            assert_eq!(
+                rs.to_text_rows()[0][0].as_deref(),
+                Some("{01:02:03.000000}")
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match ok(&e, "SELECT array_agg(INTERVAL '1 day')") {
+        QueryResult::Rows(rs) => {
+            assert_eq!(rs.column_types, vec![SqlType::Array(1187)]);
+            assert_eq!(rs.to_text_rows()[0][0].as_deref(), Some("{\"1 day\"}"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // N13: ARRAY[...] constructor and ::elem[] casts.
+    match ok(&e, "SELECT ARRAY[DATE '2024-01-15', DATE '2024-01-16']") {
+        QueryResult::Rows(rs) => {
+            assert_eq!(rs.column_types, vec![SqlType::Array(1182)]);
+            assert_eq!(
+                rs.to_text_rows()[0][0].as_deref(),
+                Some("{2024-01-15,2024-01-16}")
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(one(&e, "SELECT '2024-01-15'::date[]"), "{2024-01-15}");
+    assert_eq!(one(&e, "SELECT ARRAY[1,2]::text[]"), "{1,2}");
+    assert_eq!(
+        one(&e, "SELECT ARRAY[TIMESTAMPTZ '2024-01-15 17:00:00+00']"),
+        "{\"2024-01-15 12:00:00.000000-05\"}"
+    );
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// N12: generate_series over timestamptz — typed rows, zone-wall
+/// day steps, absolute hour steps across the repeated hour.
+#[test]
+fn n12_generate_series_timestamptz() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    match ok(
+        &e,
+        "SELECT generate_series(TIMESTAMPTZ '2024-03-09 12:00:00-05', \
+         TIMESTAMPTZ '2024-03-11 12:00:00-04', INTERVAL '1 day')",
+    ) {
+        QueryResult::Rows(rs) => {
+            assert_eq!(rs.column_types, vec![SqlType::TimestampTz]);
+            assert_eq!(
+                rs.to_text_rows(),
+                vec![
+                    row(&[Some("2024-03-09 12:00:00.000000-05")]),
+                    row(&[Some("2024-03-10 12:00:00.000000-04")]),
+                    row(&[Some("2024-03-11 12:00:00.000000-04")]),
+                ]
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let got = rows(
+        &e,
+        "SELECT generate_series(TIMESTAMPTZ '2024-11-03 00:30:00-04', \
+         TIMESTAMPTZ '2024-11-03 03:30:00-05', INTERVAL '1 hour')",
+    );
+    assert_eq!(
+        got,
+        vec![
+            row(&[Some("2024-11-03 00:30:00.000000-04")]),
+            row(&[Some("2024-11-03 01:30:00.000000-04")]),
+            row(&[Some("2024-11-03 01:30:00.000000-05")]),
+            row(&[Some("2024-11-03 02:30:00.000000-05")]),
+            row(&[Some("2024-11-03 03:30:00.000000-05")]),
+        ],
+        "hourly steps are absolute, including the repeated hour (inclusive end)"
+    );
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// N17: decade/century/millennium/julian extract parts.
+#[test]
+fn n17_extract_decade_century_millennium_julian() {
+    let e = Engine::in_memory();
+    assert_eq!(
+        one(&e, "SELECT extract(decade FROM DATE '2024-06-15')"),
+        "202"
+    );
+    assert_eq!(
+        one(&e, "SELECT extract(century FROM DATE '2024-06-15')"),
+        "21"
+    );
+    assert_eq!(
+        one(&e, "SELECT extract(millennium FROM DATE '2024-06-15')"),
+        "3"
+    );
+    // 2024-01-15 12:00 UTC is JD 2460325.0 exactly.
+    let jd = one(
+        &e,
+        "SELECT extract(julian FROM TIMESTAMP '2024-01-15 12:00:00')",
+    );
+    let jd: f64 = jd.parse().expect("julian float");
+    assert!((jd - 2_460_325.0).abs() < 1e-6, "julian {jd}");
+    assert_eq!(
+        one(&e, "SELECT extract(decade FROM INTERVAL '15 years')"),
+        "1"
+    );
+    assert_eq!(
+        one(&e, "SELECT extract(century FROM INTERVAL '150 years')"),
+        "1"
+    );
+}
+
+/// N18: date_trunc/make_interval/age on intervals and timestamps.
+#[test]
+fn n18_interval_functions() {
+    let e = Engine::in_memory();
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('year', INTERVAL '1 year 2 months 3 days 4 hours')"
+        ),
+        "1 year"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('month', INTERVAL '1 year 2 months 3 days')"
+        ),
+        "1 year 2 mons"
+    );
+    assert_eq!(
+        one(&e, "SELECT make_interval(years => 1, days => 3)"),
+        "1 year 3 days"
+    );
+    assert_eq!(
+        one(&e, "SELECT make_interval(0,0,0,0,0,0,90.5)"),
+        "00:01:30.5"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT age(TIMESTAMP '2024-03-15', TIMESTAMP '2023-01-10')"
+        ),
+        "1 year 2 mons 5 days"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT age(TIMESTAMP '2023-01-10', TIMESTAMP '2024-03-15')"
+        ),
+        "-1 year -2 mons -5 days"
+    );
+}
+
+/// N19: TIME casts anchor at 2000-01-01.
+#[test]
+fn n19_time_casts_anchor_2000() {
+    let e = Engine::in_memory();
+    assert_eq!(
+        one(&e, "SELECT (TIME '12:30:00')::timestamp"),
+        "2000-01-01 12:30:00.000000"
+    );
+    assert_eq!(one(&e, "SELECT (TIME '12:30:00')::date"), "2000-01-01");
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(&e, "SELECT (TIME '12:30:00')::timestamptz::text"),
+        "2000-01-01 12:30:00.000000-05"
+    );
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// N20: RANGE window frames over a TIMESTAMPTZ ORDER BY.
+#[test]
+fn n20_range_frame_timestamptz() {
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE w (ts TIMESTAMPTZ, v LONG)");
+    ok(
+        &e,
+        "INSERT INTO w VALUES \
+         (TIMESTAMPTZ '2024-01-15 10:00:00+00', 1), \
+         (TIMESTAMPTZ '2024-01-15 10:30:00+00', 1), \
+         (TIMESTAMPTZ '2024-01-15 11:00:00+00', 1)",
+    );
+    let got = rows(
+        &e,
+        "SELECT sum(v) OVER (ORDER BY ts \
+         RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND CURRENT ROW) FROM w",
+    );
+    assert_eq!(
+        got,
+        vec![row(&[Some("1")]), row(&[Some("2")]), row(&[Some("2")]),]
+    );
+}
+
+/// N22: interval typmod field ranges mask the value.
+#[test]
+fn n22_interval_typmod_masks() {
+    let e = Engine::in_memory();
+    assert_eq!(one(&e, "SELECT INTERVAL '1 day' DAY"), "1 day");
+    // PG keeps fields above the leading one (the day survives) and
+    // truncates everything below the trailing field (seconds -> 00).
+    assert_eq!(
+        one(&e, "SELECT INTERVAL '1 day 2:03:04' HOUR TO MINUTE"),
+        "1 day 02:03:00"
+    );
+    assert_eq!(
+        one(&e, "SELECT '1 day 2 hours'::interval hour to minute"),
+        "1 day 02:00:00"
+    );
+    assert_eq!(one(&e, "SELECT INTERVAL '1' DAY"), "1 day");
+}
+
+/// N23: generate_series/unnest row order is preserved (no rotation).
+#[test]
+fn n23_series_row_order_preserved() {
+    let e = Engine::in_memory();
+    let got = rows(&e, "SELECT * FROM generate_series(1, 10)");
+    let vals: Vec<&str> = got.iter().map(|r| r[0].as_deref().unwrap()).collect();
+    assert_eq!(
+        vals,
+        vec!["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+    );
+    let got = rows(&e, "SELECT * FROM unnest(ARRAY[1,2,3,4,5,6,7,8,9,10])");
+    let vals: Vec<&str> = got.iter().map(|r| r[0].as_deref().unwrap()).collect();
+    assert_eq!(
+        vals,
+        vec!["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+    );
+}

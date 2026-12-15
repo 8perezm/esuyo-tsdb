@@ -137,6 +137,18 @@ use crate::error::{Error, Result};
 
 use catalog::{Backend, MemSymbols};
 
+/// Test-only: make the next statement fail once with the pre-write
+/// stale-handle `SchemaChanged` that a catalog swap can produce, so the
+/// engine's transparent re-resolution can be exercised deterministically.
+#[cfg(any(test, feature = "fault-inject"))]
+static STALE_HANDLE_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Arm one stale-handle failure for the next `Engine::execute` (test-only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_stale_handle_once() {
+    STALE_HANDLE_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Options for an [`Engine`].
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -972,7 +984,41 @@ impl Engine {
     ) -> Result<(QueryResult, ExecStats)> {
         let started = std::time::Instant::now();
         let kind = crate::ops::StatementKind::from_sql(sql);
-        match self.execute_with_stats_inner(sql, token) {
+        // A concurrent ALTER/RENAME (notably a Raft follower applying a
+        // schema record) can retire the table handle this statement looked
+        // up between lookup and use. The executor fails with a typed,
+        // pre-write `SchemaChanged`; re-running the statement re-resolves
+        // the handle from the catalog, just as PostgreSQL invalidates and
+        // re-plans a cached plan after a schema change. Without this, a
+        // real client racing an ALTER sees a spurious 40001 (the pgwire
+        // layer retries too, but embedded/engine callers do not). The
+        // bound keeps continuous schema churn finite; explicit
+        // transactions are excluded because staged rows are bound to the
+        // handle they were staged against and cannot be replayed.
+        const SCHEMA_CHANGED_RESOLVE_RETRIES: u32 = 8;
+        let mut attempt = 0u32;
+        let outcome = loop {
+            attempt += 1;
+            match self.execute_with_stats_inner(sql, token.clone()) {
+                // ONLY the catalog stale-handle failure is a plan-cache
+                // miss: the handle was retired before this statement used
+                // it, so no work was done and re-resolving is safe. Every
+                // other `SchemaChanged` (ALTER/SEAL racing a DELETE scan,
+                // commit-time layout changes) is a real abort the caller
+                // must see — retrying it would commit against the wrong
+                // generation and break the race contracts.
+                Err(Error::SchemaChanged(ref msg))
+                    if msg.contains("(stale handle)")
+                        && attempt <= SCHEMA_CHANGED_RESOLVE_RETRIES
+                        && !self.explicit_tx_is_active_current() =>
+                {
+                    std::thread::yield_now();
+                    continue;
+                }
+                other => break other,
+            }
+        };
+        match outcome {
             Ok(v) => {
                 let rows = match &v.0 {
                     QueryResult::Command { tag, rows_affected } if tag == "INSERT" => {
@@ -998,6 +1044,12 @@ impl Engine {
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
         cancel::check_token(token.as_deref())?;
+        #[cfg(any(test, feature = "fault-inject"))]
+        if STALE_HANDLE_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::SchemaChanged(
+                "table \"t\" schema changed (stale handle); retry the statement".to_string(),
+            ));
+        }
         if crate::ops::StatementKind::from_sql(sql).is_write() {
             self.check_writes_allowed()?;
         }
@@ -1714,5 +1766,29 @@ impl Engine {
             _ => exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?,
         };
         Ok((result, stats))
+    }
+}
+
+#[cfg(test)]
+mod stale_handle_tests {
+    use super::*;
+
+    #[test]
+    fn execute_re_resolves_a_stale_handle() {
+        let engine = Engine::in_memory();
+        engine.execute("CREATE TABLE t (n LONG)").expect("create");
+        engine
+            .execute("INSERT INTO t VALUES (1), (2)")
+            .expect("insert");
+
+        // Inject exactly one pre-write stale-handle failure. The engine
+        // must re-resolve the catalog handle and complete the statement
+        // instead of surfacing `SchemaChanged` (40001) to the caller.
+        set_stale_handle_once();
+        let rows = match engine.execute("SELECT COUNT(*) FROM t").expect("retry") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(rows[0][0], Value::Long(2));
     }
 }
