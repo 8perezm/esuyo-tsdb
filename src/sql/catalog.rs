@@ -627,7 +627,7 @@ impl MemTable {
         partitions: BTreeMap<Date, Vec<MemColumn>>,
     ) -> Self {
         let mt = MemTable::new();
-        let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+        let ts_idx = schema.iter().position(|c| c.is_timestamp_column());
         {
             let mut sorted = match mt.sorted.write() {
                 Ok(g) => g,
@@ -797,7 +797,7 @@ impl MemTable {
             };
             parted.retain(|(d, _), _| d != date);
         }
-        let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+        let ts_idx = schema.iter().position(|c| c.is_timestamp_column());
         if let Some(ts_idx) = ts_idx {
             let mut sorted = match self.sorted.write() {
                 Ok(g) => g,
@@ -924,7 +924,7 @@ impl MemTable {
         let _m = crate::lock(&self.mut_lock);
         // Maintain the sorted attribute for the designated ts column
         // in O(batch) before moving the columns in.
-        let designated = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+        let designated = schema.iter().position(|c| c.is_timestamp_column());
         if let Some(ts_idx) = designated {
             if let Some(MemColumn::Timestamp(values)) = columns.get(ts_idx) {
                 if !values.is_empty() {
@@ -1008,7 +1008,7 @@ impl MemTable {
                     MemColumn::Uuid(v) => v.truncate(keep_rows),
                 }
             }
-            let ts_idx = schema.iter().position(|c| c.ty == ColumnType::Timestamp);
+            let ts_idx = schema.iter().position(|c| c.is_timestamp_column());
             match ts_idx.and_then(|i| cols.get(i)) {
                 Some(MemColumn::Timestamp(v)) => v.last().copied(),
                 _ => None,
@@ -1138,7 +1138,7 @@ impl MemTable {
             let cols = partitions.get(&date).expect("partition checked above");
             match schema
                 .iter()
-                .position(|c| c.ty == ColumnType::Timestamp)
+                .position(|c| c.is_timestamp_column())
                 .and_then(|i| cols.get(i))
             {
                 Some(MemColumn::Timestamp(v)) => v.clone(),
@@ -1162,7 +1162,7 @@ impl MemTable {
                 *col = col.permuted(&perm);
             }
             // Recompute sorted/last_ts over the rewritten storage.
-            if let Some(ts_idx) = schema.iter().position(|c| c.ty == ColumnType::Timestamp) {
+            if let Some(ts_idx) = schema.iter().position(|c| c.is_timestamp_column()) {
                 if let Some(MemColumn::Timestamp(v)) = cols.get(ts_idx) {
                     let sorted = crate::attributes::is_sorted(v);
                     let last = v.last().copied();
@@ -2536,9 +2536,7 @@ impl TableHandle {
     /// Index of the designated timestamp column: the table's first
     /// `TIMESTAMP` column, which keys the daily partitions.
     pub fn designated_ts_index(&self) -> Option<usize> {
-        self.schema
-            .iter()
-            .position(|c| c.ty == ColumnType::Timestamp)
+        self.schema.iter().position(|c| c.is_timestamp_column())
     }
 
     /// Existing partition dates, ascending.

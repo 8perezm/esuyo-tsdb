@@ -1101,10 +1101,7 @@ fn heal_torn_publish_at(
     }
     let _ = crate::partition::sync_dir(&storage);
     let mut flags = crate::attributes::read_attrs(root).unwrap_or_default();
-    if let Some(def) = schema
-        .iter()
-        .find(|c| c.ty == crate::types::ColumnType::Timestamp)
-    {
+    if let Some(def) = schema.iter().find(|c| c.is_timestamp_column()) {
         let non_empty_slices = parted.offsets().windows(2).filter(|w| w[1] > w[0]).count();
         flags.insert(def.name.clone(), non_empty_slices <= 1);
     }

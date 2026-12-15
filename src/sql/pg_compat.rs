@@ -5052,8 +5052,11 @@ fn flt(v: f64) -> Value {
     Value::Float(v)
 }
 
-fn pg_type_oid(ty: ColumnType) -> i64 {
-    match ty {
+fn pg_type_oid(col: &crate::ColumnDef) -> i64 {
+    if col.is_date() {
+        return 1082;
+    }
+    match col.ty {
         ColumnType::Bool => 16,
         ColumnType::Short => 21,
         ColumnType::Int => 23,
@@ -5067,8 +5070,11 @@ fn pg_type_oid(ty: ColumnType) -> i64 {
     }
 }
 
-fn pg_type_name(ty: ColumnType) -> &'static str {
-    match ty {
+fn pg_type_name(col: &crate::ColumnDef) -> &'static str {
+    if col.is_date() {
+        return "date";
+    }
+    match col.ty {
         ColumnType::Bool => "bool",
         ColumnType::Short => "int2",
         ColumnType::Int => "int4",
@@ -5082,8 +5088,11 @@ fn pg_type_name(ty: ColumnType) -> &'static str {
     }
 }
 
-fn pg_data_type(ty: ColumnType) -> &'static str {
-    match ty {
+fn pg_data_type(col: &crate::ColumnDef) -> &'static str {
+    if col.is_date() {
+        return "date";
+    }
+    match col.ty {
         ColumnType::Bool => "boolean",
         ColumnType::Short => "smallint",
         ColumnType::Int => "integer",
@@ -5097,8 +5106,11 @@ fn pg_data_type(ty: ColumnType) -> &'static str {
     }
 }
 
-fn typlen(ty: ColumnType) -> i64 {
-    match ty {
+fn typlen(col: &crate::ColumnDef) -> i64 {
+    if col.is_date() {
+        return 4;
+    }
+    match col.ty {
         ColumnType::Bool => 1,
         ColumnType::Short => 2,
         ColumnType::Int | ColumnType::Real => 4,
@@ -5409,8 +5421,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 // Serial columns carry an implied NOT NULL (decision D9);
                 // every other column keeps today's `false`.
                 boolean(matches!(cdef.default, Some(ColumnDefault::NextVal(_)))),
-                lng(pg_type_oid(cdef.ty)),
-                lng(typlen(cdef.ty)),
+                lng(pg_type_oid(cdef)),
+                lng(typlen(cdef)),
                 txt(if cdef.ty == ColumnType::Symbol {
                     "x"
                 } else {
@@ -5997,7 +6009,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 } else {
                     "YES"
                 }),
-                txt(pg_data_type(cdef.ty)),
+                txt(pg_data_type(cdef)),
                 nul(),
                 nul(),
                 // PG information_schema precision (bits for int/float
@@ -6036,7 +6048,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
                 txt("pg_catalog"),
                 txt("pg_catalog"),
-                txt(pg_type_name(cdef.ty)),
+                txt(pg_type_name(cdef)),
                 txt("YES"),
                 txt("YES"),
                 txt("NEVER"),

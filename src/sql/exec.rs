@@ -25984,7 +25984,10 @@ fn try_sample_by_parted(
     if handle.designated_ts_index() != Some(sample.ts_idx) {
         return None;
     }
-    if schema.get(sample.ts_idx).map(|c| c.ty) != Some(ColumnType::Timestamp) {
+    if schema
+        .get(sample.ts_idx)
+        .is_some_and(|c| !c.is_timestamp_column())
+    {
         return None;
     }
     if schema.get(key_idx).map(|c| c.ty) != Some(ColumnType::Symbol) {
@@ -26370,7 +26373,10 @@ fn try_sample_by_streaming(
     if handle.designated_ts_index() != Some(sample.ts_idx) {
         return None;
     }
-    if schema.get(sample.ts_idx).map(|c| c.ty) != Some(ColumnType::Timestamp) {
+    if schema
+        .get(sample.ts_idx)
+        .is_some_and(|c| !c.is_timestamp_column())
+    {
         return None;
     }
     let key_idx: Option<usize> = match sample.key_cols.len() {
@@ -34362,7 +34368,7 @@ fn try_window_join_direct(
     }
     let schema = handle.schema().to_vec();
     let time_name = schema.get(rt)?.name.clone();
-    if schema[rt].ty != ColumnType::Timestamp {
+    if !schema[rt].is_timestamp_column() {
         return None;
     }
     let key_name = schema.get(rk)?.name.clone();
@@ -34890,7 +34896,10 @@ fn try_asof_direct(
     };
     let schema = handle.schema().to_vec();
     let time_col_name = schema.get(right_time_idx)?.name.clone();
-    if schema.get(right_time_idx).map(|c| c.ty) != Some(ColumnType::Timestamp) {
+    if schema
+        .get(right_time_idx)
+        .is_some_and(|c| !c.is_timestamp_column())
+    {
         return None;
     }
     let key_col_name: Option<String> = key_right_idx.map(|idx| schema[idx].name.clone());
@@ -36307,7 +36316,10 @@ fn try_execute_asof_streaming_agg(
         Err(e) => return Some(Err(e)),
     };
     let right_schema = right_handle.schema().to_vec();
-    if right_schema.get(right_time_local).map(|c| c.ty) != Some(ColumnType::Timestamp) {
+    if right_schema
+        .get(right_time_local)
+        .is_some_and(|c| !c.is_timestamp_column())
+    {
         return None;
     }
     let time_col_name = right_schema[right_time_local].name.clone();
