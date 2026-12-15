@@ -200,6 +200,7 @@ fn newpartition_commit_rejects_unpublished_inplace_tail() {
                 ColumnDef::new("px", ColumnType::Float).expect("c"),
             ],
             cluster_by: None,
+            primary_key: Vec::new(),
         },
     );
     engine.apply_log_record(&create).expect("create");

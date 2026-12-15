@@ -117,9 +117,12 @@ Column types are `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
 `SMALLSERIAL`/`SERIAL`/`BIGSERIAL` add a generated sequence. Widths,
 aliases, aggregate result types, and the Raft-mode refusal of serial
 are in [Integer, numeric and serial types](#integer-numeric-and-serial-types).
-Column decorations such as `PRIMARY KEY`, `NOT NULL` or `DEFAULT` in
+`PRIMARY KEY` column/table decorations in `CREATE TABLE` are
+supported — see [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
+Other column options such as `NOT NULL` or `DEFAULT` in
 `CREATE TABLE` are not supported (a serial column is implicitly
-`NOT NULL` through its sequence default).
+`NOT NULL` through its sequence default; use
+`ALTER TABLE ... SET DEFAULT` for defaults).
 
 The first `TIMESTAMP` column is the table's *designated* time column:
 each row is routed to the daily partition named by its UTC date, and
@@ -187,18 +190,31 @@ SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
 (2 rows)
 ```
 
-Statements autocommit: there are no real transactions. `BEGIN` /
-`COMMIT` / `ROLLBACK` are accepted and the transaction-status byte is
-tracked, but a write is visible immediately and `ROLLBACK` does not
-undo it (it raises a WARNING notice if the transaction wrote).
-`SAVEPOINT name` / `RELEASE SAVEPOINT name` /
-`ROLLBACK TO [SAVEPOINT] name` are likewise accepted but are no-ops:
-they record nothing and undo nothing (like `ROLLBACK` here), so any
-write applied since the savepoint stays applied. Only the aborted
-state behaves like PostgreSQL: after an error inside a transaction,
-statements are rejected with `25P02` until `ROLLBACK` (or
-`ROLLBACK TO SAVEPOINT`, which clears the aborted state like
-PostgreSQL without undoing writes). See
+Outside an explicit block, statements autocommit. Inside
+`BEGIN` … `COMMIT`, `INSERT` and `COPY FROM` are **staged**: other
+sessions cannot see the rows until `COMMIT`, at which point they
+appear all at once (across day partitions, across several tables in
+one block, replicas and Raft); `ROLLBACK`, a dropped connection, or
+a crash before `COMMIT` discards them. Your own session *can* read
+its staged rows back — selects, aggregates and joins see committed
+plus staged data — while other sessions see nothing until `COMMIT`.
+`COMMIT` of a failed block discards everything staged and answers
+with the `ROLLBACK` tag, exactly like PostgreSQL. `SAVEPOINT` /
+`ROLLBACK TO` / `RELEASE` undo to the savepoint correctly (unknown
+names are error `3B001`), and after an error the block is in the
+PostgreSQL failed state — statements are rejected with `25P02`
+until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`. `INSERT … SELECT`
+stages transactionally like a plain `INSERT`. `UPDATE`, `DELETE`
+and DDL cannot stage, so inside a block they run immediately (after
+publishing any staged rows first, preserving statement order) with
+a `WARNING` that they are not covered by the transaction; a later
+`ROLLBACK` repeats a warning listing exactly what remains applied.
+The one refused shape is `COPY … TO` / `SUBSCRIBE` by the owning
+session while rows are staged (`0A000`) — commit first. Staged data
+is bounded by the query memory limit (`53200` when exceeded,
+nothing staged). Full semantics, including what autocommit-off
+drivers experience, are in
+[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md). See also
 [Limits](#limits-and-differences-from-postgresql).
 
 On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
@@ -309,6 +325,50 @@ SELECT extract(dow FROM '2026-12-11'::TIMESTAMP),   -- 5 (Friday)
 
 Time zones (`AT TIME ZONE`) and `TIME`/`INTERVAL` column types are not
 part of this branch; all timestamps remain UTC.
+
+### Timestamp precision and client-introspection helpers
+
+Timestamps are stored as 64-bit nanoseconds in the engine, so all nine
+fractional digits survive `INSERT`, typed parameters and `COPY FROM`.
+Text output defaults to PostgreSQL's six fractional digits. To see all
+nine, enable the per-session setting `esuyo_timestamp_precision`:
+
+```sql
+SHOW esuyo_timestamp_precision;            -- 6
+SET esuyo_timestamp_precision = 9;
+SELECT ts FROM ticks;                      -- 2026-12-11 10:00:00.123456789
+COPY ticks TO STDOUT WITH (FORMAT csv);    -- 2026-12-11 10:00:00.123456789,...
+RESET esuyo_timestamp_precision;           -- back to 6
+```
+
+The setting applies to text query results and to text/CSV `COPY TO`.
+`SELECT ts::text` uses PostgreSQL's standard six-digit text cast and does
+**not** follow the setting. Binary results and binary `COPY` are fixed at
+microseconds by the wire protocol, so the extra digits cannot be carried
+there. Values are never truncated on storage or at ingest — only in these
+output paths when the setting is left at its default.
+
+The following PostgreSQL client helpers are available (on disk and
+`:memory:`, and over both the simple and extended protocols):
+
+- `chr(n)` (`varchar`), `ascii(text)` (`integer`) and `pg_typeof(x)`
+  (`varchar`), which reports the SQL type name of its argument (for
+  example `bigint` for an integer literal).
+- `pg_is_in_recovery()` (`boolean`) — whether the server started as a
+  replica; `false` for standalone/leader.
+- `txid_current()` and `pg_current_xact_id()` (`bigint`) — monotonic,
+  process-local ids useful only for ordering/inequality, not a durable
+  cluster-wide transaction id.
+- `pg_postmaster_start_time()` (`timestamp`, UTC) — the server process
+  start time.
+
+The `information_schema.table_constraints`, `key_column_usage`,
+`constraint_column_usage`, `referential_constraints` and `views`
+relations, and `pg_stat_activity`, are queryable with their canonical
+columns and types but always return **no rows**: this branch does not
+persist constraint or view definitions, so nothing is invented. They
+exist so client tools (SQLAlchemy reflection, JDBC metadata, `psql`
+describe) get a valid result instead of `UndefinedTable`.
 
 ## Integer, numeric and serial types
 
@@ -540,13 +600,168 @@ SELECT * FROM schema_demo2 LIMIT 1;
 []
 ```
 
+## Keyed tables: PRIMARY KEY, ON CONFLICT, TRUNCATE, CTAS, UPDATE … FROM, DELETE … USING, views
+
+A table may declare a `PRIMARY KEY` (column-level or one
+table-level constraint), giving it PostgreSQL uniqueness semantics:
+
+```sql
+CREATE TABLE accounts (id LONG PRIMARY KEY, bal NUMERIC(19,2));
+CREATE TABLE legs (a LONG, b LONG, amt LONG, PRIMARY KEY (a, b));
+```
+
+Key columns may be `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
+`SYMBOL`/`VARCHAR`/`TEXT`, `TIMESTAMP`, `NUMERIC` or `UUID`
+(`REAL`/`DOUBLE` keys are refused with `0A000`: their on-disk NULL
+sentinel is NaN, which cannot take part in a NOT NULL key). The
+constraint is named `{table}_pkey`, as in PostgreSQL.
+
+**Enforcement.** Duplicate keys fail the whole statement with
+`23505` (`duplicate key value violates unique constraint
+"{table}_pkey"`), including duplicates inside one multi-row
+`INSERT`. A `NULL` in any key column fails with `23502`. Keys are
+checked across *all* daily partitions. Tables without a key are
+unaffected and pay nothing for the check.
+
+Each keyed table maintains an in-memory index of its live keys, so
+a keyed `INSERT`/`ON CONFLICT` costs O(batch) — flat no matter how
+large the table grows (rebuilding the index from live rows happens
+at open, snapshot install, and after row-removing commits;
+`UPDATE` never changes keys). The index is memory-bounded (at most
+4,000,000 keys and 256 MiB of encoded key bytes per table): an
+`INSERT` that would exceed the bound fails cleanly with `53400`
+before anything is logged, and a table whose index cannot be rebuilt
+within the bound at open falls back to exact scan enforcement
+(correct, just slower) rather than failing to open.
+
+```sql
+INSERT INTO accounts VALUES (1, 100.00);
+INSERT INTO accounts VALUES (1, 50.00);
+-- ERROR: duplicate key value violates unique constraint "accounts_pkey" (23505)
+```
+
+**Upsert.** `INSERT … ON CONFLICT` infers the PRIMARY KEY (a column
+list naming exactly the key columns, `ON CONSTRAINT {table}_pkey`,
+or no target for `DO NOTHING`). A target that does not match the
+key is `42P10`; `DO UPDATE` without a target is refused.
+
+```sql
+INSERT INTO accounts VALUES (1, 25.00)
+  ON CONFLICT (id) DO UPDATE SET bal = accounts.bal + EXCLUDED.bal
+  RETURNING id, bal;
+```
+
+Unqualified column references in `DO UPDATE` mean the existing
+(target) row, as in PostgreSQL; `EXCLUDED.col` is the proposed row.
+`DO UPDATE … WHERE` is evaluated per conflicting row. `RETURNING`
+reports inserted and updated rows merged in input order;
+`rows_affected` counts inserted + updated rows (a `DO UPDATE`
+whose `WHERE` is false counts neither). Within one batch,
+`DO NOTHING` keeps the first occurrence and skips later duplicates;
+`DO UPDATE` meeting the same key twice in one batch errors
+(`23505` shape; PostgreSQL words this "cannot affect row a second
+time"). An optional insert alias (`INSERT INTO t AS x …`, or the
+bare form `INSERT INTO t x …`) qualifies target references in the
+`DO UPDATE` clause, its `WHERE`, and `RETURNING`.
+
+**Key immutability.** `UPDATE` (and `DO UPDATE`) cannot assign a
+PRIMARY KEY column — delete and re-insert instead. Assigning the
+designated timestamp column is refused as before. `ALTER TABLE`
+cannot `DROP`, `RENAME` or retype a key column (`2BP01`);
+`ADD COLUMN`, `SET DEFAULT` and `REORDER COLUMNS` are fine.
+`COPY` into a keyed table is refused (`0A000`): COPY lands through
+a path that bypasses key enforcement, so use
+`INSERT … ON CONFLICT` for bulk upserts.
+
+**Persistence and replication.** On disk the key is stored as
+stable column ids in `<root>/{table}.primarykey` (next to
+`.cluster`), rewritten atomically at CREATE and removed by DROP;
+`RENAME TABLE` renames it along. In the WAL, `CreateTable` records
+for keyed tables carry the key ids in a trailing block that is
+written *only* when a key exists — unkeyed `CREATE` payloads are
+byte-identical to older builds. **Older binaries meeting a keyed
+`CreateTable` record fail the whole record decode (trailing
+bytes) and fence the node with `CorruptLog` — never a silent
+ignore.** Upgrade every node before creating keyed tables on a
+replicated cluster; a fenced node must be rebuilt/rejoined on the
+new binary. The same applies to view records (kinds 27/28 below).
+
+*Atomic upserts:* on replicated nodes (manual WAL and Raft) an
+upsert that updates is buffered and flushed as ONE `Batch`
+frame/entry — the `UpdateCommit`(s) and `Append`(s) commit or abort
+together on the leader, after restart replay, and on every
+follower. There is no crash window between the updates and the
+inserts. Backups are plain tree copies (`.primarykey` travels
+with the tree and lock state is excluded), so a backup-restored
+keyed table reopens keyed with its index rebuilt from the
+restored live rows.
+
+**TRUNCATE** empties one or more tables
+(`TRUNCATE [TABLE] [IF EXISTS] t1[, t2 …] [RESTART IDENTITY]`;
+the trailing placement `… [RESTART IDENTITY] [IF EXISTS]` is
+also accepted).
+On disk the rows are tombstoned (physical space returns at
+`VACUUM`), exactly as a whole-table `DELETE`. `RESTART IDENTITY`
+resets owned serial sequences to 1; on replicated nodes the reset
+is queued as a sequence op and becomes visible to followers with
+the leader's next logged write. `CONTINUE IDENTITY`, `CASCADE`
+and `RESTRICT` are accepted and ignored (there are no foreign
+keys); `TRUNCATE … PARTITION` and `ON CLUSTER` are refused.
+
+**CREATE TABLE AS** derives the schema from the query's output
+names/types (`CREATE TABLE t AS SELECT …`, optionally with an
+explicit renames list `CREATE TABLE t (a, b) AS SELECT …`;
+`IF NOT EXISTS` / `OR REPLACE` work as for `CREATE TABLE`).
+Text outputs are stored as dictionary text (`SYMBOL`). Duplicate
+or invalid output column names fail schema validation. Rows are
+loaded into a staging table (`__ctas_<pid>_<n>`) and published by
+renaming it into place — the rename is the commit point, so a
+crash before it leaves the final name untouched (an `OR REPLACE`
+target keeps its old contents) and the staging orphan is removed
+at next open; on replicated nodes the publish (drop of the
+replaced name + rename) rides one atomic `Batch` frame/entry.
+One residual window: on a *standalone* node with `OR REPLACE`, a
+crash exactly between dropping the old table and the rename
+loses the old table (the new one never appears) rather than
+publishing a partial one. Do not create user tables named with
+the reserved `__ctas_` prefix — discovery deletes them as
+staging orphans.
+
+**UPDATE … FROM** and **DELETE … USING** take exactly one plain
+source table (no joins, subqueries or views as the source);
+`SET`/`WHERE` may reference both tables, `RETURNING` sees the
+target row only. `UPDATE … FROM` errors when more than one source
+row matches a target row (as in PostgreSQL); `DELETE … USING`
+deletes on the first match. Target rows are matched back by
+PRIMARY KEY equality on keyed tables, or by null-safe full-row
+equality on unkeyed tables — so on an unkeyed table whose rows can
+be fully identical, one statement may touch every identical twin
+(PostgreSQL distinguishes them by `ctid`; this engine cannot).
+
+**Views.** `CREATE [OR REPLACE] VIEW name AS <query>` stores the
+defining query (validated at CREATE) and expands it at plan time
+wherever the view appears in `FROM`/joins; views over views work
+(depth-capped at 16). Definitions persist in
+`<root>/.views/{name}.sql`, travel with snapshots, and replicate
+as WAL kinds 27/28 — **older binaries refuse them as
+`CorruptLog`**, same upgrade rule as keyed tables. Views are
+read-only (`INSERT`/`UPDATE`/`DELETE` naming a view fails),
+explicit view column lists and materialized views are refused,
+and there is no dependency protection: dropping a table under a
+view leaves the view defined but its queries failing until the
+table exists again. `DROP VIEW [IF EXISTS] name[, …]` removes
+definitions.
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over
 psql, psycopg, JDBC, or any client that speaks `COPY FROM STDIN` /
 `TO STDOUT` (the gateway forwards it too; see
 [Gateway](#the-gateway)). Server-side file paths
-(`COPY t FROM '/path/file'`) are not supported.
+(`COPY t FROM '/path/file'`) are not supported. `COPY` into a
+table with a `PRIMARY KEY` is refused (`0A000`) — see
+[Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views);
+use `INSERT … ON CONFLICT` there.
 
 With psql, `\copy` is the client-side form (it streams the file over
 `COPY FROM STDIN`):
@@ -590,8 +805,18 @@ with cur.copy("COPY cp FROM STDIN WITH (FORMAT csv)") as copy:
 ```
 
 ```text
-42804: type error: invalid double literal: "not-a-number"
+42804: line 2: column "px": type error: invalid double literal: "not-a-number"
 ```
+
+A data error names the 1-based input line (or binary row) and, where it
+can be determined, the offending column — so a single bad row in a large
+file can be found directly. If the `COPY` carries a `HEADER`, that line
+is counted too.
+
+Each CSV option is independent: setting one does not reset the others to
+their PostgreSQL defaults. For example `WITH (FORMAT csv, NULL 'x')`
+still uses the comma delimiter and the double-quote quote character, and
+`WITH (FORMAT csv, DELIMITER '|')` still uses the default `NULL` marker.
 
 ```sql
 SELECT COUNT(*) FROM cp;
@@ -1202,7 +1427,7 @@ rolling value is needed. `DISTINCT` is refused for all of them.
 | `twap(ts, px)` | `double` / `numeric` | time-weighted average price (convention below) |
 | `regr_slope(Y,X)`, `regr_intercept(Y,X)` | `double` | regression slope / intercept |
 | `regr_count`, `regr_avgx`, `regr_avgy`, `regr_sxx`, `regr_syy`, `regr_sxy`, `regr_r2` | `bigint` / `double` | the other regression statistics from the same `(Y,X)` pairs |
-| `skewness(x)`, `kurtosis(x)` | `double` | population skewness `m3/m2^1.5`, excess kurtosis `m4/m2^2 - 3` |
+| `skewness(x)`, `kurtosis(x)` | `double` | bias-corrected **sample** skewness and sample excess kurtosis (PostgreSQL/pandas/Excel convention) |
 
 Aliases: `every` = `bool_and`; `prd` = `product`; `arg_max` = `max_by`;
 `arg_min` = `min_by`; `weighted_avg(weight, value)` = `wavg(weight, value)`
@@ -1245,10 +1470,21 @@ intercept; `regr_r2` returns NULL when X is constant and 1 when only Y is
 constant, as in PostgreSQL. Accumulation is relative to the first sample
 and rebased on merge, preserving precision for values with a large offset.
 
-`skewness` and `kurtosis` use population central moments with the same
-denominator `n` for every order: `skewness = m3 / m2^(3/2)` (NULL for fewer
-than 3 values), `kurtosis = m4 / m2^2 - 3` (excess kurtosis, NULL for fewer
-than 4 values). Both return NULL when the variance is zero.
+`skewness` and `kurtosis` use the bias-corrected **sample** estimators that
+PostgreSQL, pandas and Excel use (PostgreSQL has no population variants).
+Writing `s` for the sample standard deviation `sqrt(m2 * n / (n - 1))` and
+`m2`/`m3`/`m4` for the central moments divided by `n`:
+
+```text
+skewness = [n / ((n-1)(n-2))] * Σ ((x-mean)/s)^3     (NULL for n < 3)
+kurtosis = [n(n+1) / ((n-1)(n-2)(n-3))] * Σ ((x-mean)/s)^4
+           - 3(n-1)^2 / ((n-2)(n-3))                 (NULL for n < 4)
+```
+
+Both return NULL when the variance is zero. For example the asymmetric data
+`1, 2, 3, 4, 10` gives `skewness = 1.697056274847714` and
+`kurtosis = 3.1519999999999992` (the population forms would instead give
+`1.1384…` and `-0.212`).
 
 ```sql
 SELECT sym, bool_and(px > 100), count_if(px > 100), product(qty),
@@ -1483,10 +1719,18 @@ are coalesced server-side). Server-side cursors (`DECLARE`) are
 rejected with `0A000` — use `fetchmany` instead; psycopg cursor objects
 without a name work normally.
 
-Because statements autocommit, prefer `autocommit=True` unless you
-really want psycopg to drive `BEGIN`/`COMMIT`: `commit()` behaves as
-expected, but `rollback()` does not undo writes already applied (the
-documented deviation, verified in the check script).
+With the default `autocommit=False`, psycopg drives a real
+`BEGIN` … `COMMIT` and the ordinary script just works: create
+tables, insert into several of them, select them back (you see your
+own staged rows), delete, update, then `commit()` — your batch is
+invisible to everyone else until then, and `rollback()` genuinely
+discards everything still staged. Two behaviours to know about:
+`UPDATE`/`DELETE`/DDL inside the block run immediately (not covered
+by the transaction — a `WARNING` notice says so, and a later
+`rollback()` repeats a warning listing what remains applied; check
+`conn.pgconn.notices` / your notice handler), and `commit()` of a
+failed block discards all staged rows and reports `ROLLBACK`, as in
+PostgreSQL. See [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
 
 ## Replication (manual leader/replica)
 
@@ -1892,12 +2136,19 @@ each verified against the code/tests on this branch:
 - **One user, no privileges.** `--user` (default `esuyo`) is the only
   accepted name; nothing per-table. Password required unless
   `--auth trust`, which is refused on non-loopback listen addresses.
-- **No real transactions.** Autocommit underneath; `ROLLBACK` does not
-  undo applied writes (a WARNING is sent when the transaction wrote),
-  and a failed transaction rejects statements with `25P02` until
-  `ROLLBACK`. `SAVEPOINT` / `RELEASE SAVEPOINT` /
-  `ROLLBACK TO SAVEPOINT` are accepted no-ops that undo nothing (only
-  the aborted state is cleared, as in PostgreSQL). `BEGIN READ ONLY`
+- **Explicit transactions stage `INSERT`/`COPY FROM` (and
+  `INSERT … SELECT`)** (see
+  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): rows are
+  invisible to other sessions until `COMMIT` — atomically, across
+  day partitions and across several tables in one block —
+  `ROLLBACK`/disconnect/crash discard them, savepoints undo
+  correctly, and a failed block rejects statements with `25P02`
+  until rollback; `COMMIT` of a failed block discards everything
+  (tag `ROLLBACK`). Your own session reads its staged rows back.
+  `UPDATE`/`DELETE`/DDL inside a block run immediately with a
+  `WARNING` (staged rows publish first; `ROLLBACK` lists what
+  remains applied), and `COPY TO`/`SUBSCRIBE` by the owning session
+  while rows are staged is refused (`0A000`). `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce
   read-only.
 - **Unsupported SQL:** `MERGE`, correlated
@@ -1905,11 +2156,15 @@ each verified against the code/tests on this branch:
   query shapes" above (unsupported shapes fail with `0A000` rather
   than returning wrong rows; narrow catalog-query rewrites for
   psql/JDBC also exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)),
-  recursive CTEs,
-  `CREATE TABLE AS`, temporary tables, table/column
-  constraints and column options (`PRIMARY KEY`, `NOT NULL`, `DEFAULT`,
-  …), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`, server-side
-  cursors (`DECLARE`), `COPY (SELECT …)`, server-side `COPY` files.
+  recursive CTEs, temporary tables, table constraints other than
+  `PRIMARY KEY` and column options other than `PRIMARY KEY`
+  (`NOT NULL`, `DEFAULT`, … in `CREATE TABLE`; use `ALTER` for
+  defaults), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`,
+  server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
+  `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
+  `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
+  [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
   Unknown features fail with `0A000` and the connection stays usable.
 - **Types and values:** storage widths are `bool` 1 B (no NULL),
   `smallint` 2 B, `integer` 4 B, `long`/`timestamp`/`float` 8 B,
@@ -1920,8 +2175,13 @@ each verified against the code/tests on this branch:
   for fixed-width types — the minimum value of a
   type and float NaN read back as NULL; writing the minimum value is a
   `22003` error. `DATE` columns are stored as `TIMESTAMP` (UTC
-  midnight). Timestamps are nanoseconds in the engine but truncated to
-  microseconds on the wire; `::timestamptz` is treated as UTC.
+  midnight). Timestamps are nanoseconds in the engine and keep all nine
+  fractional digits; text results and text/CSV `COPY TO` render six by
+  default (PostgreSQL-compatible), or nine with
+  `SET esuyo_timestamp_precision = 9`. Binary wire/binary `COPY` remain
+  microsecond-fixed; `ts::text` always uses the six-digit cast. See
+  [Timestamp precision](#timestamp-precision-and-client-introspection-helpers);
+  `::timestamptz` is treated as UTC.
   Timestamp ± interval arithmetic **is** supported, including on a
   column (`SELECT ts + interval '1 day' FROM t`, and literal forms such
   as `'2026-12-11 10:00:00'::timestamp + interval '1 day'`), returning a
@@ -1976,9 +2236,12 @@ each verified against the code/tests on this branch:
 - **Catalogs are virtual stubs.** `pg_class`, `information_schema`,
   `pg_settings` etc. are generated views over the engine catalog;
   `pg_proc`/`pg_index`/`pg_constraint` and friends are empty, and some
-  psql describe shapes are best-effort. See
-  [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before scripting
-  against catalog output.
+  psql describe shapes are best-effort. The client-introspection views
+  `information_schema.table_constraints`, `key_column_usage`,
+  `constraint_column_usage`, `referential_constraints`, `views` and
+  `pg_stat_activity` are queryable with canonical columns but always
+  empty. See [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before
+  scripting against catalog output.
 - **Ordering:** without `ORDER BY`, row order is unspecified (storage
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data

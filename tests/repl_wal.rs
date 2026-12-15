@@ -51,6 +51,7 @@ fn wal_append_read_roundtrip_all_kinds() {
                     ColumnDef::new("px", ColumnType::Float).expect("col"),
                 ],
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
             1,
         )
@@ -341,6 +342,7 @@ fn wal_numeric_schema_and_data_roundtrip() {
             name: "nums".to_string(),
             schema,
             cluster_by: None,
+            primary_key: Vec::new(),
         },
         1,
     )

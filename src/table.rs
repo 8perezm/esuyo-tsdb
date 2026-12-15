@@ -1110,7 +1110,7 @@ impl Table {
         let ts_col = self
             .schema
             .iter()
-            .find(|c| c.ty == ColumnType::Timestamp)
+            .find(|c| c.is_timestamp_column())
             .map(|c| c.name.clone());
         let Some(ts_name) = ts_col.clone() else {
             return (None, true, None);
@@ -1292,10 +1292,7 @@ impl Table {
             rows = rows.min(r);
         }
         let rows = if rows == u64::MAX { 0 } else { rows };
-        let ts_idx = self
-            .schema
-            .iter()
-            .position(|c| c.ty == ColumnType::Timestamp);
+        let ts_idx = self.schema.iter().position(|c| c.is_timestamp_column());
         Ok(PartitionWriter {
             columns,
             var_blobs,

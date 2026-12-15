@@ -1729,6 +1729,62 @@ pub fn apply_function_scalar(
 ) -> Result<Value> {
     match name {
         "now" => Ok(Value::Timestamp(now_ns)),
+        // PostgreSQL client-introspection helpers. They are additive
+        // match arms: no existing function evaluation is changed.
+        "chr" => match args.first().copied().unwrap_or(ScalarRef::Null) {
+            ScalarRef::Null => Ok(Value::Null),
+            s => {
+                let n = scalar_as_i64(s).ok_or_else(|| {
+                    Error::TypeError(format!("chr requires an integer, got {}", scalar_kind(s)))
+                })?;
+                if n == 0 {
+                    return Err(Error::TypeError("chr(0) is not permitted".into()));
+                }
+                let code = u32::try_from(n)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| Error::TypeError(format!("chr({n}) is out of range")))?;
+                Ok(Value::Text(code.to_string()))
+            }
+        },
+        "ascii" => match args.first().copied().unwrap_or(ScalarRef::Null) {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Text(t) => Ok(Value::Long(t.chars().next().map_or(0, |c| c as u64 as i64))),
+            ScalarRef::Symbol(idx) => Ok(Value::Long(
+                dict.get(idx)
+                    .and_then(|t| t.chars().next())
+                    .map_or(0, |c| c as u64 as i64),
+            )),
+            other => Err(Error::TypeError(format!(
+                "ascii requires text, got {}",
+                scalar_kind(other)
+            ))),
+        },
+        "pg_typeof" => {
+            // Report the PostgreSQL spelling of the argument's runtime
+            // kind. Integer literals are i64 in this engine, hence
+            // `bigint` (truthful for the value actually stored).
+            let name = match args.first().copied().unwrap_or(ScalarRef::Null) {
+                ScalarRef::Null => "unknown",
+                ScalarRef::Bool(_) => "boolean",
+                ScalarRef::Long(_) => "bigint",
+                ScalarRef::Float(_) => "double precision",
+                ScalarRef::Timestamp(_) => "timestamp without time zone",
+                ScalarRef::Text(_) | ScalarRef::Symbol(_) => "text",
+                ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => {
+                    "numeric"
+                }
+                ScalarRef::Uuid(_) => "uuid",
+            };
+            Ok(Value::Text(name.to_string()))
+        }
+        "pg_is_in_recovery" => Ok(Value::Bool(crate::sql::pg_funcs::in_recovery())),
+        "txid_current" | "pg_current_xact_id" => {
+            Ok(Value::Long(crate::sql::pg_funcs::next_xact_id()))
+        }
+        "pg_postmaster_start_time" => {
+            Ok(Value::Timestamp(crate::sql::pg_funcs::postmaster_start_ns()))
+        }
         "gen_random_uuid" | "gen_random_guid" => crate::uuid::Uuid::gen_random().map(Value::Uuid),
         "abs" => match args.first().copied().unwrap_or(ScalarRef::Null) {
             ScalarRef::Null => Ok(Value::Null),
@@ -3990,6 +4046,18 @@ fn typed_arith(
     result_ty: SqlType,
     len: usize,
 ) -> Option<Result<Vector<'static>>> {
+    // DATE operands are carried type-erased as midnight `TimestampVec`s, so
+    // `i64_col` would happily feed their nanoseconds to the integer kernel.
+    // `date - date` is typed `Int` but means whole *days* (see
+    // `apply_binary_scalar`'s `date_diff_days` arm); raw subtraction not
+    // only overflows i32 for any gap, it returns the wrong unit.
+    // `DATE '…'` literals escape this kernel only because they stay a
+    // `Vector::Const(Value::Date)` that `i64_col` refuses — casts and
+    // columns do not. Route every DATE arithmetic expression through the
+    // scalar kernel so both forms agree.
+    if left_ty == SqlType::Date || right_ty == SqlType::Date {
+        return None;
+    }
     match result_ty {
         SqlType::Float => {
             let a = num_col(lv)?;
@@ -5699,7 +5767,7 @@ pub fn eval_group_expr(
             apply_function_scalar(
                 "extract",
                 &scalars,
-                if field.eq_ignore_ascii_case("epoch") {
+                if extract_float_field(field, 0).is_some() {
                     SqlType::Float
                 } else {
                     SqlType::Long

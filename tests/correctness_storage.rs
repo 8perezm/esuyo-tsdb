@@ -491,6 +491,7 @@ fn sealed_overlap_large_body_replay_and_divergence() {
                 name: "trades".to_string(),
                 schema: trades_schema(),
                 cluster_by: Some("sym".to_string()),
+                primary_key: Vec::new(),
             },
         ))
         .expect("create clustered");
@@ -760,6 +761,7 @@ fn divergent_overlap_rejected_identical_overlap_ok() {
                 name: "trades".to_string(),
                 schema: trades_schema(),
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("create");
@@ -869,6 +871,7 @@ fn sealed_overlap_verification_across_reordering() {
                 name: "trades".to_string(),
                 schema: trades_schema(),
                 cluster_by: Some("sym".to_string()),
+                primary_key: Vec::new(),
             },
         ))
         .expect("create clustered");
@@ -1683,6 +1686,7 @@ fn snapshot_install_failure_reopens_engine() {
                 name: "trades".to_string(),
                 schema: trades_schema(),
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("replica create");
@@ -1763,6 +1767,7 @@ fn snapshot_install_dir_sync_failure_rolls_back() {
                 name: "trades".to_string(),
                 schema: trades_schema(),
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("replica create");

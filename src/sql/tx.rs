@@ -2591,6 +2591,68 @@ impl CopyJournal {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Multi-table standalone commit groups (explicit transactions):
+// per-table journals above decide nothing on their own when the
+// transactions belong to a group. The commit writes an INTENT file
+// (`txg-<gid>`, one txid per line) and fsyncs it BEFORE any journal
+// COMMIT; after every journal COMMIT is fsynced it writes the
+// DECIDED marker (`txg-<gid>.decided`). Recovery
+// (`partition::recover_copy_journals`) rolls grouped journals
+// forward only when the decided marker exists, and discards them
+// (even with a journal COMMIT present) when it does not — so a
+// crash at any point publishes all tables or none. Ungrouped
+// journals (COPY) are unaffected.
+// ---------------------------------------------------------------------------
+
+/// Path of a commit-group intent file: `<root>/.tx/txg-<gid>`.
+pub(crate) fn tx_group_intent_path(root: &Path, gid: u64) -> PathBuf {
+    root.join(".tx").join(format!("txg-{gid}"))
+}
+
+/// Path of a commit-group decided marker: `<root>/.tx/txg-<gid>.decided`.
+pub(crate) fn tx_group_decided_path(root: &Path, gid: u64) -> PathBuf {
+    root.join(".tx").join(format!("txg-{gid}.decided"))
+}
+
+/// Write one group file (intent or decided marker) listing `txids`,
+/// one per line, fsynced with its directory.
+pub(crate) fn write_tx_group(root: &Path, gid: u64, txids: &[u64], decided: bool) -> Result<()> {
+    use std::io::Write as _;
+    let dir = root.join(".tx");
+    std::fs::create_dir_all(&dir)?;
+    let path = if decided {
+        tx_group_decided_path(root, gid)
+    } else {
+        tx_group_intent_path(root, gid)
+    };
+    let mut content = String::new();
+    for txid in txids {
+        content.push_str(&txid.to_string());
+        content.push('\n');
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    partition::sync_dir(&dir)?;
+    Ok(())
+}
+
+/// Delete a group's intent + decided files (best effort, dir-synced).
+pub(crate) fn remove_tx_group_files(root: &Path, gid: u64) {
+    for path in [
+        tx_group_intent_path(root, gid),
+        tx_group_decided_path(root, gid),
+    ] {
+        let _ = std::fs::remove_file(&path);
+    }
+    partition::sync_dir_best_effort(&root.join(".tx"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
