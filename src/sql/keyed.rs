@@ -166,7 +166,7 @@ fn push_tagged(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
 /// Canonical decimal spelling for keys: `Decimal` equality is by
 /// value, but `to_display_string` keeps the declared scale's trailing
 /// zeros (`1.0` vs `1.00`), so trim them (and normalise `-0` to `0`).
-fn decimal_key_string(d: &Decimal) -> String {
+pub(crate) fn decimal_key_string(d: &Decimal) -> String {
     let s = d.to_display_string();
     if !s.contains('.') {
         return if s == "-0" { "0".to_string() } else { s };

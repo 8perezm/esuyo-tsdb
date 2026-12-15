@@ -11,6 +11,7 @@
 //! shape of the parsed statement.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use sqlparser::ast as sast;
 
@@ -3042,6 +3043,129 @@ fn interval_extract_expr(field: &str, ns: i64) -> Option<sast::Expr> {
     })
 }
 
+/// Literal string / numeric-oid argument of a size-function call
+/// (unwrapping `'x'::regclass` casts). Numeric arguments come back
+/// prefixed `\0oid:` so the caller can resolve synthetic oids.
+fn size_arg_literal(expr: &sast::Expr) -> Option<String> {
+    match expr {
+        sast::Expr::Value(v) => match &v.value {
+            sast::Value::SingleQuotedString(s) | sast::Value::DoubleQuotedString(s) => {
+                Some(s.clone())
+            }
+            sast::Value::Number(n, _) => Some(format!("\0oid:{n}")),
+            _ => None,
+        },
+        sast::Expr::Cast { expr, .. } => size_arg_literal(expr),
+        _ => None,
+    }
+}
+
+/// Total bytes of every file under a partition directory tree.
+fn dir_tree_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => stack.push(path),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// Bytes of `handle`'s on-disk partition data (0 for mem tables).
+fn table_dir_bytes(handle: &super::catalog::TableHandle) -> u64 {
+    if handle.is_in_memory() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(dates) = handle.list_dates() {
+        for date in dates {
+            if let Ok(snap) = handle.disk_snapshot(date) {
+                total += dir_tree_bytes(snap.partition.path());
+            }
+        }
+    }
+    total
+}
+
+/// Measured byte count for a `pg_*_size('<name-or-oid>')` literal
+/// call, or `None` to keep the scalar-stub fallback.
+fn pg_size_literal(engine: &crate::Engine, fname: &str, arg: &sast::Expr) -> Option<u64> {
+    let raw = size_arg_literal(arg)?;
+    // Resolve the argument to (index arc, table handle) — exactly
+    // one of them where the name/oid is known.
+    let (index_arc, table_handle) = if let Some(oid_s) = raw.strip_prefix("\0oid:") {
+        let oid: i64 = oid_s.parse().ok()?;
+        if (600_000..600_000 + engine.all_indexes().len() as i64).contains(&oid) {
+            let arc = engine
+                .all_indexes()
+                .into_iter()
+                .nth((oid - 600_000) as usize)?;
+            let handle = engine.lookup_table(&arc.def.table).ok()?;
+            (Some(arc), Some(handle))
+        } else {
+            return None;
+        }
+    } else {
+        let name = raw.rsplit('.').next().unwrap_or(&raw);
+        match engine
+            .all_indexes()
+            .into_iter()
+            .find(|i| i.def.name.eq_ignore_ascii_case(name))
+        {
+            Some(arc) => {
+                let handle = engine.lookup_table(&arc.def.table).ok()?;
+                (Some(arc), Some(handle))
+            }
+            None => match engine.lookup_table(name) {
+                Ok(handle) => (None, Some(handle)),
+                Err(_) => return None,
+            },
+        }
+    };
+    let index_bytes = |arc: &Arc<super::indexes::SecondaryIndex>,
+                       h: &super::catalog::TableHandle| { arc.disk_bytes(h) };
+    match fname {
+        "pg_relation_size" => match (&index_arc, &table_handle) {
+            (Some(arc), Some(h)) => Some(index_bytes(arc, h)),
+            (None, Some(h)) => Some(table_dir_bytes(h)),
+            _ => None,
+        },
+        "pg_table_size" => match (&index_arc, &table_handle) {
+            (None, Some(h)) => Some(table_dir_bytes(h)),
+            _ => None,
+        },
+        "pg_indexes_size" => {
+            let h = table_handle?;
+            let mut total = 0u64;
+            for arc in engine.indexes_for_table(h.name()) {
+                total += index_bytes(&arc, &h);
+            }
+            Some(total)
+        }
+        "pg_total_relation_size" => match (&index_arc, &table_handle) {
+            (Some(arc), Some(h)) => Some(index_bytes(arc, h)),
+            (None, Some(h)) => {
+                let mut total = table_dir_bytes(h);
+                for arc in engine.indexes_for_table(h.name()) {
+                    total += index_bytes(&arc, h);
+                }
+                Some(total)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn rewrite_expr(
     engine: &crate::Engine,
     expr: &mut sast::Expr,
@@ -3068,6 +3192,39 @@ fn rewrite_expr(
                 };
                 *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
                 return;
+            }
+        }
+    }
+    // Size functions with a literal relation argument fold to the
+    // measured byte count at rewrite time (the scalar stubs in
+    // `expr.rs` have no engine access and return a placeholder):
+    // `pg_relation_size('<index>')` reports the index sidecar /
+    // `.gidx` bytes, `pg_indexes_size('<table>')` the sum over the
+    // table's indexes, table forms report partition-directory
+    // bytes. Non-literal arguments keep the stub behavior.
+    if let sast::Expr::Function(f) = expr {
+        let fname = f
+            .name
+            .0
+            .last()
+            .map(|p| match p {
+                sast::ObjectNamePart::Identifier(i) => i.value.to_ascii_lowercase(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        if matches!(
+            fname.as_str(),
+            "pg_relation_size" | "pg_table_size" | "pg_indexes_size" | "pg_total_relation_size"
+        ) {
+            let first_arg = match &f.args {
+                sast::FunctionArguments::List(list) => list.args.first(),
+                _ => None,
+            };
+            if let Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(arg))) = first_arg {
+                if let Some(bytes) = pg_size_literal(engine, &fname, arg) {
+                    *expr = sast::Expr::Value(sast::Value::Number(bytes.to_string(), false).into());
+                    return;
+                }
             }
         }
     }
@@ -5898,6 +6055,9 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Internal: key-ordinal rows backing LATERAL unnest(indkey/conkey)
     // reflection queries (appended last so all other oids stay stable).
     "_key_columns",
+    // Secondary-index statistics (appended after `_key_columns` so
+    // every oid above stays stable).
+    "pg_stat_user_indexes",
 ];
 
 /// Whether `name` is a virtual catalog/view relation (legacy list or
@@ -6576,6 +6736,16 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("analyze_count", long),
             ("autoanalyze_count", long),
         ]),
+        "pg_stat_user_indexes" => s(&[
+            ("relid", long),
+            ("indexrelid", long),
+            ("schemaname", text),
+            ("relname", text),
+            ("indexrelname", text),
+            ("idx_scan", long),
+            ("idx_tup_read", long),
+            ("idx_tup_fetch", long),
+        ]),
         "pg_stat_statements" => s(&[
             ("userid", long),
             ("dbid", long),
@@ -7151,6 +7321,14 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 .map_or(0, |p| p as i64)
     };
 
+    // Secondary indexes (CREATE INDEX): synthetic oids
+    // 600_000 + registry position (sorted by name), disjoint from
+    // constraint-index oids (500_000+) and constraint oids
+    // (400_000+). Shared by pg_class / pg_index / pg_indexes below
+    // so every reflection join agrees.
+    let sec_indexes = engine.all_indexes();
+    let sec_oid_of = |pos: usize| -> i64 { 600_000 + pos as i64 };
+
     // --- pg_namespace ---
     defs.push((
         "pg_namespace".into(),
@@ -7186,8 +7364,11 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         .collect();
     // Tables with a backing index (PK / UNIQUE): used by
     // pg_class.relhasindex (N15), which psql `\d+` relies on.
-    let indexed_tables: HashSet<String> =
+    let mut indexed_tables: HashSet<String> =
         index_constraints.iter().map(|c| c.table.clone()).collect();
+    for index in &sec_indexes {
+        indexed_tables.insert(index.def.table.clone());
+    }
 
     // All relations (users + virtuals) for pg_class / pg_attribute.
     #[derive(Clone)]
@@ -7237,6 +7418,23 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         rels.push(RelInfo {
             name: c.name.clone(),
             oid: index_oid_of(c),
+            namespace: NS_PUBLIC,
+            kind: "i",
+            schema,
+            rows: 0,
+        });
+    }
+    // Secondary indexes (CREATE INDEX, relkind 'i'): psql `\di`,
+    // `\d <table>` and pg_get_indexdef resolve through
+    // pg_index.indexrelid, which is exactly `sec_oid_of(pos)`.
+    for (pos, index) in sec_indexes.iter().enumerate() {
+        let schema = users
+            .iter()
+            .find(|u| u.name.eq_ignore_ascii_case(&index.def.table))
+            .map_or_else(Vec::new, |u| u.schema.clone());
+        rels.push(RelInfo {
+            name: index.def.name.clone(),
+            oid: sec_oid_of(pos),
             namespace: NS_PUBLIC,
             kind: "i",
             schema,
@@ -7840,6 +8038,60 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             })
             .collect(),
     ));
+    // Secondary-index pg_index rows (appended to the def above):
+    // indisunique from the definition; PRIMARY KEY bit always
+    // false (a unique index is not a constraint — pg_constraint
+    // gains no row). pg_get_indexdef resolves via the side-channel
+    // definition registry keyed by the same synthetic oid.
+    if let Some(def) = defs.iter_mut().find(|(n, _, _)| n == "pg_index") {
+        for (pos, index) in sec_indexes.iter().enumerate() {
+            let table = &index.def.table;
+            let owner = users.iter().find(|u| u.name.eq_ignore_ascii_case(table));
+            let relid = owner.map_or(0, |u| u.oid);
+            let col_positions: Vec<i64> = owner
+                .map(|u| {
+                    index
+                        .def
+                        .columns
+                        .iter()
+                        .map(|name| {
+                            u.schema
+                                .iter()
+                                .position(|d| d.name.eq_ignore_ascii_case(name))
+                                .map_or(0, |p| p as i64 + 1)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let indkey = col_positions
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            super::catalog_meta::set_definition(sec_oid_of(pos), index.def.definition_sql());
+            def.2.push(vec![
+                lng(sec_oid_of(pos)),
+                lng(relid),
+                lng(col_positions.len() as i64),
+                lng(col_positions.len() as i64),
+                boolean(index.def.unique),
+                boolean(false),
+                boolean(false),
+                boolean(true),
+                boolean(false),
+                boolean(true),
+                boolean(false),
+                boolean(true),
+                boolean(true),
+                boolean(false),
+                txt(&indkey),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+            ]);
+        }
+    }
     defs.push((
         "pg_constraint".into(),
         vec![
@@ -8471,6 +8723,76 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             ]],
         };
         defs.push(("esuyo_replication".into(), schema, rows));
+    }
+
+    // --- pg_indexes ---------------------------------------------------
+    // One row per index: constraint backing indexes (PK/UNIQUE)
+    // plus every secondary CREATE INDEX definition. Pushed before
+    // the empty-stub sweep below so the view carries real rows.
+    {
+        let mut pg_indexes_rows: Vec<Vec<Value>> = Vec::new();
+        for c in &index_constraints {
+            pg_indexes_rows.push(vec![
+                txt("public"),
+                txt(&c.table),
+                txt(&c.name),
+                nul(),
+                txt(&format!(
+                    "CREATE UNIQUE INDEX {} ON public.{} USING btree ({})",
+                    c.name,
+                    c.table,
+                    c.columns.join(", ")
+                )),
+            ]);
+        }
+        for index in &sec_indexes {
+            pg_indexes_rows.push(vec![
+                txt("public"),
+                txt(&index.def.table),
+                txt(&index.def.name),
+                nul(),
+                txt(&index.def.definition_sql()),
+            ]);
+        }
+        defs.push((
+            "pg_indexes".into(),
+            vec![
+                col("schemaname", ColumnType::Symbol),
+                col("tablename", ColumnType::Symbol),
+                col("indexname", ColumnType::Symbol),
+                col("tablespace", ColumnType::Symbol),
+                col("indexdef", ColumnType::Symbol),
+            ],
+            pg_indexes_rows,
+        ));
+    }
+
+    // --- pg_stat_user_indexes -------------------------------------------
+    // One row per secondary CREATE INDEX: cumulative seek counts
+    // served by the entry-cache path (grouped-symbol `.gidx` seeks
+    // are not counted here — no per-index counter exists on that
+    // path — so those rows read 0 until a seek goes through the
+    // secondary cache).
+    {
+        let mut stat_rows: Vec<Vec<Value>> = Vec::new();
+        for (pos, index) in sec_indexes.iter().enumerate() {
+            let (idx_scan, idx_tup_read) = index.stats();
+            stat_rows.push(vec![
+                lng(table_oid(engine, &index.def.table)),
+                lng(sec_oid_of(pos)),
+                txt("public"),
+                txt(&index.def.table),
+                txt(&index.def.name),
+                lng(idx_scan as i64),
+                lng(idx_tup_read as i64),
+                nul(), // idx_tup_fetch: heap fetches not tracked separately
+            ]);
+        }
+        defs.push((
+            "pg_stat_user_indexes".into(),
+            compat_view_schema("pg_stat_user_indexes").expect("schema"),
+            stat_rows,
+        ));
     }
 
     // --- empty catalog/view stubs -------------------------------------

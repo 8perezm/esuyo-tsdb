@@ -119,6 +119,21 @@ pub enum LogicalPlan {
         /// see `super::udf` dependency handling at DROP).
         cascade: bool,
     },
+    /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (cols)`
+    /// (see `super::indexes`).
+    CreateIndex {
+        /// The validated index definition.
+        def: super::indexes::IndexDef,
+        /// `IF NOT EXISTS` was given.
+        if_not_exists: bool,
+    },
+    /// `DROP INDEX [IF EXISTS] <name>[, ...]`.
+    DropIndex {
+        /// Index names (normalized).
+        names: Vec<String>,
+        /// `IF EXISTS` was given.
+        if_exists: bool,
+    },
     /// `UPDATE <table> SET ... FROM <source> [WHERE ...]`:
     /// assignments/WHERE are planned over the combined
     /// target++source scope (source columns offset by the target
@@ -2189,6 +2204,7 @@ pub fn plan_statement(
         sast::Statement::Truncate(tr) => plan_truncate(tr),
         sast::Statement::CreateView(cv) => plan_create_view(engine, cv, &base_ctx),
         sast::Statement::CreateFunction(cf) => plan_create_function(engine, cf, &base_ctx),
+        sast::Statement::CreateIndex(ci) => plan_create_index(engine, ci),
         sast::Statement::DropFunction(df) => plan_drop_function(df),
         sast::Statement::AlterTable(at) => plan_alter_statement(engine, at, &base_ctx.ts),
         sast::Statement::Insert(ins) => plan_insert(engine, ins, &base_ctx),
@@ -2215,6 +2231,10 @@ pub fn plan_statement(
                     if_exists: *if_exists,
                 }),
                 sast::ObjectType::View => Ok(LogicalPlan::DropView {
+                    names: obj_names,
+                    if_exists: *if_exists,
+                }),
+                sast::ObjectType::Index => Ok(LogicalPlan::DropIndex {
                     names: obj_names,
                     if_exists: *if_exists,
                 }),
@@ -2593,6 +2613,87 @@ fn plan_create_view(
         name,
         query_sql: cv.query.to_string(),
         or_replace: cv.or_replace,
+    })
+}
+
+/// Plan `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table
+/// (col[, ...])`. The table and columns are resolved against the
+/// catalog now (PostgreSQL validates at CREATE); an unnamed index
+/// gets the PostgreSQL default name `{table}_{cols}_idx`.
+/// CONCURRENTLY, partial predicates, INCLUDE columns, non-btree
+/// access methods and NULLS NOT DISTINCT are refused explicitly.
+/// Column ASC/DESC and NULL ordering modifiers are accepted and
+/// ignored: equality/IN/range seeks are direction-independent.
+fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<LogicalPlan> {
+    if ci.concurrently || ci.r#async {
+        return unsupported("CREATE INDEX CONCURRENTLY");
+    }
+    if ci.predicate.is_some() {
+        return unsupported("partial CREATE INDEX ... WHERE");
+    }
+    if !ci.include.is_empty() {
+        return unsupported("CREATE INDEX ... INCLUDE");
+    }
+    if !ci.with.is_empty() || !ci.index_options.is_empty() || !ci.alter_options.is_empty() {
+        return unsupported("CREATE INDEX ... WITH / index options");
+    }
+    if let Some(using) = &ci.using {
+        if !matches!(using, sast::IndexType::BTree) {
+            return unsupported(format!("index access method {using} (only btree)"));
+        }
+    }
+    if ci.nulls_distinct == Some(false) {
+        return unsupported("CREATE UNIQUE INDEX ... NULLS NOT DISTINCT");
+    }
+    if ci.columns.is_empty() {
+        return type_error("CREATE INDEX has no columns");
+    }
+    let table = object_name_last(&ci.table_name)?;
+    let handle = engine.lookup_table(&table)?;
+    let schema = handle.schema();
+    let mut columns: Vec<String> = Vec::with_capacity(ci.columns.len());
+    for ic in &ci.columns {
+        if ic.operator_class.is_some() {
+            return unsupported("index operator classes");
+        }
+        let raw = match &ic.column.expr {
+            AstExpr::Identifier(id) => norm_ident(id),
+            AstExpr::CompoundIdentifier(parts) => {
+                // `t.col` spelling: resolve on the last part.
+                match parts.last() {
+                    Some(id) => norm_ident(id),
+                    None => return unsupported("empty index column name"),
+                }
+            }
+            _ => return unsupported("expression indexes"),
+        };
+        let canonical = schema
+            .iter()
+            .find(|c| c.name == raw || c.name.eq_ignore_ascii_case(&raw))
+            .map(|c| c.name.clone())
+            .ok_or_else(|| {
+                Error::UnknownColumn(format!("column {raw:?} does not exist on table {table:?}"))
+            })?;
+        if columns.contains(&canonical) {
+            return type_error(format!(
+                "column {canonical:?} appears more than once in CREATE INDEX"
+            ));
+        }
+        columns.push(canonical);
+    }
+    let name = match &ci.name {
+        Some(n) => object_name_last(n)?,
+        None => format!("{}_{}_idx", table, columns.join("_")),
+    };
+    validate_name(&name)?;
+    Ok(LogicalPlan::CreateIndex {
+        def: super::indexes::IndexDef {
+            name,
+            table,
+            columns,
+            unique: ci.unique,
+        },
+        if_not_exists: ci.if_not_exists,
     })
 }
 
@@ -3112,6 +3213,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "pg_postmaster_start_time"
             | "pg_relation_is_publishable"
             | "pg_relation_size"
+            | "pg_indexes_size"
             | "pg_size_pretty"
             | "pg_sleep"
             | "pg_statistics_obj_is_visible"
@@ -14709,6 +14811,7 @@ impl<'a> ExprPlanner<'a> {
             | "pg_total_relation_size"
             | "pg_relation_size"
             | "pg_table_size"
+            | "pg_indexes_size"
             | "pg_tablespace_size"
             | "pg_database_size_pretty" => {
                 // pg_relation_size also has a (relid, fork) form.

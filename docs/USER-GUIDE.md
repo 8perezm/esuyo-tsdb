@@ -1049,6 +1049,123 @@ cloned). Only when some argument rows are NULL does it mask the
 body vector (falling back to per-row evaluation on the non-NULL
 rows if the body itself errors).
 
+## Indexes: CREATE INDEX, UNIQUE, DROP INDEX
+
+`CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (col [, …])`
+registers a secondary index; an omitted name gets the PostgreSQL
+default (`{table}_{cols}_idx`). `DROP INDEX [IF EXISTS] name`
+removes it. Definitions persist in `<root>/.indexes/{name}.sql`,
+travel with snapshots, and replicate as WAL kinds 31/32 — **older
+binaries refuse them as `CorruptLog`**, same upgrade rule as
+keyed tables and views. Dropping a table drops its indexes;
+renaming a table retargets them.
+
+Rolling upgrades: upgrade every node before issuing index DDL
+through a leader. An old binary that meets a kind-31/32 record
+stops with `CorruptLog` (it does not silently skip the DDL);
+restart it on the new binary and it catches up normally — by
+snapshot (definitions ride the snapshot payload tree) or by WAL
+replay. Index DDL issued while a follower is down is not lost:
+the follower receives the definition on catch-up and builds its
+sidecars in the background before serving index-accelerated /
+unique-checked paths for the affected partitions (scans and the
+scan-based uniqueness fallback cover the gap).
+
+What an index accelerates (the planner still falls back to a scan
+whenever an index does not look selective enough — results are
+always identical either way; `EXPLAIN` shows an
+`Index Scan using … (ready)` line when a built index bounds the
+query, an `Index Name` in `FORMAT JSON` plans, and a
+`(index … building)` note while a background build is still
+running):
+
+- **SYMBOL columns** reuse the grouped per-partition slices
+  (`WHERE sym = 'AAA'`, `sym IN (…)`, per-symbol `GROUP BY` /
+  `LATEST ON … PARTITION BY` candidates) — on clustered tables
+  these already existed without `CREATE INDEX`.
+- **Other single columns** (integer, timestamp, float, boolean,
+  UUID, text): equality/`IN` point lookups and range filters
+  (`col >= a AND col < b`) on unclustered tables, via sorted
+  per-partition entry files (below). A timestamp range combined
+  with an indexed equality intersects the index candidates with
+  the ts window instead of scanning the window.
+- **Composite indexes**: equality/`IN` on a leading prefix of the
+  columns, plus a range on the next column after an equality
+  prefix.
+
+Entry structures are **persisted sidecar files**
+(`<partition-dir>/<index>.sidx`, written atomically with a
+generation + row-count + checksum header, like `.gidx`): a stale
+or damaged sidecar is detected and rebuilt, never trusted.
+Builds run on **background threads** — after `CREATE INDEX`, at
+engine open for partitions whose sidecar is missing or stale,
+and lazily when a query first meets a new partition. The table
+stays readable and writable throughout; until a partition's
+index is ready its queries scan (and `EXPLAIN` says so). Appends
+to the active partition extend the index through an unsorted
+tail segment (writes never rebuild or merge the sorted run), and
+caches are fingerprint-validated against partition state
+(generation, overlays, row count), rebuilt from live rows
+whenever anything is in doubt — including after `UPDATE`/
+`DELETE` overlays and `TRUNCATE`.
+
+**`CREATE UNIQUE INDEX`** enforces uniqueness on every write
+path — `INSERT` (including multi-row batches, which are atomic:
+nothing lands on violation), `COPY`, and `UPDATE` — with
+violations reported as SQLSTATE `23505` naming the index.
+Checks run against the built index entries (O(log n) per
+proposed key; one tail hash-set per statement covers rows
+appended since the last merge) under the same table write locks
+that serialize the append itself, so the check and the WAL
+append are atomic with respect to other writers: two concurrent
+sessions inserting the same key produce exactly one winner and
+one `23505` (also across explicit transactions, whose check runs
+at `COMMIT` under the commit lock, and on a Raft leader, whose
+check precedes proposal under the same locks). While an index
+is still building, enforcement falls back to a scan of live
+keys — correct at any moment, just slower. Semantics are
+PostgreSQL's: **NULLS DISTINCT** (a row with any NULL indexed
+component is exempt), key swaps within one `UPDATE` statement
+are legal, and creating the index over data that already
+contains duplicates fails with `23505` without registering
+anything. A unique index is *not* a constraint: no
+`pg_constraint` row appears, and `ON CONFLICT` does not target
+it.
+
+`ALTER TABLE` keeps definitions consistent everywhere (catalog,
+persisted files, replication): `DROP COLUMN` drops dependent
+indexes, `ALTER COLUMN … TYPE` (retype) drops them, and
+`RENAME COLUMN` rewrites the definition to the new name.
+`TRUNCATE` empties the table; indexes stay registered and stay
+correct (stale entries are fingerprint-invalidated and rebuilt).
+
+Limitations:
+
+- Only plain `btree` indexes on named columns: `USING` other
+  methods, expressions, `INCLUDE`, predicates (`WHERE`), index
+  parameters, `NULLS NOT DISTINCT`, and `CONCURRENTLY` are
+  refused rather than approximated.
+- `ORDER BY <indexed column> LIMIT n`, `MIN`/`MAX` over an
+  indexed column, and equality joins do not yet seek through
+  secondary entry files (except the existing grouped-symbol
+  paths); they execute as before.
+- Replication fixed point: a follower applies index definitions
+  from the WAL before the rows they cover, so enforcement on the
+  follower follows the leader's ordering.
+
+Secondary indexes appear in the catalogs like PostgreSQL's:
+a `pg_class` row with `relkind = 'i'`, a `pg_index` row
+(`indisunique` from the definition; `pg_get_indexdef` resolves),
+and rows in `pg_indexes` (which also lists PRIMARY KEY / UNIQUE
+constraint backing indexes). psql `\di` and `\d <table>` see
+them through those catalogs. `pg_stat_user_indexes` reports
+cumulative `idx_scan`/`idx_tup_read` per index (grouped-symbol
+`.gidx` seeks are not counted there), and the size functions
+measure real bytes: `pg_relation_size('<index>')` (sidecar /
+`.gidx` bytes), `pg_indexes_size('<table>')`, `pg_table_size`
+and `pg_total_relation_size('<table>')` (partition-directory
+bytes, folded at plan time for literal arguments).
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over

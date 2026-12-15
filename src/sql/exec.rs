@@ -850,6 +850,8 @@ pub fn execute_plan<'a>(
                 | LogicalPlan::DropView { .. }
                 | LogicalPlan::CreateFunction { .. }
                 | LogicalPlan::DropFunction { .. }
+                | LogicalPlan::CreateIndex { .. }
+                | LogicalPlan::DropIndex { .. }
                 | LogicalPlan::UpdateFrom { .. }
                 | LogicalPlan::DeleteUsing { .. }
                 | LogicalPlan::Drop { .. }
@@ -983,6 +985,12 @@ pub fn execute_plan<'a>(
             if_exists,
             cascade,
         } => execute_drop_function(engine, targets, *if_exists, *cascade, stats.cancel_token()),
+        LogicalPlan::CreateIndex { def, if_not_exists } => {
+            execute_create_index(engine, def, *if_not_exists, stats.cancel_token())
+        }
+        LogicalPlan::DropIndex { names, if_exists } => {
+            execute_drop_index(engine, names, *if_exists, stats.cancel_token())
+        }
         LogicalPlan::UpdateFrom {
             table,
             source_table,
@@ -1127,6 +1135,14 @@ pub fn execute_plan<'a>(
             json,
         } => {
             let mut lines = super::query_shapes::explain_lines(inner);
+            // Text EXPLAIN names the registered index that can
+            // bound the query (FORMAT JSON unchanged — see
+            // USER-GUIDE "Indexes").
+            if !*json {
+                if let Some(line) = explain_index_line(engine, inner, dict, now_ns) {
+                    lines.push(line);
+                }
+            }
             let mut actual_rows = 0usize;
             let mut elapsed_ms = 0.0f64;
             if *analyze {
@@ -3575,6 +3591,7 @@ fn mutation_conjuncts(where_expr: Option<&Expr>) -> Vec<Expr> {
 /// this is the full `[0, rows)` range.
 #[allow(clippy::too_many_arguments)]
 fn mutation_selection(
+    engine: &crate::Engine,
     handle: &TableHandle,
     date: Date,
     schema: &[ColumnDef],
@@ -3590,7 +3607,17 @@ fn mutation_selection(
         return SourceSelection::Range(0..source.row_count());
     }
     attr_selection(
-        handle, date, schema, source, designated, pruning, conjuncts, dict, now_ns, true,
+        handle,
+        date,
+        schema,
+        source,
+        designated,
+        pruning,
+        conjuncts,
+        dict,
+        now_ns,
+        Some(engine),
+        true,
     )
     .0
 }
@@ -3854,8 +3881,8 @@ fn execute_delete(
         let seq_sensitive = where_expr.is_some_and(expr_uses_sequence);
         let use_index = !seq_sensitive && !mutation_legacy_scan() && engine.use_attributes();
         let sel = mutation_selection(
-            &handle, *date, schema, &source, designated, &pruning, &conjuncts, dict, now_ns,
-            use_index,
+            engine, &handle, *date, schema, &source, designated, &pruning, &conjuncts, dict,
+            now_ns, use_index,
         );
         let (skipped_ts, skipped_index) = selection_skipped(snapshot_end, &sel);
         stats.rows_skipped_by_ts_search += skipped_ts;
@@ -5834,7 +5861,8 @@ fn scan_update_partition(
         || where_expr.is_some_and(expr_uses_sequence);
     let use_index = !legacy && engine.use_attributes();
     let sel = mutation_selection(
-        handle, date, schema, &source, designated, pruning, conjuncts, dict, now_ns, use_index,
+        engine, handle, date, schema, &source, designated, pruning, conjuncts, dict, now_ns,
+        use_index,
     );
     let (skipped_ts, skipped_index) = selection_skipped(snapshot_end, &sel);
     let tasks = mutation_tasks(&sel, snapshot_end);
@@ -5954,6 +5982,77 @@ fn scan_update_partition(
 /// pre-update row (the snapshot's pinned overlay included); matched
 /// rows exclude tombstoned positions. Any type/overflow error during
 /// the scan or successor build aborts before the marker: nothing changes.
+#[allow(clippy::too_many_arguments)]
+/// UNIQUE enforcement for one UPDATE statement (shared by the
+/// disk and mem paths): `pairs` holds, per matched row, the old
+/// and new values of `def`'s columns aligned to `def.columns`.
+/// Live keys are scanned once into a multiset; matched rows' old
+/// keys are subtracted first (so key swaps within one statement
+/// are legal), then each new key must be absent — a present key
+/// is 23505 and the statement stages nothing. NULL-component
+/// old/new keys are exempt (NULLS DISTINCT).
+fn enforce_unique_update(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    def: &super::indexes::IndexDef,
+    pairs: &[(Vec<Value>, Vec<Value>)],
+) -> Result<()> {
+    // Index-accelerated path when built (see indexes.rs); the
+    // scan-based multiset check below is the not-ready fallback.
+    if let Some(result) = super::indexes::update_unique_via_index(engine, handle, def, pairs) {
+        return result;
+    }
+    let rows = super::keyed::scan_rows(engine, handle.name(), &def.columns)?;
+    let proj: Vec<usize> = (0..def.columns.len()).collect();
+    let mut counts: std::collections::HashMap<Vec<u8>, usize> =
+        std::collections::HashMap::with_capacity(rows.len());
+    for row in &rows {
+        if super::indexes::has_null_component(row, &proj) {
+            continue;
+        }
+        *counts
+            .entry(super::keyed::encode_key(row, &proj))
+            .or_insert(0) += 1;
+    }
+    let key_of = |vals: &[Value]| -> Option<Vec<u8>> {
+        if vals.iter().any(|v| v.is_null()) {
+            None
+        } else {
+            Some(super::keyed::encode_key(vals, &proj))
+        }
+    };
+    for (old, _) in pairs {
+        if let Some(k) = key_of(old) {
+            if let Some(c) = counts.get_mut(&k) {
+                *c -= 1;
+                if *c == 0 {
+                    counts.remove(&k);
+                }
+            }
+        }
+    }
+    for (_, new) in pairs {
+        if let Some(k) = key_of(new) {
+            if counts.get(&k).copied().unwrap_or(0) > 0 {
+                return Err(super::indexes::unique_violation_index(def));
+            }
+            *counts.entry(k).or_insert(0) += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Unique-index definitions registered on `table` (cloned out of
+/// the registry so scans never hold its lock).
+fn unique_index_defs(engine: &crate::Engine, table: &str) -> Vec<super::indexes::IndexDef> {
+    engine
+        .indexes_for_table(table)
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_update(
     engine: &crate::Engine,
@@ -6123,6 +6222,52 @@ fn execute_update(
         return update_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // UNIQUE secondary-index enforcement, before anything is
+    // staged: old keys from the pinned snapshots, new keys with
+    // assignments applied (unassigned indexed columns keep their
+    // old value). The delete lock held since statement start
+    // fences concurrent writers for the check+commit window.
+    for def in unique_index_defs(engine, handle.name()) {
+        let Some(col_idxs) = def.column_indexes(schema) else {
+            continue;
+        };
+        let mut pairs: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        for (date, positions, new_values) in &matched_by_date {
+            let Some((_, snap)) = parts.iter().find(|(d, _)| d == date) else {
+                continue;
+            };
+            let snapshot_end = staged
+                .iter()
+                .find(|s| s.date == *date)
+                .map_or(snap.row_count, |s| s.snapshot_end);
+            let source = PartitionSource::Disk {
+                partition: &snap.partition,
+                row_count: snapshot_end,
+                deleted: None,
+            };
+            let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(col_idxs.len());
+            for &idx in &col_idxs {
+                slices.push(source.column_slice(schema, idx)?);
+            }
+            for &pos in positions {
+                let mut old: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                let mut new: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                for (slot, &idx) in col_idxs.iter().enumerate() {
+                    let old_v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
+                    let new_v = new_values
+                        .get(&idx)
+                        .and_then(|m| m.get(&pos))
+                        .cloned()
+                        .unwrap_or_else(|| old_v.clone());
+                    old.push(old_v);
+                    new.push(new_v);
+                }
+                pairs.push((old, new));
+            }
+        }
+        enforce_unique_update(engine, &handle, &def, &pairs)?;
+    }
 
     // RETURNING capture: old row values from the pinned snapshot,
     // assigned columns scattered with their new values (PostgreSQL:
@@ -6540,6 +6685,46 @@ fn execute_update_mem(
         return update_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // UNIQUE secondary-index enforcement (mem mirror of the disk
+    // path in `execute_update`): old values from the cloned
+    // snapshot, new values with assignments applied.
+    for def in unique_index_defs(engine, handle.name()) {
+        let Some(col_idxs) = def.column_indexes(schema) else {
+            continue;
+        };
+        let mut pairs: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        for (date, positions, new_values) in &matched_by_date {
+            let Some(cols) = snapshot.get(date) else {
+                continue;
+            };
+            let snapshot_end = cols.first().map_or(0, MemColumn::len);
+            let source = PartitionSource::Mem {
+                columns: cols,
+                row_count: snapshot_end,
+            };
+            let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(col_idxs.len());
+            for &idx in &col_idxs {
+                slices.push(source.column_slice(schema, idx)?);
+            }
+            for &pos in positions {
+                let mut old: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                let mut new: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                for (slot, &idx) in col_idxs.iter().enumerate() {
+                    let old_v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
+                    let new_v = new_values
+                        .get(&idx)
+                        .and_then(|m| m.get(&pos))
+                        .cloned()
+                        .unwrap_or_else(|| old_v.clone());
+                    old.push(old_v);
+                    new.push(new_v);
+                }
+                pairs.push((old, new));
+            }
+        }
+        enforce_unique_update(engine, handle, &def, &pairs)?;
+    }
 
     let mut update_returning_rows: Option<ResultSet> = None;
     if !returning.is_empty() {
@@ -7228,6 +7413,10 @@ fn execute_rename(
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     recheck(engine)?;
     if handle.is_in_memory() {
+        // Retarget index definitions BEFORE the rename apply: it
+        // swaps handles via `remove_table(old)`, whose index cleanup
+        // must find the definitions already pointing at `new`.
+        engine.rename_indexes_for_table(&canonical_old, new);
         crate::schema_alter::apply_rename_table_record(
             engine,
             txid,
@@ -7242,6 +7431,9 @@ fn execute_rename(
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("disk RENAME without a database root".into()))?;
     let journal = crate::schema_alter::write_alter_journal(&root, &kind)?;
+    // Retarget index definitions before the rename apply (see the
+    // in-memory branch above for why the order matters).
+    engine.rename_indexes_for_table(&canonical_old, new);
     match &kind {
         crate::repl::RecordKind::RenameTable {
             txid,
@@ -7983,6 +8175,182 @@ fn execute_drop_function(
     }
     Ok(QueryResult::Command {
         tag: "DROP FUNCTION".to_string(),
+        rows_affected: 0,
+    })
+}
+
+/// EXPLAIN (text format): the `Index Scan using ...` line when a
+/// registered index can bound the query's WHERE conjuncts on its
+/// leading column. Legacy single-table plans only.
+fn explain_index_line(
+    engine: &crate::Engine,
+    inner: &LogicalPlan,
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Option<String> {
+    let LogicalPlan::Select(qp) = inner else {
+        return None;
+    };
+    let crate::sql::plan::QueryPlan::Select(sel) = qp.as_ref() else {
+        return None;
+    };
+    let table = sel.table.as_deref()?;
+    let conjuncts = where_conjuncts(sel);
+    for index in engine.indexes_for_table(table) {
+        if super::indexes::def_usable_for_explain(&index.def, &sel.schema, &conjuncts, dict, now_ns)
+        {
+            // Readiness is part of the plan text: while a
+            // background build is running the planner scans, and
+            // the plan says so instead of claiming an index scan.
+            let ready = engine.lookup_table(table).is_ok_and(|h| index.is_ready(&h));
+            return Some(if ready {
+                format!("Index Scan using {} on {} (ready)", index.def.name, table)
+            } else {
+                format!("Seq Scan on {table} (index {} building)", index.def.name)
+            });
+        }
+    }
+    None
+}
+
+/// CREATE INDEX execution: mirrors [`execute_create_view`]
+/// (standalone stores the definition locally; replicated nodes
+/// propose one kind-31 `CreateIndex` record and apply stores it on
+/// every node). UNIQUE definitions are validated against live
+/// data *before* anything is logged or stored, under the table's
+/// delete+commit locks (the same pair INSERT/UPDATE take), so a
+/// violating dataset can never enter the log. Derived structures
+/// build after the definition is durable: single-column SYMBOL
+/// indexes eagerly build `.gidx` per partition (background-style
+/// for standalone; the table stays readable — no table lock is
+/// taken during the build scan itself, and `.gidx` builds are
+/// idempotent), other indexes build their entry caches lazily on
+/// first use (see `super::indexes`).
+fn execute_create_index(
+    engine: &crate::Engine,
+    def: &super::indexes::IndexDef,
+    if_not_exists: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let tag = || QueryResult::Command {
+        tag: "CREATE INDEX".to_string(),
+        rows_affected: 0,
+    };
+    if engine.index_exists(&def.name)
+        || engine.table_exists(&def.name)
+        || engine.view_exists(&def.name)
+    {
+        if if_not_exists {
+            return Ok(tag());
+        }
+        return Err(Error::TableExists(def.name.clone()));
+    }
+    // Round-trip gate (mirrors CREATE FUNCTION): never log or
+    // persist a definition apply cannot re-parse.
+    let rendered = def.definition_sql();
+    let parsed = super::indexes::IndexDef::parse_definition(&rendered)?;
+    if parsed != *def {
+        return Err(Error::TypeError(format!(
+            "index definition {rendered:?} does not round-trip"
+        )));
+    }
+    let handle = engine.lookup_table(&def.table)?;
+    let _delete_guard = handle.delete_guard(cancel)?;
+    let _commit_guard = handle.commit_guard();
+    check_token(cancel)?;
+    if def.unique {
+        super::indexes::validate_existing_unique(engine, def)?;
+    }
+    if repl_wal_ready(engine)? {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let record = crate::repl::RecordKind::CreateIndex {
+            name: def.name.clone(),
+            definition: rendered,
+        };
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_token(cancel)?;
+            rt.propose_blocking(vec![record])?;
+            return Ok(tag());
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        engine.wait_ack_mode(rec.seq)?;
+    } else {
+        // `store_index` schedules the background build (sidecar /
+        // `.gidx` per partition); the table stays readable and
+        // writable while it runs.
+        engine.store_index(def)?;
+    }
+    Ok(tag())
+}
+
+/// DROP INDEX execution (see [`execute_create_index`] for the
+/// replication shape). Missing indexes error unless `IF EXISTS`;
+/// all existence checks run before anything is dropped.
+fn execute_drop_index(
+    engine: &crate::Engine,
+    names: &[String],
+    if_exists: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let existing: Vec<String> = names
+        .iter()
+        .filter(|n| engine.index_exists(n))
+        .cloned()
+        .collect();
+    if existing.len() != names.len() && !if_exists {
+        let missing = names
+            .iter()
+            .find(|n| !engine.index_exists(n))
+            .expect("lengths differ");
+        return Err(Error::TableNotFound(format!(
+            "index {missing:?} does not exist"
+        )));
+    }
+    if repl_wal_ready(engine)? && !existing.is_empty() {
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let records: Vec<crate::repl::RecordKind> = existing
+            .iter()
+            .map(|n| crate::repl::RecordKind::DropIndex { name: n.clone() })
+            .collect();
+        #[cfg(feature = "server")]
+        if let Some(rt) = engine.raft_runtime() {
+            let _gate = rt.lock_write_gate();
+            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            rt.wait_applied_through_log(&state)?;
+            check_token(cancel)?;
+            rt.propose_blocking(records)?;
+            return Ok(QueryResult::Command {
+                tag: "DROP INDEX".to_string(),
+                rows_affected: 0,
+            });
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
+        engine.wait_ack_mode(rec.seq)?;
+    } else {
+        for name in &existing {
+            engine.remove_index(name);
+        }
+    }
+    Ok(QueryResult::Command {
+        tag: "DROP INDEX".to_string(),
         rows_affected: 0,
     })
 }
@@ -9289,6 +9657,73 @@ pub(crate) fn append_partitioned(
         }
         pk_new_keys = proposed_keys;
     }
+    // UNIQUE secondary-index enforcement (keyed and unkeyed tables
+    // alike; tables without one pay one registry read). The
+    // table's delete+commit locks join the PK guards above (taken
+    // when absent — lock order delete -> commit) and stay held
+    // across the check and the append below, so no concurrent
+    // writer can slip a duplicate key between check and append.
+    // Scan-based (v1): live keys are scanned through the SELECT
+    // executor once per unique index; each proposed
+    // non-NULL-component key is compared against them and against
+    // the rest of its batch. Duplicates are 23505 before anything
+    // is logged, so the statement is atomic.
+    let unique_index_defs: Vec<super::indexes::IndexDef> = engine
+        .indexes_for_table(handle.name())
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect();
+    if !unique_index_defs.is_empty() {
+        if _pk_delete_guard.is_none() {
+            _pk_delete_guard = Some(handle.delete_guard(cancel)?);
+        }
+        if _pk_commit_guard.is_none() {
+            _pk_commit_guard = Some(handle.commit_guard());
+        }
+        check_token(cancel)?;
+        let schema = handle.schema();
+        let symbols = engine.symbol_snapshot();
+        let mut proposed_rows: Vec<Vec<Value>> = Vec::new();
+        for (_, columns) in &partitions {
+            proposed_rows.extend(super::keyed::column_data_rows(schema, columns, &symbols)?);
+        }
+        for def in &unique_index_defs {
+            let Some(idxs) = def.column_indexes(schema) else {
+                continue; // inert definition (dropped column) — see USER-GUIDE
+            };
+            let batch_keys = super::indexes::canonical_keys(&proposed_rows, &idxs);
+            if batch_keys.is_empty() {
+                continue;
+            }
+            let mut seen: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::with_capacity(batch_keys.len());
+            for key in &batch_keys {
+                if !seen.insert(key.clone()) {
+                    return Err(super::indexes::unique_violation_index(def));
+                }
+            }
+            // Index-accelerated membership (O(batch log n)) when the
+            // index is built; scan fallback while it builds. Runs
+            // under the delete+commit guards taken above, so check
+            // + append are atomic w.r.t. other writers here.
+            let ordered_keys: Vec<Vec<u8>> = proposed_rows
+                .iter()
+                .filter_map(|r| super::indexes::ordered_key_of(r, &idxs))
+                .collect();
+            match super::indexes::index_contains_any(engine, handle, def, &ordered_keys) {
+                Some(true) => return Err(super::indexes::unique_violation_index(def)),
+                Some(false) => {}
+                None => {
+                    let existing =
+                        super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
+                    if seen.intersection(&existing).next().is_some() {
+                        return Err(super::indexes::unique_violation_index(def));
+                    }
+                }
+            }
+        }
+    }
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
@@ -9817,6 +10252,18 @@ pub(crate) struct CopyTxState {
     journal: Option<CopyJournal>,
     tracks: BTreeMap<Date, CopyTxTrack>,
     landed_rows: u64,
+    /// UNIQUE index definitions captured at `new` (COPY into a
+    /// unique-indexed table is enforced here, since TxChunk apply
+    /// bypasses `append_partitioned`): `unique_seen[i]` accumulates
+    /// the canonical keys landed so far for `unique_defs[i]`, so
+    /// duplicates within the transaction fail at `land` and
+    /// duplicates against committed data fail at commit.
+    unique_defs: Vec<super::indexes::IndexDef>,
+    unique_seen: Vec<std::collections::HashSet<Vec<u8>>>,
+    /// Order-encoded landed keys (parallel to `unique_seen`) for
+    /// the index-accelerated commit check; empty per def until the
+    /// first `land` accumulates.
+    unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>>,
     /// Standalone-mode live-row retention for the commit tick (no WAL
     /// to re-read rows from). Unused in WAL modes.
     #[cfg(feature = "server")]
@@ -9940,6 +10387,16 @@ impl CopyTxState {
                 handle.name()
             )));
         }
+        let unique_defs: Vec<super::indexes::IndexDef> = engine
+            .indexes_for_table(handle.name())
+            .iter()
+            .filter(|i| i.def.unique)
+            .map(|i| i.def.clone())
+            .collect();
+        let unique_seen: Vec<std::collections::HashSet<Vec<u8>>> =
+            vec![std::collections::HashSet::new(); unique_defs.len()];
+        let unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>> =
+            vec![std::collections::HashSet::new(); unique_defs.len()];
         let state = CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
@@ -9951,6 +10408,9 @@ impl CopyTxState {
             journal: None,
             tracks: BTreeMap::new(),
             landed_rows: 0,
+            unique_defs,
+            unique_seen,
+            unique_seen_ordered,
             #[cfg(feature = "server")]
             live_retention: LiveCopyRetention::default(),
         };
@@ -10102,6 +10562,33 @@ impl CopyTxState {
             .sum();
         if total == 0 {
             return Ok(0);
+        }
+        // UNIQUE accumulation (before the transaction begins, so a
+        // failure leaves no BEGIN behind): duplicates within the
+        // landed rows fail here; duplicates against committed
+        // data fail at commit (`check_unique_vs_existing`).
+        if !self.unique_defs.is_empty() {
+            let schema = handle.schema();
+            let symbols = engine.symbol_snapshot();
+            for (_, columns) in &partitions {
+                let rows = super::keyed::column_data_rows(schema, columns, &symbols)?;
+                for (di, def) in self.unique_defs.iter().enumerate() {
+                    let Some(idxs) = def.column_indexes(schema) else {
+                        continue;
+                    };
+                    for row in &rows {
+                        if super::indexes::has_null_component(row, &idxs) {
+                            continue;
+                        }
+                        if !self.unique_seen[di].insert(super::keyed::encode_key(row, &idxs)) {
+                            return Err(super::indexes::unique_violation_index(def));
+                        }
+                        if let Some(k) = super::indexes::ordered_key_of(row, &idxs) {
+                            self.unique_seen_ordered[di].insert(k);
+                        }
+                    }
+                }
+            }
         }
         // Early validation exactly as `append_partitioned` does
         // today (authoritative re-checks run at commit apply).
@@ -10595,6 +11082,10 @@ impl CopyTxState {
             engine.tx_frontend_unregister(self.txid);
             return Ok(());
         }
+        // UNIQUE pre-marker check (single-transaction commit;
+        // group commits check in `precheck_tx_group`): landed keys
+        // against committed data, before any decision record.
+        self.check_unique_vs_existing(engine, handle)?;
         let result = match self.mode {
             CopyTxMode::Standalone => self.commit_standalone(engine, handle, cancel),
             CopyTxMode::Manual => self.commit_manual(engine, handle, cancel),
@@ -10608,12 +11099,50 @@ impl CopyTxState {
         result
     }
 
+    /// UNIQUE check of this transaction's landed keys against the
+    /// committed live keys of every unique-indexed column set.
+    /// Runs before the commit decision point (single `commit` and
+    /// group `precheck_tx_group` paths), so a violation discards
+    /// the whole transaction unpublished.
+    fn check_unique_vs_existing(&self, engine: &crate::Engine, handle: &TableHandle) -> Result<()> {
+        if self.unique_defs.is_empty() {
+            return Ok(());
+        }
+        let schema = handle.schema();
+        for (di, def) in self.unique_defs.iter().enumerate() {
+            let seen = &self.unique_seen[di];
+            if seen.is_empty() || def.column_indexes(schema).is_none() {
+                continue;
+            }
+            // Index-accelerated membership when built (commit runs
+            // under the table's commit guard at both call sites, so
+            // check + publish are atomic w.r.t. other writers);
+            // scan fallback while building.
+            let ordered: Vec<Vec<u8>> = self.unique_seen_ordered[di].iter().cloned().collect();
+            match super::indexes::index_contains_any(engine, handle, def, &ordered) {
+                Some(true) => return Err(super::indexes::unique_violation_index(def)),
+                Some(false) => continue,
+                None => {}
+            }
+            let existing = super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
+            if seen.intersection(&existing).next().is_some() {
+                return Err(super::indexes::unique_violation_index(def));
+            }
+        }
+        Ok(())
+    }
+
     /// Precheck a group commit before its single decision point:
     /// every table must still be at the transaction's schema
     /// version with no closed target partition, so the decision
     /// (Batch record / journal group) can never publish one table
     /// and discard another. Runs under the mode's write gates.
-    fn precheck_tx_group(tx: &CopyTxState, handle: &TableHandle) -> Result<()> {
+    fn precheck_tx_group(
+        tx: &CopyTxState,
+        handle: &TableHandle,
+        engine: &crate::Engine,
+    ) -> Result<()> {
+        tx.check_unique_vs_existing(engine, handle)?;
         if handle.schema_version() != tx.schema_version {
             return Err(Error::SchemaChanged(format!(
                 "table {:?} changed schema since the transaction staged \
@@ -11208,7 +11737,7 @@ fn commit_txs_group_standalone(
         _guards.push(handles[idx].commit_guard());
     }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine)?;
     }
     // Allocate segment starts (persisted before journal COMMITs).
     let mut all_parts: Vec<Vec<TxPartitionCommit>> = Vec::with_capacity(txs.len());
@@ -11391,7 +11920,7 @@ fn commit_txs_group_manual(
         return Err(state.read_only_error());
     }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine)?;
     }
     let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
     for (tx, handle) in txs.iter() {
@@ -11448,7 +11977,7 @@ fn commit_txs_group_raft(
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         for (tx, handle) in txs.iter() {
-            CopyTxState::precheck_tx_group(tx, handle)?;
+            CopyTxState::precheck_tx_group(tx, handle, engine)?;
         }
         let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
         for (tx, handle) in txs.iter() {
@@ -14406,6 +14935,7 @@ fn attr_selection(
     conjuncts: &[Expr],
     dict: &SymSnapshot,
     now_ns: i64,
+    engine: Option<&crate::Engine>,
     use_attributes: bool,
 ) -> (SourceSelection, Vec<bool>) {
     let rows = source.row_count();
@@ -14525,6 +15055,32 @@ fn attr_selection(
                 );
             }
         }
+        // Secondary index + ts range: when a registered index can
+        // bound the non-ts conjuncts, prefer its candidates and
+        // intersect with the ts window (cheaper than scanning the
+        // whole ts window when the indexed predicate is selective;
+        // correctness never depends on it — the mask stays
+        // all-false and WHERE is re-evaluated over candidates).
+        if !tail_nonempty && (pruning.lo.is_some() || pruning.hi.is_some()) {
+            if let Some(engine) = engine {
+                if let Some(positions) = super::indexes::secondary_positions(
+                    engine, handle, date, schema, source, conjuncts, dict, now_ns,
+                ) {
+                    let positions: Vec<u32> = match ts_slice {
+                        Some(ts) => positions
+                            .into_iter()
+                            .filter(|&p| {
+                                let t = ts[p as usize];
+                                pruning.lo.is_none_or(|v| t >= v)
+                                    && pruning.hi.is_none_or(|v| t <= v)
+                            })
+                            .collect(),
+                        None => positions,
+                    };
+                    return (SourceSelection::Positions(positions), no_mask());
+                }
+            }
+        }
         // Timestamp-window-only probe over a fully sealed body.
         if !tail_nonempty && (pruning.lo.is_some() || pruning.hi.is_some()) {
             if let Some(ts) = ts_slice {
@@ -14589,6 +15145,23 @@ fn attr_selection(
                     ),
                 );
             }
+        }
+    }
+    // Secondary-index positions (registered CREATE INDEX
+    // definitions other than single-column SYMBOL, which the
+    // grouped branch above serves via `.gidx`): a superset hint
+    // only — the enforced mask stays all-false, so the executor
+    // re-evaluates every conjunct over the candidates.
+    if let Some(engine) = engine {
+        if let Some(mut positions) = super::indexes::secondary_positions(
+            engine, handle, date, schema, source, conjuncts, dict, now_ns,
+        ) {
+            if let Some(range) = &ts_range {
+                let start = positions.partition_point(|&p| (p as usize) < range.start);
+                let end = positions.partition_point(|&p| (p as usize) < range.end);
+                positions = positions.get(start..end).unwrap_or(&[]).to_vec();
+            }
+            return (SourceSelection::Positions(positions), no_mask());
         }
     }
     match ts_range {
@@ -23092,6 +23665,7 @@ pub fn execute_select<'a>(
                             &conjuncts,
                             dict_ref,
                             now_ns,
+                            Some(engine),
                             engine.use_attributes(),
                         )
                     })
@@ -23236,6 +23810,7 @@ pub fn execute_select<'a>(
                             &conjuncts,
                             dict_ref,
                             now_ns,
+                            Some(engine),
                             engine.use_attributes(),
                         )
                     })
@@ -34261,7 +34836,7 @@ fn rename_output_columns(cols: &mut [CombinedColumn], aliases: &[String]) -> Res
 }
 
 /// Decode one row of a variable numeric offset-pair slice (design §5.4).
-fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Decimal> {
+pub(crate) fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Decimal> {
     let lo = *offsets.get(i)?;
     let hi = *offsets.get(i + 1)?;
     if lo == hi {
@@ -34524,6 +35099,7 @@ fn materialize_table(
                 preds,
                 dict_ref,
                 now_ns,
+                Some(engine),
                 engine.use_attributes(),
             )
         })
@@ -43671,6 +44247,7 @@ impl SelectStreamScanner {
                     &conjuncts,
                     dict.as_ref(),
                     now_ns,
+                    Some(engine.as_ref()),
                     engine.use_attributes(),
                 )
             })
