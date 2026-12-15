@@ -211,6 +211,56 @@ pub fn write_attrs_atomic_full(
     Ok(())
 }
 
+/// Strict shape check for a complete `.attrs` rendering: exact
+/// header line, then only complete `sorted`/`grouped`/`cluster`
+/// record lines, each newline-terminated (a torn write fails).
+fn attrs_text_well_formed(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("# esuyo-tsdb partition attributes v1\n") else {
+        return false;
+    };
+    if !rest.is_empty() && !rest.ends_with('\n') {
+        return false;
+    }
+    rest.lines().all(|line| {
+        let mut p = line.split_whitespace();
+        matches!(
+            (p.next(), p.next(), p.next(), p.next()),
+            (
+                Some("sorted" | "grouped"),
+                Some(_col),
+                Some("0" | "1"),
+                None
+            ) | (Some("cluster"), Some(_col), None, None)
+        )
+    })
+}
+
+/// Recover from a crash inside `write_attrs_atomic*`: the temp file
+/// is fully written and synced before the rename, so a kill between
+/// sync and rename leaves a complete `.attrs.tmp` beside a missing
+/// or stale `.attrs`. Recovery completes the rename when the temp
+/// is well-formed (see `attrs_text_well_formed`); a torn temp is
+/// deleted (the previous `.attrs`, if any, stands and the recovery
+/// repair path recomputes flags as needed). Without this, a killed
+/// node's file set diverges from peers that completed the rename
+/// forever — nothing rewrites `.attrs` for an untouched partition.
+pub fn recover_attrs_tmp(dir: &Path) -> Result<()> {
+    let tmp = dir.join(".attrs.tmp");
+    if !tmp.exists() {
+        return Ok(());
+    }
+    let valid = std::fs::read_to_string(&tmp)
+        .map(|text| attrs_text_well_formed(&text))
+        .unwrap_or(false);
+    if valid {
+        std::fs::rename(&tmp, dir.join(".attrs"))?;
+    } else {
+        std::fs::remove_file(&tmp)?;
+    }
+    crate::partition::sync_dir(dir)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Grouped attribute: symbol -> sorted row positions (`<col>.gidx`)
 // ---------------------------------------------------------------------------
@@ -871,6 +921,40 @@ impl PartedIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recover_attrs_tmp_completes_rename_discards_torn() {
+        // Crash between temp sync and rename: a complete temp must
+        // become `.attrs`; a torn temp (partial line, no trailing
+        // newline) must be discarded leaving any old `.attrs`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path();
+        let flags: BTreeMap<String, bool> = [("ts".to_string(), true)].into_iter().collect();
+        std::fs::write(
+            p.join(".attrs.tmp"),
+            format_attrs_cluster(&flags, Some("sym")),
+        )
+        .expect("write complete tmp");
+        recover_attrs_tmp(p).expect("recover complete tmp");
+        assert!(!p.join(".attrs.tmp").exists());
+        let text = std::fs::read_to_string(p.join(".attrs")).expect("recovered attrs");
+        assert_eq!(read_cluster(p), Some("sym".to_string()));
+        assert_eq!(parse_attrs(&text).get("ts"), Some(&true));
+
+        // Torn temp over a healthy `.attrs`: discard, keep old.
+        std::fs::write(
+            p.join(".attrs.tmp"),
+            "# esuyo-tsdb partition attributes v1\nsorted ts",
+        )
+        .expect("write torn tmp");
+        recover_attrs_tmp(p).expect("recover torn tmp");
+        assert!(!p.join(".attrs.tmp").exists());
+        let text = std::fs::read_to_string(p.join(".attrs")).expect("attrs kept");
+        assert_eq!(parse_attrs(&text).get("ts"), Some(&true));
+
+        // No temp: no-op.
+        recover_attrs_tmp(p).expect("recover no-op");
+    }
 
     #[test]
     fn sorted_check() {

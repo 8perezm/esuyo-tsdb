@@ -265,7 +265,11 @@ fn tombstone_fence_late_row_tail_merges_byte_identical_to_sync_seal() {
     // Byte-identical sealed generation CONTENTS whatever the build
     // timing was. (Generation NUMBERS may differ: twin B seals twice
     // — auto-seal on the rollover insert, then the explicit SEAL —
-    // so only the file contents are compared, not the gen name.)
+    // so only the file contents are compared, not the gen name. The
+    // in-generation `.layout` descriptor marker is likewise
+    // excluded: it records the publish's own epoch (1 vs 2 under
+    // the twins' different publish counts) while describing the
+    // identical body bytes compared here.)
     let gen_files = |root: &Path| -> Vec<(String, Vec<u8>)> {
         let part = root.join("2026.12.10").join("t");
         let current = std::fs::read_to_string(part.join("CURRENT"))
@@ -276,6 +280,7 @@ fn tombstone_fence_late_row_tail_merges_byte_identical_to_sync_seal() {
         let mut names: Vec<String> = std::fs::read_dir(&gen)
             .expect("gen dir")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".layout")
             .collect();
         names.sort();
         names

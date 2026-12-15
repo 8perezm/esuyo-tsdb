@@ -661,6 +661,8 @@ fn deferred_seal_survives_crash_via_wal_replay() {
                 RecordKind::SealPartition {
                     table: "trades".to_string(),
                     date: d1,
+                    target_rows: None,
+                    expected_epoch: None,
                 },
                 term,
             )
@@ -675,6 +677,17 @@ fn deferred_seal_survives_crash_via_wal_replay() {
     // drains the deferred seal.
     let (engine2, state2) = repl_engine(&root, Role::Leader, "crashy", 1 << 20);
     assert_eq!(multiset3(&engine2).len(), 2, "tail must not leak on replay");
+    // The replay-abort drain schedules the seal through the
+    // background-seal pipeline (like a non-deferred seal), so its
+    // publish lands asynchronously — join it before asserting.
+    assert!(
+        esuyo_tsdb::bg_seal::wait_for_seal(
+            &root.join("2026.12.11").join("trades"),
+            d1,
+            std::time::Duration::from_secs(10),
+        ),
+        "deferred seal never published after replay abort"
+    );
     let current = root.join("2026.12.11").join("trades").join("CURRENT");
     assert!(current.exists(), "deferred seal drained after replay abort");
     assert_eq!(state2.blocked_before_seq(), 0);
@@ -724,6 +737,8 @@ fn sealed_overlap_replay_verifies_and_divergence_rejected() {
             RecordKind::SealPartition {
                 table: "trades".to_string(),
                 date: d1,
+                target_rows: None,
+                expected_epoch: None,
             },
         ))
         .expect("seal");
@@ -832,6 +847,8 @@ fn segment_abort_after_seal_keeps_visible_rows() {
             RecordKind::SealPartition {
                 table: "trades".to_string(),
                 date: d1,
+                target_rows: None,
+                expected_epoch: None,
             },
         ))
         .expect("seal live");

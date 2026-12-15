@@ -203,6 +203,24 @@ struct Inner {
     /// `synced_seq` as it was when this process started: records up
     /// to here are not applied to disk again.
     replay_floor: u64,
+    /// Like `synced_seq`, but only over records whose physical
+    /// effect is fully on disk INCLUDING asynchronous seal /
+    /// vacuum / close publishes. A `SealPartition` apply merely
+    /// schedules its rewrite, so a checkpoint may advance
+    /// `synced_seq` (data watermark: pre-vacuum appends must stay
+    /// covered) past a still-queued seal record — but never this
+    /// watermark: `mark_synced` clamps it below the lowest
+    /// unpublished publish record's seq, and a restart replays
+    /// from here for those record kinds (see `is_on_disk`).
+    seal_synced_seq: u64,
+    /// `seal_synced_seq` as it was when this process started.
+    seal_replay_floor: u64,
+    /// Log seqs of seal/vacuum/close records whose background
+    /// publish has not landed yet (scheduled by apply, deferred by
+    /// an open tx, or requeued inside a worker). In memory only:
+    /// after a restart the persisted `seal_synced_seq` floor is
+    /// what replays them.
+    pending_seal_seqs: std::collections::BTreeSet<u64>,
     /// Transactions that had ended by `replay_floor`.
     settled_txs: HashSet<u64>,
     /// Durable last writer of each table name: `(seq, table_id)` of the
@@ -214,6 +232,17 @@ struct Inner {
     name_epoch: BTreeMap<String, (u64, u64)>,
     leader_addr: Option<String>,
     replicas: BTreeMap<String, ReplicaInfo>,
+    /// Cross-term client-acked floor: the highest seq that may have
+    /// been acked to a client under `ack-mode replicas=N` — recorded
+    /// here both when this node (as leader) received a replica ack
+    /// covering it and when this node (as follower) sent such an
+    /// ack. Unlike `replicas` (in-memory, resets every term), this
+    /// survives promotions and restarts (persisted with the state
+    /// file, written at the next checkpoint). An operator must not
+    /// promote a replica whose `applied_seq` is below a dead
+    /// leader's floor: the acked suffix above the candidate's
+    /// applied seq would be truncated even though seqs line up.
+    acked_floor: u64,
     wal: Option<Arc<Wal>>,
     /// Set when a leader-side apply failed after its WAL record was
     /// appended and the rollback (partition truncate + WAL truncate)
@@ -345,10 +374,14 @@ impl ReplState {
             blocked_before_seq: 0,
             synced_seq: 0,
             replay_floor: 0,
+            seal_synced_seq: 0,
+            seal_replay_floor: 0,
+            pending_seal_seqs: Default::default(),
             settled_txs: HashSet::new(),
             name_epoch: BTreeMap::new(),
             leader_addr: config.leader_addr.clone(),
             replicas: BTreeMap::new(),
+            acked_floor: 0,
             wal: None,
             apply_poisoned: false,
             apply_poison_reason: None,
@@ -470,11 +503,29 @@ impl ReplState {
                     if let Ok(n) = v.trim().parse() {
                         g.synced_seq = n;
                         g.replay_floor = n;
+                        // Legacy files have no separate seal floor:
+                        // the data watermark doubles as it (the
+                        // pre-dual-watermark files could already
+                        // have jumped it past a queued seal; there
+                        // is nothing better to recover from).
+                        g.seal_synced_seq = n;
+                        g.seal_replay_floor = n;
+                    }
+                }
+                "seal_synced_seq" => {
+                    if let Ok(n) = v.trim().parse() {
+                        g.seal_synced_seq = n;
+                        g.seal_replay_floor = n;
                     }
                 }
                 "last_write_seq" => {
                     if let Ok(n) = v.trim().parse() {
                         g.last_write_seq = n;
+                    }
+                }
+                "acked_floor" => {
+                    if let Ok(n) = v.trim().parse() {
+                        g.acked_floor = n;
                     }
                 }
                 "leader" => {
@@ -531,14 +582,16 @@ impl ReplState {
             ));
         }
         let body = format!(
-            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nlast_write_seq={}\nleader={}\nneeds_snapshot_seq={}\nneeds_snapshot_reason={}\n{}",
+            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nseal_synced_seq={}\nlast_write_seq={}\nacked_floor={}\nleader={}\nneeds_snapshot_seq={}\nneeds_snapshot_reason={}\n{}",
             g.mode.as_str(),
             g.role.as_str(),
             g.term,
             g.node_id,
             Self::durable(g),
             g.synced_seq,
+            g.seal_synced_seq,
             g.last_write_seq,
+            g.acked_floor,
             g.leader_addr.clone().unwrap_or_default(),
             g.needs_snapshot_seq,
             g.needs_snapshot_reason.clone().unwrap_or_default(),
@@ -832,6 +885,9 @@ impl ReplState {
             g.blocked_before_seq = 0;
             g.synced_seq = 0;
             g.replay_floor = 0;
+            g.seal_synced_seq = 0;
+            g.seal_replay_floor = 0;
+            g.pending_seal_seqs.clear();
             g.settled_txs.clear();
             g.name_epoch.clear();
             g.needs_snapshot_seq = 0;
@@ -863,10 +919,60 @@ impl ReplState {
 
     /// Record that everything applied so far is on disk. The caller
     /// has synced the data directory and holds the repl write lock.
+    ///
+    /// The data watermark (`synced_seq`) jumps straight to
+    /// `applied_seq`: its job is to keep pre-vacuum appends from
+    /// replaying into a compacted tree. The seal watermark
+    /// (`seal_synced_seq`) is clamped below the lowest
+    /// still-unpublished seal/vacuum/close record (see
+    /// `note_seal_pending`): a checkpoint must never certify a
+    /// queued background publish as done, or a crash loses that
+    /// publish's log record forever. When nothing is pending the
+    /// seal watermark follows the data watermark.
     pub(crate) fn mark_synced(&self) -> Result<()> {
         let mut g = self.lock_inner();
         g.synced_seq = g.synced_seq.max(g.applied_seq);
+        let ceiling = g
+            .pending_seal_seqs
+            .iter()
+            .next()
+            .map_or(g.applied_seq, |s| s.saturating_sub(1));
+        let target = ceiling.min(g.synced_seq);
+        if target > g.seal_synced_seq {
+            g.seal_synced_seq = target;
+        }
         self.persist_locked(&g)
+    }
+
+    /// Register a seal/vacuum/close record whose physical publish
+    /// has not landed yet. Idempotent; `seq == 0` (standalone
+    /// schedules) is ignored.
+    pub(crate) fn note_seal_pending(&self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        self.lock_inner().pending_seal_seqs.insert(seq);
+    }
+
+    /// The publish for a previously registered record landed (or
+    /// settled as a deterministic no-op): the seal watermark may
+    /// advance past it at the next checkpoint.
+    pub(crate) fn note_seal_published(&self, seq: u64) {
+        self.lock_inner().pending_seal_seqs.remove(&seq);
+    }
+
+    /// Lowest seal/vacuum/close record whose publish has not
+    /// landed yet (`None` = nothing pending). Retention must
+    /// never purge at or past this seq: after a restart the
+    /// publish is replayed from the log, and a purged record
+    /// loses it forever. NOTE this is intentionally not derived
+    /// from `seal_synced_seq`: that watermark only advances at
+    /// checkpoints (schema epochs, publishes), so on a
+    /// plain-INSERT workload it sits at its initial value while
+    /// nothing is pending — clamping retention to it froze WAL
+    /// compaction entirely.
+    pub(crate) fn lowest_pending_seal_seq(&self) -> Option<u64> {
+        self.lock_inner().pending_seal_seqs.iter().next().copied()
     }
 
     /// The data directory or the log was replaced: nothing is known
@@ -875,6 +981,9 @@ impl ReplState {
         let mut g = self.lock_inner();
         g.synced_seq = 0;
         g.replay_floor = 0;
+        g.seal_synced_seq = 0;
+        g.seal_replay_floor = 0;
+        g.pending_seal_seqs.clear();
         g.settled_txs.clear();
         g.name_epoch.clear();
         // The log/tree behind the positional pipeline counters was
@@ -888,6 +997,13 @@ impl ReplState {
     /// Up to which record the data was already on disk at startup.
     pub(crate) fn replay_floor(&self) -> u64 {
         self.lock_inner().replay_floor
+    }
+
+    /// Seal/vacuum/close records up to here published before this
+    /// process started; replay re-applies those above this floor
+    /// even when the data watermark already covers them.
+    pub(crate) fn seal_replay_floor(&self) -> u64 {
+        self.lock_inner().seal_replay_floor
     }
 
     /// The seq / table id of the last CREATE/DROP/RENAME for `name` on
@@ -934,18 +1050,32 @@ impl ReplState {
 
     /// Set what [`Self::is_on_disk`] skips. `floor` never exceeds the
     /// end of the log, so records written from now on always apply.
-    pub(crate) fn set_replay_scope(&self, floor: u64, settled_txs: HashSet<u64>) {
+    /// `seal_floor` is the same bound for seal/vacuum/close records,
+    /// whose publishes may lag the data watermark (see
+    /// `seal_synced_seq`).
+    pub(crate) fn set_replay_scope(&self, floor: u64, seal_floor: u64, settled_txs: HashSet<u64>) {
         let mut g = self.lock_inner();
         g.replay_floor = floor;
+        g.seal_replay_floor = seal_floor;
         g.settled_txs = settled_txs;
     }
 
     /// Whether applying this record again would repeat work that is
     /// already on disk. Transactions still open at the floor are not:
-    /// replaying them rebuilds the in-memory registry.
+    /// replaying them rebuilds the in-memory registry. Seal, vacuum
+    /// and close records are judged against the (possibly lower)
+    /// seal floor: their background publish may not have landed
+    /// when the data watermark passed them, and skipping the record
+    /// would lose the publish for good.
     pub(crate) fn is_on_disk(&self, seq: u64, kind: &RecordKind) -> bool {
         let g = self.lock_inner();
-        if seq > g.replay_floor {
+        let floor = match kind {
+            RecordKind::SealPartition { .. }
+            | RecordKind::VacuumPartition { .. }
+            | RecordKind::ClosePartition { .. } => g.seal_replay_floor,
+            _ => g.replay_floor,
+        };
+        if seq > floor {
             return false;
         }
         match kind {
@@ -1095,8 +1225,33 @@ impl ReplState {
             }
             e.term = term;
             e.last_seen_ms = now_ms();
+            // Cross-term floor: a client may have been acked up to
+            // this seq on our say-so; remember it across promotions
+            // (the in-memory `replicas` map resets with the term).
+            if acked_seq > g.acked_floor {
+                g.acked_floor = acked_seq;
+            }
         }
         self.changed.notify_all();
+    }
+
+    /// Record that this node (as follower) reported `seq` applied to
+    /// its leader, so the leader could have acked client writes up
+    /// to `seq`. Raises the persisted cross-term `acked_floor`
+    /// (see the field doc); called on every follower ACK/heartbeat
+    /// the manual follower loop sends.
+    pub fn note_own_ack(&self, seq: u64) {
+        let mut g = self.lock_inner();
+        if seq > g.acked_floor {
+            g.acked_floor = seq;
+        }
+    }
+
+    /// The cross-term client-acked floor (see `acked_floor`): the
+    /// highest seq an operator must treat as client-acked when
+    /// choosing a promotion candidate after this node dies.
+    pub fn client_acked_floor(&self) -> u64 {
+        self.lock_inner().acked_floor
     }
 
     pub fn replica_acks(&self) -> Vec<ReplicaInfo> {
@@ -1106,6 +1261,15 @@ impl ReplState {
     pub fn min_replica_acked(&self) -> Option<u64> {
         let g = self.lock_inner();
         g.replicas.values().map(|r| r.acked_seq).min()
+    }
+
+    /// Highest acked seq any known replica has ever reported
+    /// (`None` if no replica ever connected to this node). Used by
+    /// manual promote to warn when a peer has proved it holds log
+    /// records this node has not applied.
+    pub fn max_replica_acked(&self) -> Option<u64> {
+        let g = self.lock_inner();
+        g.replicas.values().map(|r| r.acked_seq).max()
     }
 
     /// Fresh replicas (seen within `within_ms`).
@@ -1415,12 +1579,22 @@ impl ReplState {
         let retain_bytes = self.config.wal_retain_bytes;
         let applied = self.durable_applied_seq();
         let blocked = self.blocked_before_seq();
+        // Never purge a seal/vacuum/close record whose publish has
+        // not landed: the next restart must still be able to
+        // replay it. Retention stops at the lowest pending publish
+        // seq (`compact_before` deletes whole segments below its
+        // argument, so the segment carrying that record survives);
+        // with nothing pending there is no seal constraint.
+        let pending_floor = self.lowest_pending_seal_seq();
         let keep = |before: u64| {
+            let mut before = match pending_floor {
+                Some(p) => before.min(p),
+                None => before,
+            };
             if blocked > 0 {
-                before.min(blocked)
-            } else {
-                before
+                before = before.min(blocked);
             }
+            before
         };
         if retain_bytes == 0 {
             // Segment-count retention only.
@@ -1482,6 +1656,7 @@ impl ReplState {
             ("term".to_string(), g.term.to_string()),
             ("node_id".to_string(), g.node_id.clone()),
             ("applied_seq".to_string(), g.applied_seq.to_string()),
+            ("client_acked_floor".to_string(), g.acked_floor.to_string()),
             ("last_write_seq".to_string(), g.last_write_seq.to_string()),
             ("wal_first_seq".to_string(), wal_first.to_string()),
             ("wal_last_seq".to_string(), wal_last.to_string()),
@@ -1594,6 +1769,71 @@ mod tests {
         // The hex-looking name must not have collided with "t".
         assert_eq!(reopened.name_epoch("t"), Some((1, 10)));
         assert_eq!(reopened.name_epoch("74"), Some((2, 11)));
+    }
+
+    /// The cross-term client-acked floor: acks this node sent as a
+    /// follower and acks it received as leader both raise it, it
+    /// never regresses, it is reported in status, and it survives
+    /// a restart — unlike the per-term in-memory replica map, so a
+    /// dead leader's status still bounds the acked suffix an
+    /// operator may truncate by promoting a lagging replica.
+    #[test]
+    fn acked_floor_is_cross_term_and_survives_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(root.clone(), ReplConfig::default()).expect("state");
+        assert_eq!(state.client_acked_floor(), 0);
+        // As follower: acking 1723 to a leader proves client writes
+        // up to 1723 may have been acked.
+        state.note_own_ack(1723);
+        assert_eq!(state.client_acked_floor(), 1723);
+        // Never regresses.
+        state.note_own_ack(900);
+        assert_eq!(state.client_acked_floor(), 1723);
+        // As leader in a later term: a fresh replica ack below the
+        // floor must not lower it (the old per-term watermark did,
+        // letting a settle promote a 1508-replica over an acked
+        // 1723 suffix).
+        state.note_replica_ack("peer", 1508, 7);
+        assert_eq!(state.client_acked_floor(), 1723);
+        state.note_replica_ack("peer", 1800, 7);
+        assert_eq!(state.client_acked_floor(), 1800);
+        // Reported in status rows for the operator/harness.
+        let rows = state.status_rows();
+        assert!(
+            rows.iter()
+                .any(|(k, v)| k == "client_acked_floor" && v == "1800"),
+            "status rows missing client_acked_floor=1800: {rows:?}"
+        );
+        state.persist_state().expect("persist");
+        drop(state);
+
+        let reopened = ReplState::new(root, ReplConfig::default()).expect("reopen");
+        assert_eq!(
+            reopened.client_acked_floor(),
+            1800,
+            "acked floor did not survive the state-file round trip"
+        );
+    }
+
+    /// Retention's seal constraint keys off the lowest *pending*
+    /// publish seq, not the checkpoint-driven `seal_synced_seq`
+    /// (which sits at 0 on plain-INSERT workloads and previously
+    /// froze WAL compaction entirely — see
+    /// `wal_retention_bounds_growth_with_dead_follower`).
+    #[test]
+    fn lowest_pending_seal_seq_tracks_registration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        assert_eq!(state.lowest_pending_seal_seq(), None);
+        state.note_seal_pending(9);
+        state.note_seal_pending(5);
+        state.note_seal_pending(0); // standalone schedules are ignored
+        assert_eq!(state.lowest_pending_seal_seq(), Some(5));
+        state.note_seal_published(5);
+        assert_eq!(state.lowest_pending_seal_seq(), Some(9));
+        state.note_seal_published(9);
+        assert_eq!(state.lowest_pending_seal_seq(), None);
     }
 
     /// F-04: persisting `.repl_state` must surface a failed

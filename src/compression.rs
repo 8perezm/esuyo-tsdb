@@ -293,6 +293,7 @@ fn materialize_patched_dir(
                 def,
                 &perm,
                 &dir.join(&def.name),
+                &mut crate::partition::Crc32cStream::new(),
                 patch,
             )?;
         } else {
@@ -301,6 +302,7 @@ fn materialize_patched_dir(
                 def,
                 &perm,
                 &dir.join(&def.name),
+                &mut crate::partition::Crc32cStream::new(),
                 patch,
             )?;
         }

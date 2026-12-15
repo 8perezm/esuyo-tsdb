@@ -225,6 +225,12 @@ pub(crate) struct BuiltVacuum {
     pub fence: VacuumFence,
     pub survivors: usize,
     pub body_survivors: usize,
+    /// Descriptor body CRC for the published generation: the
+    /// writers' full-body content CRC for a RAW output, the
+    /// run-based CRC over the new offsets for a COMPRESSED output
+    /// (matching the compressed-generation derivation; see
+    /// `crate::cluster::layout_desc_for_body`).
+    pub body_crc: u32,
     pub new_offsets: Option<Vec<u64>>,
     pub compressed: bool,
     pub codec_crc: u32,
@@ -240,8 +246,13 @@ impl BuiltVacuum {
         let epoch = self.fence.layout.epoch.saturating_add(1);
         match &self.new_offsets {
             Some(offsets) => {
-                let mut d =
-                    crate::cluster::layout_desc_for_body(root, epoch, offsets, self.body_survivors);
+                let mut d = crate::cluster::layout_desc_for_body(
+                    root,
+                    epoch,
+                    offsets,
+                    self.body_survivors,
+                    self.body_crc,
+                );
                 d.codec_crc = self.codec_crc;
                 d
             }
@@ -339,6 +350,10 @@ fn build_vacuum_generation_inner(
     if honor_fault {
         fault_checkpoint(1)?;
     }
+    // Writers accumulate the full-body content CRC in schema order
+    // (raw outputs publish it; compressed outputs publish the
+    // run-based CRC instead — see `body_crc` below).
+    let mut body_crc_stream = crate::partition::Crc32cStream::new();
     for def in schema {
         // UPDATE bake: a patched row's replacement cell is written
         // instead of its raw base cell (deleted rows are absent from
@@ -352,6 +367,7 @@ fn build_vacuum_generation_inner(
                 def,
                 &perm,
                 &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
                 patch,
             )?;
         } else {
@@ -370,6 +386,7 @@ fn build_vacuum_generation_inner(
                 def,
                 &perm,
                 &tmp_dir.join(&def.name),
+                &mut body_crc_stream,
                 patch,
                 64 * 1024,
                 std::time::Duration::from_millis(2),
@@ -400,6 +417,20 @@ fn build_vacuum_generation_inner(
     } else {
         0
     };
+    // Published body CRC (see `BuiltVacuum::body_crc`): raw outputs
+    // use the writers' content CRC; compressed outputs use the
+    // run-based CRC over the new offsets, exactly as the
+    // compressed-generation derivation computes it.
+    let body_crc = if compressed {
+        match &new_offsets {
+            Some(offsets) => {
+                crate::partition::body_crc(offsets, &crate::partition::dictionary_strings(root))
+            }
+            None => 0,
+        }
+    } else {
+        body_crc_stream.finish()
+    };
     sync_dir(&tmp_dir)?;
     if honor_fault {
         fault_checkpoint(3)?;
@@ -414,6 +445,7 @@ fn build_vacuum_generation_inner(
         fence,
         survivors,
         body_survivors,
+        body_crc,
         new_offsets,
         compressed,
         codec_crc,
@@ -651,11 +683,28 @@ pub(crate) fn predict_vacuum_desc(
     let storage = resolve_storage_dir(root);
     let compressed = CompressionPlan::load(&storage, schema)?.is_some();
     let parted = load_parted(&storage, root)?;
-    let (_perm, new_offsets, body_survivors, _ns) =
+    let (perm, new_offsets, body_survivors, _ns) =
         survivor_perm(rows, deleted.as_deref(), parted.as_ref());
     let epoch = source.epoch.saturating_add(1);
+    // Published body CRC (must equal the follower build's): a
+    // compressed output publishes the run-based CRC over the new
+    // offsets; a raw output publishes the writers' full-body
+    // content CRC, predicted below by staging the survivor body
+    // (placeholder 0 until then).
+    let predicted_body_crc = match &new_offsets {
+        Some(offsets) if compressed => {
+            crate::partition::body_crc(offsets, &crate::partition::dictionary_strings(root))
+        }
+        _ => 0,
+    };
     let mut expected = match &new_offsets {
-        Some(offsets) => crate::cluster::layout_desc_for_body(root, epoch, offsets, body_survivors),
+        Some(offsets) => crate::cluster::layout_desc_for_body(
+            root,
+            epoch,
+            offsets,
+            body_survivors,
+            predicted_body_crc,
+        ),
         None => LayoutDesc {
             epoch,
             body_rows: 0,
@@ -696,6 +745,7 @@ pub(crate) fn predict_vacuum_desc(
                         def,
                         &perm,
                         &staging.join(&def.name),
+                        &mut crate::partition::Crc32cStream::new(),
                         patch,
                     )?;
                 } else {
@@ -704,6 +754,7 @@ pub(crate) fn predict_vacuum_desc(
                         def,
                         &perm,
                         &staging.join(&def.name),
+                        &mut crate::partition::Crc32cStream::new(),
                         patch,
                     )?;
                 }
@@ -718,6 +769,45 @@ pub(crate) fn predict_vacuum_desc(
         let _ = fs::remove_dir_all(&staging);
         let _ = fs::remove_dir_all(&decoded_dir);
         expected.codec_crc = result?;
+    } else if new_offsets.is_some() {
+        // RAW output: stage the survivor body exactly as the build
+        // writes it (same perm, same UPDATE bake) and accumulate
+        // the writers' content CRC — the value every follower's
+        // build will publish and the derivation will recompute.
+        let gen = next_generation_name(root);
+        let staging = root.join(format!(".vacuum-tmp-predict-{gen}"));
+        let result = (|| -> Result<u32> {
+            if staging.exists() {
+                let _ = fs::remove_dir_all(&staging);
+            }
+            fs::create_dir_all(&staging)?;
+            let mut stream = crate::partition::Crc32cStream::new();
+            for def in schema {
+                let patch = patch_for(updated.as_deref(), def);
+                if def.is_variable_numeric() {
+                    crate::cluster::write_permuted_var_column(
+                        &storage,
+                        def,
+                        &perm,
+                        &staging.join(&def.name),
+                        &mut stream,
+                        patch,
+                    )?;
+                } else {
+                    crate::cluster::write_permuted_column(
+                        &storage,
+                        def,
+                        &perm,
+                        &staging.join(&def.name),
+                        &mut stream,
+                        patch,
+                    )?;
+                }
+            }
+            Ok(stream.finish())
+        })();
+        let _ = fs::remove_dir_all(&staging);
+        expected.body_crc = result?;
     }
     Ok((source, expected, below))
 }

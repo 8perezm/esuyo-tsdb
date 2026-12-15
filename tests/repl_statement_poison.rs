@@ -116,6 +116,8 @@ fn already_logged_invalid_seal_partition_replays_as_noop() {
                 RecordKind::SealPartition {
                     table: "plain".to_string(),
                     date: Date::new(2026, 12, 11).expect("date"),
+                    target_rows: None,
+                    expected_epoch: None,
                 },
                 state.term(),
             )
@@ -164,6 +166,8 @@ fn apply_of_invalid_seal_partition_is_warned_noop() {
             RecordKind::SealPartition {
                 table: "plain".to_string(),
                 date,
+                target_rows: None,
+                expected_epoch: None,
             },
         ))
         .expect("invalid seal applies as no-op");
@@ -178,6 +182,8 @@ fn apply_of_invalid_seal_partition_is_warned_noop() {
                     RecordKind::SealPartition {
                         table: "plain".to_string(),
                         date,
+                        target_rows: None,
+                        expected_epoch: None,
                     },
                     RecordKind::Append {
                         table: "plain".to_string(),
@@ -202,6 +208,8 @@ fn apply_of_invalid_seal_partition_is_warned_noop() {
             RecordKind::SealPartition {
                 table: "gone".to_string(),
                 date,
+                target_rows: None,
+                expected_epoch: None,
             },
         ))
         .expect("seal of missing table is a no-op");

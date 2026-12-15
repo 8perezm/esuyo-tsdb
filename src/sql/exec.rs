@@ -1137,14 +1137,42 @@ fn partitions_with_rows(
     Ok(count)
 }
 
-fn seal_entries(table_name: &str, dates: &[crate::types::Date]) -> Vec<crate::repl::RecordKind> {
-    dates
-        .iter()
-        .map(|d| crate::repl::RecordKind::SealPartition {
+/// Build the `SealPartition` records for `dates`, fencing each with
+/// the physical row count and the next layout epoch observed on
+/// this (leader) node. Callers hold the pipeline barrier + repl
+/// write lock (manual) or write gate + barrier (Raft) and have
+/// drained apply, so no record can land between this capture and
+/// the log write; the settle wait additionally ensures no
+/// background publish for these partitions is still in flight
+/// (a publish landing after the capture would move the epoch and
+/// shrink/grow the count under the fenced values). Every node
+/// applying the record then builds over exactly `target_rows`
+/// rows and publishes exactly `expected_epoch`, even when its
+/// on-disk files already contain later tail rows (restart replay
+/// past an uncheckpointed publish).
+fn seal_entries(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    table_name: &str,
+    dates: &[crate::types::Date],
+) -> Result<Vec<crate::repl::RecordKind>> {
+    if let Some(root) = engine.root() {
+        let targets: Vec<(String, crate::types::Date)> =
+            dates.iter().map(|d| (table_name.to_string(), *d)).collect();
+        crate::bg_seal::wait_partitions_settled(root, &targets);
+    }
+    let mut out = Vec::with_capacity(dates.len());
+    for d in dates {
+        let target_rows = handle.physical_row_count_for_date(*d)? as u64;
+        let expected_epoch = handle.current_layout_desc_for_date(*d)?.epoch + 1;
+        out.push(crate::repl::RecordKind::SealPartition {
             table: table_name.to_string(),
             date: *d,
-        })
-        .collect()
+            target_rows: Some(target_rows),
+            expected_epoch: Some(expected_epoch),
+        });
+    }
+    Ok(out)
 }
 
 /// Replicated `SEAL TABLE` (Phase 7a): one `SealPartition` log entry
@@ -1193,7 +1221,7 @@ fn repl_seal(
         }
         check_token(cancel)?;
         let sealed = partitions_with_rows(engine, table, &dates)?;
-        rt.propose_blocking(seal_entries(&tname, &dates))?;
+        rt.propose_blocking(seal_entries(engine, &handle, &tname, &dates)?)?;
         wait_bg_seals(engine, &tname, &dates)?;
         return Ok(QueryResult::Command {
             tag: "SEAL TABLE".to_string(),
@@ -1215,7 +1243,7 @@ fn repl_seal(
         handle.validate_sealable(*d)?;
     }
     let sealed = partitions_with_rows(engine, table, &dates)?;
-    let rec = engine.log_and_apply_batch_locked(seal_entries(&tname, &dates))?;
+    let rec = engine.log_and_apply_batch_locked(seal_entries(engine, &handle, &tname, &dates)?)?;
     engine.wait_ack_mode(rec.seq)?;
     wait_bg_seals(engine, &tname, &dates)?;
     Ok(QueryResult::Command {
@@ -1296,7 +1324,8 @@ fn repl_auto_seal_preflight(
         return Ok(());
     }
     check_token(cancel)?;
-    let rec = engine.log_and_apply_batch_locked(seal_entries(fresh.name(), &targets))?;
+    let rec =
+        engine.log_and_apply_batch_locked(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(())
 }
@@ -1364,7 +1393,8 @@ fn manual_post_append_auto_seal_locked(
         return Ok(());
     }
     check_token(cancel)?;
-    let rec = engine.log_and_apply_batch_locked(seal_entries(fresh.name(), &targets))?;
+    let rec =
+        engine.log_and_apply_batch_locked(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(())
 }
@@ -1395,7 +1425,7 @@ fn raft_seal_targets_now(
     }
     if !targets.is_empty() {
         check_token(cancel)?;
-        rt.propose_blocking(seal_entries(fresh.name(), &targets))?;
+        rt.propose_blocking(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
     }
     Ok(())
 }

@@ -228,11 +228,27 @@ def node_alive(samples, now=None, window=30):
     return last_t >= now - window
 
 
+# Path segments that are transient staging (never part of the
+# convergent durable set): in-flight seal builds, WAL segment
+# staging, tx staging, snapshot receive dirs and decoded mirrors.
+_STAGING_PREFIXES = (".seal-tmp", ".seal-decoded-", ".seg-", ".snap",
+                     ".incoming-", ".raft")
+_STAGING_SEGMENTS = {".tx", ".snapshots"}
+
+
 def files_digest(base):
     """Hash every durable data file under a node data dir.
 
-    WAL segments, volatile markers and temporary generation dirs are
-    excluded: they are not part of the convergent data set.
+    The convergent set is compared byte-for-byte, including the
+    physical-layout files (`.parted`, `.attrs`, `.layout`, CURRENT
+    and the exact `gen-*` names), tombstone state (`.deleted`,
+    `.del-<tx>.bm`), `.schema` and `.closed` markers: replicated
+    nodes must be physically identical, not just query-equal.
+    Excluded are WAL segments, top-level dotfiles (node-local
+    state such as `.repl_state`), transient staging segments
+    (`.seal-tmp-*`, `.seg-*`, `.tx`, `.incoming-*`, `.snapshots`,
+    `.raft*`), atomic-write `*.tmp` files, the lazily rebuilt
+    `.gidx` caches, and snapshot manifests.
     """
     out = {}
     base = pathlib.Path(base)
@@ -240,28 +256,22 @@ def files_digest(base):
         if not p.is_file():
             continue
         rel = p.relative_to(base).as_posix()
-        top = rel.split("/")[0]
-        # .attrs/.gidx/.parted are rebuildable derived indexes; their
-        # metadata (e.g. the body_rows at seal time) depends on when a
-        # best-effort seal happened, which is a local timing decision under
-        # kills.  Query answers are compared separately on every node.
-        # `ddl_*` tables are short-lived CREATE/RENAME/DROP churn whose
-        # outcomes the harness does not track; transient leftovers are
-        # expected under kills, so they are not part of the convergent set.
-        if top == "wal" or rel.endswith((".attrs", ".gidx", ".parted", ".closed")) \
-                or "/." in rel or rel.startswith(".") \
-                or any(seg.startswith("ddl_") for seg in rel.split("/")):
+        parts = rel.split("/")
+        top = parts[0]
+        if top == "wal":
             continue
-        # Skip sealed-generation temp dirs and snapshot/WAL artifacts.
-        if any(seg.startswith(".seal-tmp") or seg.startswith(".snap")
-               or seg.startswith(".raft") for seg in rel.split("/")):
+        # Top-level dotfiles are node-local state, not data.
+        if len(parts) == 1 and top.startswith("."):
             continue
-        # A re-bootstrapped node replays WAL from scratch and numbers its
-        # local generations differently.  Normalise the generation name and
-        # the CURRENT pointer; the column bytes themselves are compared
-        # exactly below.
-        rel = re.sub(r"gen-\d+", "gen-*", rel)
-        data = b"CURRENT" if p.name == "CURRENT" else p.read_bytes()
+        if p.name == "snapshot.manifest" or rel.endswith((".gidx", ".tmp")):
+            continue
+        if any(seg in _STAGING_SEGMENTS
+               or seg.startswith(_STAGING_PREFIXES) for seg in parts):
+            continue
+        try:
+            data = p.read_bytes()
+        except FileNotFoundError:
+            continue  # raced a concurrent publish/cleanup; retry next poll
         out[rel] = hashlib.sha256(data).hexdigest()
     return out
 
@@ -367,7 +377,12 @@ class Cluster:
         log(f"  started {n.name} pid={n.proc.pid}")
         self.wait_pg(n, n.proc)
 
-    def wait_pg(self, n=None, proc=None, timeout=30):
+    # 120s, not 30s: a fresh/re-bootstrapped follower replays the
+    # leader's whole WAL (or installs a snapshot) before its PG
+    # startup answers reliably under full chaos load; 30s was
+    # exceeded in manual seed-1 reruns even though the node came
+    # up and converged afterwards.
+    def wait_pg(self, n=None, proc=None, timeout=120):
         targets = [n] if n else list(self.nodes.values())
         for t in targets:
             deadline = time.time() + timeout
@@ -464,6 +479,12 @@ class Cluster:
             out = self.admin(n, "promote")
             if out.returncode:
                 raise RuntimeError(f"promote failed: {out.stderr}")
+            # Surface server-side promote warnings (e.g. a known
+            # replica acked ahead of the promoted node) in the
+            # harness log instead of discarding them.
+            result = (out.stdout or "").strip()
+            if result:
+                log(f"  promote result: {result[:300]}")
             for x in self.nodes.values():
                 x.role = "leader" if x.name == n.name else "replica"
             log(f"  promoted {n.name}")
@@ -881,7 +902,9 @@ class Compressor(threading.Thread):
                         self.hist.note("compress/clear_error")
                         log(f"  COMPRESS clear error: {msg[:160]}")
                     elif any(k in low for k in ("connection", "eof", "closed",
-                                                "not the leader", "no leader",
+                                                "not the leader", "not leader",
+                                                "no leader", "lost quorum",
+                                                "quorum",
                                                 "canceling", "cancelled")):
                         # Transient chaos artifact: the leader was killed or
                         # the statement was cancelled mid-flight.
@@ -938,6 +961,21 @@ class NemesisRunner(threading.Thread):
         lid = cl.leader()
         if lid is None:
             return
+        # Snapshot the leader's term BEFORE killing it: candidate
+        # eligibility below keys on it. A candidate still holding
+        # a previous leader's (diverged) history reports the old
+        # term (and often needs_snapshot=true while it resyncs);
+        # its applied_seq then measures a DIFFERENT log than the
+        # dead leader's, and picking it by seq alone truncates
+        # writes the dead leader acked (with a synced replica)
+        # whose records occupy the same seqs in that history.
+        lid_term = None
+        lid_status = {}
+        try:
+            lid_status = cl.status(lid)
+            lid_term = lid_status.get("term")
+        except Exception:
+            pass
         cl.kill(lid)
         if cl.mode == "manual":
             candidates = [n for n in cl.nodes.values()
@@ -946,12 +984,129 @@ class NemesisRunner(threading.Thread):
                 cl.start_node(lid)
                 return
             seqs = {}
+            statuses = {}
             for n in candidates:
-                try:
-                    seqs[n.name] = int(cl.status(n).get("applied_seq", "0") or 0)
-                except Exception:
-                    seqs[n.name] = 0
-            new_name = max(seqs, key=seqs.get)
+                # Wait for startup replay to settle before reading
+                # applied_seq: a candidate restarted moments ago by
+                # follower_kill reports a transient, still-climbing
+                # applied_seq while it replays its WAL. Promoting on
+                # that reading can pick a shorter history than a peer
+                # that held writes the old leader already acked
+                # (replicas=1), silently discarding acked rows when
+                # the replayed peer later resyncs to the new leader.
+                # No operator promotes a node that is still replaying;
+                # poll until the reading is stable (bounded).
+                last = None
+                last_status = {}
+                settle_deadline = time.time() + 30
+                while time.time() < settle_deadline:
+                    # Only SUCCESSFUL readings count toward
+                    # stability: a node still starting (replaying
+                    # its WAL, listener not yet up) answers with an
+                    # empty status, which must never read as a
+                    # stable applied_seq of 0 — that misread once
+                    # promoted a still-replaying candidate whose
+                    # peer held acked writes it had not streamed
+                    # yet, silently discarding the acked suffix.
+                    st = cl.status(n)
+                    raw = st.get("applied_seq")
+                    if raw is None:
+                        last = None
+                        last_status = {}
+                        time.sleep(0.5)
+                        continue
+                    try:
+                        cur = int(raw or 0)
+                    except Exception:
+                        last = None
+                        last_status = {}
+                        time.sleep(0.5)
+                        continue
+                    last_status = st
+                    if cur == last:
+                        break
+                    last = cur
+                    time.sleep(0.5)
+                if last is None:
+                    log(f"  WARNING: candidate {n.name} never answered "
+                        f"status during promotion settle; treating as seq 0")
+                seqs[n.name] = last or 0
+                statuses[n.name] = last_status
+            # Dead leader's cross-term acked floor: the highest seq
+            # that may have been acked to a client (replicas=1).
+            # The per-term replica ack map alone undercounts: it
+            # resets at every promotion, hiding acks this same node
+            # gave as a follower in an earlier term (the server now
+            # persists that as client_acked_floor; fall back to the
+            # per-term watermark for older binaries). A candidate
+            # settled BELOW the floor cannot hold the acked suffix
+            # — promoting it truncates acked writes even though its
+            # seq looks plausible (seen in seed 1: floor 1723 from
+            # term 6, per-term watermark only 1380 in term 7, and a
+            # lagging candidate at 1508 got promoted).
+            lid_ack = 0
+            for k, v in lid_status.items():
+                if k.startswith("replica:") and k.endswith(":acked_seq"):
+                    try:
+                        lid_ack = max(lid_ack, int(v or 0))
+                    except Exception:
+                        pass
+            try:
+                lid_floor = int(lid_status.get("client_acked_floor") or 0)
+            except Exception:
+                lid_floor = 0
+            required = max(lid_ack, lid_floor)
+
+            # Eligibility first, seq second: only candidates synced
+            # to the DEAD leader's history (same term, no pending
+            # snapshot fence) at/above the acked floor can hold its
+            # acked suffix. A candidate still resyncing from a
+            # diverged history may report a HIGHER applied_seq than
+            # every synced peer while measuring a different log —
+            # promoting it truncates the dead leader's acked writes.
+            # Fall back to all candidates only if none is eligible
+            # AND no acked floor is at stake, so a genuine operator
+            # decision is still taken (and logged) when every
+            # replica is stale but nothing acked can be lost.
+            def eligible(nm):
+                st = statuses.get(nm) or {}
+                if lid_term is not None and st.get("term") not in (None, lid_term):
+                    return False
+                if st.get("needs_snapshot") == "true":
+                    return False
+                if required and seqs.get(nm, 0) < required:
+                    return False
+                return True
+
+            pool = [nm for nm in seqs if eligible(nm)]
+            if not pool and not required:
+                pool = list(seqs)
+            log(f"  promote settle (dead leader {lid.name} term={lid_term} "
+                f"applied={lid_status.get('applied_seq')} "
+                f"acked_watermark={lid_ack} acked_floor={lid_floor} "
+                f"required={required}): " + ", ".join(
+                    f"{nm}=seq{seqs[nm]}"
+                    f"/term{(statuses.get(nm) or {}).get('term')}"
+                    f"/snap{(statuses.get(nm) or {}).get('needs_snapshot')}"
+                    f"/wal{(statuses.get(nm) or {}).get('wal_last_seq')}"
+                    for nm in seqs)
+                + f" -> pool={pool}")
+            if not pool:
+                # No candidate holds the acked suffix (all settled
+                # below the dead leader's cross-term acked floor):
+                # promoting any of them would truncate acked
+                # writes. A real operator brings the old leader
+                # back instead — it still holds the full history
+                # and resumes leadership; the lagging replicas
+                # catch up from it. (Candidates frozen below the
+                # floor cannot catch up on their own: the records
+                # past their applied seq exist only on the dead
+                # leader.)
+                log(f"  no candidate at/above acked floor {required}; "
+                    f"restarting dead leader {lid.name} instead of promoting")
+                cl.start_node(lid)
+                return
+            new_name = max(pool, key=lambda nm: seqs[nm])
             try:
                 cl.promote(cl.nodes[new_name])
             except Exception as e:
@@ -1244,15 +1399,23 @@ def verify(cl, hist, sampler, deadline):
         if len(set(apps)) != 1:
             hist.fail(f"applied_seq differs: {apps}")
 
-    # Byte-identical durable files.
-    digests = {n.name: files_digest(n.data) for n in cl.nodes.values()}
-    rebooted = [n.name for n in cl.nodes.values() if n.rebootstrapped]
-    if rebooted:
-        log(f"  note: {rebooted} re-bootstrapped from WAL; generation names and "
-            f"physical row order may differ though query answers match")
+    # Byte-identical durable files. Replicated nodes must converge
+    # to the same physical layout (generation names, `.parted`
+    # body_rows, `.layout` epoch, column bytes), including nodes
+    # rebuilt from WAL — no exemptions. In-flight background-seal
+    # publishes can still be landing after query convergence, so
+    # poll the digests until they match (bounded) before failing.
+    digest_deadline = time.time() + 90
+    digests = {}
+    while True:
+        digests = {n.name: files_digest(n.data) for n in cl.nodes.values()}
+        ref_digest = digests[names[0]]
+        if all(d == ref_digest for d in digests.values()):
+            break
+        if time.time() >= digest_deadline:
+            break
+        time.sleep(1.0)
     for name in names[1:]:
-        if name in rebooted or names[0] in rebooted:
-            continue
         a, b = digests[names[0]], digests[name]
         only_a, only_b = sorted(set(a) - set(b)), sorted(set(b) - set(a))
         diff = sorted(k for k in a if k in b and a[k] != b[k])
@@ -1367,11 +1530,25 @@ def run(args):
         stop.set()
         for t in [comp, nem] + workers:
             t.join(timeout=15)
-        # Keep the subscriber alive through a short drain window so rows
-        # committed by in-flight writes at the deadline are still delivered;
-        # otherwise the table legitimately has rows the feed never saw.
-        sub.deadline = time.time() + 3
-        time.sleep(2.0)
+        # Keep the subscriber alive through a drain window so rows
+        # committed by in-flight writes at the deadline are still
+        # delivered; otherwise the table legitimately has rows the
+        # feed never saw. Poll for quiescence (bounded): under
+        # heavy server load a fixed 2s sleep once left the feed one
+        # batch (50 rows) behind the final table.
+        sub.deadline = time.time() + 25
+        drain_deadline = time.time() + 20
+        last_sub_rows = -1
+        stable_polls = 0
+        while time.time() < drain_deadline and stable_polls < 2:
+            with hist.lock:
+                n_sub_rows = len(hist.sub_ids)
+            if n_sub_rows == last_sub_rows:
+                stable_polls += 1
+            else:
+                stable_polls = 0
+                last_sub_rows = n_sub_rows
+            time.sleep(1.0)
         sub.cancel()
         sub.join(timeout=15)
         for t in [sub, comp, nem] + workers:

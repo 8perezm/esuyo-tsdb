@@ -98,6 +98,52 @@ pub struct SnapshotManifest {
     /// Transactions open at snapshot time (§5.4). Empty for v1
     /// manifests and whenever no COPY was in flight.
     pub open_tx: Vec<SnapshotOpenTx>,
+    /// Every live disk table in the leader's catalog at snapshot
+    /// time. A table that was created (and possibly renamed) but
+    /// never written to any date has no `.schema` file anywhere,
+    /// so file-based rediscovery at install cannot find it — and
+    /// the next ALTER/RENAME/DROP record for it then fails as an
+    /// unknown-table log gap, fail-stopping the follower forever.
+    /// Install registers these handles and seeds their name
+    /// epochs. Empty for v1 manifests.
+    pub tables: Vec<SnapshotTable>,
+}
+
+/// One catalog table carried in the manifest (§5.4 `table` lines).
+/// `schema_hex` is the hex of the `.schema` file text
+/// (`format_schema_with_header` form) for the table's schema at
+/// snapshot time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotTable {
+    pub name: String,
+    pub table_id: u64,
+    pub schema_version: u64,
+    pub cluster_by: Option<String>,
+    pub schema_hex: String,
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn hex_decode_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = char::from(bytes[i]).to_digit(16)?;
+        let lo = char::from(bytes[i + 1]).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
 }
 
 fn ts_suffix() -> String {
@@ -312,6 +358,7 @@ pub fn create_snapshot(
     // in phase 2 capped at their captured lengths.
     let mut compressed_storage_rels: HashSet<String> = HashSet::new();
     let mut visible_section: Vec<SnapshotVisible> = Vec::new();
+    let mut tables_section: Vec<SnapshotTable> = Vec::new();
     {
         let catalog = match engine.catalog().read() {
             Ok(g) => g,
@@ -321,6 +368,24 @@ pub fn create_snapshot(
             handle.flush_disk()?;
             if handle.is_in_memory() {
                 continue;
+            }
+            // Catalog completeness: record every live disk table,
+            // including ones with no partition files yet (created
+            // and renamed ahead of their first insert). Install
+            // registers handles file rediscovery cannot see.
+            {
+                let schema_text = crate::types::format_schema_with_header(
+                    handle.schema(),
+                    handle.table_id(),
+                    handle.schema_version(),
+                );
+                tables_section.push(SnapshotTable {
+                    name: handle.name().to_string(),
+                    table_id: handle.table_id(),
+                    schema_version: handle.schema_version(),
+                    cluster_by: handle.cluster_by().map(str::to_string),
+                    schema_hex: hex_encode_bytes(schema_text.as_bytes()),
+                });
             }
             // Dates known to the catalog cache plus any date the
             // visible map already knows (a partition created by a
@@ -396,6 +461,7 @@ pub fn create_snapshot(
     let open_tx_section = engine.snapshot_open_txs();
     let open_txids: HashSet<u64> = open_tx_section.iter().map(|t| t.txid).collect();
     visible_section.sort_by(|a, b| (&a.table, &a.date).cmp(&(&b.table, &b.date)));
+    tables_section.sort_by(|a, b| a.name.cmp(&b.name));
     if let Some(wal) = state.wal() {
         wal.sync()?;
     }
@@ -617,6 +683,7 @@ pub fn create_snapshot(
         entries,
         visible: visible_section,
         open_tx: open_tx_section,
+        tables: tables_section,
     };
     write_manifest_file(dest_dir, &manifest)?;
     Ok(manifest)
@@ -634,6 +701,16 @@ pub(crate) fn manifest_text(manifest: &SnapshotManifest) -> String {
     }
     for v in &manifest.visible {
         body.push_str(&format!("visible {} {} {}\n", v.table, v.date, v.rows));
+    }
+    for t in &manifest.tables {
+        body.push_str(&format!(
+            "table {} {} {} {} {}\n",
+            t.name,
+            t.table_id,
+            t.schema_version,
+            t.cluster_by.as_deref().unwrap_or("-"),
+            t.schema_hex
+        ));
     }
     for tx in &manifest.open_tx {
         body.push_str(&format!(
@@ -667,6 +744,7 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
     let mut entries = Vec::new();
     let mut visible = Vec::new();
     let mut open_tx: Vec<SnapshotOpenTx> = Vec::new();
+    let mut tables: Vec<SnapshotTable> = Vec::new();
     let bad = |what: &str| Error::CorruptLog(format!("bad snapshot manifest {what}"));
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("seq=") {
@@ -713,6 +791,33 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
                 table: table.to_string(),
                 date: date.to_string(),
                 rows,
+            });
+        } else if let Some(rest) = line.strip_prefix("table ") {
+            let mut parts = rest.split_whitespace();
+            let name = parts.next().ok_or_else(|| bad("table line"))?;
+            let table_id: u64 = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| bad("table id"))?;
+            let schema_version: u64 = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| bad("table schema_version"))?;
+            let cluster = parts.next().ok_or_else(|| bad("table cluster"))?;
+            let schema_hex = parts.next().ok_or_else(|| bad("table schema"))?;
+            if parts.next().is_some() || hex_decode_bytes(schema_hex).is_none() {
+                return Err(bad("table line"));
+            }
+            tables.push(SnapshotTable {
+                name: name.to_string(),
+                table_id,
+                schema_version,
+                cluster_by: if cluster == "-" {
+                    None
+                } else {
+                    Some(cluster.to_string())
+                },
+                schema_hex: schema_hex.to_string(),
             });
         } else if let Some(rest) = line.strip_prefix("open_tx_part ") {
             // Must precede the `open_tx ` arm: the bare prefix
@@ -795,6 +900,7 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
         entries,
         visible,
         open_tx,
+        tables,
     })
 }
 
@@ -1091,6 +1197,34 @@ pub fn install_snapshot(
     // need no registry seeding here: the WAL sits at the blocked
     // `seq`, and replay rebuilds the registry from `seq + 1`
     // (including in-memory staging, which only replay can rebuild).
+    // Catalog completeness: register handles for tables with no
+    // partition files in the snapshot tree (created/renamed ahead
+    // of their first insert). File rediscovery cannot see them,
+    // and the post-snapshot ALTER/RENAME/DROP records naming them
+    // would otherwise fail as unknown-table log gaps forever.
+    // The unpersisted constructor writes no files: the follower's
+    // tree must stay byte-identical to the leader's (which also
+    // has no files for such a table).
+    for t in &manifest.tables {
+        if engine.lookup_table(&t.name).is_ok() {
+            continue;
+        }
+        let bytes = hex_decode_bytes(&t.schema_hex).ok_or_else(|| {
+            Error::CorruptLog(format!("bad snapshot table schema for {:?}", t.name))
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            Error::CorruptLog(format!("bad snapshot table schema for {:?}", t.name))
+        })?;
+        let schema = crate::types::parse_schema_text(&text)?;
+        let handle = engine.make_table_handle_cluster_versioned_unpersisted(
+            t.name.clone(),
+            schema,
+            t.cluster_by.clone(),
+            t.table_id,
+            t.schema_version,
+        )?;
+        engine.register_table(handle);
+    }
     if !manifest.visible.is_empty() {
         let mut by_table: HashMap<&str, Vec<(crate::types::Date, usize)>> = HashMap::new();
         for v in &manifest.visible {
@@ -1108,6 +1242,14 @@ pub fn install_snapshot(
         }
     }
     state.forget_synced();
+    // `forget_synced` cleared the name-epoch map; re-seed it from
+    // the manifest catalog so post-install records naming a
+    // since-dropped snapshot table replay as idempotent no-ops
+    // instead of unknown-table gaps (and stale-generation skips
+    // keep working across the install).
+    for t in &manifest.tables {
+        state.set_name_epoch(&t.name, manifest.seq, t.table_id);
+    }
     state.set_applied_persisted(manifest.seq)?;
     // A layout fence is satisfied only by a snapshot at or past the
     // offending record: the installed tree then carries the leader's
@@ -1231,6 +1373,7 @@ mod tests {
             }],
             visible: Vec::new(),
             open_tx: Vec::new(),
+            tables: Vec::new(),
         };
         assert!(verify_dir_against_manifest(&inside, &manifest).is_err());
         std::fs::write(inside.join("a.txt"), outside_bytes).expect("write inside");
@@ -1244,6 +1387,7 @@ mod tests {
             }],
             visible: Vec::new(),
             open_tx: Vec::new(),
+            tables: Vec::new(),
         };
         verify_dir_against_manifest(&inside, &ok).expect("valid manifest verifies");
     }
@@ -1291,6 +1435,22 @@ mod tests {
                     },
                 ],
             }],
+            tables: vec![
+                SnapshotTable {
+                    name: "trades".to_string(),
+                    table_id: 7,
+                    schema_version: 2,
+                    cluster_by: Some("sym".to_string()),
+                    schema_hex: hex_encode_bytes(b"#table trades\n"),
+                },
+                SnapshotTable {
+                    name: "empty_t".to_string(),
+                    table_id: 9,
+                    schema_version: 1,
+                    cluster_by: None,
+                    schema_hex: hex_encode_bytes(b"ts:timestamp\n"),
+                },
+            ],
         };
         let text = manifest_text(&manifest);
         let parsed = parse_manifest(&text).expect("round-trip parse");
@@ -1305,7 +1465,10 @@ mod tests {
         assert_eq!(manifest.entries.len(), 1);
         assert!(manifest.visible.is_empty());
         assert!(manifest.open_tx.is_empty());
+        assert!(manifest.tables.is_empty());
         // Malformed section lines are loud, not silently dropped.
+        assert!(parse_manifest("seq=1\nterm=1\ntable t xyz 1 - 00\n").is_err());
+        assert!(parse_manifest("seq=1\nterm=1\ntable t 1 1 - zz\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\nvisible trades 2026.12.11\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\nopen_tx_part 9 2026.12.11 2 0 1\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\nopen_tx nope trades 1 1 0\n").is_err());

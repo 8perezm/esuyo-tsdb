@@ -479,7 +479,7 @@ impl Engine {
             // discovering its tables; a mem engine must rebuild from
             // seq 1 or every table is missing after a restart.
             state.force_set_applied_persisted(0)?;
-            state.set_replay_scope(0, Default::default());
+            state.set_replay_scope(0, 0, Default::default());
         }
         if state.wal().is_none() {
             let wal = crate::repl::Wal::open(state.wal_dir(), state.config().wal_config())?;
