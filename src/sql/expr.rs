@@ -1776,7 +1776,13 @@ pub fn apply_function_scalar(
         "pg_typeof" => {
             // Report the PostgreSQL spelling of the argument's runtime
             // kind. Integer literals are i64 in this engine, hence
-            // `bigint` (truthful for the value actually stored).
+            // `bigint` (truthful for the value actually stored). DATE
+            // values share their i64 storage with TIMESTAMP, so the
+            // runtime kind cannot tell them apart: use the planned type
+            // for that case (make_date and ::date must report `date`).
+            if matches!(arg_tys.first().copied(), Some(SqlType::Date)) {
+                return Ok(Value::Text("date".to_string()));
+            }
             let name = match args.first().copied().unwrap_or(ScalarRef::Null) {
                 ScalarRef::Null => "unknown",
                 ScalarRef::Bool(_) => "boolean",
@@ -2819,7 +2825,11 @@ pub fn apply_function_scalar(
             }
             let mut members: Vec<(String, String)> = Vec::with_capacity(args.len() / 2);
             for (i, pair) in args.chunks(2).enumerate() {
-                let key = scalar_to_text_string(pair[0], dict).unwrap_or_else(|| "null".into());
+                // Object keys may not be NULL (same rule and SQLSTATE as
+                // json_object_agg); a NULL value is fine and becomes null.
+                let key = scalar_to_text_string(pair[0], dict).ok_or_else(|| {
+                    Error::TypeError(format!("null value not allowed as {name} object key"))
+                })?;
                 let vt = arg_tys.get(2 * i + 1).copied().unwrap_or(SqlType::Null);
                 let fragment = super::json_value::sql_to_json(
                     &pair[1].to_value(dict),

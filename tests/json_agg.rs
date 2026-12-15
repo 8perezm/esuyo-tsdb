@@ -251,6 +251,119 @@ fn json_agg_works_on_disk_across_partitions_and_mutations() {
 }
 
 #[test]
+fn json_float_uses_postgres_float8out_notation() {
+    // PostgreSQL float8out uses scientific notation when the decimal
+    // exponent is < -4 or > 15, with a signed exponent of at least two
+    // digits. Expected strings come from that documented rule, not the
+    // engine's own formatting.
+    let e = Engine::in_memory();
+    for (lit, expected) in [
+        ("1.0", "1"),
+        ("100.0", "100"),
+        ("1e15", "1000000000000000"),
+        ("1e16", "1e+16"),
+        ("1e20", "1e+20"),
+        ("1e308", "1e+308"),
+        ("1e-4", "0.0001"),
+        ("1e-5", "1e-05"),
+        ("1e-6", "1e-06"),
+    ] {
+        assert_eq!(
+            one(&e, &format!("SELECT to_json('{lit}'::double precision)")).as_deref(),
+            Some(expected),
+            "to_json({lit})"
+        );
+    }
+    // Every entry point that turns a double into JSON uses the same rules.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT json_agg(v) FROM (VALUES (1e20::double precision)) q(v)"
+        )
+        .as_deref(),
+        Some("[1e+20]")
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT jsonb_agg(v) FROM (VALUES (1e-5::double precision)) q(v)"
+        )
+        .as_deref(),
+        Some("[1e-05]")
+    );
+    assert_eq!(
+        one(&e, "SELECT json_build_object('v', 1e20::double precision)").as_deref(),
+        Some("{\"v\" : 1e+20}")
+    );
+}
+
+#[test]
+fn jsonb_canonicalises_numeric_exponent_forms() {
+    // PostgreSQL normalises jsonb numbers to plain numeric output; the
+    // non-canonical `json` type preserves the input lexeme verbatim.
+    let e = Engine::in_memory();
+    for (lit, expected) in [
+        ("1e2", "{\"a\": 100}"),
+        ("1E+2", "{\"a\": 100}"),
+        ("1.20e3", "{\"a\": 1200}"),
+        ("1e-2", "{\"a\": 0.01}"),
+        ("1.0", "{\"a\": 1.0}"),
+        ("100.00", "{\"a\": 100.00}"),
+        ("0.0001", "{\"a\": 0.0001}"),
+    ] {
+        assert_eq!(
+            one(&e, &format!("SELECT '{{\"a\":{lit}}}'::jsonb")).as_deref(),
+            Some(expected),
+            "jsonb number {lit}"
+        );
+    }
+    assert_eq!(
+        one(&e, "SELECT '{\"a\":1e2}'::json").as_deref(),
+        Some("{\"a\":1e2}")
+    );
+}
+
+#[test]
+fn json_build_object_rejects_null_key() {
+    let e = Engine::in_memory();
+    // Object keys may not be NULL, in the scalar builders as well as in
+    // json_object_agg (which already used SQLSTATE 42804).
+    for sql in [
+        "SELECT json_build_object(NULL, 1)",
+        "SELECT jsonb_build_object(NULL, 1)",
+    ] {
+        let err = e
+            .execute(sql)
+            .err()
+            .unwrap_or_else(|| panic!("{sql} must fail"));
+        assert!(
+            err.to_string().contains("null value not allowed"),
+            "{sql}: {err}"
+        );
+    }
+    // A NULL *value* is valid and becomes the JSON null literal.
+    assert_eq!(
+        one(&e, "SELECT json_build_object('a', NULL)").as_deref(),
+        Some("{\"a\" : null}")
+    );
+}
+
+#[test]
+fn pg_typeof_make_date_is_date() {
+    // make_date returns a date: its text is date-only and pg_typeof must
+    // agree, rather than reporting a timestamp for a date-only value.
+    let e = Engine::in_memory();
+    assert_eq!(
+        one(&e, "SELECT pg_typeof(make_date(2026,12,11))").as_deref(),
+        Some("date")
+    );
+    assert_eq!(
+        one(&e, "SELECT make_date(2026,12,11)::text").as_deref(),
+        Some("2026-12-11")
+    );
+}
+
+#[test]
 fn json_agg_cancellation_token_is_honoured() {
     use esuyo_tsdb::CancelToken;
     let e = mem_with_data();

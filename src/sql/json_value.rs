@@ -62,7 +62,13 @@ impl JVal {
             JVal::Null => out.push_str("null"),
             JVal::Bool(true) => out.push_str("true"),
             JVal::Bool(false) => out.push_str("false"),
-            JVal::Number(n) => out.push_str(n),
+            JVal::Number(n) => {
+                if style == JsonStyle::Jsonb {
+                    out.push_str(&canonicalize_jsonb_number(n));
+                } else {
+                    out.push_str(n);
+                }
+            }
             JVal::String(s) => escape_json_string(s, out),
             JVal::Array(items) => {
                 out.push('[');
@@ -334,6 +340,7 @@ fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<JVal> {
         if matches!(bytes.get(*pos), Some(b'+') | Some(b'-')) {
             *pos += 1;
         }
+        let exp_start = *pos;
         let mut exp = false;
         while matches!(bytes.get(*pos), Some(b'0'..=b'9')) {
             *pos += 1;
@@ -341,6 +348,12 @@ fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<JVal> {
         }
         if !exp {
             return Err(invalid_json("invalid number"));
+        }
+        // Bound the exponent so jsonb canonicalisation cannot allocate an
+        // unbounded string of leading/trailing zeros; PostgreSQL numeric
+        // also rejects out-of-range exponents.
+        if *pos - exp_start > 4 {
+            return Err(invalid_json("numeric exponent out of range"));
         }
     }
     let token =
@@ -457,12 +470,78 @@ pub(crate) fn sql_to_json(value: &Value, ty: SqlType, text_kind: bool) -> Result
 
 fn number_to_json(f: f64) -> String {
     if f.is_finite() {
-        format_float(f)
+        float8out(f)
     } else {
+        // Non-finite numbers are JSON strings ("NaN", "Infinity", "…").
         let s = format_float(f);
         let mut out = String::new();
         escape_json_string(&s, &mut out);
         out
+    }
+}
+
+/// PostgreSQL `float8out` text form: decimal notation when the decimal
+/// exponent is in `-4..=15`, scientific notation otherwise. The exponent
+/// is always signed and at least two digits (`1e-05`, `1e+16`, `1e+308`),
+/// matching PostgreSQL's `%g`-style output. Rust's `Display` never emits
+/// exponent notation for `f64`, so it is the plain form in the decimal
+/// range; `{:e}` gives the shortest round-trip mantissa and exponent for
+/// the scientific range.
+fn float8out(f: f64) -> String {
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0" } else { "0" }.to_string();
+    }
+    let sci = format!("{f:e}");
+    let (mantissa, exponent) = sci
+        .split_once('e')
+        .expect("scientific float always has an exponent");
+    let exp: i32 = exponent.parse().expect("valid float exponent");
+    if (-4..=15).contains(&exp) {
+        format!("{f}")
+    } else {
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{mantissa}e{sign}{:02}", exp.unsigned_abs())
+    }
+}
+
+/// Canonicalise a jsonb number lexeme to PostgreSQL's `numeric` text
+/// output. Exponent-form numbers become plain decimals (scale preserved);
+/// tokens without an exponent are left verbatim, because PostgreSQL keeps
+/// their scale (`1.0` stays `1.0`, `100.00` stays `100.00`).
+fn canonicalize_jsonb_number(token: &str) -> String {
+    let Some((significand, exponent)) = token
+        .find(['e', 'E'])
+        .map(|i| (&token[..i], &token[i + 1..]))
+    else {
+        return token.to_string();
+    };
+    let exp: i32 = exponent.parse().unwrap_or(0); // validated by the parser
+    let negative = significand.starts_with('-');
+    let unsigned = significand.trim_start_matches(['-', '+']);
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (unsigned, ""),
+    };
+    // Drop leading zeros so `0.01e2` becomes `1`, not `001`.
+    let digits = format!("{int_part}{frac_part}");
+    let digits = digits.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let shift = exp - frac_part.len() as i32;
+    let body = if shift >= 0 {
+        format!("{digits}{}", "0".repeat(shift as usize))
+    } else {
+        let need = (-shift) as usize;
+        if digits.len() > need {
+            let point = digits.len() - need;
+            format!("{}.{}", &digits[..point], &digits[point..])
+        } else {
+            format!("0.{}{}", "0".repeat(need - digits.len()), digits)
+        }
+    };
+    if negative {
+        format!("-{body}")
+    } else {
+        body
     }
 }
 

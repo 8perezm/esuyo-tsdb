@@ -1475,6 +1475,20 @@ fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
     }
 }
 
+/// `jsonb` and PostgreSQL arrays have real binary wire encodings that this
+/// engine does not produce: the cells hold the *text-format* representation.
+/// Reporting such a field as binary would send text bytes under a binary
+/// format code, which clients (e.g. psycopg's jsonb/array loaders) cannot
+/// decode. Report and encode them as text instead so the client's text
+/// loader is used. `json`'s binary representation is its raw text bytes,
+/// so it is safe to leave as binary.
+fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> FieldFormat {
+    match ty {
+        SqlType::Jsonb | SqlType::Array(_) => FieldFormat::Text,
+        _ => field_format(format, idx),
+    }
+}
+
 fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldInfo> {
     rs.columns
         .iter()
@@ -1515,9 +1529,15 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 Some(&SqlType::Numeric(tm)) => tm,
                 _ => -1,
             };
-            FieldInfo::new(name, None, None, ty, field_format(format, i))
-                .with_type_size(typlen)
-                .with_type_modifier(typmod)
+            FieldInfo::new(
+                name,
+                None,
+                None,
+                ty,
+                field_format_for_type(declared, format, i),
+            )
+            .with_type_size(typlen)
+            .with_type_modifier(typmod)
         })
         .collect()
 }
@@ -2550,7 +2570,7 @@ impl QueryParser for PgQueryParser {
                             None,
                             None,
                             pg_type_of(col.ty),
-                            field_format(column_format, i),
+                            field_format_for_type(col.ty, column_format, i),
                         )
                         .with_type_size(pg_type_size(col.ty))
                         .with_type_modifier(match col.ty {
@@ -2782,9 +2802,15 @@ fn fields_from_select_plan(
                 SqlType::Numeric(tm) => tm,
                 _ => -1,
             };
-            FieldInfo::new(name, None, None, pg_ty, field_format(format, i))
-                .with_type_size(typlen)
-                .with_type_modifier(typmod)
+            FieldInfo::new(
+                name,
+                None,
+                None,
+                pg_ty,
+                field_format_for_type(ty, format, i),
+            )
+            .with_type_size(typlen)
+            .with_type_modifier(typmod)
         })
         .collect()
 }
@@ -7674,6 +7700,45 @@ mod tests {
         // Unknown array element OIDs fall back to the text array type, never
         // an invented OID.
         assert_eq!(pg_type_of(SqlType::Array(u32::MAX)), Type::TEXT_ARRAY);
+    }
+
+    #[test]
+    fn jsonb_and_array_fields_are_text_even_when_binary_is_requested() {
+        // jsonb and PostgreSQL arrays have real binary encodings that this
+        // engine does not produce: the cells hold text-format bytes. If a
+        // client asks for binary format, the field must be reported (and
+        // encoded) as text so its text loader decodes it, rather than
+        // mislabelling text bytes as binary (which fails to decode).
+        let rs = ResultSet {
+            column_names: vec![
+                "j".to_string(),
+                "b".to_string(),
+                "a".to_string(),
+                "n".to_string(),
+            ],
+            columns: vec![
+                crate::ResultColumn::Text(vec![Some("1".to_string())]),
+                crate::ResultColumn::Text(vec![Some("2".to_string())]),
+                crate::ResultColumn::Text(vec![Some("{1,2}".to_string())]),
+                crate::ResultColumn::Long(vec![Some(7)]),
+            ],
+            column_types: vec![
+                SqlType::Json,
+                SqlType::Jsonb,
+                SqlType::Array(1016),
+                SqlType::Long,
+            ],
+        };
+        let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
+        assert_eq!(fields[0].format(), FieldFormat::Binary); // json binary == raw text
+        assert_eq!(fields[1].format(), FieldFormat::Text); // jsonb
+        assert_eq!(fields[2].format(), FieldFormat::Text); // array
+        assert_eq!(fields[3].format(), FieldFormat::Binary); // control
+                                                             // And text mode is unchanged for every field.
+        let fields = fields_from_result_set(&rs, None);
+        for field in &fields {
+            assert_eq!(field.format(), FieldFormat::Text);
+        }
     }
 
     #[tokio::test]

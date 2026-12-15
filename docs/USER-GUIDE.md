@@ -2047,15 +2047,26 @@ objects and arrays rather than plain strings: `json` = 114, `jsonb`
 `_int4` = 1007, `_text` = 1009, …). All are variable-width (RowDescription
 typlen `-1`). There is no `json`/`jsonb`/array *column* storage type:
 these values are carried as text internally and parsed by the client
-according to the reported OID.
+according to the reported OID. If a client requests **binary** result
+format, `jsonb` and array fields are still reported and encoded as
+*text* (so the client uses its text loader) — the engine does not
+produce their real PostgreSQL binary encodings. `json`'s binary form
+is its raw text, so it works in either format.
 
 **Text formatting and NULL semantics.** `json` preserves input/key
 order and PostgreSQL's `"key" : value` spacing; `jsonb` canonicalises
-(sorts keys by (length, bytes), last duplicate key wins) and uses
-`"key": value`; array elements are comma-separated. `json_agg` /
-`jsonb_agg` turn SQL NULL inputs into JSON `null` and return SQL NULL
-on an empty group; object keys may not be NULL; `array_agg` keeps
-NULL elements; `string_agg` skips them. FILTER removes rows entirely
+(sorts keys by (length, bytes), last duplicate key wins, converts
+exponent-form numbers such as `1e2` to plain `100`) and uses
+`"key": value`; array elements are comma-separated. A `double
+precision` entering JSON follows PostgreSQL's `float8out` rule:
+scientific notation with a signed, at-least-two-digit exponent when
+the decimal exponent is below −4 or above 15 (`1e16` → `1e+16`,
+`1e-5` → `1e-05`), plain decimal otherwise (`1e15` →
+`1000000000000000`). `json_agg` / `jsonb_agg` turn SQL NULL inputs
+into JSON `null` and return SQL NULL on an empty group; object keys
+may not be NULL (the scalar `*_build_object` builders refuse a NULL
+key with `42804`, like `json_object_agg`); `array_agg` keeps NULL
+elements; `string_agg` skips them. FILTER removes rows entirely
 (without inserting a JSON null), and `DISTINCT` keeps one of each
 value. A float `NaN` is this engine's NULL sentinel, so `to_json`
 renders it as JSON `null`; `NUMERIC` specials are real values and
@@ -2071,9 +2082,9 @@ add a deterministic `ORDER BY` on the outer query when order matters.
 Malformed JSON/array input is refused (`22P02` / a type error), never
 silently returned as NULL. Expected text in the tests is derived from
 PostgreSQL's documented output rules and an independent Python model
-(`tests/sql/json_model.py`); psycopg itself is not available in the
-test environment, so OID-based decoding is verified at the
-RowDescription/`pg_type_of` level instead.
+(`tests/sql/json_model.py`); native psycopg decoding is exercised by
+the review harness in text format, and the binary-format fallback for
+jsonb/arrays is covered by both a wire-level unit test and the harness.
 
 ## Limits and differences from PostgreSQL
 
