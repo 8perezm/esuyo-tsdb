@@ -26,8 +26,9 @@ use crate::types::{
 
 use super::catalog::SymSnapshot;
 use super::value::{
-    date_trunc_ns, decimal_to_i64_round, extract_part_ns, float_to_i64_round, float_to_i64_trunc,
-    parse_timestamp_ns, ExtractPart, SqlType, Value,
+    date_add_days, date_diff_days, date_trunc_ns, decimal_to_i64_round, extract_part_ns,
+    float_to_i64_round, float_to_i64_trunc, format_date_ns, parse_date_ns, parse_timestamp_ns,
+    start_of_day_ns, ExtractPart, SqlType, Value,
 };
 
 /// Unary operators in the typed expression tree.
@@ -389,6 +390,7 @@ impl Expr {
                 Value::Float(_) => SqlType::Float,
                 Value::Text(_) => SqlType::Text,
                 Value::Timestamp(_) => SqlType::Timestamp,
+                Value::Date(_) => SqlType::Date,
                 Value::Numeric(_) => SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED),
                 Value::Uuid(_) => SqlType::Uuid,
             },
@@ -726,6 +728,9 @@ pub fn value_scalar<'a>(v: &'a Value) -> ScalarRef<'a> {
         }
         Value::Text(s) => ScalarRef::Text(s),
         Value::Timestamp(ns) => ScalarRef::Timestamp(*ns),
+        // A DATE is a midnight timestamp in the type-erased evaluator;
+        // the planned result type re-tags it when materialised.
+        Value::Date(ns) => ScalarRef::Timestamp(*ns),
         Value::Numeric(d) => ScalarRef::Decimal(d),
         Value::Uuid(u) => ScalarRef::Uuid(*u),
     }
@@ -1045,7 +1050,7 @@ fn value_kind_rank(v: &Value) -> u8 {
         Value::Long(_) => 2,
         Value::Float(_) => 3,
         Value::Text(_) => 4,
-        Value::Timestamp(_) => 5,
+        Value::Timestamp(_) | Value::Date(_) => 5,
         Value::Numeric(_) => 6,
         Value::Uuid(_) => 7,
     }
@@ -1255,7 +1260,40 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
             Some(ns) => Ok(Value::Timestamp(ns)),
             None => Ok(Value::Null),
         },
+        // PostgreSQL takes the calendar day in a date context: a
+        // timestamp keeps its day and loses its time-of-day; a text
+        // literal is parsed as a date.
+        SqlType::Date => match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::Date(start_of_day_ns(ns))),
+            ScalarRef::Text(t) => Ok(Value::Date(parse_date_ns(t)?)),
+            _ => Err(Error::TypeError(format!(
+                "cannot cast {} to date",
+                scalar_kind(s)
+            ))),
+        },
     }
+}
+
+/// Cast a scalar to `target`, using the source expression's type to keep
+/// DATE's calendar-day text rendering. DATE values travel through the
+/// type-erased evaluator as midnight `ScalarRef::Timestamp`, so `cast_scalar`
+/// alone cannot tell `date::text` from `timestamp::text`; the planner's
+/// source type is the only place that distinction survives.
+fn cast_expr_scalar(
+    s: ScalarRef<'_>,
+    source: SqlType,
+    target: SqlType,
+    dict: &SymSnapshot,
+) -> Result<Value> {
+    if source == SqlType::Date && matches!(target, SqlType::Text | SqlType::Symbol) {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::Text(format_date_ns(ns))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    cast_scalar(s, target, dict)
 }
 
 fn float_value(f: f64) -> Value {
@@ -1345,6 +1383,51 @@ pub fn apply_binary_scalar(
     // Arithmetic.
     if l.is_null() || r.is_null() {
         return Ok(Value::Null);
+    }
+    // Date arithmetic: +/- whole days keeps the midnight value (a DATE),
+    // date - date yields an integer number of days. Timestamps carrying a
+    // time-of-day never take this path: the planner refuses those operators.
+    if left_ty == SqlType::Date || right_ty == SqlType::Date || result_ty == SqlType::Date {
+        if left_ty == SqlType::Date && right_ty == SqlType::Date && op == BinaryOp::Minus {
+            let a = match scalar_to_timestamp(l)? {
+                Some(v) => v,
+                None => return Ok(Value::Null),
+            };
+            let b = match scalar_to_timestamp(r)? {
+                Some(v) => v,
+                None => return Ok(Value::Null),
+            };
+            return date_diff_days(a, b).map(Value::Long);
+        }
+        if matches!(op, BinaryOp::Plus | BinaryOp::Minus) {
+            let date_on_left = left_ty == SqlType::Date;
+            let (base, delta) = if date_on_left { (l, r) } else { (r, l) };
+            let base = match scalar_to_timestamp(base)? {
+                Some(v) => v,
+                None => return Ok(Value::Null),
+            };
+            let days = match delta {
+                ScalarRef::Long(v) => v,
+                ScalarRef::Null => return Ok(Value::Null),
+                _ => {
+                    return Err(Error::UndefinedFunction(format!(
+                        "operator {op:?} is not defined for {left_ty} and {right_ty}"
+                    )))
+                }
+            };
+            // `date - integer` negates the day count; `integer + date`
+            // is addition (the planner rejects `integer - date`).
+            let days = if date_on_left && op == BinaryOp::Minus {
+                days.checked_neg()
+                    .ok_or_else(|| overflow_err("date arithmetic overflowed"))?
+            } else {
+                days
+            };
+            return date_add_days(base, days).map(Value::Date);
+        }
+        return Err(Error::UndefinedFunction(format!(
+            "operator {op:?} is not defined for {left_ty} and {right_ty}"
+        )));
     }
     // Timestamp arithmetic: ts +/- long -> ts; ts - ts -> long (ns diff).
     if result_ty == SqlType::Timestamp
@@ -3038,6 +3121,21 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                 .into_iter()
                 .map(|v| match v {
                     Value::Timestamp(ns) => {
+                        if ns == TIMESTAMP_NULL {
+                            None
+                        } else {
+                            Some(ns)
+                        }
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        SqlType::Date => Vector::TimestampVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Date(ns) => {
                         if ns == TIMESTAMP_NULL {
                             None
                         } else {
@@ -4971,10 +5069,12 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
         }
         Expr::Cast { expr, target } => {
             let arg = eval_expr(expr, chunk)?;
+            let source = expr.ty();
             let mut values = Vec::with_capacity(chunk.len);
             for i in 0..chunk.len {
-                values.push(cast_scalar(
+                values.push(cast_expr_scalar(
                     arg.get_scalar(i, chunk.dict),
+                    source,
                     *target,
                     chunk.dict,
                 )?);
@@ -5518,7 +5618,7 @@ pub fn eval_group_expr(
         }
         Expr::Cast { expr, target } => {
             let v = eval_group_expr(expr, group_exprs, key_values, agg_values, dict, now_ns)?;
-            cast_scalar(value_scalar(&v), *target, dict)
+            cast_expr_scalar(value_scalar(&v), expr.ty(), *target, dict)
         }
         Expr::Function { name, args, ty } => {
             let mut values = Vec::with_capacity(args.len());

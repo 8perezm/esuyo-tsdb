@@ -4127,6 +4127,7 @@ fn value_desc(v: &Value) -> &'static str {
         Value::Float(_) => "double",
         Value::Text(_) => "text",
         Value::Timestamp(_) => "timestamp",
+        Value::Date(_) => "date",
         Value::Numeric(_) => "numeric",
         Value::Uuid(_) => "uuid",
     }

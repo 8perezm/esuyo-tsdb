@@ -2054,12 +2054,20 @@ fn encode_field_binary(out: &mut Vec<u8>, def: &ColumnDef, value: &Value) {
             out.extend_from_slice(&f.to_be_bytes());
         }
         ColumnType::Timestamp => {
-            const PG_EPOCH_US: i64 = 946_684_800_000_000;
-            let us = match value {
-                Value::Timestamp(ns) => ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US),
-                _ => 0,
-            };
-            out.extend_from_slice(&us.to_be_bytes());
+            // A DATE-typed query result has no storage column type, so it
+            // reaches COPY with a TIMESTAMP ColumnDef. PostgreSQL's binary
+            // COPY field is the date's signed 4-byte day count; emit that
+            // rather than a bogus 8-byte timestamp of zero.
+            if let Value::Date(ns) = value {
+                out.extend_from_slice(&crate::sql::value::date_to_pg_days(*ns).to_be_bytes());
+            } else {
+                const PG_EPOCH_US: i64 = 946_684_800_000_000;
+                let us = match value {
+                    Value::Timestamp(ns) => ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US),
+                    _ => 0,
+                };
+                out.extend_from_slice(&us.to_be_bytes());
+            }
         }
         ColumnType::Symbol => {
             if let Some(text) = value.to_text() {
@@ -3345,6 +3353,27 @@ mod tests {
     }
 
     #[test]
+    fn copy_out_date_value_binary_uses_pg_day_count() {
+        // A DATE-typed projection carries no storage column type, so COPY
+        // sees a TIMESTAMP ColumnDef but a Value::Date. Binary must be the
+        // PostgreSQL date's signed 4-byte days since 2000-01-01 (2024-01-01
+        // is day 8766, independently computed), not an 8-byte zero.
+        let ns = crate::sql::value::parse_date_ns("2024-01-01").expect("date");
+        let def = ColumnDef::new("d".to_string(), ColumnType::Timestamp).expect("column def");
+        let mut buf = Vec::new();
+        encode_field_binary(&mut buf, &def, &Value::Date(ns));
+        assert_eq!(buf.len(), 8);
+        assert_eq!(&buf[0..4], &4i32.to_be_bytes());
+        assert_eq!(&buf[4..8], &8_766i32.to_be_bytes());
+        // NULL keeps the -1 length sentinel.
+        let mut null_buf = Vec::new();
+        encode_field_binary(&mut null_buf, &def, &Value::Null);
+        assert_eq!(null_buf, (-1i32).to_be_bytes());
+        // Text COPY renders the calendar day, never a timestamp.
+        assert_eq!(Value::Date(ns).to_text().as_deref(), Some("2024-01-01"));
+    }
+
+    #[test]
     fn copy_out_excludes_tombstoned_rows() {
         // COPY TO runs the engine SELECT (pg/mod.rs copy_out_response),
         // so rows hidden by a hand-built `.deleted` pointer must not
@@ -3597,7 +3626,9 @@ mod tests {
                                     crate::SqlType::Symbol
                                     | crate::SqlType::Text
                                     | crate::SqlType::Null => ColumnType::Symbol,
-                                    crate::SqlType::Timestamp => ColumnType::Timestamp,
+                                    crate::SqlType::Timestamp | crate::SqlType::Date => {
+                                        ColumnType::Timestamp
+                                    }
                                     crate::SqlType::Numeric(_) => ColumnType::Numeric,
                                     crate::SqlType::Uuid => ColumnType::Uuid,
                                 },

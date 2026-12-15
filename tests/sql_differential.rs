@@ -3348,6 +3348,7 @@ fn fmt_val(v: &Value) -> String {
         }
         Value::Text(s) => s.clone(),
         Value::Timestamp(ns) => fmt_ts(*ns),
+        Value::Date(_) => v.to_text().unwrap_or_else(|| "NULL".to_string()),
         Value::Numeric(d) => d.to_display_string(),
         Value::Uuid(u) => u.to_string(),
     }

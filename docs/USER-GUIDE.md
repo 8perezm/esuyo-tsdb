@@ -1503,6 +1503,26 @@ each verified against the code/tests on this branch:
   as `'2026-12-11 10:00:00'::timestamp + interval '1 day'`), returning a
   `timestamp`. A bare `INTERVAL '1 day'` expression (without a timestamp
   operand) is still unsupported (`0A000`).
+
+ - **DATE arithmetic and casts (PostgreSQL semantics):** `DATE` is a distinct
+   SQL type whose stored bytes are the same UTC-midnight nanoseconds used by
+   a `TIMESTAMP` at midnight — no on-disk value changes meaning. `DATE '…'`
+   and `CAST(x AS DATE)` / `x::date` return a `date` (OID 1082, text
+   `YYYY-MM-DD`, binary 4-byte days since 2000-01-01); casting a timestamp to
+   date drops its time of day, and casting a date to timestamp restores
+   midnight. `date + integer`, `integer + date` and `date - integer` add or
+   subtract whole calendar days and return `date`; `date - date` returns
+   `integer` days (so `DATE '2024-01-10' - DATE '2024-01-01'` is `9`). Dates
+   compare, group, order, join and prune day partitions by midnight, and
+   work with `BETWEEN`, `IN`, `MIN`/`MAX` and `COUNT`/`GROUP BY` on both
+   in-memory and on-disk tables, including NULLs, empty input, sealed data
+   and deleted/updated rows. NULL propagation follows PostgreSQL.
+   PostgreSQL has no `timestamp + integer` / `timestamp - integer` operator:
+   these are now **refused** with SQLSTATE `42883` (`operator does not
+   exist`) instead of silently adding integer nanoseconds. Other undefined
+   combinations (`date * n`, `date / n`, `date + timestamp`, `date - float`,
+   …) are likewise refused with `42883`. `timestamp ± interval` remains
+   supported and is unchanged. See `tests/date_arithmetic.rs`.
 - **COPY deviations:** `ENCODING` accepts only `UTF8`/`SQLASCII`, `HEADER MATCH` only for `COPY FROM`,
   `FORCE_NULL`/`FORCE_NOT_NULL` and other options unsupported. A zero-row
   `COPY TO` still emits header/binary framing and reports `COPY 0`.
