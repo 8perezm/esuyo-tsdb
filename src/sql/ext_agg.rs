@@ -188,7 +188,10 @@ impl ModeKey {
                 f.to_bits()
             }),
             Value::Text(s) => ModeKey::Text(s.clone()),
-            Value::Timestamp(ns) | Value::Date(ns) => ModeKey::Timestamp(*ns),
+            Value::Timestamp(ns) | Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
+                ModeKey::Timestamp(*ns)
+            }
+            Value::Interval(iv) => ModeKey::Text(crate::sql::tz::format_interval_pg(*iv)),
             Value::Numeric(d) => ModeKey::Numeric(d.canonical_key()),
             Value::Uuid(u) => ModeKey::Uuid(*u),
         })

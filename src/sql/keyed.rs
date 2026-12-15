@@ -200,6 +200,11 @@ fn encode_component(out: &mut Vec<u8>, v: &Value) {
         Value::Text(s) => push_tagged(out, 4, s.as_bytes()),
         Value::Timestamp(ns) => push_tagged(out, 5, &ns.to_le_bytes()),
         Value::Date(ns) => push_tagged(out, 8, &ns.to_le_bytes()),
+        Value::Time(ns) => push_tagged(out, 9, &ns.to_le_bytes()),
+        Value::TimestampTz(ns) => push_tagged(out, 10, &ns.to_le_bytes()),
+        Value::Interval(iv) => {
+            push_tagged(out, 11, crate::sql::tz::format_interval_pg(*iv).as_bytes())
+        }
         Value::Numeric(d) => push_tagged(out, 6, decimal_key_string(d).as_bytes()),
         Value::Uuid(u) => push_tagged(out, 7, u.as_bytes()),
     }
@@ -232,6 +237,8 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Text(x), Value::Text(y)) => x == y,
         (Value::Timestamp(x), Value::Timestamp(y)) => x == y,
         (Value::Date(x), Value::Date(y)) => x == y,
+        (Value::Time(x), Value::Time(y)) => x == y,
+        (Value::TimestampTz(x), Value::TimestampTz(y)) => x == y,
         (Value::Numeric(x), Value::Numeric(y)) => x == y,
         (Value::Uuid(x), Value::Uuid(y)) => x == y,
         _ => false,
@@ -897,6 +904,17 @@ pub(crate) fn value_sql_literal(v: &Value) -> String {
         Value::Date(ns) => {
             format!("DATE '{}'", crate::sql::value::format_date_ns(*ns))
         }
+        Value::Time(ns) => {
+            format!(
+                "TIME '{}'",
+                crate::sql::value::format_time_ns_precision(*ns, 9)
+            )
+        }
+        Value::TimestampTz(ns) => format!(
+            "TIMESTAMPTZ '{}'",
+            crate::sql::value::format_timestamptz_ns_precision(*ns, crate::sql::tz::Zone::utc(), 9)
+        ),
+        Value::Interval(iv) => format!("INTERVAL '{}'", crate::sql::tz::format_interval_pg(*iv)),
         Value::Numeric(d) => d.to_display_string(),
         Value::Uuid(u) => format!("'{u}'"),
     }

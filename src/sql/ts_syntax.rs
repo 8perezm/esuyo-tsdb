@@ -61,6 +61,9 @@ pub struct SampleSpec {
     /// `true` for `ALIGN TO FIRST OBSERVATION`,
     /// `false` (default) for `ALIGN TO CALENDAR`.
     pub align_first: bool,
+    /// IANA zone from `TIME ZONE '…'`: buckets align to that zone's
+    /// local calendar (23/25-hour DST days are real buckets).
+    pub zone: Option<String>,
 }
 
 /// One extracted `LATEST ON ... [PARTITION BY ...]` clause.
@@ -2377,7 +2380,8 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     }
                     let mut fill = FillSpec::None;
                     let mut align_first = false;
-                    // Optional FILL(...) / ALIGN TO ... in any order.
+                    let mut zone: Option<String> = None;
+                    // Optional FILL(...) / ALIGN TO ... / TIME ZONE '…' in any order.
                     loop {
                         if is_word(sql, toks.get(j), "FILL") && is_sym(toks.get(j + 1), b'(') {
                             let group_end = skip_balanced(&toks, j + 1);
@@ -2410,6 +2414,32 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                                 "ALIGN TO must be CALENDAR or FIRST OBSERVATION".to_string(),
                             ));
                         }
+                        if is_word(sql, toks.get(j), "TIME")
+                            && is_word(sql, toks.get(j + 1), "ZONE")
+                        {
+                            let zt = toks.get(j + 2).copied().ok_or_else(|| {
+                                Error::Parse("TIME ZONE requires a zone name".to_string())
+                            })?;
+                            let name = match zt.kind {
+                                TokKind::Str => {
+                                    let text = tok_text(sql, &zt);
+                                    text.strip_prefix('\'')
+                                        .and_then(|s| s.strip_suffix('\''))
+                                        .unwrap_or(text)
+                                        .replace("''", "'")
+                                }
+                                TokKind::Word => tok_text(sql, &zt).to_string(),
+                                _ => {
+                                    return Err(Error::Parse(
+                                        "TIME ZONE requires a quoted zone name".to_string(),
+                                    ))
+                                }
+                            };
+                            crate::sql::tz::parse_zone(&name)?;
+                            zone = Some(name);
+                            j += 3;
+                            continue;
+                        }
                         break;
                     }
                     let _ = &mut j;
@@ -2421,6 +2451,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                                 interval_ns,
                                 fill,
                                 align_first,
+                                zone,
                             },
                         )
                         .is_some()

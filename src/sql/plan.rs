@@ -27,7 +27,9 @@ use crate::types::{
 use super::expr::{AggFunc, BinaryOp, Expr, UnaryOp};
 use super::ext_agg::ExtAggFunc;
 use super::ts_syntax::{AlterSpec, AlterSpecAction, FillSpec, SharedTsCursor, TsCursor};
-use super::value::{parse_date_ns, parse_timestamp_ns, SqlType, Value};
+use super::value::{
+    parse_date_ns, parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns, SqlType, Value,
+};
 
 // ---------------------------------------------------------------------------
 // Plan structures
@@ -726,6 +728,9 @@ pub struct SamplePlan {
     pub fill: FillSpec,
     /// `true` for `ALIGN TO FIRST OBSERVATION`.
     pub align_first: bool,
+    /// IANA zone name from `TIME ZONE '…'` (validated at plan time):
+    /// buckets align to that zone's local calendar.
+    pub zone: Option<String>,
     /// Index (into `SelectPlan::columns`) of the designated timestamp.
     pub ts_idx: usize,
     /// Extra group-key column indexes (plain non-aggregate,
@@ -1147,6 +1152,9 @@ pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
         "JSONB" => SqlType::Jsonb,
         // UUID/GUID is a first-class 16-byte type (KDB-PARITY item 5).
         "UUID" | "GUID" => SqlType::Uuid,
+        "TIME" | "TIMETZ" => SqlType::Time,
+        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => SqlType::TimestampTz,
+        _ if head.starts_with("INTERVAL") => SqlType::Interval,
         "REGCLASS" | "OID" | "REGPROC" | "REGPROCEDURE" | "REGTYPE" | "REGOPERATOR" | "REGOPER"
         | "REGROLE" | "REGNAMESPACE" | "REGCOLLATION" | "REGCONFIG" | "REGDICTIONARY" | "DATE" => {
             // regclass/oid values behave as Long in catalog queries.
@@ -2206,9 +2214,16 @@ fn checked_numeric_typmod(ty: ColumnType, typmod: i32) -> Result<i32> {
     }
     Ok(if ty == ColumnType::Numeric {
         typmod
-    } else if ty == ColumnType::Timestamp && typmod == crate::types::DATE_TYPMOD {
-        // DATE is a TIMESTAMP at midnight on disk; the marker is its
-        // persisted SQL type, not a numeric typmod.
+    } else if ty == ColumnType::Timestamp
+        && matches!(
+            typmod,
+            crate::types::DATE_TYPMOD
+                | crate::types::TIME_TYPMOD
+                | crate::types::TIMESTAMPTZ_TYPMOD
+        )
+    {
+        // DATE/TIME/TIMESTAMPTZ are TIMESTAMPs on disk; the marker is
+        // their persisted SQL type, not a numeric typmod.
         typmod
     } else {
         NUMERIC_UNCONSTRAINED
@@ -6640,7 +6655,11 @@ fn plan_window_time(
         };
         let planned = planner.plan(&ast, false)?;
         match planned.ty() {
-            SqlType::Timestamp | SqlType::Long | SqlType::Null => {}
+            SqlType::Timestamp
+            | SqlType::TimestampTz
+            | SqlType::Date
+            | SqlType::Long
+            | SqlType::Null => {}
             other => {
                 return type_error(format!(
                     "WINDOW JOIN TIME {side} expression must be a timestamp, got {other}"
@@ -6650,7 +6669,12 @@ fn plan_window_time(
         Ok(planned)
     } else {
         cols.iter()
-            .position(|c| c.ty == SqlType::Timestamp)
+            .position(|c| {
+                matches!(
+                    c.ty,
+                    SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+                )
+            })
             .map(|idx| Expr::Column {
                 idx,
                 name: cols[idx].name.clone(),
@@ -7272,7 +7296,10 @@ fn plan_select_inner(
         None => None,
         Some(spec) => {
             let ts_idx = resolve_named_column(&columns, &spec.ts_col)?;
-            if columns[ts_idx].ty != SqlType::Timestamp {
+            if !matches!(
+                columns[ts_idx].ty,
+                SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+            ) {
                 return type_error(format!(
                     "LATEST ON column {:?} is not a timestamp column (type {})",
                     spec.ts_col, columns[ts_idx].ty
@@ -7544,7 +7571,7 @@ fn plan_select_inner(
         Some(spec) => {
             let ts_idx = columns
                 .iter()
-                .position(|c| c.ty == SqlType::Timestamp)
+                .position(|c| matches!(c.ty, SqlType::Timestamp | SqlType::TimestampTz))
                 .ok_or_else(|| {
                     Error::Unsupported(
                         "SAMPLE BY requires a designated timestamp column (no TIMESTAMP column in the FROM source)"
@@ -7587,6 +7614,7 @@ fn plan_select_inner(
                 interval_ns: spec.interval_ns,
                 fill: spec.fill,
                 align_first: spec.align_first,
+                zone: spec.zone,
                 ts_idx,
                 key_cols,
             })
@@ -8721,7 +8749,12 @@ fn array_oid_for(ty: SqlType) -> u32 {
 fn is_timestampish(ty: SqlType) -> bool {
     matches!(
         ty,
-        SqlType::Timestamp | SqlType::Date | SqlType::Text | SqlType::Null
+        SqlType::Timestamp
+            | SqlType::TimestampTz
+            | SqlType::Time
+            | SqlType::Date
+            | SqlType::Text
+            | SqlType::Null
     )
 }
 
@@ -8746,6 +8779,19 @@ fn comparable(a: SqlType, b: SqlType) -> bool {
         || (a == SqlType::Date && b == SqlType::Date)
         || (a == SqlType::Date && b == SqlType::Timestamp)
         || (a == SqlType::Timestamp && b == SqlType::Date)
+        || (a == SqlType::Time && b == SqlType::Time)
+        || (a == SqlType::Time && b == SqlType::Text)
+        || (a == SqlType::Text && b == SqlType::Time)
+        || (a == SqlType::TimestampTz && b == SqlType::TimestampTz)
+        || (a == SqlType::TimestampTz && b == SqlType::Timestamp)
+        || (a == SqlType::Timestamp && b == SqlType::TimestampTz)
+        || (a == SqlType::TimestampTz && b == SqlType::Text)
+        || (a == SqlType::Text && b == SqlType::TimestampTz)
+        || (a == SqlType::Date && b == SqlType::TimestampTz)
+        || (a == SqlType::TimestampTz && b == SqlType::Date)
+        || (a == SqlType::Interval && b == SqlType::Interval)
+        || (a == SqlType::Interval && b == SqlType::Text)
+        || (a == SqlType::Text && b == SqlType::Interval)
         || (a == SqlType::Bool && b == SqlType::Bool)
         || (a == SqlType::Uuid && b == SqlType::Uuid)
         // PostgreSQL coerces an unknown text literal to uuid in
@@ -8807,6 +8853,15 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
         SqlType::Numeric(_) => Value::Numeric(Decimal::parse(t)?),
         SqlType::Uuid => Value::Uuid(crate::uuid::Uuid::parse(t)?.checked()?),
         SqlType::Date => Value::Date(parse_date_ns(t)?),
+        SqlType::Time => Value::Time(parse_time_ns(t)?),
+        SqlType::TimestampTz => {
+            Value::TimestampTz(parse_timestamptz_ns(t, super::tz::current_zone())?)
+        }
+        SqlType::Interval => {
+            Value::Interval(super::tz::parse_interval_full(t).ok_or_else(|| {
+                Error::TypeError(format!("invalid input syntax for type interval: {s:?}"))
+            })?)
+        }
         _ => return Ok(expr),
     };
     Ok(Expr::Literal(v))
@@ -8831,6 +8886,15 @@ fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {
     }
     if right.ty() == SqlType::Date && left.ty() == SqlType::Text {
         return Ok((coerce_text_literal(left, SqlType::Date)?, right));
+    }
+    // Same unknown-literal coercion for TIME / TIMESTAMPTZ / INTERVAL.
+    for target in [SqlType::Time, SqlType::TimestampTz, SqlType::Interval] {
+        if left.ty() == target && right.ty() == SqlType::Text {
+            return Ok((left, coerce_text_literal(right, target)?));
+        }
+        if right.ty() == target && left.ty() == SqlType::Text {
+            return Ok((coerce_text_literal(left, target)?, right));
+        }
     }
     if comparable(left.ty(), right.ty()) {
         return Ok((left, right));
@@ -9354,6 +9418,15 @@ fn unify_types(tys: &[SqlType]) -> Result<SqlType> {
         {
             // PG promotes DATE + TIMESTAMP in CASE/coalesce to TIMESTAMP.
             acc = SqlType::Timestamp;
+        } else if (acc == SqlType::TimestampTz
+            && matches!(
+                ty,
+                SqlType::Timestamp | SqlType::Date | SqlType::TimestampTz
+            ))
+            || (ty == SqlType::TimestampTz && matches!(acc, SqlType::Timestamp | SqlType::Date))
+        {
+            // PG promotes a plain timestamp/date branch to TIMESTAMPTZ.
+            acc = SqlType::TimestampTz;
         } else if is_textish(acc) && is_textish(ty) {
             acc = SqlType::Text;
         } else {
@@ -9395,6 +9468,69 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
             return type_error(format!("operator {op:?} is not defined for text operands"));
         }
     }
+    if left == SqlType::Interval || right == SqlType::Interval {
+        // PostgreSQL interval arithmetic: interval +/- interval,
+        // interval *// numeric, and calendar +/- interval keep the
+        // calendar operand's type.
+        let cal = |t: SqlType| {
+            matches!(
+                t,
+                SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date | SqlType::Time
+            )
+        };
+        return match (op, left, right) {
+            (BinaryOp::Plus | BinaryOp::Minus, SqlType::Interval, SqlType::Interval) => {
+                Ok(SqlType::Interval)
+            }
+            (BinaryOp::Multiply | BinaryOp::Divide, SqlType::Interval, r)
+                if r.is_numeric() || r == SqlType::Null =>
+            {
+                Ok(SqlType::Interval)
+            }
+            (BinaryOp::Multiply, l, SqlType::Interval) if l.is_numeric() || l == SqlType::Null => {
+                Ok(SqlType::Interval)
+            }
+            (BinaryOp::Plus, SqlType::Interval, r) if cal(r) || r == SqlType::Null => {
+                Ok(if r == SqlType::Null {
+                    SqlType::Timestamp
+                } else {
+                    r
+                })
+            }
+            (BinaryOp::Plus | BinaryOp::Minus, l, SqlType::Interval) if cal(l) => Ok(l),
+            (BinaryOp::Plus, SqlType::Null, SqlType::Interval) => Ok(SqlType::Interval),
+            (BinaryOp::Minus, SqlType::Interval, SqlType::Null) => Ok(SqlType::Interval),
+            _ => Err(Error::UndefinedFunction(format!(
+                "operator {op:?} is not defined for {left} and {right}"
+            ))),
+        };
+    }
+    if left == SqlType::TimestampTz || right == SqlType::TimestampTz {
+        return match (op, left, right) {
+            (BinaryOp::Minus, SqlType::TimestampTz, SqlType::TimestampTz)
+            | (BinaryOp::Minus, SqlType::TimestampTz, SqlType::Timestamp)
+            | (BinaryOp::Minus, SqlType::Timestamp, SqlType::TimestampTz) => Ok(SqlType::Interval),
+            (BinaryOp::Plus, SqlType::TimestampTz, SqlType::Null)
+            | (BinaryOp::Minus, SqlType::TimestampTz, SqlType::Null)
+            | (BinaryOp::Plus, SqlType::Null, SqlType::TimestampTz)
+            | (BinaryOp::Minus, SqlType::Null, SqlType::TimestampTz) => Ok(SqlType::TimestampTz),
+            _ => Err(Error::UndefinedFunction(format!(
+                "operator {op:?} is not defined for {left} and {right}"
+            ))),
+        };
+    }
+    if left == SqlType::Time || right == SqlType::Time {
+        return match (op, left, right) {
+            (BinaryOp::Minus, SqlType::Time, SqlType::Time) => Ok(SqlType::Interval),
+            (BinaryOp::Plus, SqlType::Time, SqlType::Null)
+            | (BinaryOp::Minus, SqlType::Time, SqlType::Null)
+            | (BinaryOp::Plus, SqlType::Null, SqlType::Time)
+            | (BinaryOp::Minus, SqlType::Null, SqlType::Time) => Ok(SqlType::Time),
+            _ => Err(Error::UndefinedFunction(format!(
+                "operator {op:?} is not defined for {left} and {right}"
+            ))),
+        };
+    }
     if left == SqlType::Date || right == SqlType::Date {
         // PostgreSQL: `date + integer` / `integer + date` / `date - integer`
         // return date; `date - date` returns integer whole days. There is no
@@ -9422,7 +9558,10 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
         // `timestamp +/- interval` case is folded to a nanosecond LONG by
         // `plan_op` before reaching here and stays supported.
         return match (op, left, right) {
-            (BinaryOp::Minus, SqlType::Timestamp, SqlType::Timestamp) => Ok(SqlType::Long),
+            // PostgreSQL: `timestamp - timestamp` is an `interval`
+            // (trunc-toward-zero days + same-sign time), as with
+            // `timestamptz - timestamptz`.
+            (BinaryOp::Minus, SqlType::Timestamp, SqlType::Timestamp) => Ok(SqlType::Interval),
             (BinaryOp::Plus, SqlType::Timestamp, SqlType::Null)
             | (BinaryOp::Minus, SqlType::Timestamp, SqlType::Null)
             | (BinaryOp::Plus, SqlType::Null, SqlType::Timestamp)
@@ -9780,13 +9919,76 @@ impl<'a> ExprPlanner<'a> {
                     target,
                 })
             }
+            AstExpr::Interval(_) => match super::pg_compat::interval_literal_full(ast) {
+                Some(iv) => Ok(Expr::Literal(Value::Interval(iv))),
+                None => unsupported(format!("interval literal {ast}")),
+            },
+            AstExpr::AtTimeZone {
+                timestamp,
+                time_zone,
+                ..
+            } => {
+                let inner = self.plan(timestamp, allow_agg)?;
+                let zone_expr = self.plan(time_zone, allow_agg)?;
+                if !is_textish(zone_expr.ty()) {
+                    return type_error(format!(
+                        "AT TIME ZONE requires a text zone argument, got {}",
+                        zone_expr.ty()
+                    ));
+                }
+                let ty = match inner.ty() {
+                    SqlType::TimestampTz => SqlType::Timestamp,
+                    SqlType::Time => SqlType::Time,
+                    SqlType::Timestamp | SqlType::Date => SqlType::TimestampTz,
+                    SqlType::Text | SqlType::Null => SqlType::TimestampTz,
+                    other => {
+                        return type_error(format!(
+                            "AT TIME ZONE requires a timestamp argument, got {other}"
+                        ))
+                    }
+                };
+                Ok(Expr::Function {
+                    name: "__at_time_zone".to_string(),
+                    args: vec![zone_expr, inner],
+                    ty,
+                })
+            }
             AstExpr::Extract { field, expr, .. } => {
                 let inner = self.plan(expr, allow_agg)?;
+                if inner.ty() == SqlType::Interval {
+                    // Interval fields are validated at evaluation.
+                    return Ok(Expr::Extract {
+                        field: field.to_string().to_ascii_lowercase(),
+                        expr: Box::new(inner),
+                    });
+                }
                 if !is_timestampish(inner.ty()) {
                     return type_error(format!(
                         "EXTRACT requires a timestamp argument, got {}",
                         inner.ty()
                     ));
+                }
+                if inner.ty() == SqlType::Time {
+                    let f = field.to_string().to_ascii_lowercase();
+                    let ok = matches!(
+                        f.trim(),
+                        "hour"
+                            | "hours"
+                            | "minute"
+                            | "minutes"
+                            | "second"
+                            | "seconds"
+                            | "epoch"
+                            | "millisecond"
+                            | "milliseconds"
+                            | "microsecond"
+                            | "microseconds"
+                    );
+                    if !ok {
+                        return type_error(format!(
+                            "EXTRACT field {f:?} is not supported for time"
+                        ));
+                    }
                 }
                 Ok(Expr::Extract {
                     field: field.to_string().to_ascii_lowercase(),
@@ -10016,6 +10218,14 @@ impl<'a> ExprPlanner<'a> {
             let ns = parse_date_ns(&text)?;
             return Ok(Expr::Literal(Value::Date(ns)));
         }
+        if target == SqlType::TimestampTz {
+            let ns = parse_timestamptz_ns(&text, super::tz::current_zone())?;
+            return Ok(Expr::Literal(Value::TimestampTz(ns)));
+        }
+        if target == SqlType::Time {
+            let ns = parse_time_ns(&text)?;
+            return Ok(Expr::Literal(Value::Time(ns)));
+        }
         Ok(Expr::Cast {
             expr: Box::new(Expr::Literal(Value::Text(text))),
             target,
@@ -10102,6 +10312,13 @@ impl<'a> ExprPlanner<'a> {
         let inner = self.plan(expr, allow_agg)?;
         let (mapped, ty) = match op {
             sast::UnaryOperator::Minus => {
+                if inner.ty() == SqlType::Interval {
+                    return Ok(Expr::Unary {
+                        op: UnaryOp::Minus,
+                        expr: Box::new(inner),
+                        ty: SqlType::Interval,
+                    });
+                }
                 require_numeric(inner.ty(), "unary -")?;
                 // PG promotes smallint/integer operands to integer
                 // for unary minus (so `-x` of the smallest smallint
@@ -10113,6 +10330,13 @@ impl<'a> ExprPlanner<'a> {
                 (UnaryOp::Minus, ty)
             }
             sast::UnaryOperator::Plus => {
+                if inner.ty() == SqlType::Interval {
+                    return Ok(Expr::Unary {
+                        op: UnaryOp::Plus,
+                        expr: Box::new(inner),
+                        ty: SqlType::Interval,
+                    });
+                }
                 require_numeric(inner.ty(), "unary +")?;
                 (UnaryOp::Plus, inner.ty())
             }
@@ -10417,48 +10641,51 @@ impl<'a> ExprPlanner<'a> {
             }
             other => return unsupported(format!("binary operator {other}")),
         };
-        // Intervals have no engine type. They are only meaningful in
-        // TIMESTAMP ± interval (or interval + TIMESTAMP): fold the literal
-        // to its nanosecond LONG length here, where the other operand's
-        // type is known. Doing this in the syntactic rewrite silently made
-        // `long_col + interval '1 day'` valid; every other combination
-        // must keep its Unsupported/TypeError. `extract`/`date_part` over
-        // an interval literal are self-typed and stay in pg_compat.
+        // INTERVAL literals have a real expression type now. The old
+        // nanosecond-LONG fold is kept for the proven fast path
+        // (plain TIMESTAMP ± fixed-length interval, where partition
+        // pruning and the typed kernels expect a Long operand);
+        // everything else (calendar months, TIMESTAMPTZ/DATE/TIME
+        // operands, interval op interval) plans generically through
+        // `arith_result` and the scalar evaluator.
         if matches!(mapped, BinaryOp::Plus | BinaryOp::Minus) {
+            let left_full = super::pg_compat::interval_literal_full(left_ast);
+            let right_full = super::pg_compat::interval_literal_full(right_ast);
             let left_ns = super::pg_compat::interval_literal_ns(left_ast);
             let right_ns = super::pg_compat::interval_literal_ns(right_ast);
-            if left_ns.is_some() || right_ns.is_some() {
-                let (other, interval_on_left) = match (left_ns, right_ns) {
-                    (Some(_), Some(_)) => {
-                        return type_error("operator is not defined for interval and interval")
-                    }
-                    (Some(_), None) => (self.plan(right_ast, allow_agg)?, true),
-                    (None, Some(_)) => (self.plan(left_ast, allow_agg)?, false),
-                    (None, None) => unreachable!("at least one interval literal"),
+            let fixed_ns = match (left_ns, right_ns) {
+                (Some(ns), None) if left_full.is_none_or(|iv| iv.months == 0) => Some(ns),
+                (None, Some(ns)) if right_full.is_none_or(|iv| iv.months == 0) => Some(ns),
+                _ => None,
+            };
+            if let Some(ns) = fixed_ns {
+                let interval_on_left = left_full.is_some();
+                let other = if interval_on_left {
+                    self.plan(right_ast, allow_agg)?
+                } else {
+                    self.plan(left_ast, allow_agg)?
                 };
-                if other.ty() != SqlType::Timestamp {
-                    return type_error(format!(
-                        "operator {mapped:?} is not defined for interval and {}",
-                        other.ty()
-                    ));
+                if other.ty() == SqlType::Timestamp
+                    && !(interval_on_left && mapped == BinaryOp::Minus)
+                {
+                    let folded = Expr::Literal(Value::Long(ns));
+                    let (left, right) = if interval_on_left {
+                        (folded, other)
+                    } else {
+                        (other, folded)
+                    };
+                    return Ok(Expr::Binary {
+                        op: mapped,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        ty: SqlType::Timestamp,
+                    });
                 }
-                // Only interval + TIMESTAMP (not interval - TIMESTAMP).
-                if interval_on_left && mapped == BinaryOp::Minus {
+                if other.ty() == SqlType::Timestamp && interval_on_left {
                     return type_error("operator is not defined for interval and timestamp");
                 }
-                let ns = left_ns.or(right_ns).expect("one interval literal");
-                let folded = Expr::Literal(Value::Long(ns));
-                let (left, right) = if interval_on_left {
-                    (folded, other)
-                } else {
-                    (other, folded)
-                };
-                return Ok(Expr::Binary {
-                    op: mapped,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    ty: SqlType::Timestamp,
-                });
+                // Non-timestamp calendar operand: fall through to the
+                // generic interval-typed planning below.
             }
         }
         let left = self.plan(left_ast, allow_agg)?;
@@ -12136,7 +12363,7 @@ impl<'a> ExprPlanner<'a> {
                 SqlType::Text
             }
             "date_trunc" => {
-                arity((2, 2))?;
+                arity((2, 3))?;
                 if !is_textish(arg_tys[0]) {
                     return type_error("date_trunc unit must be text");
                 }
@@ -12146,17 +12373,67 @@ impl<'a> ExprPlanner<'a> {
                         arg_tys[1]
                     ));
                 }
-                SqlType::Timestamp
+                if arg_tys.len() == 3 && !is_textish(arg_tys[2]) {
+                    return type_error("date_trunc zone must be text");
+                }
+                if arg_tys[1] == SqlType::TimestampTz {
+                    SqlType::TimestampTz
+                } else {
+                    SqlType::Timestamp
+                }
+            }
+            "timezone" => {
+                arity((2, 2))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error("timezone zone must be text");
+                }
+                match arg_tys[1] {
+                    SqlType::TimestampTz => SqlType::Timestamp,
+                    SqlType::Time => SqlType::Time,
+                    SqlType::Timestamp | SqlType::Date | SqlType::Text | SqlType::Null => {
+                        SqlType::TimestampTz
+                    }
+                    other => {
+                        return type_error(format!(
+                            "timezone requires a timestamp argument, got {other}"
+                        ))
+                    }
+                }
+            }
+            "justify_days" | "justify_hours" | "justify_minutes" | "justify_interval" => {
+                arity((1, 1))?;
+                if arg_tys[0] != SqlType::Interval && arg_tys[0] != SqlType::Null {
+                    return type_error(format!(
+                        "{name} requires an interval argument, got {}",
+                        arg_tys[0]
+                    ));
+                }
+                SqlType::Interval
             }
             "extract" => {
                 arity((2, 2))?;
-                if !is_timestampish(arg_tys[1]) {
+                if arg_tys[1] == SqlType::Interval {
+                    // Float-valued interval fields need a Float result.
+                    let float_field = match args.first() {
+                        Some(Expr::Literal(Value::Text(s))) => {
+                            super::tz::extract_interval_float(s, super::tz::PgInterval::ZERO)
+                                .is_some()
+                        }
+                        _ => false,
+                    };
+                    if float_field {
+                        SqlType::Float
+                    } else {
+                        SqlType::Long
+                    }
+                } else if is_timestampish(arg_tys[1]) {
+                    SqlType::Long
+                } else {
                     return type_error(format!(
                         "extract requires a timestamp argument, got {}",
                         arg_tys[1]
                     ));
                 }
-                SqlType::Long
             }
             "greatest" | "least" => {
                 arity((1, usize::MAX))?;
@@ -12310,7 +12587,7 @@ impl<'a> ExprPlanner<'a> {
                 if !is_textish(arg_tys[0]) {
                     return type_error("date_part field must be text");
                 }
-                if !is_timestampish(arg_tys[1]) {
+                if !is_timestampish(arg_tys[1]) && arg_tys[1] != SqlType::Interval {
                     return type_error(format!(
                         "date_part requires a timestamp argument, got {}",
                         arg_tys[1]
@@ -12674,7 +12951,11 @@ impl<'a> ExprPlanner<'a> {
                 if !is_timestampish(arg_tys[1]) {
                     return type_error("time_bucket requires a timestamp argument");
                 }
-                SqlType::Timestamp
+                if arg_tys[1] == SqlType::TimestampTz {
+                    SqlType::TimestampTz
+                } else {
+                    SqlType::Timestamp
+                }
             }
             "date_bin" => {
                 arity((3, 3))?;
@@ -12684,7 +12965,11 @@ impl<'a> ExprPlanner<'a> {
                 if !is_timestampish(arg_tys[1]) || !is_timestampish(arg_tys[2]) {
                     return type_error("date_bin source and origin must be timestamps");
                 }
-                SqlType::Timestamp
+                if arg_tys[1] == SqlType::TimestampTz {
+                    SqlType::TimestampTz
+                } else {
+                    SqlType::Timestamp
+                }
             }
             "xbar" | "bar" => {
                 arity((2, 2))?;
@@ -12762,6 +13047,30 @@ impl<'a> ExprPlanner<'a> {
             }
             other => return unsupported(format!("function {other}")),
         };
+        // `extract`/`date_part` on TIMESTAMPTZ/TIME need the child's
+        // planned type (session-zone / time-of-day semantics), which
+        // the scalar function path cannot see: lower to Expr::Extract.
+        if (name == "extract" || name == "date_part")
+            && args.len() == 2
+            && matches!(arg_tys[1], SqlType::TimestampTz | SqlType::Time)
+        {
+            if let Expr::Literal(Value::Text(field)) = &args[0] {
+                let field = field.to_ascii_lowercase();
+                let inner = args.into_iter().nth(1).expect("two args");
+                let ex = Expr::Extract {
+                    field,
+                    expr: Box::new(inner),
+                };
+                return Ok(if name == "date_part" {
+                    Expr::Cast {
+                        expr: Box::new(ex),
+                        target: SqlType::Float,
+                    }
+                } else {
+                    ex
+                });
+            }
+        }
         Ok(Expr::Function {
             name: name.to_string(),
             args,
