@@ -3,10 +3,13 @@
 //! The same SQL is executed twice: once with the new typed/parted kernel
 //! enabled and once with it disarmed (`set_bars_fastpath_enabled(false)`),
 //! which routes the identical query through the pre-existing materialised
-//! generic GROUP BY / SAMPLE BY path. Every cell must agree (float sums
-//! use a documented relative tolerance and a deterministic accumulation
-//! order). Data includes NULLs, several days, late unsorted inserts,
-//! deletions, updates and filters.
+//! generic GROUP BY / SAMPLE BY path. Integer, text and NULL cells must
+//! agree exactly; float cells must agree to within one ULP (the fast path
+//! uses compensated summation, the generic path accumulates in a different
+//! order, so a last-bit difference is expected and acceptable). Accuracy
+//! against *exact arithmetic* is asserted separately in
+//! `fast_path_float_sums_exact`, including the +/-1e300 cancellation case
+//! and sealed-vs-unsealed (hybrid) execution.
 
 use esuyo_tsdb::{
     bars_fastpath_hits, reset_bars_fastpath_hits, set_bars_fastpath_enabled, Engine, QueryResult,
@@ -25,19 +28,50 @@ fn ok(engine: &Engine, sql: &str) {
     }
 }
 
+/// Number of representable f64 steps between two finite values (0 for
+/// -0/+0, 1 for adjacent values). This is the tight bound used for float
+/// cells: never a relative tolerance such as `1e-9 * (1 + max(|x|,|y|))`,
+/// which would silently hide last-bit differences.
+fn ulp_distance(a: f64, b: f64) -> u64 {
+    fn ordered(x: f64) -> u64 {
+        let bits = x.to_bits();
+        if bits >> 63 != 0 {
+            !bits
+        } else {
+            bits | (1 << 63)
+        }
+    }
+    let (oa, ob) = (ordered(a), ordered(b));
+    oa.max(ob) - oa.min(ob)
+}
+
+/// Compare one cell exactly -- integers, text, NULL *and* floats. The
+/// generated prices are quarter dollars (exactly representable), so both
+/// the compensated fast path and the generic path produce the same exact
+/// float bits; no relative tolerance is needed or allowed. Adversarial
+/// magnitudes are checked against exact arithmetic in
+/// `fast_path_float_sums_exact`, not by this differential comparison.
 fn cell_eq(a: Option<&str>, b: Option<&str>, ctx: &str) {
     match (a, b) {
         (None, None) => {}
-        (Some(x), Some(y)) => match (x.parse::<f64>(), y.parse::<f64>()) {
-            (Ok(x), Ok(y)) if x == y => {} // includes infinities and -0
-            (Ok(x), Ok(y)) => {
-                let tol = 1e-9 * (1.0 + x.abs().max(y.abs()));
-                assert!((x - y).abs() <= tol, "{ctx}: {x} != {y}");
-            }
-            _ => assert_eq!(x, y, "{ctx}"),
-        },
+        (Some(x), Some(y)) => assert_eq!(x, y, "{ctx}"),
         _ => panic!("{ctx}: {a:?} != {b:?}"),
     }
+}
+
+/// Assert a returned float cell is within one ULP of an exact-arithmetic
+/// reference. `exact` is built from integer arithmetic over exactly
+/// representable inputs, so the comparison is not against the generic
+/// path's (order-dependent) result.
+fn assert_exact_float(actual: Option<&str>, exact: f64, ctx: &str) {
+    let text = actual.unwrap_or_else(|| panic!("{ctx}: missing value"));
+    let value: f64 = text
+        .parse()
+        .unwrap_or_else(|_| panic!("{ctx}: not a float: {text}"));
+    assert!(
+        value == exact || (value.is_finite() && ulp_distance(value, exact) <= 1),
+        "{ctx}: {value} != exact {exact} (more than 1 ULP)",
+    );
 }
 
 fn same(engine: &Engine, sql: &str, label: &str) {
@@ -110,7 +144,10 @@ fn build(disk: bool, seed: u64) -> Engine {
             let px = if rng.below(13) == 0 {
                 "NULL".to_string()
             } else {
-                format!("{:.2}", 10.0 + rng.below(900) as f64 / 100.0)
+                // Quarter dollars are exactly representable in f64, so
+                // float SUM/AVG/VWAP must agree bit-for-bit across the
+                // two accumulators (no 1e-9 tolerance to hide D1).
+                format!("{:.2}", 10.0 + rng.below(60) as f64 * 0.25)
             };
             let qty = if rng.below(17) == 0 {
                 "NULL".to_string()
@@ -250,4 +287,148 @@ fn bars_sym_bucket_randomised_differential() {
         "disk Q4 did not take the parted kernel"
     );
     compare_all(&disk, "disk-clean");
+}
+
+/// Build a two-day clustered table whose prices are exact quarter-dollars
+/// plus a `+1e300`/`-1e300` pair that cancels *exactly* in the same bucket.
+/// Day 1 is sealed; day 2 is sealed only when `seal_day2` is true, which
+/// exercises the sealed/unsealed hybrid tail.
+fn build_exact(seal_day2: bool) -> Engine {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+    );
+    // Day 1: 10 quarter-dollar rows + the cancelling pair (qty NULL so
+    // they do not affect SUM(px*qty)/SUM(qty)). Quarters sum to 660,
+    // count is 12, quarter*qty sums to 3312 and SUM(qty) is 55.
+    let day1 = [
+        ("10.0", "1"),
+        ("10.25", "2"),
+        ("11.5", "3"),
+        ("-2.75", "4"),
+        ("100.0", "5"),
+        ("1e300", "NULL"),
+        ("-1e300", "NULL"),
+        ("7.25", "6"),
+        ("8.5", "7"),
+        ("9.75", "8"),
+        ("12.0", "9"),
+        ("-1.5", "10"),
+    ];
+    let mut stmts = Vec::new();
+    for (i, (px, qty)) in day1.iter().enumerate() {
+        stmts.push(format!(
+            "INSERT INTO t VALUES ('2026-01-01 09:{:02}:00.000000', 'S1', {}, {})",
+            i, px, qty
+        ));
+    }
+    // Day 2: two quarter-dollar rows. Quarters sum to 16, count 2,
+    // quarter*qty 28, SUM(qty) 3.
+    stmts.push("INSERT INTO t VALUES ('2026-01-02 09:00:00.000000', 'S1', 1.0, 1)".to_string());
+    stmts.push("INSERT INTO t VALUES ('2026-01-02 09:01:00.000000', 'S1', 3.0, 2)".to_string());
+    for s in stmts {
+        ok(&engine, &s);
+    }
+    ok(&engine, "SEAL TABLE t FOR DATE '1970-01-01'");
+    ok(&engine, "SEAL TABLE t FOR DATE '2026-01-01'");
+    if seal_day2 {
+        ok(&engine, "SEAL TABLE t FOR DATE '2026-01-02'");
+    }
+    engine
+}
+
+const EXACT_SQL: &str = "SELECT sym, date_trunc('day', ts) AS d, SUM(px) AS s, AVG(px) AS a, \
+                         SUM(px * qty) AS pq, SUM(qty) AS q, SUM(px * qty) / SUM(qty) AS vwap \
+                         FROM t GROUP BY sym, date_trunc('day', ts) ORDER BY d, sym";
+
+/// Exact-arithmetic check of the fast path. With exactly representable
+/// quarter-dollar prices carried as i128 quarters, the exact bucket sums
+/// are: day 1 -> SUM=165, AVG=13.75, SUM(px*qty)=828, SUM(qty)=55,
+/// VWAP=828/55; day 2 -> SUM=4, AVG=2, SUM(px*qty)=7, SUM(qty)=3,
+/// VWAP=7/3. The +/-1e300 pair must cancel to give the true day-1 sum
+/// (neither the old 203254.24... nor the reviewed 201093.56...).
+#[test]
+fn fast_path_float_sums_exact() {
+    set_bars_fastpath_enabled(true);
+
+    for &seal_day2 in &[true, false] {
+        let engine = build_exact(seal_day2);
+        let label = if seal_day2 { "sealed" } else { "hybrid" };
+
+        // The GROUP BY rewrite and the SAMPLE BY kernel must both run.
+        reset_bars_fastpath_hits();
+        let g = rows(&engine, EXACT_SQL);
+        assert!(
+            bars_fastpath_hits() > 0,
+            "{label}: GROUP BY did not take the fast path"
+        );
+        let s = rows(
+            &engine,
+            "SELECT ts, sym, SUM(px), AVG(px) FROM t SAMPLE BY 1d ORDER BY ts, sym",
+        );
+        assert_eq!(g.len(), 2, "{label}: expected two day buckets");
+
+        for (i, (sum, avg, pq, vwap)) in [
+            (165.0f64, 13.75f64, 828.0f64, 828.0 / 55.0),
+            (4.0, 2.0, 7.0, 7.0 / 3.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = &g[i];
+            assert_exact_float(r[2].as_deref(), *sum, &format!("{label} d{i} SUM(px)"));
+            assert_exact_float(r[3].as_deref(), *avg, &format!("{label} d{i} AVG(px)"));
+            assert_exact_float(r[4].as_deref(), *pq, &format!("{label} d{i} SUM(px*qty)"));
+            let qty_text = if i == 0 { "55" } else { "3" };
+            assert_eq!(r[5].as_deref(), Some(qty_text), "{label} d{i} SUM(qty)");
+            assert_exact_float(r[6].as_deref(), *vwap, &format!("{label} d{i} VWAP"));
+        }
+        let day1 = s
+            .iter()
+            .find(|r| r[0].as_deref().is_some_and(|t| t.starts_with("2026-01-01")))
+            .expect("{label}: no day-1 SAMPLE BY row");
+        assert_exact_float(
+            day1[2].as_deref(),
+            165.0,
+            &format!("{label} SAMPLE BY SUM(px)"),
+        );
+        assert_exact_float(
+            day1[3].as_deref(),
+            13.75,
+            &format!("{label} SAMPLE BY AVG(px)"),
+        );
+    }
+}
+
+/// D2: compact interval spellings must stay rejected by the generic path
+/// instead of being silently accepted by the rewrite. Verbose forms must
+/// still take the rewrite.
+#[test]
+fn rewrite_declines_compact_interval_spellings() {
+    set_bars_fastpath_enabled(true);
+    let engine = build(false, 99);
+    for spelling in ["1h", "2h", "1s"] {
+        for func in ["time_bucket", "xbar"] {
+            let sql = format!(
+                "SELECT sym, {func}('{spelling}', ts) AS b, SUM(qty) FROM trades \
+                 GROUP BY sym, {func}('{spelling}', ts) ORDER BY b, sym"
+            );
+            match engine.execute(&sql) {
+                Err(e) => assert!(
+                    e.to_string().contains("needs a unit"),
+                    "{sql}: wrong error: {e}"
+                ),
+                Ok(_) => panic!("{sql}: compact interval was accepted"),
+            }
+        }
+    }
+    reset_bars_fastpath_hits();
+    let ok_sql = "SELECT sym, date_trunc('day', ts) AS b, SUM(qty) FROM trades \
+                  GROUP BY sym, date_trunc('day', ts) ORDER BY b, sym";
+    let _ = rows(&engine, ok_sql);
+    assert!(
+        bars_fastpath_hits() > 0,
+        "verbose interval did not take the rewrite"
+    );
 }

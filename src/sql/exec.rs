@@ -20955,6 +20955,14 @@ fn sym_bucket_interval(expr: &Expr, ts_idx: usize) -> Option<i64> {
             let Expr::Literal(Value::Text(t)) = interval else {
                 return None;
             };
+            // The generic time_bucket/xbar parser rejects compact
+            // spellings such as '1h', '2h' and '1s' ("needs a unit").
+            // Only rewrite text it would also accept: a number and a
+            // unit word separated by whitespace. Declining anything
+            // else keeps the generic path (and its old error) intact.
+            if t.split_whitespace().count() < 2 {
+                return None;
+            }
             crate::sql::pg_compat::parse_interval_ns(t).filter(|&ns| ns > 0)
         }
         _ => None,
@@ -25303,11 +25311,70 @@ fn finish_sample_by(
     entries_to_result_set(out_plan, entries)
 }
 
+/// Neumaier compensated summation for the fast-path float aggregates.
+///
+/// A plain `sum += x` loses the low-order bits whenever magnitudes differ,
+/// and can be arbitrarily wrong when large values cancel (e.g. `+1e300`
+/// followed by `-1e300` discards a small running total). This accumulator
+/// carries the rounding residual (`corr`) alongside the running total, so
+/// the final value is the correctly-rounded (or at most one ULP away) sum
+/// of the inputs regardless of their evaluation order. That makes the
+/// fast-path `SUM` / `AVG` / `SUM(a*b)` results accurate and deterministic
+/// across runs, thread counts, seal state and restarts, instead of being
+/// an artefact of the order in which the kernel happens to see the rows.
+#[derive(Clone, Copy, Default)]
+struct CompensatedSum {
+    sum: f64,
+    corr: f64,
+    corr2: f64,
+}
+
+impl CompensatedSum {
+    /// Knuth's branchless two-sum: `a + b == hi + lo` exactly for finite
+    /// inputs. Branchless keeps the hot loop vectorisation-friendly.
+    #[inline]
+    fn two_sum(a: f64, b: f64) -> (f64, f64) {
+        let s = a + b;
+        let bv = s - a;
+        let av = s - bv;
+        (s, (a - av) + (b - bv))
+    }
+
+    #[inline]
+    fn push(&mut self, x: f64) {
+        // Infinities/NaN carry no meaningful compensation; fall back to
+        // plain addition so the usual +/-Inf/NaN propagation is kept.
+        if !self.sum.is_finite() || !x.is_finite() {
+            self.sum += x;
+            return;
+        }
+        // Neumaier two-sum gives the exact rounding error `e` of this
+        // addition. Accumulate `e` with its own compensation so tiny
+        // residuals are not lost when large residuals dominate `corr`.
+        let (t, e) = Self::two_sum(self.sum, x);
+        self.sum = t;
+        let (u, f) = Self::two_sum(self.corr, e);
+        self.corr = u;
+        self.corr2 += f;
+    }
+
+    #[inline]
+    fn total(self) -> f64 {
+        if self.sum.is_finite() {
+            (self.sum + self.corr) + self.corr2
+        } else {
+            self.sum
+        }
+    }
+}
+
 /// Direct typed-slice aggregate over one bucket run (Phase 7c
 /// Q9all): mirrors `fused_acc_update` + `finalize_acc` semantics
-/// exactly (same null sentinels, same float→i128 error propagation,
+/// (same null sentinels, same float→i128 error propagation,
 /// same fallthroughs for bool/symbol args), but the dispatch happens
-/// once per (aggregate, run) instead of once per row.
+/// once per (aggregate, run) instead of once per row. Float `SUM`/`AVG`
+/// use [`CompensatedSum`] so the result is accurate and order-independent
+/// rather than a sequential fold's last-bit artefact.
 fn parted_direct_agg(
     def: &AggregateDef,
     arg_ty: Option<SqlType>,
@@ -25399,12 +25466,12 @@ fn parted_direct_agg(
                 matches!(arg_ty, Some(SqlType::Float) | Some(SqlType::Real))
             };
             if float_target {
-                let (mut sum, mut n) = (0f64, 0u64);
+                let (mut acc, mut n) = (CompensatedSum::default(), 0u64);
                 match &view {
                     RunView::F(v) => {
                         for &x in *v {
                             if !x.is_nan() {
-                                sum += x;
+                                acc.push(x);
                                 n += 1;
                             }
                         }
@@ -25412,7 +25479,7 @@ fn parted_direct_agg(
                     RunView::R(v) => {
                         for &x in *v {
                             if !x.is_nan() {
-                                sum += f64::from(x);
+                                acc.push(f64::from(x));
                                 n += 1;
                             }
                         }
@@ -25420,7 +25487,7 @@ fn parted_direct_agg(
                     RunView::I(v, null) => {
                         for &x in *v {
                             if x != *null {
-                                sum += x as f64;
+                                acc.push(x as f64);
                                 n += 1;
                             }
                         }
@@ -25428,7 +25495,7 @@ fn parted_direct_agg(
                     RunView::S(v) => {
                         for &x in *v {
                             if x != SHORT_NULL {
-                                sum += f64::from(x);
+                                acc.push(f64::from(x));
                                 n += 1;
                             }
                         }
@@ -25436,7 +25503,7 @@ fn parted_direct_agg(
                     RunView::I32(v) => {
                         for &x in *v {
                             if x != INT_NULL {
-                                sum += f64::from(x);
+                                acc.push(f64::from(x));
                                 n += 1;
                             }
                         }
@@ -25444,9 +25511,9 @@ fn parted_direct_agg(
                     _ => {}
                 }
                 if def.func == AggFunc::Sum {
-                    finalize_acc(&Acc::SumFloat(sum, n), def)
+                    finalize_acc(&Acc::SumFloat(acc.total(), n), def)
                 } else {
-                    finalize_acc(&Acc::AvgFloat(sum, n), def)
+                    finalize_acc(&Acc::AvgFloat(acc.total(), n), def)
                 }
             } else {
                 let (mut sum, mut n) = (0i128, 0u64);
@@ -25767,11 +25834,11 @@ fn parted_direct_agg(
 }
 
 /// Per-column statistics for fused direct parted SAMPLE BY runs:
-/// one sequential pass over a run computes everything several
-/// aggregates over the same column need (Q9all: avg/min/max over
-/// `px`). Float summation is sequential in row order, exactly as
-/// [`parted_direct_agg`] does per aggregate, so results are
-/// identical. The i128 sum (and truncated int min/max) are only
+/// one pass over a run computes everything several aggregates over
+/// the same column need (Q9all: avg/min/max over `px`). Float
+/// summation uses [`CompensatedSum`], matching [`parted_direct_agg`]'s
+/// accuracy rather than depending on evaluation order. The i128 sum
+/// (and truncated int min/max) are only
 /// accumulated when some grouped def actually needs them, preserving
 /// `parted_direct_agg`'s error propagation (no spurious errors from
 /// defs that never convert).
@@ -25790,15 +25857,17 @@ struct ColStats {
     i_last: Option<i64>,
 }
 
-fn col_stats_f(v: &[f64], need_i128: bool) -> Result<ColStats> {
-    let (mut f_sum, mut n) = (0.0f64, 0u64);
+fn col_stats_f(v: &[f64], need_i128: bool, need_sum: bool) -> Result<ColStats> {
+    let (mut acc, mut n) = (CompensatedSum::default(), 0u64);
     let (mut f_min, mut f_max): (Option<f64>, Option<f64>) = (None, None);
     let (mut i128_sum, mut i_min, mut i_max): (i128, Option<i64>, Option<i64>) = (0, None, None);
     let (mut f_first, mut f_last): (Option<f64>, Option<f64>) = (None, None);
     if need_i128 {
         for &x in v.iter() {
             if !x.is_nan() {
-                f_sum += x;
+                if need_sum {
+                    acc.push(x);
+                }
                 n += 1;
                 i128_sum += float_value_to_i128(x)?;
                 let xi = x as i64;
@@ -25823,7 +25892,9 @@ fn col_stats_f(v: &[f64], need_i128: bool) -> Result<ColStats> {
     } else {
         for &x in v.iter() {
             if !x.is_nan() {
-                f_sum += x;
+                if need_sum {
+                    acc.push(x);
+                }
                 n += 1;
                 if f_min.is_none_or(|c| x < c) {
                     f_min = Some(x);
@@ -25839,7 +25910,7 @@ fn col_stats_f(v: &[f64], need_i128: bool) -> Result<ColStats> {
         }
     }
     Ok(ColStats {
-        f_sum,
+        f_sum: acc.total(),
         i128_sum,
         n,
         f_min,
@@ -25853,16 +25924,18 @@ fn col_stats_f(v: &[f64], need_i128: bool) -> Result<ColStats> {
     })
 }
 
-fn col_stats_i(v: &[i64], null: i64, need_f: bool) -> ColStats {
+fn col_stats_i(v: &[i64], null: i64, need_f: bool, need_sum: bool) -> ColStats {
     let (mut i128_sum, mut n) = (0i128, 0u64);
     let (mut i_min, mut i_max): (Option<i64>, Option<i64>) = (None, None);
     let (mut i_first, mut i_last): (Option<i64>, Option<i64>) = (None, None);
-    let mut f_sum = 0.0f64;
+    let mut acc = CompensatedSum::default();
     if need_f {
         for &x in v.iter() {
             if x != null {
                 i128_sum += i128::from(x);
-                f_sum += x as f64;
+                if need_sum {
+                    acc.push(x as f64);
+                }
                 n += 1;
                 if i_min.is_none_or(|c| x < c) {
                     i_min = Some(x);
@@ -25897,7 +25970,7 @@ fn col_stats_i(v: &[i64], null: i64, need_f: bool) -> ColStats {
     // int->float conversion is monotone, so float extremes derive
     // from the int extremes without a second accumulation branch.
     ColStats {
-        f_sum,
+        f_sum: acc.total(),
         i128_sum,
         n,
         f_min: i_min.map(|x| x as f64),
@@ -25988,88 +26061,72 @@ fn def_needs_i128(def: &AggregateDef, arg_ty: Option<SqlType>, is_float_view: bo
 }
 
 /// `SUM(a * b)` over two plain numeric slices, folded straight into a
-/// float accumulator. The per-row product, NaN/NULL checks and the
-/// sequential accumulation order mirror `eval_expr`'s `price * size`
-/// vector plus `AggKind::SumFloat`'s `sum += v`, so the VWAP numerator
-/// is bit-identical to the generic path while never materialising the
-/// product vector.
+/// [`CompensatedSum`] without materialising the product vector. The
+/// per-row product and NaN/NULL checks still mirror `eval_expr`'s
+/// `price * size`, but accumulation is compensated so the VWAP numerator
+/// is the accurate, order-independent sum rather than a sequential
+/// fold's last-bit artefact (the old chunk-order mirroring was neither
+/// exact nor stable, see D1b in the adversarial review).
 fn parted_direct_mul_sum(
     left: &ColumnSlice<'_>,
     right: &ColumnSlice<'_>,
     range: &std::ops::Range<usize>,
     def: &AggregateDef,
 ) -> Result<Value> {
-    // The generic group-by path aggregates in `CHUNK_ROWS`-sized chunks
-    // (partition-relative) and merges the partial sums in chunk order.
-    // Reproduce that exact grouping/order so the VWAP numerator is
-    // bit-identical, not merely close. Each sub-range is accumulated
-    // sequentially; partials are then folded in ascending chunk order.
-    let add_range = |sub: &std::ops::Range<usize>| -> Result<(f64, u64)> {
-        let (mut s, mut c) = (0.0f64, 0u64);
-        match (left, right) {
-            (ColumnSlice::Float(x), ColumnSlice::Long(y)) => {
-                for i in sub.clone() {
-                    let (Some(&a), Some(&b)) = (x.get(i), y.get(i)) else {
-                        continue;
-                    };
-                    if a.is_nan() || b == LONG_NULL {
-                        continue;
-                    }
-                    let v = a * (b as f64);
-                    if !v.is_nan() {
-                        s += v;
-                        c += 1;
-                    }
+    let (mut acc, mut n) = (CompensatedSum::default(), 0u64);
+    match (left, right) {
+        (ColumnSlice::Float(x), ColumnSlice::Long(y)) => {
+            for i in range.clone() {
+                let (Some(&a), Some(&b)) = (x.get(i), y.get(i)) else {
+                    continue;
+                };
+                if a.is_nan() || b == LONG_NULL {
+                    continue;
                 }
-            }
-            (ColumnSlice::Long(y), ColumnSlice::Float(x)) => {
-                for i in sub.clone() {
-                    let (Some(&b), Some(&a)) = (y.get(i), x.get(i)) else {
-                        continue;
-                    };
-                    if b == LONG_NULL || a.is_nan() {
-                        continue;
-                    }
-                    let v = (b as f64) * a;
-                    if !v.is_nan() {
-                        s += v;
-                        c += 1;
-                    }
+                let v = a * (b as f64);
+                if !v.is_nan() {
+                    acc.push(v);
+                    n += 1;
                 }
-            }
-            (ColumnSlice::Float(x), ColumnSlice::Float(y)) => {
-                for i in sub.clone() {
-                    let (Some(&a), Some(&b)) = (x.get(i), y.get(i)) else {
-                        continue;
-                    };
-                    if a.is_nan() || b.is_nan() {
-                        continue;
-                    }
-                    let v = a * b;
-                    if !v.is_nan() {
-                        s += v;
-                        c += 1;
-                    }
-                }
-            }
-            _ => {
-                return Err(internal_err(
-                    "direct parted SAMPLE BY mul operand shape changed",
-                ))
             }
         }
-        Ok((s, c))
-    };
-    let (mut sum, mut n) = (0.0f64, 0u64);
-    let mut start = range.start;
-    while start < range.end {
-        let end = ((start / CHUNK_ROWS + 1) * CHUNK_ROWS).min(range.end);
-        let (s, c) = add_range(&(start..end))?;
-        sum += s;
-        n += c;
-        start = end;
+        (ColumnSlice::Long(y), ColumnSlice::Float(x)) => {
+            for i in range.clone() {
+                let (Some(&b), Some(&a)) = (y.get(i), x.get(i)) else {
+                    continue;
+                };
+                if b == LONG_NULL || a.is_nan() {
+                    continue;
+                }
+                let v = (b as f64) * a;
+                if !v.is_nan() {
+                    acc.push(v);
+                    n += 1;
+                }
+            }
+        }
+        (ColumnSlice::Float(x), ColumnSlice::Float(y)) => {
+            for i in range.clone() {
+                let (Some(&a), Some(&b)) = (x.get(i), y.get(i)) else {
+                    continue;
+                };
+                if a.is_nan() || b.is_nan() {
+                    continue;
+                }
+                let v = a * b;
+                if !v.is_nan() {
+                    acc.push(v);
+                    n += 1;
+                }
+            }
+        }
+        _ => {
+            return Err(internal_err(
+                "direct parted SAMPLE BY mul operand shape changed",
+            ))
+        }
     }
-    finalize_acc(&Acc::SumFloat(sum, n), def)
+    finalize_acc(&Acc::SumFloat(acc.total(), n), def)
 }
 
 /// Bucket rows for one parted slice via gallop bucket boundaries +
@@ -26126,8 +26183,8 @@ fn parted_sample_direct_rows(
     // Fused groups (computed once, not per bucket run): defs sharing
     // one F/I column share one stats pass per run. Groups with <2
     // members and all other shapes use parted_direct_agg as before.
-    // (col_idx, is_float_view, null_sentinel, need_i128, need_f)
-    let mut groups: Vec<(usize, bool, i64, bool, bool)> = Vec::new();
+    // (col_idx, is_float_view, null_sentinel, need_i128, need_f, need_sum)
+    let mut groups: Vec<(usize, bool, i64, bool, bool, bool)> = Vec::new();
     let mut group_of: Vec<Option<usize>> = vec![None; plan.aggregates.len()];
     for (di, def) in plan.aggregates.iter().enumerate() {
         if !matches!(
@@ -26164,17 +26221,26 @@ fn parted_sample_direct_rows(
             AggFunc::Min | AggFunc::Max => def.ty == SqlType::Float,
             _ => false,
         };
+        // Only pay for compensated accumulation when some def in the
+        // group actually reads the float sum (SUM/AVG); MIN/MAX/FIRST/
+        // LAST groups skip it entirely.
+        let need_sum = match def.func {
+            AggFunc::Sum => matches!(def.ty, SqlType::Float | SqlType::Real),
+            AggFunc::Avg => matches!(arg_ty, Some(SqlType::Float | SqlType::Real)),
+            _ => false,
+        };
         match groups
             .iter_mut()
-            .position(|(c, f, _, _, _)| *c == *idx && *f == is_float)
+            .position(|(c, f, _, _, _, _)| *c == *idx && *f == is_float)
         {
             Some(gi) => {
                 groups[gi].3 |= need_i;
                 groups[gi].4 |= need_f;
+                groups[gi].5 |= need_sum;
                 group_of[di] = Some(gi);
             }
             None => {
-                groups.push((*idx, is_float, null, need_i, need_f));
+                groups.push((*idx, is_float, null, need_i, need_f, need_sum));
                 group_of[di] = Some(groups.len() - 1);
             }
         }
@@ -26229,18 +26295,18 @@ fn parted_sample_direct_rows(
                 parted_direct_mul_sum(l, r, &run, def)?
             } else if let Some(gi) = gi {
                 if group_stats[gi].is_none() {
-                    let (_, is_float, null, need_i, need_f) = groups[gi];
+                    let (_, is_float, null, need_i, need_f, need_sum) = groups[gi];
                     let rep = group_rep[gi];
                     let _ = is_float;
                     let stats = match arg_slices.get(rep).and_then(|s| s.as_ref()) {
                         Some(ColumnSlice::Float(v)) => {
-                            col_stats_f(v.get(run.clone()).unwrap_or(&[]), need_i)?
+                            col_stats_f(v.get(run.clone()).unwrap_or(&[]), need_i, need_sum)?
                         }
                         Some(ColumnSlice::Long(v)) => {
-                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f)
+                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f, need_sum)
                         }
                         Some(ColumnSlice::Timestamp(v)) => {
-                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f)
+                            col_stats_i(v.get(run.clone()).unwrap_or(&[]), null, need_f, need_sum)
                         }
                         _ => unreachable!("fused group view changed"),
                     };
