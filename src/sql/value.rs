@@ -51,6 +51,15 @@ pub enum SqlType {
     Numeric(i32),
     /// `UUID` / `GUID` (16 bytes; the all-zero GUID is NULL).
     Uuid,
+    /// PostgreSQL `json` (OID 114). Carried as text in the engine; the
+    /// declared type carries the wire OID so drivers decode it as JSON.
+    Json,
+    /// PostgreSQL `jsonb` (OID 3802), canonical text representation.
+    Jsonb,
+    /// A PostgreSQL array (OID stored in the variant, e.g. 1009 for
+    /// `text[]`, 1016 for `bigint[]`). Carried as PostgreSQL array-literal
+    /// text; the OID tells drivers which element loader to use.
+    Array(u32),
     /// The type of the `NULL` literal (unknown until unified with a context)
     Null,
 }
@@ -71,6 +80,30 @@ impl SqlType {
             ColumnType::Symbol => SqlType::Symbol,
             ColumnType::Timestamp => SqlType::Timestamp,
             ColumnType::Uuid => SqlType::Uuid,
+        }
+    }
+
+    /// The PostgreSQL wire OID for this logical type. Result cells are
+    /// encoded in text format (JSON is its UTF-8 bytes; arrays are the
+    /// PostgreSQL array literal), so the OID is what makes drivers parse
+    /// them into native JSON / list values.
+    pub fn oid(self) -> u32 {
+        match self {
+            SqlType::Bool => 16,
+            SqlType::Short => 21,
+            SqlType::Int => 23,
+            SqlType::Long => 20,
+            SqlType::Real => 700,
+            SqlType::Float => 701,
+            SqlType::Symbol | SqlType::Text => 25,
+            SqlType::Timestamp => 1114,
+            SqlType::Date => 1082,
+            SqlType::Numeric(_) => 1700,
+            SqlType::Uuid => 2950,
+            SqlType::Json => 114,
+            SqlType::Jsonb => 3802,
+            SqlType::Array(oid) => oid,
+            SqlType::Null => 705,
         }
     }
 
@@ -127,6 +160,10 @@ impl SqlType {
             SqlType::Timestamp | SqlType::Date => Some(ColumnType::Timestamp),
             SqlType::Numeric(_) => Some(ColumnType::Numeric),
             SqlType::Uuid => Some(ColumnType::Uuid),
+            // JSON / array results are text-format values, never stored in
+            // typed columns; if one is inserted into a table it lands in a
+            // SYMBOL/TEXT column verbatim.
+            SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => Some(ColumnType::Symbol),
             SqlType::Null => None,
         }
     }
@@ -146,6 +183,9 @@ impl SqlType {
             SqlType::Date => "date",
             SqlType::Numeric(_) => "numeric",
             SqlType::Uuid => "uuid",
+            SqlType::Json => "json",
+            SqlType::Jsonb => "jsonb",
+            SqlType::Array(_) => "array",
             SqlType::Null => "null",
         }
     }
@@ -533,7 +573,12 @@ impl ResultColumn {
             SqlType::Uuid => ResultColumn::Uuid(Vec::new()),
             SqlType::Timestamp => ResultColumn::Timestamp(Vec::new()),
             SqlType::Date => ResultColumn::Date(Vec::new()),
-            SqlType::Symbol | SqlType::Text | SqlType::Null => ResultColumn::Text(Vec::new()),
+            SqlType::Symbol
+            | SqlType::Text
+            | SqlType::Null
+            | SqlType::Json
+            | SqlType::Jsonb
+            | SqlType::Array(_) => ResultColumn::Text(Vec::new()),
         }
     }
 
