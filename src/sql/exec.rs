@@ -11903,10 +11903,12 @@ pub(crate) fn returning_result(
         column_names.push(item.name.clone());
         column_types.push(item.expr.ty());
     }
+    let column_oids = wire_oids_for_query(&column_names, &column_types);
     Ok(ResultSet {
         column_names,
         columns,
         column_types,
+        column_oids,
     })
 }
 
@@ -15110,10 +15112,15 @@ fn sort_collected(
         for (k, o) in order_by.iter().enumerate() {
             let av = a.1.get(k).unwrap_or(&Value::Null);
             let bv = b.1.get(k).unwrap_or(&Value::Null);
-            let mut ord = if av.is_null() != bv.is_null() {
-                // PostgreSQL default: NULLS FIRST for DESC, NULLS LAST for ASC.
+            // NULL placement is independent of the ASC/DESC direction of
+            // the non-NULL values (the same rule `compare_key` uses for a
+            // plain ORDER BY). Reversing the NULL comparison for DESC, as
+            // this helper did before, inverted an explicit DESC NULLS
+            // FIRST/LAST clause. The default is PostgreSQL's: NULLS FIRST
+            // for DESC, NULLS LAST for ASC.
+            if av.is_null() != bv.is_null() {
                 let nulls_first = o.nulls_first.unwrap_or(o.desc);
-                if av.is_null() {
+                let ord = if av.is_null() {
                     if nulls_first {
                         std::cmp::Ordering::Less
                     } else {
@@ -15123,15 +15130,18 @@ fn sort_collected(
                     std::cmp::Ordering::Greater
                 } else {
                     std::cmp::Ordering::Less
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
                 }
             } else {
-                compare_values(av, bv, dict)
-            };
-            if o.desc {
-                ord = ord.reverse();
-            }
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
+                let mut ord = compare_values(av, bv, dict);
+                if o.desc {
+                    ord = ord.reverse();
+                }
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
             }
         }
         std::cmp::Ordering::Equal
@@ -22142,6 +22152,22 @@ fn gather_result_columns(
     Ok(out)
 }
 
+/// Compute per-column wire OID overrides from the catalog view
+/// definitions for a query's output columns (D7). The result is stored on
+/// `ResultSet::column_oids` and used by the pgwire Describe builder.
+fn wire_oids_for_query(names: &[String], types: &[SqlType]) -> Vec<Option<u32>> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            super::pg_catalog_schema::wire_oid_for_column(
+                name,
+                types.get(i).copied().unwrap_or(SqlType::Null),
+            )
+        })
+        .collect()
+}
+
 /// Copy rows `[start, start+n)` of `rs` into a standalone `ResultSet`.
 /// The pending batch is index-addressed (never drained from the front):
 /// `Vec::drain(..n)` would shift the whole remaining batch on every
@@ -22178,6 +22204,7 @@ fn clone_result_slice(rs: &ResultSet, start: usize, n: usize) -> ResultSet {
         column_names: rs.column_names.clone(),
         columns,
         column_types: rs.column_types.clone(),
+        column_oids: rs.column_oids.clone(),
     }
 }
 
@@ -22350,6 +22377,7 @@ fn finalize_direct_chunks(
             column_names: plan.output_names(),
             columns: cols,
             column_types: plan.output_types(),
+            column_oids: wire_oids_for_query(&plan.output_names(), &plan.output_types()),
         });
     }
     let nk = plan.order_by.len();
@@ -22475,6 +22503,7 @@ fn finalize_direct_chunks(
             column_names: plan.output_names(),
             columns: cols,
             column_types: plan.output_types(),
+            column_oids: wire_oids_for_query(&plan.output_names(), &plan.output_types()),
         });
     }
     merge_sort_cancellable(&mut perm, |&a, &b| cmp_rows(a as usize, b as usize), cancel)?;
@@ -22490,6 +22519,7 @@ fn finalize_direct_chunks(
         column_names: plan.output_names(),
         columns: cols,
         column_types: plan.output_types(),
+        column_oids: wire_oids_for_query(&plan.output_names(), &plan.output_types()),
     })
 }
 
@@ -25208,6 +25238,7 @@ fn try_plain_relation_result(
         column_names: plan.output_names(),
         columns: cols,
         column_types: plan.output_types(),
+        column_oids: wire_oids_for_query(&plan.output_names(), &plan.output_types()),
     }))
 }
 
@@ -26518,19 +26549,20 @@ fn compute_window_column_fast(
                 } else if let WindowFunc::Agg(func) = &def.func {
                     let is_avg = matches!(func, AggFunc::Avg);
                     let fr = def.frame.as_ref().unwrap();
-                    // Trailing / unbounded frames keep the exact
-                    // prefix recurrence (`pref += x or 0`, cnt
-                    // likewise, output `pref[r+1] - pref[l]`) while
-                    // avoiding the per-segment `m+1` prefix vectors:
-                    // `UnboundedPreceding..CurrentRow` (and
-                    // `Preceding(k)..CurrentRow` with `k >= m`, where
-                    // the frame clamps to the segment start) needs
-                    // only running scalars; a smaller `Preceding(k)`
-                    // keeps the last `k+1` prefix pairs in a rotating
-                    // ring. Offsets above `i64::MAX` keep the old
-                    // prefix-vector path below (its `as i64` frame
-                    // arithmetic is preserved verbatim there), as do
-                    // all other frames.
+                    // Trailing / unbounded frames keep a compensated
+                    // running accumulator while avoiding the per-segment
+                    // `m+1` prefix vectors: `UnboundedPreceding..CurrentRow`
+                    // (and `Preceding(k)..CurrentRow` with `k >= m`, where
+                    // the frame clamps to the segment start) needs only
+                    // running scalars; a smaller `Preceding(k)` keeps a
+                    // compensated sliding sum of the frame (add the
+                    // entering row, compensated-subtract the leaving row).
+                    // All other frames keep compensated prefix accumulators
+                    // and subtract with `CompensatedSum::diff`. Plain f64
+                    // prefixes discard the small part of a frame when a
+                    // large pair cancels (F2). Offsets above `i64::MAX`
+                    // also keep the prefix path below (its `as i64` frame
+                    // arithmetic is preserved verbatim there).
                     let trailing_k: Option<Option<u64>> = match (&fr.start, &fr.end) {
                         (FrameBound::UnboundedPreceding, FrameBound::CurrentRow) => Some(None),
                         (FrameBound::Preceding(k), FrameBound::CurrentRow)
@@ -26558,65 +26590,66 @@ fn compute_window_column_fast(
                         };
                         match mode {
                             Trail::Unbounded => {
-                                let mut pref = 0f64;
+                                let mut acc = CompensatedSum::default();
                                 let mut cnt = 0u64;
                                 for (i, &x) in vals[gs..ge].iter().enumerate() {
                                     if cancelled_at(gs + i) {
                                         return None;
                                     }
-                                    pref += if x.is_nan() { 0.0 } else { x };
-                                    cnt += if x.is_nan() { 0 } else { 1 };
+                                    if !x.is_nan() {
+                                        acc.push(x);
+                                        cnt += 1;
+                                    }
                                     if cnt > 0 {
-                                        outv[gs + i] =
-                                            if is_avg { pref / cnt as f64 } else { pref };
+                                        let s = acc.total();
+                                        outv[gs + i] = if is_avg { s / cnt as f64 } else { s };
                                     }
                                 }
                             }
                             Trail::Ring(k) => {
-                                // Ring of prefix pairs pref[i] (before
-                                // row i); cap k+1 retains pref[i-k]
-                                // for the frame start. Slot rotates
-                                // per row; the lag slot is
-                                // (slot + 1) % cap == (i - k) % cap.
-                                let cap = k + 1;
-                                let mut ring: Vec<(f64, u64)> = vec![(0.0, 0); cap];
-                                let mut pref = 0f64;
+                                // `ROWS BETWEEN k PRECEDING AND CURRENT ROW`:
+                                // a compensated sliding sum of the frame.
+                                // Adding/removing avoids the lossy difference
+                                // of two corrupted f64 prefixes.
+                                let mut acc = CompensatedSum::default();
                                 let mut cnt = 0u64;
-                                let mut slot = 0usize;
                                 for (i, &x) in vals[gs..ge].iter().enumerate() {
                                     if cancelled_at(gs + i) {
                                         return None;
                                     }
-                                    ring[slot] = (pref, cnt);
-                                    pref += if x.is_nan() { 0.0 } else { x };
-                                    cnt += if x.is_nan() { 0 } else { 1 };
-                                    let (lag_pref, lag_cnt) = if i >= k {
-                                        let lag_slot = if slot + 1 == cap { 0 } else { slot + 1 };
-                                        ring[lag_slot]
-                                    } else {
-                                        (0.0, 0)
-                                    };
-                                    let c = cnt - lag_cnt;
-                                    if c > 0 {
-                                        let s = pref - lag_pref;
-                                        outv[gs + i] = if is_avg { s / c as f64 } else { s };
+                                    if !x.is_nan() {
+                                        acc.push(x);
+                                        cnt += 1;
                                     }
-                                    slot = if slot + 1 == cap { 0 } else { slot + 1 };
+                                    if i > k {
+                                        let old = vals[gs + i - k - 1];
+                                        if !old.is_nan() {
+                                            acc.push(-old);
+                                            cnt -= 1;
+                                        }
+                                    }
+                                    if cnt > 0 {
+                                        let s = acc.total();
+                                        outv[gs + i] = if is_avg { s / cnt as f64 } else { s };
+                                    }
                                 }
                             }
                             Trail::Prefix => {
-                                // Identical recurrence to the generic
-                                // path: pref[i+1] = pref[i] + (x or 0).
-                                let mut pref = vec![0f64; m + 1];
+                                // Compensated prefix accumulators; the frame
+                                // is subtracted with a compensated diff.
+                                let mut pref = vec![CompensatedSum::default(); m + 1];
                                 let mut cnt = vec![0u64; m + 1];
                                 for i in 0..m {
                                     if cancelled_at(gs + i) {
                                         return None;
                                     }
                                     let x = vals[gs + i];
-                                    let (v, c) = if x.is_nan() { (0.0, 0u64) } else { (x, 1u64) };
-                                    pref[i + 1] = pref[i] + v;
-                                    cnt[i + 1] = cnt[i] + c;
+                                    pref[i + 1] = pref[i];
+                                    cnt[i + 1] = cnt[i];
+                                    if !x.is_nan() {
+                                        pref[i + 1].push(x);
+                                        cnt[i + 1] += 1;
+                                    }
                                 }
                                 let mi = m as i64;
                                 for i in 0..m {
@@ -26648,7 +26681,7 @@ fn compute_window_column_fast(
                                         let r = r_raw.min(mi - 1) as usize;
                                         let c = cnt[r + 1] - cnt[l];
                                         if c > 0 {
-                                            let s = pref[r + 1] - pref[l];
+                                            let s = CompensatedSum::diff(pref[r + 1], pref[l]);
                                             outv[gs + i] = if is_avg { s / c as f64 } else { s };
                                         }
                                     }
@@ -27069,15 +27102,18 @@ fn compute_window_column_fast(
                     let Some(arg) = &arg_col else {
                         return None;
                     };
-                    let mut pref = vec![0f64; m + 1];
+                    let mut pref = vec![CompensatedSum::default(); m + 1];
                     let mut cnt = vec![0u64; m + 1];
                     for (i, &row) in sorted.iter().enumerate() {
                         if cancelled_at(i) {
                             return None;
                         }
                         let (v, c) = arg.num_f64(row as usize);
-                        pref[i + 1] = pref[i] + v;
+                        pref[i + 1] = pref[i];
                         cnt[i + 1] = cnt[i] + c;
+                        if c > 0 {
+                            pref[i + 1].push(v);
+                        }
                     }
                     for (pos, &row) in sorted.iter().enumerate() {
                         if cancelled_at(pos) {
@@ -27085,7 +27121,7 @@ fn compute_window_column_fast(
                         }
                         let v = match frame_range(pos) {
                             Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                WVal::F(pref[r + 1] - pref[l])
+                                WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]))
                             }
                             _ => WVal::Null,
                         };
@@ -27128,15 +27164,18 @@ fn compute_window_column_fast(
                     let Some(arg) = &arg_col else {
                         return None;
                     };
-                    let mut pref = vec![0f64; m + 1];
+                    let mut pref = vec![CompensatedSum::default(); m + 1];
                     let mut cnt = vec![0u64; m + 1];
                     for (i, &row) in sorted.iter().enumerate() {
                         if cancelled_at(i) {
                             return None;
                         }
                         let (v, c) = arg.num_f64(row as usize);
-                        pref[i + 1] = pref[i] + v;
+                        pref[i + 1] = pref[i];
                         cnt[i + 1] = cnt[i] + c;
+                        if c > 0 {
+                            pref[i + 1].push(v);
+                        }
                     }
                     for (pos, &row) in sorted.iter().enumerate() {
                         if cancelled_at(pos) {
@@ -27146,7 +27185,7 @@ fn compute_window_column_fast(
                             Some((l, r)) => {
                                 let c = cnt[r + 1] - cnt[l];
                                 if c > 0 {
-                                    WVal::F((pref[r + 1] - pref[l]) / c as f64)
+                                    WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64)
                                 } else {
                                     WVal::Null
                                 }
@@ -27962,7 +28001,7 @@ fn compute_window_columns_generic(
                         }
                     }
                     AggFunc::Sum if matches!(def.ty, SqlType::Float | SqlType::Real) => {
-                        let mut pref = vec![0f64; m + 1];
+                        let mut pref = vec![CompensatedSum::default(); m + 1];
                         let mut cnt = vec![0u64; m + 1];
                         for (i, &row) in sorted.iter().enumerate() {
                             if i & (CHUNK_ROWS - 1) == 0 {
@@ -27973,8 +28012,11 @@ fn compute_window_columns_generic(
                                 Value::Long(x) => (*x as f64, 1u64),
                                 _ => (0.0, 0u64),
                             };
-                            pref[i + 1] = pref[i] + v;
+                            pref[i + 1] = pref[i];
                             cnt[i + 1] = cnt[i] + c;
+                            if c > 0 {
+                                pref[i + 1].push(v);
+                            }
                         }
                         for (pos, &row) in sorted.iter().enumerate() {
                             if pos & (CHUNK_ROWS - 1) == 0 {
@@ -27982,7 +28024,7 @@ fn compute_window_columns_generic(
                             }
                             result[row] = match frame_range(pos) {
                                 Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                    Value::Float(pref[r + 1] - pref[l])
+                                    Value::Float(CompensatedSum::diff(pref[r + 1], pref[l]))
                                 }
                                 _ => Value::Null,
                             };
@@ -28043,7 +28085,7 @@ fn compute_window_columns_generic(
                         window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, true)?;
                     }
                     AggFunc::Avg => {
-                        let mut pref = vec![0f64; m + 1];
+                        let mut pref = vec![CompensatedSum::default(); m + 1];
                         let mut cnt = vec![0u64; m + 1];
                         for (i, &row) in sorted.iter().enumerate() {
                             if i & (CHUNK_ROWS - 1) == 0 {
@@ -28054,8 +28096,11 @@ fn compute_window_columns_generic(
                                 Value::Long(x) => (*x as f64, 1u64),
                                 _ => (0.0, 0u64),
                             };
-                            pref[i + 1] = pref[i] + v;
+                            pref[i + 1] = pref[i];
                             cnt[i + 1] = cnt[i] + c;
+                            if c > 0 {
+                                pref[i + 1].push(v);
+                            }
                         }
                         for (pos, &row) in sorted.iter().enumerate() {
                             if pos & (CHUNK_ROWS - 1) == 0 {
@@ -28065,7 +28110,9 @@ fn compute_window_columns_generic(
                                 Some((l, r)) => {
                                     let c = cnt[r + 1] - cnt[l];
                                     if c > 0 {
-                                        Value::Float((pref[r + 1] - pref[l]) / c as f64)
+                                        Value::Float(
+                                            CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64,
+                                        )
                                     } else {
                                         Value::Null
                                     }
@@ -29128,7 +29175,8 @@ fn finish_sample_by(
                 return Ok(ResultSet {
                     column_names: out_plan.output_names(),
                     columns,
-                    column_types: tys,
+                    column_types: tys.clone(),
+                    column_oids: wire_oids_for_query(&out_plan.output_names(), &tys),
                 });
             }
         }
@@ -37766,6 +37814,7 @@ fn try_build_window_join_columns<'s>(
     Some(Ok(ResultSet {
         column_names: plan.output_names(),
         columns,
+        column_oids: wire_oids_for_query(&plan.output_names(), &types),
         column_types: types,
     }))
 }
@@ -37924,6 +37973,7 @@ fn entries_to_result_set_par(plan: &SelectPlan, mut entries: Vec<Entry>) -> Resu
     Ok(ResultSet {
         column_names: plan.output_names(),
         columns,
+        column_oids: wire_oids_for_query(&plan.output_names(), &types),
         column_types: types,
     })
 }
@@ -41831,10 +41881,12 @@ fn execute_union(
             if union.offset > 0 || union.limit.is_some() {
                 slice_result_columns(&mut cols, union.offset, union.limit);
             }
+            let column_oids = wire_oids_for_query(&names, &union.output_types);
             return Ok(ResultSet {
                 column_names: names,
                 columns: cols,
                 column_types: union.output_types.clone(),
+                column_oids,
             });
         }
     }

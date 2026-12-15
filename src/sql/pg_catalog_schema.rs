@@ -75,6 +75,124 @@ pub(crate) static CATALOG_COLUMNS: &[(&str, &[(&str, &str)])] = &[
     ("pg_user_mapping", &[("oid", "Long"), ("umuser", "Long"), ("umserver", "Long"), ("umoptions", "Symbol")]),
 ];
 
+/// Per-column PostgreSQL wire OID used by catalog reflection results.
+///
+/// The engine stores the catalog columns as generic `Long`/`Symbol`
+/// values, so without an override RowDescription reports int8/varchar for
+/// them. This table is the "catalog view definition" of each column's real
+/// PG type; it is consulted when a query result is assembled so the OID is
+/// carried in `ResultSet::column_oids` through to the wire field
+/// descriptions (D7). `declared` guards the override so a user column that
+/// happens to share a catalog name is not silently retyped.
+pub(crate) fn wire_oid_for_column(column: &str, declared: crate::SqlType) -> Option<u32> {
+    use crate::SqlType;
+    let c = column.to_ascii_lowercase();
+    let oid = match c.as_str() {
+        // oid (26): the catalog's implicit oid and every oid FK column.
+        "oid" | "relnamespace" | "reltype" | "reloftype" | "relowner" | "relam" | "relfilenode"
+        | "reltablespace" | "reltoastrelid" | "relrewrite" | "relfrozenxid" | "relminmxid"
+        | "attrelid" | "atttypid" | "attcollation" | "typnamespace" | "typowner" | "typrelid"
+        | "typelem" | "typarray" | "typinput" | "typoutput" | "typreceive" | "typsend"
+        | "typmodin" | "typmodout" | "typanalyze" | "typbasetype" | "typcollation"
+        | "indexrelid" | "indrelid" | "conrelid" | "contypid" | "conindid" | "conparentid"
+        | "confrelid" | "nspowner" | "datdba" | "dattablespace" | "datfrozenxid" | "datminmxid"
+        | "proowner" | "pronamespace" | "prolang" | "provariadic" | "prosupport" | "prorettype"
+        | "usesysid" | "datid" | "classid" | "objid" | "refclassid" | "refobjid" | "relation"
+        | "database" | "tablespace" | "relid" | "userid" | "dbid" | "setdatabase" | "setrole"
+        | "adrelid" | "starelid" | "stxrelid" | "stxoid" | "ev_class" | "tgrelid" | "tgfoid"
+        | "tgconstrrelid" | "tgconstrindid" | "tgconstraint" | "rngtypid" | "rngsubtype"
+        | "rngmultitypid" | "rngcollation" => 26,
+        // name (19): the fixed-width identifier columns.
+        "relname" | "nspname" | "spcname" | "rolname" | "typname" | "attname" | "conname"
+        | "proname" | "datname" | "amname" | "collname" | "opcname" | "opfname" | "oprname"
+        | "lanname" | "cfgname" | "dictname" | "prsname" | "tmplname" | "evtname" | "pubname"
+        | "subname" | "extname" | "fdwname" | "srvname" | "sequence_name" | "tablename"
+        | "schemaname" | "indexname" | "name"
+        // information_schema.sql_identifier columns are name (19) in PG.
+        | "column_name" | "table_name" | "table_schema" | "table_catalog"
+        | "constraint_name" | "constraint_schema" | "constraint_catalog"
+        | "udt_name" | "udt_schema" | "domain_name" | "domain_schema"
+        | "specific_name" | "routine_name" => 19,
+        // "char" (18): single-byte catalog enum codes, stored as symbols.
+        "relkind" | "relpersistence" | "relreplident" | "typtype" | "typcategory"
+        | "typdelim" | "typalign" | "typstorage" | "contype" | "confupdtype"
+        | "confdeltype" | "confmatchtype" | "prokind" | "provolatile" | "proparallel"
+        | "amtype" => 18,
+        // Array / vector types stored as text in the catalog stubs.
+        "conkey" | "confkey" | "keys" => 1005, // int2[]
+        "indkey" => 22,                        // int2vector
+        "indclass" | "indcollation" | "oidvector" => 30, // oidvector
+        "oidarray" => 1028,                    // oid[]
+        "client_addr" => 869,                  // inet
+        // int4 (23) columns currently stored as Long.
+        "ordinal_position"
+        | "position_in_unique_constraint"
+        | "numeric_precision"
+        | "numeric_precision_radix"
+        | "numeric_scale"
+        | "character_maximum_length"
+        | "character_octet_length"
+        | "datetime_precision"
+        | "interval_precision"
+        | "pronargs"
+        | "pronargdefaults"
+        | "attnum"
+        | "attlen"
+        | "attndims"
+        | "atttypmod"
+        | "attstattarget"
+        | "attinhcount"
+        | "sourceline"
+        | "indnatts"
+        | "indnkeyatts"
+        | "avg_width"
+        | "backend_xmin"
+        | "encoding"
+        | "rolconnlimit"
+        | "datconnlimit"
+        | "seqno" => 23,
+        // float4 (700) statistics columns stored as Float.
+        "null_frac" | "n_distinct" | "correlation" => 700,
+        // xid (28).
+        "backend_xid" | "xid" => 28,
+        // text (25): large text columns in information-schema / activity.
+        "view_definition" | "prosrc" | "probin" | "definition" => 25,
+        _ => return None,
+    };
+    // Only override when the declared storage type is compatible: an
+    // int8-backed oid column, a text-backed name/vector column, etc.
+    let compatible = match oid {
+        26 | 23 | 28 | 20 => matches!(declared, SqlType::Long | SqlType::Int | SqlType::Short),
+        700 | 701 => matches!(declared, SqlType::Float | SqlType::Real),
+        19 | 18 | 22 | 30 | 25 | 869 | 1005 | 1028 => matches!(
+            declared,
+            SqlType::Text | SqlType::Symbol | SqlType::Array(_)
+        ),
+        _ => true,
+    };
+    if compatible {
+        Some(oid)
+    } else {
+        None
+    }
+}
+
+/// Whether a D7 override OID's value can be encoded in PostgreSQL *binary*
+/// format from the engine's stored representation (`Long`/`Symbol`/`Text`/
+/// `Float`). Clients such as asyncpg ignore the RowDescription format code
+/// and request binary for any OID they have a binary codec for, so for these
+/// OIDs we must honour that request and emit real binary bytes. The remaining
+/// D7 OIDs (int2vector 22, oidvector 30, inet 869, int2[] 1005, oid[] 1028)
+/// have binary layouts the engine does not produce; those stay text-only.
+pub(crate) fn wire_oid_binary_safe(oid: u32) -> bool {
+    matches!(
+        oid,
+        26 | 23 | 28 | // oid, int4, xid — fixed-width integer
+            700 |     // float4
+            19 | 18 | 25 // name, "char", text — raw bytes
+    )
+}
+
 #[rustfmt::skip]
 /// Every PG16 system catalog name, sorted.
 pub(crate) static CATALOG_NAMES: &[&str] = &["pg_aggregate", "pg_am", "pg_amop", "pg_amproc", "pg_attrdef", "pg_attribute", "pg_auth_members", "pg_authid", "pg_cast", "pg_class", "pg_collation", "pg_constraint", "pg_conversion", "pg_database", "pg_db_role_setting", "pg_default_acl", "pg_depend", "pg_description", "pg_enum", "pg_event_trigger", "pg_extension", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_foreign_table", "pg_index", "pg_inherits", "pg_init_privs", "pg_language", "pg_largeobject", "pg_largeobject_metadata", "pg_namespace", "pg_opclass", "pg_operator", "pg_opfamily", "pg_parameter_acl", "pg_partitioned_table", "pg_policy", "pg_proc", "pg_publication", "pg_publication_namespace", "pg_publication_rel", "pg_range", "pg_replication_origin", "pg_rewrite", "pg_seclabel", "pg_sequence", "pg_shdepend", "pg_shdescription", "pg_shseclabel", "pg_statistic", "pg_statistic_ext", "pg_statistic_ext_data", "pg_subscription", "pg_subscription_rel", "pg_tablespace", "pg_transform", "pg_trigger", "pg_ts_config", "pg_ts_config_map", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_type", "pg_user_mapping"];
