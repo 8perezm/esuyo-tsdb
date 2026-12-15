@@ -2572,6 +2572,199 @@ pub(crate) fn encode_copy_out_rs(
     encode_copy_out_rs_precision(spec, defs, rs, cancel, 6)
 }
 
+/// `fmt::Write` sink that appends straight into a byte buffer. Lets the
+/// shortest-round-trip float and calendar timestamp formatters write into
+/// the CopyData buffer without allocating a `String` per cell.
+struct BytesWriter<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for BytesWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn push_char_bytes(out: &mut Vec<u8>, c: char) {
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+}
+
+/// Byte-buffer twin of [`escape_text_value`] (same escaping rules).
+fn escape_text_bytes(out: &mut Vec<u8>, text: &str, delim: char) {
+    for c in text.chars() {
+        match c {
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            c if c == delim => {
+                out.push(b'\\');
+                push_char_bytes(out, c);
+            }
+            c => push_char_bytes(out, c),
+        }
+    }
+}
+
+fn write_null_or_i64(out: &mut Vec<u8>, spec: &CopySpec, v: Option<i64>) {
+    use std::fmt::Write as _;
+    match v {
+        Some(n) => {
+            let mut w = BytesWriter(out);
+            let _ = write!(w, "{n}");
+        }
+        None => out.extend_from_slice(spec.null_str.as_bytes()),
+    }
+}
+
+/// Write one text-format cell into `out`, byte-identical to
+/// `cell_text_rs_precision` + `escape_text_value` but with no per-cell
+/// `String` allocation for numbers and timestamps.
+fn write_text_cell_bytes(
+    out: &mut Vec<u8>,
+    spec: &CopySpec,
+    col: &crate::ResultColumn,
+    i: usize,
+    digits: usize,
+) {
+    use crate::ResultColumn as RC;
+    use std::fmt::Write as _;
+    let delim = spec.delimiter.chars().next().unwrap_or('\t');
+    let null = |out: &mut Vec<u8>| out.extend_from_slice(spec.null_str.as_bytes());
+    match col {
+        RC::Bool(v) => match v.get(i) {
+            Some(Some(b)) => out.extend_from_slice(if *b { b"t" } else { b"f" }),
+            _ => null(out),
+        },
+        RC::Short(v) => write_null_or_i64(out, spec, v.get(i).and_then(|o| o.map(i64::from))),
+        RC::Int(v) => write_null_or_i64(out, spec, v.get(i).and_then(|o| o.map(i64::from))),
+        RC::Long(v) => write_null_or_i64(out, spec, v.get(i).copied().flatten()),
+        RC::Real(v) => match v.get(i).copied().flatten() {
+            Some(x) => {
+                let mut w = BytesWriter(out);
+                let _ = crate::sql::value::write_real(x, &mut w);
+            }
+            None => null(out),
+        },
+        RC::Float(v) => match v.get(i).copied().flatten() {
+            // `Value::to_text` maps a NaN float to NULL; keep that exact
+            // behaviour (the reference `cell_text_rs_precision` routes
+            // f64 through `to_text`), unlike `format_float` which spells
+            // NaN out. `real` (f32) is special-cased there and does print
+            // "NaN", so the Real arm above stays as-is.
+            Some(x) if x.is_nan() => null(out),
+            Some(x) => {
+                let mut w = BytesWriter(out);
+                let _ = crate::sql::value::write_float(x, &mut w);
+            }
+            None => null(out),
+        },
+        RC::Timestamp(v) => match v.get(i).copied().flatten() {
+            Some(ns) => {
+                let mut w = BytesWriter(out);
+                let _ = crate::sql::value::write_timestamp_ns_precision(ns, digits, &mut w);
+            }
+            None => null(out),
+        },
+        RC::Date(v) => match v.get(i).copied().flatten() {
+            Some(ns) => {
+                let mut w = BytesWriter(out);
+                let _ = write!(w, "{}", crate::sql::value::format_date_ns(ns));
+            }
+            None => null(out),
+        },
+        RC::Text(_) | RC::Symbol { .. } => match col.as_text_at(i) {
+            Some(Some(s)) => escape_text_bytes(out, s, delim),
+            _ => null(out),
+        },
+        // Rare kinds (NUMERIC/UUID) keep the original allocating route;
+        // they are formatted identically and never appear in the hot
+        // bulk-export shapes.
+        _ => match cell_text_rs_precision(col, i, digits) {
+            Some(text) => {
+                let text: &str = &text;
+                escape_text_bytes(out, text, delim);
+            }
+            None => null(out),
+        },
+    }
+}
+
+/// Parallel, columnar COPY OUT encoder. Encodes disjoint row ranges on
+/// the rayon pool, one CopyData payload per row (unchanged framing and
+/// row-count tag), and concatenates the groups in scan order so the byte
+/// stream is identical to the serial encoder.
+fn encode_copy_out_rs_bulk(
+    spec: &CopySpec,
+    defs: &[ColumnDef],
+    rs: &crate::ResultSet,
+    cancel: Option<&crate::CancelToken>,
+    digits: usize,
+    prefix: Vec<u8>,
+) -> Result<Vec<Vec<u8>>, crate::Error> {
+    use rayon::prelude::*;
+    const JOB_ROWS: usize = 4096;
+    let nrows = rs.row_count();
+    let jobs: Vec<(usize, usize)> = (0..nrows)
+        .step_by(JOB_ROWS)
+        .map(|s| (s, (s + JOB_ROWS).min(nrows)))
+        .collect();
+    let groups: Vec<std::result::Result<Vec<Vec<u8>>, crate::Error>> = jobs
+        .par_iter()
+        .map(|&(start, end)| {
+            crate::sql::cancel::check_token(cancel)?;
+            let mut rows: Vec<Vec<u8>> = Vec::with_capacity(end - start);
+            for ri in start..end {
+                if (ri - start) & 1023 == 0 {
+                    crate::sql::cancel::check_token(cancel)?;
+                }
+                let mut chunk = Vec::with_capacity(96);
+                match spec.format {
+                    CopyFormat::Binary => {
+                        chunk.extend_from_slice(&(defs.len() as i16).to_be_bytes());
+                        for (ci, def) in defs.iter().enumerate() {
+                            match rs.columns.get(ci) {
+                                Some(col) => encode_field_binary_rs(&mut chunk, def, col, ri),
+                                None => encode_field_binary(&mut chunk, def, &Value::Null),
+                            }
+                        }
+                    }
+                    CopyFormat::Text => {
+                        let delim = spec.delimiter.chars().next().unwrap_or('\t');
+                        for (ci, col) in rs.columns.iter().enumerate() {
+                            if ci > 0 {
+                                push_char_bytes(&mut chunk, delim);
+                            }
+                            write_text_cell_bytes(&mut chunk, spec, col, ri, digits);
+                        }
+                        chunk.push(b'\n');
+                    }
+                    CopyFormat::Csv => {
+                        let mut line = String::with_capacity(96);
+                        encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits);
+                        chunk.extend_from_slice(line.as_bytes());
+                    }
+                }
+                rows.push(chunk);
+            }
+            Ok(rows)
+        })
+        .collect();
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(nrows + 1);
+    for group in groups {
+        chunks.extend(group?);
+    }
+    if !prefix.is_empty() {
+        if chunks.is_empty() {
+            chunks.push(prefix);
+        } else {
+            let mut first = prefix;
+            first.extend_from_slice(&chunks[0]);
+            chunks[0] = first;
+        }
+    }
+    Ok(chunks)
+}
+
 /// [`encode_copy_out_rs`] with an explicit TIMESTAMP text precision.
 pub(crate) fn encode_copy_out_rs_precision(
     spec: &CopySpec,
@@ -2602,6 +2795,11 @@ pub(crate) fn encode_copy_out_rs_precision(
                 prefix.extend_from_slice(line.as_bytes());
             }
         }
+    }
+    // Large finite COPY (e.g. 10M rows) goes through the parallel
+    // columnar encoder; small results keep the original serial loop.
+    if nrows >= 8192 {
+        return encode_copy_out_rs_bulk(spec, defs, rs, cancel, digits, prefix);
     }
     for ri in 0..nrows {
         if ri & 4095 == 0 {
@@ -3748,6 +3946,75 @@ mod tests {
                 let new = encode_copy_out_rs(&spec, &defs, &rs, None).expect("encode rs");
                 assert_eq!(old, new, "fmt={fmt_sql} select={select_sql}");
             }
+        }
+    }
+
+    #[test]
+    fn copy_out_rs_bulk_matches_reference_all_formats() {
+        // >= 8192 rows take the parallel columnar encoder. Its bytes must
+        // equal the reference rows encoder exactly (text, csv, binary),
+        // including floats that need shortest-round-trip formatting,
+        // nanosecond timestamps, NULLs, and delimiters needing escapes.
+        let engine = fuzz_engine();
+        let mut vals = Vec::new();
+        for i in 0..10_000usize {
+            let sym = match i % 7 {
+                0 => "NULL".to_string(),
+                1 => "'A,B'".to_string(), // CSV delimiter / quote
+                2 => "'back\\\\slash'".to_string(),
+                _ => "'S'".to_string(),
+            };
+            let px = match i % 5 {
+                0 => "NULL".to_string(),
+                1 => "0.1".to_string(),
+                2 => "1234567.891011".to_string(),
+                3 => "-0.0".to_string(),
+                _ => format!("{}.{}", i / 100, i % 100),
+            };
+            let qty = if i % 9 == 0 {
+                "NULL".to_string()
+            } else {
+                (i as i64 - 5000).to_string()
+            };
+            vals.push(format!(
+                "('2026-01-{:02} {:02}:{:02}:{:02}.{:06}', {}, {}, {})",
+                1 + (i % 28),
+                (i / 3600) % 24,
+                (i / 60) % 60,
+                i % 60,
+                i * 137 % 1_000_000,
+                sym,
+                px,
+                qty
+            ));
+        }
+        // Batch the INSERT to keep the test quick.
+        for chunk in vals.chunks(500) {
+            engine
+                .execute(&format!("INSERT INTO fuzz_t VALUES {}", chunk.join(", ")))
+                .expect("seed");
+        }
+        let handle = engine.lookup_table("fuzz_t").expect("handle");
+        let defs = handle.schema().to_vec();
+        for fmt_sql in [
+            "COPY fuzz_t TO STDOUT",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT csv, HEADER true)",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT binary)",
+            "COPY fuzz_t TO STDOUT WITH (FORMAT csv)",
+        ] {
+            let spec = parse_copy_spec(fmt_sql).expect("out spec");
+            let rs = match engine
+                .execute("SELECT ts, sym, px, qty FROM fuzz_t ORDER BY ts")
+                .expect("select")
+            {
+                crate::QueryResult::Rows(rs) => rs,
+                other => panic!("{other:?}"),
+            };
+            assert!(rs.row_count() >= 8192, "bulk threshold not reached");
+            let old = encode_copy_out(&spec, &defs, &rs.rows(), None).expect("encode rows");
+            let new = encode_copy_out_rs(&spec, &defs, &rs, None).expect("encode rs bulk");
+            assert_eq!(old.len(), new.len(), "{fmt_sql}: chunk count");
+            assert_eq!(old, new, "{fmt_sql}: bulk bytes differ");
         }
     }
 

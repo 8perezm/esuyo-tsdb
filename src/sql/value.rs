@@ -287,16 +287,25 @@ impl Value {
 /// Format an `f64` the Postgres way (Rust's `Display` already matches for
 /// ordinary values, e.g. `10.0` prints as `10`; infinities use PG spelling).
 pub(crate) fn format_float(v: f64) -> String {
+    let mut out = String::with_capacity(24);
+    let _ = write_float(v, &mut out);
+    out
+}
+
+/// Same bytes as [`format_float`], written straight into any `fmt::Write`.
+/// The columnar COPY encoder uses this to format into a shared byte buffer
+/// instead of allocating a `String` per float cell.
+pub(crate) fn write_float<W: std::fmt::Write + ?Sized>(v: f64, w: &mut W) -> std::fmt::Result {
     if v.is_infinite() {
         if v > 0.0 {
-            "Infinity".to_string()
+            w.write_str("Infinity")
         } else {
-            "-Infinity".to_string()
+            w.write_str("-Infinity")
         }
     } else if v.is_nan() {
-        "NaN".to_string()
+        w.write_str("NaN")
     } else {
-        format!("{v}")
+        write!(w, "{v}")
     }
 }
 
@@ -306,16 +315,24 @@ pub(crate) fn format_float(v: f64) -> String {
 /// nearest 0.1 — widening to `f64` first would print
 /// `0.10000000149011612` instead).
 pub(crate) fn format_real(v: f32) -> String {
+    let mut out = String::with_capacity(16);
+    let _ = write_real(v, &mut out);
+    out
+}
+
+/// Same bytes as [`format_real`], written straight into any `fmt::Write`
+/// (the columnar COPY encoder's shared byte buffer).
+pub(crate) fn write_real<W: std::fmt::Write + ?Sized>(v: f32, w: &mut W) -> std::fmt::Result {
     if v.is_infinite() {
         if v > 0.0 {
-            "Infinity".to_string()
+            w.write_str("Infinity")
         } else {
-            "-Infinity".to_string()
+            w.write_str("-Infinity")
         }
     } else if v.is_nan() {
-        "NaN".to_string()
+        w.write_str("NaN")
     } else {
-        format!("{v}")
+        write!(w, "{v}")
     }
 }
 
@@ -1631,16 +1648,28 @@ pub(crate) fn format_timestamp_ns(ns: i64) -> String {
 /// precision. Truncation only ever happens by explicit request here —
 /// the caller picks `digits`, the stored `i64` nanoseconds are intact.
 pub(crate) fn format_timestamp_ns_precision(ns: i64, digits: usize) -> String {
+    let mut out = String::with_capacity(32);
+    let _ = write_timestamp_ns_precision(ns, digits, &mut out);
+    out
+}
+
+/// Same bytes as [`format_timestamp_ns_precision`], written straight into
+/// any `fmt::Write` (the columnar COPY encoder's shared byte buffer).
+pub(crate) fn write_timestamp_ns_precision<W: std::fmt::Write + ?Sized>(
+    ns: i64,
+    digits: usize,
+    w: &mut W,
+) -> std::fmt::Result {
     let (year, month, day, hour, minute, second, sub) = split_ns(ns);
-    let base = format!(
+    write!(
+        w,
         "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{:06}",
         sub / 1_000
-    );
-    if digits <= 6 {
-        base
-    } else {
-        format!("{base}{:03}", ns.rem_euclid(1_000))
+    )?;
+    if digits > 6 {
+        write!(w, "{:03}", ns.rem_euclid(1_000))?;
     }
+    Ok(())
 }
 
 /// Format a DATE (UTC-midnight ns) as `YYYY-MM-DD`, PostgreSQL's date
