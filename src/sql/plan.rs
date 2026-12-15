@@ -15179,7 +15179,11 @@ impl<'a> ExprPlanner<'a> {
             }
             "to_char" => {
                 arity((2, 2))?;
-                if !is_timestampish(arg_tys[0]) || !is_textish(arg_tys[1]) {
+                // Temporal inputs incl. interval (tz4/R3); numeric
+                // `to_char` is handled elsewhere.
+                if !(is_timestampish(arg_tys[0]) || arg_tys[0] == SqlType::Interval)
+                    || !is_textish(arg_tys[1])
+                {
                     return type_error("to_char requires (timestamp, text)");
                 }
                 SqlType::Text

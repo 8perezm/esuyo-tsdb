@@ -88,7 +88,8 @@ fn interval_arithmetic_and_scaling() {
             "SELECT interval '1 day' - interval '25 hours'",
             "1 day -25:00:00",
         ),
-        ("SELECT -interval '1 day'", "-1 day"),
+        // PG `postgres` style singularizes only signed value 1, so -1 is plural.
+        ("SELECT -interval '1 day'", "-1 days"),
         ("SELECT interval '1'", "00:00:01"),
         (
             "SELECT interval '1 year 2 mons 3 days 04:05:06'",
@@ -128,7 +129,7 @@ fn justify_functions() {
         ("SELECT justify_days(interval '45 days')", "1 mon 15 days"),
         (
             "SELECT justify_days(interval '-45 days')",
-            "-1 mon -15 days",
+            "-1 mons -15 days",
         ),
         // 30 hours = 1 day + 06:00:00.
         (
@@ -248,12 +249,12 @@ fn interval_ym_dash_literals() {
     let e = Engine::in_memory();
     for (sql, want) in [
         ("SELECT (interval '1-2')::text", "1 year 2 mons"),
-        ("SELECT (interval '-1-2')::text", "-1 year -2 mons"),
+        ("SELECT (interval '-1-2')::text", "-1 years -2 mons"),
         ("SELECT (interval '2-3')::text", "2 years 3 mons"),
         ("SELECT (interval '1-2-3')::text", "1 year 2 mons 3 days"),
         (
             "SELECT (interval '-1-2-3')::text",
-            "-1 year -2 mons -3 days",
+            "-1 years -2 mons -3 days",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -273,12 +274,12 @@ fn interval_literal_spellings() {
         ("SELECT (interval 'PT1H30M')::text", "01:30:00"),
         ("SELECT (interval 'P1W')::text", "7 days"),
         ("SELECT (interval 'P1DT2H')::text", "1 day 02:00:00"),
-        ("SELECT (interval '1 day ago')::text", "-1 day"),
-        ("SELECT (interval '@ 1 day ago')::text", "-1 day"),
+        ("SELECT (interval '1 day ago')::text", "-1 days"),
+        ("SELECT (interval '@ 1 day ago')::text", "-1 days"),
         ("SELECT (interval '@ 1 day')::text", "1 day"),
         (
             "SELECT (interval '@ 1 day 2 hours ago')::text",
-            "-1 day -02:00:00",
+            "-1 days -02:00:00",
         ),
         ("SELECT (interval '1 decade')::text", "10 years"),
         ("SELECT (interval '1 century')::text", "100 years"),
@@ -288,7 +289,7 @@ fn interval_literal_spellings() {
         ("SELECT (interval '0.5 months')::text", "15 days"),
         ("SELECT (interval '2.5 years')::text", "2 years 6 mons"),
         ("SELECT (interval '1.5 weeks')::text", "10 days 12:00:00"),
-        ("SELECT (interval '-1.5 days')::text", "-1 day -12:00:00"),
+        ("SELECT (interval '-1.5 days')::text", "-1 days -12:00:00"),
         ("SELECT (interval '1.5 hours')::text", "01:30:00"),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
@@ -331,7 +332,7 @@ fn justify_interval_pg_order_and_sign_borrowing() {
         ),
         (
             "SELECT (justify_interval(interval '-30 hours'))::text",
-            "-1 day -06:00:00",
+            "-1 days -06:00:00",
         ),
         (
             "SELECT (justify_interval(interval '2 mons -10 days 50 hours'))::text",
@@ -360,7 +361,7 @@ fn timestamp_minus_timestamp_is_interval() {
         ),
         (
             "SELECT (TIMESTAMP '2024-01-15 11:00:00' - TIMESTAMP '2024-01-16 12:00:00')::text",
-            "-1 day -01:00:00",
+            "-1 days -01:00:00",
         ),
         (
             "SELECT (TIMESTAMP '2024-01-15 12:00:00' - TIMESTAMP '2024-01-15 11:00:00')::text",

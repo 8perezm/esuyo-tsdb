@@ -4,9 +4,11 @@
 //! All expected values computed independently from the IANA rules
 //! (America/New_York: EST = UTC-05, EDT = UTC-04; 2024 spring
 //! forward Sun Mar 10 02:00 -> 03:00, fall back Sun Nov 3 02:00 ->
-//! 01:00), with PostgreSQL's DST resolution: ambiguous wall times
-//! take the pre-transition offset (first occurrence), nonexistent
-//! wall times take the pre-transition offset (landing after the gap).
+//! 01:00), with PostgreSQL's DST resolution (review tz4/R1,
+//! oracle-verified): ambiguous wall times take the
+//! post-transition offset (second/standard occurrence),
+//! nonexistent wall times take the pre-transition offset (landing
+//! after the gap).
 
 use esuyo_tsdb::{Engine, QueryResult, SqlType};
 use tempfile::tempdir;
@@ -68,10 +70,12 @@ fn at_time_zone_both_directions() {
              AT TIME ZONE 'Europe/London'",
             "2024-06-01 10:00:00.000000",
         ),
-        // Fixed-offset zone and the Etc/GMT sign-flipped zone agree.
+        // Bare `±HH:MM` zone names are POSIX-signed (inverted,
+        // tz4/R2): wall 12:00 at -05:30 is 17:30 UTC. ISO literals
+        // like `12:00:00+05:30` stay east (different rule).
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE '+05:30'",
-            "2024-01-15 06:30:00.000000+00",
+            "2024-01-15 17:30:00.000000+00",
         ),
         (
             "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'Etc/GMT-5'",
@@ -107,11 +111,11 @@ fn at_time_zone_dst_gap_and_overlap_pg_rules() {
             "SELECT TIMESTAMP '2024-03-10 02:30:00' AT TIME ZONE 'America/New_York'",
             "2024-03-10 07:30:00.000000+00",
         ),
-        // Ambiguous 01:30 on fall-back day: first occurrence, EDT (-04)
-        // => 05:30 UTC, not 06:30 UTC.
+        // Ambiguous 01:30 on fall-back day: PG picks the second
+        // occurrence, EST (-05) => 06:30 UTC (tz4/R1).
         (
             "SELECT TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York'",
-            "2024-11-03 05:30:00.000000+00",
+            "2024-11-03 06:30:00.000000+00",
         ),
         // Gap edges: last valid EST second and first valid EDT second.
         (
@@ -1092,7 +1096,7 @@ fn set_time_zone_interval_form_and_canonical_show() {
         "2024-01-15 17:30:00.000000+05:30"
     );
     ok(&e, "SET TIME ZONE INTERVAL '5 hours'");
-    assert_eq!(one(&e, "SHOW TIME ZONE"), "+05");
+    assert_eq!(one(&e, "SHOW TIME ZONE"), "<+05>-05");
     assert_eq!(
         one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
         "2024-01-15 17:00:00.000000+05"
@@ -1407,13 +1411,14 @@ fn n17_extract_decade_century_millennium_julian() {
         one(&e, "SELECT extract(millennium FROM DATE '2024-06-15')"),
         "3"
     );
-    // 2024-01-15 12:00 UTC is JD 2460325.0 exactly.
+    // PG julian is midnight-based (tz4/R5): DATE 2024-01-15 is
+    // JD 2460325 exactly, noon is 2460325.5.
     let jd = one(
         &e,
         "SELECT extract(julian FROM TIMESTAMP '2024-01-15 12:00:00')",
     );
     let jd: f64 = jd.parse().expect("julian float");
-    assert!((jd - 2_460_325.0).abs() < 1e-6, "julian {jd}");
+    assert!((jd - 2_460_325.5).abs() < 1e-6, "julian {jd}");
     assert_eq!(
         one(&e, "SELECT extract(decade FROM INTERVAL '15 years')"),
         "1"
@@ -1462,7 +1467,9 @@ fn n18_interval_functions() {
             &e,
             "SELECT age(TIMESTAMP '2023-01-10', TIMESTAMP '2024-03-15')"
         ),
-        "-1 year -2 mons -5 days"
+        // postgres style: singular iff the signed value is exactly
+        // 1, so -1 years is plural (tz4/R4).
+        "-1 years -2 mons -5 days"
     );
 }
 
@@ -1748,9 +1755,11 @@ fn t10_t13_interval_parsing_and_ratio() {
         one(&e, "SELECT (INTERVAL '1-2 3 -04:05:06')::text"),
         "1 year 2 mons 3 days -04:05:06"
     );
+    // Negative date fields flip the postgres time sign to `+`
+    // (tz4/R4).
     assert_eq!(
         one(&e, "SELECT (INTERVAL '1-2 -3 04:05:06')::text"),
-        "1 year 2 mons -3 days 04:05:06"
+        "1 year 2 mons -3 days +04:05:06"
     );
     assert_eq!(one(&e, "SELECT (INTERVAL '12:34')::text"), "12:34:00");
     assert_eq!(
@@ -1793,7 +1802,8 @@ fn t3_to_char_session_zone_and_codes() {
             &e,
             "SELECT to_char(TIMESTAMPTZ '2024-01-15 17:00:00+00', 'TZ OF TZH TZM')"
         ),
-        "EST -05:00 -05 00"
+        // OF is ±HH when minutes/seconds are zero (tz4/R3).
+        "EST -05 -05 00"
     );
     assert_eq!(
         one(
@@ -1832,14 +1842,15 @@ fn t3_to_char_session_zone_and_codes() {
             &e,
             "SELECT to_char(TIMESTAMP '2024-01-31 17:00:00', 'DDTH RM')"
         ),
-        "31ST I"
+        // RM is blank-padded to width 4 (tz4/R3).
+        "31ST I   "
     );
     assert_eq!(
         one(
             &e,
             "SELECT to_char(TIMESTAMP '2024-01-15 17:00:00', 'FMDDD rm')"
         ),
-        "15 i"
+        "15 i   "
     );
     ok(&e, "SET TIME ZONE 'UTC'");
 }
@@ -1872,7 +1883,9 @@ fn t4_intervalstyle_and_datestyle() {
             &e,
             "SELECT (INTERVAL '1 year 2 mons 3 days 04:05:06')::text"
         ),
-        "1-2 3 4:05:06"
+        // sql_standard signed-full form when months mix with a
+        // nonzero day/time field (tz4/R4).
+        "+1-2 +3 +4:05:06"
     );
     ok(&e, "SET intervalstyle = 'postgres_verbose'");
     assert_eq!(
@@ -1917,4 +1930,271 @@ fn t9_time_bucket_session_zone() {
         "2024-11-03 00:00:00.000000-04"
     );
     ok(&e, "SET TIME ZONE 'UTC'");
+}
+
+// ---------------------------------------------------------------------------
+// Review tz4/oracle regressions (docs/review-tz4.md, R1-R6).
+// Expected values verified against a live PostgreSQL 18 oracle.
+// ---------------------------------------------------------------------------
+
+/// R1: ambiguous wall times resolve to the second (standard)
+/// occurrence in every DST zone shape, not just New York; gaps keep
+/// the pre-transition offset.
+#[test]
+fn tz4_r1_overlap_second_occurrence_all_zone_shapes() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'UTC'");
+    for (sql, want) in [
+        // Dublin fall back 2024-10-27 01:30: IST(+01) then GMT(0);
+        // PG picks GMT => 01:30Z.
+        (
+            "SELECT TIMESTAMP '2024-10-27 01:30:00' AT TIME ZONE 'Europe/Dublin'",
+            "2024-10-27 01:30:00.000000+00",
+        ),
+        // Dublin spring gap 2024-03-31 01:30: read as GMT => 01:30Z.
+        (
+            "SELECT TIMESTAMP '2024-03-31 01:30:00' AT TIME ZONE 'Europe/Dublin'",
+            "2024-03-31 01:30:00.000000+00",
+        ),
+        // Lord Howe half-hour overlap 2024-04-07 01:45: +11:00 then
+        // +10:30; PG picks +10:30 => 2024-04-06 15:15Z.
+        (
+            "SELECT TIMESTAMP '2024-04-07 01:45:00' AT TIME ZONE 'Australia/Lord_Howe'",
+            "2024-04-06 15:15:00.000000+00",
+        ),
+        // London overlap 2024-10-27 01:30 => GMT instant 01:30Z.
+        (
+            "SELECT TIMESTAMP '2024-10-27 01:30:00' AT TIME ZONE 'Europe/London'",
+            "2024-10-27 01:30:00.000000+00",
+        ),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+    }
+    // tstz + 1 day landing in the overlap also picks the second
+    // occurrence (EDT wall Nov 2 01:30 + 1 day -> EST Nov 3 01:30).
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT TIMESTAMPTZ '2024-11-02 01:30:00-04' + INTERVAL '1 day'"
+        ),
+        "2024-11-03 01:30:00.000000-05"
+    );
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// R2: POSIX-signed zone names invert vs UTC; ISO literals stay
+/// east; `±HHMM` zone names and `Z` are rejected.
+#[test]
+fn tz4_r2_posix_zone_signs_and_literal_distinction() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'UTC'");
+    // AT TIME ZONE 'UTC+3' means offset -03 in PG.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'UTC+3'"
+        ),
+        "2024-01-15 15:00:00.000000+00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'UTC-3'"
+        ),
+        "2024-01-15 09:00:00.000000+00"
+    );
+    // ISO literal keeps the written east offset.
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-01-01 00:00:00+05:30'"),
+        "2023-12-31 18:30:00.000000+00"
+    );
+    // SET/SHOW round-trips.
+    ok(&e, "SET TIME ZONE 'utc+3'");
+    assert_eq!(one(&e, "SHOW TIME ZONE"), "UTC+3");
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
+        "2024-01-15 09:00:00.000000-03"
+    );
+    ok(&e, "SET TIME ZONE '+05:30'");
+    assert_eq!(one(&e, "SHOW TIME ZONE"), "+05:30");
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2024-01-15 12:00:00+00'"),
+        "2024-01-15 06:30:00.000000-05:30"
+    );
+    ok(&e, "SET TIME ZONE '+05'");
+    assert_eq!(one(&e, "SHOW TIME ZONE"), "<+05>-05");
+    // Rejected forms leave the previous zone in place.
+    assert!(e.execute("SET TIME ZONE '-0500'").is_err());
+    assert!(e.execute("SET TIME ZONE 'Z'").is_err());
+    assert_eq!(one(&e, "SHOW TIME ZONE"), "<+05>-05");
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// R3: temporal to_char patterns PostgreSQL supports that ES used
+/// to miss or mis-handle, plus PG's literal treatment of unknown
+/// format words and its interval fake-tm restrictions.
+#[test]
+fn tz4_r3_to_char_temporal_patterns() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'UTC'");
+    let ts = "TIMESTAMP '2024-06-15 13:30:45.123456'";
+    for (fmt, want) in [
+        ("Y,YYY", "2,024"),
+        ("YYY YY Y", "024 24 4"),
+        ("J", "2460477"),
+        ("ID IW I", "6 24 4"),
+        ("SSSS SSSSS", "48645 48645"),
+        ("MS US", "123 123456"),
+        ("A.M.", "P.M."),
+        ("RM rm", "VI   vi  "),
+        ("Epoch ZX Lorem", "Epoch ZX Lorem"),
+        ("mOnTh", "mOnTh"),
+        ("DDTh", "15Th"),
+        ("SYYYY", "S2024"),
+    ] {
+        assert_eq!(
+            one(&e, &format!("SELECT to_char({ts}, '{fmt}')")),
+            want,
+            "format {fmt}"
+        );
+    }
+    // Plain timestamp: TZ empty, OF +00. Timestamptz in session
+    // zone: abbrev + offset.
+    assert_eq!(one(&e, &format!("SELECT to_char({ts}, 'TZ|OF')")), "|+00");
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(TIMESTAMPTZ '2024-06-15 13:30:45+00', 'TZ OF TZH TZM')"
+        ),
+        "EDT -04 -04 00"
+    );
+    // DATE takes TZ/OF from the session zone at local midnight.
+    assert_eq!(
+        one(&e, "SELECT to_char(DATE '2024-06-15', 'TZ OF')"),
+        "EDT -04"
+    );
+    ok(&e, "RESET TIME ZONE");
+    // Interval fake-tm formatting + PG-invalid tokens (22007).
+    assert_eq!(
+        one(
+            &e,
+            "SELECT to_char(INTERVAL '1 year 2 mons 3 days 04:05:06.789', 'YYYY-MM-DD HH24:MI:SS.MS')"
+        ),
+        "0001-02-03 04:05:06.789"
+    );
+    assert!(e
+        .execute("SELECT to_char(INTERVAL '1 day', 'MONTH')")
+        .is_err());
+    assert!(e.execute("SELECT to_char(INTERVAL '1 day', 'TZ')").is_err());
+}
+
+/// R4: intervalstyle renderings across all four styles, checked
+/// against the PG oracle matrices.
+#[test]
+fn tz4_r4_intervalstyle_matrices() {
+    let e = Engine::in_memory();
+    ok(&e, "SET intervalstyle = 'sql_standard'");
+    assert_eq!(
+        one(&e, "SELECT (INTERVAL '1 day -2 hours')::text"),
+        "+0-0 +1 -2:00:00"
+    );
+    assert_eq!(
+        one(&e, "SELECT (INTERVAL '-1 day 2 hours')::text"),
+        "-1 2:00:00"
+    );
+    ok(&e, "SET intervalstyle = 'iso_8601'");
+    assert_eq!(
+        one(&e, "SELECT (INTERVAL '-1 day -12 hours')::text"),
+        "P-1DT-12H"
+    );
+    assert_eq!(one(&e, "SELECT (INTERVAL '0')::text"), "PT0S");
+    ok(&e, "SET intervalstyle = 'postgres_verbose'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (INTERVAL '-14 mons -3 days -4 hours -5 mins -6 secs')::text"
+        ),
+        "@ 1 year 2 mons 3 days 4 hours 5 mins 6 secs ago"
+    );
+    assert_eq!(one(&e, "SELECT (INTERVAL '0')::text"), "@ 0");
+    ok(&e, "SET intervalstyle = 'postgres'");
+    assert_eq!(one(&e, "SELECT (INTERVAL '-1 days')::text"), "-1 days");
+    assert_eq!(
+        one(&e, "SELECT (INTERVAL '-1 days 100 hours')::text"),
+        "-1 days +100:00:00"
+    );
+    assert_eq!(one(&e, "SHOW intervalstyle"), "postgres");
+}
+
+/// R5: PG julian is midnight-based; timestamptz extract reads the
+/// session-zone wall clock (epoch stays the instant).
+#[test]
+fn tz4_r5_julian_and_tstz_wall_extract() {
+    let e = Engine::in_memory();
+    ok(&e, "SET TIME ZONE 'UTC'");
+    let jd: f64 = one(&e, "SELECT extract(julian FROM DATE '2024-01-15')")
+        .parse()
+        .unwrap();
+    assert!((jd - 2_460_325.0).abs() < 1e-6, "date julian {jd}");
+    let jd: f64 = one(
+        &e,
+        "SELECT extract(julian FROM TIMESTAMP '2024-01-15 12:00:00')",
+    )
+    .parse()
+    .unwrap();
+    assert!((jd - 2_460_325.5).abs() < 1e-6, "noon julian {jd}");
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    // 12:00Z is 07:00 EST wall => julian uses 07:00, epoch the instant.
+    let jd: f64 = one(
+        &e,
+        "SELECT extract(julian FROM TIMESTAMPTZ '2024-01-15 12:00:00+00')",
+    )
+    .parse()
+    .unwrap();
+    assert!(
+        (jd - (2_460_325.0 + 7.0 / 24.0)).abs() < 1e-6,
+        "tstz julian {jd}"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(hour FROM TIMESTAMPTZ '2024-01-15 12:00:00+00')"
+        ),
+        "7"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(epoch FROM TIMESTAMPTZ '2024-01-15 12:00:00+00')"
+        ),
+        "1705320000"
+    );
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// R6: per-row AT TIME ZONE over a column (the hot path) must give
+/// the same answers as the literal form for every row.
+#[test]
+fn tz4_r6_per_row_at_time_zone_column() {
+    let e = Engine::in_memory();
+    ok(&e, "CREATE TABLE walls (ts TIMESTAMP, v LONG)");
+    ok(
+        &e,
+        "INSERT INTO walls VALUES \
+         ('2024-01-15 12:00:00', 1), ('2024-07-15 12:00:00', 2), \
+         ('2024-11-03 01:30:00', 3)",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts AT TIME ZONE 'America/New_York' FROM walls ORDER BY v"
+        ),
+        vec![
+            row(&[Some("2024-01-15 17:00:00.000000+00")]),
+            row(&[Some("2024-07-15 16:00:00.000000+00")]),
+            row(&[Some("2024-11-03 06:30:00.000000+00")]),
+        ]
+    );
 }

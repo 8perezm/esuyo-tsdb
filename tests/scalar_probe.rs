@@ -319,7 +319,11 @@ fn bad_units_and_format_codes_are_refused() {
     assert!(err(&e, &format!("SELECT time_bucket('5 fortnights', {ts})")).contains("unit"));
     assert!(err(&e, &format!("SELECT date_bin('', {ts}, {ts})")).contains("interval"));
     // `Q` (quarter) is a valid to_char code since time zones round 3.
-    assert!(err(&e, &format!("SELECT to_char({ts}, 'YYYY-ZZZZ')")).contains("format code"));
+    // Unknown to_char words render literally, as in PG (tz4/R3).
+    assert_eq!(
+        one(&e, &format!("SELECT to_char({ts}, 'YYYY-ZZZZ')")),
+        "2026-ZZZZ"
+    );
     assert!(err(&e, "SELECT to_date('2026-12-11', 'YYYY-MM-Q')").contains("format code"));
     let bad_fmt = err(&e, "SELECT to_timestamp('2026-12-11', 'YYYY-QY-MM-DD')");
     assert!(

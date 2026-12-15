@@ -344,21 +344,41 @@ that, the engine understands PostgreSQL time zones and the
   the host OS tz database, and an unknown zone is refused with
   `time zone "X" not recognized` (SQLSTATE `22023`). Zone names are
   accepted case-insensitively (`america/new_york`), plus `UTC`/`GMT`,
-  POSIX names such as `EST5EDT`, `Etc/GMT+5`, and fixed offsets such as
-  `+05:30`, `-0500` or `+05`. Names with surrounding whitespace are
-  refused (`22023`), as in PostgreSQL. IANA zone names are tried
-  before the classic abbreviations, again as in PostgreSQL: `CET`
-  (also a zone name) follows DST rules, while pure abbreviations
-  with no zone file (`EDT` is `-04`, even in July) are fixed offsets;
-  `Factory` is the fixed-zero zone. One deliberate deviation:
+  POSIX names such as `EST5EDT`, `Etc/GMT+5`, `UTC+3`, and bare
+  offsets such as `+05:30` or `+05`. POSIX zone strings are signed
+  the PostgreSQL way — the written offset is inverted versus UTC
+  (`UTC+3` displays as `UTC+3` with abbreviation `UTC` but its
+  offset is −03; bare `+05:30` keeps its spelling, has an empty
+  abbreviation, and its offset is −05:30), while bare hours (`+05`,
+  `3`) display as `<+05>-05` with the offset as written. Four-digit
+  `±HHMM` zone names (`-0500`, `+0530`) are refused (`22023`), as
+  are `Z`, `Zulu` and `Universal` used as zone *names* — this is
+  only the zone-name rule: ISO offsets inside timestamp literals
+  (`'2024-01-01 00:00:00+05:30'`) stay east of UTC as written, and
+  a spaced `+05:30` literal token is likewise east. Names with
+  surrounding whitespace are refused (`22023`), as in PostgreSQL.
+  Minutes/seconds in zone offsets must be below 60, and a nonzero
+  seconds field is refused (leap seconds), as in PostgreSQL.
+  IANA zone names are tried before the classic abbreviations,
+  again as in PostgreSQL: `CET` (also a zone name) follows DST
+  rules, while pure abbreviations with no zone file (`EDT` is
+  `-04`, even in July) are fixed offsets; `Factory` is a
+  fixed-zero zone whose abbreviation is `-00`. One deliberate
+  set of deviations: legacy link names PostgreSQL rejects (`CET`
+  as a fixed offset spelling, `EST`/`Europe/Kiev`) remain accepted
+  with their IANA rules. Another deviation:
   `localtime` is **not** mapped to the host zone (there is no host
   tzdata by design) and is refused with `22023` like any unknown name.
 - **`AT TIME ZONE` / `timezone(zone, ts)` both directions.** A wall
   `TIMESTAMP` yields a `TIMESTAMPTZ` instant; a `TIMESTAMPTZ` yields the
   wall reading in that zone. DST edges follow PostgreSQL: a nonexistent
   wall time (spring-forward gap) is read with the pre-transition offset,
-  and an ambiguous wall time (fall-back overlap) resolves to its first
-  occurrence (the pre-transition offset). Conversions are verified
+  and an ambiguous wall time (fall-back overlap) resolves to its second
+  occurrence (the post-transition/standard-time offset). The same rules
+  apply wherever a wall time is read in a zone: `AT TIME ZONE`,
+  `timezone(zone, ts)`, zone names in `timestamptz` literals,
+  `timestamptz ± interval` day steps, `date_trunc`/`time_bucket`, and
+  `generate_series` day steps. Conversions are verified
   against Python `zoneinfo` for every zone and transition through 2100
   (`tests/tz_transitions.txt`, `scripts/gen_tz_vectors.py`). The rules
   also continue past the compiled table's last year (2099): instants
@@ -371,7 +391,7 @@ that, the engine understands PostgreSQL time zones and the
 SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York';
 -- 2024-01-15 17:00:00.000000+00   (rendered in the UTC session zone)
 SELECT TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York';
--- 2024-11-03 05:30:00.000000+00   (ambiguous: EDT, first occurrence)
+-- 2024-11-03 06:30:00.000000+00   (ambiguous: EST, second occurrence)
 SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
 -- 2024-01-15 12:00:00.000000      (plain wall timestamp)
 ```
@@ -384,7 +404,8 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   savepoint) restores the value from `BEGIN`/the savepoint, while a
   successful `COMMIT` keeps it. The interval form
   `SET TIME ZONE INTERVAL '5 hours'` is also accepted (whole seconds
-  only, no months, within ±16 h) and shows as `+05`. The session zone controls how
+  only, no months, within ±16 h) and shows as `<+05>-05`, as in
+  PostgreSQL. The session zone controls how
   `TIMESTAMPTZ` values render, how offset-less `TIMESTAMPTZ` input is
   read, `extract(...)`/`date_part(...)` on `TIMESTAMPTZ`/`TIME`, and the
   two-argument `date_trunc` on a `TIMESTAMPTZ`. Invalid zones are
@@ -441,7 +462,11 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   `make_interval(...)` accepts both named (`years => 1`) and positional
   arguments, and `age(a, b)` computes the symbolic difference, as in
   PostgreSQL. `extract` also accepts `decade`/`century`/`millennium`
-  (with PostgreSQL's truncating interval rules) and `julian`.
+  (with PostgreSQL's truncating interval rules) and `julian`
+  (PostgreSQL's midnight-based value: `DATE '2024-01-15'` is
+  `2460325`, noon that day is `2460325.5`; for `TIMESTAMPTZ` the
+  field reads the session-zone wall clock, while `epoch` stays the
+  true instant).
   Interval typmods mask fields PostgreSQL-style:
   `INTERVAL '1 day 2:03:04' HOUR TO MINUTE` → `1 day 02:03:00`
   (fields above the leading one are kept; smaller fields are cut).
@@ -484,6 +509,34 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   `pg_timezone_names`/`pg_timezone_abbrevs` catalogs are not supported
   (there is no per-database/role settings store); set the zone per
   session or at connect.
+
+- **Round-4 temporal details.** Temporal `to_char` implements the
+  full PostgreSQL pattern set for `timestamp`/`timestamptz`/`date`/
+  `time`/`interval`: `Y,YYY`, `Y3`–`Y5` (year token plus literal
+  digits), `I`/`IY`/`IYYY`/`ID`/`IW`, `J`, sub-second fields
+  (`MS`/`MILLISECONDS`/`US`), `SSSS`/`SSSSS` (seconds past midnight), `OF`
+  (`-04`, `+05:30`), `TZ`/`TZH`/`TZM`, `RM`/`rm` blank-padded roman
+  months, `A.M.`/`P.M.`, `S` (always literal, as in PostgreSQL),
+  `FX`, and `TH`/`th` ordinal suffixes. PostgreSQL's token-case
+  rules apply: a multi-letter token matches only in all-upper,
+  all-lower or Title pattern text, `AM`/`PM`/`RM`/`BC`/`CC` and the
+  zone tokens accept only upper/lower, unknown format words are
+  copied literally, and an unterminated quote copies the rest of
+  the pattern. Plain timestamps render `TZ` empty and `OF` as
+  `+00`; `DATE` takes `TZ`/`OF` from the session zone at midnight;
+  `interval`/`time` use PostgreSQL's signed fake-date fields and
+  refuse `MONTH`/`MON`/`DAY`/`DY`/`D`/`ID`/`TZ`/`OF`/`TZH`/`TZM`/
+  `BC` with `22007`. Numeric `to_char(double, pattern)` is separate
+  and unchanged. All four `intervalstyle` renderings match
+  PostgreSQL, including `sql_standard`'s compact (`-3 4:05:06`,
+  same-sign fields, time printed unsigned) versus signed-full
+  (`+0-0 +1 -2:00:00`, mixed signs) forms, `iso_8601`'s
+  per-field signs (`P-1DT-12H`), `postgres_verbose`'s `ago`
+  negation, and `postgres`'s signed-value singulars (`-1 days`).
+  `datestyle` remains validated/canonicalised only: date and
+  timestamp output always uses ISO form, regardless of the setting
+  (a known, documented deviation — there is no single formatting
+  funnel to route it through yet).
 
 See [Limits](#limits-and-differences-from-postgresql) for the remaining
 small deviations (for example `timezone(zone, time)` returning the

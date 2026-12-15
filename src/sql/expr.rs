@@ -2984,7 +2984,9 @@ pub fn apply_function_scalar(
             if zone_arg.is_null() || ts.is_null() {
                 return Ok(Value::Null);
             }
-            let zone_name = scalar_to_text_string(zone_arg, dict).unwrap_or_default();
+            // Borrowed text view + cached parse (tz4/R6): this arm
+            // runs per row; `parse_zone` itself caches by name.
+            let zone_name = scalar_text_cow(zone_arg, dict).unwrap_or_default();
             let zone = tz::parse_zone(&zone_name)?;
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             Ok(match ty {
@@ -3042,8 +3044,24 @@ pub fn apply_function_scalar(
                     });
             }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
-            if let Some(f) = extract_float_field(&field_text, ns) {
+            // TIMESTAMPTZ fields (except `epoch`) read the session-zone
+            // wall clock, as in PostgreSQL (tz4/R5).
+            let is_tstz = matches!(arg_tys.get(1).copied(), Some(SqlType::TimestampTz));
+            let float_ns = if is_tstz && !field_text.trim().eq_ignore_ascii_case("epoch") {
+                tz::current_zone().utc_to_wall(ns)
+            } else {
+                ns
+            };
+            if let Some(f) = extract_float_field(&field_text, float_ns) {
                 Ok(float_value(f))
+            } else if is_tstz {
+                // Covers timezone* and the calendar int fields in
+                // the session zone (also via const folding).
+                Ok(Value::Long(tz::extract_from_instant(
+                    &field_text,
+                    ns,
+                    tz::current_zone(),
+                )?))
             } else if matches!(
                 field_text.trim().to_ascii_lowercase().as_str(),
                 "timezone"
@@ -3052,9 +3070,6 @@ pub fn apply_function_scalar(
                     | "timezone_minute"
                     | "timezone_minutes"
             ) {
-                // `extract(timezone_hour FROM tstz)` reaching the
-                // scalar path (date_part-style calls and const
-                // folding): answer in the session zone.
                 Ok(Value::Long(tz::extract_from_instant(
                     &field_text,
                     ns,
@@ -3087,17 +3102,24 @@ pub fn apply_function_scalar(
                 });
             }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
-            if let Some(f) = extract_float_field(&field_text, ns) {
+            let is_tstz = matches!(arg_tys.get(1).copied(), Some(SqlType::TimestampTz));
+            let float_ns = if is_tstz && !field_text.trim().eq_ignore_ascii_case("epoch") {
+                tz::current_zone().utc_to_wall(ns)
+            } else {
+                ns
+            };
+            if let Some(f) = extract_float_field(&field_text, float_ns) {
                 Ok(float_value(f))
             } else {
-                let part = if matches!(
-                    field_text.trim().to_ascii_lowercase().as_str(),
-                    "timezone"
-                        | "timezone_hour"
-                        | "timezone_hours"
-                        | "timezone_minute"
-                        | "timezone_minutes"
-                ) {
+                let part = if is_tstz
+                    || matches!(
+                        field_text.trim().to_ascii_lowercase().as_str(),
+                        "timezone"
+                            | "timezone_hour"
+                            | "timezone_hours"
+                            | "timezone_minute"
+                            | "timezone_minutes"
+                    ) {
                     tz::extract_from_instant(&field_text, ns, tz::current_zone())?
                 } else {
                     extract_int_field(&field_text, ns)?
@@ -6881,6 +6903,9 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                 if extract_float_field(field, 0).is_some()
                     && !field.trim().eq_ignore_ascii_case("timezone")
                 {
+                    // `epoch` is the true instant; julian/second/ms/us
+                    // read the session-zone wall clock (tz4/R5).
+                    let use_wall = !field.trim().eq_ignore_ascii_case("epoch");
                     let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
                     for i in 0..chunk.len {
                         let s = arg.get_scalar(i, chunk.dict);
@@ -6888,10 +6913,8 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                             out.push(None);
                         } else {
                             let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                            // epoch/second/ms/us of the instant (second
-                            // fields agree with the wall clock except
-                            // for sub-minute historical offsets).
-                            out.push(extract_float_field(field, ns));
+                            let eff = if use_wall { zone.utc_to_wall(ns) } else { ns };
+                            out.push(extract_float_field(field, eff));
                         }
                     }
                     return Ok(Vector::FloatVec(out));
@@ -7594,7 +7617,12 @@ pub fn eval_group_expr(
                 if extract_float_field(field, 0).is_some()
                     && !field.trim().eq_ignore_ascii_case("timezone")
                 {
-                    return Ok(match extract_float_field(field, ns) {
+                    let eff = if field.trim().eq_ignore_ascii_case("epoch") {
+                        ns
+                    } else {
+                        tz::current_zone().utc_to_wall(ns)
+                    };
+                    return Ok(match extract_float_field(field, eff) {
                         Some(f) => float_value(f),
                         None => Value::Null,
                     });

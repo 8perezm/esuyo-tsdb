@@ -2100,10 +2100,76 @@ pub(crate) fn text_has_zone_offset(text: &str) -> bool {
         .any(|(i, b)| (b == b'+' || b == b'-') && i > 0)
 }
 
+/// Parse a spaced numeric offset token from a timestamptz literal
+/// (`+05:30`, `-0500`, `+05`) as written (ISO-east, tz4/R2 literal
+/// rule) into nanoseconds. `None` when not that shape.
+fn parse_iso_offset_token_ns(tok: &str) -> Option<i64> {
+    let (sign, body) = match tok.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, tok.strip_prefix('+')?),
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let (h, m, sec): (i64, i64, i64) = if body.contains(':') {
+        let mut it = body.split(':');
+        let h: i64 = it.next()?.parse().ok()?;
+        let m: i64 = it.next()?.parse().ok()?;
+        let sec: i64 = match it.next() {
+            Some(x) => x.parse().ok()?,
+            None => 0,
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        (h, m, sec)
+    } else if body.len() == 4 && body.bytes().all(|b| b.is_ascii_digit()) {
+        (body[..2].parse().ok()?, body[2..].parse().ok()?, 0)
+    } else if body.len() <= 2 && body.bytes().all(|b| b.is_ascii_digit()) {
+        (body.parse().ok()?, 0, 0)
+    } else {
+        return None;
+    };
+    if !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        return None;
+    }
+    Some(sign * (h * 3600 + m * 60 + sec) * NS_PER_SECOND)
+}
+
 /// Parse a TIMESTAMPTZ literal: with an explicit offset/`Z` the
 /// instant is direct; without one the wall time is read in `zone`
-/// (PostgreSQL session-zone rule), with fold=0 DST resolution.
+/// (PostgreSQL session-zone rule), with PostgreSQL DST resolution
+/// (second occurrence in an overlap, tz4/R1).
+///
+/// A *spaced* trailing token is a zone designator (tz4/R2):
+/// numeric tokens stay ISO-east as written (`00:00:00 +05:30`),
+/// while named tokens are zone names with POSIX signs
+/// (`00:00:00 UTC+3` is UTC−03, `00:00:00 America/New_York` reads
+/// the wall time in that zone). Attached numeric offsets keep the
+/// existing east reading via [`parse_timestamp_ns`].
 pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Result<i64> {
+    let trimmed = text.trim();
+    if let Some(sp) = trimmed.rfind(|c: char| c.is_whitespace()) {
+        let (head, tok) = (&trimmed[..sp], trimmed[sp..].trim_start());
+        if !head.is_empty() && !tok.is_empty() {
+            if let Some(off_ns) = parse_iso_offset_token_ns(tok) {
+                if let Ok(wall) = parse_timestamp_ns(head) {
+                    return Ok(wall.saturating_sub(off_ns));
+                }
+            } else if tok == "Z" || tok == "z" {
+                if let Ok(wall) = parse_timestamp_ns(head) {
+                    return Ok(wall);
+                }
+            } else if (tok.as_bytes()[0].is_ascii_alphabetic() || tok.starts_with('<'))
+                && !text_has_zone_offset(head)
+            {
+                if let Ok(wall) = parse_timestamp_ns(head) {
+                    let z = crate::sql::tz::parse_zone(tok)?;
+                    return Ok(z.wall_to_utc(wall));
+                }
+            }
+        }
+    }
     if text_has_zone_offset(text) {
         return parse_timestamp_ns(text);
     }
@@ -2228,20 +2294,34 @@ pub(crate) enum ExtractPart {
     Milliseconds,
     /// The seconds field times 1 000 000, as PostgreSQL.
     Microseconds,
-    /// `year / 10` (truncating), as PostgreSQL.
+    /// `floor(astronomical_year / 10)`, as PostgreSQL.
     Decade,
-    /// `(year-1)/100+1` for positive years, as PostgreSQL.
+    /// Calendar century of the astronomical year, as PostgreSQL:
+    /// `(y-1)/100+1` for `y > 0`, `floor((y-1)/100)` otherwise.
     Century,
-    /// `(year-1)/1000+1` for positive years, as PostgreSQL.
+    /// Calendar millennium, analogous to [`ExtractPart::Century`].
     Millennium,
 }
 
+/// PostgreSQL display year for an astronomical year: years ≤ 0 are
+/// BC, so astronomical −43 displays as −44 (44 BC), 0 as −1 (1 BC).
 #[inline]
-fn century_of(year: i64) -> i64 {
+pub(crate) fn display_year_of(astro_year: i64) -> i64 {
+    if astro_year <= 0 {
+        astro_year - 1
+    } else {
+        astro_year
+    }
+}
+
+#[inline]
+pub(crate) fn century_of(year: i64) -> i64 {
+    // `year` is the astronomical year (0 = 1 BC). Oracle-verified
+    // (tz4/R5): 1 BC → −1, 100 BC → −1, 101 BC → −2.
     if year > 0 {
         (year - 1) / 100 + 1
     } else {
-        year / 100
+        (year - 1).div_euclid(100)
     }
 }
 
@@ -2250,8 +2330,19 @@ fn millennium_of(year: i64) -> i64 {
     if year > 0 {
         (year - 1) / 1000 + 1
     } else {
-        year / 1000
+        (year - 1).div_euclid(1000)
     }
+}
+
+/// PostgreSQL `extract(julian …)`: days since the Julian epoch
+/// with the day starting at midnight (tz4/R5) — for unix day `d`
+/// and within-day fraction `f`, `d + 2440588 + f`. Applied to the
+/// wall-clock reading for timestamptz (session zone), to the naive
+/// reading for timestamp/date.
+pub(crate) fn pg_julian(ns: i64) -> f64 {
+    ns.div_euclid(NS_PER_DAY) as f64
+        + 2_440_588.0
+        + ns.rem_euclid(NS_PER_DAY) as f64 / NS_PER_DAY as f64
 }
 
 impl ExtractPart {
@@ -2312,7 +2403,8 @@ impl ExtractPart {
     #[inline]
     pub(crate) fn apply(self, ns: i64) -> i64 {
         match self {
-            ExtractPart::Year => split_ns(ns).0,
+            // PG `year` is the *display* year (44 BC → −44).
+            ExtractPart::Year => display_year_of(split_ns(ns).0),
             ExtractPart::Month => i64::from(split_ns(ns).1),
             ExtractPart::Day => i64::from(split_ns(ns).2),
             ExtractPart::Hour | ExtractPart::Minute | ExtractPart::Second => {
@@ -2339,7 +2431,7 @@ impl ExtractPart {
                 let thursday = days + 3 - dow_mon;
                 let iso_year = civil_from_days(thursday).0;
                 if self == ExtractPart::IsoYear {
-                    iso_year
+                    display_year_of(iso_year)
                 } else {
                     // ISO week from day-of-year and ISO weekday:
                     // (doy - isodow + 10) / 7.  Dec 28 is always in the
@@ -2364,7 +2456,9 @@ impl ExtractPart {
             ExtractPart::Quarter => (i64::from(split_ns(ns).1) - 1) / 3 + 1,
             ExtractPart::Milliseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000_000,
             ExtractPart::Microseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000,
-            ExtractPart::Decade => split_ns(ns).0 / 10,
+            // floor division on the astronomical year (tz4/R5):
+            // 1 BC (astro 0) → 0, 9 BC (astro −8) → −1, 44 BC → −5.
+            ExtractPart::Decade => split_ns(ns).0.div_euclid(10),
             ExtractPart::Century => century_of(split_ns(ns).0),
             ExtractPart::Millennium => millennium_of(split_ns(ns).0),
         }
