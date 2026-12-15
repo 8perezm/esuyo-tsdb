@@ -5628,6 +5628,8 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Internal: key-ordinal rows backing LATERAL unnest(indkey/conkey)
     // reflection queries (appended last so all other oids stay stable).
     "_key_columns",
+    // Storage-tier placement (appended last; oid-stable).
+    "pg_tier_partitions",
 ];
 
 /// Whether `name` is a virtual catalog/view relation (legacy list or
@@ -6334,6 +6336,12 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("partition_count", long),
             ("schema_version", long),
         ]),
+        "pg_tier_partitions" => s(&[
+            ("partition", text),
+            ("tier", text),
+            ("bytes", long),
+            ("rows", long),
+        ]),
         _ => None,
     }
 }
@@ -6674,6 +6682,21 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         "pg_stat_user_tables".into(),
         compat_view_schema("pg_stat_user_tables").expect("schema"),
         table_rows,
+    ));
+
+    // --- pg_tier_partitions: storage-tier placement (one row per date) ---
+    let tier_rows: Vec<Vec<Value>> = engine
+        .tier_rows()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(partition, tier, bytes, rows)| {
+            vec![txt(&partition), txt(&tier), lng(bytes), lng(rows)]
+        })
+        .collect();
+    defs.push((
+        "pg_tier_partitions".into(),
+        compat_view_schema("pg_tier_partitions").expect("schema"),
+        tier_rows,
     ));
 
     // --- pg_stat_database: engine metrics ---

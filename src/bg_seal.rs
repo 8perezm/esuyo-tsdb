@@ -721,7 +721,7 @@ pub fn wait_partitions(root: &Path, targets: &[(String, Date)], timeout: Duratio
         targets
             .iter()
             .filter_map(|(table, date)| {
-                let part = root.join(date.to_string()).join(table);
+                let part = crate::tiering::date_root_on_disk(root, *date).join(table);
                 state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
             })
             .collect()
@@ -756,7 +756,7 @@ pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
             targets
                 .iter()
                 .filter_map(|(table, date)| {
-                    let part = root.join(date.to_string()).join(table);
+                    let part = crate::tiering::date_root_on_disk(root, *date).join(table);
                     state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
                 })
                 .filter(|sig| !signal_done(sig))
@@ -857,7 +857,7 @@ pub fn wait_pending_vacuum_cancellable(
             targets
                 .iter()
                 .filter_map(|(table, date)| {
-                    let part = root.join(date.to_string()).join(table);
+                    let part = crate::tiering::date_root_on_disk(root, *date).join(table);
                     let slot = state.slots.get(&(part, *date))?;
                     (slot.vacuum > 0).then(|| Arc::clone(&slot.done))
                 })

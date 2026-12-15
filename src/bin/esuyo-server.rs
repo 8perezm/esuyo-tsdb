@@ -10,6 +10,8 @@
 //!                [--statement-timeout-ms N] [--max-message-bytes N]
 //!                [--log-queries]
 //!                [--copy-dir <dir>] [--copy-file-max-bytes <n>]
+//!                [--tier <name>=<path>]... [--tier-move-rate-bytes-per-sec <n>]
+//!                [--tier-policy-scan-secs <n>]
 //!
 //! The password comes from `--password-file` (trailing newline stripped)
 //! or the `ESUYO_PASSWORD` environment variable. `--data-dir :memory:`
@@ -66,6 +68,9 @@ Options:
   --raft-heartbeat-ms <n>  Raft heartbeat interval (default 150)
   --raft-read-mode <readindex|lease|none>  Leader read mode (default readindex)
   --raft-write-timeout-ms <n>  Write confirmation timeout; 0 = derived from election timeouts
+  --tier <name>=<path>     Extra storage tier root (repeatable; hot tier is --data-dir), e.g. --tier warm=/data2/esuyo --tier cold=/data3/esuyo. Persisted in <data-dir>/.tiers: a restart with a recorded tier root missing refuses to boot rather than hide its partitions
+  --tier-move-rate-bytes-per-sec <n>  Tier-move copy rate cap in bytes/sec (0 = unlimited, default)
+  --tier-policy-scan-secs <n>  Background tier-policy scan interval in seconds (default 30)
   --metrics-listen <addr|off>  HTTP /health+/ready+/metrics listen address (default off); loopback only unless --metrics-allow-non-loopback
   --metrics-allow-non-loopback  Allow --metrics-listen on a non-loopback address (explicit opt-in)
   -h, --help               Show this help
@@ -136,6 +141,26 @@ struct Args {
     raft_write_timeout_ms: Option<u64>,
     metrics_listen: Option<SocketAddr>,
     metrics_allow_non_loopback: bool,
+    tiers: Vec<String>,
+    tier_move_rate_bytes_per_sec: Option<u64>,
+    tier_policy_scan_secs: Option<u64>,
+}
+
+/// Parse `--tier <name>=<path>`.
+fn parse_tier_arg(v: &str) -> Result<(String, PathBuf), String> {
+    let (name, path) = v
+        .split_once('=')
+        .ok_or_else(|| format!("--tier expects <name>=<path>, got {v}"))?;
+    let name = name.trim().to_ascii_lowercase();
+    if !esuyo_tsdb::tiering::valid_tier_name(&name) || name == esuyo_tsdb::tiering::HOT_TIER {
+        return Err(format!(
+            "--tier name {name:?} is invalid (hot is reserved for --data-dir; use [a-z0-9_-])"
+        ));
+    }
+    if path.trim().is_empty() {
+        return Err(format!("--tier expects a non-empty path, got {v}"));
+    }
+    Ok((name, PathBuf::from(path.trim())))
 }
 
 /// Parse `--raft-peer <id>=<pg>@<raft>` (or `<id>=<raft>`): returns
@@ -255,6 +280,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         raft_write_timeout_ms: None,
         metrics_listen: None,
         metrics_allow_non_loopback: false,
+        tiers: Vec::new(),
+        tier_move_rate_bytes_per_sec: None,
+        tier_policy_scan_secs: None,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -270,6 +298,20 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "-h" | "--help" => args.help = true,
             "--log-queries" => args.log_queries = true,
             "--metrics-allow-non-loopback" => args.metrics_allow_non_loopback = true,
+            "--tier" => args.tiers.push(take_value(&mut i)?),
+            "--tier-move-rate-bytes-per-sec" => {
+                let v = take_value(&mut i)?;
+                args.tier_move_rate_bytes_per_sec = Some(v.parse().map_err(|_| {
+                    format!("--tier-move-rate-bytes-per-sec expects a number, got {v}")
+                })?);
+            }
+            "--tier-policy-scan-secs" => {
+                let v = take_value(&mut i)?;
+                args.tier_policy_scan_secs =
+                    Some(v.parse().map_err(|_| {
+                        format!("--tier-policy-scan-secs expects a number, got {v}")
+                    })?);
+            }
             "--metrics-listen" => {
                 let v = take_value(&mut i)?;
                 args.metrics_listen = parse_metrics_listen(&v)?;
@@ -545,6 +587,17 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                                 })?)
                         }
                         "--metrics-listen" => args.metrics_listen = parse_metrics_listen(value)?,
+                        "--tier" => args.tiers.push(value.to_string()),
+                        "--tier-move-rate-bytes-per-sec" => {
+                            args.tier_move_rate_bytes_per_sec = Some(value.parse().map_err(|_| {
+                                format!("--tier-move-rate-bytes-per-sec expects a number, got {value}")
+                            })?);
+                        }
+                        "--tier-policy-scan-secs" => {
+                            args.tier_policy_scan_secs = Some(value.parse().map_err(|_| {
+                                format!("--tier-policy-scan-secs expects a number, got {value}")
+                            })?);
+                        }
                         "--raft-peer" => args.raft_peers.push(value.to_string()),
                         "--raft-proxy-peer" => args.raft_proxy_peers.push(value.to_string()),
                         "--raft-listen" => args.raft_listen = Some(value.to_string()),
@@ -1203,10 +1256,27 @@ async fn run() -> ExitCode {
             }))
         }
     } else {
+        let parsed_tiers: Vec<(String, PathBuf)> = match args
+            .tiers
+            .iter()
+            .map(|t| parse_tier_arg(t))
+            .collect::<Result<Vec<_>, String>>()
+        {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("esuyo-server: {e}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
         let opts = EngineOptions {
             replication: repl_state.clone(),
             query_memory_limit_bytes: args.query_memory_limit_bytes,
             total_memory_limit_bytes: args.total_memory_limit_bytes,
+            tiers: parsed_tiers,
+            tier_move_rate_bytes_per_sec: args.tier_move_rate_bytes_per_sec.unwrap_or(0),
+            tier_policy_scan_secs: args
+                .tier_policy_scan_secs
+                .unwrap_or(EngineOptions::default().tier_policy_scan_secs),
             ..EngineOptions::default()
         };
         match Engine::open_with_options(&data_dir, opts) {

@@ -203,6 +203,18 @@ pub struct EngineOptions {
     /// process-global limit, so the last engine opened wins (the wire
     /// server also sets it from its own config).
     pub total_memory_limit_bytes: u64,
+    /// Extra storage tiers (`(name, root)` pairs; hot is the data
+    /// dir). Persisted in `<data-dir>/.tiers` at open; empty keeps
+    /// any previously persisted tiers (a missing recorded root then
+    /// refuses the open). Disk engines only.
+    pub tiers: Vec<(String, std::path::PathBuf)>,
+    /// Background/manual tier-move copy rate cap in bytes/sec
+    /// (0 = unlimited). The policy mover always runs at this rate so
+    /// concurrent INSERTs keep priority.
+    pub tier_move_rate_bytes_per_sec: u64,
+    /// Tier-policy background scan interval in seconds
+    /// (`ESUYO_TIER_POLICY_SCAN_SECS`, default 30).
+    pub tier_policy_scan_secs: u64,
 }
 
 impl Default for EngineOptions {
@@ -229,6 +241,12 @@ impl Default for EngineOptions {
                 .unwrap_or_else(mem_budget::default_query_limit),
             total_memory_limit_bytes: mem_budget::env_limit(mem_budget::TOTAL_LIMIT_ENV)
                 .unwrap_or_else(mem_budget::default_total_limit),
+            tiers: Vec::new(),
+            tier_move_rate_bytes_per_sec: 0,
+            tier_policy_scan_secs: std::env::var("ESUYO_TIER_POLICY_SCAN_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30),
         }
     }
 }
@@ -348,7 +366,7 @@ impl Engine {
         crate::partition::set_decoded_cache_limit(options.decoded_cache_bytes);
         mem_budget::set_total_limit(options.total_memory_limit_bytes);
         let root_buf = root.as_ref().to_path_buf();
-        let db = Database::open(&root_buf)?;
+        let db = Database::open_with_tiers(&root_buf, &options.tiers)?;
         // DELETE design §8.4.3 rule 1: in replicated mode a node never
         // changes its layout on its own. The leader logs SealPartition
         // records that every node applies at the same log position;
@@ -392,6 +410,18 @@ impl Engine {
         }
         if engine.replication().is_some() {
             engine.init_replication()?;
+        }
+        // Tier-policy mover: start only when a policy is persisted
+        // (SET TIER POLICY starts it on demand) so engines without
+        // tiering never grow a thread.
+        if let Backend::Disk { db } = &engine.backend {
+            let tiers = db.tiers().clone();
+            if !tiers.policy().is_empty() {
+                tiers.ensure_mover_started(
+                    engine.options.tier_policy_scan_secs,
+                    engine.options.tier_move_rate_bytes_per_sec,
+                );
+            }
         }
         // Auto-vacuum sweep (DELETE design §9.6): reclaim partitions
         // whose tombstone waste clears the configured thresholds.
@@ -828,6 +858,12 @@ impl Engine {
         if let Backend::Disk { db } = self.backend() {
             db.reacquire_root_lock()?;
             db.reload_symbols()?;
+            // The incoming tree collapsed every tier onto the hot
+            // root (placement state never travels in a snapshot):
+            // forget this node's old placements so discovery reads
+            // the collapsed tree. The node's own tier config and
+            // policy stay and may re-tier partitions afterwards.
+            db.tiers().collapse_to_hot();
         }
         // The root was replaced wholesale: reload the durable sequence
         // high-water from the incoming tree. Without this a bootstrapped
@@ -1047,6 +1083,9 @@ impl Engine {
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }
+        if let Some(r) = self.try_tier_statement(sql)? {
+            return Ok((r, ExecStats::default()));
+        }
         if let Some(r) = self.try_wait_for_seq_text(sql, token.as_deref())? {
             return Ok((r, ExecStats::default()));
         }
@@ -1134,6 +1173,186 @@ impl Engine {
             vec![vec![Value::Text(value)]],
         )?;
         Ok(Some(QueryResult::Rows(rs)))
+    }
+
+    /// The storage-tier registry of a disk engine (`None` in memory).
+    pub fn tier_registry(&self) -> Option<std::sync::Arc<crate::tiering::TierRegistry>> {
+        match self.backend() {
+            Backend::Disk { db } => Some(db.tiers().clone()),
+            Backend::Mem { .. } => None,
+        }
+    }
+
+    /// Tier introspection rows `(partition, tier, bytes, rows)` for
+    /// `SHOW TIERS` and the `pg_tier_partitions` view: one row per
+    /// date, bytes from the live date tree, rows summed over tables.
+    pub(crate) fn tier_rows(&self) -> Result<Vec<(String, String, i64, i64)>> {
+        let Some(tiers) = self.tier_registry() else {
+            return Ok(Vec::new());
+        };
+        let catalog = self
+            .catalog()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        for info in tiers.list_partitions() {
+            let mut rows: i64 = 0;
+            for handle in catalog.values() {
+                if handle.is_in_memory() {
+                    continue;
+                }
+                if handle.list_dates()?.contains(&info.date) {
+                    rows += handle.row_count_for_date(info.date)? as i64;
+                }
+            }
+            out.push((
+                info.date.to_string(),
+                info.tier,
+                info.bytes.min(i64::MAX as u64) as i64,
+                rows,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Storage-tiering statements (`MOVE PARTITION(S) …`,
+    /// `SET TIER POLICY …`, `SHOW TIERS`) at the engine level,
+    /// before the general parser: moves are NODE-LOCAL and must
+    /// never enter the WAL/Raft log, so they are handled here and
+    /// never reach `execute_parsed`.
+    fn try_tier_statement(&self, sql: &str) -> Result<Option<QueryResult>> {
+        let Some(stmt) = crate::tiering::parse_tier_statement(sql) else {
+            return Ok(None);
+        };
+        let stmt = stmt?;
+        let cmd = |tag: &str, rows: u64| {
+            Ok(Some(QueryResult::Command {
+                tag: tag.to_string(),
+                rows_affected: rows,
+            }))
+        };
+        let db = match self.backend() {
+            Backend::Disk { db } => db,
+            Backend::Mem { .. } => {
+                return Err(Error::Unsupported(
+                    "storage tiering requires an on-disk engine".to_string(),
+                ));
+            }
+        };
+        let tiers = db.tiers().clone();
+        match stmt {
+            crate::tiering::TierStatement::ShowTiers => {
+                let rows = self.tier_rows()?;
+                let rs = ResultSet::from_rows(
+                    vec![
+                        "partition".to_string(),
+                        "tier".to_string(),
+                        "bytes".to_string(),
+                        "rows".to_string(),
+                    ],
+                    &[SqlType::Text, SqlType::Text, SqlType::Long, SqlType::Long],
+                    rows.into_iter()
+                        .map(|(p, t, b, r)| {
+                            vec![
+                                Value::Text(p),
+                                Value::Text(t),
+                                Value::Long(b),
+                                Value::Long(r),
+                            ]
+                        })
+                        .collect(),
+                )?;
+                Ok(Some(QueryResult::Rows(rs)))
+            }
+            crate::tiering::TierStatement::MovePartition { date, tier } => {
+                // Drop cached partition templates first: they hold
+                // reader pins on the source location, which would
+                // defer the source deletion for the cache's lifetime.
+                // In-flight snapshots keep their own clones/pins.
+                {
+                    let catalog = self
+                        .catalog()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for handle in catalog.values() {
+                        handle.invalidate_date_bg(date);
+                    }
+                }
+                let opts = crate::tiering::MoveOptions {
+                    rate_bytes_per_sec: self.options.tier_move_rate_bytes_per_sec,
+                    ..Default::default()
+                };
+                let outcome = db.move_partition(date, &tier, opts)?;
+                cmd("MOVE", if outcome.already_there { 0 } else { 1 })
+            }
+            crate::tiering::TierStatement::MoveOlderThan { days, tier, table } => {
+                let cutoff =
+                    crate::tiering::date_to_days(crate::tiering::today_date()) - days as i64;
+                let opts = crate::tiering::MoveOptions {
+                    rate_bytes_per_sec: self.options.tier_move_rate_bytes_per_sec,
+                    ..Default::default()
+                };
+                // TABLE filter: only dates that actually hold rows for
+                // the named table (creation stamps an empty schema dir
+                // into every date, so mere directory presence would
+                // match partitions the table never wrote to).
+                let table_handle = match &table {
+                    Some(t) => {
+                        let catalog = self
+                            .catalog()
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let handle = catalog
+                            .get(t)
+                            .or_else(|| catalog.get(&t.to_lowercase()))
+                            .cloned();
+                        match handle {
+                            Some(h) => Some(h),
+                            None => return Err(Error::TableNotFound(t.clone())),
+                        }
+                    }
+                    None => None,
+                };
+                let mut moved = 0u64;
+                for info in tiers.list_partitions() {
+                    if crate::tiering::date_to_days(info.date) >= cutoff {
+                        continue;
+                    }
+                    if info.tier == tier {
+                        continue;
+                    }
+                    if let Some(handle) = &table_handle {
+                        let has_rows = handle.list_dates()?.contains(&info.date)
+                            && handle.row_count_for_date(info.date)? > 0;
+                        if !has_rows {
+                            continue;
+                        }
+                    }
+                    {
+                        let catalog = self
+                            .catalog()
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for handle in catalog.values() {
+                            handle.invalidate_date_bg(info.date);
+                        }
+                    }
+                    let outcome = tiers.move_date(info.date, &tier, opts)?;
+                    if !outcome.already_there {
+                        moved += 1;
+                    }
+                }
+                cmd("MOVE", moved)
+            }
+            crate::tiering::TierStatement::SetPolicy(policy) => {
+                tiers.set_policy(policy)?;
+                tiers.ensure_mover_started(
+                    self.options.tier_policy_scan_secs,
+                    self.options.tier_move_rate_bytes_per_sec,
+                );
+                cmd("SET", 0)
+            }
+        }
     }
 
     /// `SET [SESSION|LOCAL] TIME ZONE …`, `SET timezone …`,

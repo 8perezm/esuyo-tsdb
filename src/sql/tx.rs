@@ -675,7 +675,8 @@ impl crate::Engine {
     }
 
     fn tx_partition_root(&self, table: &str, date: Date) -> Option<PathBuf> {
-        self.root().map(|r| r.join(date.to_string()).join(table))
+        self.root()
+            .map(|r| crate::tiering::date_root_on_disk(r, date).join(table))
     }
 
     // -----------------------------------------------------------------------

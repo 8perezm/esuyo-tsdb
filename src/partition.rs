@@ -5677,6 +5677,12 @@ pub struct Partition {
     /// the expensive decode still happens only when a statement
     /// actually touches the column (`decoded_for_index`).
     cz_mmaps: Arc<Vec<OnceLock<Option<Arc<Mmap>>>>>,
+    /// Storage-tier reader pin (see `crate::tiering`): the tier this
+    /// handle resolved its path in, held until the handle (and every
+    /// snapshot clone sharing the pin) drops. A tier move waits for
+    /// pins to drain before deleting the source copy. `None` on
+    /// tier-unaware opens (every pre-tiering constructor).
+    tier_pin: Option<crate::tiering::TierPin>,
 }
 
 impl Partition {
@@ -5706,7 +5712,19 @@ impl Partition {
             updated_state: None,
             updated_cache: Mutex::new(HashMap::new()),
             updated_var_cache: Mutex::new(HashMap::new()),
+            tier_pin: None,
         }
+    }
+
+    /// Pin this handle to a storage tier location (set by
+    /// `Table::partition` when the database has tiers configured).
+    pub(crate) fn set_tier_pin(&mut self, pin: crate::tiering::TierPin) {
+        self.tier_pin = Some(pin);
+    }
+
+    /// The tier this handle is pinned to, if any.
+    pub fn tier_pin(&self) -> Option<&str> {
+        self.tier_pin.as_ref().and_then(|p| p.tier())
     }
 
     /// Directory holding this partition's live column files (see
@@ -5843,6 +5861,7 @@ impl Partition {
             compression: Arc::clone(&self.compression),
             decoded: Arc::clone(&self.decoded),
             cz_mmaps: Arc::clone(&self.cz_mmaps),
+            tier_pin: self.tier_pin.clone(),
         }
     }
 

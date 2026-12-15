@@ -1945,7 +1945,58 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
     // so a doomed run does not create `<src>/.lock` needlessly.
     let _lock_guard = lock_for_offline("back up", src)?;
 
-    let (dirs, files) = collect_tree(src)?;
+    let (mut dirs, mut files) = collect_tree(src)?;
+    // Storage tiers: a tiered date's live copy sits in its tier root,
+    // not under the hot root. The backup COLLAPSES tiers onto the hot
+    // layout (restore lands everything in the target hot root; the
+    // node-local placement/config files never travel).
+    let tier_locations = crate::tiering::load_persisted_locations(src);
+    let tier_roots = crate::tiering::load_persisted_tiers(src);
+    let stale_hot_date = |rel: &str| -> bool {
+        let first = rel.split('/').next().unwrap_or("");
+        crate::types::Date::parse(first).is_ok()
+            && tier_locations
+                .get(&crate::types::Date::parse(first).expect("parsed above"))
+                .is_some_and(|t| t != crate::tiering::HOT_TIER)
+    };
+    files.retain(|rel| !crate::tiering::is_tier_state_rel(rel) && !stale_hot_date(rel));
+    dirs.retain(|rel| !stale_hot_date(rel));
+    let mut sources: Vec<(String, PathBuf)> = Vec::new();
+    for rel in &files {
+        sources.push((rel.clone(), src.join(rel_path_from_slash(rel)?)));
+    }
+    for (date, tier) in &tier_locations {
+        if tier == crate::tiering::HOT_TIER {
+            continue;
+        }
+        let Some(troot) = tier_roots.get(tier) else {
+            return Err(invalid(format!(
+                "partition {date} is placed in tier {tier:?} but that tier is not recorded \
+                 in {}; refusing a backup that would silently omit it",
+                src.join(crate::tiering::TIERS_FILE).display()
+            )));
+        };
+        let ddir = troot.join(date.to_string());
+        if !ddir.is_dir() {
+            return Err(invalid(format!(
+                "tier {tier:?} partition {date} is missing at {}; refusing an incomplete backup",
+                ddir.display()
+            )));
+        }
+        let (tdirs, tfiles) = collect_tree(&ddir)?;
+        dirs.push(date.to_string());
+        for d in tdirs {
+            dirs.push(format!("{date}/{d}"));
+        }
+        for f in tfiles {
+            sources.push((format!("{date}/{f}"), ddir.join(rel_path_from_slash(&f)?)));
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    sources.sort();
+    sources.dedup();
+
     let data_root = dest.join(BACKUP_DATA_DIR);
     fs::create_dir_all(&data_root)?;
     for rel in &dirs {
@@ -1956,12 +2007,11 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
         dirs,
         ..Manifest::default()
     };
-    for rel in &files {
+    for (rel, from) in &sources {
         let rel_path = rel_path_from_slash(rel)?;
-        let from = src.join(&rel_path);
         let to = data_root.join(&rel_path);
         create_parent_dirs(&to)?;
-        let (size, crc) = copy_file_crc(&from, &to)?;
+        let (size, crc) = copy_file_crc(from, &to)?;
         manifest.total_bytes += size;
         manifest.files.push(ManifestEntry {
             rel: rel.clone(),

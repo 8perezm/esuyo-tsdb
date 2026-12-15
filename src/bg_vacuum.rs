@@ -420,7 +420,7 @@ pub fn wait_pending_vacuum_cancellable(
             targets
                 .iter()
                 .filter_map(|(table, date)| {
-                    let part = root.join(date.to_string()).join(table);
+                    let part = crate::tiering::date_root_on_disk(root, *date).join(table);
                     let slot = state.slots.get(&(part, *date))?;
                     (slot.vacuum > 0).then(|| Arc::clone(&slot.done))
                 })

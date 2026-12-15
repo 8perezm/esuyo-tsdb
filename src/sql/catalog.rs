@@ -1306,6 +1306,10 @@ struct CachedPartition {
     row_count: usize,
     generation: u64,
     closed: bool,
+    /// Tier-registry epoch at template build time: a tier switch
+    /// bumps it, forcing a refresh (the template's path — and its
+    /// reader pin — belong to the old tier location).
+    tier_epoch: u64,
     last_used: u64,
 }
 
@@ -1673,6 +1677,15 @@ impl DiskTable {
     /// advance mid-acquisition. Cache entries keep tracking PHYSICAL
     /// row counts (template freshness); only the returned snapshot
     /// watermark is the visible count.
+    /// Current tier-registry epoch for `date` (0 without tiering).
+    fn tier_epoch(&self, date: Date) -> u64 {
+        let registry = {
+            let table = self.lock();
+            table.tier_registry().cloned()
+        };
+        registry.map(|r| r.epoch(date)).unwrap_or(0)
+    }
+
     fn snapshot_inner(&self, date: Date, physical_only: bool) -> Result<DiskSnapshot> {
         let visible = if physical_only {
             None
@@ -1721,6 +1734,7 @@ impl DiskTable {
             });
         }
         // Fast path: cached template still current.
+        let tier_epoch = self.tier_epoch(date);
         {
             let mut cache = crate::lock(&self.cache);
             let gen = cache.generations.get(&date).copied().unwrap_or(0);
@@ -1743,6 +1757,7 @@ impl DiskTable {
                 // older partitions without a catalog generation bump).
                 let closed_current = entry.closed
                     && entry.generation == gen
+                    && entry.tier_epoch == tier_epoch
                     && crate::partition::resolve_storage_dir(entry.template.path())
                         == entry.template.storage_dir();
                 // `storage_dir` check: a seal flips CURRENT to a new
@@ -1750,6 +1765,7 @@ impl DiskTable {
                 // must be refreshed when the live generation moved.
                 if closed_current
                     || (entry.generation == gen
+                        && entry.tier_epoch == tier_epoch
                         && crate::partition::resolve_storage_dir(entry.template.path())
                             == entry.template.storage_dir()
                         && entry.template.live_row_count().ok() == Some(entry.row_count)
@@ -1812,6 +1828,7 @@ impl DiskTable {
             // template then scans rows in stale coordinates.
             if entry.row_count == rc
                 && entry.generation == gen
+                && entry.tier_epoch == tier_epoch
                 && entry.closed == closed
                 && entry.template.storage_dir() == fresh.storage_dir()
             {
@@ -1890,6 +1907,7 @@ impl DiskTable {
                 row_count: rc,
                 generation: gen,
                 closed,
+                tier_epoch,
                 last_used: used,
             },
         );
@@ -3843,7 +3861,8 @@ impl TableHandle {
                 disk.clear_cache();
                 let dates = self.list_dates()?;
                 for date in dates {
-                    let dir = root.join(date.to_string()).join(&self.name);
+                    // Tier-aware: the date may live in a warm/cold root.
+                    let dir = crate::tiering::date_root_on_disk(root, date).join(&self.name);
                     if dir.exists() {
                         std::fs::remove_dir_all(&dir).map_err(|e| {
                             Error::Io(std::io::Error::new(

@@ -524,3 +524,59 @@ MALLOC_ARENA_MAX=0   esuyo-server ...   # glibc default/unlimited (the shipped b
 
 `malloc_trim(0)` reclaims only a small part of the retained heap and
 is not a substitute for the cap.
+
+## 6. Storage tiers: operations notes
+
+With `--tier <name>=<path>` (repeatable) the server keeps daily
+partitions across several directory roots; the data dir is always the
+`hot` tier. Placement state lives in the hot root as small text files
+(operator-visible, safe to inspect, do not hand-edit while the server
+runs):
+
+| File | Meaning |
+|---|---|
+| `.tiers` | `<tier>\t<root>` per extra tier (persisted at open) |
+| `.tier-locations` | `<YYYY.MM.DD>\t<tier>` durable placement record |
+| `.tier-policy` | `<tier>\t<days>` automatic age policy |
+| `.tier-move-<date>.journal` | in-flight move journal (transient; settled at open) |
+| `<tier-root>/.tier-staging/` | move staging area (transient) |
+
+Operational rules:
+
+- **Missing tier root = refused boot.** A tier recorded in `.tiers`
+  whose root directory does not exist makes the open fail loudly.
+  Storage accounting is defined by these files: partitions placed in
+  the missing tier would otherwise be invisible. Fix the mount/path
+  and restart; there is deliberately no “start without it” flag.
+- **Capacity precheck.** A move refuses (with a `StorageFull`-style
+  error naming the tier and free bytes) when the target filesystem
+  cannot hold the full partition plus 1 MiB margin — checked before
+  any journal or copy starts. Watch per-tier free space before bulk
+  `MOVE PARTITIONS … OLDER THAN …` runs; moves are sequential per
+  statement and a failure stops the statement (already-moved dates
+  stay moved).
+- **Policy mover.** `SET TIER POLICY warm AFTER '30 days', cold AFTER
+  '365 days'` persists and starts the background sweeper
+  (`--tier-policy-scan-secs`, default 30). Sweeps are best-effort per
+  partition: failures are logged (`warning: tier policy move …`) and
+  recorded as the tier registry’s last error; they never abort the
+  sweeper or the server. `--tier-move-rate-bytes-per-sec` caps copy
+  throughput so ingest keeps priority.
+- **Backup/restore and snapshots collapse tiers.** Offline backup
+  reads the live copy from whichever tier holds each date and writes
+  a single hot-layout tree (tier state files are excluded); a backup
+  with a recorded tier root missing is refused rather than silently
+  incomplete. Replication snapshot install does the same collapse
+  onto the follower’s hot root — placement never travels, and each
+  node re-derives its own layout from its own `--tier` flags/policy.
+- **After a snapshot install**, the follower’s previously tiered date
+  directories may remain orphaned under its old tier roots
+  (unreferenced by the placement record). They are safe to delete
+  once the node is healthy and caught up.
+- **Introspection:** `SHOW TIERS` / `pg_tier_partitions` list one row
+  per date (tier, bytes, rows). A mapped date whose live directory
+  vanished still lists with 0 bytes so the damage stays visible.
+- Journal recovery at open rolls interrupted moves forward (COMMIT
+  journal present) or back (no COMMIT); a corrupt journal refuses the
+  open with the exact file named — repair by restoring the recorded
+  tier roots, then restart (recovery is idempotent).

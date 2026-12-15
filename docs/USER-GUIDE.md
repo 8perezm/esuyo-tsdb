@@ -2056,6 +2056,83 @@ files plus per-symbol `.parted` indexes inside `gen-NNNNNN/` — see
 [`docs/CLUSTERING.md`](CLUSTERING.md#on-disk-layout) if you need to
 inspect a data directory by hand.
 
+## Storage tiers: moving old partitions to cheaper storage
+
+A database can spread its daily partitions across several directories
+(“tiers”) — typically a fast local SSD volume (the **hot** tier, which
+is always the `--data-dir` itself) plus slower or roomier volumes for
+older data (**warm**, **cold**, …). The placement unit is one calendar
+day: *all* tables’ data for a date lives together in exactly one tier.
+
+Configure tiers at server start (repeatable; names are lowercase
+`[a-z0-9_-]`, and `hot` is reserved for `--data-dir`):
+
+```
+esuyo-server --data-dir /data/esuyo \
+             --tier warm=/data/warm-esuyo \
+             --tier cold=/data/cold-esuyo \
+             --tier-move-rate-bytes-per-sec 16777216   # optional mover cap
+```
+
+Tier configuration is persisted in `<data-dir>/.tiers`, so a restart
+does not need the flags again. If a *recorded* tier root is missing at
+startup (unmounted volume, wrong path), the server **refuses to boot**
+instead of silently hiding every partition placed there — mount the
+volume (or fix the path) and restart.
+
+Move partitions with SQL:
+
+```sql
+MOVE PARTITION '2026-12-11' TO TIER warm;                    -- one day
+MOVE PARTITIONS OLDER THAN INTERVAL '30 days' TO TIER warm;  -- by age
+MOVE PARTITIONS OLDER THAN INTERVAL '30 days' TO TIER warm TABLE trades;
+SET TIER POLICY warm AFTER '30 days', cold AFTER '365 days'; -- automatic
+SHOW TIERS;
+SELECT partition, tier, bytes, rows FROM pg_tier_partitions;
+```
+
+Dates accept both `YYYY-MM-DD` and `YYYY.MM.DD` spellings. The
+`TABLE <name>` form selects dates that actually hold rows for that
+table (placement still moves the whole date). `SET TIER POLICY`
+persists an age policy (`<tier> AFTER '<n> days'`, ascending age =
+ascending coldness) and starts a background mover thread that sweeps
+periodically (default every 30 s, `--tier-policy-scan-secs`); a sweep
+moves each partition to the coldest tier whose threshold its age
+exceeds. The mover’s copy is rate-limited
+(`--tier-move-rate-bytes-per_sec`, 0 = unlimited) and yields to active
+INSERT streams, so ingest keeps priority while old data drains away.
+
+Moves are crash-safe and online. Each move copies the date tree to a
+staging directory in the target tier (file-by-file with fsyncs — never
+a cross-device rename), fsyncs a COMMIT record in a small journal,
+atomically switches the durable placement record
+(`<data-dir>/.tier-locations`), and only then deletes the source copy
+(after readers pinned to the old location drain). A crash at any point
+is settled at the next open: before the COMMIT point the move rolls
+back (source untouched); at/after it, the move rolls forward. The
+partition stays readable throughout — a query that started before a
+move finishes against the copy it pinned. Writes during a move are
+briefly fenced and then land in the new location; nothing is lost.
+Before copying, the mover checks the target filesystem actually has
+room for the whole partition (plus a margin) and refuses loudly —
+leaving no journal behind — when it does not.
+
+Placement is **node-local**: moves never enter the WAL/Raft log, and
+each replica keeps its own tier layout. Replication snapshots and
+offline backups *collapse* tiers onto the hot layout: a snapshot
+install or a restored backup lands every partition in the receiving
+node’s data directory, and that node’s own tier configuration/policy
+still apply (it may re-tier afterwards). `SHOW TIERS` and
+`pg_tier_partitions` report per-partition tier, bytes and rows;
+`\d`-style catalog output is unchanged.
+
+Current limitations: cold-tier partitions keep their existing
+(zstd) compressed generations — there is no additional cold-tier
+recompression pass yet; the offline clustering converter is not
+tier-aware (run it on a collapsed/backup tree); a snapshot install
+may leave the follower’s previous tier date directories orphaned on
+disk (unreferenced, safe to delete once the node is healthy).
+
 ## Connecting with Python (psycopg 3)
 
 Verified against a live server by

@@ -10509,7 +10509,7 @@ impl CopyTxState {
             if track.placement != TxPlacement::Segment {
                 continue;
             }
-            let part_root = root.join(date.to_string()).join(&self.table);
+            let part_root = crate::tiering::date_root_on_disk(root, *date).join(&self.table);
             for def in handle.schema() {
                 let path = part_root.join(crate::partition::seg_file_name(self.txid, &def.name));
                 let file = std::fs::OpenOptions::new()
@@ -36336,7 +36336,7 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
             return None;
         }
         for date in &dates {
-            let part_root = root.join(date.to_string()).join(name);
+            let part_root = crate::tiering::date_root_on_disk(root, *date).join(name);
             let storage = crate::partition::resolve_storage_dir(&part_root);
             if crate::compression::generation_is_compressed(&storage) {
                 total += crate::partition::live_partition_rows(&part_root, handle.schema()) as u64;
