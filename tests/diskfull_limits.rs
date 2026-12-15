@@ -66,7 +66,6 @@ fn efbig_wal_append_is_clean_and_recoverable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let sql = "INSERT INTO t VALUES ('2026-12-11 11:00:00', 'MSFT', 2.0)";
-    let wal_dir;
     {
         let (engine, state) = open(&root);
         engine
@@ -75,7 +74,6 @@ fn efbig_wal_append_is_clean_and_recoverable() {
         engine
             .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 1.0)")
             .expect("seed");
-        wal_dir = state.wal().expect("wal").dir.clone();
 
         // Ignore SIGXFSZ so the kernel returns EFBIG to write(2)
         // instead of killing the test process.
@@ -88,11 +86,16 @@ fn efbig_wal_append_is_clean_and_recoverable() {
         // of the next INSERT is larger than one byte, so its append
         // fails with EFBIG; rolling the tail back to its current size
         // (<= limit) is still allowed.
-        let wal_size = std::fs::read_dir(&wal_dir)
-            .expect("wal dir")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|x| x == "seg"))
-            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        // Segments are pre-sized to their full configured length, so cap
+        // by the logical WAL end (the offset of the next append) rather
+        // than the physical file size; otherwise the next frame fits
+        // inside an already-allocated file and never hits EFBIG.
+        let wal_size = state
+            .wal()
+            .expect("wal")
+            .segment_infos()
+            .into_iter()
+            .map(|(_, _, logical_len)| logical_len)
             .max()
             .unwrap_or(0);
         assert!(wal_size > 0, "seed must have produced WAL records");
