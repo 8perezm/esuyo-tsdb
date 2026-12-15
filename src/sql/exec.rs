@@ -9663,11 +9663,13 @@ pub(crate) fn append_partitioned(
     // when absent — lock order delete -> commit) and stay held
     // across the check and the append below, so no concurrent
     // writer can slip a duplicate key between check and append.
-    // Scan-based (v1): live keys are scanned through the SELECT
-    // executor once per unique index; each proposed
-    // non-NULL-component key is compared against them and against
-    // the rest of its batch. Duplicates are 23505 before anything
-    // is logged, so the statement is atomic.
+    // Batch keys are encoded once (order-preserving form, straight
+    // from the typed columns), sorted, and merge-checked against
+    // the rest of the batch and the built index runs; while an
+    // index is still building the check falls back to a sorted
+    // merge against live keys scanned through the SELECT executor.
+    // Duplicates are 23505 before anything is logged, so the
+    // statement is atomic.
     let unique_index_defs: Vec<super::indexes::IndexDef> = engine
         .indexes_for_table(handle.name())
         .iter()
@@ -9684,40 +9686,40 @@ pub(crate) fn append_partitioned(
         check_token(cancel)?;
         let schema = handle.schema();
         let symbols = engine.symbol_snapshot();
-        let mut proposed_rows: Vec<Vec<Value>> = Vec::new();
-        for (_, columns) in &partitions {
-            proposed_rows.extend(super::keyed::column_data_rows(schema, columns, &symbols)?);
-        }
         for def in &unique_index_defs {
             let Some(idxs) = def.column_indexes(schema) else {
                 continue; // inert definition (dropped column) — see USER-GUIDE
             };
-            let batch_keys = super::indexes::canonical_keys(&proposed_rows, &idxs);
+            // One ordered encoding per proposed row, straight from
+            // the typed column vectors (no Value materialisation, no
+            // second canonical encoding, no hash set): sort the
+            // batch and merge it against the index runs. Intra-batch
+            // duplicates are adjacent after the sort.
+            let mut batch_keys: Vec<Vec<u8>> = Vec::new();
+            for (_, columns) in &partitions {
+                batch_keys.extend(super::indexes::ordered_keys_of_columns(
+                    schema, columns, &idxs, &symbols,
+                )?);
+            }
             if batch_keys.is_empty() {
                 continue;
             }
-            let mut seen: std::collections::HashSet<Vec<u8>> =
-                std::collections::HashSet::with_capacity(batch_keys.len());
-            for key in &batch_keys {
-                if !seen.insert(key.clone()) {
-                    return Err(super::indexes::unique_violation_index(def));
-                }
+            batch_keys.sort();
+            if batch_keys.windows(2).any(|w| w[0] == w[1]) {
+                return Err(super::indexes::unique_violation_index(def));
             }
-            // Index-accelerated membership (O(batch log n)) when the
-            // index is built; scan fallback while it builds. Runs
-            // under the delete+commit guards taken above, so check
-            // + append are atomic w.r.t. other writers here.
-            let ordered_keys: Vec<Vec<u8>> = proposed_rows
-                .iter()
-                .filter_map(|r| super::indexes::ordered_key_of(r, &idxs))
-                .collect();
-            match super::indexes::index_contains_any(engine, handle, def, &ordered_keys) {
+            // Index-accelerated membership (sort-merge/gallop) when
+            // the index is built; scan fallback (sorted merge
+            // against live ordered keys) while it builds. Runs under
+            // the delete+commit guards taken above, so check +
+            // append are atomic w.r.t. other writers here.
+            match super::indexes::index_contains_any(engine, handle, def, &batch_keys) {
                 Some(true) => return Err(super::indexes::unique_violation_index(def)),
                 Some(false) => {}
                 None => {
                     let existing =
-                        super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
-                    if seen.intersection(&existing).next().is_some() {
+                        super::indexes::existing_ordered_keys(engine, handle.name(), def)?;
+                    if super::indexes::sorted_sets_intersect(&batch_keys, &existing) {
                         return Err(super::indexes::unique_violation_index(def));
                     }
                 }
@@ -10254,16 +10256,13 @@ pub(crate) struct CopyTxState {
     landed_rows: u64,
     /// UNIQUE index definitions captured at `new` (COPY into a
     /// unique-indexed table is enforced here, since TxChunk apply
-    /// bypasses `append_partitioned`): `unique_seen[i]` accumulates
-    /// the canonical keys landed so far for `unique_defs[i]`, so
+    /// bypasses `append_partitioned`): `unique_sorted[i]` is the
+    /// sorted order-encoded key accumulator for `unique_defs[i]`
+    /// (one encoding per landed row, merged per chunk), so
     /// duplicates within the transaction fail at `land` and
     /// duplicates against committed data fail at commit.
     unique_defs: Vec<super::indexes::IndexDef>,
-    unique_seen: Vec<std::collections::HashSet<Vec<u8>>>,
-    /// Order-encoded landed keys (parallel to `unique_seen`) for
-    /// the index-accelerated commit check; empty per def until the
-    /// first `land` accumulates.
-    unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>>,
+    unique_sorted: Vec<Vec<Vec<u8>>>,
     /// Standalone-mode live-row retention for the commit tick (no WAL
     /// to re-read rows from). Unused in WAL modes.
     #[cfg(feature = "server")]
@@ -10393,10 +10392,7 @@ impl CopyTxState {
             .filter(|i| i.def.unique)
             .map(|i| i.def.clone())
             .collect();
-        let unique_seen: Vec<std::collections::HashSet<Vec<u8>>> =
-            vec![std::collections::HashSet::new(); unique_defs.len()];
-        let unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>> =
-            vec![std::collections::HashSet::new(); unique_defs.len()];
+        let unique_sorted: Vec<Vec<Vec<u8>>> = vec![Vec::new(); unique_defs.len()];
         let state = CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
@@ -10409,8 +10405,7 @@ impl CopyTxState {
             tracks: BTreeMap::new(),
             landed_rows: 0,
             unique_defs,
-            unique_seen,
-            unique_seen_ordered,
+            unique_sorted,
             #[cfg(feature = "server")]
             live_retention: LiveCopyRetention::default(),
         };
@@ -10567,28 +10562,34 @@ impl CopyTxState {
         // failure leaves no BEGIN behind): duplicates within the
         // landed rows fail here; duplicates against committed
         // data fail at commit (`check_unique_vs_existing`).
+        let _uq_t0 = std::time::Instant::now();
         if !self.unique_defs.is_empty() {
             let schema = handle.schema();
             let symbols = engine.symbol_snapshot();
             for (_, columns) in &partitions {
-                let rows = super::keyed::column_data_rows(schema, columns, &symbols)?;
                 for (di, def) in self.unique_defs.iter().enumerate() {
                     let Some(idxs) = def.column_indexes(schema) else {
                         continue;
                     };
-                    for row in &rows {
-                        if super::indexes::has_null_component(row, &idxs) {
-                            continue;
-                        }
-                        if !self.unique_seen[di].insert(super::keyed::encode_key(row, &idxs)) {
-                            return Err(super::indexes::unique_violation_index(def));
-                        }
-                        if let Some(k) = super::indexes::ordered_key_of(row, &idxs) {
-                            self.unique_seen_ordered[di].insert(k);
-                        }
+                    // Single ordered encoding straight from the
+                    // typed columns; the chunk is sorted and merged
+                    // into the transaction's sorted accumulator
+                    // (duplicates within/across chunks fail here,
+                    // before this chunk is logged).
+                    let mut chunk =
+                        super::indexes::ordered_keys_of_columns(schema, columns, &idxs, &symbols)?;
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if !super::indexes::merge_sorted_unique(&mut self.unique_sorted[di], &mut chunk)
+                    {
+                        return Err(super::indexes::unique_violation_index(def));
                     }
                 }
             }
+        }
+        if std::env::var_os("ESUYO_UNIQUE_TIMING").is_some() {
+            eprintln!("[uqtime] land unique: {:?}", _uq_t0.elapsed());
         }
         // Early validation exactly as `append_partitioned` does
         // today (authoritative re-checks run at commit apply).
@@ -11108,26 +11109,30 @@ impl CopyTxState {
         if self.unique_defs.is_empty() {
             return Ok(());
         }
+        let _uq_t1 = std::time::Instant::now();
         let schema = handle.schema();
         for (di, def) in self.unique_defs.iter().enumerate() {
-            let seen = &self.unique_seen[di];
-            if seen.is_empty() || def.column_indexes(schema).is_none() {
+            let sorted = &self.unique_sorted[di];
+            if sorted.is_empty() || def.column_indexes(schema).is_none() {
                 continue;
             }
             // Index-accelerated membership when built (commit runs
             // under the table's commit guard at both call sites, so
             // check + publish are atomic w.r.t. other writers);
-            // scan fallback while building.
-            let ordered: Vec<Vec<u8>> = self.unique_seen_ordered[di].iter().cloned().collect();
-            match super::indexes::index_contains_any(engine, handle, def, &ordered) {
+            // scan fallback while building (sorted merge against
+            // live ordered keys).
+            match super::indexes::index_contains_any(engine, handle, def, sorted) {
                 Some(true) => return Err(super::indexes::unique_violation_index(def)),
                 Some(false) => continue,
                 None => {}
             }
-            let existing = super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
-            if seen.intersection(&existing).next().is_some() {
+            let existing = super::indexes::existing_ordered_keys(engine, handle.name(), def)?;
+            if super::indexes::sorted_sets_intersect(sorted, &existing) {
                 return Err(super::indexes::unique_violation_index(def));
             }
+        }
+        if std::env::var_os("ESUYO_UNIQUE_TIMING").is_some() {
+            eprintln!("[uqtime] commit unique check: {:?}", _uq_t1.elapsed());
         }
         Ok(())
     }

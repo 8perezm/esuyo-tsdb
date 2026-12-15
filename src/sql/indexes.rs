@@ -53,9 +53,12 @@
 //!
 //! UNIQUE indexes are enforced at the write seams (INSERT in
 //! `exec::append_partitioned`, COPY accumulation in
-//! `CopyTxState`, UPDATE old/new key multisets) by binary-search
-//! membership in the index (O(log n) per proposed key, batch-aware
-//! via one tail hash-set per statement), under the same
+//! `CopyTxState`, UPDATE old/new key multisets) by sort-merge /
+//! galloping membership in the index (batch keys are encoded once
+//! straight from the typed column vectors, sorted, and merged
+//! against the sorted runs — the append tail stays a sorted
+//! prefix plus a bounded unsorted suffix, never re-materialised
+//! for one probe), under the same
 //! delete+commit guards that serialize writers on the table, so
 //! check + WAL append are atomic w.r.t. other writers. While an
 //! index is not yet ready the check falls back to the older
@@ -73,8 +76,8 @@ use std::sync::{Arc, Mutex};
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::types::{
-    ColumnDef, ColumnSlice, ColumnType, Date, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL,
-    SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+    numeric_scale, ColumnData, ColumnDef, ColumnSlice, ColumnType, Date, INT_NULL, LONG_NULL,
+    NUMERIC16_NULL, NUMERIC8_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL, UUID_NULL,
 };
 
 use super::catalog::{PartitionSource, SymSnapshot, TableHandle};
@@ -204,50 +207,21 @@ pub(crate) fn has_null_component(row: &[Value], idxs: &[usize]) -> bool {
         .any(|&i| matches!(row.get(i), Some(Value::Null) | None))
 }
 
-/// Canonical (equality) keys of `rows` over `idxs`, skipping
-/// NULL-component rows.
-pub(crate) fn canonical_keys(rows: &[Vec<Value>], idxs: &[usize]) -> Vec<Vec<u8>> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        if has_null_component(row, idxs) {
-            continue;
-        }
-        out.push(super::keyed::encode_key(row, idxs));
-    }
-    out
-}
-
-/// Live canonical keys of `def`'s columns in `handle`'s table,
-/// scanned through the SELECT executor (tombstones/UPDATE patches
-/// already applied), skipping NULL-component rows.
-pub(crate) fn existing_canonical_keys(
-    engine: &crate::Engine,
-    table: &str,
-    def: &IndexDef,
-) -> Result<HashSet<Vec<u8>>> {
-    let schema_cols = def.columns.to_vec();
-    let rows = super::keyed::scan_rows(engine, table, &schema_cols)?;
-    // `scan_rows` returns rows in `def.columns` order; re-encode with
-    // positional indexes over that projection.
-    let idxs: Vec<usize> = (0..def.columns.len()).collect();
-    Ok(canonical_keys(&rows, &idxs).into_iter().collect())
-}
-
 /// Validate that the live data of `def.table` satisfies the unique
 /// index (CREATE UNIQUE INDEX over existing data). NULL-component
-/// rows are exempt.
+/// rows are exempt. Sort-based: one ordered encoding per live row,
+/// sorted, duplicates are adjacent.
 pub(crate) fn validate_existing_unique(engine: &crate::Engine, def: &IndexDef) -> Result<()> {
     let schema_cols = def.columns.clone();
     let rows = super::keyed::scan_rows(engine, &def.table, &schema_cols)?;
     let idxs: Vec<usize> = (0..def.columns.len()).collect();
-    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(rows.len());
-    for row in &rows {
-        if has_null_component(row, &idxs) {
-            continue;
-        }
-        if !seen.insert(super::keyed::encode_key(row, &idxs)) {
-            return Err(unique_violation_index(def));
-        }
+    let mut keys: Vec<Vec<u8>> = rows
+        .iter()
+        .filter_map(|row| ordered_key_of(row, &idxs))
+        .collect();
+    keys.sort();
+    if keys.windows(2).any(|w| w[0] == w[1]) {
+        return Err(unique_violation_index(def));
     }
     Ok(())
 }
@@ -263,16 +237,38 @@ pub(crate) fn validate_existing_unique(engine: &crate::Engine, def: &IndexDef) -
 /// uuid `[6, bytes]`; interval `[7, len BE, text]`. Every component
 /// is prefix-free, so equality on a leading column is a byte-prefix
 /// range and multi-column keys concatenate unambiguously.
+fn push_len_prefixed(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn push_i64_component(out: &mut Vec<u8>, n: i64) {
+    out.push(2);
+    out.extend_from_slice(&((n as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
+}
+
+/// Order-preserving float component. NaN encodes as the NULL bucket
+/// `[0]` (storage NaN is the float NULL sentinel; a NaN constant in
+/// a predicate simply matches those NULL rows as candidates, and the
+/// executor's WHERE re-evaluation drops them).
+fn push_ordered_float(out: &mut Vec<u8>, f: f64) {
+    if f.is_nan() {
+        out.push(0);
+    } else {
+        let f = if f == 0.0 { 0.0 } else { f }; // -0.0 == 0.0
+        let bits = f.to_bits();
+        let ordered = if bits >> 63 == 1 {
+            !bits
+        } else {
+            bits | (1u64 << 63)
+        };
+        out.push(3);
+        out.extend_from_slice(&ordered.to_be_bytes());
+    }
+}
+
 fn encode_ordered_component(out: &mut Vec<u8>, v: &Value) {
-    fn push_len_prefixed(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
-        out.push(tag);
-        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        out.extend_from_slice(payload);
-    }
-    fn push_i64(out: &mut Vec<u8>, n: i64) {
-        out.push(2);
-        out.extend_from_slice(&((n as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
-    }
     match v {
         Value::Null => out.push(0),
         Value::Bool(b) => {
@@ -283,26 +279,8 @@ fn encode_ordered_component(out: &mut Vec<u8>, v: &Value) {
         | Value::Timestamp(n)
         | Value::Date(n)
         | Value::Time(n)
-        | Value::TimestampTz(n) => push_i64(out, *n),
-        Value::Float(f) => {
-            if f.is_nan() {
-                // Storage NaN is the float NULL sentinel; a NaN
-                // constant in a predicate simply matches those NULL
-                // rows as candidates, and the executor's WHERE
-                // re-evaluation (unknown for NaN) drops them.
-                out.push(0);
-            } else {
-                let f = if *f == 0.0 { 0.0 } else { *f }; // -0.0 == 0.0
-                let bits = f.to_bits();
-                let ordered = if bits >> 63 == 1 {
-                    !bits
-                } else {
-                    bits | (1u64 << 63)
-                };
-                out.push(3);
-                out.extend_from_slice(&ordered.to_be_bytes());
-            }
-        }
+        | Value::TimestampTz(n) => push_i64_component(out, *n),
+        Value::Float(f) => push_ordered_float(out, *f),
         Value::Text(s) => push_len_prefixed(out, 4, s.as_bytes()),
         Value::Numeric(d) => {
             push_len_prefixed(out, 5, super::keyed::decimal_key_string(d).as_bytes())
@@ -453,20 +431,33 @@ enum FpBase {
 /// Sorted `(encoded_key, position)` entries for one partition,
 /// plus the fingerprint and row count they cover. `entries` is the
 /// sorted main run covering rows `[0, rows - tail.len())`; `tail`
-/// holds unsorted entries for rows appended after the main run was
-/// built. Reads materialize the tail (merge into `entries`) before
-/// searching; the UNIQUE membership check searches both without
-/// merging, and a long tail (> [`TAIL_MERGE_THRESHOLD`]) merges
-/// amortized so single-row inserts stay cheap.
+/// holds entries for rows appended after the main run was built,
+/// as a sorted prefix (`tail[..tail_sorted]`) plus an unsorted
+/// suffix of recently appended rows. Reads materialize the tail
+/// (merge into `entries`) before searching; the UNIQUE membership
+/// check searches main + sorted prefix by binary/galloping search
+/// and the (bounded) suffix by scan/hash, merging into the main
+/// run only geometrically — never a full re-materialisation for a
+/// single-row probe.
 struct PartitionCache {
     base: FpBase,
     rows: usize,
     entries: Vec<(Vec<u8>, u32)>,
     tail: Vec<(Vec<u8>, u32)>,
+    /// Length of the sorted prefix of `tail` (invariant:
+    /// `tail[..tail_sorted]` is sorted; appends only extend the
+    /// unsorted suffix).
+    tail_sorted: usize,
 }
 
-/// Tail length that forces an amortized merge on the write path.
-const TAIL_MERGE_THRESHOLD: usize = 8192;
+/// Unsorted-suffix length that forces consolidation into the
+/// sorted tail prefix on the write path.
+const SUFFIX_CONSOLIDATE_AT: usize = 1024;
+
+/// Minimum tail length that forces an amortized merge into the
+/// sorted main run on the write path (geometric above this:
+/// `entries.len() / 8`).
+const MAIN_MERGE_MIN_TAIL: usize = 65536;
 
 /// Owned build input captured at schedule time (no `&TableHandle`
 /// or `&Engine` crosses the thread boundary).
@@ -906,6 +897,7 @@ impl SecondaryIndex {
                                 rows: covered,
                                 entries,
                                 tail: Vec::new(),
+                                tail_sorted: 0,
                             },
                         );
                         self.ready
@@ -937,6 +929,7 @@ impl SecondaryIndex {
                         rows: snap.row_count,
                         entries,
                         tail: Vec::new(),
+                        tail_sorted: 0,
                     },
                 );
                 self.ready
@@ -984,6 +977,7 @@ impl SecondaryIndex {
                         rows,
                         entries,
                         tail: Vec::new(),
+                        tail_sorted: 0,
                     },
                 );
                 self.ready
@@ -1022,6 +1016,7 @@ impl SecondaryIndex {
             return;
         }
         let mut tail = std::mem::take(&mut c.tail);
+        c.tail_sorted = 0;
         tail.sort();
         if c.entries.is_empty() {
             c.entries = tail;
@@ -1082,6 +1077,7 @@ impl SecondaryIndex {
             rows: covered,
             entries,
             tail: Vec::new(),
+            tail_sorted: 0,
         });
         self.ready
             .lock()
@@ -1095,8 +1091,9 @@ impl SecondaryIndex {
     /// load attempted when absent), then run `search` under the
     /// cache lock. When `materialize` is set the tail is merged
     /// into the sorted run first (query path); otherwise the tail
-    /// is left in place (write-path membership checks merge only
-    /// past [`TAIL_MERGE_THRESHOLD`]). Returns `None` when no
+    /// stays as sorted prefix + bounded unsorted suffix (write-path
+    /// membership checks consolidate/merge only geometrically).
+    /// Returns `None` when no
     /// faithful entries are available (not built yet — the caller
     /// schedules a background build and falls back to a scan).
     #[allow(clippy::too_many_arguments)]
@@ -1161,17 +1158,53 @@ impl SecondaryIndex {
             c.tail.extend(fresh);
             c.rows = rows;
         }
-        if materialize || c.tail.len() > TAIL_MERGE_THRESHOLD {
+        if materialize {
             Self::merge_tail(c);
+        } else {
+            // Write path: keep the tail as sorted-prefix + bounded
+            // unsorted suffix. Consolidate a long suffix into the
+            // prefix (sort suffix, merge runs), and merge into the
+            // main run only geometrically — a single-row probe must
+            // never re-materialise the whole sorted run.
+            if c.tail.len() - c.tail_sorted > SUFFIX_CONSOLIDATE_AT {
+                c.tail[c.tail_sorted..].sort();
+                if c.tail_sorted > 0 {
+                    let suffix = c.tail.split_off(c.tail_sorted);
+                    let mut prefix = std::mem::take(&mut c.tail).into_iter().peekable();
+                    let merged_cap = prefix.len() + suffix.len();
+                    let mut merged = Vec::with_capacity(merged_cap);
+                    // Both runs are sorted; move entries out of the
+                    // owned vecs (no key clones).
+                    let mut suf_owned = suffix.into_iter().peekable();
+                    loop {
+                        match (prefix.peek(), suf_owned.peek()) {
+                            (Some(p), Some(s)) if s.0 < p.0 || (s.0 == p.0 && s.1 < p.1) => {
+                                merged.push(suf_owned.next().expect("peeked"));
+                            }
+                            (Some(_), _) => merged.push(prefix.next().expect("peeked")),
+                            (None, Some(_)) => merged.push(suf_owned.next().expect("peeked")),
+                            (None, None) => break,
+                        }
+                    }
+                    c.tail = merged;
+                }
+                c.tail_sorted = c.tail.len();
+            }
+            let merge_at = (c.entries.len() / 8).max(MAIN_MERGE_MIN_TAIL);
+            if c.tail.len() > merge_at {
+                Self::merge_tail(c);
+            }
         }
         Some(search(c))
     }
 
-    /// Whether any of `keys` (order-encoded full index keys) is
-    /// present in `date`'s partition, or `None` when the partition
-    /// is not ready (caller falls back to a scan-based check or
-    /// schedules a build). Batch-aware: one tail hash-set serves
-    /// the whole key slice.
+    /// Whether any of `keys` (order-encoded full index keys,
+    /// sorted ascending — the batch callers sort once) is present
+    /// in `date`'s partition, or `None` when the partition is not
+    /// ready (caller falls back to a scan-based check or schedules
+    /// a build). Searches the sorted main run and the sorted tail
+    /// prefix with galloping/merge probes and the bounded unsorted
+    /// tail suffix by scan or one hash-set per call.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn contains_keys(
         &self,
@@ -1195,20 +1228,70 @@ impl SecondaryIndex {
             dict,
             false,
             |c: &PartitionCache| {
-                let tail_set: HashSet<&[u8]> = if c.tail.is_empty() {
-                    HashSet::new()
+                if contains_in_sorted_run(&c.entries, keys) {
+                    return true;
+                }
+                let (sorted_tail, suffix) = c.tail.split_at(c.tail_sorted);
+                if contains_in_sorted_run(sorted_tail, keys) {
+                    return true;
+                }
+                if suffix.is_empty() {
+                    return false;
+                }
+                if keys.len() <= 8 {
+                    keys.iter().any(|k| suffix.iter().any(|(ek, _)| ek == k))
                 } else {
-                    c.tail.iter().map(|(k, _)| k.as_slice()).collect()
-                };
-                keys.iter().any(|key| {
-                    let at = lower_bound(&c.entries, key);
-                    (at < c.entries.len() && c.entries[at].0 == *key)
-                        || tail_set.contains(key.as_slice())
-                })
+                    let set: HashSet<&[u8]> = suffix.iter().map(|(k, _)| k.as_slice()).collect();
+                    keys.iter().any(|k| set.contains(k.as_slice()))
+                }
             },
         )?;
         Some(found)
     }
+}
+
+/// Whether any sorted `keys` batch key occurs in a sorted entry
+/// run. Dense batches merge-scan both runs once; sparse batches
+/// gallop from the previous hit position (keys are ascending, so
+/// the lower bound only moves forward).
+fn contains_in_sorted_run(entries: &[(Vec<u8>, u32)], keys: &[Vec<u8>]) -> bool {
+    if entries.is_empty() || keys.is_empty() {
+        return false;
+    }
+    if keys.len() > 64 && keys.len() > entries.len() / 64 {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < entries.len() && j < keys.len() {
+            match entries[i].0.as_slice().cmp(keys[j].as_slice()) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        return false;
+    }
+    let mut cursor = 0usize;
+    for key in keys {
+        cursor = lower_bound_from(entries, key, cursor);
+        if cursor < entries.len() && entries[cursor].0.as_slice() == key.as_slice() {
+            return true;
+        }
+    }
+    false
+}
+
+/// First index `>= key` in `entries`, searching from `start`
+/// (invariant: `entries[..start]` are all `< key`, valid because
+/// batch keys arrive ascending and the cursor is the previous
+/// lower bound). Exponential gallop + binary search in the window.
+fn lower_bound_from(entries: &[(Vec<u8>, u32)], key: &[u8], start: usize) -> usize {
+    let mut lo = start.min(entries.len());
+    let mut step = 1usize;
+    while lo + step < entries.len() && entries[lo + step].0.as_slice() < key {
+        lo += step;
+        step = step.saturating_mul(2);
+    }
+    let hi = (lo + step).min(entries.len());
+    lo + entries[lo..hi].partition_point(|(k, _)| k.as_slice() < key)
 }
 
 /// First index whose key is `>= bound`.
@@ -1784,16 +1867,257 @@ pub(crate) fn ordered_key_of(row: &[Value], idxs: &[usize]) -> Option<Vec<u8>> {
     if has_null_component(row, idxs) {
         return None;
     }
-    let vals: Vec<Value> = idxs.iter().map(|&i| row[i].clone()).collect();
-    Some(encode_ordered_key(&vals))
+    let mut out = Vec::with_capacity(idxs.len() * 8);
+    for &i in idxs {
+        encode_ordered_component(&mut out, &row[i]);
+    }
+    Some(out)
 }
 
-/// Whether any of `keys` (order-encoded full index keys for `def`)
-/// already exists in `handle`'s table, answered from the built
-/// index entries (binary search per partition + one tail hash-set
-/// per partition). `None` when any partition is not ready yet —
-/// the caller re-schedules the background build and falls back to
-/// the scan-based canonical-key check (never to skipping).
+/// Live order-encoded keys of `def`'s columns in `table`, sorted
+/// ascending, scanned through the SELECT executor (tombstones /
+/// UPDATE patches already applied), skipping NULL-component rows.
+/// The scan fallback for batch UNIQUE checks (index not ready yet).
+pub(crate) fn existing_ordered_keys(
+    engine: &crate::Engine,
+    table: &str,
+    def: &IndexDef,
+) -> Result<Vec<Vec<u8>>> {
+    let schema_cols = def.columns.to_vec();
+    let rows = super::keyed::scan_rows(engine, table, &schema_cols)?;
+    // `scan_rows` returns rows in `def.columns` order; encode with
+    // positional indexes over that projection.
+    let idxs: Vec<usize> = (0..def.columns.len()).collect();
+    let mut keys: Vec<Vec<u8>> = rows
+        .iter()
+        .filter_map(|row| ordered_key_of(row, &idxs))
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+/// Whether two ascending key slices share any key (merge scan).
+pub(crate) fn sorted_sets_intersect(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].as_slice().cmp(b[j].as_slice()) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    false
+}
+
+/// Merge one landed chunk's keys into the sorted accumulator for a
+/// COPY transaction: sorts `chunk`, rejects duplicates within the
+/// chunk or against `acc`, then merges (moving key vecs, no
+/// clones). Returns `false` on duplicate; `acc` then holds the
+/// merged prefix (the caller aborts the transaction either way).
+pub(crate) fn merge_sorted_unique(acc: &mut Vec<Vec<u8>>, chunk: &mut Vec<Vec<u8>>) -> bool {
+    chunk.sort();
+    if chunk.windows(2).any(|w| w[0] == w[1]) {
+        return false;
+    }
+    if acc.is_empty() {
+        *acc = std::mem::take(chunk);
+        return true;
+    }
+    let mut merged = Vec::with_capacity(acc.len() + chunk.len());
+    let mut a = std::mem::take(acc).into_iter().peekable();
+    let mut b = std::mem::take(chunk).into_iter().peekable();
+    let mut dup = false;
+    loop {
+        match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x == y => {
+                dup = true;
+                merged.push(a.next().expect("peeked"));
+                b.next().expect("peeked");
+            }
+            (Some(x), Some(y)) if x < y => {
+                merged.push(a.next().expect("peeked"));
+            }
+            (Some(_), Some(_)) => {
+                merged.push(b.next().expect("peeked"));
+            }
+            (Some(_), None) => merged.push(a.next().expect("peeked")),
+            (None, Some(_)) => merged.push(b.next().expect("peeked")),
+            (None, None) => break,
+        }
+    }
+    *acc = merged;
+    !dup
+}
+
+/// Encode one key component straight from a typed column vector
+/// (mirrors `keyed::column_data_rows` sentinel semantics exactly,
+/// without materialising [`Value`] rows or cloning strings).
+/// `Ok(false)` means NULL component (row exempt from UNIQUE).
+fn encode_column_component(
+    out: &mut Vec<u8>,
+    def: &ColumnDef,
+    col: &ColumnData,
+    row: usize,
+    symbols: &SymSnapshot,
+) -> Result<bool> {
+    Ok(match (def.ty, col) {
+        (ColumnType::Bool, ColumnData::Bool(v)) => match v.get(row) {
+            Some(b) => {
+                out.push(1);
+                out.push(u8::from(*b != 0));
+                true
+            }
+            None => false,
+        },
+        (ColumnType::Short, ColumnData::Short(v)) => match v.get(row) {
+            Some(x) if *x != SHORT_NULL => {
+                push_i64_component(out, i64::from(*x));
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Int, ColumnData::Int(v)) => match v.get(row) {
+            Some(x) if *x != INT_NULL => {
+                push_i64_component(out, i64::from(*x));
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Long, ColumnData::Long(v)) => match v.get(row) {
+            Some(x) if *x != LONG_NULL => {
+                push_i64_component(out, *x);
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Real, ColumnData::Real(v)) => match v.get(row) {
+            Some(x) if !x.is_nan() => {
+                push_ordered_float(out, f64::from(*x));
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Float, ColumnData::Float(v)) => match v.get(row) {
+            Some(x) if !x.is_nan() => {
+                push_ordered_float(out, *x);
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Symbol, ColumnData::SymbolStr(v)) => match v.get(row) {
+            Some(Some(s)) => {
+                push_len_prefixed(out, 4, s.as_bytes());
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Symbol, ColumnData::Symbol(v)) => {
+            let idx = v.get(row).copied().unwrap_or(SYMBOL_NULL);
+            if idx == SYMBOL_NULL {
+                false
+            } else {
+                match symbols.get_str(idx) {
+                    Some(s) => {
+                        push_len_prefixed(out, 4, s.as_bytes());
+                        true
+                    }
+                    None => {
+                        return Err(Error::TypeError(format!(
+                            "internal: symbol index {idx} in keyed append is unresolvable"
+                        )))
+                    }
+                }
+            }
+        }
+        (ColumnType::Timestamp, ColumnData::Timestamp(v)) => match v.get(row) {
+            Some(x) if *x != TIMESTAMP_NULL => {
+                push_i64_component(out, *x);
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Numeric, ColumnData::Numeric8(v)) => match v.get(row) {
+            Some(c) if *c != NUMERIC8_NULL => {
+                let d = Decimal::from_coeff8(*c, numeric_scale(def.typmod) as i32);
+                push_len_prefixed(out, 5, super::keyed::decimal_key_string(&d).as_bytes());
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Numeric, ColumnData::Numeric16(v)) => match v.get(row) {
+            Some(c) if *c != NUMERIC16_NULL => {
+                let d = Decimal::from_coeff16(*c, numeric_scale(def.typmod) as i32);
+                push_len_prefixed(out, 5, super::keyed::decimal_key_string(&d).as_bytes());
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Numeric, ColumnData::NumericVar(v)) => match v.get(row) {
+            Some(Some(d)) => {
+                push_len_prefixed(out, 5, super::keyed::decimal_key_string(d).as_bytes());
+                true
+            }
+            _ => false,
+        },
+        (ColumnType::Uuid, ColumnData::Uuid(v)) => match v.get(row) {
+            Some(u) if *u != UUID_NULL => {
+                out.push(6);
+                out.extend_from_slice(u.as_bytes());
+                true
+            }
+            _ => false,
+        },
+        _ => {
+            return Err(Error::TypeError(format!(
+                "internal: column {:?} type mismatch in keyed append",
+                def.name
+            )))
+        }
+    })
+}
+
+/// Order-encoded keys of the `idxs` components of every row of one
+/// partition's typed `columns` (schema order), skipping
+/// NULL-component rows. One allocation per key, no [`Value`]
+/// materialisation and no string clones (symbol ids encode from
+/// the dictionary snapshot in place).
+pub(crate) fn ordered_keys_of_columns(
+    schema: &[ColumnDef],
+    columns: &[ColumnData],
+    idxs: &[usize],
+    symbols: &SymSnapshot,
+) -> Result<Vec<Vec<u8>>> {
+    let nrows = columns.first().map_or(0, ColumnData::len);
+    if columns.len() != schema.len() {
+        return Err(Error::TypeError(format!(
+            "internal: keyed append has {} column vectors for {} schema columns",
+            columns.len(),
+            schema.len()
+        )));
+    }
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(nrows);
+    for r in 0..nrows {
+        let mut key = Vec::with_capacity(idxs.len() * 8);
+        let mut null = false;
+        for &idx in idxs {
+            if !encode_column_component(&mut key, &schema[idx], &columns[idx], r, symbols)? {
+                null = true;
+                break;
+            }
+        }
+        if !null {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether any of `keys` (order-encoded full index keys for `def`,
+/// sorted ascending) already exists in `handle`'s table, answered
+/// from the built index entries (galloping/merge search per
+/// partition). `None` when any partition is not ready yet — the
+/// caller re-schedules the background build and falls back to the
+/// scan-based ordered-key check (never to skipping).
 pub(crate) fn index_contains_any(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -1895,6 +2219,7 @@ pub(crate) fn update_unique_via_index(
         }
         to_check.push(k);
     }
+    to_check.sort();
     match index_contains_any(engine, handle, def, &to_check) {
         Some(true) => Some(Err(unique_violation_index(def))),
         Some(false) => Some(Ok(())),

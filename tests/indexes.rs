@@ -597,6 +597,102 @@ fn unique_delete_then_reinsert_allowed() {
     });
 }
 
+/// Batch UNIQUE check across types and key orderings: keys are
+/// encoded once, sorted, and merge-checked — every type's ordered
+/// encoding must agree with the values the scan fallback and the
+/// built index runs produce (differential vs a hand-written model).
+#[test]
+fn unique_batch_across_types_and_orderings() {
+    both_backends(|engine| {
+        // LONG: shuffled batch, then probes at head/middle/tail of
+        // the sorted order, plus an intra-batch duplicate.
+        ok(engine, "CREATE TABLE tl (a LONG, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_tl ON tl (a)");
+        ok(
+            engine,
+            "INSERT INTO tl VALUES (5,0),(1,0),(9,0),(-3,0),(7,0),(3,0)",
+        );
+        for dup in [5, 1, 9, -3, 7, 3] {
+            let _ = unique_err(engine, &format!("INSERT INTO tl VALUES ({dup}, 1)"));
+        }
+        ok(engine, "INSERT INTO tl VALUES (4, 0), (6, 0)");
+        let _ = unique_err(engine, "INSERT INTO tl VALUES (8, 0), (2, 0), (8, 1)");
+        assert_eq!(count(engine, "tl"), 8, "dup batch partially landed");
+        ok(engine, "INSERT INTO tl VALUES (8, 0), (2, 0)");
+        assert_eq!(count(engine, "tl"), 10);
+
+        // DOUBLE: -0.0 and 0.0 are the same key; NULLs exempt.
+        ok(engine, "CREATE TABLE td (a DOUBLE, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_td ON td (a)");
+        ok(
+            engine,
+            "INSERT INTO td VALUES (0.0, 1), (1.5, 2), (-2.5, 3)",
+        );
+        let _ = unique_err(engine, "INSERT INTO td VALUES (-0.0, 4)");
+        let _ = unique_err(engine, "INSERT INTO td VALUES (1.5, 4)");
+        ok(
+            engine,
+            "INSERT INTO td VALUES (NULL, 5), (NULL, 6), (2.5, 7)",
+        );
+        assert_eq!(count(engine, "td"), 6);
+
+        // TIMESTAMP + SYMBOL composite.
+        ok(engine, "CREATE TABLE tt (ts TIMESTAMP, sym SYMBOL, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_tt ON tt (ts, sym)");
+        ok(
+            engine,
+            "INSERT INTO tt VALUES ('2026-01-05 10:00:00', 'AAA', 1), ('2026-01-05 11:00:00', 'AAA', 2), ('2026-01-05 10:00:00', 'BBB', 3)",
+        );
+        let _ = unique_err(
+            engine,
+            "INSERT INTO tt VALUES ('2026-01-05 10:00:00', 'AAA', 4)",
+        );
+        ok(
+            engine,
+            "INSERT INTO tt VALUES ('2026-01-05 11:00:00', 'BBB', 5)",
+        );
+        assert_eq!(count(engine, "tt"), 4);
+
+        // SYMBOL single-column (grouped path) via the same seam.
+        ok(engine, "CREATE TABLE tss (sym SYMBOL, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_tss ON tss (sym)");
+        ok(
+            engine,
+            "INSERT INTO tss VALUES ('CCC', 1), ('AAA', 2), ('BBB', 3)",
+        );
+        let _ = unique_err(engine, "INSERT INTO tss VALUES ('BBB', 4), ('DDD', 5)");
+        assert_eq!(count(engine, "tss"), 3);
+        ok(engine, "INSERT INTO tss VALUES ('DDD', 5)");
+        assert_eq!(count(engine, "tss"), 4);
+    });
+}
+
+/// Sustained appends past the tail-consolidation threshold: the
+/// sorted-prefix + unsorted-suffix tail must keep answering
+/// membership probes exactly (no stale merge, no missed dup).
+#[test]
+fn unique_tail_consolidation_keeps_probes_exact() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (a LONG, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        // 40 batches x 250 rows = 10_000 appends, keys in reverse
+        // order per batch (worst case for the unsorted suffix).
+        for batch in 0..40 {
+            let lo = batch * 250;
+            let vals: Vec<String> = (0..250).map(|k| format!("({}, 0)", lo + 249 - k)).collect();
+            ok(engine, &format!("INSERT INTO t VALUES {}", vals.join(", ")));
+            // Probes against the first key ever landed, the latest
+            // batch's head, and a not-yet-landed key.
+            let _ = unique_err(engine, "INSERT INTO t VALUES (0, 1)");
+            let _ = unique_err(engine, &format!("INSERT INTO t VALUES ({lo}, 1)"));
+            let _ = unique_err(engine, &format!("INSERT INTO t VALUES ({}, 1)", lo + 249));
+        }
+        assert_eq!(count(engine, "t"), 10_000);
+        ok(engine, "INSERT INTO t VALUES (10_000, 1)");
+        assert_eq!(count(engine, "t"), 10_001);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // DDL surface: names, IF [NOT] EXISTS, DROP TABLE / RENAME / DROP COLUMN.
 // ---------------------------------------------------------------------------
@@ -1129,6 +1225,59 @@ mod server_tests {
             .await
             .expect("copy null again");
         assert_eq!(count(&engine, "t"), 5);
+
+        drop(client);
+        server.shutdown().await;
+    }
+
+    /// Multi-chunk COPY (test server chunk = 2 rows): duplicates
+    /// across chunk boundaries are caught by the sorted-accumulator
+    /// merge at `land`; duplicates against committed data by the
+    /// commit check. Either way the COPY lands zero rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copy_unique_across_chunks_atomic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("open"));
+        ok(&engine, "CREATE TABLE t (a LONG, b LONG)");
+        ok(&engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        ok(&engine, "INSERT INTO t VALUES (100, 1)");
+        let server = pg_start(Arc::clone(&engine), pg_config(None))
+            .await
+            .expect("pg start");
+        let port = server.local_addr().port();
+        let client = connect(port).await;
+
+        // Duplicate across chunks (rows 1 and 5, chunk size 2): fail, 0 landed.
+        let err = copy_in(
+            &client,
+            "COPY t FROM STDIN",
+            "10\t1\n11\t1\n12\t1\n13\t1\n10\t2\n",
+        )
+        .await
+        .expect_err("cross-chunk dup");
+        assert_eq!(db_code(&err).as_deref(), Some("23505"), "{err:?}");
+        assert_eq!(count(&engine, "t"), 1, "failed COPY landed rows");
+
+        // Duplicate vs committed data in a later chunk: fail, 0 landed.
+        let err = copy_in(
+            &client,
+            "COPY t FROM STDIN",
+            "20\t1\n21\t1\n22\t1\n100\t1\n",
+        )
+        .await
+        .expect_err("dup vs committed in later chunk");
+        assert_eq!(db_code(&err).as_deref(), Some("23505"), "{err:?}");
+        assert_eq!(count(&engine, "t"), 1);
+
+        // Clean multi-chunk payload lands fully, unsorted keys included.
+        copy_in(
+            &client,
+            "COPY t FROM STDIN",
+            "9\t1\n3\t1\n7\t1\n1\t1\n8\t1\n2\t1\n",
+        )
+        .await
+        .expect("clean copy");
+        assert_eq!(count(&engine, "t"), 7);
 
         drop(client);
         server.shutdown().await;
