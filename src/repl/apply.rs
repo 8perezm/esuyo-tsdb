@@ -2041,7 +2041,9 @@ impl crate::Engine {
         );
         let mut plans: Vec<ApplyPlan> = Vec::with_capacity(partitions.len());
         for part in partitions {
-            let part_root = root.join(part.date.to_string()).join(handle.name());
+            // H2: resolve the live tier location (partition may live
+            // in warm/cold) instead of hardcoding the hot root.
+            let part_root = crate::tiering::date_root_on_disk(root, part.date).join(handle.name());
             let live_layout = current_layout_desc(&part_root)?;
             if live_layout != part.layout {
                 let reason = format!(
@@ -2226,7 +2228,9 @@ impl crate::Engine {
         );
         let mut plans: Vec<UpdateApplyPlan> = Vec::with_capacity(partitions.len());
         for part in partitions {
-            let part_root = root.join(part.date.to_string()).join(handle.name());
+            // H2: resolve the live tier location (partition may live
+            // in warm/cold) instead of hardcoding the hot root.
+            let part_root = crate::tiering::date_root_on_disk(root, part.date).join(handle.name());
             let live_layout = current_layout_desc(&part_root)?;
             if live_layout != part.layout {
                 let reason = format!(

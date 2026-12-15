@@ -195,14 +195,39 @@ pub fn register_handle(handle: &Arc<crate::sql::catalog::TableHandle>) {
 }
 
 /// Resolve the registered handle for a job's partition root
-/// (`<engine>/<date>/<table>`), if one is live.
+/// (`<tier_root>/<date>/<table>`), if one is live. M11: a tiered
+/// partition's parent root is the warm/cold root, not the engine data
+/// root the handle was registered under, so fall back to matching the
+/// handle's own tier-aware partition path for that date.
 pub(crate) fn lookup_handle(part_root: &Path) -> Option<Arc<crate::sql::catalog::TableHandle>> {
     let table_name = part_root.file_name()?;
-    let engine_root = part_root.parent()?.parent()?;
-    let key = engine_root.join(table_name);
+    let date = part_root
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|s| crate::types::Date::parse(s).ok());
     let mut state = coord().state.lock().expect("bg-seal state");
     state.handles.retain(|_, w| w.upgrade().is_some());
-    state.handles.get(&key).and_then(|w| w.upgrade())
+    if let Some(engine_root) = part_root.parent().and_then(|p| p.parent()) {
+        let key = engine_root.join(table_name);
+        if let Some(h) = state.handles.get(&key).and_then(|w| w.upgrade()) {
+            return Some(h);
+        }
+    }
+    let date = date?;
+    let table_name = table_name.to_str()?;
+    for w in state.handles.values() {
+        let Some(h) = w.upgrade() else { continue };
+        if h.name() != table_name {
+            continue;
+        }
+        if let Some(table) = h.disk_table_clone() {
+            if table.partition_path_bg(date) == part_root {
+                return Some(h);
+            }
+        }
+    }
+    None
 }
 
 /// Register an engine's replication state under its data root so

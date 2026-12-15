@@ -17,11 +17,32 @@ use std::time::{Duration, Instant};
 use esuyo_tsdb::ops::{backup_data_dir, restore_backup};
 use esuyo_tsdb::tiering::{today_date, MoveOptions, HOT_TIER};
 use esuyo_tsdb::{
-    set_tier_fault, set_tier_free_space_override, Batch, ColumnData, ColumnDef, ColumnType,
-    Database, Date, Engine, EngineOptions, QueryResult, TIER_FAULT_AFTER_BEGIN,
-    TIER_FAULT_AFTER_COMMIT, TIER_FAULT_AFTER_COPY, TIER_FAULT_AFTER_DST_RENAME,
-    TIER_FAULT_AFTER_SRC_DELETE, TIER_FAULT_AFTER_SWITCH, TIER_FAULT_MID_COPY,
+    append_pause_reached, arm_append_pause_for, release_append_pause, set_tier_fault,
+    set_tier_free_space_override, Batch, ColumnData, ColumnDef, ColumnType, Database, Date, Engine,
+    EngineOptions, QueryResult, TIER_FAULT_AFTER_BEGIN, TIER_FAULT_AFTER_COMMIT,
+    TIER_FAULT_AFTER_COPY, TIER_FAULT_AFTER_DST_RENAME, TIER_FAULT_AFTER_SRC_DELETE,
+    TIER_FAULT_AFTER_SWITCH, TIER_FAULT_MID_COPY, TIER_FAULT_MID_COPY_REAL,
 };
+
+fn journal_files(hot: &Path) -> Vec<PathBuf> {
+    fs::read_dir(hot)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.starts_with(".tier-move-") && n.ends_with(".journal")
+                })
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn staging_entries(root: &Path) -> usize {
+    fs::read_dir(root.join(".tier-staging"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0)
+}
 
 const CREATE: &str = "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)";
 
@@ -386,8 +407,23 @@ fn crash_case(fault: &'static str, expect_tier: &str) {
         "fault {fault}: wrong settled tier"
     );
     assert!(
-        !hot.join(".tier-move-2026.12.11.journal").exists(),
+        journal_files(&hot).is_empty(),
         "fault {fault}: journal must be settled by recovery"
+    );
+    assert_eq!(
+        staging_entries(&warm),
+        0,
+        "fault {fault}: no stray staging after recovery"
+    );
+    assert_eq!(
+        hot.join("2026.12.11").is_dir(),
+        expect_tier == "hot",
+        "fault {fault}: exactly one live copy (hot)"
+    );
+    assert_eq!(
+        warm.join("2026.12.11").is_dir(),
+        expect_tier == "warm",
+        "fault {fault}: exactly one live copy (warm)"
     );
     // And the engine keeps working from whichever side we settled on.
     ok(
@@ -465,7 +501,7 @@ fn full_target_disk_refused_before_journal() {
     set_tier_free_space_override(None);
     assert!(err.to_string().contains("free"), "{err}");
     assert!(
-        !hot.join(".tier-move-2026.12.11.journal").exists(),
+        journal_files(&hot).is_empty(),
         "free-space refusal happens before any journal"
     );
     assert_eq!(tier_of_date(&engine, "2026.12.11"), "hot");
@@ -681,11 +717,11 @@ fn tier_policy_moves_by_age_and_persists() {
     let moved = registry
         .run_policy_pass(today_date(), 0)
         .expect("policy pass");
-    // The 1970.01.01 schema-stamp dir also ages into cold; the count
-    // assertion is on the seeded dates' placements below.
+    // The 1970.01.01 schema-stamp sentinel is never listed/policy-moved.
+    assert_eq!(moved, 2, "policy moves only the two aged seeded dates");
     assert!(
-        moved >= 2,
-        "policy must move the aged seeded dates: {moved}"
+        !tiers_map(&engine).iter().any(|(d, _)| d == "1970.01.01"),
+        "schema-stamp sentinel must not be listed"
     );
     assert_eq!(tier_of_date(&engine, &days_ago_dir(800)), "cold");
     assert_eq!(tier_of_date(&engine, &days_ago_dir(100)), "warm");
@@ -957,6 +993,20 @@ async fn server_binary_tier_flag_moves_partition() {
             fs::read_to_string(&log).unwrap_or_default()
         )
     });
+    // H3: tier statements must reach the engine over pgwire (not be
+    // swallowed by the SET/SHOW session classifier).
+    client
+        .simple_query("SET TIER POLICY warm AFTER '1 days'")
+        .await
+        .unwrap_or_else(|e| panic!("SET TIER POLICY over pgwire: {e}"));
+    assert!(
+        data.join(".tier-policy").exists(),
+        "SET TIER POLICY over pgwire must persist .tier-policy"
+    );
+    client
+        .simple_query("SHOW TIERS")
+        .await
+        .unwrap_or_else(|e| panic!("SHOW TIERS over pgwire: {e}"));
     client
         .simple_query("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5, 10), ('2026-12-11 10:01:00', 'MSFT', 402.25, 20)")
         .await
@@ -989,4 +1039,587 @@ async fn server_binary_tier_flag_moves_partition() {
         warm.join("2026.12.11").is_dir(),
         "server moved files to warm tier"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the tiering review defects (H1–H4, M1–M14, L1/L2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn h1_move_waits_for_in_flight_append() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(tiered_engine(&hot, &[("warm".to_string(), warm.clone())]));
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 200, 0);
+
+    struct ReleaseOnDrop;
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            release_append_pause();
+        }
+    }
+    let _release = ReleaseOnDrop;
+    arm_append_pause_for("trades");
+
+    let inserter = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            engine.execute("INSERT INTO trades VALUES ('2026-12-11 12:00:00', 'ZZ', 1.0, 99999)")
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !append_pause_reached() {
+        assert!(Instant::now() < deadline, "append never reached pause hook");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let move_started = Arc::new(AtomicBool::new(false));
+    let move_done = Arc::new(AtomicBool::new(false));
+    let mover = {
+        let engine = Arc::clone(&engine);
+        let started = Arc::clone(&move_started);
+        let done = Arc::clone(&move_done);
+        std::thread::spawn(move || {
+            started.store(true, Ordering::SeqCst);
+            let r = engine.execute("MOVE PARTITION '2026-12-11' TO TIER warm");
+            done.store(true, Ordering::SeqCst);
+            r
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !move_started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "mover never started");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !move_done.load(Ordering::SeqCst),
+        "MOVE must wait for the in-flight append's TierWriteGuard"
+    );
+    release_append_pause();
+    inserter
+        .join()
+        .expect("inserter thread")
+        .expect("paused insert must succeed");
+    mover
+        .join()
+        .expect("mover thread")
+        .expect("move must succeed after insert completes");
+
+    assert_eq!(count_of(&engine), 201);
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+    // Model checksum: every acknowledged row present exactly once.
+    let mut got: Vec<i64> = text_rows(&engine, "SELECT qty FROM trades ORDER BY qty")
+        .into_iter()
+        .map(|r| r[0].as_deref().expect("qty").parse().expect("numeric"))
+        .collect();
+    got.sort_unstable();
+    got.dedup();
+    assert_eq!(got.len(), 201, "duplicate or missing rows after race");
+    assert!(got.contains(&99999), "paused insert row lost");
+    // All column files agree on row count (no torn append mid-move).
+    let n = text_rows(
+        &engine,
+        "SELECT COUNT(*), COUNT(qty), COUNT(px), COUNT(sym) FROM trades",
+    );
+    assert_eq!(n[0], vec![Some("201".to_string()); 4]);
+}
+
+#[test]
+fn h1_concurrent_writers_and_move_loop_match_model() {
+    use std::sync::Barrier;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(tiered_engine(&hot, &[("warm".to_string(), warm.clone())]));
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 100, 0);
+
+    const WRITERS: usize = 3;
+    const PER_WRITER: i64 = 80;
+    const MOVES: usize = 30;
+    let barrier = Arc::new(Barrier::new(WRITERS + 1));
+    let mut writers = Vec::new();
+    for t in 0..WRITERS {
+        let engine = Arc::clone(&engine);
+        let barrier = Arc::clone(&barrier);
+        writers.push(std::thread::spawn(move || -> Result<(), String> {
+            barrier.wait();
+            for i in 0..PER_WRITER {
+                let qty = 1_000_000 + (t as i64) * 10_000 + i;
+                engine
+                    .execute(&format!(
+                        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'W{t}', 2.5, {qty})"
+                    ))
+                    .map_err(|e| format!("writer {t} insert {i}: {e}"))?;
+            }
+            Ok(())
+        }));
+    }
+    let mover = {
+        let engine = Arc::clone(&engine);
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || -> Result<(), String> {
+            barrier.wait();
+            for i in 0..MOVES {
+                let target = if i % 2 == 0 { "warm" } else { "hot" };
+                engine
+                    .execute(&format!("MOVE PARTITION '2026-12-11' TO TIER {target}"))
+                    .map_err(|e| format!("move {i} to {target}: {e}"))?;
+            }
+            Ok(())
+        })
+    };
+    for (i, w) in writers.into_iter().enumerate() {
+        if let Err(e) = w.join().expect("writer panicked") {
+            panic!("{e}");
+        }
+        let _ = i;
+    }
+    mover
+        .join()
+        .expect("mover panicked")
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let mut expected: Vec<i64> = (0..100).collect();
+    for t in 0..WRITERS {
+        for i in 0..PER_WRITER {
+            expected.push(1_000_000 + (t as i64) * 10_000 + i);
+        }
+    }
+    expected.sort_unstable();
+    let mut got: Vec<i64> = text_rows(&engine, "SELECT qty FROM trades ORDER BY qty")
+        .into_iter()
+        .map(|r| r[0].as_deref().expect("qty").parse().expect("numeric"))
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, expected, "row set diverged from model");
+    let n = text_rows(
+        &engine,
+        "SELECT COUNT(*), COUNT(qty), COUNT(px), COUNT(sym) FROM trades",
+    );
+    let expected_len = expected.len().to_string();
+    assert_eq!(n[0], vec![Some(expected_len); 4]);
+}
+
+#[test]
+fn h4_missing_tier_root_fails_closed_for_reads_and_moves() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 30, 0);
+    seed(&engine, "2026-12-12", 100, 30, 1000);
+    ok(&engine, "MOVE PARTITION '2026-12-11' TO TIER warm");
+    assert_eq!(count_of(&engine), 60);
+
+    // Unmount/remove the live warm root while the server is running.
+    let gone = tmp.path().join("warm-unmounted");
+    fs::rename(&warm, &gone).expect("hide warm root");
+
+    // Moving a hot partition to the missing root must fail and must
+    // NOT recreate the directory on the underlying filesystem.
+    let err = engine
+        .execute("MOVE PARTITION '2026-12-12' TO TIER warm")
+        .expect_err("missing tier root must refuse move");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("tier") && (msg.contains("missing") || msg.contains("unavailable")),
+        "unexpected move error: {err}"
+    );
+    assert!(
+        !warm.exists(),
+        "MOVE must never recreate a missing tier root"
+    );
+    let date = Date::new(2026, 12, 12).expect("date");
+    assert_eq!(
+        engine.tier_registry().expect("tier registry").tier_of(date),
+        "hot"
+    );
+
+    // Listing/introspection over a missing tier root fails with a
+    // clear tier-root error (not a bare ENOENT).
+    let err = engine
+        .execute("SHOW TIERS")
+        .expect_err("SHOW TIERS on missing tier root must fail clearly");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("tier") && (msg.contains("missing") || msg.contains("unavailable")),
+        "unexpected SHOW TIERS error: {err}"
+    );
+
+    // Reading a partition on the missing tier gives a clear tier-root
+    // error, not a misleading "corrupt column file".
+    let err = engine
+        .execute("SELECT COUNT(*) FROM trades")
+        .expect_err("query on missing tier root must fail");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("tier") && (msg.contains("missing") || msg.contains("unavailable")),
+        "unexpected read error: {err}"
+    );
+    assert!(
+        !msg.contains("corrupt column file"),
+        "missing tier root must not be reported as column corruption: {err}"
+    );
+
+    // Restoring the root restores visibility.
+    fs::rename(&gone, &warm).expect("restore warm root");
+    assert_eq!(count_of(&engine), 60);
+}
+
+#[test]
+fn m1_relative_tier_root_rejected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let err = match Engine::open_with_options(
+        &hot,
+        EngineOptions {
+            tiers: vec![("warm".to_string(), PathBuf::from("relative-warm"))],
+            ..Default::default()
+        },
+    ) {
+        Ok(_) => panic!("relative tier root must be rejected"),
+        Err(e) => e,
+    };
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("absolute"), "unexpected error: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn m2_symlink_tier_root_escape_rejected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    fs::create_dir_all(&hot).expect("hot dir");
+    // Symlinked ancestor: <link>/warm resolves to hot/warm.
+    let link = tmp.path().join("link-to-hot");
+    std::os::unix::fs::symlink(&hot, &link).expect("symlink hot");
+    let err = match Engine::open_with_options(
+        &hot,
+        EngineOptions {
+            tiers: vec![("warm".to_string(), link.join("warm"))],
+            ..Default::default()
+        },
+    ) {
+        Ok(_) => panic!("symlinked tier root escape must be rejected"),
+        Err(e) => e,
+    };
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("overlap") || msg.contains("symlink") || msg.contains("symbolic"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !hot.join("warm").exists(),
+        "must not create a tier inside hot"
+    );
+
+    // Final component itself is a symlink: also rejected.
+    let real_warm = tmp.path().join("real-warm");
+    fs::create_dir_all(&real_warm).expect("real warm");
+    let link_root = tmp.path().join("warm-link");
+    std::os::unix::fs::symlink(&real_warm, &link_root).expect("symlink warm");
+    let hot2 = tmp.path().join("hot2");
+    let err = match Engine::open_with_options(
+        &hot2,
+        EngineOptions {
+            tiers: vec![("warm".to_string(), link_root)],
+            ..Default::default()
+        },
+    ) {
+        Ok(_) => panic!("symlinked root itself must be rejected"),
+        Err(e) => e,
+    };
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("symbolic link"), "unexpected error: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn m3_move_preserves_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 25, 0);
+    let date_dir = hot.join("2026.12.11");
+    let table_dir = date_dir.join("trades");
+    for dir in [&date_dir, &table_dir] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+    }
+    for e in fs::read_dir(&table_dir).expect("read table dir") {
+        let p = e.expect("entry").path();
+        if p.is_file() {
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).expect("chmod file");
+        }
+    }
+    ok(&engine, "MOVE PARTITION '2026-12-11' TO TIER warm");
+    let moved_date = warm.join("2026.12.11");
+    let moved_table = moved_date.join("trades");
+    for dir in [&moved_date, &moved_table] {
+        let mode = fs::metadata(dir).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "dir {} mode {mode:o}", dir.display());
+    }
+    for e in fs::read_dir(&moved_table).expect("read moved table") {
+        let p = e.expect("entry").path();
+        if p.is_file() {
+            let mode = fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "file {} mode {mode:o}", p.display());
+        }
+    }
+}
+
+#[test]
+fn m5_failed_copy_cleans_journal_and_staging_synchronously() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 100, 0);
+    set_tier_fault(Some(TIER_FAULT_MID_COPY_REAL));
+    let err = engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+        .expect_err("simulated copy failure must fail the move");
+    set_tier_fault(None);
+    assert!(
+        err.to_string().contains("File too large"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        journal_files(&hot).is_empty(),
+        "failed copy must remove its journal synchronously"
+    );
+    assert_eq!(
+        staging_entries(&warm),
+        0,
+        "failed copy must remove its staging synchronously"
+    );
+    assert!(!warm.join(".tier-staging").exists());
+    assert_eq!(tier_of_date(&engine, "2026-12-11"), "hot");
+    assert_eq!(count_of(&engine), 100);
+
+    // Retry without a restart succeeds cleanly.
+    ok(&engine, "MOVE PARTITION '2026-12-11' TO TIER warm");
+    assert_eq!(tier_of_date(&engine, "2026-12-11"), "warm");
+    assert_eq!(count_of(&engine), 100);
+    assert!(journal_files(&hot).is_empty());
+}
+
+#[test]
+fn m6_pinned_prior_source_gives_clear_retryable_error_and_operator_copy_kept() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let cold = tmp.path().join("cold");
+    let db = Database::open_with_tiers(
+        &hot,
+        &[
+            ("warm".to_string(), warm.clone()),
+            ("cold".to_string(), cold.clone()),
+        ],
+    )
+    .expect("open db");
+    let mut table = db
+        .create_table(
+            "trades",
+            vec![
+                ColumnDef::new("ts", ColumnType::Timestamp).unwrap(),
+                ColumnDef::new("sym", ColumnType::Symbol).unwrap(),
+                ColumnDef::new("px", ColumnType::Float).unwrap(),
+                ColumnDef::new("qty", ColumnType::Long).unwrap(),
+            ],
+        )
+        .expect("create table");
+    let date = Date::new(2026, 12, 11).unwrap();
+    let base_ns = 1_765_440_000_000_000_000i64;
+    table
+        .append(
+            date,
+            Batch::new(vec![
+                ColumnData::Timestamp(vec![base_ns, base_ns + 1_000_000_000]),
+                ColumnData::symbol_strs(&["A", "B"]),
+                ColumnData::Float(vec![1.5, 2.5]),
+                ColumnData::Long(vec![10, 20]),
+            ]),
+        )
+        .expect("append");
+    table.flush().expect("flush");
+
+    let registry = db.tiers().clone();
+    let pin = registry.resolve_and_pin(date).expect("resolve+pin").1;
+    let opts = MoveOptions {
+        rate_bytes_per_sec: 0,
+        pin_wait: Duration::from_millis(20),
+    };
+    let outcome = db
+        .move_partition(date, "warm", opts)
+        .expect("first move with pinned source");
+    assert!(outcome.source_pending_delete);
+    assert!(hot.join("2026.12.11").is_dir());
+
+    // Moving back while the old hot source is pinned must fail with a
+    // clear retryable conflict, not a bare ENOENT.
+    let err = db
+        .move_partition(date, "hot", opts)
+        .expect_err("settling pinned prior source must error");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("pinned") || msg.contains("readers"),
+        "expected clear pinned-reader conflict, got: {err}"
+    );
+    assert!(
+        !msg.contains("os error 2"),
+        "must not be bare ENOENT: {err}"
+    );
+    assert_eq!(registry.tier_of(date), "warm");
+    assert_eq!(table.partition(date).unwrap().row_count().unwrap(), 2);
+
+    // Operator-placed copy in another tier is never deleted by cleanup
+    // (no matching COMMIT journal names it).
+    let op_dir = cold.join("2026.12.11").join("trades");
+    fs::create_dir_all(&op_dir).expect("operator dir");
+    fs::write(op_dir.join("keep"), b"operator").expect("operator file");
+    assert!(!registry.cleanup_pending_source(date).unwrap());
+    assert!(op_dir.join("keep").exists(), "operator copy must survive");
+
+    // Dropping the pin completes the deferred delete; move-back works.
+    drop(pin);
+    assert!(!hot.join("2026.12.11").exists());
+    db.move_partition(date, "hot", opts)
+        .expect("move back after pin drains");
+    assert_eq!(registry.tier_of(date), "hot");
+    assert!(journal_files(&hot).is_empty());
+    assert_eq!(table.partition(date).unwrap().row_count().unwrap(), 2);
+}
+
+#[test]
+fn m12_m13_sentinel_and_unknown_tier_validation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 10, 0);
+
+    // Sentinel never listed.
+    assert!(
+        !tiers_map(&engine).iter().any(|(d, _)| d == "1970.01.01"),
+        "1970.01.01 must not be listed"
+    );
+    // Explicit MOVE of sentinel refused.
+    let err = engine
+        .execute("MOVE PARTITION '1970.01.01' TO TIER warm")
+        .expect_err("sentinel move must fail");
+    assert!(
+        err.to_string().to_lowercase().contains("sentinel") || err.to_string().contains("1970"),
+        "unexpected sentinel error: {err}"
+    );
+    // Policy sweep never moves sentinel.
+    ok(
+        &engine,
+        "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER warm",
+    );
+    assert!(
+        !tiers_map(&engine).iter().any(|(d, _)| d == "1970.01.01"),
+        "policy must not expose sentinel"
+    );
+
+    // M13: unknown target tier rejected even when no dates match.
+    let err = engine
+        .execute("MOVE PARTITIONS OLDER THAN INTERVAL '100000 days' TO TIER nope")
+        .expect_err("unknown tier must be validated before selection");
+    assert!(
+        err.to_string().to_lowercase().contains("unknown tier") || err.to_string().contains("nope"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn h2_replicated_delete_update_on_tiered_partition() {
+    use esuyo_tsdb::{ReplMode, Role};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let leader_hot = tmp.path().join("leader");
+    let leader_warm = tmp.path().join("leader-warm");
+    let follower_hot = tmp.path().join("follower");
+    let follower_warm = tmp.path().join("follower-warm");
+    let (leader, lstate) = repl_engine_tiered(
+        &leader_hot,
+        ReplMode::Manual,
+        Role::Leader,
+        "tier-leader",
+        vec![("warm".to_string(), leader_warm.clone())],
+    );
+    let (follower, fstate) = repl_engine_tiered(
+        &follower_hot,
+        ReplMode::Manual,
+        Role::Replica,
+        "tier-follower",
+        vec![("warm".to_string(), follower_warm.clone())],
+    );
+
+    ok(&leader, CREATE);
+    seed(&leader, "2026-12-11", 0, 140, 0);
+    // Catch follower up on the seed records.
+    let wal = lstate.wal().expect("leader wal");
+    let seed_seq = lstate.applied_seq();
+    for seq in wal.first_seq().max(1)..=seed_seq {
+        if let Some(rec) = wal.read_at(seq).expect("read wal") {
+            follower
+                .apply_log_record(&rec)
+                .unwrap_or_else(|e| panic!("follower seed apply seq {seq}: {e}"));
+        }
+    }
+    assert_eq!(rows_of(&follower), rows_of(&leader));
+
+    // Move the partition to warm on BOTH nodes (node-local, not logged).
+    let seq_before_moves = lstate.applied_seq();
+    ok(&leader, "MOVE PARTITION '2026-12-11' TO TIER warm");
+    ok(&follower, "MOVE PARTITION '2026-12-11' TO TIER warm");
+    assert_eq!(
+        lstate.applied_seq(),
+        seq_before_moves,
+        "moves are node-local"
+    );
+    assert_eq!(tier_of_date(&leader, "2026-12-11"), "warm");
+    assert_eq!(tier_of_date(&follower, "2026-12-11"), "warm");
+
+    // Leader DELETE + UPDATE on the tiered partition.
+    ok(&leader, "DELETE FROM trades WHERE qty % 7 = 0");
+    ok(&leader, "UPDATE trades SET px = px + 1.0 WHERE qty % 5 = 0");
+    let after_seq = lstate.applied_seq();
+    for seq in seq_before_moves + 1..=after_seq {
+        if let Some(rec) = wal.read_at(seq).expect("read wal") {
+            follower
+                .apply_log_record(&rec)
+                .unwrap_or_else(|e| panic!("follower tiered apply seq {seq}: {e}"));
+        }
+    }
+    assert!(
+        follower
+            .replication()
+            .and_then(|s| s.apply_poison())
+            .is_none(),
+        "follower must not be poisoned by tiered DELETE/UPDATE apply"
+    );
+    assert_eq!(rows_of(&follower), rows_of(&leader));
+    assert_eq!(count_of(&follower), count_of(&leader));
+    assert_eq!(tier_of_date(&follower, "2026-12-11"), "warm");
+    assert!(
+        follower_warm.join("2026.12.11").join("trades").is_dir(),
+        "follower apply wrote to its warm tier"
+    );
+    assert!(
+        !follower_hot.join("2026.12.11").exists(),
+        "follower apply must not create a hot partition for a tiered date"
+    );
+    drop(fstate);
 }

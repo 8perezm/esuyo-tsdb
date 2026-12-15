@@ -10825,7 +10825,10 @@ impl CopyTxState {
                     if part.placement != TxPlacement::Segment {
                         continue;
                     }
-                    let part_root = root.join(part.date.to_string()).join(&self.table);
+                    // M10: the partition may be tiered; resolve the
+                    // live tier-aware partition root for the fsync.
+                    let part_root =
+                        crate::tiering::date_root_on_disk(root, part.date).join(&self.table);
                     for def in handle.schema() {
                         let path =
                             part_root.join(crate::partition::seg_file_name(self.txid, &def.name));

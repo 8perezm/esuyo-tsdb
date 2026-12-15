@@ -1692,12 +1692,24 @@ impl DiskTable {
         } else {
             Some(self.visible_count(date)?)
         };
-        let watermark = |physical: usize| -> Result<usize> {
+        let watermark = |physical: usize, part_path: &Path| -> Result<usize> {
             match visible {
-                Some(v) if v > physical => Err(Error::CorruptColumnFile(format!(
-                    "visible rows {v} exceed physical rows {physical} for partition {date} \
-                     (column files truncated outside the publish path?)"
-                ))),
+                Some(v) if v > physical => {
+                    // L2/H4: a missing partition directory is media loss
+                    // / a missing tier root, not "corrupt column files".
+                    if !part_path.is_dir() {
+                        return Err(Error::TierUnavailable(format!(
+                            "partition directory {} for {date} is missing (tier root \
+                             missing/unmounted or data removed externally); visible rows \
+                             {v} but no partition files are present",
+                            part_path.display()
+                        )));
+                    }
+                    Err(Error::CorruptColumnFile(format!(
+                        "visible rows {v} exceed physical rows {physical} for partition {date} \
+                         (column files truncated outside the publish path?)"
+                    )))
+                }
                 Some(v) => Ok(v),
                 None => Ok(physical),
             }
@@ -1711,7 +1723,7 @@ impl DiskTable {
             let rc_physical = p.live_row_count()?;
             p.pin_snapshot_state();
             drop(table);
-            let rc = watermark(rc_physical)?;
+            let rc = watermark(rc_physical, p.path())?;
             let deleted = if physical_only {
                 None
             } else {
@@ -1772,7 +1784,8 @@ impl DiskTable {
                         && entry.template.is_closed() == entry.closed)
                 {
                     entry.last_used = used;
-                    let rc = watermark(entry.row_count)?;
+                    let cached_path = entry.template.path().to_path_buf();
+                    let rc = watermark(entry.row_count, &cached_path)?;
                     let deleted = if physical_only {
                         None
                     } else {
@@ -1838,7 +1851,8 @@ impl DiskTable {
                     Error::TypeError("internal: partition cache entry vanished".into())
                 })?;
                 entry.last_used = used;
-                let rc_visible = watermark(rc)?;
+                let cached_path2 = entry.template.path().to_path_buf();
+                let rc_visible = watermark(rc, &cached_path2)?;
                 let deleted = if physical_only {
                     None
                 } else {
@@ -1897,6 +1911,7 @@ impl DiskTable {
         fresh.set_deleted_state(deleted.clone());
         fresh.set_updated_state(updated.clone());
         fresh.set_row_count_hint(rc);
+        let fresh_path = fresh.path().to_path_buf();
         let template = Arc::new(fresh);
         cache.clock += 1;
         let used = cache.clock;
@@ -1924,7 +1939,7 @@ impl DiskTable {
                 None => break,
             }
         }
-        let rc_visible = watermark(rc)?;
+        let rc_visible = watermark(rc, &fresh_path)?;
         let snap = template.snapshot_clone(rc_visible);
         Ok(DiskSnapshot {
             partition: Arc::new(snap),

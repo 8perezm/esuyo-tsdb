@@ -1563,8 +1563,12 @@ impl Engine {
                 cmd("MOVE", if outcome.already_there { 0 } else { 1 })
             }
             crate::tiering::TierStatement::MoveOlderThan { days, tier, table } => {
+                // M13: validate the target tier before selecting dates
+                // (an empty match must not silently accept a bad tier).
+                let tier = tiers.require_tier(&tier)?;
+                // M14: cutoff follows the session time zone, not UTC.
                 let cutoff =
-                    crate::tiering::date_to_days(crate::tiering::today_date()) - days as i64;
+                    crate::tiering::date_to_days(crate::tiering::today_date_local()) - days as i64;
                 let opts = crate::tiering::MoveOptions {
                     rate_bytes_per_sec: self.options.tier_move_rate_bytes_per_sec,
                     ..Default::default()
@@ -1592,6 +1596,9 @@ impl Engine {
                 };
                 let mut moved = 0u64;
                 for info in tiers.list_partitions() {
+                    if crate::tiering::is_schema_stamp_date(info.date) {
+                        continue;
+                    }
                     if crate::tiering::date_to_days(info.date) >= cutoff {
                         continue;
                     }

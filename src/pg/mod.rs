@@ -1380,6 +1380,12 @@ fn classify(sql: &str) -> SessionCmd {
                 } else {
                     (w1, a1)
                 };
+                // H3: `SET TIER POLICY ...` is an engine-level tiering
+                // statement, not a PostgreSQL GUC — forward it to the
+                // engine (which handles it before the general parser).
+                if w1 == "TIER" {
+                    return SessionCmd::Other;
+                }
                 if w1 == "TIME" {
                     let (w2, a2) = first_word(a1.trim_start());
                     if w2 == "ZONE" {
@@ -1450,6 +1456,11 @@ fn classify(sql: &str) -> SessionCmd {
         }
         "SHOW" => {
             let (name, _) = next_token(rest);
+            // H3: `SHOW TIERS` is an engine-level tiering statement,
+            // not an unknown GUC.
+            if name.eq_ignore_ascii_case("TIERS") {
+                return SessionCmd::Other;
+            }
             // `SHOW TRANSACTION ISOLATION LEVEL` (pgjdbc's
             // getTransactionIsolation) is PG's long form of
             // `SHOW transaction_isolation`.
@@ -1769,6 +1780,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
+        EngineError::TierUnavailable(_) => "58030",
         // A newline/CR in a SYMBOL/VARCHAR/TEXT value is rejected by the
         // line-based symbol dictionary: that is bad input data, not an
         // engine fault. Only the dictionary-capacity case is internal.
@@ -8405,6 +8417,16 @@ mod tests {
             SessionCmd::CopyOut(_)
         ));
         assert_eq!(classify("SELECT 1"), SessionCmd::Other);
+        // H3: tiering statements must route to the engine, not GUC handling.
+        assert_eq!(
+            classify("SET TIER POLICY warm AFTER '30 days'"),
+            SessionCmd::Other
+        );
+        assert_eq!(
+            classify("set session tier policy warm after '1 days'"),
+            SessionCmd::Other
+        );
+        assert_eq!(classify("SHOW TIERS"), SessionCmd::Other);
     }
 
     #[test]

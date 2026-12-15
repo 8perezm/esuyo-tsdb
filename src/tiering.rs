@@ -33,6 +33,7 @@
 //! place with the journal intact for the next recovery/cleanup pass.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -54,8 +55,69 @@ pub const POLICY_FILE: &str = ".tier-policy";
 /// Staging area inside each tier root (`<date>-<unique>` subdirs).
 pub const STAGING_DIR: &str = ".tier-staging";
 
-fn journal_file_name(date: Date) -> String {
-    format!(".tier-move-{date}.journal")
+/// Internal schema-stamp sentinel date (`CREATE TABLE` materialises its
+/// `.schema` under this date): never a real partition, so it must not be
+/// listed, aged by policy, or moved.
+pub fn is_schema_stamp_date(date: Date) -> bool {
+    date.year() == 1970 && date.month() == 1 && date.day() == 1
+}
+
+fn tier_unavailable(msg: impl Into<String>) -> Error {
+    Error::TierUnavailable(msg.into())
+}
+
+#[derive(Debug, Clone)]
+struct JournalFields {
+    date: Date,
+    from: String,
+    to: String,
+    staging: String,
+    phase: String,
+}
+
+fn parse_journal_file(path: &Path) -> Result<JournalFields> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        tier_error(format!(
+            "cannot read tier move journal {}: {e}",
+            path.display()
+        ))
+    })?;
+    let fields: Vec<&str> = text.lines().collect();
+    if fields.len() < 6 || fields[0] != "v1" {
+        return Err(tier_error(format!(
+            "corrupt tier move journal {}: refusing to guess its state",
+            path.display()
+        )));
+    }
+    let date = Date::parse(fields[1]).map_err(|_| {
+        tier_error(format!(
+            "corrupt tier move journal {} (bad date)",
+            path.display()
+        ))
+    })?;
+    Ok(JournalFields {
+        date,
+        from: fields[2].to_string(),
+        to: fields[3].to_string(),
+        staging: fields[4].to_string(),
+        phase: fields[5].to_string(),
+    })
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+fn remove_dir_all_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::Io(e)),
+    }
 }
 
 /// Whether `name` is a usable tier name (lowercased on store).
@@ -111,34 +173,44 @@ pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Free bytes on the filesystem holding `path` (statvfs; `u64::MAX`
-/// when unavailable — the copy itself still fails loudly on ENOSPC).
-pub fn free_bytes(path: &Path) -> u64 {
+/// Free bytes on the filesystem holding `path` (statvfs). FAILS CLOSED:
+/// an unavailable/unmounted path is an error, never `u64::MAX` (which
+/// used to disable the disk-full pre-check and let MOVE recreate a
+/// missing tier root on the parent filesystem).
+pub fn free_bytes(path: &Path) -> Result<u64> {
     #[cfg(any(test, feature = "fault-inject"))]
     {
         let override_n = TIER_FREE_OVERRIDE.with(|c| c.get());
         // u64::MAX sentinel = no override (a real 0 is meaningful).
         if override_n != u64::MAX {
-            return override_n;
+            return Ok(override_n);
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let cpath = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
-            Ok(c) => c,
-            Err(_) => return u64::MAX,
-        };
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            tier_unavailable(format!(
+                "tier root {} contains an interior NUL; statvfs unavailable",
+                path.display()
+            ))
+        })?;
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } == 0 {
-            return st.f_bavail.saturating_mul(st.f_frsize);
+            return Ok(st.f_bavail.saturating_mul(st.f_frsize));
         }
-        u64::MAX
+        let err = std::io::Error::last_os_error();
+        Err(tier_unavailable(format!(
+            "tier root {} is unavailable (statvfs failed: {err})",
+            path.display()
+        )))
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
-        u64::MAX
+        Err(tier_unavailable(format!(
+            "tier root {} is unavailable (statvfs unsupported on this platform)",
+            path.display()
+        )))
     }
 }
 
@@ -181,6 +253,12 @@ pub const TIER_FAULT_AFTER_COMMIT: &str = "after_commit";
 pub const TIER_FAULT_AFTER_SWITCH: &str = "after_switch";
 /// Source deleted, journal not yet removed.
 pub const TIER_FAULT_AFTER_SRC_DELETE: &str = "after_src_delete";
+/// Simulated persistent I/O failure (not a crash): the same mid-copy
+/// error with a real-failure message, so the mover's synchronous
+/// rollback/cleanup path (M5) is exercised rather than crash recovery.
+pub const TIER_FAULT_MID_COPY_REAL: &str = "mid_copy_real";
+/// Simulated `persist_locations` failure inside `switch_location` (M7).
+pub const TIER_FAULT_PERSIST_LOCATIONS: &str = "persist_locations";
 
 #[cfg(any(test, feature = "fault-inject"))]
 thread_local! {
@@ -222,6 +300,11 @@ fn tier_fault_checkpoint(name: &'static str) -> Result<()> {
             }
         });
         if fired {
+            if name == TIER_FAULT_MID_COPY_REAL {
+                return Err(storage_full(
+                    "File too large (os error 27) (simulated real copy failure)",
+                ));
+            }
             return Err(storage_full(format!(
                 "injected tier move failure at checkpoint {name} (simulated crash)"
             )));
@@ -328,6 +411,7 @@ pub fn is_tier_state_rel(rel: &str) -> bool {
         || rel.starts_with(".tier-locations.tmp")
         || rel.starts_with(".tiers.tmp")
         || rel.starts_with(".tier-policy.tmp")
+        || rel.split(['/', '\\']).any(|c| c == STAGING_DIR)
 }
 
 /// Canonical absolute form for nesting checks (best effort).
@@ -346,6 +430,49 @@ fn canonical_or_absolute(path: &Path) -> PathBuf {
 
 fn is_within(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
+}
+
+/// Resolve a tier root to an absolute, symlink-safe path (M1/M2):
+/// require an absolute path, reject a symlinked root itself, and
+/// canonicalize the deepest existing ancestor before re-appending the
+/// not-yet-existing suffix. That way a symlinked ancestor pointing into
+/// the hot root cannot hide an overlap with `warm` not yet created.
+fn absolute_tier_root(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(tier_error(format!(
+            "tier root {} must be an absolute path",
+            path.display()
+        )));
+    }
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if m.file_type().is_symlink() {
+            return Err(tier_error(format!(
+                "tier root {} must not be a symbolic link",
+                path.display()
+            )));
+        }
+    }
+    let mut existing = path.to_path_buf();
+    let mut suffix: Vec<OsString> = Vec::new();
+    loop {
+        if existing.exists() {
+            break;
+        }
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        suffix.push(name);
+        match existing.parent() {
+            Some(p) if p != existing.as_path() => existing = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing)
+        .map_err(|e| tier_error(format!("cannot resolve tier root {}: {e}", path.display())))?;
+    for comp in suffix.iter().rev() {
+        resolved.push(comp);
+    }
+    Ok(resolved)
 }
 
 // ---------------------------------------------------------------------
@@ -490,6 +617,20 @@ pub struct MoveOutcome {
 /// The shared tier registry: tier roots, the live date->tier map,
 /// move fencing/pinning, policy, and metrics. One per [`crate::Database`],
 /// shared (`Arc`) with every [`crate::Table`] it creates.
+#[derive(Default)]
+struct WriteState {
+    /// Dates with a move in flight. A move inserted here fences every
+    /// later writer of that date.
+    moving: HashSet<Date>,
+    /// Per-date count of writers that have passed the fence and are
+    /// inside their append path. A move waits until this reaches zero
+    /// before flushing/copying, so no append can straddle a switch.
+    active: HashMap<Date, usize>,
+    /// Snapshots currently walking tier roots; moves wait for zero and
+    /// new snapshots wait while any move is in flight (M9).
+    snapshots: usize,
+}
+
 pub struct TierRegistry {
     hot_root: PathBuf,
     /// Tier name -> root (includes `hot` -> hot_root).
@@ -498,8 +639,9 @@ pub struct TierRegistry {
     /// Per-date switch counter (bumped on every location switch;
     /// writers opened under an older epoch are stale).
     epochs: std::sync::RwLock<HashMap<Date, u64>>,
-    moving: Mutex<HashSet<Date>>,
-    moving_cv: Condvar,
+    /// Writer/move/snapshot fence state (see [`WriteState`]).
+    write_state: Mutex<WriteState>,
+    write_cv: Condvar,
     pins: Mutex<HashMap<(Date, String), usize>>,
     pins_cv: Condvar,
     policy: std::sync::RwLock<Vec<(String, u64)>>,
@@ -541,7 +683,24 @@ impl TierRegistry {
         let mut tiers: BTreeMap<String, PathBuf> = BTreeMap::new();
         tiers.insert(HOT_TIER.to_string(), hot_root.to_path_buf());
         for (name, root) in &persisted {
-            tiers.insert(name.clone(), root.clone());
+            // M1: a persisted relative root would resolve relative to
+            // whatever cwd the server is started from — refuse it unless
+            // the same tier is explicitly reconfigured absolute below.
+            if !root.is_absolute() {
+                let overridden = configured
+                    .iter()
+                    .any(|(n, _)| normalize_tier_name(n).ok().as_deref() == Some(name.as_str()));
+                if overridden {
+                    continue;
+                }
+                return Err(tier_error(format!(
+                    "persisted tier {name:?} root {} is relative; tier roots must be \
+                     absolute. Reconfigure with --tier {name}=<absolute path>",
+                    root.display()
+                )));
+            }
+            let resolved = absolute_tier_root(root)?;
+            tiers.insert(name.clone(), resolved);
         }
         let mut explicitly_configured: HashSet<String> = HashSet::new();
         for (name, root) in configured {
@@ -556,22 +715,24 @@ impl TierRegistry {
                 }
                 continue;
             }
-            if path_contains_tab_newline(root) {
+            let resolved = absolute_tier_root(root)?;
+            if path_contains_tab_newline(&resolved) {
                 return Err(tier_error(format!(
                     "tier root {} contains a tab/newline (unsafe for the .tiers file)",
-                    root.display()
+                    resolved.display()
                 )));
             }
-            tiers.insert(name.clone(), root.clone());
+            tiers.insert(name.clone(), resolved);
             explicitly_configured.insert(name);
         }
         // Validate every non-hot root.
         let hot_canon = canonical_or_absolute(hot_root);
         let mut seen_roots: HashMap<PathBuf, String> = HashMap::new();
+        let overlaps_hot =
+            |c: &Path| c == hot_canon || is_within(c, &hot_canon) || is_within(&hot_canon, c);
         for (name, root) in tiers.iter().filter(|(n, _)| n.as_str() != HOT_TIER) {
-            let canon = canonical_or_absolute(root);
-            if canon == hot_canon || is_within(&canon, &hot_canon) || is_within(&hot_canon, &canon)
-            {
+            let canon = absolute_tier_root(root)?;
+            if overlaps_hot(&canon) {
                 return Err(tier_error(format!(
                     "tier {name:?} root {} overlaps the hot root {} (tiers must be disjoint trees)",
                     root.display(),
@@ -586,7 +747,22 @@ impl TierRegistry {
             }
             if !root.is_dir() {
                 if explicitly_configured.contains(name) {
+                    if let Some(parent) = root.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
                     fs::create_dir_all(root)?;
+                    // M2: re-check after creation (a symlink could have
+                    // appeared / the resolved path could have changed).
+                    let re = absolute_tier_root(root)?;
+                    if re != canon || overlaps_hot(&re) {
+                        return Err(tier_error(format!(
+                            "tier {name:?} root {} changed or overlaps the hot root during \
+                             creation (refusing symlinked/nested tier roots)",
+                            root.display()
+                        )));
+                    }
                     if let Some(parent) = root.parent() {
                         if !parent.as_os_str().is_empty() {
                             crate::partition::sync_dir(parent).ok();
@@ -622,8 +798,8 @@ impl TierRegistry {
             tiers: std::sync::RwLock::new(tiers),
             locations: std::sync::RwLock::new(locations),
             epochs: std::sync::RwLock::new(HashMap::new()),
-            moving: Mutex::new(HashSet::new()),
-            moving_cv: Condvar::new(),
+            write_state: Mutex::new(WriteState::default()),
+            write_cv: Condvar::new(),
             pins: Mutex::new(HashMap::new()),
             pins_cv: Condvar::new(),
             policy: std::sync::RwLock::new(policy),
@@ -753,21 +929,110 @@ impl TierRegistry {
         Ok(())
     }
 
-    /// Pin the current location of `date` for a reader. The returned
-    /// guard (cloned into snapshot partitions) keeps the mover from
-    /// deleting that copy until the last pin drops.
-    pub fn pin_current(self: &Arc<Self>, date: Date) -> TierPin {
+    /// Validate a target tier name (M13) and return its normalized
+    /// form, or a clear unknown-tier error listing configured tiers.
+    pub fn require_tier(&self, name: &str) -> Result<String> {
+        let tier = normalize_tier_name(name).unwrap_or_else(|_| name.trim().to_ascii_lowercase());
+        if self.tier_root(&tier).is_none() {
+            return Err(tier_error(format!(
+                "unknown tier {tier:?} (configured: {})",
+                self.tiers()
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        Ok(tier)
+    }
+
+    /// The tier root currently holding `date`, failing closed with a
+    /// clear `TierUnavailable` when the tier root is missing/unmounted.
+    fn available_tier_root(&self, date: Date) -> Result<(String, PathBuf)> {
         let tier = self.tier_of(date);
+        let Some(root) = self.tier_root(&tier) else {
+            return Err(tier_unavailable(format!(
+                "tier {tier:?} (holding partition {date}) is not configured"
+            )));
+        };
+        if !root.is_dir() {
+            return Err(tier_unavailable(format!(
+                "tier {tier:?} root {} is missing or unavailable (partition {date})",
+                root.display()
+            )));
+        }
+        Ok((tier, root))
+    }
+
+    /// Atomically resolve `date`'s current tier directory and pin that
+    /// exact (date, tier) location (M8). The location lock is held
+    /// across selecting the path and incrementing the pin, so a
+    /// concurrent move's location switch cannot slip between them.
+    pub fn resolve_and_pin(self: &Arc<Self>, date: Date) -> Result<(PathBuf, TierPin)> {
+        let locations = self
+            .locations
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tier = locations
+            .get(&date)
+            .cloned()
+            .unwrap_or_else(|| HOT_TIER.to_string());
+        let root = {
+            let tiers = self
+                .tiers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tiers.get(&tier).cloned().ok_or_else(|| {
+                tier_unavailable(format!(
+                    "tier {tier:?} (holding partition {date}) is not configured"
+                ))
+            })?
+        };
+        if !root.is_dir() {
+            return Err(tier_unavailable(format!(
+                "tier {tier:?} root {} is missing or unavailable (partition {date})",
+                root.display()
+            )));
+        }
+        let path = root.join(date.to_string());
         {
             let mut pins = crate::lock(&self.pins);
             *pins.entry((date, tier.clone())).or_insert(0) += 1;
         }
-        TierPin {
-            inner: Some(Arc::new(PinInner {
-                registry: Arc::clone(self),
-                date,
-                tier,
-            })),
+        drop(locations);
+        Ok((
+            path,
+            TierPin {
+                inner: Some(Arc::new(PinInner {
+                    registry: Arc::clone(self),
+                    date,
+                    tier,
+                })),
+            },
+        ))
+    }
+
+    /// Pin the current location of `date` for a reader. The returned
+    /// guard (cloned into snapshot partitions) keeps the mover from
+    /// deleting that copy until the last pin drops. (Kept for callers
+    /// that only need the pin; `resolve_and_pin` is preferred.)
+    pub fn pin_current(self: &Arc<Self>, date: Date) -> TierPin {
+        match self.resolve_and_pin(date) {
+            Ok((_, pin)) => pin,
+            Err(_) => {
+                let tier = self.tier_of(date);
+                {
+                    let mut pins = crate::lock(&self.pins);
+                    *pins.entry((date, tier.clone())).or_insert(0) += 1;
+                }
+                TierPin {
+                    inner: Some(Arc::new(PinInner {
+                        registry: Arc::clone(self),
+                        date,
+                        tier,
+                    })),
+                }
+            }
         }
     }
 
@@ -802,24 +1067,72 @@ impl TierRegistry {
         }
     }
 
-    /// Block until no move is in flight for `date` (append fence).
-    pub fn wait_not_moving(&self, date: Date) {
-        let mut moving = crate::lock(&self.moving);
-        while moving.contains(&date) {
-            moving = self
-                .moving_cv
-                .wait(moving)
+    /// Enter the per-date write fence (H1). Returns a guard that keeps
+    /// the date's active-write count > 0 until dropped, so a MOVE of
+    /// that date waits for this whole append to finish (and a writer
+    /// blocks while a move is in flight). Fails closed if the date's
+    /// tier root is missing.
+    pub fn begin_write(self: &Arc<Self>, date: Date) -> Result<TierWriteGuard> {
+        let mut st = crate::lock(&self.write_state);
+        loop {
+            if !st.moving.contains(&date) {
+                // Check the live tier root before entering; a write
+                // must never recreate a missing/unmounted tier root.
+                let _ = self.available_tier_root(date)?;
+                *st.active.entry(date).or_insert(0) += 1;
+                return Ok(TierWriteGuard {
+                    registry: Arc::clone(self),
+                    date,
+                });
+            }
+            st = self
+                .write_cv
+                .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
+    /// Block until no move is in flight for `date` (append fence).
+    pub fn wait_not_moving(&self, date: Date) {
+        let mut st = crate::lock(&self.write_state);
+        while st.moving.contains(&date) {
+            st = self
+                .write_cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Enter the snapshot fence (M9): waits until no move is in flight,
+    /// then keeps new moves from starting until the guard drops.
+    pub fn begin_snapshot(self: &Arc<Self>) -> SnapshotFenceGuard {
+        let mut st = crate::lock(&self.write_state);
+        while !st.moving.is_empty() {
+            st = self
+                .write_cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.snapshots += 1;
+        SnapshotFenceGuard {
+            registry: Arc::clone(self),
+        }
+    }
+
     fn begin_move(&self, date: Date) -> Result<MoveGuard<'_>> {
-        let mut moving = crate::lock(&self.moving);
-        if !moving.insert(date) {
+        let mut st = crate::lock(&self.write_state);
+        if !st.moving.insert(date) {
             return Err(tier_error(format!(
-                "a move of partition {date} is already in progress"
+                "a move of partition {date} is already in progress; retry"
             )));
         }
+        while st.active.get(&date).copied().unwrap_or(0) > 0 || st.snapshots > 0 {
+            st = self
+                .write_cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        drop(st);
         Ok(MoveGuard {
             registry: self,
             date,
@@ -848,11 +1161,21 @@ impl TierRegistry {
                 .locations
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            locations.insert(date, tier.to_string());
-            // Durable first; on failure the in-memory map is restored
-            // so memory never claims a placement the disk lacks.
-            if let Err(e) = self.persist_locations(&locations.clone()) {
-                locations.remove(&date);
+            let previous = locations.insert(date, tier.to_string());
+            // Durable first; on failure restore the PREVIOUS placement
+            // (M7: never drop a prior warm/cold placement and fall back
+            // to hot while disk may still record the old tier).
+            let persisted = tier_fault_checkpoint(TIER_FAULT_PERSIST_LOCATIONS)
+                .and_then(|_| self.persist_locations(&locations));
+            if let Err(e) = persisted {
+                match previous {
+                    Some(prev) => {
+                        locations.insert(date, prev);
+                    }
+                    None => {
+                        locations.remove(&date);
+                    }
+                }
                 return Err(e);
             }
         }
@@ -900,6 +1223,7 @@ impl TierRegistry {
 
     fn write_journal(
         &self,
+        journal: &Path,
         date: Date,
         from: &str,
         to: &str,
@@ -907,114 +1231,157 @@ impl TierRegistry {
         phase: &str,
     ) -> Result<()> {
         let body = format!("v1\n{date}\n{from}\n{to}\n{staging_name}\n{phase}\n");
-        atomic_write_file(
-            &self.hot_root.join(journal_file_name(date)),
-            body.as_bytes(),
-        )
+        atomic_write_file(journal, body.as_bytes())
     }
 
-    fn remove_journal(&self, date: Date) {
-        let _ = fs::remove_file(self.hot_root.join(journal_file_name(date)));
+    fn remove_journal_file(&self, journal: &Path) -> Result<()> {
+        remove_file_if_exists(journal)?;
         crate::partition::sync_dir_best_effort(&self.hot_root);
+        Ok(())
+    }
+
+    /// Process one move journal (unique per move; body carries the
+    /// authoritative date/from/to/staging/phase). `at_open` means no
+    /// reader pins exist yet; otherwise a committed source still
+    /// pinned by readers returns a clear retryable error and keeps the
+    /// journal for the next settle/cleanup pass.
+    fn process_journal(
+        &self,
+        path: &Path,
+        fields: &JournalFields,
+        at_open: bool,
+        pin_wait: Duration,
+    ) -> Result<()> {
+        let date = fields.date;
+        let Some(src_root) = self.tier_root(&fields.from) else {
+            return Err(tier_error(format!(
+                "tier move journal for {date} references unknown source tier {:?}; \
+                 configure that tier and retry",
+                fields.from
+            )));
+        };
+        let Some(dst_root) = self.tier_root(&fields.to) else {
+            return Err(tier_error(format!(
+                "tier move journal for {date} references unknown target tier {:?}; \
+                 configure that tier and retry",
+                fields.to
+            )));
+        };
+        let src_dir = src_root.join(date.to_string());
+        let dst_dir = dst_root.join(date.to_string());
+        let staging_root = dst_root.join(STAGING_DIR);
+        let staging_dir = staging_root.join(&fields.staging);
+        if fields.phase == "COMMIT" {
+            // Roll forward: complete the target, switch (again,
+            // idempotent), delete the source once unpinned.
+            if !dst_dir.is_dir() {
+                if staging_dir.is_dir() {
+                    if !dst_root.is_dir() {
+                        return Err(tier_unavailable(format!(
+                            "tier {:?} root {} is missing or unavailable (recovering committed \
+                             move of {date})",
+                            fields.to,
+                            dst_root.display()
+                        )));
+                    }
+                    fs::rename(&staging_dir, &dst_dir)?;
+                    crate::partition::sync_dir(&dst_root)?;
+                } else {
+                    return Err(tier_error(format!(
+                        "committed tier move of {date} to {:?} lost its target copy \
+                         (neither {} nor staging {} exists); manual repair required \
+                         (source copy still at {} if present)",
+                        fields.to,
+                        dst_dir.display(),
+                        staging_dir.display(),
+                        src_dir.display()
+                    )));
+                }
+            }
+            self.switch_location(date, &fields.to)?;
+            if src_root != dst_root && src_dir.exists() {
+                if !at_open && self.pin_count(date, &fields.from) > 0 {
+                    let drained =
+                        !pin_wait.is_zero() && self.wait_pins_zero(date, &fields.from, pin_wait);
+                    if !drained && self.pin_count(date, &fields.from) > 0 {
+                        return Err(tier_error(format!(
+                            "committed tier move of {date} from {:?} still has readers pinning \
+                             the old copy at {}; retry after they finish",
+                            fields.from,
+                            src_dir.display()
+                        )));
+                    }
+                }
+                remove_dir_all_if_exists(&src_dir)?;
+                crate::partition::sync_dir(&src_root)?;
+            }
+            let _ = fs::remove_dir(&staging_root);
+            self.remove_journal_file(path)?;
+        } else {
+            // No COMMIT: roll back. The source was never switched
+            // away, so it stays live; drop staging and any target
+            // copy this move created.
+            if staging_dir.exists() {
+                remove_dir_all_if_exists(&staging_dir)?;
+                crate::partition::sync_dir_best_effort(&staging_root);
+            }
+            let _ = fs::remove_dir(&staging_root);
+            if self.tier_of(date) == fields.from && dst_dir.exists() && src_root != dst_root {
+                remove_dir_all_if_exists(&dst_dir)?;
+                crate::partition::sync_dir(&dst_root)?;
+            }
+            self.remove_journal_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Settle any existing move journal for `date` before starting a
+    /// new move (M6: per-date serialization; never overwrite a prior
+    /// move's journal / lose a pending-delete source).
+    fn settle_journals_for_date(&self, date: Date, pin_wait: Duration) -> Result<()> {
+        let Ok(rd) = fs::read_dir(&self.hot_root) else {
+            return Ok(());
+        };
+        let mut paths: Vec<PathBuf> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name.starts_with(".tier-move-") && name.ends_with(".journal")).then(|| e.path())
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            if !path.exists() {
+                continue;
+            }
+            let fields = parse_journal_file(&path)?;
+            if fields.date == date {
+                self.process_journal(&path, &fields, false, pin_wait)?;
+            }
+        }
+        Ok(())
     }
 
     /// Recover interrupted moves at open (writer mode only — at open
     /// no reader pins exist yet, so roll-forward may delete at once).
     pub fn recover_moves(self: &Arc<Self>) -> Result<()> {
-        let mut journal_dates: BTreeSet<Date> = BTreeSet::new();
+        let mut entries: Vec<(PathBuf, JournalFields)> = Vec::new();
         if let Ok(rd) = fs::read_dir(&self.hot_root) {
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(rest) = name
-                    .strip_prefix(".tier-move-")
-                    .and_then(|r| r.strip_suffix(".journal"))
-                {
-                    if let Ok(date) = Date::parse(rest) {
-                        journal_dates.insert(date);
-                    }
+                if name.starts_with(".tier-move-") && name.ends_with(".journal") {
+                    let path = entry.path();
+                    let fields = parse_journal_file(&path)?;
+                    entries.push((path, fields));
                 }
             }
         }
-        for date in journal_dates {
-            let path = self.hot_root.join(journal_file_name(date));
-            let Ok(text) = fs::read_to_string(&path) else {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (path, fields) in entries {
+            if !path.exists() {
                 continue;
-            };
-            let fields: Vec<&str> = text.lines().collect();
-            if fields.len() < 6 || fields[0] != "v1" {
-                return Err(tier_error(format!(
-                    "corrupt tier move journal {}: refusing to guess its state",
-                    path.display()
-                )));
             }
-            let parsed_date = Date::parse(fields[1]).map_err(|_| {
-                tier_error(format!(
-                    "corrupt tier move journal {} (bad date)",
-                    path.display()
-                ))
-            })?;
-            if parsed_date != date {
-                return Err(tier_error(format!(
-                    "corrupt tier move journal {} (date mismatch)",
-                    path.display()
-                )));
-            }
-            let (from, to, staging_name, phase) = (fields[2], fields[3], fields[4], fields[5]);
-            let Some(src_root) = self.tier_root(from) else {
-                return Err(tier_error(format!(
-                    "tier move journal for {date} references unknown source tier {from:?}; \
-                     configure that tier and retry"
-                )));
-            };
-            let Some(dst_root) = self.tier_root(to) else {
-                return Err(tier_error(format!(
-                    "tier move journal for {date} references unknown target tier {to:?}; \
-                     configure that tier and retry"
-                )));
-            };
-            let src_dir = src_root.join(date.to_string());
-            let dst_dir = dst_root.join(date.to_string());
-            let staging_dir = dst_root.join(STAGING_DIR).join(staging_name);
-            if phase == "COMMIT" {
-                // Roll forward: complete the target, switch (again,
-                // idempotent), delete the source.
-                if !dst_dir.is_dir() {
-                    if staging_dir.is_dir() {
-                        fs::create_dir_all(&dst_root)?;
-                        fs::rename(&staging_dir, &dst_dir)?;
-                        crate::partition::sync_dir(&dst_root)?;
-                    } else {
-                        return Err(tier_error(format!(
-                            "committed tier move of {date} to {to:?} lost its target copy \
-                             (neither {} nor staging {} exists); manual repair required \
-                             (source copy still at {} if present)",
-                            dst_dir.display(),
-                            staging_dir.display(),
-                            src_dir.display()
-                        )));
-                    }
-                }
-                self.switch_location(date, to)?;
-                if src_dir.exists() && src_root != dst_root {
-                    fs::remove_dir_all(&src_dir)?;
-                    crate::partition::sync_dir(&src_root)?;
-                }
-                let _ = fs::remove_dir(staging_dir.parent().unwrap_or(&dst_root));
-                self.remove_journal(date);
-            } else {
-                // No COMMIT: roll back. The source was never switched
-                // away, so it stays live; drop staging and any target
-                // copy this move created.
-                if staging_dir.exists() {
-                    fs::remove_dir_all(&staging_dir)?;
-                    crate::partition::sync_dir_best_effort(&dst_root.join(STAGING_DIR));
-                }
-                if self.tier_of(date) == from && dst_dir.exists() && src_root != dst_root {
-                    fs::remove_dir_all(&dst_dir)?;
-                    crate::partition::sync_dir(&dst_root)?;
-                }
-                self.remove_journal(date);
-            }
+            self.process_journal(&path, &fields, true, Duration::ZERO)?;
         }
         // Orphan staging sweep: with no live mover at open, every
         // remaining staging tree is garbage from a torn move.
@@ -1050,71 +1417,19 @@ impl TierRegistry {
                 "tier moves are refused on a read-only database open".to_string(),
             ));
         }
-        let Some(dst_root) = self.tier_root(&target) else {
-            return Err(tier_error(format!(
-                "unknown tier {target:?} (configured: {})",
-                self.tiers()
-                    .iter()
-                    .map(|(n, _)| n.clone())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        };
-        let src_tier = self.tier_of(date);
-        if src_tier == target {
-            return Ok(MoveOutcome {
-                already_there: true,
-                bytes_copied: 0,
-                source_pending_delete: false,
-            });
-        }
-        let src_root = self
-            .tier_root(&src_tier)
-            .unwrap_or_else(|| self.hot_root.clone());
-        let src_dir = src_root.join(date.to_string());
-        let dst_dir = dst_root.join(date.to_string());
-        if !src_dir.is_dir() {
-            return Err(tier_error(format!(
-                "partition {date} has no directory in tier {src_tier:?} ({})",
-                src_dir.display()
-            )));
-        }
-        if dst_dir.exists() {
-            // A stale pending-delete copy from an earlier COMMITTED
-            // move away from `target` may still occupy the
-            // destination (its readers had not drained). It is not
-            // live data — the location map points elsewhere — so
-            // once its pins drain it is removed and the move proceeds.
-            let stale_pending =
-                self.tier_of(date) != target && self.journal_pending_commit_from(date, &target);
-            if stale_pending && self.wait_pins_zero(date, &target, opts.pin_wait) {
-                fs::remove_dir_all(&dst_dir)?;
-                crate::partition::sync_dir(&dst_root)?;
-                self.remove_journal(date);
-            } else {
-                return Err(tier_error(format!(
-                    "destination {} already exists; refusing to overwrite",
-                    dst_dir.display()
-                )));
-            }
-        }
-        let total_bytes = dir_bytes(&src_dir);
-        // Per-tier disk-full guard, BEFORE any journal or copy: the
-        // target filesystem must hold the full copy (plus margin).
-        let needed = total_bytes.saturating_add(1024 * 1024);
-        let free = free_bytes(&dst_root);
-        if free < needed {
-            let e = storage_full(format!(
-                "tier {target:?} at {} has {free} bytes free; moving partition {date} \
-                 needs {needed} bytes ({} to copy + margin)",
-                dst_root.display(),
-                total_bytes
+        if is_schema_stamp_date(date) {
+            return Err(tier_error(
+                "1970.01.01 is the internal schema-stamp sentinel, not a partition; \
+                 refusing to move it",
             ));
-            self.note_error(&e.to_string());
-            return Err(e);
         }
+        let target = self.require_tier(&target)?;
+        // Serialize per date: the fence keeps writers out, waits for
+        // in-flight appends/snapshots, and prevents two movers of the
+        // same date from clobbering each other's journal (M6/H1).
         let mut fence = self.begin_move(date)?;
-        match self.move_date_inner(date, &src_tier, &target, &src_root, &dst_root, opts) {
+        let outcome = self.move_date_fenced(date, &target, opts);
+        match outcome {
             Ok(outcome) => {
                 fence.release();
                 Ok(outcome)
@@ -1127,6 +1442,80 @@ impl TierRegistry {
                 Err(e)
             }
         }
+    }
+
+    fn move_date_fenced(
+        self: &Arc<Self>,
+        date: Date,
+        target: &str,
+        opts: MoveOptions,
+    ) -> Result<MoveOutcome> {
+        // Settle any previous move journal for this date first (M6):
+        // roll a committed move forward (removing its pending source
+        // if unpinned), or roll a torn BEGIN back.
+        self.settle_journals_for_date(date, opts.pin_wait)?;
+        let Some(dst_root) = self.tier_root(target) else {
+            return Err(tier_error(format!("unknown tier {target:?}")));
+        };
+        let src_tier = self.tier_of(date);
+        if src_tier == target {
+            return Ok(MoveOutcome {
+                already_there: true,
+                bytes_copied: 0,
+                source_pending_delete: false,
+            });
+        }
+        let Some(src_root) = self.tier_root(&src_tier) else {
+            return Err(tier_unavailable(format!(
+                "tier {src_tier:?} root is not configured (partition {date})"
+            )));
+        };
+        // H4: a missing/unmounted target root is a hard error — never
+        // recreate it (or copy data under the underlying mountpoint).
+        if !dst_root.is_dir() {
+            return Err(tier_unavailable(format!(
+                "tier {target:?} root {} is missing or unavailable; refusing to move {date}",
+                dst_root.display()
+            )));
+        }
+        if !src_root.is_dir() {
+            return Err(tier_unavailable(format!(
+                "tier {src_tier:?} root {} is missing or unavailable (partition {date})",
+                src_root.display()
+            )));
+        }
+        let src_dir = src_root.join(date.to_string());
+        let dst_dir = dst_root.join(date.to_string());
+        if !src_dir.is_dir() {
+            return Err(tier_error(format!(
+                "partition {date} has no directory in tier {src_tier:?} ({})",
+                src_dir.display()
+            )));
+        }
+        if dst_dir.exists() {
+            // A journalled pending-delete copy was settled above; any
+            // leftover destination is not ours to overwrite.
+            return Err(tier_error(format!(
+                "destination {} already exists; refusing to overwrite (move failed/retryable)",
+                dst_dir.display()
+            )));
+        }
+        let total_bytes = dir_bytes(&src_dir);
+        // Per-tier disk-full guard, BEFORE any journal or copy: the
+        // target filesystem must hold the full copy (plus margin).
+        let needed = total_bytes.saturating_add(1024 * 1024);
+        let free = free_bytes(&dst_root)?;
+        if free < needed {
+            let e = storage_full(format!(
+                "tier {target:?} at {} has {free} bytes free; moving partition {date} \
+                 needs {needed} bytes ({} to copy + margin)",
+                dst_root.display(),
+                total_bytes
+            ));
+            self.note_error(&e.to_string());
+            return Err(e);
+        }
+        self.move_date_inner(date, &src_tier, target, &src_root, &dst_root, opts)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1150,44 +1539,90 @@ impl TierRegistry {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let staging_name = format!("{date}-{}-{now_ms}-{seq}", std::process::id());
+        let journal_path = self
+            .hot_root
+            .join(format!(".tier-move-{staging_name}.journal"));
         let staging_root = dst_root.join(STAGING_DIR);
         let staging_dir = staging_root.join(&staging_name);
-        self.write_journal(date, src_tier, target, &staging_name, "BEGIN")?;
-        tier_fault_checkpoint(TIER_FAULT_AFTER_BEGIN)?;
-        let copied = copy_tree_rate_limited(&src_dir, &staging_dir, opts.rate_bytes_per_sec)?;
-        tier_fault_checkpoint(TIER_FAULT_AFTER_COPY)?;
-        // Publish the copy inside the target tier (same-filesystem
-        // rename), then fsync the tier root's directory.
-        fs::rename(&staging_dir, &dst_dir)?;
-        crate::partition::sync_dir(&staging_root).ok();
-        let _ = fs::remove_dir(&staging_root);
-        crate::partition::sync_dir(dst_root)?;
-        tier_fault_checkpoint(TIER_FAULT_AFTER_DST_RENAME)?;
-        // COMMIT point.
-        self.write_journal(date, src_tier, target, &staging_name, "COMMIT")?;
-        tier_fault_checkpoint(TIER_FAULT_AFTER_COMMIT)?;
-        // Atomic location switch (durable record first, then memory).
-        self.switch_location(date, target)?;
-        tier_fault_checkpoint(TIER_FAULT_AFTER_SWITCH)?;
-        // Delete the source once readers pinning it have drained.
-        let mut pending = false;
-        if src_root != dst_root {
-            if self.wait_pins_zero(date, src_tier, opts.pin_wait)
-                && self.pin_count(date, src_tier) == 0
-            {
-                if src_dir.exists() {
-                    fs::remove_dir_all(&src_dir)?;
-                    crate::partition::sync_dir(src_root)?;
+        let mut published = false;
+        let mut committed = false;
+        let inner = (|| -> Result<(u64, bool)> {
+            self.write_journal(
+                &journal_path,
+                date,
+                src_tier,
+                target,
+                &staging_name,
+                "BEGIN",
+            )?;
+            tier_fault_checkpoint(TIER_FAULT_AFTER_BEGIN)?;
+            let copied = copy_tree_rate_limited(&src_dir, &staging_dir, opts.rate_bytes_per_sec)?;
+            tier_fault_checkpoint(TIER_FAULT_AFTER_COPY)?;
+            // Publish the copy inside the target tier (same-filesystem
+            // rename), then fsync the tier root's directory.
+            fs::rename(&staging_dir, &dst_dir)?;
+            published = true;
+            crate::partition::sync_dir(&staging_root).ok();
+            let _ = fs::remove_dir(&staging_root);
+            crate::partition::sync_dir(dst_root)?;
+            tier_fault_checkpoint(TIER_FAULT_AFTER_DST_RENAME)?;
+            // COMMIT point.
+            self.write_journal(
+                &journal_path,
+                date,
+                src_tier,
+                target,
+                &staging_name,
+                "COMMIT",
+            )?;
+            committed = true;
+            tier_fault_checkpoint(TIER_FAULT_AFTER_COMMIT)?;
+            // Atomic location switch (durable record first, then memory).
+            self.switch_location(date, target)?;
+            tier_fault_checkpoint(TIER_FAULT_AFTER_SWITCH)?;
+            // Delete the source once readers pinning it have drained.
+            let mut pending = false;
+            if src_root != dst_root {
+                if self.wait_pins_zero(date, src_tier, opts.pin_wait)
+                    && self.pin_count(date, src_tier) == 0
+                {
+                    if src_dir.exists() {
+                        remove_dir_all_if_exists(&src_dir)?;
+                        crate::partition::sync_dir(src_root)?;
+                    }
+                    tier_fault_checkpoint(TIER_FAULT_AFTER_SRC_DELETE)?;
+                    let _ = fs::remove_dir(src_root.join(STAGING_DIR));
+                } else {
+                    pending = true;
                 }
-                tier_fault_checkpoint(TIER_FAULT_AFTER_SRC_DELETE)?;
-                let _ = fs::remove_dir(src_root.join(STAGING_DIR));
-            } else {
-                pending = true;
             }
-        }
-        if !pending {
-            self.remove_journal(date);
-        }
+            if !pending {
+                self.remove_journal_file(&journal_path)?;
+            }
+            Ok((copied, pending))
+        })();
+        let (copied, pending) = match inner {
+            Ok(v) => v,
+            Err(e) => {
+                // M5: a real (non-crash-injected) failure before COMMIT
+                // removes its partial staging, target copy and journal
+                // synchronously so a retry starts clean. Injected faults
+                // deliberately leave the crash state for recovery tests.
+                if !committed && !is_injected_fault(&e) {
+                    if staging_dir.exists() {
+                        let _ = remove_dir_all_if_exists(&staging_dir);
+                        let _ = fs::remove_dir(&staging_root);
+                    }
+                    if published {
+                        let _ = remove_dir_all_if_exists(&dst_dir);
+                        crate::partition::sync_dir_best_effort(dst_root);
+                    }
+                    let _ = remove_file_if_exists(&journal_path);
+                    crate::partition::sync_dir_best_effort(&self.hot_root);
+                }
+                return Err(e);
+            }
+        };
         {
             let mut metrics = crate::lock(&self.metrics);
             metrics.moves_completed += 1;
@@ -1200,17 +1635,6 @@ impl TierRegistry {
         })
     }
 
-    /// True when a COMMIT-phase move journal for `date` shows a
-    /// committed move FROM `from_tier` (its source copy may still be
-    /// awaiting deletion).
-    fn journal_pending_commit_from(&self, date: Date, from_tier: &str) -> bool {
-        let Ok(text) = fs::read_to_string(self.hot_root.join(journal_file_name(date))) else {
-            return false;
-        };
-        let fields: Vec<&str> = text.lines().collect();
-        fields.len() >= 6 && fields[0] == "v1" && fields[2] == from_tier && fields[5] == "COMMIT"
-    }
-
     /// Complete a deferred source deletion when the last reader pin
     /// on the superseded copy drains: delete the stale tree and its
     /// COMMIT journal. Best-effort (drop context): failures leave the
@@ -1219,39 +1643,87 @@ impl TierRegistry {
         if !self.is_writable() || self.tier_of(date) == from_tier {
             return;
         }
-        if !self.journal_pending_commit_from(date, from_tier) {
-            return;
-        }
         if self.pin_count(date, from_tier) != 0 {
             return;
         }
-        let Some(src_root) = self.tier_root(from_tier) else {
+        let live_to = self.tier_of(date);
+        let Ok(rd) = fs::read_dir(&self.hot_root) else {
             return;
         };
-        let src_dir = src_root.join(date.to_string());
-        if src_dir.exists() {
-            let _ = fs::remove_dir_all(&src_dir);
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with(".tier-move-") && name.ends_with(".journal")) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(fields) = parse_journal_file(&path) else {
+                continue;
+            };
+            if fields.date != date
+                || fields.phase != "COMMIT"
+                || fields.from != from_tier
+                || fields.to != live_to
+            {
+                continue;
+            }
+            let Some(src_root) = self.tier_root(from_tier) else {
+                continue;
+            };
+            let src_dir = src_root.join(date.to_string());
+            if src_dir.exists() && remove_dir_all_if_exists(&src_dir).is_err() {
+                continue;
+            }
             crate::partition::sync_dir_best_effort(&src_root);
+            let _ = self.remove_journal_file(&path);
         }
-        self.remove_journal(date);
     }
 
     /// Delete a source copy left pending by an earlier move whose
-    /// readers have since drained (no-op when pins remain).
+    /// readers have since drained (no-op when pins remain). M6/M14:
+    /// journal-verified — only removes a source copy named by a
+    /// matching COMMIT journal (never an operator-placed copy).
     pub fn cleanup_pending_source(&self, date: Date) -> Result<bool> {
-        // Find a journalless stale copy: a date dir in a non-live tier.
-        let live_root = self.tier_root_of_date(date);
+        if !self.is_writable() {
+            return Ok(false);
+        }
+        let live = self.tier_of(date);
         let mut removed = false;
-        for (name, root) in self.tiers() {
-            if root == live_root {
+        let Ok(rd) = fs::read_dir(&self.hot_root) else {
+            return Ok(false);
+        };
+        let mut paths: Vec<PathBuf> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name.starts_with(".tier-move-") && name.ends_with(".journal")).then(|| e.path())
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            if !path.exists() {
                 continue;
             }
-            let dir = root.join(date.to_string());
-            if dir.is_dir() && self.pin_count(date, &name) == 0 {
-                fs::remove_dir_all(&dir)?;
-                crate::partition::sync_dir(&root)?;
-                removed = true;
+            let Ok(fields) = parse_journal_file(&path) else {
+                continue;
+            };
+            if fields.date != date || fields.phase != "COMMIT" || fields.to != live {
+                continue;
             }
+            if fields.from == live {
+                continue;
+            }
+            if self.pin_count(date, &fields.from) != 0 {
+                continue;
+            }
+            if let Some(src_root) = self.tier_root(&fields.from) {
+                let dir = src_root.join(date.to_string());
+                if dir.is_dir() {
+                    remove_dir_all_if_exists(&dir)?;
+                    crate::partition::sync_dir(&src_root)?;
+                    removed = true;
+                }
+            }
+            self.remove_journal_file(&path)?;
         }
         Ok(removed)
     }
@@ -1259,13 +1731,20 @@ impl TierRegistry {
     /// All live partitions (one entry per date known to the map or
     /// found on disk in a tier root), with per-date byte sizes.
     pub fn list_partitions(&self) -> Vec<TierPartitionInfo> {
-        let mut dates: BTreeSet<Date> = self.locations().keys().copied().collect();
+        let mut dates: BTreeSet<Date> = self
+            .locations()
+            .keys()
+            .copied()
+            .filter(|d| !is_schema_stamp_date(*d))
+            .collect();
         for root in self.all_roots() {
             if let Ok(rd) = fs::read_dir(&root) {
                 for entry in rd.flatten() {
                     if entry.path().is_dir() {
                         if let Ok(date) = Date::parse(&entry.file_name().to_string_lossy()) {
-                            dates.insert(date);
+                            if !is_schema_stamp_date(date) {
+                                dates.insert(date);
+                            }
                         }
                     }
                 }
@@ -1314,7 +1793,7 @@ impl TierRegistry {
                 .tiers()
                 .into_iter()
                 .map(|(n, r)| {
-                    let free = free_bytes(&r);
+                    let free = free_bytes(&r).unwrap_or(0);
                     (n, r, free)
                 })
                 .collect(),
@@ -1322,7 +1801,7 @@ impl TierRegistry {
             moves_completed: metrics.moves_completed,
             moves_failed: metrics.moves_failed,
             bytes_moved: metrics.bytes_moved,
-            moves_in_flight: crate::lock(&self.moving).len(),
+            moves_in_flight: crate::lock(&self.write_state).moving.len(),
             last_error: crate::lock(&self.last_error).clone(),
         }
     }
@@ -1441,6 +1920,9 @@ impl TierRegistry {
         };
         let mut moved = 0usize;
         for info in self.list_partitions() {
+            if is_schema_stamp_date(info.date) {
+                continue;
+            }
             let age = today_days - date_to_days(info.date);
             if age < 0 {
                 continue;
@@ -1473,6 +1955,42 @@ impl TierRegistry {
     }
 }
 
+/// Guard returned by [`TierRegistry::begin_write`]: keeps the date's
+/// active-write count non-zero until the append completes.
+pub struct TierWriteGuard {
+    registry: Arc<TierRegistry>,
+    date: Date,
+}
+
+impl Drop for TierWriteGuard {
+    fn drop(&mut self) {
+        let mut st = crate::lock(&self.registry.write_state);
+        if let Some(n) = st.active.get_mut(&self.date) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.active.remove(&self.date);
+            }
+        }
+        drop(st);
+        self.registry.write_cv.notify_all();
+    }
+}
+
+/// Guard returned by [`TierRegistry::begin_snapshot`]: blocks new
+/// moves until the snapshot/backup walk finishes (M9).
+pub struct SnapshotFenceGuard {
+    registry: Arc<TierRegistry>,
+}
+
+impl Drop for SnapshotFenceGuard {
+    fn drop(&mut self) {
+        let mut st = crate::lock(&self.registry.write_state);
+        st.snapshots = st.snapshots.saturating_sub(1);
+        drop(st);
+        self.registry.write_cv.notify_all();
+    }
+}
+
 struct MoveGuard<'a> {
     registry: &'a TierRegistry,
     date: Date,
@@ -1482,8 +2000,10 @@ struct MoveGuard<'a> {
 impl<'a> MoveGuard<'a> {
     fn release(&mut self) {
         if !self.done {
-            crate::lock(&self.registry.moving).remove(&self.date);
-            self.registry.moving_cv.notify_all();
+            let mut st = crate::lock(&self.registry.write_state);
+            st.moving.remove(&self.date);
+            drop(st);
+            self.registry.write_cv.notify_all();
         }
         self.done = true;
     }
@@ -1508,6 +2028,12 @@ fn path_contains_tab_newline(path: &Path) -> bool {
 fn copy_tree_rate_limited(src: &Path, dst: &Path, rate: u64) -> Result<u64> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     fs::create_dir_all(dst)?;
+    // M3: preserve the source date-directory (and every nested
+    // directory/file) permission bits instead of widening them under
+    // the process umask.
+    if let Ok(src_meta) = fs::symlink_metadata(src) {
+        fs::set_permissions(dst, src_meta.permissions())?;
+    }
     dirs.push(dst.to_path_buf());
     let mut total: u64 = 0;
     let started = Instant::now();
@@ -1529,6 +2055,7 @@ fn copy_tree_rate_limited(src: &Path, dst: &Path, rate: u64) -> Result<u64> {
             let meta = fs::symlink_metadata(&sp)?;
             if meta.is_dir() {
                 fs::create_dir_all(&dp)?;
+                fs::set_permissions(&dp, meta.permissions())?;
                 dirs.push(dp.clone());
                 stack.push((sp, dp));
             } else if meta.is_file() {
@@ -1538,6 +2065,7 @@ fn copy_tree_rate_limited(src: &Path, dst: &Path, rate: u64) -> Result<u64> {
                     .write(true)
                     .truncate(true)
                     .open(&dp)?;
+                output.set_permissions(meta.permissions())?;
                 let mut buf = [0u8; 256 * 1024];
                 loop {
                     let n = input.read(&mut buf)?;
@@ -1546,6 +2074,11 @@ fn copy_tree_rate_limited(src: &Path, dst: &Path, rate: u64) -> Result<u64> {
                     }
                     output.write_all(&buf[..n])?;
                     total = total.saturating_add(n as u64);
+                    // M14: always yield to active INSERT streams, even
+                    // when a rate cap is configured.
+                    if crate::delete_sched::inserts_active() {
+                        std::thread::yield_now();
+                    }
                     if rate > 0 {
                         let expected = Duration::from_secs_f64(total as f64 / rate as f64);
                         let elapsed = started.elapsed();
@@ -1556,12 +2089,11 @@ fn copy_tree_rate_limited(src: &Path, dst: &Path, rate: u64) -> Result<u64> {
                             // to cancellation-less shutdown paths.
                             std::thread::sleep(sleep_for.min(Duration::from_millis(200)));
                         }
-                    } else if crate::delete_sched::inserts_active() {
-                        std::thread::yield_now();
                     }
                 }
                 output.sync_all()?;
                 tier_fault_checkpoint(TIER_FAULT_MID_COPY)?;
+                tier_fault_checkpoint(TIER_FAULT_MID_COPY_REAL)?;
             } else {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -1586,6 +2118,16 @@ pub fn today_date() -> Date {
         .duration_since(UNIX_EPOCH)
         .map(|d| (d.as_secs() / 86_400) as i64)
         .unwrap_or(0);
+    let (y, m, d) = crate::sql::value::civil_from_days(days);
+    Date::new(y as u16, m as u8, d as u8).unwrap_or(Date::new(1970, 1, 1).expect("epoch"))
+}
+
+/// Today's date in the current session time zone (M14: policy cutoffs
+/// follow `SET timezone` instead of always using UTC).
+pub fn today_date_local() -> Date {
+    let zone = crate::sql::tz::current_zone();
+    let wall_ns = zone.utc_to_wall(crate::sql::value::now_ns());
+    let days = wall_ns.div_euclid(86_400_000_000_000);
     let (y, m, d) = crate::sql::value::civil_from_days(days);
     Date::new(y as u16, m as u8, d as u8).unwrap_or(Date::new(1970, 1, 1).expect("epoch"))
 }
@@ -1975,5 +2517,80 @@ mod tests {
         assert!(parse_tier_statement("MOVE PARTITION 2024-01-05 WARM")
             .expect("some")
             .is_err());
+    }
+
+    #[test]
+    fn free_bytes_missing_path_fails_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("no-such-tier-root");
+        let err = free_bytes(&missing).expect_err("missing path must not yield u64::MAX");
+        assert!(
+            matches!(err, Error::TierUnavailable(_)),
+            "expected TierUnavailable, got {err:?}"
+        );
+        assert!(
+            err.to_string().to_lowercase().contains("tier root"),
+            "error must name the tier root: {err}"
+        );
+    }
+
+    #[test]
+    fn switch_location_restores_previous_on_persist_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hot = tmp.path().join("hot");
+        let warm = tmp.path().join("warm");
+        fs::create_dir_all(&hot).expect("hot");
+        fs::create_dir_all(&warm).expect("warm");
+        let registry = TierRegistry::load(&hot, &[("warm".to_string(), warm.clone())], true)
+            .expect("load registry");
+        let date = Date::new(2026, 12, 11).expect("date");
+        // First switch succeeds: date is now warm.
+        registry.switch_location(date, "warm").expect("switch warm");
+        assert_eq!(registry.tier_of(date), "warm");
+
+        // Injected durable-write failure switching back to hot must
+        // restore the PREVIOUS warm placement, not drop to hot.
+        set_tier_fault(Some(TIER_FAULT_PERSIST_LOCATIONS));
+        let err = registry
+            .switch_location(date, HOT_TIER)
+            .expect_err("persist fault must fail switch");
+        set_tier_fault(None);
+        assert!(
+            err.to_string().contains("injected"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            registry.tier_of(date),
+            "warm",
+            "failed switch must restore previous placement"
+        );
+        assert_eq!(
+            load_persisted_locations(&hot)
+                .get(&date)
+                .map(String::as_str),
+            Some("warm"),
+            "durable record must still hold the previous tier"
+        );
+
+        // Previous = None case: failure restores default hot.
+        let date2 = Date::new(2026, 12, 12).expect("date2");
+        set_tier_fault(Some(TIER_FAULT_PERSIST_LOCATIONS));
+        let err = registry
+            .switch_location(date2, "warm")
+            .expect_err("persist fault must fail switch");
+        set_tier_fault(None);
+        assert!(err.to_string().contains("injected"), "{err}");
+        assert_eq!(registry.tier_of(date2), HOT_TIER);
+        assert!(!load_persisted_locations(&hot).contains_key(&date2));
+    }
+
+    #[test]
+    fn today_date_local_matches_session_zone_conversion() {
+        let zone = crate::sql::tz::current_zone();
+        let wall = zone.utc_to_wall(crate::sql::value::now_ns());
+        let days = wall.div_euclid(86_400_000_000_000);
+        let (y, m, d) = crate::sql::value::civil_from_days(days);
+        let expected = Date::new(y as u16, m as u8, d as u8).expect("date");
+        assert_eq!(today_date_local(), expected);
     }
 }

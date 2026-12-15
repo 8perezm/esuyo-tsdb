@@ -340,6 +340,10 @@ pub fn create_snapshot(
         Err(p) => p.into_inner(),
     };
     let _gate = state.snapshot_gate_write();
+    // M9: fence tier moves for the whole snapshot capture/copy so a
+    // move cannot switch/delete a source tree mid-walk; new moves wait
+    // until the snapshot finishes.
+    let _tier_fence = engine.tier_registry().map(|r| r.begin_snapshot());
     // Blocked-seq manifest (design §5.4 / A3): while a COPY
     // transaction is open, its `TX_CHUNK` records sit at/after
     // `blocked_before_seq`. Reporting `applied_seq` would claim

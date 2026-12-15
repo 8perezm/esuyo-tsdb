@@ -1418,7 +1418,8 @@ impl crate::Engine {
             }
         } else if let Some(root) = self.root() {
             for (date, _, _) in &partitions {
-                let part_root = root.join(date.to_string()).join(&table);
+                // M10: tier-aware root cleanup for a dropped table.
+                let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
                 partition::delete_tx_staging_in_partition(&part_root, txid);
             }
         }
@@ -1431,16 +1432,30 @@ impl crate::Engine {
     /// the root (abort of an unknown tx, §5.2).
     fn tx_delete_staging_anywhere(&self, txid: u64) {
         let Some(root) = self.root() else { return };
-        let Ok(dates) = std::fs::read_dir(root) else {
-            return;
-        };
-        for date_dir in dates.flatten() {
-            let Ok(tables) = std::fs::read_dir(date_dir.path()) else {
+        // M10: sweep every tier root (hot + warm/cold), not just hot.
+        let mut roots = vec![root.to_path_buf()];
+        if let Some(tiers) = self.tier_registry() {
+            roots = tiers.all_roots();
+        }
+        for root in roots {
+            let Ok(dates) = std::fs::read_dir(&root) else {
                 continue;
             };
-            for table in tables.flatten() {
-                if table.path().is_dir() {
-                    partition::delete_tx_staging_in_partition(&table.path(), txid);
+            for date_dir in dates.flatten() {
+                if !date_dir.path().is_dir() {
+                    continue;
+                }
+                // Skip tiering state dirs (`.tier-staging`, etc.).
+                if date_dir.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let Ok(tables) = std::fs::read_dir(date_dir.path()) else {
+                    continue;
+                };
+                for table in tables.flatten() {
+                    if table.path().is_dir() {
+                        partition::delete_tx_staging_in_partition(&table.path(), txid);
+                    }
                 }
             }
         }

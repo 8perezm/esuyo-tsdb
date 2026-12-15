@@ -126,13 +126,15 @@ pub use symbol::{SharedSymbols, SymbolDictionary};
 pub use table::Table;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use table::{
-    set_column_write_fault, set_partition_truncate_fault, set_sync_recording, take_synced_files,
+    append_pause_reached, arm_append_pause_for, release_append_pause, set_column_write_fault,
+    set_partition_truncate_fault, set_sync_recording, take_synced_files,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use tiering::{
     set_tier_fault, set_tier_free_space_override, TIER_FAULT_AFTER_BEGIN, TIER_FAULT_AFTER_COMMIT,
     TIER_FAULT_AFTER_COPY, TIER_FAULT_AFTER_DST_RENAME, TIER_FAULT_AFTER_SRC_DELETE,
-    TIER_FAULT_AFTER_SWITCH, TIER_FAULT_MID_COPY,
+    TIER_FAULT_AFTER_SWITCH, TIER_FAULT_MID_COPY, TIER_FAULT_MID_COPY_REAL,
+    TIER_FAULT_PERSIST_LOCATIONS,
 };
 pub use tiering::{
     MoveOptions, MoveOutcome, TierPartitionInfo, TierPin, TierRegistry, TierStatement, TierStats,
