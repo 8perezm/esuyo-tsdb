@@ -896,6 +896,8 @@ pub fn seal_partition_dir(
     parted.save(&tmp_dir, cluster_col)?;
     fsync_dir(&tmp_dir)?;
     fault_checkpoint(3)?;
+    // Commit-point completeness gate (see `validate_sealed_generation`).
+    validate_sealed_generation(&tmp_dir, schema, cluster_col, survivors, true)?;
 
     // Descriptor marker inside the generation (vacuum-publish
     // pattern): fsynced before the flip, it names the intended
@@ -1326,6 +1328,129 @@ fn merge_tail_var_into(
     Ok(())
 }
 
+/// Verify a freshly built sealed generation is complete before it is
+/// published: every column file (plus the var-numeric blob and the
+/// `.parted` index) must exist, and all columns must agree on one
+/// common row count — exactly `expected_rows` when `exact`, otherwise
+/// at least `expected_rows`.
+///
+/// Builders write the temp generation file-by-file over an extended
+/// window while other threads append/seal concurrently; if anything
+/// removes or truncates temp files mid-build (the historical cause:
+/// runtime generation cleanup deleting `.seal-tmp-*` under a running
+/// build), the build still "succeeds" and would publish a partial
+/// generation as live — missing column files beside a nonempty
+/// `.layout`, surfacing later as `replication log gap` /
+/// `corrupt column file` on unrelated appends. Publishing is the
+/// commit point, so completeness is re-checked here, immediately
+/// before the rename/flip: an incomplete temp generation fails the
+/// seal (background seals retry from a fresh fence) instead of ever
+/// becoming `CURRENT`.
+///
+/// The background publish path passes `exact = false` with a lower
+/// bound: late rows may already have been bulk-merged into the temp
+/// generation before `publish_built_generation` runs (see bg-seal's
+/// bulk tail merge), beyond the under-guard tail this call sees, so
+/// the common count can legitimately exceed `expected_rows`. A
+/// mid-build wipe still fails: it deletes a suffix of the column
+/// files (missing-file error) or leaves the survivors disagreeing
+/// with any tail rows re-appended into recreated files.
+fn validate_sealed_generation(
+    tmp_dir: &Path,
+    schema: &[ColumnDef],
+    cluster_col: &str,
+    expected_rows: usize,
+    exact: bool,
+) -> Result<()> {
+    let mut common_rows: Option<u64> = None;
+    for def in schema {
+        let path = tmp_dir.join(&def.name);
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            Error::CorruptColumnFile(format!(
+                "sealed generation {} is incomplete: missing column file {} ({e})",
+                tmp_dir.display(),
+                path.display()
+            ))
+        })?;
+        let rows = if def.is_variable_numeric() {
+            let blob_path =
+                PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+            if !blob_path.is_file() {
+                return Err(Error::CorruptColumnFile(format!(
+                    "sealed generation {} is incomplete: missing var-numeric blob {}",
+                    tmp_dir.display(),
+                    blob_path.display()
+                )));
+            }
+            if meta.len() % 8 != 0 || meta.len() < 8 {
+                return Err(Error::CorruptColumnFile(format!(
+                    "sealed generation {} is incomplete: column {:?} offsets have {} bytes, \
+                     not (rows+1)*8",
+                    tmp_dir.display(),
+                    def.name,
+                    meta.len()
+                )));
+            }
+            meta.len() / 8 - 1
+        } else {
+            let width = def.width() as u64;
+            if width == 0 {
+                continue;
+            }
+            if meta.len() % width != 0 {
+                return Err(Error::CorruptColumnFile(format!(
+                    "sealed generation {} is incomplete: column {:?} has {} bytes, \
+                     not a multiple of its width {width}",
+                    tmp_dir.display(),
+                    def.name,
+                    meta.len()
+                )));
+            }
+            meta.len() / width
+        };
+        match common_rows {
+            None => common_rows = Some(rows),
+            Some(prev) if prev == rows => {}
+            Some(prev) => {
+                return Err(Error::CorruptColumnFile(format!(
+                    "sealed generation {} is incomplete: column {:?} has {rows} rows, \
+                     earlier columns have {prev}",
+                    tmp_dir.display(),
+                    def.name
+                )));
+            }
+        }
+    }
+    if let Some(rows) = common_rows {
+        let expected = expected_rows as u64;
+        let bad = if exact {
+            rows != expected
+        } else {
+            rows < expected
+        };
+        if bad {
+            return Err(Error::CorruptColumnFile(format!(
+                "sealed generation {} is incomplete: columns hold {rows} rows, expected {}",
+                tmp_dir.display(),
+                if exact {
+                    format!("exactly {expected}")
+                } else {
+                    format!("at least {expected}")
+                }
+            )));
+        }
+    }
+    let parted_path = tmp_dir.join(format!("{cluster_col}.parted"));
+    if !parted_path.is_file() {
+        return Err(Error::CorruptColumnFile(format!(
+            "sealed generation {} is incomplete: missing parted index {}",
+            tmp_dir.display(),
+            parted_path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Short publish of a built generation: optional late-row tail merge,
 /// atomic `CURRENT` flip, descriptor writes and old-generation cleanup.
 /// Callers must hold the partition's commit guard so no writer is live.
@@ -1349,6 +1474,15 @@ pub(crate) fn publish_built_generation(
     if let Some((from, to)) = tail {
         merge_tail(&built, schema, from, to)?;
     }
+    // Commit-point completeness gate (see `validate_sealed_generation`):
+    // never rename/flip a temp generation that is missing columns.
+    // Lower bound, not exact: the caller may already have bulk-merged
+    // late rows into the temp generation beyond this tail.
+    let expected_rows = match tail {
+        Some((from, to)) => built.body_rows + to.saturating_sub(from),
+        None => built.body_rows,
+    };
+    validate_sealed_generation(&built.tmp_dir, schema, cluster_col, expected_rows, false)?;
     // Descriptor marker inside the generation, fsynced before the
     // flip (see `seal_partition_dir`): recovery completes a torn
     // publish from it exactly. Written after the tail merge so the
@@ -1726,6 +1860,96 @@ mod tests {
         assert_eq!(
             got, want,
             "numeric-var values must follow the seal permutation"
+        );
+    }
+
+    /// Regression (disk-corruption): a background seal build whose
+    /// temp generation lost already-written column files mid-build
+    /// (runtime generation cleanup deleting `.seal-tmp-*` under the
+    /// running build) used to publish the partial generation as
+    /// live. Publish is the commit point: an incomplete temp
+    /// generation must fail BEFORE the rename/`CURRENT` flip.
+    #[test]
+    fn publish_rejects_incomplete_built_generation() {
+        let schema = [
+            ColumnDef::new("ts", ColumnType::Timestamp).unwrap(),
+            ColumnDef::new("sym", ColumnType::Symbol).unwrap(),
+            ColumnDef::new("px", ColumnType::Float).unwrap(),
+        ];
+        let root = tempfile::tempdir().expect("tempdir");
+        let part = root.path().join("2026.01.01").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        let syms = [2u32, 0, 1, 2, 0];
+        let tss = [5000i64, 1000, 3000, 2000, 4000];
+        let pxs = [5.0f64, 1.0, 3.0, 2.0, 4.0];
+        write_col(&part, "ts", &le_i64(&tss));
+        write_col(&part, "sym", &le_u32(&syms));
+        write_col(&part, "px", &le_f64(&pxs));
+
+        let built = build_sealed_generation(&part, &schema, "sym", 5, false).expect("build");
+        // Simulate the mid-build wipe: an already-written column
+        // file of the temp generation disappears before publish.
+        std::fs::remove_file(built.tmp_dir.join("px")).expect("wipe built column");
+
+        let err = publish_built_generation(&part, &schema, "sym", built, None, false)
+            .expect_err("incomplete built generation must not publish");
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        // `CURRENT` never flipped and the original body is intact.
+        assert!(!part.join("CURRENT").exists(), "no generation may go live");
+        assert_eq!(resolve_storage_dir(&part), part);
+        assert_eq!(
+            std::fs::metadata(part.join("px")).expect("px meta").len(),
+            5 * 8,
+            "original columns untouched"
+        );
+    }
+
+    /// Happy path twin: a complete built generation publishes and
+    /// flips `CURRENT` (the completeness gate must not false-positive,
+    /// including for a var-numeric column pair).
+    #[test]
+    fn publish_accepts_complete_built_generation() {
+        let schema = [
+            ColumnDef::new("ts", ColumnType::Timestamp).unwrap(),
+            ColumnDef::new("sym", ColumnType::Symbol).unwrap(),
+            ColumnDef::new("n", ColumnType::Numeric).unwrap(),
+        ];
+        let root = tempfile::tempdir().expect("tempdir");
+        let part = root.path().join("2026.01.01").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        let syms = [2u32, 0, 1, 2, 0];
+        let tss = [5000i64, 1000, 3000, 2000, 4000];
+        let values: Vec<Option<i64>> = vec![Some(11), None, Some(33), Some(44), Some(55)];
+        write_col(&part, "ts", &le_i64(&tss));
+        write_col(&part, "sym", &le_u32(&syms));
+        let mut offsets = vec![0u64];
+        let mut blob = Vec::new();
+        for v in &values {
+            if let Some(x) = v {
+                blob.extend_from_slice(&crate::Decimal::from_i64(*x).to_var_blob());
+            }
+            offsets.push(blob.len() as u64);
+        }
+        write_col(
+            &part,
+            "n",
+            &offsets
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        write_col(&part, &crate::types::var_blob_file_name("n"), &blob);
+
+        let built = build_sealed_generation(&part, &schema, "sym", 5, false).expect("build");
+        let out = publish_built_generation(&part, &schema, "sym", built, None, false)
+            .expect("complete built generation publishes");
+        assert_eq!(out.rows, 5);
+        let storage = resolve_storage_dir(&part);
+        assert_ne!(storage, part, "CURRENT flipped to the new generation");
+        assert_eq!(
+            std::fs::metadata(storage.join("n")).expect("n meta").len(),
+            6 * 8,
+            "var-numeric offsets hold rows+1 entries"
         );
     }
 }

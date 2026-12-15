@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cluster::{seal_partition_dir, SealOutcome};
 use crate::error::{Error, Result};
-use crate::partition::{recover_partition_dir, resolve_storage_dir, Partition, RecoveryReport};
+use crate::partition::{
+    recover_partition_dir, recover_partition_dir_deferred_cleanup, resolve_storage_dir, Partition,
+    RecoveryReport,
+};
 use crate::symbol::SymbolDictionary;
 use crate::types::{
     normalize_column_ids, read_schema_file, schema_file_is_empty, stable_table_id,
@@ -1208,8 +1211,22 @@ impl Table {
         // replicated node reproduces the rest positionally). A read-only
         // database never truncates (its appends are refused earlier;
         // this is defence in depth).
+        //
+        // The deferred-cleanup form is load-bearing here: writer opens
+        // run on the live append path, concurrently with background
+        // seal/vacuum/compress builds staging generations under this
+        // same partition root. Full generation cleanup deletes every
+        // `.seal-tmp-*`/`.vacuum-tmp-*` dir (and may adopt/flip
+        // generations) — run mid-build it wipes the builder's
+        // already-written column files, and the builder then publishes
+        // the partial generation as the live one (a live `CURRENT`
+        // whose column files are missing, surfacing later as
+        // `replication log gap` / `corrupt column file`). Generation
+        // GC and orphan adoption are startup-only work
+        // (`Database::recover_all`, before any builder runs); the
+        // append path only needs torn-tail truncation.
         if !self.is_read_only() {
-            let _ = recover_partition_dir(path, &self.schema)?;
+            let _ = recover_partition_dir_deferred_cleanup(path, &self.schema)?;
         }
         let (ts_col, ts_sorted, last_ts) = self.init_sorted_state(path, &storage);
         let mut columns = Vec::with_capacity(self.schema.len());
@@ -2416,6 +2433,41 @@ mod tests {
             assert_eq!(table.row_count(date).expect("row count"), 1, "date {date}");
         }
         set_writer_file_budget_override(0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Regression (disk-corruption): opening a writer ran full
+    /// generation cleanup (`recover_partition_dir`), which deletes
+    /// every `.seal-tmp-*` dir under the partition root. On the live
+    /// append path that races a concurrent background seal build
+    /// staging its temp generation in the same root: the build's
+    /// already-written column files were wiped mid-build and the
+    /// partial generation got published as live. Writer-open
+    /// recovery must only truncate torn tails (deferred cleanup);
+    /// generation GC/adoption is startup-only.
+    #[test]
+    fn writer_open_does_not_delete_inflight_seal_tmp() {
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        table
+            .append_columns(date, batch(base_ts, 1.0))
+            .expect("append");
+        table.flush().expect("flush");
+        let part_root = table.partition_path(date);
+        // Simulate an in-flight background seal build staging its
+        // temp generation under the same partition root.
+        let tmp_dir = part_root.join(".seal-tmp-gen-000002");
+        fs::create_dir_all(&tmp_dir).expect("tmp mkdir");
+        fs::write(tmp_dir.join("ts"), [0u8; 8]).expect("tmp column");
+        // Reopen the writer the way a first-append after eviction does.
+        let writer = table.open_writer(&part_root).expect("reopen writer");
+        drop(writer);
+        assert!(
+            tmp_dir.join("ts").exists(),
+            "writer-open recovery must not delete in-flight seal temps"
+        );
+        assert_eq!(table.row_count(date).expect("row count"), 1);
         let _ = fs::remove_dir_all(&root);
     }
 
