@@ -7797,7 +7797,7 @@ fn execute_create_function(
                 func.signature()
             )));
         }
-        if existing.ret != func.ret {
+        if !existing.ret.same_identity(&func.ret) {
             return Err(Error::TypeError(format!(
                 "cannot change return type of existing function {}",
                 existing.signature()
@@ -25576,6 +25576,11 @@ fn rewrite_expr_nodes(expr: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
             plan: plan.clone(),
             negated: *negated,
         },
+        Expr::StrictNull { args, body, ty } => Expr::StrictNull {
+            args: args.iter().map(rec).collect(),
+            body: Box::new(rec(body)),
+            ty: *ty,
+        },
         other => other.clone(),
     }
 }
@@ -32774,6 +32779,17 @@ fn rewrite_expr(
             right: Box::new(rewrite_expr(engine, right, dict, now_ns, stats)?),
             negated: *negated,
         },
+        Expr::StrictNull { args, body, ty } => {
+            let mut new_args = Vec::with_capacity(args.len());
+            for a in args {
+                new_args.push(rewrite_expr(engine, a, dict, now_ns, stats)?);
+            }
+            Expr::StrictNull {
+                args: new_args,
+                body: Box::new(rewrite_expr(engine, body, dict, now_ns, stats)?),
+                ty: *ty,
+            }
+        }
     })
 }
 
@@ -37238,6 +37254,12 @@ fn collect_bare_left_columns(plan: &SelectPlan, lwidth: usize) -> Result<Vec<Exp
             }
             Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
             Expr::InSubquery { expr, .. } => stack.push(expr),
+            Expr::StrictNull { args, body, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(body);
+            }
         }
     }
     Ok(out)

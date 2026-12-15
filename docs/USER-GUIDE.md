@@ -912,13 +912,26 @@ Overloading follows PostgreSQL resolution: only *implicit* casts
 make an overload viable (so `f(42)` does not match a `TEXT`
 overload, and numeric literals prefer `DOUBLE`); a call that
 matches several overloads equally well (e.g. an untyped `NULL`)
-is refused as ambiguous rather than guessed. Expansion is
+is refused as ambiguous rather than guessed — except that an
+exact-arity overload beats one filled from `DEFAULT`s, as in
+PostgreSQL. Temporal and JSON parameter types accept the usual
+implicit/text-literal arguments (`f('2026-01-02')` for a
+`TIMESTAMPTZ` parameter, `f('{"a":1}')` for `JSON`/`JSONB`), and
+`TIMESTAMP`/`DATE`↔`TIMESTAMPTZ` casts apply implicitly; return
+casts follow the same assignment rules. A numeric typmod is not
+part of a function's identity (`NUMERIC(10,2)` and `NUMERIC` are
+the same overload, as in PostgreSQL — the typmod still applies
+rounding), and at most 100 parameters may be declared. Expansion is
 depth-capped (16) and size-capped after substitution, so
 recursive or explosively-doubling definitions fail with a clear
 error; likewise, over-deep bodies (e.g. several-hundred-term
 flat `x + x + …` chains) are refused at CREATE under the same
 expression-nesting limits as inline expressions. Defining a function whose name collides with a built-in
-aggregate, scalar, or window function is refused, and
+aggregate, scalar, or window function is refused — the refusal is
+derived from the engine's full builtin registry (every scalar,
+window and aggregate/alias name, plus the `*_is_visible` wildcard
+family), so e.g. `md5`, `to_hex`, `translate`, `timezone` and
+`justify_days` cannot be shadowed either — and
 `pg_catalog.…`-qualified calls always resolve to builtins;
 there is a single user schema (`public`), so any other schema
 qualifier on `CREATE`/`DROP`/call is an error instead of being
@@ -943,9 +956,15 @@ Table functions — `RETURNS TABLE(col type, …)` or `RETURNS SETOF
 type` with a `SELECT` body — are called in `FROM`
 (`FROM big_deals(25)`) and expanded like views; a scalar function
 may also be called in `FROM` (one row, one column named after
-the function). Their arguments must be constants (named notation
-and defaults work); parameters are substituted into the body
-query by name or `$n`, including in `LIMIT`/`OFFSET`. A
+the function); when both a scalar and a table overload exist,
+`FROM` prefers the table one and falls back to the scalar one
+when no table overload matches. Their arguments must be
+constants (named notation and defaults work); parameters are
+substituted into the body query by name or `$n` — quoted
+parameter names match verbatim (including in `LIMIT`/`OFFSET`),
+while unquoted names fold to lowercase as usual. `LIMIT NULL`
+means no limit and `OFFSET NULL` means zero, in plain queries
+and in function bodies too. A
 parameter whose name collides with a `RETURNS TABLE` output
 column or with a column of a table in the body is refused at
 CREATE (rename the parameter or use `$n`). `generate_series`
@@ -968,8 +987,12 @@ CREATE instead of poisoning the log; on apply, an un-replayable
 legacy record is skipped with a warning rather than bricking
 the node. `DROP FUNCTION [IF EXISTS] name[(types)]` removes one
 overload (the bare name works only when the overload is unique).
-Dependency protection is signature-aware and AST-based:
-dropping a function that a view — or another function body —
+Dependency protection is signature-aware and AST-based — every
+expression position is walked (select list, `WHERE`, `GROUP BY`,
+`HAVING`, `ORDER BY`, `JOIN … ON`/`USING`, window
+specifications, `CASE`, subqueries, CTEs, `LATERAL`, aggregate
+`FILTER`/`ORDER BY`, `DISTINCT ON`, `LIMIT`): dropping a
+function that a view — or another function body —
 actually calls (with matching argument types) is refused
 (`2BP01`), with or without `CASCADE`: drop the dependent first,
 or drop mutually-dependent functions together in one statement
@@ -978,15 +1001,19 @@ REPLACE) FUNCTION` validates the body at CREATE (PostgreSQL
 `check_function_bodies` behaviour), including the return-type
 cast; `OR REPLACE` cannot change an existing overload's return
 type — drop and re-create instead. User functions appear in the
-`pg_proc` virtual catalog (`pronargs` counts all parameters;
+`pg_proc` virtual catalog (`pronargs` counts all parameters,
+`pronargtypes` only those without defaults — as in PostgreSQL;
 psql `\df` lists them); there are no `information_schema.routines`
 rows and no per-function privileges beyond the server's existing
 access model yet. Subqueries, aggregates and window functions
 inside scalar bodies, and any DML inside any body, are refused.
-A `STRICT` function in `WHERE` runs slower than the same
-expression inline (the null-guard `CASE` leaves the typed-kernel
-path, as an inline `CASE` guard would); non-`STRICT` functions
-run at inline speed.
+A `STRICT` function runs at inline speed too: its null guard is
+a dedicated CASE-free node that evaluates each argument once
+and, when no argument row is NULL, evaluates the body
+vectorised exactly as if inlined (the arguments are moved, not
+cloned). Only when some argument rows are NULL does it mask the
+body vector (falling back to per-row evaluation on the non-NULL
+rows if the body itself errors).
 
 ## Loading data with COPY
 
