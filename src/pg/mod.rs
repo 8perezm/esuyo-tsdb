@@ -3977,7 +3977,8 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Real => (ColumnType::Real, -1),
                 SqlType::Float => (ColumnType::Float, -1),
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (ColumnType::Symbol, -1),
-                SqlType::Timestamp | SqlType::Date => (ColumnType::Timestamp, -1),
+                SqlType::Timestamp => (ColumnType::Timestamp, -1),
+                SqlType::Date => (ColumnType::Timestamp, crate::types::DATE_TYPMOD),
                 SqlType::Numeric(tm) => (ColumnType::Numeric, tm),
                 SqlType::Uuid => (ColumnType::Uuid, -1),
             };

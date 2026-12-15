@@ -4038,6 +4038,18 @@ fn typed_arith(
     result_ty: SqlType,
     len: usize,
 ) -> Option<Result<Vector<'static>>> {
+    // DATE operands are carried type-erased as midnight `TimestampVec`s, so
+    // `i64_col` would happily feed their nanoseconds to the integer kernel.
+    // `date - date` is typed `Int` but means whole *days* (see
+    // `apply_binary_scalar`'s `date_diff_days` arm); raw subtraction not
+    // only overflows i32 for any gap, it returns the wrong unit.
+    // `DATE '…'` literals escape this kernel only because they stay a
+    // `Vector::Const(Value::Date)` that `i64_col` refuses — casts and
+    // columns do not. Route every DATE arithmetic expression through the
+    // scalar kernel so both forms agree.
+    if left_ty == SqlType::Date || right_ty == SqlType::Date {
+        return None;
+    }
     match result_ty {
         SqlType::Float => {
             let a = num_col(lv)?;
@@ -5727,7 +5739,7 @@ pub fn eval_group_expr(
             apply_function_scalar(
                 "extract",
                 &scalars,
-                if field.eq_ignore_ascii_case("epoch") {
+                if extract_float_field(field, 0).is_some() {
                     SqlType::Float
                 } else {
                     SqlType::Long

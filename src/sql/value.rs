@@ -77,6 +77,9 @@ impl SqlType {
     /// Map a full column definition to its SQL type, preserving the
     /// numeric typmod.
     pub fn from_column_def(col: &ColumnDef) -> Self {
+        if col.is_date() {
+            return SqlType::Date;
+        }
         match col.ty {
             ColumnType::Numeric => SqlType::Numeric(col.typmod),
             other => Self::from_column_type(other),
@@ -88,6 +91,9 @@ impl SqlType {
     pub fn typmod(self) -> Option<i32> {
         match self {
             SqlType::Numeric(tm) => Some(tm),
+            // DATE is physically a TIMESTAMP; carry the schema marker so
+            // CREATE TABLE can persist its distinct SQL type.
+            SqlType::Date => Some(crate::types::DATE_TYPMOD),
             _ => None,
         }
     }

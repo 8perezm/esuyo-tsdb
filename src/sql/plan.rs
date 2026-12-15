@@ -2063,6 +2063,10 @@ fn checked_numeric_typmod(ty: ColumnType, typmod: i32) -> Result<i32> {
     }
     Ok(if ty == ColumnType::Numeric {
         typmod
+    } else if ty == ColumnType::Timestamp && typmod == crate::types::DATE_TYPMOD {
+        // DATE is a TIMESTAMP at midnight on disk; the marker is its
+        // persisted SQL type, not a numeric typmod.
+        typmod
     } else {
         NUMERIC_UNCONSTRAINED
     })
@@ -2484,7 +2488,7 @@ fn convert_alter_operations(
 fn designated_col_id(schema: &[ColumnDef]) -> Option<u32> {
     schema
         .iter()
-        .find(|c| c.ty == ColumnType::Timestamp)
+        .find(|c| c.is_timestamp_column())
         .map(|c| c.id)
 }
 
@@ -2589,7 +2593,7 @@ fn plan_alter_actions(
                 validate_name(&def.name)?;
                 // A first TIMESTAMP would silently become the
                 // designated column (design §4.7).
-                if def.ty == ColumnType::Timestamp && designated_col_id(&working).is_none() {
+                if def.is_timestamp_column() && designated_col_id(&working).is_none() {
                     return Err(Error::DependentColumn(format!(
                         "cannot add TIMESTAMP column {:?} to table {table:?} with no designated timestamp column",
                         def.name
@@ -2926,7 +2930,7 @@ fn plan_alter_actions(
                 }
                 // The designated column must keep its position
                 // (design §4.7); other columns move freely.
-                if let Some(old_pos) = working.iter().position(|c| c.ty == ColumnType::Timestamp) {
+                if let Some(old_pos) = working.iter().position(|c| c.is_timestamp_column()) {
                     let new_pos = order
                         .iter()
                         .position(|&i| i == old_pos)
@@ -10935,14 +10939,14 @@ impl<'a> ExprPlanner<'a> {
             // --- scalar_extra: time --------------------------------------
             "current_date" => {
                 arity((0, 0))?;
-                SqlType::Timestamp
+                SqlType::Date
             }
             "date" => {
                 arity((1, 1))?;
                 if !is_timestampish(arg_tys[0]) {
                     return type_error(format!("date requires a timestamp, got {}", arg_tys[0]));
                 }
-                SqlType::Timestamp
+                SqlType::Date
             }
             "time_bucket" => {
                 arity((2, 2))?;
@@ -10993,7 +10997,7 @@ impl<'a> ExprPlanner<'a> {
                 if !is_textish(arg_tys[0]) || !is_textish(arg_tys[1]) {
                     return type_error("to_date requires (text, text)");
                 }
-                SqlType::Timestamp
+                SqlType::Date
             }
             "make_date" => {
                 arity((3, 3))?;
@@ -11002,7 +11006,7 @@ impl<'a> ExprPlanner<'a> {
                         return type_error("make_date requires integer arguments");
                     }
                 }
-                SqlType::Timestamp
+                SqlType::Date
             }
             "make_timestamp" => {
                 arity((6, 6))?;
@@ -11024,7 +11028,14 @@ impl<'a> ExprPlanner<'a> {
                 }
                 SqlType::Long
             }
-            "year" | "month" | "day" | "hour" | "minute" | "second" => {
+            "second" | "seconds" => {
+                arity((1, 1))?;
+                if !is_timestampish(arg_tys[0]) {
+                    return type_error(format!("{name} requires a timestamp argument"));
+                }
+                SqlType::Float
+            }
+            "year" | "month" | "day" | "hour" | "minute" => {
                 arity((1, 1))?;
                 if !is_timestampish(arg_tys[0]) {
                     return type_error(format!("{name} requires a timestamp argument"));
