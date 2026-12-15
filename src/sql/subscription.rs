@@ -225,12 +225,21 @@ impl SubscriptionHub {
 
     /// Snapshot ticks at/after a `(seq, ordinal)` cursor: the tick AT
     /// `cursor.0` is included when `cursor.1 > 0` (a mid-tick resume
-    /// still owes its remainder), ticks after it always. Callers skip
-    /// rows with `ordinal < cursor.1` inside the cursor tick.
-    pub(crate) fn live_since_cursor(&self, cursor: (u64, u64), max: usize) -> Vec<PublishedTick> {
+    /// still owes its remainder) or when `first_inclusive` is set (an
+    /// explicit `FROM_SEQ s, FROM_ORDINAL 0` still owes all of tick `s`),
+    /// ticks after it always. Callers skip rows with `ordinal < cursor.1`
+    /// inside the cursor tick.
+    pub(crate) fn live_since_cursor(
+        &self,
+        cursor: (u64, u64),
+        max: usize,
+        first_inclusive: bool,
+    ) -> Vec<PublishedTick> {
         let ring = crate::lock(&self.ring);
         ring.iter()
-            .filter(|t| t.seq > cursor.0 || (cursor.1 > 0 && t.seq == cursor.0))
+            .filter(|t| {
+                t.seq > cursor.0 || ((cursor.1 > 0 || first_inclusive) && t.seq == cursor.0)
+            })
             .take(max)
             .cloned()
             .collect()
@@ -491,9 +500,15 @@ mod tests {
             }],
         );
         // Fully consumed tick 5 is excluded; mid-tick resume includes it.
-        assert!(hub.live_since_cursor((5, 0), 10).iter().all(|t| t.seq > 5));
-        let mid = hub.live_since_cursor((5, 1), 10);
+        assert!(hub
+            .live_since_cursor((5, 0), 10, false)
+            .iter()
+            .all(|t| t.seq > 5));
+        let mid = hub.live_since_cursor((5, 1), 10, false);
         assert_eq!(mid.first().map(|t| t.seq), Some(5));
+        // An explicit (5, 0) resume still owes tick 5 from its first row.
+        let first = hub.live_since_cursor((5, 0), 10, true);
+        assert_eq!(first.first().map(|t| t.seq), Some(5));
         assert_eq!(hub.last_evicted_seq(), 0);
     }
 }
