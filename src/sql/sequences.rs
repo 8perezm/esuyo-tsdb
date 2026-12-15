@@ -354,6 +354,20 @@ impl SequenceAllocator {
         Ok(value)
     }
 
+    /// Greatest value any session has obtained from `seq_id` via
+    /// `nextval` — the truthful `last_value` for `pg_sequences`.
+    /// `None` when the sequence has never been advanced. Unlike the
+    /// durable high-water this never reports a reserved-but-unused block
+    /// value as if it had been handed out.
+    pub(crate) fn last_value(&self, seq_id: u64) -> Option<i64> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .currvals
+            .values()
+            .filter_map(|m| m.get(&seq_id).copied())
+            .max()
+    }
+
     /// Last value this session obtained from `seq_id` via `nextval`.
     /// PG's `55000` ("currval of sequence ... is not yet defined") is
     /// surfaced as [`Error::SeqUndefined`].

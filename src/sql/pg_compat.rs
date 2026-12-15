@@ -191,7 +191,12 @@ impl crate::Engine {
             .collect();
         // Plan with dummy literals; unknown-typed slots are tried as
         // NULL, then Long, Text and Timestamp so both `WHERE ts > $1`
-        // and `LIMIT $1` plan successfully.
+        // and `LIMIT $1` plan successfully. Later modes (4, 5) retry
+        // hinted slots with planning-safe values (step 1 rather than
+        // the 0 dummy, which a constant TVF argument such as a
+        // `generate_series` step rejects during rewrite) and
+        // unhinted slots as Long(1) / array text, so Describe finds a
+        // plan whenever the bound statement can plan at all.
         let mut first_err: Option<Error> = None;
         let mut plan: Option<LogicalPlan> = None;
         // The first mode consumes the parsed statement; later modes
@@ -199,11 +204,37 @@ impl crate::Engine {
         // mode recursed over the whole AST and overflowed the stack
         // on deep expressions such as long AND chains (Finding 8).
         let mut stmt = Some(stmt);
-        for mode in 0..4u8 {
+        for mode in 0..6u8 {
             let dummies: Vec<Value> = (0..param_count)
                 .map(|i| {
                     let hint = hints.get(i).copied().flatten();
-                    match dummy_value(hint) {
+                    let base = dummy_value(hint);
+                    if mode >= 4 {
+                        return match hint {
+                            Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID) => {
+                                Value::Long(1)
+                            }
+                            Some(OID_FLOAT4) | Some(OID_FLOAT8) => Value::Float(1.0),
+                            Some(OID_BOOL) => Value::Bool(true),
+                            Some(_) => {
+                                if matches!(base, Value::Null) && mode == 4 {
+                                    Value::Long(1)
+                                } else if matches!(base, Value::Null) {
+                                    Value::Text("{1}".to_string())
+                                } else {
+                                    base
+                                }
+                            }
+                            None => {
+                                if mode == 4 {
+                                    Value::Long(1)
+                                } else {
+                                    Value::Text("{1}".to_string())
+                                }
+                            }
+                        };
+                    }
+                    match base {
                         Value::Null => match mode {
                             1 => Value::Long(0),
                             2 => Value::Text(String::new()),
@@ -221,10 +252,24 @@ impl crate::Engine {
             if substitute_params(&mut attempt, &dummies, &hints).is_err() {
                 continue;
             }
-            rewrite_statement(self, &mut attempt)?;
+            // Rewrite-time errors (e.g. a dummy zero TVF step) are
+            // trial failures, not immediate Describe failures: a
+            // later mode may plan. The first error is reported when
+            // no mode plans.
+            if let Err(e) = rewrite_statement(self, &mut attempt) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
             // N4b: Describe must type `nextval`/`currval`/`setval` without
             // executing them (a dry run that allocates would burn ids).
-            super::seq_functions::rewrite_plan_only(&mut attempt)?;
+            if let Err(e) = super::seq_functions::rewrite_plan_only(&mut attempt) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
             match self.plan_parsed(&attempt, extras.clone()) {
                 Ok(p) => {
                     plan = Some(p);
@@ -450,8 +495,36 @@ pub(crate) fn parse_one_with_params(
     Ok((stmt, extras))
 }
 
+/// Whether a client type OID is a PostgreSQL array type (the common
+/// element types; used for parameter folding in TVF arguments such as
+/// a whole-array `unnest($1)` parameter).
+pub(crate) fn is_array_oid(oid: u32) -> bool {
+    matches!(
+        oid,
+        1000..=1022
+            | 1027
+            | 1028
+            | 1033
+            | 1034
+            | 1040
+            | 1041
+            | 1083
+            | 1084
+            | 1115
+            | 1185
+            | 1186
+            | 1187
+            | 1231
+            | 199
+            | 2951
+            | 3807
+            | 3210
+    )
+}
+
 fn dummy_value(oid: Option<u32>) -> Value {
     match oid {
+        Some(o) if is_array_oid(o) => Value::Text("{1}".to_string()),
         Some(OID_BOOL) => Value::Bool(false),
         Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID) => Value::Long(0),
         Some(OID_FLOAT4) | Some(OID_FLOAT8) => Value::Float(0.0),
@@ -488,47 +561,271 @@ fn is_placeholder(text: &str) -> bool {
     t == "?" || (t.starts_with('$') && t[1..].chars().all(|c| c.is_ascii_digit()) && t.len() > 1)
 }
 
-/// Maximum `$n` (or count of `?`) in the statement.
+/// Maximum `$n` (or count of `?`) in the statement. This walk is
+/// deep: it descends into subquery / EXISTS / IN-subquery interiors
+/// and `UNNEST` factors, which the generic expression walkers do not
+/// (they stop at subquery nodes). Parameters there — a TVF argument
+/// inside a scalar subquery or CTE, an element of an `unnest`
+/// ARRAY — must count exactly like top-level ones, or the bind
+/// parameter count mismatches and the parameters never fold.
 pub(crate) fn placeholder_count(stmt: &sast::Statement) -> usize {
-    let mut max_n = 0usize;
-    let mut q_count = 0usize;
-    let _ = walk_statement(stmt, &mut |expr: &sast::Expr| {
+    #[derive(Default)]
+    struct Counting {
+        max_n: usize,
+        q_count: usize,
+    }
+    fn count_one(expr: &sast::Expr, st: &mut Counting) {
         if let sast::Expr::Value(v) = expr {
             if let sast::Value::Placeholder(p) = &v.value {
                 if p.trim() == "?" {
-                    q_count += 1;
+                    st.q_count += 1;
                 } else if let Some(n) = placeholder_index(p) {
-                    max_n = max_n.max(n);
+                    st.max_n = st.max_n.max(n);
                 }
             }
         }
-        Ok(())
-    });
-    if q_count > 0 {
-        q_count
+    }
+    fn count_expr(expr: &sast::Expr, st: &mut Counting) {
+        let mut subs: Vec<sast::Query> = Vec::new();
+        let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
+            count_one(e, st);
+            match e {
+                sast::Expr::Subquery(q) => subs.push((**q).clone()),
+                sast::Expr::Exists { subquery, .. } => subs.push((**subquery).clone()),
+                sast::Expr::In {
+                    target: sast::InTarget::Subquery(q),
+                    ..
+                } => subs.push((**q).clone()),
+                _ => {}
+            }
+            Ok(())
+        });
+        for q in &subs {
+            count_query(q, st);
+        }
+    }
+    fn count_query(q: &sast::Query, st: &mut Counting) {
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                count_query(&cte.query, st);
+            }
+        }
+        count_set_expr(&q.body, st);
+        if let Some(order_by) = &q.order_by {
+            if let sast::OrderByKind::Expressions(items) = &order_by.kind {
+                for item in items {
+                    count_expr(&item.expr, st);
+                }
+            }
+        }
+        if let Some(lc) = &q.limit_clause {
+            match lc {
+                sast::LimitClause::LimitOffset {
+                    limit,
+                    offset,
+                    limit_by,
+                } => {
+                    if let Some(e) = limit {
+                        count_expr(e, st);
+                    }
+                    if let Some(off) = offset {
+                        count_expr(&off.value, st);
+                    }
+                    for e in limit_by {
+                        count_expr(e, st);
+                    }
+                }
+                sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                    count_expr(offset, st);
+                    count_expr(limit, st);
+                }
+            }
+        }
+    }
+    fn count_set_expr(body: &sast::SetExpr, st: &mut Counting) {
+        match body {
+            sast::SetExpr::Select(sel) => count_select(sel, st),
+            sast::SetExpr::Query(q) => count_query(q, st),
+            sast::SetExpr::SetOperation { left, right, .. } => {
+                count_set_expr(left, st);
+                count_set_expr(right, st);
+            }
+            sast::SetExpr::Values(values) => {
+                for row in &values.rows {
+                    for e in &row.content {
+                        count_expr(e, st);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn count_select(sel: &sast::Select, st: &mut Counting) {
+        for item in &sel.projection {
+            match item {
+                sast::SelectItem::UnnamedExpr(e)
+                | sast::SelectItem::ExprWithAlias { expr: e, .. } => count_expr(e, st),
+                _ => {}
+            }
+        }
+        if let Some(e) = &sel.selection {
+            count_expr(e, st);
+        }
+        for tfj in &sel.from {
+            count_twj(tfj, st);
+        }
+        if let sast::GroupByExpr::Expressions(exprs, _) = &sel.group_by {
+            for e in exprs {
+                count_expr(e, st);
+            }
+        }
+        if let Some(e) = &sel.having {
+            count_expr(e, st);
+        }
+        if let Some(e) = &sel.qualify {
+            count_expr(e, st);
+        }
+    }
+    fn count_twj(tfj: &sast::TableWithJoins, st: &mut Counting) {
+        count_factor(&tfj.relation, st);
+        for j in &tfj.joins {
+            count_factor(&j.relation, st);
+            match &j.join_operator {
+                sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+                | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+                | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
+                | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
+                | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) => count_expr(e, st),
+                sast::JoinOperator::AsOf {
+                    match_condition, ..
+                } => count_expr(match_condition, st),
+                _ => {}
+            }
+        }
+    }
+    fn count_factor(tf: &sast::TableFactor, st: &mut Counting) {
+        match tf {
+            sast::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => count_twj(table_with_joins, st),
+            sast::TableFactor::Derived { subquery, .. } => count_query(subquery, st),
+            sast::TableFactor::TableFunction { expr, .. } => count_expr(expr, st),
+            sast::TableFactor::Function { args, .. } => {
+                for a in args {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        count_expr(e, st);
+                    }
+                }
+            }
+            sast::TableFactor::UNNEST { array_exprs, .. } => {
+                for e in array_exprs {
+                    count_expr(e, st);
+                }
+            }
+            sast::TableFactor::Table {
+                args: Some(targs), ..
+            } => {
+                for a in &targs.args {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        count_expr(e, st);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn count_stmt(stmt: &sast::Statement, st: &mut Counting) {
+        match stmt {
+            sast::Statement::Query(q) => count_query(q, st),
+            sast::Statement::Insert(ins) => {
+                if let Some(src) = &ins.source {
+                    count_query(src, st);
+                }
+                if let Some(ret) = &ins.returning {
+                    for item in ret {
+                        match item {
+                            sast::SelectItem::ExprWithAlias { expr, .. }
+                            | sast::SelectItem::UnnamedExpr(expr) => count_expr(expr, st),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            sast::Statement::Delete(del) => {
+                if let Some(e) = &del.selection {
+                    count_expr(e, st);
+                }
+                if let Some(ret) = &del.returning {
+                    for item in ret {
+                        match item {
+                            sast::SelectItem::ExprWithAlias { expr, .. }
+                            | sast::SelectItem::UnnamedExpr(expr) => count_expr(expr, st),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            sast::Statement::Update(upd) => {
+                for a in &upd.assignments {
+                    count_expr(&a.value, st);
+                }
+                if let Some(e) = &upd.selection {
+                    count_expr(e, st);
+                }
+                if let Some(ret) = &upd.returning {
+                    for item in ret {
+                        match item {
+                            sast::SelectItem::ExprWithAlias { expr, .. }
+                            | sast::SelectItem::UnnamedExpr(expr) => count_expr(expr, st),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            sast::Statement::Explain { statement, .. } => count_stmt(statement, st),
+            _ => {}
+        }
+    }
+    let mut st = Counting::default();
+    count_stmt(stmt, &mut st);
+    if st.q_count > 0 {
+        st.q_count
     } else {
-        max_n
+        st.max_n
     }
 }
 
+/// Substitute `$n` / `?` placeholders everywhere they can appear,
+/// including inside subquery, EXISTS and IN-subquery interiors,
+/// CTE bodies and `UNNEST` factors — the positions the generic
+/// statement walkers stop at. Without the deep descent a parameter
+/// in a constant-required position (a TVF argument in a subquery,
+/// an `unnest` ARRAY element) never folds to a constant.
 fn substitute_params(
     stmt: &mut sast::Statement,
     params: &[Value],
     hints: &[Option<u32>],
 ) -> Result<()> {
-    let mut seq = 0usize; // next index for `?` placeholders
-    walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
-        let placeholder: Option<String> = match expr {
-            sast::Expr::Value(v) => match &v.value {
-                sast::Value::Placeholder(p) if is_placeholder(p) => Some(p.clone()),
+    struct Subst<'a> {
+        params: &'a [Value],
+        hints: &'a [Option<u32>],
+        seq: usize, // next index for `?` placeholders
+    }
+    impl Subst<'_> {
+        fn replace_node(&mut self, expr: &mut sast::Expr) -> Result<()> {
+            let placeholder: Option<String> = match expr {
+                sast::Expr::Value(v) => match &v.value {
+                    sast::Value::Placeholder(p) if is_placeholder(p) => Some(p.clone()),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        };
-        if let Some(p) = placeholder {
+            };
+            let Some(p) = placeholder else {
+                return Ok(());
+            };
             let idx = if p.trim() == "?" {
-                let i = seq;
-                seq += 1;
+                let i = self.seq;
+                self.seq += 1;
                 i + 1 // 1-based
             } else {
                 placeholder_index(&p).unwrap_or(0)
@@ -537,16 +834,309 @@ fn substitute_params(
                 return Err(Error::Parse(format!("invalid parameter placeholder {p:?}")));
             }
             let slot = idx - 1;
-            let value = params.get(slot).cloned().ok_or_else(|| {
+            let value = self.params.get(slot).cloned().ok_or_else(|| {
                 Error::TypeError(format!(
                     "bind supplies {} parameters, but prepared statement requires a value for ${idx}",
-                    params.len()
+                    self.params.len()
                 ))
             })?;
-            let hint = hints.get(slot).copied().flatten();
+            let hint = self.hints.get(slot).copied().flatten();
             *expr = value_to_ast_expr(&value, hint);
+            Ok(())
         }
-        Ok(())
+
+        fn stmt(&mut self, stmt: &mut sast::Statement) -> Result<()> {
+            match stmt {
+                sast::Statement::Query(q) => self.query(q),
+                sast::Statement::Insert(ins) => {
+                    if let Some(src) = &mut ins.source {
+                        self.query(src)?;
+                    }
+                    if let Some(ret) = &mut ins.returning {
+                        for item in ret.iter_mut() {
+                            match item {
+                                sast::SelectItem::ExprWithAlias { expr, .. }
+                                | sast::SelectItem::UnnamedExpr(expr) => self.expr(expr)?,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                sast::Statement::Delete(del) => {
+                    if let Some(e) = &mut del.selection {
+                        self.expr(e)?;
+                    }
+                    if let Some(ret) = &mut del.returning {
+                        for item in ret.iter_mut() {
+                            match item {
+                                sast::SelectItem::ExprWithAlias { expr, .. }
+                                | sast::SelectItem::UnnamedExpr(expr) => self.expr(expr)?,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                sast::Statement::Update(upd) => {
+                    for a in &mut upd.assignments {
+                        self.expr(&mut a.value)?;
+                    }
+                    if let Some(e) = &mut upd.selection {
+                        self.expr(e)?;
+                    }
+                    if let Some(ret) = &mut upd.returning {
+                        for item in ret.iter_mut() {
+                            match item {
+                                sast::SelectItem::ExprWithAlias { expr, .. }
+                                | sast::SelectItem::UnnamedExpr(expr) => self.expr(expr)?,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                sast::Statement::Explain { statement, .. } => self.stmt(statement),
+                _ => Ok(()),
+            }
+        }
+
+        fn query(&mut self, q: &mut sast::Query) -> Result<()> {
+            if let Some(with) = &mut q.with {
+                for cte in with.cte_tables.iter_mut() {
+                    self.query(&mut cte.query)?;
+                }
+            }
+            self.set_expr(&mut q.body)?;
+            if let Some(order_by) = &mut q.order_by {
+                if let sast::OrderByKind::Expressions(items) = &mut order_by.kind {
+                    for item in items.iter_mut() {
+                        self.expr(&mut item.expr)?;
+                    }
+                }
+            }
+            if let Some(lc) = &mut q.limit_clause {
+                match lc {
+                    sast::LimitClause::LimitOffset {
+                        limit,
+                        offset,
+                        limit_by,
+                    } => {
+                        if let Some(e) = limit {
+                            self.expr(e)?;
+                        }
+                        if let Some(off) = offset {
+                            self.expr(&mut off.value)?;
+                        }
+                        for e in limit_by.iter_mut() {
+                            self.expr(e)?;
+                        }
+                    }
+                    sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                        self.expr(offset)?;
+                        self.expr(limit)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn set_expr(&mut self, body: &mut sast::SetExpr) -> Result<()> {
+            match body {
+                sast::SetExpr::Select(sel) => self.select(sel),
+                sast::SetExpr::Query(q) => self.query(q),
+                sast::SetExpr::SetOperation { left, right, .. } => {
+                    self.set_expr(left)?;
+                    self.set_expr(right)
+                }
+                sast::SetExpr::Values(values) => {
+                    for row in values.rows.iter_mut() {
+                        for e in row.content.iter_mut() {
+                            self.expr(e)?;
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn select(&mut self, sel: &mut sast::Select) -> Result<()> {
+            for item in sel.projection.iter_mut() {
+                match item {
+                    sast::SelectItem::UnnamedExpr(e)
+                    | sast::SelectItem::ExprWithAlias { expr: e, .. } => self.expr(e)?,
+                    _ => {}
+                }
+            }
+            if let Some(e) = &mut sel.selection {
+                self.expr(e)?;
+            }
+            for tfj in sel.from.iter_mut() {
+                self.twj(tfj)?;
+            }
+            if let sast::GroupByExpr::Expressions(exprs, _) = &mut sel.group_by {
+                for e in exprs.iter_mut() {
+                    self.expr(e)?;
+                }
+            }
+            if let Some(e) = &mut sel.having {
+                self.expr(e)?;
+            }
+            if let Some(e) = &mut sel.qualify {
+                self.expr(e)?;
+            }
+            Ok(())
+        }
+
+        fn twj(&mut self, tfj: &mut sast::TableWithJoins) -> Result<()> {
+            self.factor(&mut tfj.relation)?;
+            for j in tfj.joins.iter_mut() {
+                self.factor(&mut j.relation)?;
+                match &mut j.join_operator {
+                    sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+                    | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+                    | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
+                    | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
+                    | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) => self.expr(e)?,
+                    sast::JoinOperator::AsOf {
+                        match_condition, ..
+                    } => self.expr(match_condition)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
+        fn factor(&mut self, tf: &mut sast::TableFactor) -> Result<()> {
+            match tf {
+                sast::TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => self.twj(table_with_joins),
+                sast::TableFactor::Derived { subquery, .. } => self.query(subquery),
+                sast::TableFactor::TableFunction { expr, .. } => self.expr(expr),
+                sast::TableFactor::Function { args, .. } => {
+                    for a in args.iter_mut() {
+                        if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                            self.expr(e)?;
+                        }
+                    }
+                    Ok(())
+                }
+                // `FROM unnest(...)`: the array expressions carry the
+                // parameters (elements of ARRAY[...] included).
+                sast::TableFactor::UNNEST { array_exprs, .. } => {
+                    for e in array_exprs.iter_mut() {
+                        self.expr(e)?;
+                    }
+                    Ok(())
+                }
+                sast::TableFactor::Table { args, .. } => {
+                    if let Some(targs) = args.as_mut() {
+                        for a in targs.args.iter_mut() {
+                            if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                                self.expr(e)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn expr(&mut self, expr: &mut sast::Expr) -> Result<()> {
+            match expr {
+                sast::Expr::Subquery(q) => self.query(q),
+                sast::Expr::Exists { subquery, .. } => self.query(subquery),
+                sast::Expr::In {
+                    expr: inner,
+                    target: sast::InTarget::Subquery(q),
+                    ..
+                } => {
+                    self.expr(inner)?;
+                    self.query(q)
+                }
+                // Flat AND/OR chains: walk the left spine iteratively
+                // (operands in textual order) so a long chain cannot
+                // recurse once per link.
+                sast::Expr::BinaryOp { op, .. }
+                    if matches!(op, sast::BinaryOperator::And | sast::BinaryOperator::Or) =>
+                {
+                    let is_and = matches!(op, sast::BinaryOperator::And);
+                    let mut rights: Vec<*mut sast::Expr> = Vec::new();
+                    let mut cur_ptr: *mut sast::Expr = std::ptr::from_mut(expr);
+                    loop {
+                        // SAFETY: `cur_ptr` always points at a node on
+                        // the original left spine; `rights` holds the
+                        // disjoint right subtrees off that spine.
+                        let cur: &mut sast::Expr = unsafe { &mut *cur_ptr };
+                        match cur {
+                            sast::Expr::BinaryOp {
+                                op: cur_op,
+                                left,
+                                right,
+                            } if matches!(cur_op, sast::BinaryOperator::And) == is_and
+                                && matches!(
+                                    cur_op,
+                                    sast::BinaryOperator::And | sast::BinaryOperator::Or
+                                ) =>
+                            {
+                                rights.push(std::ptr::from_mut(&mut **right));
+                                cur_ptr = std::ptr::from_mut(&mut **left);
+                            }
+                            _ => break,
+                        }
+                    }
+                    // SAFETY: see above; the spine leaf is disjoint
+                    // from every pointer in `rights`.
+                    self.expr(unsafe { &mut *cur_ptr })?;
+                    for p in rights.into_iter().rev() {
+                        // SAFETY: same disjoint-subtree argument as
+                        // `walk_expr_mut`: each pointer is a distinct
+                        // right operand subtree; processing one cannot
+                        // move another (placeholder replacement drops
+                        // only that leaf).
+                        self.expr(unsafe { &mut *p })?;
+                    }
+                    Ok(())
+                }
+                _ => {
+                    let children = expr_child_ptrs_mut(expr);
+                    for ch in children {
+                        // SAFETY: see `walk_expr_mut`.
+                        self.expr(unsafe { &mut *ch })?;
+                    }
+                    self.replace_node(expr)
+                }
+            }
+        }
+    }
+    let mut st = Subst {
+        params,
+        hints,
+        seq: 0,
+    };
+    st.stmt(stmt)
+}
+
+/// Element type for the common PostgreSQL array OIDs (for folding a
+/// whole-array parameter to a typed array cast; unknown element
+/// types stay plain array text).
+fn array_elem_data_type(oid: u32) -> Option<sast::DataType> {
+    Some(match oid {
+        1000 => sast::DataType::Boolean,
+        1005 => sast::DataType::SmallInt(None),
+        1007 | 1010 => sast::DataType::Int(None),
+        1009 | 1015 | 1014 => sast::DataType::Text,
+        1020 => sast::DataType::Int8(None),
+        1021 => sast::DataType::Float(sast::ExactNumberInfo::None),
+        1022 => sast::DataType::Double(sast::ExactNumberInfo::None),
+        1115 | 1185 => sast::DataType::Timestamp(None, sast::TimezoneInfo::None),
+        1083 => sast::DataType::Date,
+        1231 => sast::DataType::Numeric(sast::ExactNumberInfo::None),
+        2951 => sast::DataType::Uuid,
+        _ => return None,
     })
 }
 
@@ -594,7 +1184,22 @@ fn value_to_ast_expr(value: &Value, hint: Option<u32>) -> sast::Expr {
             }
         }
         Value::Text(s) => {
-            if is_ts_oid(hint) {
+            if let Some(o) = hint.filter(|o| is_array_oid(*o)) {
+                // Whole-array parameter (`unnest($1)`, `= ANY($1)`):
+                // keep the PostgreSQL array text, cast to the element
+                // array type when known so constant folding (and the
+                // empty-array template) sees a typed array.
+                match array_elem_data_type(o) {
+                    Some(elem) => cast_expr(
+                        string_value(s),
+                        sast::DataType::Array(sast::ArrayElemTypeDef::SquareBracket(
+                            Box::new(elem),
+                            None,
+                        )),
+                    ),
+                    None => string_value(s),
+                }
+            } else if is_ts_oid(hint) {
                 sast::Expr::TypedString(sast::TypedString {
                     data_type: sast::DataType::Timestamp(None, sast::TimezoneInfo::None),
                     value: sast::Value::SingleQuotedString(s.clone()).into(),
@@ -661,6 +1266,11 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
         rewrite_expr(engine, expr, &alias_map, catalog_only);
         Ok(())
     })?;
+    // Table-valued functions, SELECT-list SRFs, correlated-subquery
+    // decorrelation and ANY/ALL subqueries (`sql::tvf`) run before the
+    // legacy integer-series expansion below, which stays as a fallback
+    // for shapes the newer rewrite leaves alone.
+    super::tvf::rewrite(engine, stmt)?;
     rewrite_generate_series(stmt);
     rewrite_correlated(stmt);
     Ok(())
@@ -1160,14 +1770,14 @@ fn corr_aliases_of_tf(tf: &sast::TableFactor, out: &mut HashSet<String>) {
     }
 }
 
-fn corr_aliases_of_twj(tfj: &sast::TableWithJoins, out: &mut HashSet<String>) {
+pub(crate) fn corr_aliases_of_twj(tfj: &sast::TableWithJoins, out: &mut HashSet<String>) {
     corr_aliases_of_tf(&tfj.relation, out);
     for j in &tfj.joins {
         corr_aliases_of_tf(&j.relation, out);
     }
 }
 
-fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
+pub(crate) fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
     // Iterative in-order flattening of the AND tree (Finding 8);
     // leaves are emitted left-to-right exactly as the recursive form.
     let mut stack: Vec<&sast::Expr> = vec![expr];
@@ -1186,7 +1796,7 @@ fn corr_split_and(expr: &sast::Expr, out: &mut Vec<sast::Expr>) {
     }
 }
 
-fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
+pub(crate) fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
     let mut iter = exprs.into_iter();
     let first = iter.next()?;
     Some(iter.fold(first, |acc, e| sast::Expr::BinaryOp {
@@ -1197,7 +1807,7 @@ fn corr_and_of(exprs: Vec<sast::Expr>) -> Option<sast::Expr> {
 }
 
 /// (qualified first-components, unqualified identifiers) referenced.
-fn corr_refs(expr: &sast::Expr) -> (HashSet<String>, Vec<String>) {
+pub(crate) fn corr_refs(expr: &sast::Expr) -> (HashSet<String>, Vec<String>) {
     let mut qualified: HashSet<String> = HashSet::new();
     let mut unqualified: Vec<String> = Vec::new();
     let _ = walk_expr_read(expr, &mut |e: &sast::Expr| {
@@ -1459,7 +2069,7 @@ fn corr_push_join(sel: &mut sast::Select, plan: CorrPlan) {
     }
 }
 
-fn text_refs_alias(text: &str, alias: &str) -> bool {
+pub(crate) fn text_refs_alias(text: &str, alias: &str) -> bool {
     let needle = format!("{alias}.");
     let bytes = text.as_bytes();
     let mut start = 0usize;
@@ -1751,7 +2361,7 @@ fn rewrite_correlated(stmt: &mut sast::Statement) {
     }
 }
 
-fn func_last_name(func: &sast::Function) -> String {
+pub(crate) fn func_last_name(func: &sast::Function) -> String {
     match func.name.0.last() {
         Some(sast::ObjectNamePart::Identifier(id)) => id.value.to_ascii_lowercase(),
         _ => String::new(),
@@ -2838,7 +3448,7 @@ pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
 /// once per leg, so a longer chain is refused before the AST exists.
 pub(crate) const MAX_SET_LEGS: usize = if cfg!(debug_assertions) { 128 } else { 1024 };
 
-fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
+pub(crate) fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
     F: FnMut(&sast::Expr) -> Result<()>,
 {
@@ -4498,7 +5108,7 @@ where
     }
 }
 
-fn walk_expr_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
+pub(crate) fn walk_expr_mut<F>(expr: &mut sast::Expr, f: &mut F) -> Result<()>
 where
     F: FnMut(&mut sast::Expr) -> Result<()>,
 {
@@ -4827,18 +5437,30 @@ const VIRTUAL_NAMES: &[&str] = &[
     "pg_user_mappings",
     // Phase 5a: replication status view (appended last; oid stable).
     "esuyo_replication",
-    // Client-introspection views (empty/truthful stubs).
+    // Client-introspection views. The first six are populated from
+    // engine metadata by `build_compat_views`; the rest are truthful
+    // empty views where the engine has no corresponding concept.
     "table_constraints",
     "key_column_usage",
     "constraint_column_usage",
     "referential_constraints",
     "views",
     "pg_stat_activity",
+    // Appended together so the oids of the names above stay stable.
+    "sequences",
+    "statistics",
+    "routines",
+    "parameters",
+    "pg_stat_database",
+    "pg_stat_user_tables",
+    "pg_stat_statements",
+    "pg_locks",
+    "esuyo_table_info",
 ];
 
 /// Whether `name` is a virtual catalog/view relation (legacy list or
 /// any generated PG16 catalog).
-fn is_virtual_name(name: &str) -> bool {
+pub(crate) fn is_virtual_name(name: &str) -> bool {
     VIRTUAL_NAMES.contains(&name) || CATALOG_NAMES.contains(&name)
 }
 
@@ -4999,6 +5621,20 @@ fn col(name: &str, ty: ColumnType) -> ColumnDef {
 
 fn txt(s: &str) -> Value {
     Value::Text(s.to_string())
+}
+
+/// Session-derived strings (notably `pg_stat_activity.query`) can contain
+/// newlines — psql's meta-command SQL is multi-line. Catalog text columns
+/// are dictionary symbols, and the symbol arena rejects `\n`/`\r`, so a
+/// catalog refresh during one of those statements used to fail with
+/// `22023 invalid symbol`. Flatten line breaks to spaces: the statement
+/// text stays visible to clients, just whitespace-normalised.
+fn session_txt(s: &str) -> Value {
+    if s.contains('\n') || s.contains('\r') {
+        txt(&s.replace(['\n', '\r'], " "))
+    } else {
+        txt(s)
+    }
 }
 
 fn lng(v: i64) -> Value {
@@ -5208,6 +5844,15 @@ fn sql_mentions_bare_catalog(lower: &str) -> bool {
         "from schemata",
         "join tables",
         "join columns",
+        "from sequences",
+        "from table_constraints",
+        "from key_column_usage",
+        "from pg_stat_activity",
+        "from pg_stat_user_tables",
+        "from pg_stat_database",
+        "from pg_stat_statements",
+        "from pg_locks",
+        "from esuyo_table_info",
     ]
     .iter()
     .any(|p| lower.contains(p))
@@ -5365,8 +6010,555 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("query", text),
             ("backend_type", text),
         ]),
+        "sequences" => s(&[
+            ("sequence_catalog", text),
+            ("sequence_schema", text),
+            ("sequence_name", text),
+            ("data_type", text),
+            ("numeric_precision", long),
+            ("numeric_precision_radix", long),
+            ("numeric_scale", long),
+            ("start_value", text),
+            ("minimum_value", text),
+            ("maximum_value", text),
+            ("increment", text),
+            ("cycle_option", text),
+        ]),
+        // PostgreSQL has no `information_schema.statistics`; this is the
+        // pg_stats-shaped column-statistics view. Empty until ANALYZE
+        // statistics exist (this engine collects none).
+        "statistics" => s(&[
+            ("schemaname", text),
+            ("tablename", text),
+            ("attname", text),
+            ("inherited", text),
+            ("null_frac", ColumnType::Float),
+            ("avg_width", long),
+            ("n_distinct", ColumnType::Float),
+            ("correlation", ColumnType::Float),
+        ]),
+        "routines" => s(&[
+            ("routine_catalog", text),
+            ("routine_schema", text),
+            ("routine_name", text),
+            ("routine_type", text),
+            ("data_type", text),
+            ("routine_definition", text),
+            ("is_deterministic", text),
+            ("external_language", text),
+        ]),
+        "parameters" => s(&[
+            ("specific_catalog", text),
+            ("specific_schema", text),
+            ("specific_name", text),
+            ("routine_catalog", text),
+            ("routine_schema", text),
+            ("routine_name", text),
+            ("ordinal_position", long),
+            ("parameter_mode", text),
+            ("data_type", text),
+        ]),
+        "pg_stat_database" => s(&[
+            ("datid", long),
+            ("datname", text),
+            ("numbackends", long),
+            ("xact_commit", long),
+            ("xact_rollback", long),
+            ("tup_returned", long),
+            ("tup_fetched", long),
+            ("tup_inserted", long),
+            ("tup_updated", long),
+            ("tup_deleted", long),
+            ("temp_files", long),
+            ("temp_bytes", long),
+            ("deadlocks", long),
+            ("stats_reset", ColumnType::Timestamp),
+        ]),
+        "pg_stat_user_tables" => s(&[
+            ("relid", long),
+            ("schemaname", text),
+            ("relname", text),
+            ("seq_scan", long),
+            ("seq_tup_read", long),
+            ("idx_scan", long),
+            ("idx_tup_fetch", long),
+            ("n_tup_ins", long),
+            ("n_tup_upd", long),
+            ("n_tup_del", long),
+            ("n_tup_hot_upd", long),
+            ("n_live_tup", long),
+            ("n_dead_tup", long),
+            ("last_vacuum", ColumnType::Timestamp),
+            ("last_autovacuum", ColumnType::Timestamp),
+            ("last_analyze", ColumnType::Timestamp),
+            ("last_autoanalyze", ColumnType::Timestamp),
+            ("vacuum_count", long),
+            ("autovacuum_count", long),
+            ("analyze_count", long),
+            ("autoanalyze_count", long),
+        ]),
+        "pg_stat_statements" => s(&[
+            ("userid", long),
+            ("dbid", long),
+            ("queryid", long),
+            // Statement *kind*, never raw SQL text: the metrics registry
+            // deliberately retains no SQL (operability.md privacy rule).
+            ("query", text),
+            ("calls", long),
+            ("total_exec_time", ColumnType::Float),
+            ("min_exec_time", ColumnType::Float),
+            ("max_exec_time", ColumnType::Float),
+            ("mean_exec_time", ColumnType::Float),
+            ("rows", long),
+        ]),
+        "pg_locks" => s(&[
+            ("locktype", text),
+            ("database", long),
+            ("relation", long),
+            ("page", long),
+            ("tuple", long),
+            ("virtualxid", text),
+            ("transactionid", long),
+            ("classid", long),
+            ("objid", long),
+            ("objsubid", long),
+            ("virtualtransaction", text),
+            ("pid", long),
+            ("mode", text),
+            ("granted", ColumnType::Bool),
+            ("fastpath", ColumnType::Bool),
+            ("waitstart", ColumnType::Timestamp),
+        ]),
+        "esuyo_table_info" => s(&[
+            ("table_name", text),
+            ("designated_timestamp", text),
+            ("cluster_by", text),
+            ("row_count", long),
+            ("partition_count", long),
+            ("schema_version", long),
+        ]),
         _ => None,
     }
+}
+
+/// All declared constraints, read from the table handles rather than
+/// guessed from column types. Empty until the keyed-table branch calls
+/// `TableHandle::set_constraints` (see `catalog_meta` module docs).
+fn all_constraints(engine: &crate::Engine) -> Vec<super::catalog_meta::TableConstraint> {
+    use super::catalog_meta::TableConstraint;
+    let catalog = engine
+        .catalog()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut out: Vec<TableConstraint> = Vec::new();
+    for (name, handle) in catalog.iter() {
+        if is_virtual_name(name) {
+            continue;
+        }
+        out.extend(handle.constraints());
+        // Keyed tables (PRIMARY KEY): the key is engine metadata, so the
+        // constraint views report it without a separate hook call.
+        if handle.is_keyed()
+            && !out.iter().any(|c| {
+                c.table == handle.name()
+                    && c.kind == super::catalog_meta::ConstraintKind::PrimaryKey
+            })
+        {
+            out.push(TableConstraint::new(
+                handle.name().to_string(),
+                super::catalog_meta::ConstraintKind::PrimaryKey,
+                handle.primary_key().to_vec(),
+            ));
+        }
+    }
+    out.sort_by(|a, b| a.table.cmp(&b.table).then(a.name.cmp(&b.name)));
+    out
+}
+
+/// Build every client-introspection view from engine metadata.
+///
+/// Nothing here invents metadata: `table_constraints` etc. are empty when
+/// no constraint was declared, `sequences` comes from real SERIAL column
+/// defaults, and unavailable statistics stay NULL.
+fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
+    use super::catalog_meta::{self, ConstraintKind, SequenceMeta, TableInfo};
+    use super::sessions;
+
+    let mut defs: Vec<VDef> = Vec::new();
+    let constraints = all_constraints(engine);
+    let user_names: std::collections::HashSet<&str> =
+        users.iter().map(|u| u.name.as_str()).collect();
+
+    // --- table_constraints ---
+    defs.push((
+        "table_constraints".into(),
+        compat_view_schema("table_constraints").expect("schema"),
+        constraints
+            .iter()
+            .map(|c| {
+                vec![
+                    txt("esuyo"),
+                    txt("public"),
+                    txt(&c.name),
+                    txt("esuyo"),
+                    txt("public"),
+                    txt(&c.table),
+                    txt(c.kind.info_schema_name()),
+                    txt("NO"),
+                    txt("NO"),
+                    txt("YES"),
+                ]
+            })
+            .collect(),
+    ));
+
+    // --- key_column_usage ---
+    let mut key_rows: Vec<Vec<Value>> = Vec::new();
+    for c in &constraints {
+        for (i, column) in c.columns.iter().enumerate() {
+            key_rows.push(vec![
+                txt("esuyo"),
+                txt("public"),
+                txt(&c.name),
+                txt("esuyo"),
+                txt("public"),
+                txt(&c.table),
+                txt(column),
+                lng(i as i64 + 1),
+                if c.kind == ConstraintKind::ForeignKey {
+                    lng(i as i64 + 1)
+                } else {
+                    nul()
+                },
+            ]);
+        }
+    }
+    defs.push((
+        "key_column_usage".into(),
+        compat_view_schema("key_column_usage").expect("schema"),
+        key_rows,
+    ));
+
+    // --- constraint_column_usage: columns a FOREIGN KEY refers to ---
+    let mut ccu_rows: Vec<Vec<Value>> = Vec::new();
+    for c in &constraints {
+        if c.kind != ConstraintKind::ForeignKey {
+            continue;
+        }
+        if let Some(ref_table) = &c.ref_table {
+            for column in &c.ref_columns {
+                ccu_rows.push(vec![
+                    txt("esuyo"),
+                    txt("public"),
+                    txt(ref_table),
+                    txt(column),
+                    txt("esuyo"),
+                    txt("public"),
+                    txt(&c.name),
+                ]);
+            }
+        }
+    }
+    defs.push((
+        "constraint_column_usage".into(),
+        compat_view_schema("constraint_column_usage").expect("schema"),
+        ccu_rows,
+    ));
+
+    // --- referential_constraints ---
+    let unique_name = |table: &str, columns: &[String]| -> Option<String> {
+        constraints
+            .iter()
+            .find(|c| {
+                c.table == table
+                    && matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique)
+                    && c.columns == columns
+            })
+            .map(|c| c.name.clone())
+    };
+    let mut rc_rows: Vec<Vec<Value>> = Vec::new();
+    for c in &constraints {
+        if c.kind != ConstraintKind::ForeignKey {
+            continue;
+        }
+        let referenced = c.ref_table.as_deref().unwrap_or("");
+        let unique = unique_name(referenced, &c.ref_columns);
+        rc_rows.push(vec![
+            txt("esuyo"),
+            txt("public"),
+            txt(&c.name),
+            txt("esuyo"),
+            txt("public"),
+            match &unique {
+                Some(u) => txt(u),
+                None => nul(),
+            },
+            txt("NONE"),
+            txt("NO ACTION"),
+            txt("NO ACTION"),
+        ]);
+    }
+    defs.push((
+        "referential_constraints".into(),
+        compat_view_schema("referential_constraints").expect("schema"),
+        rc_rows,
+    ));
+
+    // --- views: no user-defined views exist in this engine ---
+    defs.push((
+        "views".into(),
+        compat_view_schema("views").expect("schema"),
+        Vec::new(),
+    ));
+
+    // --- pg_stat_activity: live pgwire sessions ---
+    let activity: Vec<Vec<Value>> = sessions::registry()
+        .snapshot()
+        .into_iter()
+        .map(|s| {
+            vec![
+                lng(1),
+                txt("esuyo"),
+                lng(s.pid as i64),
+                lng(0),
+                session_txt(&s.user),
+                session_txt(&s.application_name),
+                session_txt(&s.client_addr),
+                nul(),
+                match s.client_port {
+                    Some(p) => lng(p as i64),
+                    None => nul(),
+                },
+                if s.backend_start_ns == 0 {
+                    nul()
+                } else {
+                    Value::Timestamp(s.backend_start_ns)
+                },
+                nul(), // xact_start not tracked
+                if s.query_start_ns == 0 {
+                    nul()
+                } else {
+                    Value::Timestamp(s.query_start_ns)
+                },
+                if s.state_change_ns == 0 {
+                    nul()
+                } else {
+                    Value::Timestamp(s.state_change_ns)
+                },
+                nul(),
+                nul(),
+                session_txt(&s.state),
+                nul(),
+                nul(),
+                session_txt(&s.query),
+                txt("client backend"),
+            ]
+        })
+        .collect();
+    defs.push((
+        "pg_stat_activity".into(),
+        compat_view_schema("pg_stat_activity").expect("schema"),
+        activity,
+    ));
+
+    // --- information_schema.sequences (SERIAL columns) ---
+    let seqs: Vec<SequenceMeta> = catalog_meta::gather_sequences(engine);
+    let seq_rows: Vec<Vec<Value>> = seqs
+        .iter()
+        .map(|q| {
+            let (prec, min, max) = match q.ty {
+                ColumnType::Short => (16, "1", "32767"),
+                ColumnType::Int => (32, "1", "2147483647"),
+                _ => (64, "1", "9223372036854775807"),
+            };
+            vec![
+                txt("esuyo"),
+                txt("public"),
+                txt(&q.name),
+                txt(catalog_meta::sequence_pg_type(q.ty)),
+                lng(prec),
+                lng(2),
+                lng(0),
+                txt("1"),
+                txt(min),
+                txt(max),
+                txt("1"),
+                txt("NO"),
+            ]
+        })
+        .collect();
+    defs.push((
+        "sequences".into(),
+        compat_view_schema("sequences").expect("schema"),
+        seq_rows,
+    ));
+
+    // --- routines / parameters: no user-defined routines ---
+    defs.push((
+        "routines".into(),
+        compat_view_schema("routines").expect("schema"),
+        Vec::new(),
+    ));
+    defs.push((
+        "parameters".into(),
+        compat_view_schema("parameters").expect("schema"),
+        Vec::new(),
+    ));
+
+    // --- statistics (pg_stats shape): no ANALYZE data collected ---
+    defs.push((
+        "statistics".into(),
+        compat_view_schema("statistics").expect("schema"),
+        Vec::new(),
+    ));
+
+    // --- pg_locks: no user-visible lock manager ---
+    defs.push((
+        "pg_locks".into(),
+        compat_view_schema("pg_locks").expect("schema"),
+        Vec::new(),
+    ));
+
+    // --- pg_stat_user_tables ---
+    let totals = catalog_meta::totals_by_table(engine);
+    let mut table_rows: Vec<Vec<Value>> = Vec::new();
+    for u in users {
+        let (ins, upd, del, last_vacuum) = totals.get(&u.name).copied().unwrap_or((0, 0, 0, 0));
+        table_rows.push(vec![
+            lng(u.oid),
+            txt("public"),
+            txt(&u.name),
+            nul(), // seq_scan
+            nul(), // seq_tup_read
+            nul(), // idx_scan
+            nul(), // idx_tup_fetch
+            lng(ins as i64),
+            lng(upd as i64),
+            lng(del as i64),
+            nul(),
+            lng(u.row_count as i64),
+            nul(),
+            if last_vacuum == 0 {
+                nul()
+            } else {
+                Value::Timestamp(last_vacuum)
+            },
+            nul(),
+            nul(),
+            nul(),
+            nul(), // vacuum_count etc. not retained
+            nul(),
+            nul(),
+            nul(),
+        ]);
+    }
+    defs.push((
+        "pg_stat_user_tables".into(),
+        compat_view_schema("pg_stat_user_tables").expect("schema"),
+        table_rows,
+    ));
+
+    // --- pg_stat_database: engine metrics ---
+    let m = engine.metrics_registry().snapshot();
+    let commits: u64 = crate::ops::StatementKind::ALL
+        .iter()
+        .filter(|k| {
+            **k != crate::ops::StatementKind::Begin
+                && **k != crate::ops::StatementKind::Commit
+                && **k != crate::ops::StatementKind::Rollback
+        })
+        .map(|k| m.statement(*k).0)
+        .sum();
+    let mut db_upd = 0u64;
+    let mut db_del = 0u64;
+    for (_, up, de, _) in totals.values() {
+        db_upd += up;
+        db_del += de;
+    }
+    defs.push((
+        "pg_stat_database".into(),
+        compat_view_schema("pg_stat_database").expect("schema"),
+        vec![vec![
+            lng(1),
+            txt("esuyo"),
+            lng(m.connections_current.max(0)),
+            lng(commits as i64),
+            lng(m.statement(crate::ops::StatementKind::Rollback).1 as i64),
+            nul(),
+            nul(),
+            lng(m.rows_ingested as i64),
+            lng(db_upd as i64),
+            lng(db_del as i64),
+            nul(),
+            nul(),
+            lng(0),
+            nul(),
+        ]],
+    ));
+
+    // --- pg_stat_statements-shaped view (kinds, never SQL text) ---
+    let mut stat_rows: Vec<Vec<Value>> = Vec::new();
+    for (i, kind) in crate::ops::StatementKind::ALL.iter().enumerate() {
+        let (ok, err) = m.statement(*kind);
+        let calls = ok + err;
+        if calls == 0 {
+            continue;
+        }
+        let rows = if *kind == crate::ops::StatementKind::Insert {
+            m.rows_ingested
+        } else {
+            0
+        };
+        let total = m.latency_sum_secs * 1000.0;
+        stat_rows.push(vec![
+            lng(0),
+            lng(1),
+            lng(i as i64 + 1),
+            txt(kind.as_str()),
+            lng(calls as i64),
+            flt(total),
+            flt(0.0),
+            flt(total),
+            flt(total / calls as f64),
+            lng(rows as i64),
+        ]);
+    }
+    defs.push((
+        "pg_stat_statements".into(),
+        compat_view_schema("pg_stat_statements").expect("schema"),
+        stat_rows,
+    ));
+
+    // --- esuyo_table_info: the designated timestamp / partition column ---
+    let infos: Vec<TableInfo> = catalog_meta::gather_table_info(engine)
+        .into_iter()
+        .filter(|t| user_names.contains(t.table.as_str()))
+        .collect();
+    defs.push((
+        "esuyo_table_info".into(),
+        compat_view_schema("esuyo_table_info").expect("schema"),
+        infos
+            .iter()
+            .map(|t| {
+                vec![
+                    txt(&t.table),
+                    match &t.designated_ts {
+                        Some(s) => txt(s),
+                        None => nul(),
+                    },
+                    match &t.cluster_by {
+                        Some(s) => txt(s),
+                        None => nul(),
+                    },
+                    lng(t.row_count as i64),
+                    lng(t.partition_count as i64),
+                    lng(t.schema_version as i64),
+                ]
+            })
+            .collect(),
+    ));
+
+    defs
 }
 
 fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
@@ -5414,6 +6606,22 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             rows: u.row_count,
         })
         .collect();
+    // SERIAL columns are real sequences: they appear in pg_class with
+    // relkind 'S' so psql `\ds` and JDBC getTables('SEQUENCE') see them.
+    for q in super::catalog_meta::gather_sequences(engine) {
+        rels.push(RelInfo {
+            name: q.name.clone(),
+            oid: super::catalog_meta::sequence_oid(q.id),
+            namespace: NS_PUBLIC,
+            kind: "S",
+            schema: vec![
+                col("last_value", ColumnType::Long),
+                col("log_cnt", ColumnType::Int),
+                col("is_called", ColumnType::Bool),
+            ],
+            rows: usize::from(q.last_value.is_some()),
+        });
+    }
     for vname in all_virtual_names() {
         if vname == "tables" || vname == "columns" || vname == "schemata" {
             continue; // bare aliases share the info-schema relations below
@@ -5917,7 +7125,67 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("indexprs", ColumnType::Symbol),
             col("indpred", ColumnType::Symbol),
         ],
-        Vec::new(),
+        // One index per PRIMARY KEY / UNIQUE constraint. Clients
+        // (SQLAlchemy get_indexes, pgjdbc getIndexInfo) read these
+        // directly; no index is invented for ordinary columns.
+        all_constraints(engine)
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    super::catalog_meta::ConstraintKind::PrimaryKey
+                        | super::catalog_meta::ConstraintKind::Unique
+                )
+            })
+            .enumerate()
+            .map(|(i, c)| {
+                let relid = users
+                    .iter()
+                    .find(|u| u.name == c.table)
+                    .map_or(0, |u| u.oid);
+                let col_positions = users
+                    .iter()
+                    .find(|u| u.name == c.table)
+                    .map(|u| {
+                        c.columns
+                            .iter()
+                            .map(|name| {
+                                u.schema
+                                    .iter()
+                                    .position(|d| d.name == *name)
+                                    .map_or(0, |p| p as i64 + 1)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let indkey = col_positions
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                vec![
+                    lng(500_000 + i as i64),
+                    lng(relid),
+                    lng(col_positions.len() as i64),
+                    lng(col_positions.len() as i64),
+                    boolean(true),
+                    boolean(c.kind == super::catalog_meta::ConstraintKind::PrimaryKey),
+                    boolean(false),
+                    boolean(true),
+                    boolean(false),
+                    boolean(true),
+                    boolean(false),
+                    boolean(true),
+                    boolean(true),
+                    boolean(false),
+                    txt(&indkey),
+                    nul(),
+                    nul(),
+                    nul(),
+                    nul(),
+                ]
+            })
+            .collect(),
     ));
     defs.push((
         "pg_constraint".into(),
@@ -5942,7 +7210,94 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("connoinherit", ColumnType::Bool),
             col("conkey", ColumnType::Symbol),
         ],
-        Vec::new(),
+        all_constraints(engine)
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let relid = users
+                    .iter()
+                    .find(|u| u.name == c.table)
+                    .map_or(0, |u| u.oid);
+                let confrelid = c
+                    .ref_table
+                    .as_ref()
+                    .and_then(|t| users.iter().find(|u| &u.name == t))
+                    .map_or(0, |u| u.oid);
+                let conkey = users
+                    .iter()
+                    .find(|u| u.name == c.table)
+                    .map(|u| {
+                        c.columns
+                            .iter()
+                            .map(|name| {
+                                u.schema
+                                    .iter()
+                                    .position(|d| d.name == *name)
+                                    .map_or(0, |p| p as i64 + 1)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                vec![
+                    lng(400_000 + i as i64),
+                    txt(&c.name),
+                    lng(NS_PUBLIC),
+                    txt(c.kind.pg_code()),
+                    boolean(false),
+                    boolean(false),
+                    boolean(true),
+                    lng(relid),
+                    lng(0),
+                    lng(0),
+                    lng(0),
+                    lng(confrelid),
+                    txt("a"),
+                    txt("a"),
+                    txt("s"),
+                    boolean(true),
+                    lng(0),
+                    boolean(true),
+                    txt(&conkey),
+                ]
+            })
+            .collect(),
+    ));
+    defs.push((
+        "pg_sequence".into(),
+        vec![
+            col("seqrelid", ColumnType::Long),
+            col("seqtypid", ColumnType::Long),
+            col("seqstart", ColumnType::Long),
+            col("seqincrement", ColumnType::Long),
+            col("seqmax", ColumnType::Long),
+            col("seqmin", ColumnType::Long),
+            col("seqcache", ColumnType::Long),
+            col("seqcycle", ColumnType::Bool),
+        ],
+        super::catalog_meta::gather_sequences(engine)
+            .into_iter()
+            .map(|q| {
+                let (max, min, typid) = match q.ty {
+                    ColumnType::Short => (32767, 1, 21),
+                    ColumnType::Int => (2_147_483_647, 1, 23),
+                    _ => (9_223_372_036_854_775_807, 1, 20),
+                };
+                vec![
+                    lng(super::catalog_meta::sequence_oid(q.id)),
+                    lng(typid),
+                    lng(1),
+                    lng(1),
+                    lng(max),
+                    lng(min),
+                    lng(1),
+                    boolean(false),
+                ]
+            })
+            .collect(),
     ));
     defs.push((
         "pg_description".into(),
@@ -6224,18 +7579,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
     ));
 
-    // --- client-introspection views (empty, truthful) ------------------
-    for name in [
-        "table_constraints",
-        "key_column_usage",
-        "constraint_column_usage",
-        "referential_constraints",
-        "views",
-        "pg_stat_activity",
-    ] {
-        let schema = compat_view_schema(name).expect("compat view schema");
-        defs.push((name.into(), schema, vec![]));
-    }
+    // --- client-introspection / monitoring views -----------------------
+    defs.extend(build_compat_views(engine, users));
 
     // --- esuyo_replication (Phase 5a) ----------------------------------
     {
@@ -7649,17 +8994,17 @@ mod tests {
             .expect("create");
         e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAPL', 2)")
             .expect("insert");
-        // The LEFT JOIN decorrelation is a catalog-describe aid: on
-        // ordinary user tables several inner rows can match one
-        // outer row and the rewrite would silently multiply result
-        // rows, so correlated subqueries on user tables stay
-        // Unsupported (documented behaviour), explicit projection
-        // or not.
+        // User-table correlated EXISTS with an explicit projection is
+        // decorrelated by `sql::tvf` (DISTINCT keys + LEFT JOIN, so
+        // at most one derived row matches and rows never multiply);
+        // the legacy catalog-only rewrite below remains as fallback.
         match e
             .execute("SELECT x.sym FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.qty = x.qty)")
         {
-            Err(crate::Error::Unsupported(_)) => {}
-            other => panic!("user-table correlated EXISTS must be Unsupported, got {other:?}"),
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(rs.row_count(), 1, "correlated EXISTS rows");
+            }
+            other => panic!("user-table correlated EXISTS must succeed, got {other:?}"),
         }
         // The same shape against virtual catalog relations (the
         // psql describe use case) is still rewritten and returns
