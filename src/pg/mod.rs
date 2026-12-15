@@ -7386,7 +7386,7 @@ mod tests {
         for format in [FieldFormat::Text, FieldFormat::Binary] {
             let field = FieldInfo::new("d".to_string(), None, None, Type::DATE, format);
             let mut buf = BytesMut::new();
-            encode_field(&mut buf, &Value::Date(ns), &field);
+            encode_field(&mut buf, &Value::Date(ns), &field, 6);
             let len = i32::from_be_bytes(buf[0..4].try_into().unwrap());
             let payload = &buf[4..];
             if format == FieldFormat::Binary {
