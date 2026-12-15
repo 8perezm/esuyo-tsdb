@@ -237,8 +237,8 @@ fn alter_add_drop_uuid_column() {
         assert_eq!(
             text_rows(engine, "SELECT * FROM t ORDER BY ts"),
             vec![
-                vec![some("2026-12-11 10:00:00.000000"), some("1")],
-                vec![some("2026-12-11 10:01:00.000000"), some("2")],
+                vec![some("2026-12-11 10:00:00"), some("1")],
+                vec![some("2026-12-11 10:01:00"), some("2")],
             ]
         );
     });

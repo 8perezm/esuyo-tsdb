@@ -402,6 +402,10 @@ pub(crate) fn write_float<W: std::fmt::Write + ?Sized>(v: f64, w: &mut W) -> std
         }
     } else if v.is_nan() {
         w.write_str("NaN")
+    } else if v == 0.0 {
+        // PostgreSQL 18 renders negative zero as `0`
+        // (`(-0.0)::float8::text` -> '0', verified on the oracle).
+        w.write_str("0")
     } else {
         write!(w, "{v}")
     }
@@ -429,6 +433,8 @@ pub(crate) fn write_real<W: std::fmt::Write + ?Sized>(v: f32, w: &mut W) -> std:
         }
     } else if v.is_nan() {
         w.write_str("NaN")
+    } else if v == 0.0 {
+        w.write_str("0")
     } else {
         write!(w, "{v}")
     }
@@ -1678,11 +1684,11 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     if let Some(ns) = parse_timestamp_fast(text.trim()) {
         return Ok(ns);
     }
-    let invalid = || {
-        Error::TypeError(format!(
-            "invalid timestamp literal: {text:?} (expected YYYY-MM-DD[ HH:MM:SS[.ffffff]])"
-        ))
-    };
+    // Two PostgreSQL classes: malformed text is 22007 (via the
+    // `invalid input syntax` message mapped in the wire layer);
+    // well-formed text with impossible field values is 22008.
+    let invalid = || Error::TypeError(format!("invalid input syntax for type timestamp: {text:?}"));
+    let range = || Error::TypeError(format!("date/time field value out of range: {text:?}"));
     let text = text.trim();
     let text = text
         .strip_suffix('Z')
@@ -1715,7 +1721,7 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     if date_fields.next().is_some() || !(0..=9999).contains(&year) {
         return Err(invalid());
     }
-    let date = Date::new(year as u16, month as u8, day as u8).map_err(|_| invalid())?;
+    let date = Date::new(year as u16, month as u8, day as u8).map_err(|_| range())?;
     let days = days_from_civil(
         i64::from(date.year()),
         i64::from(date.month()),
@@ -1771,7 +1777,7 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
                         return Err(invalid());
                     };
                     if !(0..24).contains(&oh) || !(0..60).contains(&om) || !(0..60).contains(&os) {
-                        return Err(invalid());
+                        return Err(range());
                     }
                     let off = sign
                         .saturating_mul(
@@ -1796,8 +1802,11 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             .and_then(|s| s.trim().parse().ok())
             .ok_or_else(invalid)?;
         let second_field = fields.next().unwrap_or("0");
-        if fields.next().is_some() || !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+        if fields.next().is_some() {
             return Err(invalid());
+        }
+        if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+            return Err(range());
         }
         let (second_str, frac_str) = match second_field.trim().split_once('.') {
             Some((s, f)) => (s, Some(f)),
@@ -1805,7 +1814,7 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
         };
         let second: i64 = second_str.parse().map_err(|_| invalid())?;
         if !(0..60).contains(&second) {
-            return Err(invalid());
+            return Err(range());
         }
         secs = hour * 3600 + minute * 60 + second;
         if let Some(frac) = frac_str {
@@ -1829,18 +1838,22 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     })
 }
 
-/// Format timestamp `ns` as `YYYY-MM-DD HH:MM:SS.ffffff` (microsecond
-/// precision, truncating sub-microsecond digits).
+/// Format timestamp `ns` the PostgreSQL way: `YYYY-MM-DD HH:MM:SS`
+/// plus a fractional part only when needed (trailing zeros trimmed,
+/// at most 6 digits — PostgreSQL timestamps are microsecond
+/// precision; sub-microsecond digits are truncated).
 pub(crate) fn format_timestamp_ns(ns: i64) -> String {
     format_timestamp_ns_precision(ns, 6)
 }
 
-/// Format a timestamp with an explicit number of fractional digits
-/// (6 or 9). The default 6 digits is what PostgreSQL's text protocol
-/// uses and what its drivers accept; 9 digits is an opt-in session
-/// setting so tick data can be exported without losing sub-microsecond
-/// precision. Truncation only ever happens by explicit request here —
-/// the caller picks `digits`, the stored `i64` nanoseconds are intact.
+/// Format a timestamp with an explicit maximum number of fractional
+/// digits (6 or 9). Trailing zeros are trimmed and the fractional
+/// part dropped when zero, matching PostgreSQL's text output; a
+/// request for 9 digits is the opt-in session setting so tick data
+/// can be exported without losing sub-microsecond precision (only
+/// zero digits are ever dropped there). Truncation beyond `digits`
+/// only ever happens by explicit request here — the caller picks
+/// `digits`, the stored `i64` nanoseconds are intact.
 pub(crate) fn format_timestamp_ns_precision(ns: i64, digits: usize) -> String {
     let mut out = String::with_capacity(32);
     let _ = write_timestamp_ns_precision(ns, digits, &mut out);
@@ -1857,11 +1870,16 @@ pub(crate) fn write_timestamp_ns_precision<W: std::fmt::Write + ?Sized>(
     let (year, month, day, hour, minute, second, sub) = split_ns(ns);
     write!(
         w,
-        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{:06}",
-        sub / 1_000
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
     )?;
-    if digits > 6 {
-        write!(w, "{:03}", ns.rem_euclid(1_000))?;
+    if digits > 0 {
+        // `sub` is nanoseconds within the second (0..1e9).
+        let frac9 = format!("{sub:09}");
+        let take = digits.min(9);
+        let frac = frac9[..take].trim_end_matches('0');
+        if !frac.is_empty() {
+            write!(w, ".{frac}")?;
+        }
     }
     Ok(())
 }
@@ -1877,7 +1895,17 @@ pub(crate) fn format_date_ns(ns: i64) -> String {
 /// date context and takes its calendar day, so reuse the timestamp
 /// parser and truncate to midnight.
 pub(crate) fn parse_date_ns(text: &str) -> Result<i64> {
-    Ok(start_of_day_ns(parse_timestamp_ns(text)?))
+    // Reuse the timestamp parser for acceptance, but PostgreSQL
+    // names the target type (`date`, 22007) in syntax errors on a
+    // date cast; out-of-range fields keep the 22008 wording.
+    parse_timestamp_ns(text)
+        .map(start_of_day_ns)
+        .map_err(|e| match e {
+            Error::TypeError(m) if m.starts_with("invalid input syntax for type timestamp") => {
+                Error::TypeError(m.replace("type timestamp", "type date"))
+            }
+            other => other,
+        })
 }
 
 /// Split `ns` into civil components, exposed for the calendar
@@ -1892,6 +1920,8 @@ pub(crate) fn format_time_ns(ns: i64) -> String {
 }
 
 /// [`format_time_ns`] with an explicit fractional-digit count.
+/// Trailing zeros are trimmed (and the fraction dropped when zero),
+/// as in PostgreSQL's `time` output.
 pub(crate) fn format_time_ns_precision(ns_in: i64, digits: usize) -> String {
     // PostgreSQL keeps the parsed value 24:00:00 distinct (it is the
     // maximum TIME); only arithmetic wraps it. Preserve exactly-24h.
@@ -1902,18 +1932,22 @@ pub(crate) fn format_time_ns_precision(ns_in: i64, digits: usize) -> String {
     };
     let secs = ns / NS_PER_SECOND;
     let sub = ns % NS_PER_SECOND;
-    let base = format!(
-        "{:02}:{:02}:{:02}.{:06}",
+    let mut out = format!(
+        "{:02}:{:02}:{:02}",
         secs / 3600,
         (secs % 3600) / 60,
-        secs % 60,
-        sub / 1_000
+        secs % 60
     );
-    if digits <= 6 {
-        base
-    } else {
-        format!("{base}{:03}", sub % 1_000)
+    if digits > 0 {
+        let frac9 = format!("{sub:09}");
+        let take = digits.min(9);
+        let frac = frac9[..take].trim_end_matches('0');
+        if !frac.is_empty() {
+            out.push('.');
+            out.push_str(frac);
+        }
     }
+    out
 }
 
 /// Parse a TIME literal to ns since midnight. Accepts `HH:MM`,
@@ -1923,6 +1957,7 @@ pub(crate) fn format_time_ns_precision(ns_in: i64, digits: usize) -> String {
 /// treated as plain `time` — documented deviation).
 pub(crate) fn parse_time_ns(text: &str) -> Result<i64> {
     let invalid = || Error::TypeError(format!("invalid input syntax for type time: {text:?}"));
+    let range = || Error::TypeError(format!("date/time field value out of range: {text:?}"));
     let mut s = text.trim();
     if s.is_empty() {
         return Err(invalid());
@@ -1971,8 +2006,11 @@ pub(crate) fn parse_time_ns(text: &str) -> Result<i64> {
         None => return Err(invalid()),
     };
     let second_field = fields.next().unwrap_or("0");
-    if fields.next().is_some() || !(0..60).contains(&minute) {
+    if fields.next().is_some() {
         return Err(invalid());
+    }
+    if !(0..60).contains(&minute) {
+        return Err(range());
     }
     let (sec_s, frac_s) = match second_field.trim().split_once('.') {
         Some((a, b)) => (a, Some(b)),
@@ -1980,12 +2018,12 @@ pub(crate) fn parse_time_ns(text: &str) -> Result<i64> {
     };
     let second: i64 = sec_s.parse().map_err(|_| invalid())?;
     if !(0..60).contains(&second) {
-        return Err(invalid());
+        return Err(range());
     }
     let mut hour = hour_raw;
     if has_ampm {
         if !(1..=12).contains(&hour) {
-            return Err(invalid());
+            return Err(range());
         }
         if pm && hour != 12 {
             hour += 12;
@@ -2002,7 +2040,7 @@ pub(crate) fn parse_time_ns(text: &str) -> Result<i64> {
             && second == 0
             && frac_s.is_none_or(|f| f.bytes().all(|b| b == b'0')))
         {
-            return Err(invalid());
+            return Err(range());
         }
     }
     let mut sub_ns: i64 = 0;
@@ -2448,7 +2486,7 @@ mod tests {
     #[test]
     fn timestamp_parse_format_round_trip() {
         let ns = parse_timestamp_ns("2026-12-11").expect("date only");
-        assert_eq!(format_timestamp_ns(ns), "2026-12-11 00:00:00.000000");
+        assert_eq!(format_timestamp_ns(ns), "2026-12-11 00:00:00");
         let ns2 = parse_timestamp_ns("2026-12-11T10:20:30.123456").expect("with T");
         assert_eq!(format_timestamp_ns(ns2), "2026-12-11 10:20:30.123456");
         assert_eq!(
@@ -2456,11 +2494,11 @@ mod tests {
             (10 * 3600 + 20 * 60 + 30) * NS_PER_SECOND + 123_456_000
         );
         let ns3 = parse_timestamp_ns("2026-12-11 10:20:30.5Z").expect("space + Z");
-        assert_eq!(format_timestamp_ns(ns3), "2026-12-11 10:20:30.500000");
+        assert_eq!(format_timestamp_ns(ns3), "2026-12-11 10:20:30.5");
         let off = parse_timestamp_ns("2026-12-11T12:00:00+02:00").expect("offset");
-        assert_eq!(format_timestamp_ns(off), "2026-12-11 10:00:00.000000");
+        assert_eq!(format_timestamp_ns(off), "2026-12-11 10:00:00");
         let off2 = parse_timestamp_ns("2026-12-11T05:00:00-0500").expect("offset2");
-        assert_eq!(format_timestamp_ns(off2), "2026-12-11 10:00:00.000000");
+        assert_eq!(format_timestamp_ns(off2), "2026-12-11 10:00:00");
         assert!(parse_timestamp_ns("2026-12-11T10:00:00+25:00").is_err());
         assert!(parse_timestamp_ns("2026-13-01").is_err());
         assert!(parse_timestamp_ns("2026-02-30").is_err());
@@ -2469,7 +2507,7 @@ mod tests {
         // Pre-epoch timestamps round-trip through euclid division.
         let neg = parse_timestamp_ns("1969-12-31 23:59:59").expect("pre epoch");
         assert_eq!(neg, -NS_PER_SECOND);
-        assert_eq!(format_timestamp_ns(neg), "1969-12-31 23:59:59.000000");
+        assert_eq!(format_timestamp_ns(neg), "1969-12-31 23:59:59");
         assert_eq!(
             date_of_timestamp_ns(ns2).expect("date"),
             Date::new(2026, 12, 11).expect("date")
@@ -2539,37 +2577,37 @@ mod tests {
         let ns = parse_timestamp_ns("2026-12-11 10:20:30.123456").expect("ts");
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("day", ns).expect("day")),
-            "2026-12-11 00:00:00.000000"
+            "2026-12-11 00:00:00"
         );
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("hour", ns).expect("hour")),
-            "2026-12-11 10:00:00.000000"
+            "2026-12-11 10:00:00"
         );
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("minute", ns).expect("minute")),
-            "2026-12-11 10:20:00.000000"
+            "2026-12-11 10:20:00"
         );
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("second", ns).expect("second")),
-            "2026-12-11 10:20:30.000000"
+            "2026-12-11 10:20:30"
         );
         // Calendar units (PostgreSQL semantics; 2026-12-11 is a
         // Friday, so its ISO week starts Monday 2026-12-07).
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("week", ns).expect("week")),
-            "2026-12-07 00:00:00.000000"
+            "2026-12-07 00:00:00"
         );
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("month", ns).expect("month")),
-            "2026-12-01 00:00:00.000000"
+            "2026-12-01 00:00:00"
         );
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("quarter", ns).expect("quarter")),
-            "2026-10-01 00:00:00.000000"
+            "2026-10-01 00:00:00"
         );
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("year", ns).expect("year")),
-            "2026-01-01 00:00:00.000000"
+            "2026-01-01 00:00:00"
         );
         // Leap day, month end, ISO-week Sunday, and pre-epoch cases
         // (hand-computed):
@@ -2578,34 +2616,22 @@ mod tests {
         // (pre-epoch), 1960-02-29 Mon (pre-epoch leap day),
         // 1970-01-01 Thu (epoch; week starts 1969-12-29).
         let cases: &[(&str, &str, &str)] = &[
-            ("2024-02-29 15:04:05", "week", "2024-02-26 00:00:00.000000"),
-            ("2024-02-29 15:04:05", "month", "2024-02-01 00:00:00.000000"),
-            (
-                "2024-02-29 15:04:05",
-                "quarter",
-                "2024-01-01 00:00:00.000000",
-            ),
-            ("2024-02-29 15:04:05", "year", "2024-01-01 00:00:00.000000"),
-            ("2026-01-04 23:59:59", "week", "2025-12-29 00:00:00.000000"),
-            ("2026-01-31 12:00:00", "week", "2026-01-26 00:00:00.000000"),
-            ("1969-12-31 23:59:59", "week", "1969-12-29 00:00:00.000000"),
-            ("1969-12-31 23:59:59", "month", "1969-12-01 00:00:00.000000"),
-            (
-                "1969-12-31 23:59:59",
-                "quarter",
-                "1969-10-01 00:00:00.000000",
-            ),
-            ("1969-12-31 23:59:59", "year", "1969-01-01 00:00:00.000000"),
-            ("1960-02-29 00:00:00", "week", "1960-02-29 00:00:00.000000"),
-            ("1960-02-29 00:00:00", "month", "1960-02-01 00:00:00.000000"),
-            ("1970-01-01 00:00:00", "week", "1969-12-29 00:00:00.000000"),
-            ("1970-01-01 00:00:00", "month", "1970-01-01 00:00:00.000000"),
-            ("2026-12-11 10:20:30", "weeks", "2026-12-07 00:00:00.000000"),
-            (
-                "2026-12-11 10:20:30",
-                "quarters",
-                "2026-10-01 00:00:00.000000",
-            ),
+            ("2024-02-29 15:04:05", "week", "2024-02-26 00:00:00"),
+            ("2024-02-29 15:04:05", "month", "2024-02-01 00:00:00"),
+            ("2024-02-29 15:04:05", "quarter", "2024-01-01 00:00:00"),
+            ("2024-02-29 15:04:05", "year", "2024-01-01 00:00:00"),
+            ("2026-01-04 23:59:59", "week", "2025-12-29 00:00:00"),
+            ("2026-01-31 12:00:00", "week", "2026-01-26 00:00:00"),
+            ("1969-12-31 23:59:59", "week", "1969-12-29 00:00:00"),
+            ("1969-12-31 23:59:59", "month", "1969-12-01 00:00:00"),
+            ("1969-12-31 23:59:59", "quarter", "1969-10-01 00:00:00"),
+            ("1969-12-31 23:59:59", "year", "1969-01-01 00:00:00"),
+            ("1960-02-29 00:00:00", "week", "1960-02-29 00:00:00"),
+            ("1960-02-29 00:00:00", "month", "1960-02-01 00:00:00"),
+            ("1970-01-01 00:00:00", "week", "1969-12-29 00:00:00"),
+            ("1970-01-01 00:00:00", "month", "1970-01-01 00:00:00"),
+            ("2026-12-11 10:20:30", "weeks", "2026-12-07 00:00:00"),
+            ("2026-12-11 10:20:30", "quarters", "2026-10-01 00:00:00"),
         ];
         for (input, unit, expected) in cases {
             let v = parse_timestamp_ns(input).expect("ts");
@@ -2618,15 +2644,15 @@ mod tests {
         // decade/century/millennium and sub-second units (2026-12-11 in `ns`).
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("decade", ns).expect("decade")),
-            "2020-01-01 00:00:00.000000"
+            "2020-01-01 00:00:00"
         );
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("century", ns).expect("century")),
-            "2001-01-01 00:00:00.000000"
+            "2001-01-01 00:00:00"
         );
         assert_eq!(
             format_timestamp_ns(date_trunc_ns("millennium", ns).expect("millennium")),
-            "2001-01-01 00:00:00.000000"
+            "2001-01-01 00:00:00"
         );
         assert!(date_trunc_ns("fortnight", ns).is_err());
         assert_eq!(extract_part_ns("year", ns).expect("year"), 2026);
