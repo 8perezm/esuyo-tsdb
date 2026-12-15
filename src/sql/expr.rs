@@ -25,8 +25,9 @@ use crate::types::{
 };
 
 use super::catalog::SymSnapshot;
+use super::scalar_extra::{apply_extra, extract_float_field, extract_int_field};
 use super::value::{
-    date_trunc_ns, decimal_to_i64_round, extract_part_ns, float_to_i64_round, float_to_i64_trunc,
+    date_trunc_ns, decimal_to_i64_round, float_to_i64_round, float_to_i64_trunc,
     parse_timestamp_ns, ExtractPart, SqlType, Value,
 };
 
@@ -406,7 +407,7 @@ impl Expr {
             Expr::Cast { target, .. } => *target,
             Expr::Function { ty, .. } => *ty,
             Expr::Extract { field, .. } => {
-                if field.eq_ignore_ascii_case("epoch") {
+                if extract_float_field(field, 0).is_some() {
                     SqlType::Float
                 } else {
                     SqlType::Long
@@ -1693,7 +1694,7 @@ pub fn apply_function_scalar(
                 }
             }
         }
-        "floor" | "ceil" => {
+        "floor" | "ceil" | "ceiling" => {
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             if x.is_null() {
                 return Ok(Value::Null);
@@ -1764,7 +1765,7 @@ pub fn apply_function_scalar(
                 .ok_or_else(|| Error::TypeError("power requires numeric arguments".into()))?;
             Ok(float_value(xf.powf(yf)))
         }
-        "coalesce" => {
+        "coalesce" | "ifnull" => {
             for arg in args {
                 if !arg.is_null() {
                     return cast_scalar(*arg, ty, dict);
@@ -1890,10 +1891,10 @@ pub fn apply_function_scalar(
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
-            if field_text.eq_ignore_ascii_case("epoch") {
-                Ok(float_value(ns as f64 / 1_000_000_000.0))
+            if let Some(f) = extract_float_field(&field_text, ns) {
+                Ok(float_value(f))
             } else {
-                Ok(Value::Long(extract_part_ns(&field_text, ns)?))
+                Ok(Value::Long(extract_int_field(&field_text, ns)?))
             }
         }
         "date_part" => {
@@ -1904,15 +1905,26 @@ pub fn apply_function_scalar(
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
-            if field_text.eq_ignore_ascii_case("epoch") {
-                Ok(float_value(ns as f64 / 1_000_000_000.0))
-            } else if ty == SqlType::Float {
-                Ok(float_value(extract_part_ns(&field_text, ns)? as f64))
+            if let Some(f) = extract_float_field(&field_text, ns) {
+                Ok(float_value(f))
             } else {
-                Ok(Value::Long(extract_part_ns(&field_text, ns)?))
+                let part = extract_int_field(&field_text, ns)?;
+                if ty == SqlType::Float {
+                    Ok(float_value(part as f64))
+                } else {
+                    Ok(Value::Long(part))
+                }
             }
         }
         "to_timestamp" => {
+            if args.len() == 2 {
+                // The (text, format) form lives with the other format
+                // functions in scalar_extra; the numeric epoch form below
+                // keeps its original behaviour.
+                return Ok(
+                    apply_extra("to_timestamp", args, ty, dict, now_ns)?.unwrap_or(Value::Null)
+                );
+            }
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             if x.is_null() {
                 return Ok(Value::Null);
@@ -2317,7 +2329,7 @@ pub fn apply_function_scalar(
                 None => Ok(Value::Null),
             }
         }
-        "sign" => {
+        "sign" | "signum" => {
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             match x {
                 ScalarRef::Null => Ok(Value::Null),
@@ -2532,7 +2544,10 @@ pub fn apply_function_scalar(
             };
             Ok(Value::Text(slice.iter().collect()))
         }
-        other => Err(Error::Unsupported(format!("function {other}"))),
+        other => match apply_extra(other, args, ty, dict, now_ns)? {
+            Some(value) => Ok(value),
+            None => Err(Error::Unsupported(format!("function {other}"))),
+        },
     }
 }
 
@@ -5007,7 +5022,7 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
         }
         Expr::Extract { field, expr } => {
             let arg = eval_expr(expr, chunk)?;
-            if field.eq_ignore_ascii_case("epoch") {
+            if extract_float_field(field, 0).is_some() {
                 let mut out: Vec<Option<f64>> = Vec::with_capacity(chunk.len);
                 for i in 0..chunk.len {
                     let s = arg.get_scalar(i, chunk.dict);
@@ -5015,7 +5030,7 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                         out.push(None);
                     } else {
                         let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                        out.push(Some(ns as f64 / 1_000_000_000.0));
+                        out.push(extract_float_field(field, ns));
                     }
                 }
                 return Ok(Vector::FloatVec(out));

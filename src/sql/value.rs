@@ -1569,6 +1569,23 @@ pub(crate) enum ExtractPart {
     Hour,
     Minute,
     Second,
+    /// PostgreSQL `dow`: Sunday = 0 .. Saturday = 6.
+    Dow,
+    /// PostgreSQL `isodow`: Monday = 1 .. Sunday = 7.
+    IsoDow,
+    /// Day of year, 1-based.
+    Doy,
+    /// ISO week number, 1..53.
+    Week,
+    /// ISO week-numbering year.
+    IsoYear,
+    /// Calendar quarter, 1..4.
+    Quarter,
+    /// Whole milliseconds within the second (fractional fields are
+    /// handled by `extract_float_field` on the vector path).
+    Milliseconds,
+    /// Whole microseconds within the second.
+    Microseconds,
 }
 
 impl ExtractPart {
@@ -1590,10 +1607,27 @@ impl ExtractPart {
             Ok(ExtractPart::Minute)
         } else if p.eq_ignore_ascii_case("second") || p.eq_ignore_ascii_case("seconds") {
             Ok(ExtractPart::Second)
+        } else if p.eq_ignore_ascii_case("dow") {
+            Ok(ExtractPart::Dow)
+        } else if p.eq_ignore_ascii_case("isodow") {
+            Ok(ExtractPart::IsoDow)
+        } else if p.eq_ignore_ascii_case("doy") {
+            Ok(ExtractPart::Doy)
+        } else if p.eq_ignore_ascii_case("week") || p.eq_ignore_ascii_case("weeks") {
+            Ok(ExtractPart::Week)
+        } else if p.eq_ignore_ascii_case("isoyear") {
+            Ok(ExtractPart::IsoYear)
+        } else if p.eq_ignore_ascii_case("quarter") || p.eq_ignore_ascii_case("quarters") {
+            Ok(ExtractPart::Quarter)
+        } else if p.eq_ignore_ascii_case("millisecond") || p.eq_ignore_ascii_case("milliseconds") {
+            Ok(ExtractPart::Milliseconds)
+        } else if p.eq_ignore_ascii_case("microsecond") || p.eq_ignore_ascii_case("microseconds") {
+            Ok(ExtractPart::Microseconds)
         } else {
             let other = p.to_ascii_lowercase();
             Err(format!(
-                "extract part {other:?} (supported: year, month, day, hour, minute, second)"
+                "extract part {other:?} (supported: year, month, day, hour, minute, second, \
+                 dow, isodow, doy, week, isoyear, quarter, epoch, milliseconds, microseconds)"
             ))
         }
     }
@@ -1617,6 +1651,46 @@ impl ExtractPart {
                     _ => unreachable!(),
                 }
             }
+            // Calendar fields use the same day count as `split_ns`;
+            // epoch day 0 (1970-01-01) was a Thursday (dow 4 / isodow 4).
+            ExtractPart::Dow => (ns.div_euclid(NS_PER_DAY) + 4).rem_euclid(7),
+            ExtractPart::IsoDow => (ns.div_euclid(NS_PER_DAY) + 3).rem_euclid(7) + 1,
+            ExtractPart::Doy => {
+                let days = ns.div_euclid(NS_PER_DAY);
+                days - days_from_civil(civil_from_days(days).0, 1, 1) + 1
+            }
+            ExtractPart::Week | ExtractPart::IsoYear => {
+                let days = ns.div_euclid(NS_PER_DAY);
+                // ISO year = calendar year of the Thursday in this week.
+                let dow_mon = (days + 3).rem_euclid(7);
+                let thursday = days + 3 - dow_mon;
+                let iso_year = civil_from_days(thursday).0;
+                if self == ExtractPart::IsoYear {
+                    iso_year
+                } else {
+                    // ISO week from day-of-year and ISO weekday:
+                    // (doy - isodow + 10) / 7.  Dec 28 is always in the
+                    // last ISO week, so it supplies 52/53 for the
+                    // previous-year boundary case.
+                    let week_of = |day: i64| -> i64 {
+                        let yr = civil_from_days(day).0;
+                        let doy = day - days_from_civil(yr, 1, 1) + 1;
+                        let isodow = (day + 3).rem_euclid(7) + 1;
+                        (doy - isodow + 10) / 7
+                    };
+                    let year = civil_from_days(days).0;
+                    if iso_year < year {
+                        week_of(days_from_civil(iso_year, 12, 28))
+                    } else if iso_year > year {
+                        1
+                    } else {
+                        week_of(days)
+                    }
+                }
+            }
+            ExtractPart::Quarter => (i64::from(split_ns(ns).1) - 1) / 3 + 1,
+            ExtractPart::Milliseconds => ns.rem_euclid(NS_PER_SECOND) / 1_000_000,
+            ExtractPart::Microseconds => ns.rem_euclid(NS_PER_SECOND) / 1_000,
         }
     }
 }
@@ -1816,7 +1890,11 @@ mod tests {
         assert_eq!(extract_part_ns("hour", ns).expect("hour"), 10);
         assert_eq!(extract_part_ns("minute", ns).expect("minute"), 20);
         assert_eq!(extract_part_ns("second", ns).expect("second"), 30);
-        assert!(extract_part_ns("quarter", ns).is_err());
+        // Quarter, ISO week/date fields and day-of-week were added by the
+        // scalar-functions work; the old "unsupported" expectation is gone.
+        assert_eq!(extract_part_ns("quarter", ns).expect("quarter"), 4);
+        assert_eq!(extract_part_ns("dow", ns).expect("dow"), 5);
+        assert_eq!(extract_part_ns("week", ns).expect("week"), 50);
     }
 
     #[test]
@@ -1998,10 +2076,11 @@ mod tests {
 
     #[test]
     fn extract_part_invalid_field_keeps_legacy_error_message() {
-        for field in ["fortnight", "  Week ", "HOURS2", "\tfoo"] {
+        for field in ["fortnight", "  weeky ", "HOURS2", "\tfoo"] {
             let want_other = field.trim().to_ascii_lowercase();
             let want = format!(
-                "extract part {want_other:?} (supported: year, month, day, hour, minute, second)"
+                "extract part {want_other:?} (supported: year, month, day, hour, minute, second, \
+                 dow, isodow, doy, week, isoyear, quarter, epoch, milliseconds, microseconds)"
             );
             match extract_part_ns(field, 0) {
                 Err(Error::Unsupported(msg)) => assert_eq!(msg, want),

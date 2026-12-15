@@ -33,6 +33,7 @@ pub(crate) mod mem_budget;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod plan;
+pub(crate) mod scalar_extra;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
 #[cfg(feature = "server")]
