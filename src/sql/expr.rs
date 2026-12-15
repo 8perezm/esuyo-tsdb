@@ -1057,6 +1057,22 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
     if s.is_null() {
         return Ok(Value::Null);
     }
+    // PostgreSQL casts boolean to integer/float/numeric as 1 / 0.  Widen
+    // to a Long before the numeric targets instead of rejecting it; other
+    // targets (uuid, timestamp, text, symbol) keep their existing errors.
+    if let ScalarRef::Bool(b) = s {
+        if matches!(
+            target,
+            SqlType::Short
+                | SqlType::Int
+                | SqlType::Long
+                | SqlType::Real
+                | SqlType::Float
+                | SqlType::Numeric(_)
+        ) {
+            return cast_scalar(ScalarRef::Long(if b { 1 } else { 0 }), target, dict);
+        }
+    }
     if let ScalarRef::Symbol(idx) = s {
         return match dict.get_str(idx) {
             Some(text) => cast_scalar(ScalarRef::Text(text), target, dict),
