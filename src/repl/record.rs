@@ -129,6 +129,32 @@ pub const KIND_CREATE_INDEX: u8 = 31;
 /// DROP INDEX (kind 32): payload `[name]`. Same older-binary
 /// behaviour as `KIND_CREATE_INDEX`.
 pub const KIND_DROP_INDEX: u8 = 32;
+/// MATERIALIZED VIEW publish (kind 33): the leader evaluated the
+/// defining query, loaded the results into a staging table with
+/// ordinary CreateTable/Append records, and this record swaps
+/// the catalog handle under the logical name on every node —
+/// replicas never recompute the query. Payload carries the full
+/// registry record (see `RecordKind::MatViewPublish`). Older
+/// binaries reject kind 33 as `CorruptLog` and fence cleanly.
+pub const KIND_MATVIEW_PUBLISH: u8 = 33;
+/// DROP MATERIALIZED VIEW (kind 34): payload `[name]`. Same
+/// older-binary behaviour as `KIND_MATVIEW_PUBLISH`.
+pub const KIND_DROP_MATVIEW: u8 = 34;
+/// ALTER MATERIALIZED VIEW … RENAME TO (kind 35): payload
+/// `[old][new]`. Same older-binary behaviour.
+pub const KIND_RENAME_MATVIEW: u8 = 35;
+
+/// One per-partition refresh watermark inside a
+/// `MatViewPublish` record (kind 33): visible row count +
+/// generation fingerprint at the refresh that produced the
+/// published contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatViewWatermark {
+    pub table: String,
+    pub date: String,
+    pub rows: u64,
+    pub gen: u64,
+}
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -598,6 +624,47 @@ pub enum RecordKind {
     DropIndex {
         name: String,
     },
+    /// MATERIALIZED VIEW publish (kind 33): `physical` is the
+    /// staging table holding the freshly computed contents
+    /// (loaded by preceding ordinary table records); apply
+    /// atomically swaps it in under `name` and stores this
+    /// registry record. Used for CREATE … WITH DATA and every
+    /// REFRESH (full or incremental — the leader computed the
+    /// merged contents; replicas apply them verbatim). Older
+    /// binaries reject kind 33 as `CorruptLog` (fence).
+    MatViewPublish {
+        /// Logical matview name.
+        name: String,
+        /// Physical staging table with the new contents.
+        physical: String,
+        /// Whether the view is populated after this publish.
+        populated: bool,
+        /// AUTO_REFRESH interval in seconds (0 = off).
+        auto_refresh_secs: u64,
+        /// Epoch ms of the publishing refresh (0 = never).
+        last_refresh_ms: u64,
+        /// Invalidation reason carried by the record (usually
+        /// empty: the leader only publishes successful refreshes).
+        invalid: String,
+        /// Defining query, original SQL text.
+        query: String,
+        /// Source tables the query reads.
+        sources: Vec<String>,
+        /// GROUP BY key output column names (bucket first).
+        key_columns: Vec<String>,
+        /// Per-partition watermarks at publish time.
+        watermarks: Vec<MatViewWatermark>,
+    },
+    /// DROP MATERIALIZED VIEW (kind 34): remove `name` (record,
+    /// catalog entry and physical table files).
+    DropMatView {
+        name: String,
+    },
+    /// ALTER MATERIALIZED VIEW … RENAME TO (kind 35).
+    RenameMatView {
+        old: String,
+        new: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -650,6 +717,9 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::DropFunction { .. } => KIND_DROP_FUNCTION,
         RecordKind::CreateIndex { .. } => KIND_CREATE_INDEX,
         RecordKind::DropIndex { .. } => KIND_DROP_INDEX,
+        RecordKind::MatViewPublish { .. } => KIND_MATVIEW_PUBLISH,
+        RecordKind::DropMatView { .. } => KIND_DROP_MATVIEW,
+        RecordKind::RenameMatView { .. } => KIND_RENAME_MATVIEW,
     }
 }
 
@@ -1724,6 +1794,63 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             check_name(name)?;
             w_str(&mut out, name);
         }
+        RecordKind::MatViewPublish {
+            name,
+            physical,
+            populated,
+            auto_refresh_secs,
+            last_refresh_ms,
+            invalid,
+            query,
+            sources,
+            key_columns,
+            watermarks,
+        } => {
+            check_name(name)?;
+            check_name(physical)?;
+            if query.is_empty() || query.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "MatViewPublish query length {} out of range",
+                    query.len()
+                )));
+            }
+            if sources.len() > 4096 || key_columns.len() > 4096 || watermarks.len() > 1_000_000 {
+                return Err(corrupt("MatViewPublish list too large".to_string()));
+            }
+            w_str(&mut out, name);
+            w_str(&mut out, physical);
+            w_u8(&mut out, u8::from(*populated));
+            w_u64(&mut out, *auto_refresh_secs);
+            w_u64(&mut out, *last_refresh_ms);
+            w_str(&mut out, invalid);
+            w_str(&mut out, query);
+            w_u32(&mut out, sources.len() as u32);
+            for s in sources {
+                check_name(s)?;
+                w_str(&mut out, s);
+            }
+            w_u32(&mut out, key_columns.len() as u32);
+            for s in key_columns {
+                w_str(&mut out, s);
+            }
+            w_u32(&mut out, watermarks.len() as u32);
+            for wm in watermarks {
+                w_str(&mut out, &wm.table);
+                w_str(&mut out, &wm.date);
+                w_u64(&mut out, wm.rows);
+                w_u64(&mut out, wm.gen);
+            }
+        }
+        RecordKind::DropMatView { name } => {
+            check_name(name)?;
+            w_str(&mut out, name);
+        }
+        RecordKind::RenameMatView { old, new } => {
+            check_name(old)?;
+            check_name(new)?;
+            w_str(&mut out, old);
+            w_str(&mut out, new);
+        }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
@@ -2740,6 +2867,78 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             let name = r.string()?;
             check_name(&name)?;
             RecordKind::DropIndex { name }
+        }
+        KIND_MATVIEW_PUBLISH => {
+            let name = r.string()?;
+            check_name(&name)?;
+            let physical = r.string()?;
+            check_name(&physical)?;
+            let populated = r.u8()? != 0;
+            let auto_refresh_secs = r.u64()?;
+            let last_refresh_ms = r.u64()?;
+            let invalid = r.string()?;
+            let query = r.string()?;
+            if query.is_empty() || query.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "MatViewPublish query length {} out of range",
+                    query.len()
+                )));
+            }
+            let n_sources = r.u32()? as usize;
+            if n_sources > 4096 {
+                return Err(corrupt("MatViewPublish sources too large".to_string()));
+            }
+            let mut sources = Vec::with_capacity(n_sources);
+            for _ in 0..n_sources {
+                let s = r.string()?;
+                check_name(&s)?;
+                sources.push(s);
+            }
+            let n_keys = r.u32()? as usize;
+            if n_keys > 4096 {
+                return Err(corrupt("MatViewPublish key_columns too large".to_string()));
+            }
+            let mut key_columns = Vec::with_capacity(n_keys);
+            for _ in 0..n_keys {
+                key_columns.push(r.string()?);
+            }
+            let n_wms = r.u32()? as usize;
+            if n_wms > 1_000_000 {
+                return Err(corrupt("MatViewPublish watermarks too large".to_string()));
+            }
+            let mut watermarks = Vec::with_capacity(n_wms);
+            for _ in 0..n_wms {
+                watermarks.push(MatViewWatermark {
+                    table: r.string()?,
+                    date: r.string()?,
+                    rows: r.u64()?,
+                    gen: r.u64()?,
+                });
+            }
+            RecordKind::MatViewPublish {
+                name,
+                physical,
+                populated,
+                auto_refresh_secs,
+                last_refresh_ms,
+                invalid,
+                query,
+                sources,
+                key_columns,
+                watermarks,
+            }
+        }
+        KIND_DROP_MATVIEW => {
+            let name = r.string()?;
+            check_name(&name)?;
+            RecordKind::DropMatView { name }
+        }
+        KIND_RENAME_MATVIEW => {
+            let old = r.string()?;
+            check_name(&old)?;
+            let new = r.string()?;
+            check_name(&new)?;
+            RecordKind::RenameMatView { old, new }
         }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,

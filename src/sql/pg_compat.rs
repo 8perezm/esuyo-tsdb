@@ -6396,6 +6396,9 @@ struct UserInfo {
     oid: i64,
     schema: Vec<ColumnDef>,
     row_count: usize,
+    /// Catalog entry is a materialized view's storage table
+    /// (pg_class relkind 'm', pg_matviews row).
+    is_matview: bool,
 }
 
 fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
@@ -6413,16 +6416,28 @@ fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
     let oid_map = assign_user_oids(&snapshot.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
     snapshot
         .into_iter()
-        .map(|(_key, handle)| UserInfo {
-            row_count: handle.row_count_total(),
-            schema: handle.schema().to_vec(),
-            // The catalog key is lowercased; the handle keeps the exact
-            // spelling (quoted mixed-case identifiers retain their case).
-            oid: oid_map
-                .get(&handle.name().to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0),
-            name: handle.name().to_string(),
+        .map(|(key, handle)| {
+            // Materialized views: the catalog key is the logical
+            // name while the handle still carries the staging
+            // physical name — catalogs must show the logical name.
+            let is_matview = engine.matview_exists(&key);
+            let name = if is_matview {
+                key.clone()
+            } else {
+                handle.name().to_string()
+            };
+            UserInfo {
+                row_count: handle.row_count_total(),
+                schema: handle.schema().to_vec(),
+                // The catalog key is lowercased; the handle keeps the exact
+                // spelling (quoted mixed-case identifiers retain their case).
+                oid: oid_map
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0),
+                name,
+                is_matview,
+            }
         })
         .collect()
 }
@@ -7386,7 +7401,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             name: u.name.clone(),
             oid: u.oid,
             namespace: NS_PUBLIC,
-            kind: "r",
+            kind: if u.is_matview { "m" } else { "r" },
             schema: u.schema.clone(),
             rows: u.row_count,
         })
@@ -8332,6 +8347,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
         users
             .iter()
+            .filter(|u| !u.is_matview)
             .map(|u| {
                 vec![
                     txt("public"),
@@ -8342,6 +8358,35 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     boolean(false),
                     boolean(false),
                     boolean(false),
+                ]
+            })
+            .collect(),
+    ));
+
+    // --- pg_matviews rows ---
+    defs.push((
+        "pg_matviews".into(),
+        vec![
+            col("schemaname", ColumnType::Symbol),
+            col("matviewname", ColumnType::Symbol),
+            col("matviewowner", ColumnType::Symbol),
+            col("tablespace", ColumnType::Symbol),
+            col("hasindexes", ColumnType::Bool),
+            col("ispopulated", ColumnType::Bool),
+            col("definition", ColumnType::Symbol),
+        ],
+        engine
+            .all_matview_defs()
+            .iter()
+            .map(|d| {
+                vec![
+                    txt("public"),
+                    txt(&d.name),
+                    txt("esuyo"),
+                    nul(),
+                    boolean(indexed_tables.contains(&d.name)),
+                    boolean(d.populated),
+                    txt(&d.query_sql),
                 ]
             })
             .collect(),
@@ -8369,13 +8414,20 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 txt("esuyo"),
                 txt("public"),
                 txt(&u.name),
-                txt("BASE TABLE"),
+                // esuyo extension: PostgreSQL omits matviews here;
+                // we list them (not insertable) so tools see the
+                // relation exists. See USER-GUIDE.
+                txt(if u.is_matview {
+                    "MATERIALIZED VIEW"
+                } else {
+                    "BASE TABLE"
+                }),
                 nul(),
                 nul(),
                 nul(),
                 nul(),
                 nul(),
-                txt("YES"),
+                txt(if u.is_matview { "NO" } else { "YES" }),
                 txt("NO"),
                 nul(),
             ]

@@ -983,6 +983,13 @@ impl CopyInState {
         stage_session: Option<u64>,
         stage_limit: Option<u64>,
     ) -> Result<Self, crate::Error> {
+        // Materialized views refuse COPY FROM (42809), like INSERT.
+        if engine.matview_exists(&spec.table) {
+            return Err(crate::Error::WrongObjectType(format!(
+                "relation {:?} is a materialized view; COPY FROM is refused — use REFRESH MATERIALIZED VIEW {}",
+                spec.table, spec.table
+            )));
+        }
         // Synchronous mode/role gate (design §3.4): a follower or
         // read-only engine fails here, before CopyInResponse.
         let tx = CopyTxState::new(&engine, &handle)?;

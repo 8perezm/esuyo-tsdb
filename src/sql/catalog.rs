@@ -2709,6 +2709,102 @@ impl TableHandle {
         }
     }
 
+    /// Materialized-view watermark for one partition date:
+    /// `(visible rows, generation fingerprint)`. The fingerprint
+    /// moves on every non-append structural change (in-memory:
+    /// the rewrite generation bumped by DELETE/UPDATE/seal/truncate
+    /// publishes; on disk: a hash of the live generation name +
+    /// layout descriptor + tombstone/update-overlay presence, so a
+    /// seal flip, a DELETE publish or an UPDATE publish all move
+    /// it while plain appends to the tail do not). Incremental
+    /// matview refresh compares fingerprints and falls back to a
+    /// full refresh on any mismatch.
+    pub(crate) fn matview_watermark(&self, date: Date) -> Result<Option<(u64, u64)>> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                Ok(match guard.get(&date) {
+                    Some(cols) => {
+                        let rows = cols.first().map_or(0, MemColumn::len) as u64;
+                        Some((rows, mem.rewrite_generation()))
+                    }
+                    None => None,
+                })
+            }
+            TableKind::Disk(_) => {
+                let snaps = self.disk_snapshots_grouped(&[date]);
+                let Some(snap) = snaps.into_iter().next() else {
+                    return Ok(None);
+                };
+                let snap = snap?;
+                let root = snap.partition.path();
+                let gen_name = crate::partition::live_generation_name(root);
+                let layout = crate::partition::current_layout_desc(root)?;
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                let mut mix = |v: u64| {
+                    h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                };
+                for b in gen_name.bytes() {
+                    mix(u64::from(b));
+                }
+                mix(layout.epoch);
+                mix(layout.body_rows);
+                mix(u64::from(layout.parted_crc));
+                mix(u64::from(layout.body_crc));
+                mix(u64::from(layout.codec_crc));
+                if snap.deleted.is_some() {
+                    mix(0xdcc1_0001);
+                }
+                if snap.updated.is_some() {
+                    mix(0xdcc1_0002);
+                }
+                Ok(Some((snap.row_count as u64, h)))
+            }
+        }
+    }
+
+    /// Raw designated-timestamp values for rows `[from_row, ..)` of
+    /// one partition (materialized-view incremental tail scan).
+    /// Rows are in physical storage order — the same order the
+    /// watermark row counts address. Callers gate on fingerprint
+    /// equality, which excludes tombstone/update/seal rewrites.
+    pub(crate) fn matview_tail_timestamps(
+        &self,
+        date: Date,
+        from_row: usize,
+        ts_idx: usize,
+    ) -> Result<Vec<i64>> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                let Some(cols) = guard.get(&date) else {
+                    return Ok(Vec::new());
+                };
+                Ok(match cols.get(ts_idx) {
+                    Some(MemColumn::Timestamp(v)) if from_row < v.len() => v[from_row..].to_vec(),
+                    _ => Vec::new(),
+                })
+            }
+            TableKind::Disk(_) => {
+                let snaps = self.disk_snapshots_grouped(&[date]);
+                let Some(snap) = snaps.into_iter().next() else {
+                    return Ok(Vec::new());
+                };
+                let snap = snap?;
+                let source = PartitionSource::Disk {
+                    partition: snap.partition.as_ref(),
+                    row_count: snap.row_count,
+                    deleted: snap.deleted.clone(),
+                };
+                Ok(match source.column_slice(&self.schema, ts_idx)? {
+                    ColumnSlice::Timestamp(v) if from_row < v.len() => v[from_row..].to_vec(),
+                    _ => Vec::new(),
+                })
+            }
+        }
+    }
+
     /// Statement-writer serialization lock for this table (see the
     /// `commit_lock` field docs).
     pub(crate) fn commit_guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {

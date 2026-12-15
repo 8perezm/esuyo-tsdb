@@ -98,6 +98,48 @@ pub enum LogicalPlan {
         /// `IF EXISTS` was given.
         if_exists: bool,
     },
+    /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name>
+    /// [WITH (AUTO_REFRESH = …)] AS <query> [WITH [NO] DATA]`:
+    /// data materializes into an ordinary storage table now (or
+    /// stays unpopulated); see `super::matview`.
+    CreateMatView {
+        /// View name (normalized).
+        name: String,
+        /// Defining query, original SQL text.
+        query_sql: String,
+        /// `IF NOT EXISTS` was given.
+        if_not_exists: bool,
+        /// `WITH NO DATA` was given (create unpopulated).
+        with_data: bool,
+        /// `AUTO_REFRESH` interval in seconds, when given.
+        auto_refresh_secs: Option<u64>,
+    },
+    /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <name>
+    /// [WITH [NO] DATA]`.
+    RefreshMatView {
+        /// View name (normalized).
+        name: String,
+        /// `WITH NO DATA`: unpopulate instead of recomputing.
+        with_no_data: bool,
+    },
+    /// `DROP MATERIALIZED VIEW [IF EXISTS] <name>[, ...] [CASCADE]`.
+    DropMatView {
+        /// View names (normalized).
+        names: Vec<String>,
+        /// `IF EXISTS` was given.
+        if_exists: bool,
+        /// `CASCADE` was given (accepted; nothing depends on a
+        /// materialized view beyond other matviews, which are
+        /// handled by the same statement on request).
+        cascade: bool,
+    },
+    /// `ALTER MATERIALIZED VIEW <old> RENAME TO <new>`.
+    RenameMatView {
+        /// Current name (normalized).
+        old: String,
+        /// New name (normalized).
+        new: String,
+    },
     /// `CREATE [OR REPLACE] FUNCTION name(args) RETURNS type
     /// [LANGUAGE sql] AS $$ body $$` (see `super::udf`).
     CreateFunction {
@@ -190,6 +232,9 @@ pub enum LogicalPlan {
         names: Vec<String>,
         /// `IF EXISTS` was given.
         if_exists: bool,
+        /// `CASCADE` was given: dependent materialized views are
+        /// dropped first (without it the drop is refused 2BP01).
+        cascade: bool,
     },
     /// `INSERT`.
     Insert(Box<InsertPlan>),
@@ -2216,6 +2261,7 @@ pub fn plan_statement(
             names,
             purge,
             temporary,
+            cascade,
             ..
         } => {
             if *purge || *temporary {
@@ -2229,10 +2275,16 @@ pub fn plan_statement(
                 sast::ObjectType::Table => Ok(LogicalPlan::Drop {
                     names: obj_names,
                     if_exists: *if_exists,
+                    cascade: *cascade,
                 }),
                 sast::ObjectType::View => Ok(LogicalPlan::DropView {
                     names: obj_names,
                     if_exists: *if_exists,
+                }),
+                sast::ObjectType::MaterializedView => Ok(LogicalPlan::DropMatView {
+                    names: obj_names,
+                    if_exists: *if_exists,
+                    cascade: *cascade,
                 }),
                 sast::ObjectType::Index => Ok(LogicalPlan::DropIndex {
                     names: obj_names,
@@ -2312,6 +2364,30 @@ pub fn plan_statement(
                 analyze: analyze_flag,
                 json: json_flag,
             })
+        }
+        sast::Statement::RefreshMaterializedView(r) => {
+            Ok(LogicalPlan::RefreshMatView {
+                name: object_name_last(&r.name)?,
+                // CONCURRENTLY is accepted: the atomic publish swap
+                // already gives readers the old contents throughout
+                // (stronger than PostgreSQL's unique-index rule).
+                with_no_data: r.with_data == Some(false),
+            })
+        }
+        sast::Statement::AlterView(av) => {
+            if av.materialized {
+                match &av.operation {
+                    sast::AlterViewOperation::RenameTo { new_name } => {
+                        Ok(LogicalPlan::RenameMatView {
+                            old: object_name_last(&av.name)?,
+                            new: object_name_last(new_name)?,
+                        })
+                    }
+                    _ => unsupported("ALTER MATERIALIZED VIEW operations other than RENAME TO"),
+                }
+            } else {
+                unsupported("ALTER VIEW")
+            }
         }
         other => unsupported(format!("statement starting {other}")),
     }
@@ -2593,9 +2669,6 @@ fn plan_create_view(
     cv: &sast::CreateView,
     ctx: &PlanCtx,
 ) -> Result<LogicalPlan> {
-    if cv.materialized {
-        return unsupported("CREATE MATERIALIZED VIEW");
-    }
     if cv.secure || cv.or_alter || cv.temporary || cv.with_no_schema_binding || cv.copy_grants {
         return unsupported("CREATE VIEW modifiers (SECURE/OR ALTER/TEMP/…)");
     }
@@ -2606,6 +2679,53 @@ fn plan_create_view(
         return unsupported("CREATE VIEW with an explicit column list");
     }
     let name = object_name_last(&cv.name)?;
+    if cv.materialized {
+        // The pre-parser captured the original query text (with
+        // SAMPLE BY) plus WITH [NO] DATA / AUTO_REFRESH trailing
+        // clauses sqlparser cannot carry. Fall back to the AST
+        // rendering + WITH (…) options when absent (a statement
+        // that bypassed the pre-parser).
+        let spec = {
+            let mut cursor = super::ts_syntax::lock_cursor(&ctx.ts);
+            let spec = cursor.pop_matview_create();
+            // The defining query's SAMPLE BY etc. were extracted
+            // into THIS statement's cursor but are consumed by the
+            // fresh re-plan below (original text, fresh cursor) —
+            // discard the outer copies so `finish()` doesn't
+            // report them as misplaced.
+            cursor.discard_query_specs();
+            spec
+        };
+        let (query_sql, with_data, auto_refresh_secs) = match spec {
+            Some(s) => (s.query_sql, s.with_data, s.auto_refresh_secs),
+            None => (
+                cv.query.to_string(),
+                true,
+                matview_auto_refresh_from_options(&cv.options)?,
+            ),
+        };
+        let auto_refresh_secs = match auto_refresh_secs {
+            Some(s) => Some(s),
+            None => matview_auto_refresh_from_options(&cv.options)?,
+        };
+        // Validate now (PostgreSQL validates the defining query at
+        // CREATE): plan the ORIGINAL text so SAMPLE BY and friends
+        // resolve exactly as they will at refresh.
+        let (stmt, extras) = engine.parse_one(&query_sql)?;
+        match engine.plan_parsed(&stmt, extras)? {
+            LogicalPlan::Select(_) => {}
+            _ => {
+                return unsupported("CREATE MATERIALIZED VIEW query must be a SELECT");
+            }
+        }
+        return Ok(LogicalPlan::CreateMatView {
+            name,
+            query_sql,
+            if_not_exists: cv.if_not_exists,
+            with_data,
+            auto_refresh_secs,
+        });
+    }
     // Validate now: replan the parsed query (expansion included, so
     // views over views validate transitively).
     plan_query(engine, &cv.query, ctx)?;
@@ -2614,6 +2734,29 @@ fn plan_create_view(
         query_sql: cv.query.to_string(),
         or_replace: cv.or_replace,
     })
+}
+
+/// Read `AUTO_REFRESH` from a `WITH (…)` option list on the
+/// `CREATE [MATERIALIZED] VIEW` AST (`None` when absent).
+fn matview_auto_refresh_from_options(options: &sast::CreateTableOptions) -> Result<Option<u64>> {
+    let opts = match options {
+        sast::CreateTableOptions::With(o) | sast::CreateTableOptions::Options(o) => o,
+        _ => return Ok(None),
+    };
+    for opt in opts {
+        if let sast::SqlOption::KeyValue { key, value } = opt {
+            if key.to_string().eq_ignore_ascii_case("auto_refresh") {
+                let secs = super::matview::parse_auto_refresh_secs(&value.to_string())
+                    .ok_or_else(|| {
+                        Error::TypeError(format!(
+                            "invalid AUTO_REFRESH value {value} (expected an interval like '1s', '30s' or '5m')"
+                        ))
+                    })?;
+                return Ok(Some(secs));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Plan `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table
@@ -8004,6 +8147,17 @@ fn plan_table_factor(
                     },
                     cols,
                 ));
+            }
+            // An unpopulated materialized view refuses reads with
+            // PostgreSQL's 55000 (`has not been populated`) — its
+            // (empty) storage table must never surface as a
+            // silently-empty relation.
+            if let Some(def) = engine.matview_def(&table) {
+                if !def.populated {
+                    return Err(Error::MatViewNotPopulated(format!(
+                        "materialized view {table:?} has not been populated"
+                    )));
+                }
             }
             let handle = engine.lookup_table(&table)?;
             let schema = handle.schema().to_vec();

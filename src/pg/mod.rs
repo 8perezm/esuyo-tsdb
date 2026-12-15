@@ -1762,6 +1762,9 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
+        EngineError::DependentObjects(_) => "2BP01",
+        EngineError::MatViewNotPopulated(_) => "55000",
+        EngineError::WrongObjectType(_) => "42809",
         EngineError::NotNull(_) => "23502",
         EngineError::UniqueViolation(_) => "23505",
         EngineError::ConflictTargetMismatch(_) => "42P10",

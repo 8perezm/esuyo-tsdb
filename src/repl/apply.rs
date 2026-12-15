@@ -264,7 +264,16 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::VacuumPartition { table: name, .. }
         | RecordKind::TxBegin { table: name, .. }
         | RecordKind::TxCommit { table: name, .. }
+        | RecordKind::DropMatView { name }
         | RecordKind::CreateView { name, .. } => out.push(name),
+        RecordKind::MatViewPublish { name, physical, .. } => {
+            out.push(name);
+            out.push(physical);
+        }
+        RecordKind::RenameMatView { old, new } => {
+            out.push(old);
+            out.push(new);
+        }
         RecordKind::RenameTable {
             old_name, new_name, ..
         } => {
@@ -1382,6 +1391,61 @@ impl crate::Engine {
             RecordKind::DropIndex { name } => {
                 self.remove_index(name);
             }
+            RecordKind::MatViewPublish {
+                name,
+                physical,
+                populated,
+                auto_refresh_secs,
+                last_refresh_ms,
+                invalid,
+                query,
+                sources,
+                key_columns,
+                watermarks,
+            } => {
+                // Materialized-view publish (kind 33): the
+                // staging table `physical` already holds the new
+                // contents (ordinary CreateTable/Append records
+                // applied before this one); replicas NEVER
+                // recompute the defining query. Apply persists
+                // the registry record and atomically swaps the
+                // staging handle in under the logical name.
+                let def = crate::sql::matview::MatViewDef {
+                    name: name.clone(),
+                    query_sql: query.clone(),
+                    sources: sources.clone(),
+                    populated: *populated,
+                    current_physical: physical.clone(),
+                    auto_refresh_secs: if *auto_refresh_secs == 0 {
+                        None
+                    } else {
+                        Some(*auto_refresh_secs)
+                    },
+                    key_columns: key_columns.clone(),
+                    watermarks: watermarks
+                        .iter()
+                        .map(|w| crate::sql::matview::Watermark {
+                            table: w.table.clone(),
+                            date: w.date.clone(),
+                            rows: w.rows,
+                            gen: w.gen,
+                        })
+                        .collect(),
+                    invalid: if invalid.is_empty() {
+                        None
+                    } else {
+                        Some(invalid.clone())
+                    },
+                    last_refresh_ms: *last_refresh_ms,
+                };
+                self.apply_matview_publish(&def)?;
+            }
+            RecordKind::DropMatView { name } => {
+                self.apply_drop_matview(name)?;
+            }
+            RecordKind::RenameMatView { old, new } => {
+                self.apply_rename_matview(old, new)?;
+            }
             RecordKind::Append {
                 table,
                 date,
@@ -1733,6 +1797,10 @@ impl crate::Engine {
                     ops,
                     record_seq,
                 )?;
+                // Dependent materialized views re-validate their
+                // defining queries against the new schema (a view
+                // whose query no longer plans is marked invalid).
+                self.matview_on_source_altered(table);
             }
             RecordKind::RenameTable {
                 txid,
@@ -1750,6 +1818,9 @@ impl crate::Engine {
                 crate::schema_alter::apply_rename_table_record(
                     self, *txid, *table_id, old_name, new_name, record_seq,
                 )?;
+                // Dependent materialized views follow the rename
+                // (source lists + defining-query text).
+                self.matview_on_source_renamed(old_name, new_name);
             }
             RecordKind::RepairPartitions {
                 txid,

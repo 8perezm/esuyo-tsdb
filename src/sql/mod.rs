@@ -40,6 +40,7 @@ pub(crate) mod json_agg;
 pub(crate) mod json_value;
 pub(crate) mod keyed;
 pub(crate) mod locks;
+pub(crate) mod matview;
 pub(crate) mod mem_budget;
 pub(crate) mod notify;
 pub(crate) mod pg_catalog_schema;
@@ -309,6 +310,17 @@ pub struct Engine {
     /// `LISTEN`/`NOTIFY` subscription hub (`sql::notify`): node-local,
     /// never logged or replicated.
     pub(crate) notify_hub: Arc<notify::NotifyHub>,
+    /// Materialized views (`CREATE MATERIALIZED VIEW`): normalized
+    /// logical name -> catalog record (defining query, sources,
+    /// populated flag, watermarks). Persisted to
+    /// `<root>/.matviews/<name>.meta` on disk engines and
+    /// replicated via WAL kinds 33/34/35; see `matview`.
+    matviews: RwLock<BTreeMap<String, matview::MatViewDef>>,
+    /// Reentrancy guard for the opportunistic AUTO_REFRESH check
+    /// at statement entry (refreshes execute queries internally;
+    /// the guard keeps a refresh-triggered statement from
+    /// recursing into another refresh pass).
+    matview_auto_running: std::sync::atomic::AtomicBool,
     /// Table-granularity row locks (`sql::locks`) behind
     /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses.
     pub(crate) row_locks: Arc<locks::LockManager>,
@@ -349,6 +361,8 @@ impl Engine {
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
             notify_hub: Arc::new(notify::NotifyHub::default()),
+            matviews: RwLock::new(BTreeMap::new()),
+            matview_auto_running: std::sync::atomic::AtomicBool::new(false),
             row_locks: Arc::new(locks::LockManager::default()),
         }
     }
@@ -396,11 +410,17 @@ impl Engine {
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
             notify_hub: Arc::new(notify::NotifyHub::default()),
+            matviews: RwLock::new(BTreeMap::new()),
+            matview_auto_running: std::sync::atomic::AtomicBool::new(false),
             row_locks: Arc::new(locks::LockManager::default()),
         };
         // Load durable sequence high-water before WAL replay: replay's
         // max-set observations can only advance it, never reuse a value.
         engine.sequences.load()?;
+        // Matview records first: discovery maps each record's
+        // `current_physical` staging table onto its logical name
+        // (and cleans crash-orphaned staging tables).
+        engine.load_matviews();
         engine.discover_disk_tables()?;
         engine.load_views();
         engine.load_functions();
@@ -492,6 +512,28 @@ impl Engine {
                 // Remove the staging table wholesale and do not
                 // register it — the final name simply never appears.
                 eprintln!("warning: removing orphaned CREATE TABLE AS staging table {name:?}");
+                if let Some(root) = self.backend().root() {
+                    let _ = handle.remove_disk_partitions(root);
+                    let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
+                    let _ = std::fs::remove_file(root.join(format!("{name}.primarykey")));
+                    let _ = std::fs::remove_file(root.join(format!("{name}.primarykey.tmp")));
+                    crate::partition::sync_dir_best_effort(root);
+                }
+                continue;
+            }
+            // Materialized-view physical tables: the record's
+            // `current_physical` generation registers under the
+            // view's LOGICAL name (its staging physical name is a
+            // storage detail); any other `__mvstage_*` table is a
+            // crashed refresh build whose publish never landed —
+            // remove it wholesale and never register it.
+            if let Some(logical) = self.matview_logical_for_physical(&name) {
+                if logical != name {
+                    self.swap_table_handle(&logical, Arc::clone(&handle));
+                    continue;
+                }
+            } else if matview::is_matview_staging(&name) {
+                eprintln!("warning: removing orphaned materialized-view staging table {name:?}");
                 if let Some(root) = self.backend().root() {
                     let _ = handle.remove_disk_partitions(root);
                     let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
@@ -1110,6 +1152,9 @@ impl Engine {
         // reissue ids after promotion (review issue 3). `load` is max-set
         // and invalidates blocks reserved against the old root.
         self.sequences.load()?;
+        // Matview records of the incoming tree first (discovery
+        // maps physical staging tables by them).
+        self.load_matviews();
         self.discover_disk_tables()?;
         // The root was replaced wholesale: views reload from the
         // incoming tree's `.views/` (registry cleared first).
@@ -1303,6 +1348,52 @@ impl Engine {
         }
     }
 
+    /// Opportunistic AUTO_REFRESH: at statement entry, refresh any
+    /// matview whose interval elapsed since its last successful
+    /// refresh. No background thread (an `Arc<Engine>`-owning thread
+    /// would fight the engine lifecycle); the guard flag stops
+    /// recursion and concurrent statements from double-refreshing.
+    /// Best-effort: failures are logged, never fail the caller's
+    /// statement. Skipped inside explicit transaction blocks.
+    pub(crate) fn maybe_matview_auto_refresh(&self, sql: &str) {
+        if self.explicit_tx_is_active_current() {
+            return;
+        }
+        let upper = sql.to_ascii_uppercase();
+        if upper.contains("REFRESH") || upper.contains("MATERIALIZED") {
+            return;
+        }
+        let now = matview::now_ms();
+        let due: Vec<String> = self
+            .all_matview_defs()
+            .into_iter()
+            .filter(|d| {
+                d.auto_refresh_secs
+                    .map(|s| {
+                        s > 0 && now >= d.last_refresh_ms.saturating_add(s.saturating_mul(1000))
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|d| d.name)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        if self
+            .matview_auto_running
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        for name in &due {
+            if let Err(e) = self.execute(&format!("REFRESH MATERIALIZED VIEW \"{name}\"")) {
+                eprintln!("warning: AUTO_REFRESH of materialized view {name:?} failed: {e}");
+            }
+        }
+        self.matview_auto_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn execute_with_stats_inner(
         &self,
         sql: &str,
@@ -1315,7 +1406,10 @@ impl Engine {
                 "table \"t\" schema changed (stale handle); retry the statement".to_string(),
             ));
         }
-        if crate::ops::StatementKind::from_sql(sql).is_write() {
+        self.maybe_matview_auto_refresh(sql);
+        if crate::ops::StatementKind::from_sql(sql).is_write()
+            || sql.trim_start().to_ascii_uppercase().starts_with("REFRESH")
+        {
             self.check_writes_allowed()?;
         }
         if let Some(r) = self.try_tz_statement(sql)? {
