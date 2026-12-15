@@ -295,7 +295,14 @@ pub fn pivot_sql(
     let one_agg = templates.len() == 1;
     for (label, value_literal, _alias) in &values {
         for tpl in &templates {
-            let cond = format!("{} = {}", qi(&pcol), value_literal);
+            // `= NULL` is never true, so a NULL in the pivot IN list
+            // would generate a column that can never be populated.
+            // Grouping semantics require IS NULL for that value.
+            let cond = if value_literal == "NULL" {
+                format!("{} IS NULL", qi(&pcol))
+            } else {
+                format!("{} = {}", qi(&pcol), value_literal)
+            };
             let case = format!("CASE WHEN {cond} THEN {} END", tpl.arg_sql);
             let mut expr = tpl.sql.replacen("{}", &case, 1);
             if let Some(default) = default_on_null {
@@ -423,7 +430,14 @@ pub fn rewrite_duckdb(sql: &str) -> Result<Option<String>> {
                 b')' => depth -= 1,
                 _ => {}
             }
-            if depth == 0 && i + kw.len() <= bytes.len() {
+            // `i` walks bytes, so it can land inside a multibyte UTF-8
+            // character. Never slice a `&str` at a non-char boundary: the
+            // keyword scan is ASCII-only, so those positions cannot match.
+            if depth == 0
+                && i + kw.len() <= bytes.len()
+                && s.is_char_boundary(i)
+                && s.is_char_boundary(i + kw.len())
+            {
                 let seg = &s[i..i + kw.len()];
                 if seg.eq_ignore_ascii_case(kw) {
                     let before_ok =

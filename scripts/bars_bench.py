@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.expanduser("~/bench/pyclient"))
 import psycopg
 
 QUERIES = {
+    "Q0_plain_sum_avg": "SELECT SUM(price) AS s, AVG(price) AS a FROM trades",
     "Q1_count": "SELECT COUNT(*) AS n FROM trades",
     "Q2_group_sym": "SELECT sym, AVG(price) AS avg_price, SUM(size) AS total_size, COUNT(*) AS n FROM trades GROUP BY sym ORDER BY sym",
     "Q4_sample_1d": "SELECT ts, sym, FIRST(price) AS open, MAX(price) AS high, MIN(price) AS low, LAST(price) AS close, SUM(size) AS volume, COUNT(*) AS n FROM trades SAMPLE BY 1d ORDER BY ts, sym",

@@ -54,6 +54,23 @@ pub struct SessionRegistry {
     entries: Mutex<BTreeMap<i32, Arc<Entry>>>,
 }
 
+// The pgwire backend pid of the statement currently executing on this
+// thread. Engine calls run on `spawn_blocking` threads, so the wire
+// layer sets this just before handing work to the engine; embedded
+// engines (no wire session) leave it at 0 and `pg_backend_pid()` falls
+// back to the OS pid.
+thread_local! {
+    static CURRENT_PID: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+pub fn set_current_pid(pid: i32) {
+    CURRENT_PID.set(pid);
+}
+
+pub fn current_pid() -> i32 {
+    CURRENT_PID.get()
+}
+
 static REGISTRY: OnceLock<Arc<SessionRegistry>> = OnceLock::new();
 
 /// The shared registry (lazily created).
@@ -160,11 +177,19 @@ impl SessionRegistry {
 
     /// Mark `pid` idle (called when the statement finishes / at Sync).
     pub fn set_idle(&self, pid: i32) {
+        self.set_idle_state(pid, "idle");
+    }
+
+    /// Mark `pid` idle with the caller's choice of `idle` or
+    /// `idle in transaction`. pgwire knows whether an explicit
+    /// transaction is still open after the statement; the SQL layer does
+    /// not, so it passes the exact PostgreSQL state string here.
+    pub fn set_idle_state(&self, pid: i32, state: &str) {
         let Some(entry) = self.get(pid) else { return };
         let now = super::value::now_ns();
         entry.mutate(|info| {
-            if info.state != "idle" {
-                info.state = "idle".into();
+            if info.state != state {
+                info.state = state.to_owned();
                 info.state_change_ns = now;
             }
         });

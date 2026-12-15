@@ -15,6 +15,7 @@
 //! in `tests/expr_agg_differential.rs` compare its output against the
 //! unchanged generic path on the same data.
 
+use super::super::compensated::CompensatedSum;
 use super::super::expr::{AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
 use super::super::plan::AggregateDef;
 use super::super::value::{date_add_days, date_diff_days, SqlType, Value};
@@ -166,8 +167,17 @@ pub(crate) fn shape_ok(e: &Expr) -> bool {
             matches!(op, UnaryOp::Minus | UnaryOp::Plus) && numeric_ish(*ty) && shape_ok(expr)
         }
         Expr::Binary {
-            op, left, right, ..
+            op,
+            left,
+            right,
+            ty,
+            ..
         } => {
+            // The result type must be one `compile` can build, as
+            // for Unary above: INTERVAL results (e.g. TIMESTAMP -
+            // TIMESTAMP) have no typed-slice vector form, so the
+            // aggregate must stay on the generic eval_expr path
+            // instead of being admitted here and dropped as NULL.
             matches!(
                 op,
                 BinaryOp::Plus
@@ -175,7 +185,8 @@ pub(crate) fn shape_ok(e: &Expr) -> bool {
                     | BinaryOp::Multiply
                     | BinaryOp::Divide
                     | BinaryOp::Modulo
-            ) && shape_ok(left)
+            ) && numeric_ish(*ty)
+                && shape_ok(left)
                 && shape_ok(right)
         }
         _ => false,
@@ -733,10 +744,10 @@ fn sum_float_expr(
             None => Ok(None),
         }
     };
-    let store = |accs: &mut [Acc], slot: usize, v: f64, n: u64| -> Result<()> {
+    let store = |accs: &mut [Acc], slot: usize, v: CompensatedSum, n: u64| -> Result<()> {
         match acc_at(accs, slot)? {
             Acc::SumFloat(s, c) | Acc::AvgFloat(s, c) => {
-                *s += v;
+                s.merge(v);
                 *c += n;
                 Ok(())
             }
@@ -745,47 +756,55 @@ fn sum_float_expr(
     };
 
     if gids.is_none() && mask.is_all() {
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut s0, mut s1, mut s2, mut s3) = (
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+        );
         let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
         let mut i = 0usize;
         while i + 4 <= len {
             if let Some(v) = val(i)? {
-                s0 += v;
+                s0.push(v);
                 n0 += 1;
             }
             if let Some(v) = val(i + 1)? {
-                s1 += v;
+                s1.push(v);
                 n1 += 1;
             }
             if let Some(v) = val(i + 2)? {
-                s2 += v;
+                s2.push(v);
                 n2 += 1;
             }
             if let Some(v) = val(i + 3)? {
-                s3 += v;
+                s3.push(v);
                 n3 += 1;
             }
             i += 4;
         }
         while i < len {
             if let Some(v) = val(i)? {
-                s0 += v;
+                s0.push(v);
                 n0 += 1;
             }
             i += 1;
         }
-        return store(accs, di, (s0 + s1) + (s2 + s3), n0 + n1 + n2 + n3);
+        s0.merge(s1);
+        s0.merge(s2);
+        s0.merge(s3);
+        return store(accs, di, s0, n0 + n1 + n2 + n3);
     }
 
     if gids.is_none() && !mask.is_all() {
         // Filtered ungrouped: local accumulator, +0.0 for rejected rows,
         // exactly like the generic filtered slice/opt kernels.
-        let mut sum: f64 = 0.0;
+        let mut sum = CompensatedSum::default();
         let mut count: u64 = 0;
         for i in 0..len {
             let v = val(i)?;
             let valid = mask.test(i) && v.is_some();
-            sum += if valid { v.unwrap_or(0.0) } else { 0.0 };
+            sum.push(if valid { v.unwrap_or(0.0) } else { 0.0 });
             count += u64::from(valid);
         }
         return store(accs, di, sum, count);
@@ -799,7 +818,9 @@ fn sum_float_expr(
             continue;
         }
         if let Some(v) = v {
-            store(accs, gid_at(gids, i) * stride + di, v, 1)?;
+            let mut one = CompensatedSum::default();
+            one.push(v);
+            store(accs, gid_at(gids, i) * stride + di, one, 1)?;
         }
     }
     Ok(())
@@ -891,33 +912,38 @@ where
     POST: Fn(f64) -> Option<f64>,
 {
     if gids.is_none() && mask.is_all() {
-        // Four independent accumulators so the loop has no serial
+        // Four compensated accumulators so the loop has no serial
         // dependency; mirrors `kern_sum_float_mul_slice`.
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut s0, mut s1, mut s2, mut s3) = (
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+            CompensatedSum::default(),
+        );
         let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
         let mut i = 0usize;
         while i + 4 <= len {
             if let (Some(a), Some(b)) = (ga(i), gb(i)) {
                 if let Some(v) = post(fop(a, b)) {
-                    s0 += v;
+                    s0.push(v);
                     n0 += 1;
                 }
             }
             if let (Some(a), Some(b)) = (ga(i + 1), gb(i + 1)) {
                 if let Some(v) = post(fop(a, b)) {
-                    s1 += v;
+                    s1.push(v);
                     n1 += 1;
                 }
             }
             if let (Some(a), Some(b)) = (ga(i + 2), gb(i + 2)) {
                 if let Some(v) = post(fop(a, b)) {
-                    s2 += v;
+                    s2.push(v);
                     n2 += 1;
                 }
             }
             if let (Some(a), Some(b)) = (ga(i + 3), gb(i + 3)) {
                 if let Some(v) = post(fop(a, b)) {
-                    s3 += v;
+                    s3.push(v);
                     n3 += 1;
                 }
             }
@@ -926,15 +952,18 @@ where
         while i < len {
             if let (Some(a), Some(b)) = (ga(i), gb(i)) {
                 if let Some(v) = post(fop(a, b)) {
-                    s0 += v;
+                    s0.push(v);
                     n0 += 1;
                 }
             }
             i += 1;
         }
+        s0.merge(s1);
+        s0.merge(s2);
+        s0.merge(s3);
         match acc_at(accs, di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += (s0 + s1) + (s2 + s3);
+                s.merge(s0);
                 *n += n0 + n1 + n2 + n3;
             }
             _ => return Err(internal_err("float expression sum accumulator mismatch")),
@@ -953,7 +982,7 @@ where
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
             Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-                *s += v;
+                s.push(v);
                 *n += 1;
             }
             _ => return Err(internal_err("float expression sum accumulator mismatch")),
@@ -984,38 +1013,46 @@ fn sum_f64_long_mul_slice(
         let v = p * (q as f64);
         (!v.is_nan()).then_some(v)
     }
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut s0, mut s1, mut s2, mut s3) = (
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+        CompensatedSum::default(),
+    );
     let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
     let lim = len.min(xs.len()).min(ys.len());
     let (xc, xr) = xs[..lim].as_chunks::<4>();
     let (yc, _) = ys[..lim].as_chunks::<4>();
     for (x, y) in xc.iter().zip(yc.iter()) {
         if let Some(v) = prod(x[0], y[0]) {
-            s0 += v;
+            s0.push(v);
             n0 += 1;
         }
         if let Some(v) = prod(x[1], y[1]) {
-            s1 += v;
+            s1.push(v);
             n1 += 1;
         }
         if let Some(v) = prod(x[2], y[2]) {
-            s2 += v;
+            s2.push(v);
             n2 += 1;
         }
         if let Some(v) = prod(x[3], y[3]) {
-            s3 += v;
+            s3.push(v);
             n3 += 1;
         }
     }
     for (&p, &q) in xr.iter().zip(ys[lim - xr.len()..lim].iter()) {
         if let Some(v) = prod(p, q) {
-            s0 += v;
+            s0.push(v);
             n0 += 1;
         }
     }
+    s0.merge(s1);
+    s0.merge(s2);
+    s0.merge(s3);
     match acc_at(accs, di)? {
         Acc::SumFloat(s, n) | Acc::AvgFloat(s, n) => {
-            *s += (s0 + s1) + (s2 + s3);
+            s.merge(s0);
             *n += n0 + n1 + n2 + n3;
         }
         _ => return Err(internal_err("float expression sum accumulator mismatch")),
