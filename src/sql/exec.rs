@@ -27737,7 +27737,6 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             })
             .collect::<Option<Vec<Option<i64>>>>()
             .map(ResultColumn::Date),
-<<<<<<< HEAD
         SqlType::Time => rows
             .iter()
             .map(|row| match row.get(pos) {
@@ -27765,15 +27764,12 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             })
             .collect::<Option<Vec<Option<crate::sql::tz::PgInterval>>>>()
             .map(ResultColumn::Interval),
-        SqlType::Symbol | SqlType::Text | SqlType::Null => rows
-=======
         SqlType::Symbol
         | SqlType::Text
         | SqlType::Null
         | SqlType::Json
         | SqlType::Jsonb
         | SqlType::Array(_) => rows
->>>>>>> main
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
@@ -30244,26 +30240,6 @@ fn sample_by_materialized_rows(
     stats: &mut ExecStats,
 ) -> Result<(Vec<Vec<Value>>, Vec<Expr>, SelectPlan)> {
     let dict_ref: &SymSnapshot = dict.as_ref();
-<<<<<<< HEAD
-    let sample = plan
-        .sample_by
-        .clone()
-        .ok_or_else(|| internal_err("SAMPLE BY plan missing"))?;
-    // Parted (clustered) path first: per-slice parallel bucketing.
-    // Zone-aligned buckets are generic-path only (local calendar days
-    // are not fixed-width epoch buckets).
-    if sample.zone.is_none() {
-        if let Some(result) = try_sample_by_parted(engine, plan, dict, now_ns, stats) {
-            return result;
-        }
-        // Streaming path for the covered shape (single base table,
-        // calendar alignment, sorted partitions, <=1 symbol key).
-        if let Some(result) = try_sample_by_streaming(engine, plan, dict, now_ns, stats) {
-            return result;
-        }
-    }
-=======
->>>>>>> main
     let mut rel = materialize_base_relation(engine, plan, dict, now_ns, stats)?;
 
     // Per-row timestamp / key values from the materialised base.
@@ -30391,15 +30367,19 @@ fn execute_sample_by(
         .clone()
         .ok_or_else(|| internal_err("SAMPLE BY plan missing"))?;
     // Parted (clustered) path first: per-slice parallel bucketing.
-    if let Some(result) = try_sample_by_parted(engine, plan, dict, now_ns, stats) {
-        #[cfg(feature = "fault-inject")]
-        note_bars_fastpath_hit();
-        return result;
-    }
-    // Streaming path for the covered shape (single base table,
-    // calendar alignment, sorted partitions, <=1 symbol key).
-    if let Some(result) = try_sample_by_streaming(engine, plan, dict, now_ns, stats) {
-        return result;
+    // Zone-aligned buckets are generic-path only (local calendar days
+    // are not fixed-width epoch buckets).
+    if sample.zone.is_none() {
+        if let Some(result) = try_sample_by_parted(engine, plan, dict, now_ns, stats) {
+            #[cfg(feature = "fault-inject")]
+            note_bars_fastpath_hit();
+            return result;
+        }
+        // Streaming path for the covered shape (single base table,
+        // calendar alignment, sorted partitions, <=1 symbol key).
+        if let Some(result) = try_sample_by_streaming(engine, plan, dict, now_ns, stats) {
+            return result;
+        }
     }
     let (rows, group_by, out_plan) =
         sample_by_materialized_rows(engine, plan, &sample, dict, now_ns, stats)?;
@@ -31481,20 +31461,15 @@ impl RelCol {
             }
             SqlType::Real | SqlType::Float => RelCol::Float(Vec::new()),
             SqlType::Symbol => RelCol::Symbol(Vec::new()),
-<<<<<<< HEAD
             SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
                 RelCol::Timestamp(Vec::new())
             }
             // Materialised INTERVAL results travel as PG text (the
             // scalar evaluator parses it back where compared).
             SqlType::Interval => RelCol::Text(Vec::new()),
-            SqlType::Text => RelCol::Text(Vec::new()),
-=======
-            SqlType::Timestamp | SqlType::Date => RelCol::Timestamp(Vec::new()),
             SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
                 RelCol::Text(Vec::new())
             }
->>>>>>> main
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
             SqlType::Uuid => RelCol::Uuid(Vec::new()),
         }
@@ -31600,18 +31575,13 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 }
                 (RelCol::Symbol(v), _) => v.push(SYMBOL_NULL),
                 (RelCol::Timestamp(v), Value::Timestamp(ns)) => v.push(ns),
-<<<<<<< HEAD
+                // DATEs are stored as start-of-day nanoseconds, exactly
+                // like TIMESTAMPs (and TIME / TIMESTAMPTZ): without these
+                // arms a DATE projected by a derived table / DISTINCT ON
+                // rewrite silently became NULL.
                 (RelCol::Timestamp(v), Value::Date(ns))
                 | (RelCol::Timestamp(v), Value::Time(ns))
                 | (RelCol::Timestamp(v), Value::TimestampTz(ns)) => v.push(ns),
-=======
-                // DATEs are stored as start-of-day nanoseconds, exactly
-                // like TIMESTAMPs. Without this arm a DATE projected by a
-                // derived table / DISTINCT ON rewrite fell into the `_`
-                // branch and silently became NULL (report-style queries
-                // lost their dates). Keep it next to the Timestamp arm.
-                (RelCol::Timestamp(v), Value::Date(ns)) => v.push(ns),
->>>>>>> main
                 (RelCol::Timestamp(v), Value::Long(x)) => v.push(x),
                 (RelCol::Timestamp(v), _) => v.push(i64::MIN),
                 (RelCol::Text(v), Value::Text(s)) => v.push(Some(s)),
@@ -33764,18 +33734,13 @@ impl GatheredCol {
             SqlType::Bool => GatheredCol::BoolOpt(vec![None; n]),
             SqlType::Real | SqlType::Float => GatheredCol::Float(vec![f64::NAN; n]),
             SqlType::Symbol => GatheredCol::Symbol(vec![SYMBOL_NULL; n]),
-<<<<<<< HEAD
             SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
                 GatheredCol::Timestamp(vec![i64::MIN; n])
             }
             SqlType::Interval => GatheredCol::Text(vec![None; n]),
-            SqlType::Text => GatheredCol::Text(vec![None; n]),
-=======
-            SqlType::Timestamp | SqlType::Date => GatheredCol::Timestamp(vec![i64::MIN; n]),
             SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
                 GatheredCol::Text(vec![None; n])
             }
->>>>>>> main
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
             SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).
