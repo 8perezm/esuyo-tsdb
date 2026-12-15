@@ -1,0 +1,1160 @@
+//! Additional scalar functions (maths, strings, time) kept in their own
+//! module so the shared `expr.rs` / `plan.rs` dispatchers only need small
+//! match arms.  Every function here is strict (NULL in => NULL out) except
+//! `iif`, which follows CASE semantics.
+//!
+//! PostgreSQL names and result values are followed where PostgreSQL has
+//! the function; where only kdb+ has it (`xbar`, `bar`, `signum`) the kdb+
+//! meaning is exposed under a SQL-style name.  Unsupported format codes
+//! and interval units are refused with a clear error instead of being
+//! rendered silently wrong.
+
+use std::cell::Cell;
+
+use crate::decimal::Decimal;
+use crate::error::{Error, Result};
+
+use super::catalog::SymSnapshot;
+use super::expr::{scalar_text_cow, scalar_to_timestamp, ScalarRef};
+use super::value::{civil_from_days, days_from_civil, start_of_day_ns, SqlType, Value};
+
+const NS_PER_SECOND: i64 = 1_000_000_000;
+const NS_PER_DAY: i64 = 86_400 * NS_PER_SECOND;
+/// Upper bound on generated regexp text. The engine's query memory limit
+/// is enforced on result sets; keep a single scalar well below it so a
+/// pathological replacement pattern cannot blow the budget on its own.
+const REGEX_OUTPUT_LIMIT: usize = 64 * 1024;
+
+thread_local! {
+    /// Non-cryptographic PRNG for `random()` (PG's `random()` is not
+    /// cryptographic either).  Seeded from the monotonic clock once per
+    /// thread; a zero state is replaced with a fixed non-zero value.
+    static RANDOM_STATE: Cell<u64> = Cell::new(seed_random());
+}
+
+fn seed_random() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let ptr = &RANDOM_STATE as *const _ as usize as u64;
+    let seed = now ^ ptr.rotate_left(17) ^ std::process::id() as u64;
+    if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    }
+}
+
+/// xorshift64*: returns a float in `[0, 1)`.
+fn next_random() -> f64 {
+    RANDOM_STATE.with(|cell| {
+        let mut x = cell.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        cell.set(x);
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+    })
+}
+
+fn float_value(f: f64) -> Value {
+    if f.is_nan() {
+        Value::Null
+    } else {
+        Value::Float(f)
+    }
+}
+
+fn kind(s: ScalarRef<'_>) -> &'static str {
+    match s {
+        ScalarRef::Null => "null",
+        ScalarRef::Bool(_) => "boolean",
+        ScalarRef::Long(_) => "long",
+        ScalarRef::Float(_) => "double",
+        ScalarRef::Timestamp(_) => "timestamp",
+        ScalarRef::Symbol(_) => "symbol",
+        ScalarRef::Text(_) => "text",
+        ScalarRef::Numeric8(..) | ScalarRef::Numeric16(..) | ScalarRef::Decimal(_) => "numeric",
+        ScalarRef::Uuid(_) => "uuid",
+    }
+}
+
+fn arg<'a>(args: &'a [ScalarRef<'a>], i: usize) -> ScalarRef<'a> {
+    args.get(i).copied().unwrap_or(ScalarRef::Null)
+}
+
+fn num(s: ScalarRef<'_>) -> Result<f64> {
+    match s {
+        ScalarRef::Long(v) => Ok(v as f64),
+        ScalarRef::Float(f) => Ok(f),
+        ScalarRef::Numeric8(c, scale) => Ok(Decimal::from_coeff8(c, scale).to_f64()),
+        ScalarRef::Numeric16(c, scale) => Ok(Decimal::from_coeff16(c, scale).to_f64()),
+        ScalarRef::Decimal(d) => Ok(d.to_f64()),
+        other => Err(Error::TypeError(format!(
+            "expected a numeric argument, got {}",
+            kind(other)
+        ))),
+    }
+}
+
+fn decimal_arg(s: ScalarRef<'_>) -> Result<Decimal> {
+    match s {
+        ScalarRef::Long(v) => Ok(Decimal::from_i64(v)),
+        ScalarRef::Float(f) => Ok(Decimal::from_f64(f)),
+        ScalarRef::Numeric8(c, scale) => Ok(Decimal::from_coeff8(c, scale)),
+        ScalarRef::Numeric16(c, scale) => Ok(Decimal::from_coeff16(c, scale)),
+        ScalarRef::Decimal(d) => Ok(d.clone()),
+        other => Err(Error::TypeError(format!(
+            "expected a numeric argument, got {}",
+            kind(other)
+        ))),
+    }
+}
+
+fn int_arg(s: ScalarRef<'_>, what: &str) -> Result<i64> {
+    match s {
+        ScalarRef::Long(v) => Ok(v),
+        ScalarRef::Float(f) if f.is_finite() && f.fract() == 0.0 => Ok(f as i64),
+        other => Err(Error::TypeError(format!(
+            "{what} must be an integer, got {}",
+            kind(other)
+        ))),
+    }
+}
+
+fn text_arg<'a>(s: ScalarRef<'a>, dict: &'a SymSnapshot) -> Result<String> {
+    scalar_text_cow(s, dict)
+        .map(|c| c.into_owned())
+        .ok_or_else(|| Error::TypeError(format!("expected a text argument, got {}", kind(s))))
+}
+
+fn ts_arg(s: ScalarRef<'_>) -> Result<i64> {
+    scalar_to_timestamp(s)?.ok_or_else(|| Error::TypeError("expected a timestamp argument".into()))
+}
+
+/// Number of whole 10^n seconds in an interval unit.
+fn interval_unit_ns(unit: &str) -> Option<i128> {
+    const SECOND: i128 = NS_PER_SECOND as i128;
+    match unit.trim_end_matches('s') {
+        "nanosecond" => Some(1),
+        "microsecond" => Some(1_000),
+        "millisecond" => Some(1_000_000),
+        "second" => Some(SECOND),
+        "minute" => Some(60 * SECOND),
+        "hour" => Some(3_600 * SECOND),
+        "day" => Some(86_400 * SECOND),
+        "week" => Some(7 * 86_400 * SECOND),
+        _ => None,
+    }
+}
+
+/// Parse a text interval such as `'5 minutes'`, `'1 day'`, `'250ms'` is
+/// *not* accepted (no silent guesses).  Unknown units are refused.
+fn parse_interval(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<i128> {
+    let raw = text_arg(s, dict)?;
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let mut parts = trimmed.split_whitespace();
+    let count_text = parts.next().ok_or_else(|| {
+        Error::Unsupported("interval must look like '5 minutes' (got an empty string)".into())
+    })?;
+    let unit = parts.next().ok_or_else(|| {
+        Error::Unsupported(format!("interval {raw:?} needs a unit (e.g. '5 minutes')"))
+    })?;
+    if parts.next().is_some() {
+        return Err(Error::Unsupported(format!(
+            "interval {raw:?} must be a single count + unit"
+        )));
+    }
+    let count: f64 = count_text.parse().map_err(|_| {
+        Error::Unsupported(format!("interval count {count_text:?} is not a number"))
+    })?;
+    let mult = interval_unit_ns(unit).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "interval unit {unit:?} (supported: nanosecond, microsecond, millisecond, \
+             second, minute, hour, day, week)"
+        ))
+    })?;
+    let ns = count * mult as f64;
+    if !ns.is_finite() || ns.fract() != 0.0 || ns < 1.0 || ns > i64::MAX as f64 {
+        return Err(Error::Unsupported(format!(
+            "interval {raw:?} is out of range or not a whole number of nanoseconds"
+        )));
+    }
+    Ok(ns as i128)
+}
+
+fn checked_timestamp(ns: i128, context: &str) -> Result<Value> {
+    if ns <= i64::MIN as i128 || ns >= i64::MAX as i128 {
+        return Err(Error::Overflow(format!(
+            "{context} is out of timestamp range"
+        )));
+    }
+    Ok(Value::Timestamp(ns as i64))
+}
+
+/// The integer-valued calendar/time fields shared by `extract`,
+/// `date_part` and the short `year(...)`-style functions.  The field
+/// table itself lives in `value.rs` so the vectorised `EXTRACT` path and
+/// the scalar function path cannot disagree.
+pub(crate) fn extract_int_field(field: &str, ns: i64) -> Result<i64> {
+    super::value::extract_part_ns(field, ns)
+}
+
+/// Fractional fields return a `float8`, matching PostgreSQL, rather than
+/// silently truncating the sub-second part.
+pub(crate) fn extract_float_field(field: &str, ns: i64) -> Option<f64> {
+    // No lowercased allocation: this runs per row on the scalar function
+    // path and once per column on the vector path.
+    let f = field.trim();
+    if f.eq_ignore_ascii_case("epoch") {
+        Some(ns as f64 / NS_PER_SECOND as f64)
+    } else if f.eq_ignore_ascii_case("millisecond") || f.eq_ignore_ascii_case("milliseconds") {
+        Some(ns.rem_euclid(60 * NS_PER_SECOND) as f64 / 1_000_000.0)
+    } else if f.eq_ignore_ascii_case("microsecond") || f.eq_ignore_ascii_case("microseconds") {
+        Some(ns.rem_euclid(60 * NS_PER_SECOND) as f64 / 1_000.0)
+    } else {
+        None
+    }
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    days_from_civil(year + (month == 12) as i64, (month % 12) + 1, 1)
+        - days_from_civil(year, month, 1)
+}
+
+fn make_timestamp_value(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: f64,
+) -> Result<Value> {
+    if !(1..=12).contains(&month) {
+        return Err(Error::TypeError(format!(
+            "month {month} out of range 1..12"
+        )));
+    }
+    if day < 1 || day > days_in_month(year, month) {
+        return Err(Error::TypeError(format!(
+            "day {day} out of range for month {month}"
+        )));
+    }
+    if !(0..=23).contains(&hour) {
+        return Err(Error::TypeError(format!("hour {hour} out of range 0..23")));
+    }
+    if !(0..=59).contains(&minute) {
+        return Err(Error::TypeError(format!(
+            "minute {minute} out of range 0..59"
+        )));
+    }
+    if !second.is_finite() || second < 0.0 || second >= 60.0 {
+        return Err(Error::TypeError(format!(
+            "second {second} out of range [0,60)"
+        )));
+    }
+    let days = days_from_civil(year, month, day);
+    // Combine the whole time-of-day and the fractional second before
+    // rounding so 59.9999999996 carries into the next day instead of
+    // leaving the timestamp and its extracted fields inconsistent.
+    let secs_of_day = (hour * 3600 + minute * 60) as f64 + second;
+    let ns_of_day = (secs_of_day * NS_PER_SECOND as f64).round() as i128;
+    let ns = days as i128 * NS_PER_DAY as i128 + ns_of_day;
+    checked_timestamp(ns, "timestamp")
+}
+
+/// A tiny `to_char` / `to_date` / `to_timestamp` format interpreter.
+/// Only documented tokens are accepted; anything else is refused.
+fn format_token_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
+    const TOKENS: [&str; 12] = [
+        "YYYY",
+        "HH24",
+        "HH12",
+        "MILLISECONDS",
+        "US",
+        "MS",
+        "MM",
+        "DD",
+        "HH",
+        "MI",
+        "SS",
+        "YY",
+    ];
+    for tok in TOKENS {
+        let t = tok.as_bytes();
+        if bytes.len() >= i + t.len() && &bytes[i..i + t.len()] == t {
+            return Some((tok, t.len()));
+        }
+    }
+    None
+}
+
+fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
+    let (year, month, day, hour, minute, second, sub) = split_ns(ns);
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(fmt.len() + 8);
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            // Quoted literal: copy until the closing quote.
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(Error::Unsupported(
+                    "to_char: unterminated quoted literal".into(),
+                ));
+            }
+            out.push_str(&fmt[start..i]);
+            i += 1;
+            continue;
+        }
+        if let Some((tok, len)) = format_token_at(bytes, i) {
+            match tok {
+                "YYYY" => out.push_str(&format!("{year:04}")),
+                "YY" => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                "MM" => out.push_str(&format!("{month:02}")),
+                "DD" => out.push_str(&format!("{day:02}")),
+                "HH24" => out.push_str(&format!("{hour:02}")),
+                "HH12" | "HH" => {
+                    let h = if hour % 12 == 0 { 12 } else { hour % 12 };
+                    out.push_str(&format!("{h:02}"));
+                }
+                "MI" => out.push_str(&format!("{minute:02}")),
+                "SS" => out.push_str(&format!("{second:02}")),
+                "MS" => out.push_str(&format!("{:03}", sub / 1_000_000)),
+                "US" => out.push_str(&format!("{:06}", sub / 1_000)),
+                "MILLISECONDS" => out.push_str(&format!("{:03}", sub / 1_000_000)),
+                _ => unreachable!(),
+            }
+            i += len;
+            continue;
+        }
+        if bytes[i].is_ascii_uppercase() {
+            return Err(Error::Unsupported(format!(
+                "to_char format code {:?} is not supported",
+                bytes[i] as char
+            )));
+        }
+        let ch = fmt[i..].chars().next().expect("non-empty slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(Value::Text(out))
+}
+
+fn parse_digits(input: &str, pos: &mut usize, count: usize) -> Result<i64> {
+    let bytes = input.as_bytes();
+    if *pos + count > bytes.len() {
+        return Err(Error::TypeError(
+            "to_date/to_timestamp: input too short".into(),
+        ));
+    }
+    let s = &input[*pos..*pos + count];
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::TypeError(format!(
+            "to_date/to_timestamp: {s:?} is not numeric"
+        )));
+    }
+    *pos += count;
+    s.parse::<i64>()
+        .map_err(|e| Error::TypeError(format!("to_date/to_timestamp: {e}")))
+}
+
+fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Value> {
+    let mut year = 1970i64;
+    let mut month = 1i64;
+    let mut day = 1i64;
+    let mut hour = 0i64;
+    let mut minute = 0i64;
+    let mut second = 0.0f64;
+    let mut fpos = 0usize;
+    let mut ipos = 0usize;
+    let fbytes = fmt.as_bytes();
+    while fpos < fbytes.len() {
+        if fbytes[fpos] == b'"' {
+            fpos += 1;
+            let start = fpos;
+            while fpos < fbytes.len() && fbytes[fpos] != b'"' {
+                fpos += 1;
+            }
+            if fpos >= fbytes.len() {
+                return Err(Error::Unsupported(
+                    "to_date/to_timestamp: unterminated literal".into(),
+                ));
+            }
+            let lit = &fmt[start..fpos];
+            if !text[ipos..].starts_with(lit) {
+                return Err(Error::TypeError(format!(
+                    "to_date/to_timestamp: expected literal {lit:?} at position {ipos}"
+                )));
+            }
+            ipos += lit.len();
+            fpos += 1;
+            continue;
+        }
+        if let Some((tok, len)) = format_token_at(fbytes, fpos) {
+            match tok {
+                "YYYY" => year = parse_digits(text, &mut ipos, 4)?,
+                "YY" => {
+                    let y = parse_digits(text, &mut ipos, 2)?;
+                    year = if y >= 70 { 1900 + y } else { 2000 + y };
+                }
+                "MM" => month = parse_digits(text, &mut ipos, 2)?,
+                "DD" => day = parse_digits(text, &mut ipos, 2)?,
+                "HH24" | "HH12" | "HH" => hour = parse_digits(text, &mut ipos, 2)?,
+                "MI" => minute = parse_digits(text, &mut ipos, 2)?,
+                "SS" => second = parse_digits(text, &mut ipos, 2)? as f64,
+                "MS" => second += parse_digits(text, &mut ipos, 3)? as f64 / 1_000.0,
+                "US" => second += parse_digits(text, &mut ipos, 6)? as f64 / 1_000_000.0,
+                "MILLISECONDS" => second += parse_digits(text, &mut ipos, 3)? as f64 / 1_000.0,
+                _ => unreachable!(),
+            }
+            fpos += len;
+            continue;
+        }
+        if fbytes[fpos].is_ascii_uppercase() {
+            return Err(Error::Unsupported(format!(
+                "to_date/to_timestamp format code {:?} is not supported",
+                fbytes[fpos] as char
+            )));
+        }
+        let ch = fmt[fpos..].chars().next().expect("non-empty slice");
+        if !text[ipos..].starts_with(ch) {
+            return Err(Error::TypeError(format!(
+                "to_date/to_timestamp: expected {ch:?} at position {ipos}"
+            )));
+        }
+        ipos += ch.len_utf8();
+        fpos += ch.len_utf8();
+    }
+    if ipos != text.len() {
+        return Err(Error::TypeError(format!(
+            "to_date/to_timestamp: trailing input {:?}",
+            &text[ipos..]
+        )));
+    }
+    if want_midnight {
+        hour = 0;
+        minute = 0;
+        second = 0.0;
+    }
+    make_timestamp_value(year, month, day, hour, minute, second)
+}
+
+fn split_ns(ns: i64) -> (i64, u32, u32, i64, i64, i64, i64) {
+    let days = ns.div_euclid(NS_PER_DAY);
+    let rem = ns.rem_euclid(NS_PER_DAY);
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / (3600 * NS_PER_SECOND);
+    let minute = (rem % (3600 * NS_PER_SECOND)) / (60 * NS_PER_SECOND);
+    let second = (rem % (60 * NS_PER_SECOND)) / NS_PER_SECOND;
+    let sub = rem.rem_euclid(NS_PER_SECOND);
+    (year, month, day, hour, minute, second, sub)
+}
+
+/// Replace `\\1`..`\\9` in a replacement string with capture groups.
+fn expand_replacement(repl: &str, caps: &regex::Captures<'_>) -> Result<String> {
+    let mut out = String::with_capacity(repl.len());
+    let mut chars = repl.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some(d @ '1'..='9') => {
+                let idx = d as usize - '0' as usize;
+                out.push_str(caps.get(idx).map(|m| m.as_str()).unwrap_or(""));
+            }
+            Some('0') => out.push_str(&caps[0]),
+            Some(other) => {
+                return Err(Error::Unsupported(format!(
+                    "regexp_replace replacement \\{other} is not supported (use \\1..\\9)"
+                )));
+            }
+            None => {
+                return Err(Error::Unsupported(
+                    "regexp_replace ends with a backslash".into(),
+                ))
+            }
+        }
+        if out.len() > REGEX_OUTPUT_LIMIT {
+            return Err(Error::Unsupported(
+                "regexp_replace output exceeds the 64 KiB guard".into(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn regexp_replace(text: &str, pattern: &str, repl: &str, flags: &str) -> Result<Value> {
+    let mut global = false;
+    let mut insensitive = false;
+    for f in flags.chars() {
+        match f {
+            'g' => global = true,
+            'i' => insensitive = true,
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "regexp_replace flag {other:?} is not supported (supported: g, i)"
+                )));
+            }
+        }
+    }
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(insensitive)
+        .build()
+        .map_err(|e| Error::Unsupported(format!("invalid regular expression: {e}")))?;
+    let mut out = String::with_capacity(text.len().min(REGEX_OUTPUT_LIMIT));
+    let mut last = 0usize;
+    for caps in re.captures_iter(text) {
+        let m = caps.get(0).expect("capture 0");
+        out.push_str(&text[last..m.start()]);
+        out.push_str(&expand_replacement(repl, &caps)?);
+        last = m.end();
+        if out.len() > REGEX_OUTPUT_LIMIT {
+            return Err(Error::Unsupported(
+                "regexp_replace output exceeds the 64 KiB guard".into(),
+            ));
+        }
+        if !global {
+            break;
+        }
+    }
+    out.push_str(&text[last..]);
+    if out.len() > REGEX_OUTPUT_LIMIT {
+        return Err(Error::Unsupported(
+            "regexp_replace output exceeds the 64 KiB guard".into(),
+        ));
+    }
+    Ok(Value::Text(out))
+}
+
+fn regexp_match(text: &str, pattern: &str, flags: &str) -> Result<Value> {
+    for f in flags.chars() {
+        if f != 'i' {
+            return Err(Error::Unsupported(format!(
+                "regexp_match flag {f:?} is not supported (supported: i)"
+            )));
+        }
+    }
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(flags.contains('i'))
+        .build()
+        .map_err(|e| Error::Unsupported(format!("invalid regular expression: {e}")))?;
+    match re.captures(text) {
+        None => Ok(Value::Null),
+        Some(caps) => {
+            let mut out = String::from("{");
+            // PostgreSQL returns only the parenthesised groups when the
+            // pattern has any; the whole match is returned only when
+            // there are none.
+            let first = if caps.len() > 1 { 1 } else { 0 };
+            for i in first..caps.len() {
+                if i > first {
+                    out.push(',');
+                }
+                let s = caps.get(i).map(|m| m.as_str()).unwrap_or("");
+                out.push('"');
+                for c in s.chars() {
+                    if c == '"' || c == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                out.push('"');
+                if out.len() > REGEX_OUTPUT_LIMIT {
+                    return Err(Error::Unsupported(
+                        "regexp_match output exceeds the 64 KiB guard".into(),
+                    ));
+                }
+            }
+            out.push('}');
+            Ok(Value::Text(out))
+        }
+    }
+}
+
+fn datediff(unit: &str, start: i64, end: i64) -> Result<Value> {
+    let u = unit.trim().to_ascii_lowercase();
+    let months = |ns: i64| {
+        let (y, m, d, _, _, _, _) = split_ns(ns);
+        (y, i64::from(m), i64::from(d))
+    };
+    let (diff, ok): (i128, bool) = match u.as_str() {
+        "year" | "years" => {
+            let (sy, sm, sd) = months(start);
+            let (ey, em, ed) = months(end);
+            let mut m = (ey - sy) * 12 + (em - sm);
+            if ed < sd {
+                m -= 1;
+            }
+            (i128::from(m / 12), true)
+        }
+        "month" | "months" => {
+            let (sy, sm, sd) = months(start);
+            let (ey, em, ed) = months(end);
+            let mut m = (ey - sy) * 12 + (em - sm);
+            if ed < sd {
+                m -= 1;
+            }
+            (i128::from(m), true)
+        }
+        "day" | "days" => ((end as i128 - start as i128) / NS_PER_DAY as i128, true),
+        "week" | "weeks" => (
+            (end as i128 - start as i128) / (7 * NS_PER_DAY as i128),
+            true,
+        ),
+        "hour" | "hours" => (
+            (end as i128 - start as i128) / (3600 * NS_PER_SECOND as i128),
+            true,
+        ),
+        "minute" | "minutes" => (
+            (end as i128 - start as i128) / (60 * NS_PER_SECOND as i128),
+            true,
+        ),
+        "second" | "seconds" => ((end as i128 - start as i128) / NS_PER_SECOND as i128, true),
+        "millisecond" | "milliseconds" => ((end as i128 - start as i128) / 1_000_000, true),
+        "microsecond" | "microseconds" => ((end as i128 - start as i128) / 1_000, true),
+        _ => (0, false),
+    };
+    if !ok {
+        return Err(Error::Unsupported(format!(
+            "datediff unit {u:?} (supported: year, month, day, week, hour, minute, second, \
+             millisecond, microsecond)"
+        )));
+    }
+    Ok(Value::Long(i64::try_from(diff).map_err(|_| {
+        Error::Overflow("datediff result is out of bigint range".into())
+    })?))
+}
+
+/// Apply an extra scalar function. `Ok(None)` means the name is unknown
+/// to this module (the caller then reports the usual unsupported error).
+pub(crate) fn apply_extra(
+    name: &str,
+    args: &[ScalarRef<'_>],
+    ty: SqlType,
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Result<Option<Value>> {
+    let value = match name {
+        "cbrt" => {
+            if arg(args, 0).is_null() {
+                Value::Null
+            } else {
+                float_value(num(arg(args, 0))?.cbrt())
+            }
+        }
+        "pi" => float_value(std::f64::consts::PI),
+        "random" => float_value(next_random()),
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => {
+            if arg(args, 0).is_null() {
+                Value::Null
+            } else {
+                let x = num(arg(args, 0))?;
+                let r = match name {
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    "tan" => x.tan(),
+                    "asin" => {
+                        if !(-1.0..=1.0).contains(&x) {
+                            return Err(Error::TypeError("asin input is out of range".into()));
+                        }
+                        x.asin()
+                    }
+                    "acos" => {
+                        if !(-1.0..=1.0).contains(&x) {
+                            return Err(Error::TypeError("acos input is out of range".into()));
+                        }
+                        x.acos()
+                    }
+                    _ => x.atan(),
+                };
+                float_value(r)
+            }
+        }
+        "atan2" => {
+            if arg(args, 0).is_null() || arg(args, 1).is_null() {
+                Value::Null
+            } else {
+                float_value(num(arg(args, 0))?.atan2(num(arg(args, 1))?))
+            }
+        }
+        "log" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else if args.len() == 1 {
+                let x = num(arg(args, 0))?;
+                if x == 0.0 {
+                    return Err(Error::TypeError("cannot take logarithm of zero".into()));
+                }
+                if x < 0.0 {
+                    return Err(Error::TypeError(
+                        "cannot take logarithm of a negative number".into(),
+                    ));
+                }
+                float_value(x.log10())
+            } else {
+                let base = num(arg(args, 0))?;
+                let x = num(arg(args, 1))?;
+                if !base.is_finite() || !x.is_finite() || base <= 0.0 || base == 1.0 || x <= 0.0 {
+                    return Err(Error::TypeError(
+                        "log(b, x) requires b > 0, b <> 1 and x > 0".into(),
+                    ));
+                }
+                float_value(x.log(base))
+            }
+        }
+        "mod" | "div" => {
+            if arg(args, 0).is_null() || arg(args, 1).is_null() {
+                Value::Null
+            } else if ty == SqlType::Long {
+                let a = int_arg(arg(args, 0), name)?;
+                let b = int_arg(arg(args, 1), name)?;
+                if b == 0 {
+                    return Err(Error::TypeError(format!("division by zero in {name}")));
+                }
+                if name == "mod" {
+                    Value::Long(a.checked_rem(b).ok_or_else(|| {
+                        Error::Overflow(format!("{name} result is out of bigint range"))
+                    })?)
+                } else {
+                    Value::Long(a.checked_div(b).ok_or_else(|| {
+                        Error::Overflow(format!("{name} result is out of bigint range"))
+                    })?)
+                }
+            } else if matches!(ty, SqlType::Numeric(_)) {
+                let a = match arg(args, 0) {
+                    ScalarRef::Decimal(d) => d.clone(),
+                    other => decimal_arg(other)?,
+                };
+                let b = match arg(args, 1) {
+                    ScalarRef::Decimal(d) => d.clone(),
+                    other => decimal_arg(other)?,
+                };
+                if b.is_zero() {
+                    return Err(Error::TypeError(format!("division by zero in {name}")));
+                }
+                let r = if name == "mod" {
+                    a.rem(&b)?
+                } else {
+                    a.div(&b)?.trunc(0)
+                };
+                Value::Numeric(r)
+            } else {
+                let a = num(arg(args, 0))?;
+                let b = num(arg(args, 1))?;
+                if b == 0.0 {
+                    return Err(Error::TypeError(format!("division by zero in {name}")));
+                }
+                float_value(if name == "mod" {
+                    a % b
+                } else {
+                    (a / b).trunc()
+                })
+            }
+        }
+        "width_bucket" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let x = num(arg(args, 0))?;
+                let low = num(arg(args, 1))?;
+                let high = num(arg(args, 2))?;
+                let count = int_arg(arg(args, 3), "width_bucket count")?;
+                if count <= 0 {
+                    return Err(Error::TypeError(
+                        "width_bucket number of buckets must be greater than zero".into(),
+                    ));
+                }
+                if high <= low {
+                    return Err(Error::TypeError(
+                        "width_bucket upper boundary must be greater than lower boundary".into(),
+                    ));
+                }
+                let bucket = if x < low {
+                    0
+                } else if x >= high {
+                    count + 1
+                } else {
+                    (((x - low) / (high - low)) * count as f64).floor() as i64 + 1
+                };
+                Value::Long(bucket)
+            }
+        }
+        "xbar" | "bar" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else if ty == SqlType::Timestamp {
+                let stride = parse_interval(arg(args, 0), dict)?;
+                let ts = ts_arg(arg(args, 1))? as i128;
+                checked_timestamp(ts.div_euclid(stride) * stride, name)?
+            } else if ty == SqlType::Long {
+                let width = int_arg(arg(args, 0), name)?;
+                let x = int_arg(arg(args, 1), name)?;
+                if width <= 0 {
+                    return Err(Error::TypeError(format!("{name} width must be positive")));
+                }
+                Value::Long(
+                    i64::try_from((x as i128).div_euclid(width as i128) * width as i128).map_err(
+                        |_| Error::Overflow(format!("{name} result is out of bigint range")),
+                    )?,
+                )
+            } else {
+                let width = num(arg(args, 0))?;
+                let x = num(arg(args, 1))?;
+                if width <= 0.0 {
+                    return Err(Error::TypeError(format!("{name} width must be positive")));
+                }
+                float_value((x / width).floor() * width)
+            }
+        }
+        "iif" => {
+            let cond = arg(args, 0);
+            if cond.is_null() {
+                // CASE semantics: NULL is not true, so take the ELSE arm.
+                if arg(args, 2).is_null() {
+                    Value::Null
+                } else {
+                    super::expr::cast_scalar(arg(args, 2), ty, dict)?
+                }
+            } else {
+                let c = match cond {
+                    ScalarRef::Bool(b) => b,
+                    other => {
+                        return Err(Error::TypeError(format!(
+                            "iif condition must be boolean, got {}",
+                            kind(other)
+                        )));
+                    }
+                };
+                let chosen = if c { arg(args, 1) } else { arg(args, 2) };
+                if chosen.is_null() {
+                    Value::Null
+                } else {
+                    super::expr::cast_scalar(chosen, ty, dict)?
+                }
+            }
+        }
+        "split_part" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let text = text_arg(arg(args, 0), dict)?;
+                let delim = text_arg(arg(args, 1), dict)?;
+                let n = int_arg(arg(args, 2), "split_part field")?;
+                if n == 0 {
+                    return Err(Error::TypeError(
+                        "split_part field position 0 is invalid".into(),
+                    ));
+                }
+                if delim.is_empty() {
+                    // PostgreSQL refuses it (or treats the whole string as
+                    // one field depending on version); refuse rather than
+                    // guess which meaning a client expects.
+                    return Err(Error::Unsupported(
+                        "split_part delimiter must not be empty".into(),
+                    ));
+                }
+                let owned: Vec<String> = text.split(&delim).map(str::to_string).collect();
+                let parts: Vec<&str> = owned.iter().map(String::as_str).collect();
+                let idx = if n > 0 {
+                    n as i128 - 1
+                } else {
+                    parts.len() as i128 + n as i128
+                };
+                if idx < 0 || idx >= parts.len() as i128 {
+                    Value::Text(String::new())
+                } else {
+                    Value::Text(parts[idx as usize].to_string())
+                }
+            }
+        }
+        "lpad" | "rpad" => {
+            if arg(args, 0).is_null()
+                || arg(args, 1).is_null()
+                || (args.len() > 2 && arg(args, 2).is_null())
+            {
+                Value::Null
+            } else {
+                let text = text_arg(arg(args, 0), dict)?;
+                let len = int_arg(arg(args, 1), name)?;
+                let fill = if args.len() > 2 {
+                    text_arg(arg(args, 2), dict)?
+                } else {
+                    " ".to_string()
+                };
+                if len < 0 {
+                    return Err(Error::TypeError(format!(
+                        "{name} length must not be negative"
+                    )));
+                }
+                let target = len as usize;
+                if target > REGEX_OUTPUT_LIMIT {
+                    return Err(Error::Unsupported(format!(
+                        "{name} output exceeds the 64 KiB guard"
+                    )));
+                }
+                let chars: Vec<char> = text.chars().collect();
+                if chars.len() >= target {
+                    Value::Text(chars[..target].iter().collect())
+                } else {
+                    let fills: Vec<char> = fill.chars().collect();
+                    if fills.is_empty() {
+                        Value::Text(chars.iter().collect())
+                    } else {
+                        let pad: String = (0..target - chars.len())
+                            .map(|i| fills[i % fills.len()])
+                            .collect();
+                        Value::Text(if name == "lpad" {
+                            format!("{pad}{}", chars.iter().collect::<String>())
+                        } else {
+                            format!("{}{pad}", chars.iter().collect::<String>())
+                        })
+                    }
+                }
+            }
+        }
+        "reverse" => {
+            if arg(args, 0).is_null() {
+                Value::Null
+            } else {
+                Value::Text(text_arg(arg(args, 0), dict)?.chars().rev().collect())
+            }
+        }
+        "repeat" => {
+            if arg(args, 0).is_null() || arg(args, 1).is_null() {
+                Value::Null
+            } else {
+                let text = text_arg(arg(args, 0), dict)?;
+                let n = int_arg(arg(args, 1), "repeat count")?;
+                if n <= 0 {
+                    Value::Text(String::new())
+                } else {
+                    if text.len().saturating_mul(n as usize) > REGEX_OUTPUT_LIMIT {
+                        return Err(Error::Unsupported(
+                            "repeat output exceeds the 64 KiB guard".into(),
+                        ));
+                    }
+                    Value::Text(text.repeat(n as usize))
+                }
+            }
+        }
+        "starts_with" => {
+            if arg(args, 0).is_null() || arg(args, 1).is_null() {
+                Value::Null
+            } else {
+                let text = text_arg(arg(args, 0), dict)?;
+                let prefix = text_arg(arg(args, 1), dict)?;
+                Value::Bool(text.starts_with(&prefix))
+            }
+        }
+        "regexp_replace" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let text = text_arg(arg(args, 0), dict)?;
+                let pattern = text_arg(arg(args, 1), dict)?;
+                let repl = text_arg(arg(args, 2), dict)?;
+                let flags = if args.len() > 3 {
+                    text_arg(arg(args, 3), dict)?
+                } else {
+                    String::new()
+                };
+                regexp_replace(&text, &pattern, &repl, &flags)?
+            }
+        }
+        "regexp_match" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let text = text_arg(arg(args, 0), dict)?;
+                let pattern = text_arg(arg(args, 1), dict)?;
+                let flags = if args.len() > 2 {
+                    text_arg(arg(args, 2), dict)?
+                } else {
+                    String::new()
+                };
+                regexp_match(&text, &pattern, &flags)?
+            }
+        }
+        "current_date" => Value::Timestamp(start_of_day_ns(now_ns)),
+        "date" => {
+            if arg(args, 0).is_null() {
+                Value::Null
+            } else {
+                Value::Timestamp(start_of_day_ns(ts_arg(arg(args, 0))?))
+            }
+        }
+        "time_bucket" => {
+            if arg(args, 0).is_null() || arg(args, 1).is_null() {
+                Value::Null
+            } else {
+                let stride = parse_interval(arg(args, 0), dict)?;
+                let ts = ts_arg(arg(args, 1))? as i128;
+                checked_timestamp(ts.div_euclid(stride) * stride, name)?
+            }
+        }
+        "date_bin" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let stride = parse_interval(arg(args, 0), dict)?;
+                let ts = ts_arg(arg(args, 1))? as i128;
+                let origin = ts_arg(arg(args, 2))? as i128;
+                checked_timestamp(origin + (ts - origin).div_euclid(stride) * stride, name)?
+            }
+        }
+        "to_char" => {
+            if arg(args, 0).is_null() || arg(args, 1).is_null() {
+                Value::Null
+            } else {
+                let ns = ts_arg(arg(args, 0))?;
+                let fmt = text_arg(arg(args, 1), dict)?;
+                to_char_ts(ns, &fmt)?
+            }
+        }
+        "to_date" => {
+            if arg(args, 0).is_null() || arg(args, 1).is_null() {
+                Value::Null
+            } else {
+                let text = text_arg(arg(args, 0), dict)?;
+                let fmt = text_arg(arg(args, 1), dict)?;
+                parse_timestamp_fmt(&text, &fmt, true)?
+            }
+        }
+        "to_timestamp" => {
+            if args.len() == 2 {
+                if arg(args, 0).is_null() || arg(args, 1).is_null() {
+                    Value::Null
+                } else {
+                    let text = text_arg(arg(args, 0), dict)?;
+                    let fmt = text_arg(arg(args, 1), dict)?;
+                    parse_timestamp_fmt(&text, &fmt, false)?
+                }
+            } else {
+                // Handled by the native one-argument arm in expr.rs.
+                return Ok(None);
+            }
+        }
+        "make_date" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let y = int_arg(arg(args, 0), "make_date year")?;
+                let m = int_arg(arg(args, 1), "make_date month")?;
+                let d = int_arg(arg(args, 2), "make_date day")?;
+                make_timestamp_value(y, m, d, 0, 0, 0.0)?
+            }
+        }
+        "make_timestamp" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let y = int_arg(arg(args, 0), "make_timestamp year")?;
+                let mo = int_arg(arg(args, 1), "make_timestamp month")?;
+                let d = int_arg(arg(args, 2), "make_timestamp day")?;
+                let h = int_arg(arg(args, 3), "make_timestamp hour")?;
+                let mi = int_arg(arg(args, 4), "make_timestamp minute")?;
+                let s = num(arg(args, 5))?;
+                make_timestamp_value(y, mo, d, h, mi, s)?
+            }
+        }
+        "datediff" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let unit = text_arg(arg(args, 0), dict)?;
+                let start = ts_arg(arg(args, 1))?;
+                let end = ts_arg(arg(args, 2))?;
+                datediff(&unit, start, end)?
+            }
+        }
+        "year" | "month" | "day" | "hour" | "minute" | "second" => {
+            if arg(args, 0).is_null() {
+                Value::Null
+            } else {
+                let ns = ts_arg(arg(args, 0))?;
+                Value::Long(extract_int_field(name, ns)?)
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_units_and_iso_week() {
+        assert_eq!(
+            interval_unit_ns("minutes"),
+            Some(60 * NS_PER_SECOND as i128)
+        );
+        assert_eq!(interval_unit_ns("week"), Some(7 * NS_PER_DAY as i128));
+        assert_eq!(interval_unit_ns("fortnight"), None);
+        // 1970-01-01 was ISO 1970-W01, Thursday.
+        assert_eq!(extract_int_field("isoyear", 0).unwrap(), 1970);
+        assert_eq!(extract_int_field("week", 0).unwrap(), 1);
+        // 2026-12-11 is ISO 2026-W50.
+        let ns = days_from_civil(2026, 12, 11) * NS_PER_DAY;
+        assert_eq!(extract_int_field("week", ns).unwrap(), 50);
+        assert_eq!(extract_int_field("isoyear", ns).unwrap(), 2026);
+    }
+
+    #[test]
+    fn extract_fields_against_independent_values() {
+        // Reference values computed with Python's datetime module:
+        // datetime(2026,12,11,10,20,30,123456)
+        let ns = match make_timestamp_value(2026, 12, 11, 10, 20, 30.123456).unwrap() {
+            Value::Timestamp(ns) => ns,
+            other => panic!("expected timestamp, got {other:?}"),
+        };
+        assert_eq!(extract_int_field("dow", ns).unwrap(), 5); // Friday
+        assert_eq!(extract_int_field("isodow", ns).unwrap(), 5);
+        assert_eq!(extract_int_field("doy", ns).unwrap(), 345);
+        assert_eq!(extract_int_field("week", ns).unwrap(), 50);
+        assert_eq!(extract_int_field("isoyear", ns).unwrap(), 2026);
+        assert_eq!(extract_int_field("quarter", ns).unwrap(), 4);
+        assert_eq!(extract_int_field("milliseconds", ns).unwrap(), 30_123);
+        assert_eq!(extract_int_field("microseconds", ns).unwrap(), 30_123_456);
+        assert_eq!(extract_float_field("milliseconds", ns), Some(30_123.456));
+        assert_eq!(extract_float_field("microseconds", ns), Some(30_123_456.0));
+        assert!(extract_int_field("nonesuch", ns).is_err());
+    }
+
+    #[test]
+    fn fractional_seconds_carry_into_the_next_day() {
+        let v = make_timestamp_value(2026, 12, 31, 23, 59, 59.999_999_999_6).unwrap();
+        let ns = match v {
+            Value::Timestamp(ns) => ns,
+            other => panic!("expected timestamp, got {other:?}"),
+        };
+        assert_eq!(extract_int_field("year", ns).unwrap(), 2027);
+        assert_eq!(extract_int_field("month", ns).unwrap(), 1);
+        assert_eq!(extract_int_field("day", ns).unwrap(), 1);
+        assert_eq!(extract_int_field("hour", ns).unwrap(), 0);
+    }
+
+    #[test]
+    fn to_char_refuses_unknown_codes() {
+        let ns = match make_timestamp_value(2026, 12, 11, 10, 20, 30.0).unwrap() {
+            Value::Timestamp(ns) => ns,
+            other => panic!("expected timestamp, got {other:?}"),
+        };
+        assert_eq!(
+            to_char_ts(ns, "YYYY-MM-DD HH24:MI:SS").unwrap(),
+            Value::Text("2026-12-11 10:20:30".into())
+        );
+        assert!(to_char_ts(0, "Q").is_err());
+        assert!(parse_timestamp_fmt("2026-12-11", "YYYY-MM-Q", true).is_err());
+    }
+}

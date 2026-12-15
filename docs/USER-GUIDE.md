@@ -219,6 +219,97 @@ that split is what makes
 date-range scans cheap, and it is also why `SAMPLE BY`, `LATEST ON` and
 partition sealing below are organized the way they are.
 
+## Scalar functions: maths, strings and time
+
+In addition to the core functions summarized in
+[`README.md`](../README.md#sql), the following scalar functions work in
+`SELECT` lists, `WHERE`, `GROUP BY`, `ORDER BY` and grouped expressions.
+They are strict (NULL in → NULL out) except `iif`, which follows `CASE`
+semantics; they work the same way on in-memory and on-disk partitions,
+with sealed data, tombstones and updates.
+
+**Maths.** `log(x)` is base 10 and `log(b, x)` is base `b`; `cbrt`,
+`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pi()` and
+`random()` return `double precision`. `signum(x)` is the kdb+ name for
+`sign(x)`. `mod(a, b)` and `div(a, b)` keep integer types for integer
+inputs and exact `numeric` for numeric inputs; `div` truncates toward
+zero (`div(-7, 3) = -2`). `ceiling(x)` is an alias for `ceil(x)`.
+`width_bucket(x, low, high, count)` is 1-based, with 0 and `count + 1`
+for out-of-range operands. `xbar(width, x)` (also `bar`) rounds a number
+down to a multiple of `width`; with a text interval and a timestamp it
+rounds the timestamp down to a stride since the epoch.
+
+```sql
+SELECT log(100), log(2, 8), cbrt(27), signum(-3),
+       mod(7, 3), div(-7, 3), ceiling(1.2::DOUBLE),
+       width_bucket(5, 0, 10, 2), xbar(5, 12);
+-- 2 | 3 | 3 | -1 | 1 | -2 | 2 | 2 | 10
+```
+
+`log(0)`, negative logarithms, `asin`/`acos` outside `[-1, 1]`,
+division by zero, non-positive `xbar` widths and invalid
+`width_bucket` boundaries are errors, never NaN/NULL answers.
+
+**NULL / conditional.** `ifnull(a, b)` is `coalesce(a, b)`;
+`iif(cond, a, b)` returns `a` when `cond` is true and `b` otherwise,
+including when `cond` is NULL.
+
+**Strings.** `split_part` (1-based field, negative counts from the end),
+`lpad`/`rpad` (with optional fill, longest-first character padding),
+`reverse`, `repeat`, `starts_with`, `regexp_replace` (flags `g` and `i`,
+replacement back-references `\1`..`\9`) and `regexp_match` are
+available. Because this engine has no array type, `regexp_match`
+returns a PostgreSQL array-literal **text** such as `{"abc","123"}`
+(NULL when there is no match); only the parenthesised capture groups
+are returned when the pattern has any. Generated regexp/repeat text is
+capped at 64 KiB per value and errors above that limit, so a hostile
+pattern cannot exceed the query result memory budget on its own.
+
+```sql
+SELECT split_part('a,b,c', ',', 2), lpad('hi', 5, 'x'),
+       reverse('héllo'), starts_with('abc', 'ab'),
+       regexp_replace('a1b2', '[0-9]', 'X', 'g');
+-- b | xxxhi | olléh | t | aXbX
+```
+
+**Time.** `extract` and `date_part` additionally accept `dow`
+(Sunday = 0), `isodow` (Monday = 1), `doy`, `week`, `isoyear`, `quarter`,
+`epoch`, `milliseconds` and `microseconds`. As in PostgreSQL,
+the last two are the whole seconds field times 1000 or 1 000 000
+(30.5 s gives 30500 milliseconds). `milliseconds`/`microseconds`
+(and `epoch`) are `double precision` and keep the fractional part; the
+other fields are `bigint`. The short forms `year(ts)`, `month(ts)`,
+`day(ts)`, `hour(ts)`, `minute(ts)` and `second(ts)` are `bigint`.
+`current_date` and `date(ts)` return midnight UTC as a timestamp (there
+is no separate SQL `date` column type yet). `make_date(y, m, d)` and
+`make_timestamp(y, m, d, h, mi, s)` build one; `to_char(ts, fmt)`,
+`to_date(text, fmt)` and `to_timestamp(text, fmt)` understand the common
+codes `YYYY`, `YY`, `MM`, `DD`, `HH24`, `HH`/`HH12`, `MI`, `SS`, `MS`,
+`US` and double-quoted literals; `to_timestamp(epoch_seconds)` keeps its
+original one-argument form. Unknown codes are refused with an error.
+
+Intervals for `time_bucket(interval, ts)`, `date_bin(interval, ts,
+origin)` and `xbar(interval, ts)` are text such as `'5 minutes'`,
+`'1 hour'` or `'250 milliseconds'`; units are `nanosecond`,
+`microsecond`, `millisecond`, `second`, `minute`, `hour`, `day` and
+`week` (with plurals). `time_bucket` and `xbar(interval, ts)` anchor on
+the epoch; `date_bin` anchors on `origin`. Unknown units and malformed
+intervals are refused. `datediff(unit, start, end)` supports `year`,
+`month`, `day`, `week`, `hour`, `minute`, `second`, `millisecond` and
+`microsecond` (month/year differences count calendar boundaries).
+
+```sql
+SELECT extract(dow FROM '2026-12-11'::TIMESTAMP),   -- 5 (Friday)
+       extract(isoyear FROM '2026-12-11'::TIMESTAMP), -- 2026
+       extract(week FROM '2026-12-11'::TIMESTAMP),  -- 50 (ISO 2026-W50)
+       time_bucket('5 minutes', '2026-12-11 10:23:00'::TIMESTAMP),
+       to_char('2026-12-11 10:20:30'::TIMESTAMP, 'YYYY-MM-DD HH24:MI');
+-- 5 | 2026 | 50 | 2026-12-11 10:20:00.000000 | 2026-12-11 10:20
+```
+
+Time zones (`AT TIME ZONE`) and `TIME`/`INTERVAL` column types are not
+part of this branch; all timestamps remain UTC.
+
 ## Integer, numeric and serial types
 
 The SQL spelling chooses the physical width; the old `LONG`/`DOUBLE`

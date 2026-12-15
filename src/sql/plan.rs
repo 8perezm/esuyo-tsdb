@@ -10198,7 +10198,7 @@ impl<'a> ExprPlanner<'a> {
                 }
                 arg_tys[0]
             }
-            "floor" | "ceil" => {
+            "floor" | "ceil" | "ceiling" => {
                 arity((1, 1))?;
                 require_numeric(arg_tys[0], name)?;
                 match arg_tys[0] {
@@ -10218,7 +10218,7 @@ impl<'a> ExprPlanner<'a> {
                 require_numeric(arg_tys[1], name)?;
                 SqlType::Float
             }
-            "coalesce" => {
+            "coalesce" | "ifnull" => {
                 arity((1, usize::MAX))?;
                 unify_types(&arg_tys)?
             }
@@ -10281,7 +10281,7 @@ impl<'a> ExprPlanner<'a> {
                 arity((1, usize::MAX))?;
                 unify_types(&arg_tys)?
             }
-            "sign" => {
+            "sign" | "signum" => {
                 arity((1, 1))?;
                 require_numeric(arg_tys[0], name)?;
                 match arg_tys[0] {
@@ -10376,8 +10376,14 @@ impl<'a> ExprPlanner<'a> {
                 SqlType::Float
             }
             "to_timestamp" => {
-                arity((1, 1))?;
-                require_numeric(arg_tys[0], name)?;
+                arity((1, 2))?;
+                if arg_tys.len() == 2 {
+                    if !is_textish(arg_tys[0]) || !is_textish(arg_tys[1]) {
+                        return type_error("to_timestamp(text, format) requires text arguments");
+                    }
+                } else {
+                    require_numeric(arg_tys[0], name)?;
+                }
                 SqlType::Timestamp
             }
             "regex_match" | "regex_match_ci" | "regex_not_match" | "regex_not_match_ci" => {
@@ -10550,6 +10556,235 @@ impl<'a> ExprPlanner<'a> {
             "current_user" | "session_user" | "user" => {
                 arity((0, 1))?;
                 SqlType::Text
+            }
+            // --- scalar_extra: maths -------------------------------------
+            "log" => {
+                arity((1, 2))?;
+                for ty in &arg_tys {
+                    require_numeric(*ty, name)?;
+                }
+                SqlType::Float
+            }
+            "cbrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => {
+                arity((1, 1))?;
+                require_numeric(arg_tys[0], name)?;
+                SqlType::Float
+            }
+            "atan2" => {
+                arity((2, 2))?;
+                require_numeric(arg_tys[0], name)?;
+                require_numeric(arg_tys[1], name)?;
+                SqlType::Float
+            }
+            "pi" | "random" => {
+                arity((0, 0))?;
+                SqlType::Float
+            }
+            "width_bucket" => {
+                arity((4, 4))?;
+                for ty in &arg_tys[..3] {
+                    require_numeric(*ty, name)?;
+                }
+                if !arg_tys[3].is_integer() && arg_tys[3] != SqlType::Null {
+                    return type_error("width_bucket bucket count must be an integer");
+                }
+                SqlType::Long
+            }
+            "mod" | "div" => {
+                arity((2, 2))?;
+                require_numeric(arg_tys[0], name)?;
+                require_numeric(arg_tys[1], name)?;
+                if arg_tys[0].is_integer() && arg_tys[1].is_integer() {
+                    SqlType::Long
+                } else if matches!(arg_tys[0], SqlType::Numeric(_))
+                    || matches!(arg_tys[1], SqlType::Numeric(_))
+                {
+                    SqlType::Numeric(NUMERIC_UNCONSTRAINED)
+                } else {
+                    SqlType::Float
+                }
+            }
+            // --- scalar_extra: null / conditional ------------------------
+            "iif" => {
+                arity((3, 3))?;
+                if arg_tys[0] != SqlType::Bool && arg_tys[0] != SqlType::Null {
+                    return type_error("iif condition must be boolean");
+                }
+                if !comparable(arg_tys[1], arg_tys[2]) {
+                    return type_error("iif result branches are not comparable");
+                }
+                unify_types(&[arg_tys[1], arg_tys[2]])?
+            }
+            // --- scalar_extra: strings -----------------------------------
+            "split_part" => {
+                arity((3, 3))?;
+                if !is_textish(arg_tys[0]) || !is_textish(arg_tys[1]) {
+                    return type_error("split_part text and delimiter must be text");
+                }
+                if !arg_tys[2].is_integer() && arg_tys[2] != SqlType::Null {
+                    return type_error("split_part field must be an integer");
+                }
+                SqlType::Text
+            }
+            "lpad" | "rpad" => {
+                arity((2, 3))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error(format!("{name} text must be text"));
+                }
+                if !arg_tys[1].is_integer() && arg_tys[1] != SqlType::Null {
+                    return type_error(format!("{name} length must be an integer"));
+                }
+                if arg_tys.len() == 3 && !is_textish(arg_tys[2]) {
+                    return type_error(format!("{name} fill must be text"));
+                }
+                SqlType::Text
+            }
+            "reverse" => {
+                arity((1, 1))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error("reverse requires a text argument");
+                }
+                SqlType::Text
+            }
+            "repeat" => {
+                arity((2, 2))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error("repeat text must be text");
+                }
+                if !arg_tys[1].is_integer() && arg_tys[1] != SqlType::Null {
+                    return type_error("repeat count must be an integer");
+                }
+                SqlType::Text
+            }
+            "starts_with" => {
+                arity((2, 2))?;
+                if !is_textish(arg_tys[0]) || !is_textish(arg_tys[1]) {
+                    return type_error("starts_with requires text arguments");
+                }
+                SqlType::Bool
+            }
+            "regexp_replace" => {
+                arity((3, 4))?;
+                for ty in &arg_tys[..3] {
+                    if !is_textish(*ty) {
+                        return type_error("regexp_replace requires text arguments");
+                    }
+                }
+                if arg_tys.len() == 4 && !is_textish(arg_tys[3]) {
+                    return type_error("regexp_replace flags must be text");
+                }
+                SqlType::Text
+            }
+            "regexp_match" => {
+                arity((2, 3))?;
+                if !is_textish(arg_tys[0]) || !is_textish(arg_tys[1]) {
+                    return type_error("regexp_match requires text arguments");
+                }
+                if arg_tys.len() == 3 && !is_textish(arg_tys[2]) {
+                    return type_error("regexp_match flags must be text");
+                }
+                // PostgreSQL returns text[]; this engine has no array
+                // type, so the array literal text is returned instead.
+                SqlType::Text
+            }
+            // --- scalar_extra: time --------------------------------------
+            "current_date" => {
+                arity((0, 0))?;
+                SqlType::Timestamp
+            }
+            "date" => {
+                arity((1, 1))?;
+                if !is_timestampish(arg_tys[0]) {
+                    return type_error(format!("date requires a timestamp, got {}", arg_tys[0]));
+                }
+                SqlType::Timestamp
+            }
+            "time_bucket" => {
+                arity((2, 2))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error("time_bucket interval must be text");
+                }
+                if !is_timestampish(arg_tys[1]) {
+                    return type_error("time_bucket requires a timestamp argument");
+                }
+                SqlType::Timestamp
+            }
+            "date_bin" => {
+                arity((3, 3))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error("date_bin stride must be text");
+                }
+                if !is_timestampish(arg_tys[1]) || !is_timestampish(arg_tys[2]) {
+                    return type_error("date_bin source and origin must be timestamps");
+                }
+                SqlType::Timestamp
+            }
+            "xbar" | "bar" => {
+                arity((2, 2))?;
+                if is_timestampish(arg_tys[1]) {
+                    if !is_textish(arg_tys[0]) {
+                        return type_error(format!("{name} time interval must be text"));
+                    }
+                    SqlType::Timestamp
+                } else {
+                    require_numeric(arg_tys[0], name)?;
+                    require_numeric(arg_tys[1], name)?;
+                    if arg_tys[0].is_integer() && arg_tys[1].is_integer() {
+                        SqlType::Long
+                    } else {
+                        SqlType::Float
+                    }
+                }
+            }
+            "to_char" => {
+                arity((2, 2))?;
+                if !is_timestampish(arg_tys[0]) || !is_textish(arg_tys[1]) {
+                    return type_error("to_char requires (timestamp, text)");
+                }
+                SqlType::Text
+            }
+            "to_date" => {
+                arity((2, 2))?;
+                if !is_textish(arg_tys[0]) || !is_textish(arg_tys[1]) {
+                    return type_error("to_date requires (text, text)");
+                }
+                SqlType::Timestamp
+            }
+            "make_date" => {
+                arity((3, 3))?;
+                for ty in &arg_tys {
+                    if !ty.is_integer() && *ty != SqlType::Null {
+                        return type_error("make_date requires integer arguments");
+                    }
+                }
+                SqlType::Timestamp
+            }
+            "make_timestamp" => {
+                arity((6, 6))?;
+                for ty in &arg_tys[..5] {
+                    if !ty.is_integer() && *ty != SqlType::Null {
+                        return type_error("make_timestamp requires integer year..minute");
+                    }
+                }
+                require_numeric(arg_tys[5], name)?;
+                SqlType::Timestamp
+            }
+            "datediff" => {
+                arity((3, 3))?;
+                if !is_textish(arg_tys[0]) {
+                    return type_error("datediff unit must be text");
+                }
+                if !is_timestampish(arg_tys[1]) || !is_timestampish(arg_tys[2]) {
+                    return type_error("datediff requires timestamp arguments");
+                }
+                SqlType::Long
+            }
+            "year" | "month" | "day" | "hour" | "minute" | "second" => {
+                arity((1, 1))?;
+                if !is_timestampish(arg_tys[0]) {
+                    return type_error(format!("{name} requires a timestamp argument"));
+                }
+                SqlType::Long
             }
             other => return unsupported(format!("function {other}")),
         };
