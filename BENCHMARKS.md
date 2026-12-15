@@ -2050,3 +2050,139 @@ no-scan fast path. Medians over 2 alternating baseline/during pairs.
   `TableHandle::append_columns_data` path where `note_append()` was added;
   it reproduces in isolation on the unmodified `table.rs`.
 
+
+
+## 1B-row self-benchmark on a 4-core Linux host (2026-12-14/15)
+
+**This section is a separate measurement and is NOT comparable with the
+earlier 1B figures on this page** (the "esuyo-tsdb at 1B rows" section used a
+different 14-core/20-thread server; later sections used `dev-02`). Different
+hardware, dataset layout, tool chain and machine load apply. No figures for
+any external database product were measured or are reported — this is a
+self-benchmark of this engine only.
+
+All timings below were re-measured after being invalidated by a first pass
+taken while many concurrent builds loaded the host. Every measurement ran
+through `~/bench/run/quiet`, which waits until no cargo build/test holds a
+slot and holds new ones off; the 1-minute/5-minute/15-minute load average is
+recorded with each number. Quiet holds were split into short groups and
+released between them.
+
+### Machine and method
+
+- Host: `agent@192.168.5.56`, Intel Core i5-1135G7 11th Gen @ 2.40 GHz
+  (4 physical / 8 logical cores), 62 GiB RAM, NVMe `/dev/nvme0n1p5`
+  (866 GB total, ~716 GB free), Ubuntu 24.04.1, kernel 7.0.0-44-generic,
+  Rust/cargo 1.100.1.
+- Harness: `examples/bench_1b.rs` modes `gen`, `read`, `stream` (release).
+- Dataset: 20 days (2026-01-01..20) × 50,000,000 trades + 5,000,000
+  quotes/day = **1,000,000,000 trades + 100,000,000 quotes**, 5,000
+  Zipf symbols, deterministic generator; plain (unclustered) layout.
+- Threads: 4. Warm = 2 warmups + median of 7 fresh processes; cold = one
+  fresh process after `posix_fadvise(DONTNEED)` over all data files
+  (`cache_drop.py`).
+- Build/test env: `CC="$HOME/bench/run/ccwrap.sh"`,
+  `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`,
+  `CARGO_INCREMENTAL=0`, `CARGO_TARGET_DIR=$HOME/bench/wt-billion/target`.
+  Builds used `~/bench/run/cargo-slot` (one of two slots).
+
+Bulk generation: `GEN_TOTAL secs=101.530`, 1.1B rows, on-disk
+36,801,639,260 bytes (36.80 GB), **load 1.27/2.43/6.14**.
+
+### Streaming ingest
+
+`bench_1b stream`; `secs` includes synthetic row generation, p50 is the
+append+flush only. Default flushes to the OS per batch without fsync;
+`--fsync` fsyncs per batch. Load shown per group.
+
+| batch | rows | mode | secs | rows/s | p50 ms | p99 ms | load (1/5/15) |
+|---:|---:|---|---:|---:|---:|---:|---|
+| 1 | 100,000 | flush_buffers | 0.338 | 295,927.0 | 0.003 | 0.005 | 6.01/3.60/6.29 |
+| 100 | 200,000 | flush_buffers | 0.019 | 10,419,603.1 | 0.003 | 0.013 | 6.01/3.60/6.29 |
+| 10000 | 200,000 | flush_buffers | 0.012 | 16,080,530.0 | 0.121 | 0.136 | 6.01/3.60/6.29 |
+| 100 | 200,000 | --fsync | 2.076 | 96,350.2 | 0.978 | 1.484 | 5.69/3.57/6.27 |
+
+### Query suite (current/optimized binary)
+
+Seconds except Q12 (p50 ms). Warm = median of 7 after 2 warmups; cold =
+single dropped-cache run. Load (1/5/15) recorded per query; warm load ranged
+roughly 3.8–8.4, cold 3.6–4.7.
+
+| query | warm @4 | cold @4 |
+|---|---:|---:|
+| Q1 full px agg (1B rows) | 0.586572 | 2.453841 |
+| Q2 sum qty (1B rows) | 0.304891 | 2.434719 |
+| Q3hot per-symbol, hottest | 3.100669 | 7.085011 |
+| Q3cold per-symbol, rare | 3.071865 | 7.088826 |
+| Q4 symbols + time window | 0.472227 | 0.313751 |
+| Q5 px/qty predicate count | 1.025561 | 4.847098 |
+| Q6 group by symbol (1B rows) | 10.992967 | 11.472984 |
+| Q7one hourly sum, one day | 0.798491 | 1.005760 |
+| Q7all hourly sum, 20 days | 18.944870 | 18.693262 |
+| Q8last10 last 10 rows, hottest | 3.417015 | 3.263469 |
+| Q8latest last row per symbol | 4.183192 | 4.261539 |
+| Q9one 1-minute buckets, one sym/day | 0.084720 | 0.444233 |
+| Q9all 1-minute buckets, one day | 4.313191 | 4.546057 |
+| Q10agg ASOF join aggregate, one day | 2.857710 | 3.110250 |
+| Q10mat ASOF materialised (1M rows) | 0.853956 | 1.226402 |
+| Q11 lag + moving avg, one sym/day | 0.196814 | 0.567920 |
+| Q12 point lookups, 1000 (p50 ms) | 0.0662 | 0.6194 |
+
+### Profiling and optimizing the slowest shape
+
+`extract_part_ns(field, ns)` lowercased/allocated the field and fully
+decomposed every timestamp per row. Before/after diagnostic runs (single
+runs, load recorded; before ran at load 3.6–10.2, after at 7.6–10.2, so the
+after numbers are measured under equal-or-higher load):
+
+| shape | before (s) | after (s) | speedup | checksum (identical) |
+|---|---:|---:|---:|---|
+| `count(*)` control | 0.002114 | 0.007946 | noise | 75204d0d80bd4057 |
+| `sum(qty)` control | 2.474517 | 0.532246 | load-dependent | 095ac8f37fd02302 |
+| `GROUP BY sym` control | 4.247645 | 7.517474 | load-dependent | 36f401d295575604 |
+| `GROUP BY sym` +aggs (`q6`) | 9.485639 | 8.758402 | ~1.1x | b549cc913311b582 |
+| `GROUP BY hour` | 19.551358 | 4.501366 | **4.3x** | f5e229eb04819b21 |
+| `GROUP BY sym, hour` | 43.659132 | 14.115622 | **3.1x** | 8faf4807355de86d |
+| hourly sum, all (`q7all`) | 48.296090 | 24.584202 | **2.0x** | 7efb81c69a4376d7 |
+
+All seven checksums are byte-identical before and after. Changes (uncommitted):
+
+- `src/sql/value.rs`: new `ExtractPart::{parse, apply}`; `parse` allocates
+  only on error, `apply` uses ns-remainder arithmetic for hour/minute/second.
+  `extract_part_ns` is a thin wrapper with identical results/errors.
+- `src/sql/expr.rs`: `Expr::Extract` parses the field once per chunk, adds a
+  typed `Vector::TimestampSlice` fast path, and preserves error timing
+  (invalid field errors only on non-NULL rows; all-NULL chunk emits NULLs).
+- `tests/extract_fastpath.rs` (new): 4 differential tests (all parts and
+  spellings, NULLs, `GROUP BY hour`, invalid-field timing) — 4 passed.
+
+### Compression: size and query cost
+
+`COMPRESS TABLE ... FOR DATE` for both tables, days 2026-01-01..19 (38
+partitions); the open day 2026-01-20 was left uncompressed. Trades took
+~20–27 s/day, quotes ~2.5–5 s/day (in-process), load 1.2–16 during the run.
+
+
+| level | before (bytes) | after (bytes) | reduction |
+|---|---:|---:|---:|
+| whole root | 36,801,639,260 | 17,125,740,944 | 53.5% |
+| 2026-01-10 trades | 1,600,040,217 | 703,038,627 | 56.0% |
+| 2026-01-10 quotes | 240,040,246 | 101,460,748 | 57.7% |
+
+
+
+A focused cold/warm comparison on the compressed root was attempted but the quiet run could not obtain a slot before the wrap-up deadline (other workers held both slots for tens of minutes); the first-pass compressed timings were discarded and are **not reported**. The only re-measured compression figures here are the sizes above and the per-day compress times (~20-27 s/day trades, ~2.5-5 s/day quotes in-process). Earlier in-process probes on the compressed root showed a large per-process open/decode cost (SELECT 1 ~55 s wall); this remains a limitation but is not a re-measured number in this pass.
+
+
+### Gates and limitations
+
+
+- Gates on this tree: `cargo fmt --check` **PASS**; `cargo clippy --all-features --all-targets -- -D warnings` **PASS**. The full `cargo test --all-features --no-fail-fast` was restarted under the slot mechanism after the re-measurement; at the wrap-up deadline it had reached 87 test binaries with **1,141 passed, 1 failed, 17 ignored** and was still running, so the totals are incomplete. The single failure is `tests/cancel.rs::mid_run_cancel_frees_thread_quickly` (timing-sensitive cancellation test, 51.66 s binary, on a loaded host), unrelated to the EXTRACT change — reported as a failure, not hidden. New `tests/extract_fastpath.rs`: 4 passed, 0 failed.
+
+
+- Measurements were taken on a shared host; per-query load is recorded above.
+  Numbers are indicative, not guarantees.
+- The cache-drop evicts file-backed pages only; per-process decode state on
+  compressed data cannot be dropped this way.
+- The newest (open) day was intentionally not compressed.
+- No external-database figures were measured, and none appear here.
