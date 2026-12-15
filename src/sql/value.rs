@@ -196,6 +196,12 @@ impl Value {
     /// for timestamps, a plain decimal for numbers, the string itself for
     /// text, and `None` for NULL (including a NaN float).
     pub fn to_text(&self) -> Option<String> {
+        self.to_text_with_precision(6)
+    }
+
+    /// Same as [`Self::to_text`], but renders timestamps with `digits`
+    /// fractional digits (6 = PostgreSQL default, 9 = lossless tick data).
+    pub fn to_text_with_precision(&self, digits: usize) -> Option<String> {
         match self {
             Value::Null => None,
             Value::Bool(b) => Some(if *b { "t".to_string() } else { "f".to_string() }),
@@ -208,7 +214,7 @@ impl Value {
                 }
             }
             Value::Text(s) => Some(s.clone()),
-            Value::Timestamp(ns) => Some(format_timestamp_ns(*ns)),
+            Value::Timestamp(ns) => Some(format_timestamp_ns_precision(*ns, digits)),
             Value::Numeric(d) => Some(d.to_display_string()),
             Value::Uuid(u) => {
                 if u.is_null() {
@@ -727,6 +733,11 @@ impl ResultSet {
     /// Render every value Postgres-style: bools as `t`/`f`, timestamps as
     /// `YYYY-MM-DD HH:MM:SS.ffffff`, NULL as `None`.
     pub fn to_text_rows(&self) -> Vec<Vec<Option<String>>> {
+        self.to_text_rows_with_precision(6)
+    }
+
+    /// [`Self::to_text_rows`] with an explicit timestamp precision.
+    pub fn to_text_rows_with_precision(&self, digits: usize) -> Vec<Vec<Option<String>>> {
         let n = self.row_count();
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
@@ -743,6 +754,15 @@ impl ResultSet {
                 // the stored `String` into a `Value` and cloned it
                 // again in `to_text` (two allocations per text cell);
                 // one clone from the borrowed slice is exact.
+                if let crate::ResultColumn::Timestamp(v) = column {
+                    row.push(
+                        v.get(i)
+                            .copied()
+                            .flatten()
+                            .map(|ns| format_timestamp_ns_precision(ns, digits)),
+                    );
+                    continue;
+                }
                 match column.as_text_at(i) {
                     Some(text) => row.push(text.map(str::to_string)),
                     None => row.push(column_value(column, i).to_text()),
@@ -1511,11 +1531,26 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
 /// Format timestamp `ns` as `YYYY-MM-DD HH:MM:SS.ffffff` (microsecond
 /// precision, truncating sub-microsecond digits).
 pub(crate) fn format_timestamp_ns(ns: i64) -> String {
+    format_timestamp_ns_precision(ns, 6)
+}
+
+/// Format a timestamp with an explicit number of fractional digits
+/// (6 or 9). The default 6 digits is what PostgreSQL's text protocol
+/// uses and what its drivers accept; 9 digits is an opt-in session
+/// setting so tick data can be exported without losing sub-microsecond
+/// precision. Truncation only ever happens by explicit request here —
+/// the caller picks `digits`, the stored `i64` nanoseconds are intact.
+pub(crate) fn format_timestamp_ns_precision(ns: i64, digits: usize) -> String {
     let (year, month, day, hour, minute, second, sub) = split_ns(ns);
-    format!(
+    let base = format!(
         "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{:06}",
         sub / 1_000
-    )
+    );
+    if digits <= 6 {
+        base
+    } else {
+        format!("{base}{:03}", ns.rem_euclid(1_000))
+    }
 }
 
 /// `date_trunc(unit, ts)` (UTC) with PostgreSQL semantics for

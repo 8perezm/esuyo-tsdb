@@ -271,6 +271,11 @@ impl ServerHandle {
 /// return a handle. The accept loop runs on a spawned task.
 pub async fn start(engine: Arc<Engine>, config: PgConfig) -> std::io::Result<ServerHandle> {
     let inner = ServerInner::new(engine, config)?;
+    let in_recovery = inner
+        .replication_state()
+        .map(|s| matches!(s.role(), crate::repl::Role::Replica))
+        .unwrap_or(false);
+    crate::sql::pg_funcs::mark_started(in_recovery);
     let listener = TcpListener::bind(inner.config.listen).await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -397,6 +402,7 @@ impl ServerInner {
             "standard_conforming_strings" => Some("on".to_string()),
             "search_path" => Some("\"$user\", public".to_string()),
             "statement_timeout" => Some(self.config.statement_timeout_ms.to_string()),
+            "esuyo_timestamp_precision" => Some("6".to_string()),
             "esuyo_result_memory_limit" => Some(self.config.result_memory_limit_bytes.to_string()),
             "esuyo_query_memory_limit" => Some(self.config.query_memory_limit_bytes.to_string()),
             "is_superuser" => Some("on".to_string()),
@@ -492,6 +498,7 @@ impl ServerInner {
             "esuyo_last_write_seq",
             "esuyo_result_memory_limit",
             "esuyo_query_memory_limit",
+            "esuyo_timestamp_precision",
             "esuyo_raft_state",
             "esuyo_role",
             "esuyo_status",
@@ -1550,11 +1557,12 @@ fn civil_from_days_pg(days: i64) -> (i64, u32, u32) {
     v
 }
 
-/// Append a timestamp formatted exactly like
-/// `crate::sql::value::format_timestamp_ns`
-/// (`YYYY-MM-DD HH:MM:SS.ffffff`, sub-microsecond digits truncated):
-/// same euclid split, same civil conversion, digits written directly.
-fn put_timestamp_text(buf: &mut BytesMut, ns: i64) {
+/// Append a timestamp in the text protocol form: 6 fractional digits
+/// by default (what PostgreSQL drivers accept), or 9 when the session
+/// opted into `SET esuyo_timestamp_precision = 9`. Same euclid split
+/// and civil conversion as `format_timestamp_ns_precision`, digits
+/// written directly. Binary results never call this function.
+fn put_timestamp_text(buf: &mut BytesMut, ns: i64, digits: usize) {
     let days = ns.div_euclid(crate::sql::value::NS_PER_DAY);
     let rem = ns.rem_euclid(crate::sql::value::NS_PER_DAY);
     let (year, month, day) = civil_from_days_pg(days);
@@ -1573,6 +1581,9 @@ fn put_timestamp_text(buf: &mut BytesMut, ns: i64) {
     put_padded_u64(buf, (secs % 60) as u64, 2);
     buf.put_u8(b'.');
     put_padded_u64(buf, sub_us as u64, 6);
+    if digits > 6 {
+        put_padded_u64(buf, ns.rem_euclid(1_000) as u64, 3);
+    }
 }
 
 /// Append a finite-or-infinite float exactly like
@@ -1621,13 +1632,13 @@ fn row_capacity_hint(fields: &[FieldInfo]) -> usize {
         .sum()
 }
 
-fn encode_row_bytes(values: &[Value], fields: &[FieldInfo]) -> DataRowOwned {
+fn encode_row_bytes(values: &[Value], fields: &[FieldInfo], digits: usize) -> DataRowOwned {
     // NOTE: pgwire's DataRow encoder writes the field count itself;
     // `data` here holds only the per-column (length, bytes) pairs.
     let mut buf = BytesMut::with_capacity(row_capacity_hint(fields));
     for (idx, field) in fields.iter().enumerate() {
         let value = values.get(idx).unwrap_or(&Value::Null);
-        encode_field(&mut buf, value, field);
+        encode_field(&mut buf, value, field, digits);
     }
     DataRowOwned { data: buf }
 }
@@ -1636,7 +1647,7 @@ struct DataRowOwned {
     data: BytesMut,
 }
 
-fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
+fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo, digits: usize) {
     let pos = buf.len();
     buf.put_i32(-1);
     let mut is_null = false;
@@ -1675,7 +1686,7 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
             Value::Float(v) if v.is_nan() => is_null = true,
             Value::Float(v) => put_f64_text(buf, *v),
             Value::Text(s) => buf.put_slice(s.as_bytes()),
-            Value::Timestamp(ns) => put_timestamp_text(buf, *ns),
+            Value::Timestamp(ns) => put_timestamp_text(buf, *ns, digits),
             Value::Numeric(d) => buf.put_slice(d.to_display_string().as_bytes()),
             Value::Uuid(u) if u.is_null() => is_null = true,
             Value::Uuid(u) => buf.put_slice(u.to_string().as_bytes()),
@@ -1692,8 +1703,9 @@ fn encode_field(buf: &mut BytesMut, value: &Value, field: &FieldInfo) {
 fn row_stream(
     rs: ResultSet,
     fields: Vec<FieldInfo>,
+    digits: usize,
 ) -> impl futures::Stream<Item = PgWireResult<pgwire::messages::data::DataRow>> + Send + 'static {
-    RowBatchStream::new(rs, fields)
+    RowBatchStream::new(rs, fields, digits)
 }
 
 /// Batch row stream for [`QueryResponse`]: rows are encoded
@@ -1717,10 +1729,14 @@ struct RowBatchStream {
     hint: usize,
     batch: Vec<BytesMut>,
     batch_pos: usize,
+    /// Text-format fractional digits for TIMESTAMP cells (6 default,
+    /// 9 when the session opted into lossless export). Copied once at
+    /// response construction so encoding stays allocation-free.
+    digits: usize,
 }
 
 impl RowBatchStream {
-    fn new(rs: ResultSet, fields: Vec<FieldInfo>) -> Self {
+    fn new(rs: ResultSet, fields: Vec<FieldInfo>, digits: usize) -> Self {
         let hint = row_capacity_hint(&fields);
         let field_count = i16::try_from(fields.len()).unwrap_or(i16::MAX);
         RowBatchStream {
@@ -1731,6 +1747,7 @@ impl RowBatchStream {
             hint,
             batch: Vec::new(),
             batch_pos: 0,
+            digits,
         }
     }
 
@@ -1745,14 +1762,15 @@ impl RowBatchStream {
         let end = (self.idx + ROW_BATCH_ROWS).min(total);
         let fields = &self.fields;
         let hint = self.hint;
+        let digits = self.digits;
         let batch: Vec<BytesMut> = if end - self.idx >= ROW_BATCH_PARALLEL_MIN {
             (self.idx..end)
                 .into_par_iter()
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint).data)
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits).data)
                 .collect()
         } else {
             (self.idx..end)
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint).data)
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits).data)
                 .collect()
         };
         self.batch = batch;
@@ -1811,6 +1829,7 @@ fn encode_field_from_column(
     col: &crate::ResultColumn,
     row_idx: usize,
     field: &FieldInfo,
+    digits: usize,
 ) {
     let pos = buf.len();
     buf.put_i32(-1);
@@ -1899,7 +1918,7 @@ fn encode_field_from_column(
                 None => is_null = true,
             },
             crate::ResultColumn::Timestamp(v) => match v.get(row_idx).copied().flatten() {
-                Some(ns) => put_timestamp_text(buf, ns),
+                Some(ns) => put_timestamp_text(buf, ns, digits),
                 None => is_null = true,
             },
             crate::ResultColumn::Numeric(v) => match v.get(row_idx) {
@@ -1921,8 +1940,13 @@ fn encode_field_from_column(
 }
 
 #[allow(dead_code)] // sequential reference path exercised by tests/profiling
-fn encode_row_stream_item(rs: &ResultSet, row_idx: usize, fields: &[FieldInfo]) -> DataRowOwned {
-    encode_row_with_hint(rs, row_idx, fields, row_capacity_hint(fields))
+fn encode_row_stream_item(
+    rs: &ResultSet,
+    row_idx: usize,
+    fields: &[FieldInfo],
+    digits: usize,
+) -> DataRowOwned {
+    encode_row_with_hint(rs, row_idx, fields, row_capacity_hint(fields), digits)
 }
 
 fn encode_row_with_hint(
@@ -1930,23 +1954,24 @@ fn encode_row_with_hint(
     row_idx: usize,
     fields: &[FieldInfo],
     hint: usize,
+    digits: usize,
 ) -> DataRowOwned {
     // NOTE: pgwire's DataRow encoder writes the field count itself;
     // `data` here holds only the per-column (length, bytes) pairs.
     let mut buf = BytesMut::with_capacity(hint);
     for (idx, field) in fields.iter().enumerate() {
         match rs.columns.get(idx) {
-            Some(col) => encode_field_from_column(&mut buf, col, row_idx, field),
-            None => encode_field(&mut buf, &Value::Null, field),
+            Some(col) => encode_field_from_column(&mut buf, col, row_idx, field, digits),
+            None => encode_field(&mut buf, &Value::Null, field, digits),
         }
     }
     DataRowOwned { data: buf }
 }
 
-fn query_response(rs: ResultSet, format: Option<&Format>) -> Response {
+fn query_response(rs: ResultSet, format: Option<&Format>, digits: usize) -> Response {
     let fields = fields_from_result_set(&rs, format);
     let schema = Arc::new(fields.clone());
-    let mut resp = QueryResponse::new(schema, row_stream(rs, fields));
+    let mut resp = QueryResponse::new(schema, row_stream(rs, fields, digits));
     resp.set_command_tag("SELECT");
     Response::Query(resp)
 }
@@ -1975,7 +2000,7 @@ fn text_query_response(
         rows.into_iter()
             .map(move |row| {
                 let values: Vec<Value> = row.into_iter().map(Value::Text).collect();
-                let owned = encode_row_bytes(&values, &fields_arc);
+                let owned = encode_row_bytes(&values, &fields_arc, 6);
                 Ok(pgwire::messages::data::DataRow::new(
                     owned.data,
                     i16::try_from(fields_arc.len()).unwrap_or(i16::MAX),
@@ -2561,6 +2586,24 @@ fn parse_result_memory_limit_value(raw: &str) -> Option<u64> {
     crate::sql::mem_budget::parse_limit(raw)
 }
 
+/// Fractional digits used for TIMESTAMP values in *text* results and
+/// COPY TO (the binary wire format is fixed at microseconds by the
+/// PostgreSQL protocol and is never affected). `SET
+/// esuyo_timestamp_precision = 9` opts into lossless tick-data export;
+/// anything else (including an absent setting) keeps PostgreSQL's
+/// 6-digit default. Values are validated here so `SHOW` and the
+/// encoder cannot disagree.
+fn resolve_timestamp_precision(session: &Arc<std::sync::Mutex<SessionState>>) -> usize {
+    let raw = lock_session(session)
+        .params
+        .get("esuyo_timestamp_precision")
+        .cloned();
+    match raw.as_deref() {
+        Some("9") => 9,
+        _ => 6,
+    }
+}
+
 /// Effective per-statement materialisation budget: a session
 /// `SET esuyo_query_memory_limit` overrides the server default.
 fn resolve_query_memory_limit(
@@ -2882,7 +2925,8 @@ where
         crate::ops::StatementKind::Select,
         started,
     );
-    let stream = select_out::start_select_stream(scanner, fields, arming, permit, metrics);
+    let digits = resolve_timestamp_precision(session);
+    let stream = select_out::start_select_stream(scanner, fields, arming, permit, metrics, digits);
     let mut resp = QueryResponse::new(schema, stream);
     resp.set_command_tag("SELECT");
     Some(Response::Query(resp))
@@ -3792,13 +3836,14 @@ where
             // DML command tags (`INSERT 0 n` / `DELETE n`) instead of
             // SELECT's. Both the simple and extended protocol reach this
             // arm through `handle_sql_inner`.
+            let digits = resolve_timestamp_precision(&session);
             let Some(tag) = returning_command_tag(sql) else {
-                return query_response(rs, result_format);
+                return query_response(rs, result_format, digits);
             };
             if tag.starts_with("INSERT") && tx_status == TransactionStatus::Transaction {
                 lock_session(&session).wrote_in_tx = true;
             }
-            let mut resp = query_response(rs, result_format);
+            let mut resp = query_response(rs, result_format, digits);
             if let Response::Query(q) = &mut resp {
                 // pgwire appends the DataRow count when it renders the
                 // CommandComplete, so `tag` is the bare prefix only.
@@ -4211,6 +4256,7 @@ where
             arming.token.clone(),
             arming,
             metrics,
+            resolve_timestamp_precision(&session),
         );
         let first = stream.next().await;
         let empty_header = first.as_ref().and_then(|item| match item {
@@ -4256,7 +4302,13 @@ where
     .await;
     let response = match result {
         Ok(QueryResult::Rows(rs)) => {
-            match copy::encode_copy_out_rs(&spec, &defs, &rs, Some(&arming.token)) {
+            match copy::encode_copy_out_rs_precision(
+                &spec,
+                &defs,
+                &rs,
+                Some(&arming.token),
+                resolve_timestamp_precision(&session),
+            ) {
                 Ok(mut chunks) => {
                     // The encoder emits the header on its own only for a
                     // zero-row COPY. Detect that case and write the whole
@@ -6876,7 +6928,7 @@ mod tests {
             let fields = fields_from_result_set(&rs, fmt.as_ref());
             let t0 = std::time::Instant::now();
             for i in 0..n {
-                let row = encode_row_stream_item(&rs, i, &fields);
+                let row = encode_row_stream_item(&rs, i, &fields, 6);
                 sink += row.data.len();
             }
             eprintln!(
@@ -7212,7 +7264,7 @@ mod tests {
                 let fields = fields_from_result_set(&rs, fmt.as_ref());
                 for i in 0..col.len() {
                     let mut new_buf = BytesMut::new();
-                    encode_field_from_column(&mut new_buf, col, i, &fields[0]);
+                    encode_field_from_column(&mut new_buf, col, i, &fields[0], 6);
                     let mut old_buf = BytesMut::new();
                     ref_encode_field_from_column_old(&mut old_buf, col, i, &fields[0]);
                     assert_eq!(
@@ -7264,7 +7316,7 @@ mod tests {
             let field = FieldInfo::new("c".to_string(), None, None, Type::TEXT, format);
             for (i, v) in values.iter().enumerate() {
                 let mut new_buf = BytesMut::new();
-                encode_field(&mut new_buf, v, &field);
+                encode_field(&mut new_buf, v, &field, 6);
                 let mut old_buf = BytesMut::new();
                 ref_encode_field_value_old(&mut old_buf, v, &field);
                 assert_eq!(
@@ -7318,9 +7370,9 @@ mod tests {
             let rs = mk_rs();
             let fields = fields_from_result_set(&rs, fmt.as_ref());
             let expected: Vec<BytesMut> = (0..n)
-                .map(|i| encode_row_stream_item(&rs, i, &fields).data)
+                .map(|i| encode_row_stream_item(&rs, i, &fields, 6).data)
                 .collect();
-            let mut stream = Box::pin(row_stream(rs, fields));
+            let mut stream = Box::pin(row_stream(rs, fields, 6));
             let mut expected_iter = expected.iter().enumerate();
             // Partial fetch (portal suspension): first 7 rows, then resume.
             for _ in 0..7 {
@@ -7341,7 +7393,7 @@ mod tests {
             column_types: Vec::new(),
         };
         let fields = fields_from_result_set(&rs, None);
-        let mut stream = Box::pin(row_stream(rs, fields));
+        let mut stream = Box::pin(row_stream(rs, fields, 6));
         assert!(stream.next().await.is_none());
     }
 }

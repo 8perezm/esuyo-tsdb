@@ -449,8 +449,16 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
         header_match: false,
         subscribe: None,
     };
-    let mut format_set = false;
     let mut subscribe_seen = false;
+    // PostgreSQL applies CSV's defaults per option: an explicitly given
+    // DELIMITER/NULL/ESCAPE wins, while every option the client omitted
+    // gets the CSV default (comma, unquoted empty, quote character).
+    // Tracking "was this option given" instead of comparing the current
+    // value against the text-format default is required so that, e.g.,
+    // `WITH (FORMAT csv, NULL 'x')` still gets a comma delimiter.
+    let mut delimiter_set = false;
+    let mut null_set = false;
+    let mut escape_set = false;
 
     // Option list: optional WITH/WITHOUT, then either a parenthesised
     // comma list or old-style bare options.
@@ -473,7 +481,14 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
                     if cur.peek().is_none() {
                         return Err(spec_err("42601", "unterminated COPY option list"));
                     }
-                    parse_one_option(&mut cur, &mut spec, &mut format_set, &mut subscribe_seen)?;
+                    parse_one_option(
+                        &mut cur,
+                        &mut spec,
+                        &mut subscribe_seen,
+                        &mut delimiter_set,
+                        &mut null_set,
+                        &mut escape_set,
+                    )?;
                 }
             }
             Some(_) => {
@@ -485,7 +500,14 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
                     let _ = cur.word_is("oids");
                     continue;
                 }
-                parse_one_option(&mut cur, &mut spec, &mut format_set, &mut subscribe_seen)?;
+                parse_one_option(
+                    &mut cur,
+                    &mut spec,
+                    &mut subscribe_seen,
+                    &mut delimiter_set,
+                    &mut null_set,
+                    &mut escape_set,
+                )?;
             }
         }
     }
@@ -497,16 +519,17 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
     if cur.pos != cur.b.len() {
         return Err(spec_err("42601", "syntax error in COPY statement"));
     }
-    if spec.format == CopyFormat::Csv && !format_set {
-        // bare CSV word sets format_set in parse_one_option
-    }
     if spec.format == CopyFormat::Csv {
-        if spec.delimiter == "\t" && spec.null_str == "\\N" {
-            // defaults for CSV differ from text defaults
+        // Defaults are applied independently for each option: an
+        // explicit value (including an explicit empty NULL or an
+        // explicit `ESCAPE ''` to disable escaping) is never replaced.
+        if !delimiter_set {
             spec.delimiter = ",".to_string();
+        }
+        if !null_set {
             spec.null_str = String::new();
         }
-        if spec.escape.is_none() {
+        if !escape_set {
             spec.escape = Some(spec.quote);
         }
     }
@@ -574,8 +597,10 @@ fn parse_u64_option(cur: &mut SpecCursor<'_>, what: &str) -> Result<u64, CopySpe
 fn parse_one_option(
     cur: &mut SpecCursor<'_>,
     spec: &mut CopySpec,
-    format_set: &mut bool,
     subscribe_seen: &mut bool,
+    delimiter_set: &mut bool,
+    null_set: &mut bool,
+    escape_set: &mut bool,
 ) -> Result<(), CopySpecError> {
     let opt = cur
         .word()
@@ -595,11 +620,9 @@ fn parse_one_option(
                     ))
                 }
             };
-            *format_set = true;
         }
         "csv" => {
             spec.format = CopyFormat::Csv;
-            *format_set = true;
         }
         "header" => {
             spec.header = true;
@@ -636,6 +659,7 @@ fn parse_one_option(
                 ));
             }
             spec.delimiter = v;
+            *delimiter_set = true;
         }
         "null" => {
             let _ = cur.word_is("as");
@@ -646,6 +670,7 @@ fn parse_one_option(
             spec.null_str = cur
                 .string_literal()
                 .ok_or_else(|| spec_err("42601", "expected string value for COPY NULL"))?;
+            *null_set = true;
         }
         "quote" => {
             let _ = cur.word_is("as");
@@ -671,6 +696,7 @@ fn parse_one_option(
                 cur.pos += 1;
             }
             let v = option_single_char(cur, "ESCAPE")?;
+            *escape_set = true;
             if v.is_empty() {
                 spec.escape = None;
             } else {
@@ -754,6 +780,10 @@ pub(crate) struct CopyInState {
     pub parser: CopyParser,
     pub committed_rows: u64,
     pub error: Option<ErrorInfo>,
+    /// 1-based physical line (text/CSV) or row (binary) most recently
+    /// completed. Used to give COPY data errors a location instead of
+    /// the bare "invalid double literal" reported at CopyDone.
+    line_no: u64,
     /// Per-COPY cancellation token (deadline + CancelRequest
     /// watcher): checked before each feed, at every chunk land, and
     /// at commit. A cancel discards the whole load (atomic COPY).
@@ -900,6 +930,7 @@ impl CopyInState {
             parser,
             committed_rows: 0,
             error: None,
+            line_no: 0,
             cancel_token: Some(cancel_token),
             chunk_rows: chunk_rows.max(1) as u64,
             parse_ns: 0,
@@ -1123,25 +1154,61 @@ fn check_header_fields(state: &CopyInState, fields: &[Option<String>]) -> Result
     Ok(())
 }
 
+/// Attach the COPY input location (and column, when known) to a data
+/// error. PostgreSQL reports these with the physical line/column so a
+/// single bad row in a million-row file can be found; previously COPY
+/// reported only the bare conversion error at CopyDone.
+fn located_copy_err(state: &CopyInState, e: &ErrorInfo, column: Option<&str>) -> ErrorInfo {
+    let where_ = if state.spec.format == CopyFormat::Binary {
+        "row"
+    } else {
+        "line"
+    };
+    let message = match column {
+        Some(name) => format!("{where_} {}: column {name:?}: {}", state.line_no, e.message),
+        None => format!("{where_} {}: {}", state.line_no, e.message),
+    };
+    let mut out = super::err_info(&e.code, message);
+    out.severity = e.severity.clone();
+    if let Some(name) = column {
+        out.column = Some(name.to_string());
+    }
+    out
+}
+
 fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<(), ErrorInfo> {
     if fields.len() != state.target_defs.len() {
-        let msg = if fields.len() < state.target_defs.len() {
+        let (msg, column) = if fields.len() < state.target_defs.len() {
             let idx = fields.len();
-            format!(
-                "missing data for column {:?}",
-                state.target_defs.get(idx).map_or("?", |d| d.name.as_str())
-            )
+            let name = state.target_defs.get(idx).map_or("?", |d| d.name.as_str());
+            (format!("missing data for column {name:?}"), Some(name))
         } else {
-            "extra data after last expected column".to_string()
+            ("extra data after last expected column".to_string(), None)
         };
-        return Err(data_err(msg));
+        return Err(located_copy_err(state, &data_err(msg), column));
     }
     let started = copy_profile_enabled().then(std::time::Instant::now);
     let result = state.builder.push_row(fields);
     if let Some(s) = started {
         state.push_ns += s.elapsed().as_nanos() as u64;
     }
-    result.map_err(|e| super::map_engine_error(&e))
+    result.map_err(|e| {
+        let mapped = super::map_engine_error(&e);
+        // Find the offending field by replaying the conversion on a
+        // throwaway buffer. This runs only after a failure, never on
+        // the successful hot path.
+        let column = state
+            .target_defs
+            .iter()
+            .zip(fields.iter())
+            .find_map(|(def, field)| {
+                let mut probe = crate::sql::exec::empty_column_for_def(def);
+                crate::sql::exec::push_typed(&mut probe, def, field)
+                    .err()
+                    .map(|_| def.name.clone())
+            });
+        located_copy_err(state, &mapped, column.as_deref())
+    })
 }
 
 // --- text -------------------------------------------------------------------
@@ -1218,6 +1285,7 @@ fn process_text_line<'a>(
     finished: &mut bool,
     scratch: &mut Vec<RawScalar<'a>>,
 ) -> Result<(), ErrorInfo> {
+    state.line_no += 1;
     if line == b"\\." {
         if *header_pending && state.spec.header_match {
             // EOF where the header line should be: no header at all.
@@ -1435,6 +1503,7 @@ impl CsvParser {
     }
 
     fn end_row(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
+        state.line_no += 1;
         self.end_field();
         if self.header_pending {
             self.header_pending = false;
@@ -1868,6 +1937,8 @@ impl BinaryParser {
                 self.buffer.drain(..pos);
                 return Err(data_err("invalid field count in COPY binary"));
             }
+            // Binary has no physical lines; report the 1-based row index.
+            state.line_no += 1;
             if nfields as usize > state.target_defs.len() {
                 self.buffer.drain(..pos);
                 return Err(data_err(
@@ -1931,7 +2002,11 @@ impl BinaryParser {
                             Ok(v) => fields.push(v),
                             Err(e) => {
                                 self.buffer.drain(..pos);
-                                return Err(e);
+                                return Err(located_copy_err(
+                                    state,
+                                    &e,
+                                    Some(&state.target_defs[i].name),
+                                ));
                             }
                         }
                     }
@@ -2184,7 +2259,19 @@ pub(crate) fn encode_copy_out(
 /// Borrowed cell text for COPY text/csv output: borrowed for
 /// text/symbol columns, owned only where rendering requires it
 /// (numbers, timestamps, bools). `None` is a NULL cell.
+#[allow(dead_code)] // reference form used by the byte-equality tests
 fn cell_text_rs<'a>(col: &'a crate::ResultColumn, i: usize) -> Option<std::borrow::Cow<'a, str>> {
+    cell_text_rs_precision(col, i, 6)
+}
+
+/// `cell_text_rs` with an explicit TIMESTAMP precision. 9 digits is
+/// opt-in (`SET esuyo_timestamp_precision = 9`) so tick data can be
+/// exported without loss; the default 6 matches PostgreSQL drivers.
+fn cell_text_rs_precision<'a>(
+    col: &'a crate::ResultColumn,
+    i: usize,
+    digits: usize,
+) -> Option<std::borrow::Cow<'a, str>> {
     // Real cells render from the `f32` (shortest round-trip), not the
     // widened f64 expansion the Value route would produce.
     if let crate::ResultColumn::Real(v) = col {
@@ -2193,6 +2280,11 @@ fn cell_text_rs<'a>(col: &'a crate::ResultColumn, i: usize) -> Option<std::borro
             .copied()
             .flatten()
             .map(|x| std::borrow::Cow::Owned(crate::sql::value::format_real(x)));
+    }
+    if let crate::ResultColumn::Timestamp(v) = col {
+        return v.get(i).copied().flatten().map(|ns| {
+            std::borrow::Cow::Owned(crate::sql::value::format_timestamp_ns_precision(ns, digits))
+        });
     }
     match col.as_text_at(i) {
         Some(Some(s)) => Some(std::borrow::Cow::Borrowed(s)),
@@ -2273,14 +2365,25 @@ fn encode_field_binary_rs(out: &mut Vec<u8>, def: &ColumnDef, col: &crate::Resul
     encode_field_binary(out, def, &column_value(col, i));
 }
 
+#[allow(dead_code)] // reference form used by the byte-equality tests
 fn encode_csv_row_rs(spec: &CopySpec, rs: &crate::ResultSet, row_idx: usize, out: &mut String) {
+    encode_csv_row_rs_precision(spec, rs, row_idx, out, 6);
+}
+
+fn encode_csv_row_rs_precision(
+    spec: &CopySpec,
+    rs: &crate::ResultSet,
+    row_idx: usize,
+    out: &mut String,
+    digits: usize,
+) {
     let delim = spec.delimiter.chars().next().unwrap_or(',');
     let quote = spec.quote as char;
     for (i, col) in rs.columns.iter().enumerate() {
         if i > 0 {
             out.push(delim);
         }
-        match cell_text_rs(col, row_idx) {
+        match cell_text_rs_precision(col, row_idx, digits) {
             None => out.push_str(&spec.null_str),
             Some(text) => {
                 let text: &str = &text;
@@ -2311,11 +2414,23 @@ fn encode_csv_row_rs(spec: &CopySpec, rs: &crate::ResultSet, row_idx: usize, out
 /// [`encode_copy_out`] over a [`crate::ResultSet`]: identical bytes,
 /// but text/symbol cells encode from borrowed dictionary text
 /// instead of materialising every row as `Vec<Value>` first.
+#[allow(dead_code)] // reference form used by the byte-equality tests
 pub(crate) fn encode_copy_out_rs(
     spec: &CopySpec,
     defs: &[ColumnDef],
     rs: &crate::ResultSet,
     cancel: Option<&crate::CancelToken>,
+) -> Result<Vec<Vec<u8>>, crate::Error> {
+    encode_copy_out_rs_precision(spec, defs, rs, cancel, 6)
+}
+
+/// [`encode_copy_out_rs`] with an explicit TIMESTAMP text precision.
+pub(crate) fn encode_copy_out_rs_precision(
+    spec: &CopySpec,
+    defs: &[ColumnDef],
+    rs: &crate::ResultSet,
+    cancel: Option<&crate::CancelToken>,
+    digits: usize,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
     crate::sql::cancel::check_token(cancel)?;
     let nrows = rs.row_count();
@@ -2366,7 +2481,7 @@ pub(crate) fn encode_copy_out_rs(
                     if i > 0 {
                         line.push(delim);
                     }
-                    match cell_text_rs(col, ri) {
+                    match cell_text_rs_precision(col, ri, digits) {
                         None => line.push_str(&spec.null_str),
                         Some(text) => escape_text_value(&mut line, &text, delim),
                     }
@@ -2376,7 +2491,7 @@ pub(crate) fn encode_copy_out_rs(
             }
             CopyFormat::Csv => {
                 let mut line = String::new();
-                encode_csv_row_rs(spec, rs, ri, &mut line);
+                encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits);
                 chunk.extend_from_slice(line.as_bytes());
             }
         }
@@ -2433,6 +2548,18 @@ pub(crate) fn encode_copy_out_stream_chunk(
     prefix: &mut Vec<u8>,
     cancel: Option<&crate::CancelToken>,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
+    encode_copy_out_stream_chunk_precision(spec, defs, rs, prefix, cancel, 6)
+}
+
+/// [`encode_copy_out_stream_chunk`] with an explicit TIMESTAMP precision.
+pub(crate) fn encode_copy_out_stream_chunk_precision(
+    spec: &CopySpec,
+    defs: &[ColumnDef],
+    rs: &crate::ResultSet,
+    prefix: &mut Vec<u8>,
+    cancel: Option<&crate::CancelToken>,
+    digits: usize,
+) -> Result<Vec<Vec<u8>>, crate::Error> {
     crate::sql::cancel::check_token(cancel)?;
     let nrows = rs.row_count();
     let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(nrows + 1);
@@ -2461,7 +2588,7 @@ pub(crate) fn encode_copy_out_stream_chunk(
                     if i > 0 {
                         line.push(delim);
                     }
-                    match cell_text_rs(col, ri) {
+                    match cell_text_rs_precision(col, ri, digits) {
                         None => line.push_str(&spec.null_str),
                         Some(text) => escape_text_value(&mut line, &text, delim),
                     }
@@ -2471,7 +2598,7 @@ pub(crate) fn encode_copy_out_stream_chunk(
             }
             CopyFormat::Csv => {
                 let mut line = String::new();
-                encode_csv_row_rs(spec, rs, ri, &mut line);
+                encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits);
                 chunk.extend_from_slice(line.as_bytes());
             }
         }
@@ -2883,6 +3010,97 @@ mod tests {
         assert_eq!(rows[0][2], Some("3".into()));
         // Unquoted empty px is NULL (CSV default null string is empty).
         assert_eq!(rows[1][1], None);
+    }
+
+    #[test]
+    fn csv_defaults_apply_per_option_not_only_when_all_are_absent() {
+        // PostgreSQL's CSV defaults are applied to each option the client
+        // did not give. Setting NULL alone must NOT leave the text-format
+        // TAB delimiter, and setting DELIMITER alone must NOT leave the
+        // text-format `\N` null string (docs/OWN-DATA-ROUGH-EDGES.md #1).
+        let spec = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT csv, NULL 'x')").unwrap();
+        assert_eq!(spec.delimiter, ",");
+        assert_eq!(spec.null_str, "x");
+        assert_eq!(spec.quote, b'"');
+        assert_eq!(spec.escape, Some(b'"'));
+
+        let spec = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT csv, DELIMITER '|')").unwrap();
+        assert_eq!(spec.delimiter, "|");
+        assert_eq!(spec.null_str, "");
+        assert_eq!(spec.escape, Some(b'"'));
+
+        // Options given before FORMAT csv get the same treatment.
+        let spec = parse_copy_spec("COPY t FROM STDIN WITH (NULL 'x', FORMAT csv)").unwrap();
+        assert_eq!(spec.delimiter, ",");
+        assert_eq!(spec.null_str, "x");
+
+        // An explicit empty ESCAPE disables escaping; it is not replaced
+        // by the CSV default quote character.
+        let spec = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT csv, ESCAPE '')").unwrap();
+        assert_eq!(spec.escape, None);
+        assert_eq!(spec.quote, b'"');
+
+        // Explicit values, including the text defaults, are never
+        // overwritten by CSV defaults.
+        let spec = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT csv, NULL '')").unwrap();
+        assert_eq!(spec.null_str, "");
+        let spec = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT text, NULL 'x')").unwrap();
+        assert_eq!(spec.delimiter, "\t");
+        assert_eq!(spec.null_str, "x");
+
+        // End to end: a comma-separated row with the custom NULL spelling
+        // lands two fields (the old code saw one TAB-delimited field).
+        let engine = fuzz_engine();
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT csv, NULL 'x')",
+            100,
+        );
+        state.feed(
+            &engine,
+            b"2026-12-11 10:00:00,MSFT,x,3\n2026-12-11 10:00:01,AAPL,1.5,4\n",
+        );
+        assert_eq!(state.finish(&engine), 2);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let rows = text_rows(&engine, "SELECT sym, px FROM fuzz_t ORDER BY ts");
+        assert_eq!(rows[0], vec![Some("MSFT".into()), None]);
+        assert_eq!(rows[1], vec![Some("AAPL".into()), Some("1.5".into())]);
+    }
+
+    #[test]
+    fn bad_copy_rows_report_line_and_column() {
+        let engine = fuzz_engine();
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT csv)",
+            100,
+        );
+        state.feed(
+            &engine,
+            b"2026-12-11 10:00:00,AAPL,1.5,3\n2026-12-11 10:00:01,MSFT,not-a-number,4\n",
+        );
+        assert_eq!(state.finish(&engine), 0);
+        let err = state.error.as_ref().expect("bad double must error");
+        assert!(err.message.contains("line 2"), "{err:?}");
+        assert!(err.message.contains("column \"px\""), "{err:?}");
+        assert_eq!(err.column.as_deref(), Some("px"));
+
+        // A missing field names the first absent column and its line;
+        // HEADER lines are counted as physical lines too.
+        let engine = fuzz_engine();
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT csv, HEADER true)",
+            100,
+        );
+        state.feed(
+            &engine,
+            b"ts,sym,px,qty\n2026-12-11 10:00:00,AAPL,1.5,3\n2026-12-11 10:00:01,MSFT,2.5\n",
+        );
+        assert_eq!(state.finish(&engine), 0);
+        let err = state.error.as_ref().expect("short row must error");
+        assert!(err.message.contains("line 3"), "{err:?}");
+        assert!(err.message.contains("column \"qty\""), "{err:?}");
     }
 
     #[test]
@@ -3342,6 +3560,43 @@ mod tests {
                 assert_eq!(old, new, "fmt={fmt_sql} select={select_sql}");
             }
         }
+    }
+
+    #[test]
+    fn copy_out_timestamp_precision_does_not_truncate_when_opted_in() {
+        let engine = fuzz_engine();
+        engine
+            .execute("INSERT INTO fuzz_t VALUES ('2026-12-11 10:00:00.123456789', 'AAPL', 1.5, 3)")
+            .expect("seed");
+        let handle = engine.lookup_table("fuzz_t").expect("handle");
+        let defs = handle.schema().to_vec();
+        let rs = match engine
+            .execute("SELECT ts, sym, px, qty FROM fuzz_t")
+            .expect("select")
+        {
+            crate::QueryResult::Rows(rs) => rs,
+            other => panic!("{other:?}"),
+        };
+        let spec = parse_copy_spec("COPY fuzz_t TO STDOUT WITH (FORMAT csv)").unwrap();
+        let default = encode_copy_out_rs(&spec, &defs, &rs, None).expect("default encode");
+        let full = encode_copy_out_rs_precision(&spec, &defs, &rs, None, 9).expect("full encode");
+        let default_line = String::from_utf8(default[0].clone()).unwrap();
+        let full_line = String::from_utf8(full[0].clone()).unwrap();
+        assert!(
+            default_line.starts_with("2026-12-11 10:00:00.123456,"),
+            "{default_line}"
+        );
+        assert!(
+            full_line.starts_with("2026-12-11 10:00:00.123456789,"),
+            "{full_line}"
+        );
+
+        // Binary COPY OUT is protocol-fixed at microseconds and must be
+        // byte-identical regardless of the text precision setting.
+        let spec = parse_copy_spec("COPY fuzz_t TO STDOUT WITH (FORMAT binary)").unwrap();
+        let default = encode_copy_out_rs(&spec, &defs, &rs, None).expect("default encode");
+        let full = encode_copy_out_rs_precision(&spec, &defs, &rs, None, 9).expect("full encode");
+        assert_eq!(default, full);
     }
 
     #[test]

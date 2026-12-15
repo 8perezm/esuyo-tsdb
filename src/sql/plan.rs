@@ -10181,6 +10181,37 @@ impl<'a> ExprPlanner<'a> {
                 arity((0, 0))?;
                 SqlType::Timestamp
             }
+            // Client-introspection helpers (docs/KDB-GAPS.md 1.3).
+            "chr" => {
+                arity((1, 1))?;
+                if !arg_tys[0].is_integer() && arg_tys[0] != SqlType::Null {
+                    return type_error("chr requires an integer");
+                }
+                SqlType::Text
+            }
+            "ascii" => {
+                arity((1, 1))?;
+                if !is_textish(arg_tys[0]) && arg_tys[0] != SqlType::Null {
+                    return type_error("ascii requires text");
+                }
+                SqlType::Int
+            }
+            "pg_typeof" => {
+                arity((1, 1))?;
+                SqlType::Text
+            }
+            "pg_is_in_recovery" => {
+                arity((0, 0))?;
+                SqlType::Bool
+            }
+            "txid_current" | "pg_current_xact_id" => {
+                arity((0, 0))?;
+                SqlType::Long
+            }
+            "pg_postmaster_start_time" => {
+                arity((0, 0))?;
+                SqlType::Timestamp
+            }
             "gen_random_uuid" | "gen_random_guid" => {
                 arity((0, 0))?;
                 SqlType::Uuid

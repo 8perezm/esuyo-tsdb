@@ -4815,6 +4815,13 @@ const VIRTUAL_NAMES: &[&str] = &[
     "pg_user_mappings",
     // Phase 5a: replication status view (appended last; oid stable).
     "esuyo_replication",
+    // Client-introspection views (empty/truthful stubs).
+    "table_constraints",
+    "key_column_usage",
+    "constraint_column_usage",
+    "referential_constraints",
+    "views",
+    "pg_stat_activity",
 ];
 
 /// Whether `name` is a virtual catalog/view relation (legacy list or
@@ -5239,6 +5246,104 @@ fn refresh(engine: &crate::Engine) -> Result<std::sync::Arc<SymSnapshot>> {
 }
 
 type VDef = (String, Vec<ColumnDef>, Vec<Vec<Value>>);
+
+/// Schemas of the small client-introspection views. Kept in one place so
+/// `build_virtual_defs` (execution) and `virtual_schema` (Describe) report
+/// exactly the same columns/types. All are truthfully empty: another
+/// worker owns PRIMARY KEY and view catalog contents, so no constraint
+/// or view is invented here.
+fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
+    let s = |names: &[(&str, ColumnType)]| {
+        Some(
+            names
+                .iter()
+                .map(|(n, t)| col(n, *t))
+                .collect::<Vec<ColumnDef>>(),
+        )
+    };
+    let text = ColumnType::Symbol;
+    let long = ColumnType::Long;
+    match name {
+        "table_constraints" => s(&[
+            ("constraint_catalog", text),
+            ("constraint_schema", text),
+            ("constraint_name", text),
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("constraint_type", text),
+            ("is_deferrable", text),
+            ("initially_deferred", text),
+            ("enforced", text),
+        ]),
+        "key_column_usage" => s(&[
+            ("constraint_catalog", text),
+            ("constraint_schema", text),
+            ("constraint_name", text),
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("column_name", text),
+            ("ordinal_position", long),
+            ("position_in_unique_constraint", long),
+        ]),
+        "constraint_column_usage" => s(&[
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("column_name", text),
+            ("constraint_catalog", text),
+            ("constraint_schema", text),
+            ("constraint_name", text),
+        ]),
+        "referential_constraints" => s(&[
+            ("constraint_catalog", text),
+            ("constraint_schema", text),
+            ("constraint_name", text),
+            ("unique_constraint_catalog", text),
+            ("unique_constraint_schema", text),
+            ("unique_constraint_name", text),
+            ("match_option", text),
+            ("update_rule", text),
+            ("delete_rule", text),
+        ]),
+        "views" => s(&[
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("view_definition", text),
+            ("check_option", text),
+            ("is_updatable", text),
+            ("is_insertable_into", text),
+            ("is_trigger_updatable", text),
+            ("is_trigger_deletable", text),
+            ("is_trigger_insertable_into", text),
+        ]),
+        "pg_stat_activity" => s(&[
+            ("datid", long),
+            ("datname", text),
+            ("pid", long),
+            ("usesysid", long),
+            ("usename", text),
+            ("application_name", text),
+            ("client_addr", text),
+            ("client_hostname", text),
+            ("client_port", long),
+            ("backend_start", ColumnType::Timestamp),
+            ("xact_start", ColumnType::Timestamp),
+            ("query_start", ColumnType::Timestamp),
+            ("state_change", ColumnType::Timestamp),
+            ("wait_event_type", text),
+            ("wait_event", text),
+            ("state", text),
+            ("backend_xid", long),
+            ("backend_xmin", long),
+            ("query", text),
+            ("backend_type", text),
+        ]),
+        _ => None,
+    }
+}
 
 fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     let mut defs: Vec<VDef> = Vec::new();
@@ -6092,6 +6197,19 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
     ));
 
+    // --- client-introspection views (empty, truthful) ------------------
+    for name in [
+        "table_constraints",
+        "key_column_usage",
+        "constraint_column_usage",
+        "referential_constraints",
+        "views",
+        "pg_stat_activity",
+    ] {
+        let schema = compat_view_schema(name).expect("compat view schema");
+        defs.push((name.into(), schema, vec![]));
+    }
+
     // --- esuyo_replication (Phase 5a) ----------------------------------
     {
         let schema = vec![
@@ -6198,6 +6316,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
 }
 
 fn virtual_schema(name: &str) -> Vec<ColumnDef> {
+    if let Some(schema) = compat_view_schema(name) {
+        return schema;
+    }
     // PG16 catalogs: generated from the upstream headers.
     if let Some(schema) = generated_catalog_schema(name) {
         return schema;

@@ -181,6 +181,7 @@ pub(crate) fn start_select_stream(
     arming: QueryCancel,
     permit: tokio::sync::OwnedSemaphorePermit,
     metrics: StreamStatementRecorder,
+    digits: usize,
 ) -> SelectRowStream {
     let token = arming.token.clone();
     let stream_token = token.clone();
@@ -192,7 +193,7 @@ pub(crate) fn start_select_stream(
         loop {
             let (item, last) = match scanner.next_chunk() {
                 Ok(Some(rs)) => {
-                    let rows = encode_chunk(&rs, &fields, hint, field_count);
+                    let rows = encode_chunk(&rs, &fields, hint, field_count, digits);
                     (Ok(Some(rows)), false)
                 }
                 Ok(None) => (Ok(None), true),
@@ -223,17 +224,18 @@ fn encode_chunk(
     fields: &[FieldInfo],
     hint: usize,
     field_count: i16,
+    digits: usize,
 ) -> Vec<DataRow> {
     use rayon::prelude::{IntoParallelIterator, ParallelIterator};
     let total = rs.row_count();
     let batches: Vec<bytes::BytesMut> = if total >= super::ROW_BATCH_PARALLEL_MIN {
         (0..total)
             .into_par_iter()
-            .map(|i| super::encode_row_with_hint(rs, i, fields, hint).data)
+            .map(|i| super::encode_row_with_hint(rs, i, fields, hint, digits).data)
             .collect()
     } else {
         (0..total)
-            .map(|i| super::encode_row_with_hint(rs, i, fields, hint).data)
+            .map(|i| super::encode_row_with_hint(rs, i, fields, hint, digits).data)
             .collect()
     };
     batches
