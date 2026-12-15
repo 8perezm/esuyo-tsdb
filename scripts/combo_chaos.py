@@ -52,6 +52,7 @@ scripts/test_combo_chaos.py.
 """
 import argparse
 import csv
+import decimal
 import datetime as dt
 import hashlib
 import json
@@ -753,6 +754,24 @@ class Worker(threading.Thread):
 # Subscriber: raw CopyData -> binary envelope -> committed rows
 # ---------------------------------------------------------------------------
 
+def subscribe_sql(last_pos):
+    """Build the SUBSCRIBE statement for a client resume cursor.
+
+    ``(0, -1)`` means "nothing delivered yet".  A plain live SUBSCRIBE would
+    attach at the WAL head and silently skip every commit made before the
+    attach (the soak found one 25-row batch lost this way: the subscriber
+    thread can attach after the first writer commits).  Replaying from
+    ``FROM_SEQ 0, FROM_ORDINAL 0`` makes the first subscription cover the
+    already-committed prefix instead of dropping it.
+    """
+    if last_pos == (0, -1):
+        return ("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, "
+                "FROM_SEQ 0, FROM_ORDINAL 0)")
+    seq, ordinal = last_pos
+    return (f"COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, "
+            f"FROM_SEQ {seq}, FROM_ORDINAL {ordinal + 1})")
+
+
 class Subscriber(threading.Thread):
     def __init__(self, cl, hist, stop, deadline):
         super().__init__(daemon=True)
@@ -800,11 +819,7 @@ class Subscriber(threading.Thread):
             pass
 
     def stream(self, n):
-        sql = "COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)"
-        if self.last_pos != (0, -1):
-            seq, ordinal = self.last_pos
-            sql = (f"COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE, "
-                   f"FROM_SEQ {seq}, FROM_ORDINAL {ordinal + 1})")
+        sql = subscribe_sql(self.last_pos)
         self.conn = self.cl.conn(n, timeout=5)
         try:
             with self.conn.cursor() as cur:
@@ -1295,19 +1310,67 @@ def setup(cl):
     raise RuntimeError("preloaded rows did not converge")
 
 
+class QueryError(RuntimeError):
+    """A verification query failed; never silently becomes empty data."""
+
+
+def query_rows(cl, n, sql):
+    """Run a verification query, failing loudly with the full error text.
+
+    The old ``snapshot_node`` caught every exception and returned an
+    ``("ERROR", text)`` sentinel row.  Callers then filtered out that row
+    (reporting 0 rows for a failed ``SELECT id``) or crashed on
+    ``float("ERROR")`` while checking ``sum(px)`` — losing the actual error.
+    A failed query must abort verification with its message intact.
+    """
+    try:
+        return cl.query(n, sql)
+    except Exception as e:
+        raise QueryError(f"{n.name}: query failed: {sql!r}: "
+                         f"{type(e).__name__}: {e}") from e
+
+
+def ids_of(rows, sql):
+    """Sort a result set of integer ids; a non-integer value is a failure."""
+    out = []
+    for row in rows:
+        v = row[0]
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise QueryError(f"non-integer id {v!r} in {sql!r}")
+        out.append(v)
+    return sorted(out)
+
+
+def scalar_number(rows, sql):
+    """Return the numeric aggregate in ``rows``, or fail loudly.
+
+    Accepts the real numeric types drivers use (int / float / Decimal);
+    a string such as the old ``"ERROR"`` sentinel is rejected with its
+    text rather than being coerced or silently treated as zero.
+    """
+    if not rows or not rows[0]:
+        raise QueryError(f"empty aggregate result {rows!r} for {sql!r}")
+    v = rows[0][0]
+    if isinstance(v, bool) or not isinstance(v, (int, float, decimal.Decimal)):
+        raise QueryError(f"non-numeric aggregate {v!r} for {sql!r}")
+    return float(v)
+
+
 def snapshot_node(cl, n):
     def q(sql):
-        try:
-            return cl.query(n, sql)
-        except Exception as e:
-            return [("ERROR", str(e))]
+        return query_rows(cl, n, sql)
+    trades_ids_sql = "SELECT id FROM trades"
+    serial_ids_sql = "SELECT id FROM seq"
+    del_ids_sql = "SELECT id FROM del"
+    sum_px_sql = "SELECT sum(px) FROM trades"
+    sum_qty_sql = "SELECT sum(qty) FROM trades"
     return {
-        "trades_ids": sorted(x[0] for x in q("SELECT id FROM trades") if isinstance(x[0], int)),
-        "trades_sum_px": q("SELECT sum(px) FROM trades"),
-        "trades_sum_qty": q("SELECT sum(qty) FROM trades"),
-        "serial_ids": sorted(x[0] for x in q("SELECT id FROM seq") if isinstance(x[0], int)),
+        "trades_ids": ids_of(q(trades_ids_sql), trades_ids_sql),
+        "trades_sum_px": scalar_number(q(sum_px_sql), sum_px_sql),
+        "trades_sum_qty": scalar_number(q(sum_qty_sql), sum_qty_sql),
+        "serial_ids": ids_of(q(serial_ids_sql), serial_ids_sql),
         "uuid_tags": sorted(x[0] for x in q("SELECT tag FROM uxt")),
-        "del_ids": sorted(x[0] for x in q("SELECT id FROM del") if isinstance(x[0], int)),
+        "del_ids": ids_of(q(del_ids_sql), del_ids_sql),
         "cmp": q(f"SELECT ts,sym,px,n FROM {CMP_TABLE} ORDER BY ts,sym,n"),
         "status": cl.status(n),
     }
@@ -1352,10 +1415,8 @@ def verify(cl, hist, sampler, deadline):
             if key == "trades_sum_px":
                 # SUM over physically reordered rows can round differently;
                 # compare with a relative tolerance, not bit equality.
-                av = float(a[0][0]) if a and a[0][0] is not None else 0.0
-                bv = float(b[0][0]) if b and b[0][0] is not None else 0.0
-                if abs(av - bv) > 1e-6 * max(1.0, abs(bv)):
-                    hist.fail(f"{name}: {key} differs: {av} vs {bv}")
+                if abs(a - b) > 1e-6 * max(1.0, abs(b)):
+                    hist.fail(f"{name}: {key} differs: {a} vs {b}")
             elif a != b:
                 hist.fail(f"{name}: {key} differs from {names[0]}")
     # 1-3. client history, per node.
@@ -1371,7 +1432,7 @@ def verify(cl, hist, sampler, deadline):
                               set(s["serial_ids"]) - hist.serial_acked,
                               set(), s["serial_ids"], label=f"{name}/serial "):
             hist.fail(msg)
-        uuid_rows = [str(x[0]) for x in cl.query(n, "SELECT id FROM uxt")]
+        uuid_rows = [str(x[0]) for x in query_rows(cl, n, "SELECT id FROM uxt")]
         for msg in verify_ids(set(hist.uuid_acked), set(hist.uuid_maybe), set(), uuid_rows,
                               label=f"{name}/uuid "):
             hist.fail(msg)

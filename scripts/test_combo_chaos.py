@@ -162,5 +162,60 @@ class LivenessTests(unittest.TestCase):
         self.assertFalse(cc.node_alive([{"t": 1.0}, {"t": 2.0}], now=120.0))
 
 
+class SubscribeCursorTests(unittest.TestCase):
+    def test_first_attach_replays_committed_prefix(self):
+        # A plain live SUBSCRIBE attaches at the WAL head: a commit made
+        # before the attach (the soak's missing 25-row batch) is skipped
+        # silently.  The initial cursor must replay from seq 0 instead.
+        sql = cc.subscribe_sql((0, -1))
+        self.assertIn("FROM_SEQ 0", sql)
+        self.assertIn("FROM_ORDINAL 0", sql)
+
+    def test_resume_uses_last_delivered_ordinal_plus_one(self):
+        sql = cc.subscribe_sql((4210, 24))
+        self.assertIn("FROM_SEQ 4210", sql)
+        self.assertIn("FROM_ORDINAL 25", sql)
+
+
+class StrictQueryTests(unittest.TestCase):
+    class FakeNode:
+        name = "node1"
+
+    def test_query_rows_fails_loudly_with_the_error_text(self):
+        class Cl:
+            def query(self, n, sql):
+                raise RuntimeError("not leader: node 1 is in raft failed-stop state; reads refused")
+        with self.assertRaises(cc.QueryError) as ctx:
+            cc.query_rows(Cl(), self.FakeNode(), "SELECT sum(px) FROM trades")
+        msg = str(ctx.exception)
+        self.assertIn("raft failed-stop state", msg)
+        self.assertIn("SELECT sum(px) FROM trades", msg)
+
+    def test_snapshot_node_never_reports_zero_from_an_error(self):
+        class Cl:
+            def query(self, n, sql):
+                raise RuntimeError("reads refused")
+            def status(self, n):
+                return {}
+        with self.assertRaises(cc.QueryError) as ctx:
+            cc.snapshot_node(Cl(), self.FakeNode())
+        self.assertIn("reads refused", str(ctx.exception))
+
+    def test_non_numeric_aggregate_is_a_failure_not_a_float_crash(self):
+        with self.assertRaises(cc.QueryError) as ctx:
+            cc.scalar_number([("ERROR", "not leader")], "SELECT sum(px) FROM trades")
+        self.assertIn("ERROR", str(ctx.exception))
+
+    def test_id_filter_never_discards_non_integer_rows(self):
+        with self.assertRaises(cc.QueryError):
+            cc.ids_of([("ERROR", "reads refused")], "SELECT id FROM trades")
+        self.assertEqual(cc.ids_of([(9,), (3,)], "SELECT id FROM trades"), [3, 9])
+
+    def test_real_numeric_aggregates_are_accepted(self):
+        import decimal
+        self.assertEqual(cc.scalar_number([(decimal.Decimal("12.5"),)], "q"), 12.5)
+        self.assertEqual(cc.scalar_number([(7,)], "q"), 7.0)
+
+
 if __name__ == "__main__":
     unittest.main()

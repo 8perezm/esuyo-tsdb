@@ -224,6 +224,10 @@ struct Plan {
     /// seqs; replaced by the generation scan at subscribe when a WAL
     /// and an explicit FROM_SEQ are present.
     intervals: Vec<NameInterval>,
+    /// Explicit `FROM_SEQ s, FROM_ORDINAL 0` asks for the record at `s` from
+    /// its first row. The producer's internal `(seq, 0)` cursor means
+    /// "seq fully consumed" and would otherwise skip the whole record.
+    explicit_first_ordinal: bool,
 }
 
 impl Plan {
@@ -616,6 +620,7 @@ fn build_plan(engine: &Arc<Engine>, spec: CopySpec) -> Result<(Plan, (u64, u64))
             live_only,
             fresh_cursor: sub.from_seq.is_none(),
             intervals,
+            explicit_first_ordinal: sub.from_seq.is_some() && sub.from_ordinal == 0,
         },
         cursor,
     ))
@@ -1253,6 +1258,11 @@ pub(crate) fn start_subscription(
         // The durable cursor is a local so it can be advanced while `plan`
         // is borrowed immutably for projection/encoding.
         let mut cursor = cursor;
+        // An explicit (seq, 0) cursor still owes the whole record at `seq`;
+        // the internal (seq, 0) written after a full record does not. Only
+        // the first scan treats `seq` as included, then it is normalised to
+        // the internal "consumed through seq" meaning.
+        let mut first_inclusive = plan.explicit_first_ordinal;
         let mut tick = interval(WAKE_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut prefix = copy_out_initial_prefix(&plan.copy_spec, &plan.defs);
@@ -1301,7 +1311,7 @@ pub(crate) fn start_subscription(
             if !plan.live_only {
                 if let (Some(wal), Some(state)) = (wal.as_ref(), state.as_ref()) {
                     let cap = state.applied_seq().min(wal.last_seq());
-                    let from = if cursor.1 > 0 {
+                    let from = if cursor.1 > 0 || first_inclusive {
                         cursor.0
                     } else {
                         cursor.0.saturating_add(1)
@@ -1460,8 +1470,8 @@ pub(crate) fn start_subscription(
                 // cursor behind an evicted tick it still owes is a clear
                 // error, never a silent skip.
                 let evicted = hub.last_evicted_seq();
-                let gap =
-                    evicted > cursor.0 || (cursor.1 > 0 && evicted == cursor.0 && evicted != 0);
+                let gap = evicted > cursor.0
+                    || ((cursor.1 > 0 || first_inclusive) && evicted == cursor.0 && evicted != 0);
                 if gap {
                     let e = Error::Unsupported(format!(
                         "SUBSCRIBE live cursor (seq {}, ordinal {}) fell out of the in-memory \
@@ -1473,7 +1483,7 @@ pub(crate) fn start_subscription(
                     send_error(&tx, &e).await;
                     break;
                 }
-                let ticks = hub.live_since_cursor(cursor, WAL_SCAN_RECORDS);
+                let ticks = hub.live_since_cursor(cursor, WAL_SCAN_RECORDS, first_inclusive);
                 let n_ticks = ticks.len();
                 for t in ticks {
                     let Some(rows) = t.rows.clone() else {
@@ -1667,6 +1677,10 @@ pub(crate) fn start_subscription(
                     }
                 }
             }
+            // The explicit cursor's first record has now been considered;
+            // (seq, 0) resumes its normal internal meaning "consumed through
+            // seq" on every later drain.
+            first_inclusive = false;
 
             if end || token.is_cancelled() {
                 break;
