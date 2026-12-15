@@ -2017,9 +2017,65 @@ pub fn apply_function_scalar(
                         }
                         match chars.next() {
                             Some('%') => out.push('%'),
-                            Some(kind @ ('s' | 'I' | 'L')) => {
+                            Some('.') => {
+                                // Precision form `%.Nf` (and `%.Ns`).
+                                let mut prec = String::new();
+                                while let Some(d) = chars.peek() {
+                                    if d.is_ascii_digit() {
+                                        prec.push(*d);
+                                        chars.next();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let kind = chars.next();
                                 let a = args.get(argi).copied().unwrap_or(ScalarRef::Null);
                                 argi += 1;
+                                let p = prec.parse::<usize>().unwrap_or(6).min(100);
+                                match (kind, a) {
+                                    (Some('f'), ScalarRef::Null) => out.push_str("NULL"),
+                                    (Some('f'), v) => {
+                                        let f = scalar_as_f64(v).unwrap_or(0.0);
+                                        out.push_str(&format!("{f:.p$}"));
+                                    }
+                                    (Some('s' | 'd' | 'I' | 'L'), v) => {
+                                        let s = scalar_to_text_string(v, dict).unwrap_or_default();
+                                        let s: String = s.chars().take(p).collect();
+                                        out.push_str(&s);
+                                    }
+                                    (other, _) => {
+                                        return Err(Error::Unsupported(format!(
+                                            "format() specifier %.{prec}{other:?}"
+                                        )))
+                                    }
+                                }
+                            }
+                            Some(kind @ ('s' | 'I' | 'L' | 'd' | 'f')) => {
+                                let a = args.get(argi).copied().unwrap_or(ScalarRef::Null);
+                                argi += 1;
+                                if kind == 'd' || kind == 'f' {
+                                    // PostgreSQL %d / %f format numeric
+                                    // arguments; %f uses six decimals.
+                                    if a.is_null() {
+                                        out.push_str("NULL");
+                                    } else if kind == 'd' {
+                                        match scalar_as_i64(a) {
+                                            Some(n) => out.push_str(&n.to_string()),
+                                            None => out.push_str(
+                                                &scalar_as_f64(a)
+                                                    .map(|f| (f as i64).to_string())
+                                                    .unwrap_or_default(),
+                                            ),
+                                        }
+                                    } else {
+                                        out.push_str(
+                                            &scalar_as_f64(a)
+                                                .map(|f| format!("{f:.6}"))
+                                                .unwrap_or_default(),
+                                        );
+                                    }
+                                    continue;
+                                }
                                 let s = scalar_to_text_string(a, dict);
                                 match kind {
                                     's' => out.push_str(&s.unwrap_or_default()),

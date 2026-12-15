@@ -2158,14 +2158,18 @@ rows:
   ```
 - **`EXPLAIN`** — one text column named `QUERY PLAN` describing the
   planned shape (scans, joins, filters, grouping, ordering, limits).
-  Only `FORMAT TEXT` is supported; other formats and options are
-  refused rather than approximated. `EXPLAIN ANALYZE` executes the
-  statement and appends measured rows scanned/returned, partitions
-  scanned and execution time lines.
+  `FORMAT TEXT` and `FORMAT JSON` are supported; other formats
+  (`YAML`, `XML`) are refused rather than approximated. `FORMAT JSON`
+  emits a PostgreSQL-shaped JSON array with a `Plan` object, returned
+  as `varchar` (OID 1043), not the `json` type (OID 114) — see
+  [Report-style SQL](#report-style-sql-pivot-unpivot-explain-json-and-compatibility).
+  `EXPLAIN ANALYZE` executes the statement and appends measured rows
+  scanned/returned, partitions scanned and execution time lines.
 
   ```sql
   EXPLAIN SELECT sym, count(*) FROM trades GROUP BY sym;
   EXPLAIN (ANALYZE, FORMAT TEXT) SELECT count(*) FROM trades;
+  EXPLAIN (FORMAT JSON) SELECT sym, count(*) FROM trades GROUP BY sym;
   ```
 - **Table-valued functions in `FROM`** — `generate_series` and `unnest`
   with constant arguments (literals, or parameters bound through the
@@ -2355,6 +2359,113 @@ PostgreSQL's documented output rules and an independent Python model
 the review harness in text format, and the binary-format fallback for
 jsonb/arrays is covered by both a wire-level unit test and the harness.
 
+## Report-style SQL: PIVOT, UNPIVOT, EXPLAIN JSON and compatibility
+
+These report-oriented features work on disk and in-memory tables,
+across day partitions, with NULLs and empty input, sealed/unsealed and
+deleted/updated rows, and on both the simple and extended (prepared)
+protocols. Extended-protocol `Describe` reports the same column names
+and wire types the query returns, so a client can bind and display the
+result without executing it.
+
+### PIVOT
+
+`PIVOT` turns rows into columns: one output column per value in an
+explicit `IN` list, each holding an aggregate. The SQL-standard form
+is a table factor in `FROM`:
+
+```sql
+SELECT * FROM trades
+  PIVOT (sum(qty) FOR sym IN ('AAPL' AS aapl, 'MSFT' AS msft));
+```
+
+Non-pivot, non-aggregate columns become the implicit `GROUP BY` keys.
+Multiple aggregates are allowed and are named `<value>_<aggregate>`:
+
+```sql
+SELECT d, "AAPL_sum_qty", "AAPL_count_qty"
+FROM trades PIVOT (sum(qty), count(qty) FOR sym IN ('AAPL','MSFT'));
+```
+
+A DuckDB-style statement form is also accepted and rewritten to the
+same plan; it requires an explicit `GROUP BY`:
+
+```sql
+PIVOT trades ON sym IN ('AAPL','MSFT') USING sum(qty) GROUP BY d;
+```
+
+`PIVOT IN (ANY)` and `IN (SELECT ...)` are refused (`0A000`) — dynamic
+column lists are not supported, so list the values explicitly. At most
+256 generated columns are allowed. `NULL` aggregate inputs follow
+normal aggregate semantics (`sum` ignores NULLs and is NULL when no
+row matches; `count` is 0). With no input rows the result is empty but
+the schema is still reported. String `GROUP BY` keys are inferred as
+`SYMBOL` internally; both `SYMBOL` and `TEXT` are `varchar` (OID 1043)
+on the wire, so `Describe` matches PostgreSQL.
+
+### UNPIVOT
+
+`UNPIVOT` is the inverse: it turns columns into rows, one row per
+listed column, with a value column and a name column:
+
+```sql
+SELECT * FROM wide UNPIVOT (qty FOR sym IN (aapl, msft));
+```
+
+NULLs are excluded by default; `INCLUDE NULLS` keeps them as rows with
+a NULL value:
+
+```sql
+SELECT * FROM wide UNPIVOT INCLUDE NULLS (qty FOR sym IN (aapl, msft));
+```
+
+### `EXPLAIN (FORMAT JSON)`
+
+`FORMAT JSON` emits a PostgreSQL-shaped JSON array with a `Plan`
+object (`Node Type`, `Relation Name`, `Plans`, …); `ANALYZE` adds
+`Actual Rows`/`Actual Loops` and a top-level `Execution Time`. The
+column is `QUERY PLAN` of type `varchar` (OID 1043), not `json` (OID
+114), because the engine has no JSON type. `FORMAT YAML`/`XML` are
+refused.
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT * FROM trades;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM trades;
+```
+
+### FETCH and other compatibility shapes
+
+- `FETCH FIRST|NEXT n ROWS ONLY` lowers to `LIMIT` (optionally with
+  `OFFSET`); `WITH TIES` and `PERCENT` are refused. `LIMIT ALL` also
+  works. `VALUES` is usable as a query source.
+- `GROUPING()`/`GROUPING_ID()`, `IS DISTINCT FROM`, simple `CASE`,
+  `||` with NULL propagation, regex `~`/`~*`, `ILIKE`, `position()`
+  and `BETWEEN SYMMETRIC` work as in PostgreSQL.
+- Row constructors compare lexicographically with PostgreSQL NULL
+  semantics: `ROW(1,2) < (1,3)`, `(1,2) = (1,2)`. Comparing rows of
+  different lengths is a type error.
+- `ORDER BY expr USING <|>|<=|>=` maps to `ASC`/`DESC` (with `<=` and
+  `>=` behaving the same as `<` and `>`); other operators are refused.
+- Scalar helpers: `to_hex(n)`, `md5(text)`, `translate(s, from, to)`,
+  `overlay(s PLACING r FROM i [FOR n])`,
+  `format(...)` (`%s`, `%d`, `%f`, `%.Nf`, `%I`, `%L`, `%%`; width and
+  position forms are refused), `LIKE ... ESCAPE`, `SIMILAR TO` /
+  `NOT SIMILAR TO`.
+- `TABLESAMPLE` is refused (`0A000`) rather than silently returning
+  all rows. `encode()`/`decode()` are refused because `BYTEA` is not
+  supported — use `to_hex()`/`md5()` for hex output.
+
+```sql
+SELECT sym, qty FROM trades ORDER BY qty USING <;
+SELECT md5('abc'), to_hex(255), translate('abcde','abc','XY');
+SELECT 'a_c%d' LIKE 'a\_c\%d' ESCAPE '\';   -- t
+SELECT 5 BETWEEN SYMMETRIC 10 AND 1;       -- t
+SELECT sym FROM trades FETCH FIRST 2 ROWS ONLY;
+```
+
+See `tests/report_sql.rs` for examples checked against an independent
+Python model.
+
 ## Limits and differences from PostgreSQL
 
 Differences that will bite if you assume stock PostgreSQL behaviour,
@@ -2424,6 +2535,14 @@ each verified against the code/tests on this branch:
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
   [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
   Unknown features fail with `0A000` and the connection stays usable.
+- **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` is refused
+  rather than silently returning all rows; `encode()`/`decode()` are
+  refused (no `BYTEA`). Dynamic `PIVOT` (`IN (ANY)`, `IN (SELECT …)`)
+  and DuckDB `PIVOT` without an explicit `IN` list/`GROUP BY` are
+  refused; `WITH TIES`/`PERCENT` on `FETCH`, `FORMAT YAML`/`XML` on
+  `EXPLAIN`, and non-`< > <= >=` ordering operators in `ORDER BY ...
+  USING` are refused. See
+  [Report-style SQL](#report-style-sql-pivot-unpivot-explain-json-and-compatibility).
 - **Types and values:** storage widths are `bool` 1 B (no NULL),
   `smallint` 2 B, `integer` 4 B, `long`/`timestamp`/`float` 8 B,
   `real` 4 B, `numeric(p,s)` 8 B (`p ≤ 18`) or 16 B (`19 ≤ p ≤ 38`),

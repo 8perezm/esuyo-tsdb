@@ -1044,8 +1044,14 @@ pub fn execute_plan<'a>(
         LogicalPlan::RenameTable { old, new } => {
             execute_rename(engine, old, new, stats.cancel_token())
         }
-        LogicalPlan::Explain { inner, analyze } => {
+        LogicalPlan::Explain {
+            inner,
+            analyze,
+            json,
+        } => {
             let mut lines = super::query_shapes::explain_lines(inner);
+            let mut actual_rows = 0usize;
+            let mut elapsed_ms = 0.0f64;
             if *analyze {
                 let started = std::time::Instant::now();
                 let mut inner_stats = ExecStats {
@@ -1055,12 +1061,14 @@ pub fn execute_plan<'a>(
                 match inner.as_ref() {
                     LogicalPlan::Select(qp) => {
                         let rs = execute_query(engine, qp, dict, now_ns, &mut inner_stats)?;
-                        lines.push(format!("Rows returned: {}", rs.rows().len()));
+                        actual_rows = rs.rows().len();
+                        lines.push(format!("Rows returned: {actual_rows}"));
                     }
                     _ => {
                         let rs = execute_plan(engine, inner, dict, now_ns, &mut inner_stats)?;
                         if let QueryResult::Rows(rs) = rs {
-                            lines.push(format!("Rows returned: {}", rs.rows().len()));
+                            actual_rows = rs.rows().len();
+                            lines.push(format!("Rows returned: {actual_rows}"));
                         }
                     }
                 }
@@ -1069,15 +1077,25 @@ pub fn execute_plan<'a>(
                     inner_stats.partitions_scanned
                 ));
                 lines.push(format!("Rows scanned: {}", inner_stats.rows_scanned));
-                lines.push(format!(
-                    "Execution time: {:.3} ms",
-                    started.elapsed().as_secs_f64() * 1e3
-                ));
+                elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+                lines.push(format!("Execution time: {elapsed_ms:.3} ms"));
             }
-            let rows: Vec<Vec<Value>> = lines.into_iter().map(|l| vec![Value::Text(l)]).collect();
+            let text = if *json {
+                super::explain_json::build(engine, inner, *analyze, actual_rows, elapsed_ms)
+            } else {
+                lines.join("\n")
+            };
+            // FORMAT TEXT keeps one line per row (existing behaviour);
+            // FORMAT JSON is a single JSON document in one row. Both are
+            // carried as text on the wire; see docs/USER-GUIDE.md.
+            let rows: Vec<Vec<Value>> = if *json {
+                vec![vec![Value::Text(text)]]
+            } else {
+                lines.into_iter().map(|l| vec![Value::Text(l)]).collect()
+            };
             Ok(QueryResult::Rows(ResultSet::from_rows(
-                vec!["QUERY PLAN".to_string()],
-                &[SqlType::Text],
+                vec![super::explain_json::result_column_name()],
+                &[super::explain_json::result_type()],
                 rows,
             )?))
         }
@@ -30413,6 +30431,12 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 }
                 (RelCol::Symbol(v), _) => v.push(SYMBOL_NULL),
                 (RelCol::Timestamp(v), Value::Timestamp(ns)) => v.push(ns),
+                // DATEs are stored as start-of-day nanoseconds, exactly
+                // like TIMESTAMPs. Without this arm a DATE projected by a
+                // derived table / DISTINCT ON rewrite fell into the `_`
+                // branch and silently became NULL (report-style queries
+                // lost their dates). Keep it next to the Timestamp arm.
+                (RelCol::Timestamp(v), Value::Date(ns)) => v.push(ns),
                 (RelCol::Timestamp(v), Value::Long(x)) => v.push(x),
                 (RelCol::Timestamp(v), _) => v.push(i64::MIN),
                 (RelCol::Text(v), Value::Text(s)) => v.push(Some(s)),
