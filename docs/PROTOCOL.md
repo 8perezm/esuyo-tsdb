@@ -35,6 +35,8 @@ ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
 | `--max-message-bytes <n>` | `16777216` (16 MiB) | handler-level query/parse size cap (`54000` on excess) |
 | `--copy-chunk-rows <n>` | `100000` | rows per COPY chunk (see COPY commit semantics below) |
 | `--result-memory-limit-bytes <n>` | `0` (off) | rejects a materialised result over the limit with `53200` *after* building it (does not bound memory); `SET esuyo_result_memory_limit` overrides per session |
+| `--query-memory-limit-bytes <n>` | half of physical memory | per-statement materialisation budget: oversized sorts / GROUP BY / windows / joins fail with `53200` *while* being built; env `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, session `SET esuyo_query_memory_limit` (`0` disables) |
+| `--total-memory-limit-bytes <n>` | three quarters of physical memory | process-wide budget across active statements; env `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`. See `docs/MEMORY.md` |
 | `--log-queries` | off | one stderr line per statement (for capturing real-client SQL, e.g. what `psql -E` sends for a meta-command) |
 | `--metrics-listen <addr\|off>` | `off` | HTTP `/health`/`/ready`/`/metrics` listen address (see `docs/OPERATIONS.md`) |
 | `--metrics-allow-non-loopback` | off | explicit opt-in for a non-loopback `--metrics-listen` address |

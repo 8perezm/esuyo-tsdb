@@ -39,6 +39,8 @@ Options:
   --max-message-bytes <n>  Maximum query message size in bytes (default 16777216)
   --copy-chunk-rows <n>    Rows per invisible chunk during COPY FROM STDIN (default 100000; the whole COPY is atomic — a failed COPY lands zero rows)
   --result-memory-limit-bytes <n>  Per-query result-memory guard for shapes that must materialise: REJECTS an oversized result with SQLSTATE 53200 after building it (does not bound memory). Default 0 = off; overridable per session via SET esuyo_result_memory_limit
+  --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default half of physical memory). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit
+  --total-memory-limit-bytes <n>  Process-wide budget across all active statements (bytes, 0 = off, default three quarters of physical memory). Env ESUYO_TOTAL_MEMORY_LIMIT_BYTES
   --log-queries            Log every query to stderr (useful for capturing real-client SQL, e.g. psql -E output)
   --role <leader|replica|standalone>  Node role (default standalone; persisted in <data-dir>/.repl_state)
   --repl-listen <addr|off> Replication listen address (default 127.0.0.1:5433 for leader/replica)
@@ -102,6 +104,8 @@ struct Args {
     max_message_bytes: usize,
     copy_chunk_rows: usize,
     result_memory_limit_bytes: u64,
+    query_memory_limit_bytes: u64,
+    total_memory_limit_bytes: u64,
     log_queries: bool,
     help: bool,
     role: Option<Role>,
@@ -217,6 +221,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         max_message_bytes: 16 * 1024 * 1024,
         copy_chunk_rows: 100_000,
         result_memory_limit_bytes: 0,
+        query_memory_limit_bytes: EngineOptions::default().query_memory_limit_bytes,
+        total_memory_limit_bytes: EngineOptions::default().total_memory_limit_bytes,
         log_queries: false,
         help: false,
         role: None,
@@ -309,6 +315,18 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 args.result_memory_limit_bytes = v.parse().map_err(|_| {
                     format!("--result-memory-limit-bytes expects a number, got {v}")
                 })?;
+            }
+            "--query-memory-limit-bytes" => {
+                let v = take_value(&mut i)?;
+                args.query_memory_limit_bytes = v
+                    .parse()
+                    .map_err(|_| format!("--query-memory-limit-bytes expects a number, got {v}"))?;
+            }
+            "--total-memory-limit-bytes" => {
+                let v = take_value(&mut i)?;
+                args.total_memory_limit_bytes = v
+                    .parse()
+                    .map_err(|_| format!("--total-memory-limit-bytes expects a number, got {v}"))?;
             }
             "--role" => {
                 let v = take_value(&mut i)?;
@@ -445,6 +463,16 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         "--result-memory-limit-bytes" => {
                             args.result_memory_limit_bytes = value.parse().map_err(|_| {
                                 format!("--result-memory-limit-bytes expects a number, got {value}")
+                            })?;
+                        }
+                        "--query-memory-limit-bytes" => {
+                            args.query_memory_limit_bytes = value.parse().map_err(|_| {
+                                format!("--query-memory-limit-bytes expects a number, got {value}")
+                            })?;
+                        }
+                        "--total-memory-limit-bytes" => {
+                            args.total_memory_limit_bytes = value.parse().map_err(|_| {
+                                format!("--total-memory-limit-bytes expects a number, got {value}")
                             })?;
                         }
                         "--role" => {
@@ -1134,14 +1162,22 @@ async fn run() -> ExitCode {
         if let Some(state) = &repl_state {
             Arc::new(Engine::in_memory_with_options(EngineOptions {
                 replication: Some(Arc::clone(state)),
+                query_memory_limit_bytes: args.query_memory_limit_bytes,
+                total_memory_limit_bytes: args.total_memory_limit_bytes,
                 ..EngineOptions::default()
             }))
         } else {
-            Arc::new(Engine::in_memory())
+            Arc::new(Engine::in_memory_with_options(EngineOptions {
+                query_memory_limit_bytes: args.query_memory_limit_bytes,
+                total_memory_limit_bytes: args.total_memory_limit_bytes,
+                ..EngineOptions::default()
+            }))
         }
     } else {
         let opts = EngineOptions {
             replication: repl_state.clone(),
+            query_memory_limit_bytes: args.query_memory_limit_bytes,
+            total_memory_limit_bytes: args.total_memory_limit_bytes,
             ..EngineOptions::default()
         };
         match Engine::open_with_options(&data_dir, opts) {
@@ -1316,6 +1352,8 @@ async fn run() -> ExitCode {
         max_message_bytes: args.max_message_bytes,
         copy_chunk_rows: args.copy_chunk_rows,
         result_memory_limit_bytes: args.result_memory_limit_bytes,
+        query_memory_limit_bytes: args.query_memory_limit_bytes,
+        total_memory_limit_bytes: args.total_memory_limit_bytes,
         log_queries: args.log_queries,
         replication: repl_state.clone(),
         // PUBSUB design §7 defaults (100k seq / 30 s / 16 producers);

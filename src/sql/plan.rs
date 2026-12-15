@@ -588,6 +588,9 @@ pub enum WindowFunc {
     Ratios,
     /// `fills(x)` — forward-fill NULLs in-partition.
     Fills,
+    /// `ema(x, n)` — span-`n` exponential moving average over the whole
+    /// partition prefix. `offset` carries `n`; alpha is `2/(n+1)`.
+    Ema,
 }
 
 /// One frame bound (`ROWS` offsets or default `RANGE` peers).
@@ -7997,6 +8000,36 @@ impl<'a> ExprPlanner<'a> {
                 };
                 (func, arg, star, n, None, ty)
             }
+            "ema" => {
+                if distinct {
+                    return unsupported("DISTINCT in ema");
+                }
+                if arg_asts.len() != 2 {
+                    return type_error("ema expects exactly two arguments: ema(value, span)");
+                }
+                if frame.is_some() {
+                    return unsupported(
+                        "ema OVER (...) with a frame (ema always uses the whole prefix)",
+                    );
+                }
+                let a = arg_expr(self, 0)?;
+                require_numeric(a.ty(), "ema")?;
+                let span = match arg_asts.get(1) {
+                    Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))) => {
+                        let n = const_u64_literal(e).ok_or_else(|| {
+                            Error::TypeError("ema span must be a positive integer constant".into())
+                        })?;
+                        if n == 0 {
+                            return type_error("ema span must be positive");
+                        }
+                        n
+                    }
+                    _ => {
+                        return type_error("ema span must be a positive integer constant");
+                    }
+                };
+                (WindowFunc::Ema, Some(a), false, span, None, SqlType::Float)
+            }
             "deltas" | "ratios" => {
                 if distinct {
                     return unsupported(format!("DISTINCT in {name}"));
@@ -8178,6 +8211,24 @@ impl<'a> ExprPlanner<'a> {
         if !within.is_empty() {
             return unsupported(format!("WITHIN GROUP with {}", func.as_str()));
         }
+        if func.is_moment() {
+            if arg_asts.len() != 2 {
+                return type_error(format!("{} expects exactly two arguments", func.as_str()));
+            }
+            let x = expr_arg(self, &arg_asts[0])?;
+            let y = expr_arg(self, &arg_asts[1])?;
+            require_numeric(x.ty(), func.as_str())?;
+            require_numeric(y.ty(), func.as_str())?;
+            return Ok(self.register_aggregate(AggregateDef {
+                func,
+                arg: Some(x),
+                extra_args: vec![y],
+                delim: None,
+                distinct: false,
+                star: false,
+                ty: SqlType::Float,
+            }));
+        }
         if arg_asts.len() != 2 {
             return type_error(format!("{} expects exactly two arguments", func.as_str()));
         }
@@ -8313,7 +8364,10 @@ impl<'a> ExprPlanner<'a> {
             | AggFunc::PercentileDisc
             | AggFunc::WAvg
             | AggFunc::VWap
-            | AggFunc::WeightedSum => {
+            | AggFunc::WeightedSum
+            | AggFunc::CovarSamp
+            | AggFunc::CovarPop
+            | AggFunc::Corr => {
                 return Err(Error::Unsupported(
                     "financial aggregate reached the generic planner".into(),
                 ))

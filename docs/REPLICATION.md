@@ -248,15 +248,17 @@ allocating the frame buffer (and, for secure frames, a
 minimum-length check first); handshake frames, read from peers that
 have not authenticated yet, are capped at 64 KiB
 (`MAX_HANDSHAKE_FRAME`). Sequence numbers start at 0 per direction
-and increase by exactly one per frame. `PROTO_VERSION = 4`. All multi-byte integers in payloads
-are LE. **Protocol v4 is a stop-all upgrade from v3** (which was
+and increase by exactly one per frame. `PROTO_VERSION = 5`. All multi-byte integers in payloads
+are LE. **Protocol v5 is a stop-all upgrade from v4** (v4 was itself a stop-all upgrade from v3, which was
 itself a stop-all upgrade from v2, which was a stop-all upgrade from
 v1, where only the client was authenticated and frames relied on the
 WAL CRC). v3 followers cannot decode the UUID column data tag 12 or
 the UUID default schema tag 11; an old follower would silently skip
 UUID WAL records and diverge while ACKing, so v4 refuses those peers
 at the handshake. Likewise v2 followers silently skipped WAL record
-kinds 17–19 and numeric data tags 8–10 and were refused by v3.
+kinds 17–19 and numeric data tags 8–10 and were refused by v3. v4
+followers cannot decode the layout/overlay record kinds 20 (compress),
+21 (vacuum) and 22 (update), so v5 refuses them at the handshake too.
 There is no rolling compatibility and no downgrade — a node refuses
 any peer advertising another protocol version with an error naming
 the expected version, and a secret-holding client refuses a server

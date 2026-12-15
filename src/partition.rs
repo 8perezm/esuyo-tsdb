@@ -5602,15 +5602,20 @@ pub struct Partition {
     /// snapshot keeps the pre-update image for its whole duration.
     updated_state: Option<Arc<UpdatedState>>,
     /// Materialised patched fixed-width columns, keyed by
-    /// `(update txid, patch ordinal, base byte length)` and shared
-    /// with snapshot clones like the decoded cells. The byte-length
-    /// key makes append growth re-materialise instead of serving a
-    /// short image; entries live as long as the cache (never evicted
-    /// under a live borrow, `recover`/`close` reset the whole cache).
-    updated_cache: Arc<Mutex<UpdatedFixedCache>>,
+    /// `(update txid, patch ordinal, base byte length)`. Unlike the
+    /// decoded-compression cache these are deliberately NOT shared
+    /// with snapshot clones: a full patched column is O(partition
+    /// rows) bytes, so after many small UPDATEs a shared cache would
+    /// retain one stale full-column image per past txid forever. A
+    /// per-snapshot cache is freed when the statement's snapshot
+    /// drops, bounding resident overlay memory by concurrent readers
+    /// instead of by the number of updates ever applied. The
+    /// byte-length key still makes append growth re-materialise.
+    updated_cache: Mutex<UpdatedFixedCache>,
     /// Materialised patched variable-numeric `(offsets, blob)` pairs,
     /// keyed by `(update txid, patch ordinal, offsets entry count)`.
-    updated_var_cache: Arc<Mutex<UpdatedVarCache>>,
+    /// Per-snapshot for the same memory-bound reason as `updated_cache`.
+    updated_var_cache: Mutex<UpdatedVarCache>,
     /// Compression plan for the generation this handle opened
     /// (shared with snapshot clones, like the mmap cells; `None` plan
     /// on a raw generation = today's path exactly).
@@ -5654,8 +5659,8 @@ impl Partition {
             cluster_cache: Arc::new(Mutex::new(None)),
             deleted_state: None,
             updated_state: None,
-            updated_cache: Arc::new(Mutex::new(HashMap::new())),
-            updated_var_cache: Arc::new(Mutex::new(HashMap::new())),
+            updated_cache: Mutex::new(HashMap::new()),
+            updated_var_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -5785,8 +5790,11 @@ impl Partition {
             cluster_cache: Arc::clone(&self.cluster_cache),
             deleted_state: self.deleted_state.clone(),
             updated_state: self.updated_state.clone(),
-            updated_cache: Arc::clone(&self.updated_cache),
-            updated_var_cache: Arc::clone(&self.updated_var_cache),
+            // Fresh overlay caches per snapshot: a materialised patched
+            // column is O(rows) bytes; sharing it would retain one stale
+            // full image per past update txid until close (unbounded).
+            updated_cache: Mutex::new(HashMap::new()),
+            updated_var_cache: Mutex::new(HashMap::new()),
             compression: Arc::clone(&self.compression),
             decoded: Arc::clone(&self.decoded),
             cz_mmaps: Arc::clone(&self.cz_mmaps),
@@ -5818,6 +5826,14 @@ impl Partition {
     /// Pin (or clear) this handle's UPDATE overlay. Seeding at
     /// snapshot acquisition and publish mirror the tombstone pinning.
     pub(crate) fn set_updated_state(&mut self, state: Option<Arc<UpdatedState>>) {
+        if self.updated_state.as_ref().map(|s| s.txid) != state.as_ref().map(|s| s.txid) {
+            // Drop any materialised image of the previous overlay.
+            // With per-snapshot caches this is a defensive bound for a
+            // cached template that is read directly (no live borrow can
+            // exist here: this method needs `&mut self`).
+            crate::lock(&self.updated_cache).clear();
+            crate::lock(&self.updated_var_cache).clear();
+        }
         self.updated_state = state;
     }
 
@@ -5872,8 +5888,8 @@ impl Partition {
         // never carry a pre-recovery pin across truncation.
         self.deleted_state = None;
         self.updated_state = None;
-        self.updated_cache = Arc::new(Mutex::new(HashMap::new()));
-        self.updated_var_cache = Arc::new(Mutex::new(HashMap::new()));
+        self.updated_cache = Mutex::new(HashMap::new());
+        self.updated_var_cache = Mutex::new(HashMap::new());
         Ok(report)
     }
 
@@ -5903,8 +5919,8 @@ impl Partition {
         *crate::lock(&self.row_count_hint) = None;
         self.deleted_state = None;
         self.updated_state = None;
-        self.updated_cache = Arc::new(Mutex::new(HashMap::new()));
-        self.updated_var_cache = Arc::new(Mutex::new(HashMap::new()));
+        self.updated_cache = Mutex::new(HashMap::new());
+        self.updated_var_cache = Mutex::new(HashMap::new());
         Ok(())
     }
 
@@ -7195,6 +7211,51 @@ mod tests {
                 typmod: -1,
             },
         ]
+    }
+
+    #[test]
+    fn snapshot_clone_gets_fresh_overlay_caches() {
+        // A materialised patched column is O(rows) bytes. Sharing it
+        // across snapshots retained one full image per past update txid;
+        // each snapshot now owns its cache and frees it on drop.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut part = Partition::new(
+            dir.path().to_path_buf(),
+            Date::new(2026, 12, 11).expect("date"),
+            "t".to_string(),
+            schema(),
+        );
+        crate::lock(&part.updated_cache).insert((7, 0, 16), Arc::new(vec![0u128; 1]));
+        crate::lock(&part.updated_var_cache).insert((7, 0, 2), Arc::new((vec![0, 8], vec![])));
+        assert_eq!(crate::lock(&part.updated_cache).len(), 1);
+
+        let clone = part.snapshot_clone(10);
+        assert!(
+            crate::lock(&clone.updated_cache).is_empty(),
+            "a new snapshot must not inherit stale full-column images"
+        );
+        assert!(crate::lock(&clone.updated_var_cache).is_empty());
+        assert_eq!(
+            crate::lock(&part.updated_cache).len(),
+            1,
+            "the template keeps its own cache until its overlay changes"
+        );
+
+        // Re-pinning a different overlay drops the template's stale
+        // image too (defensive: no live borrow can exist under &mut).
+        let pointer = UpdatedPointer {
+            txid: 9,
+            gen_name: "-".to_string(),
+            layout: LayoutDesc::default(),
+            snapshot_end: 10,
+            patch_count: 0,
+            file_len: 0,
+            crc32c: 0,
+        };
+        let state = Arc::new(UpdatedState::from_validated(&pointer, Vec::new()));
+        part.set_updated_state(Some(state));
+        assert!(crate::lock(&part.updated_cache).is_empty());
+        assert!(crate::lock(&part.updated_var_cache).is_empty());
     }
 
     fn var_schema() -> Vec<ColumnDef> {

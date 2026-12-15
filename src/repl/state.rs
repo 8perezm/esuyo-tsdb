@@ -1082,7 +1082,11 @@ impl ReplState {
             RecordKind::TxBegin { txid, .. }
             | RecordKind::TxChunk { txid, .. }
             | RecordKind::TxCommit { txid, .. }
-            | RecordKind::TxAbort { txid } => g.settled_txs.contains(txid),
+            | RecordKind::TxAbort { txid }
+            | RecordKind::DeleteBegin { txid, .. }
+            | RecordKind::DeleteChunk { txid, .. }
+            | RecordKind::DeleteCommitMarker { txid, .. }
+            | RecordKind::DeleteAbort { txid } => g.settled_txs.contains(txid),
             _ => true,
         }
     }
@@ -1301,10 +1305,18 @@ impl ReplState {
         self.pipeline_submit_lock.try_lock_for(timeout)
     }
 
+    /// Take an in-flight pipeline slot that reserves no rows, so barriers
+    /// drain a record that appends nothing. Caller must hold the submit lock.
+    pub(crate) fn pipeline_reserve_slot(&self) {
+        self.lock_inner().pipeline_in_flight += 1;
+    }
+
     /// Reserve positional `start_row`s for one pipelined statement.
-    /// `specs` are `(table, date, rows, physical_seed)`; the seed is
-    /// the partition's physical row count, used only the FIRST time
-    /// a key is seen. Entries persist across statements (cleared by
+    /// `specs` are `(table, date, rows)`; `seed` supplies a missing
+    /// key's initial counter from the partition's physical row
+    /// count and is invoked only the FIRST time a key is seen
+    /// (never for a key an in-flight statement already reserved).
+    /// Entries persist across statements (cleared by
     /// the barrier and by [`Self::pipeline_clear_if_idle`] — always
     /// under the submit lock with nothing in flight): reseeding
     /// mid-flight would race
@@ -1315,19 +1327,58 @@ impl ReplState {
     /// entry at its reserve), so the seed read under the submit
     /// lock is stable. Caller must hold the submit lock. Bumps the
     /// in-flight count by one (per statement).
-    pub(crate) fn pipeline_reserve(&self, specs: &[(String, Date, u64, u64)]) -> Vec<u64> {
+    pub(crate) fn pipeline_reserve(
+        &self,
+        specs: &[(String, Date, u64)],
+        seed: &dyn Fn(&str, Date) -> Result<u64>,
+    ) -> Result<Vec<u64>> {
         let mut g = self.lock_inner();
+        // Lazy seeding: a present entry means an in-flight statement
+        // already reserved this key, so the seed (a physical-count
+        // read the caller holds the submit lock across) is only
+        // paid on a genuine miss — mid-flight statements on a busy
+        // pipeline skip it entirely. Collect every missing seed
+        // before inserting any, so a seed error leaves no partial
+        // counter state behind.
+        let mut seeds: Vec<((String, Date), u64)> = Vec::new();
+        for (table, date, _) in specs {
+            let key = (table.clone(), *date);
+            if !g.pipeline_entries.contains_key(&key) && !seeds.iter().any(|(k, _)| k == &key) {
+                seeds.push((key, seed(table, *date)?));
+            }
+        }
+        for (key, value) in seeds {
+            g.pipeline_entries.entry(key).or_insert(value);
+        }
         let mut starts = Vec::with_capacity(specs.len());
-        for (table, date, rows, seed) in specs {
+        for (table, date, rows) in specs {
             let entry = g
                 .pipeline_entries
-                .entry((table.clone(), *date))
-                .or_insert(*seed);
+                .get_mut(&(table.clone(), *date))
+                .expect("pipeline_reserve: key seeded or present");
             starts.push(*entry);
             *entry += rows;
         }
         g.pipeline_in_flight += 1;
-        starts
+        Ok(starts)
+    }
+
+    /// Seed the positional counter for one `(table, date)` key with
+    /// an explicit next-`start_row`, replacing any entry. Used by the
+    /// chunked mem-DELETE commit at the moment its marker is
+    /// appended (submit lock + pipeline barrier held, counters just
+    /// cleared by the barrier drain): the marker will physically
+    /// shrink the mem partition when it applies, but its
+    /// fsync+apply finish runs off-lock, so an INSERT reserving in
+    /// that window would otherwise seed from the still-unshrunk
+    /// physical count and hand out a `start_row` the apply then
+    /// (correctly) rejects as a log gap. Seeding the post-shrink
+    /// count here makes those reservations name the positions the
+    /// columns will have when the INSERT's turn comes — the marker
+    /// is ahead of them in WAL order and applies first.
+    pub(crate) fn pipeline_seed_entry(&self, table: &str, date: Date, value: u64) {
+        let mut g = self.lock_inner();
+        g.pipeline_entries.insert((table.to_string(), date), value);
     }
 
     /// Undo a reservation whose statement never reached the WAL
@@ -1803,6 +1854,49 @@ mod tests {
         state
             .set_applied_persisted(5)
             .expect("persist after disarm");
+    }
+
+    /// A mem-DELETE marker seeds the post-shrink positional counter
+    /// at append time (barrier held): an INSERT reserving after the
+    /// barrier drops but before the marker's off-lock finish applies
+    /// must use the seeded post-shrink `start_row`, not its physical
+    /// seed read from the still-unshrunk columns (which would
+    /// LogGap-poison at apply, the marker being ahead of it in WAL
+    /// order). Once the pipeline drains idle the counter clears and
+    /// the next reserve reseeds from the physical count as usual.
+    #[test]
+    fn pipeline_seed_entry_wins_over_physical_seed_until_idle_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        let date = Date::parse("2026.12.11").expect("date");
+        state.pipeline_seed_entry("m", date, 59);
+        let starts = state
+            .pipeline_reserve(&[("m".to_string(), date, 1)], &|_, _| Ok(62))
+            .expect("reserve");
+        assert_eq!(starts, vec![59], "seeded post-shrink counter must win");
+        let starts = state
+            .pipeline_reserve(&[("m".to_string(), date, 1)], &|_, _| Ok(62))
+            .expect("reserve");
+        assert_eq!(starts, vec![60]);
+        // Keys the marker did not seed still take the caller's seed.
+        let other = state
+            .pipeline_reserve(&[("other".to_string(), date, 2)], &|_, _| Ok(7))
+            .expect("reserve");
+        assert_eq!(other, vec![7]);
+        // Drain to idle: counters clear, next reserve reseeds.
+        state.pipeline_complete();
+        state.pipeline_complete();
+        state.pipeline_complete();
+        let _submit = state.pipeline_submit_lock();
+        state.pipeline_clear_if_idle();
+        let starts = state
+            .pipeline_reserve(&[("m".to_string(), date, 1)], &|_, _| Ok(59))
+            .expect("reserve");
+        assert_eq!(
+            starts,
+            vec![59],
+            "idle clear must reseed from physical count"
+        );
     }
 
     /// A layout fence must survive a restart, and must only clear once

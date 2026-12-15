@@ -764,43 +764,53 @@ fn inserts_vs_mem_delete_barrier_exact_count() {
     engine
         .execute("CREATE TABLE m (ts TIMESTAMP, n LONG)")
         .expect("create");
-    engine
-        .execute(
-            "INSERT INTO m VALUES \
-             ('2026-12-11 10:00:00', -1), ('2026-12-11 10:00:01', -2), \
-             ('2026-12-11 10:00:02', -3)",
-        )
-        .expect("seed negatives");
-    let mut handles = Vec::new();
-    for id in 0..4 {
-        let engine = Arc::clone(&engine);
-        handles.push(std::thread::spawn(move || {
-            for i in 0..15 {
-                let n = 1000 + id * 100 + i;
-                engine
-                    .execute(&format!(
-                        "INSERT INTO m VALUES ('2026-12-11 11:00:00', {n})"
-                    ))
-                    .expect("insert racing mem DELETE must succeed");
-            }
-        }));
+    // Repeat the race: the failure window (an INSERT reserving its
+    // start_row after the DELETE marker appended but before the
+    // marker's off-lock finish applied the shrink) is timing
+    // dependent, so one round occasionally passed with stale
+    // pre-shrink reservations. Twelve rounds make a regression
+    // practically certain to surface while the fixed code passes
+    // deterministically.
+    const ROUNDS: i64 = 12;
+    for round in 0..ROUNDS {
+        engine
+            .execute(
+                "INSERT INTO m VALUES \
+                 ('2026-12-11 10:00:00', -1), ('2026-12-11 10:00:01', -2), \
+                 ('2026-12-11 10:00:02', -3)",
+            )
+            .expect("seed negatives");
+        let mut handles = Vec::new();
+        for id in 0..4 {
+            let engine = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..15 {
+                    let n = 1000 + round * 1000 + id * 100 + i;
+                    engine
+                        .execute(&format!(
+                            "INSERT INTO m VALUES ('2026-12-11 11:00:00', {n})"
+                        ))
+                        .expect("insert racing mem DELETE must succeed");
+                }
+            }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        engine
+            .execute("DELETE FROM m WHERE n < 0")
+            .expect("mem delete racing inserts");
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+        assert_eq!(
+            count(&engine, "m"),
+            (round + 1) * 60,
+            "round {round}: worker inserts survive, negatives deleted"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "round {round}: mem DELETE race must not poison"
+        );
     }
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    engine
-        .execute("DELETE FROM m WHERE n < 0")
-        .expect("mem delete racing inserts");
-    for h in handles {
-        h.join().expect("worker panicked");
-    }
-    assert_eq!(
-        count(&engine, "m"),
-        60,
-        "seed inserts survive, negatives deleted"
-    );
-    assert!(
-        state.apply_poison().is_none(),
-        "mem DELETE race must not poison"
-    );
 }
 
 /// Auto-seal vacuum vs persistent pipeline entries (clustered disk

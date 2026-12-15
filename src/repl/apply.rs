@@ -117,6 +117,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::AlterTable { table: name, .. }
         | RecordKind::RepairPartitions { table: name, .. }
         | RecordKind::DeleteCommit { table: name, .. }
+        | RecordKind::DeleteBegin { table: name, .. }
+        | RecordKind::DeleteCommitMarker { table: name, .. }
         | RecordKind::UpdateCommit { table: name, .. }
         | RecordKind::CompressPartition { table: name, .. }
         | RecordKind::VacuumPartition { table: name, .. }
@@ -139,6 +141,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::SeqSetVal { .. }
         | RecordKind::TxChunk { .. }
         | RecordKind::TxAbort { .. }
+        | RecordKind::DeleteChunk { .. }
+        | RecordKind::DeleteAbort { .. }
         | RecordKind::RaftMembership { .. } => {}
     }
 }
@@ -344,12 +348,50 @@ impl crate::Engine {
         if self.writes_banned()
             && !matches!(
                 &record.kind,
-                RecordKind::Noop | RecordKind::TermStart { .. } | RecordKind::TxAbort { .. }
+                RecordKind::Noop
+                    | RecordKind::TermStart { .. }
+                    | RecordKind::TxAbort { .. }
+                    | RecordKind::DeleteAbort { .. }
             )
         {
             return Err(self.write_ban_error());
         }
-        let _gate = state.as_ref().map(|s| s.snapshot_gate_read());
+        // Snapshot gate: `create_snapshot` holds it WRITE through
+        // both capture and copy phases, so non-append applies queue
+        // behind a snapshot copy instead of unlinking/renaming live
+        // files mid-copy (DROP TABLE deletes partition dirs before
+        // unregistering; RENAME renames dirs before the catalog
+        // swap). Append-class records are exempt: they only extend
+        // live column files past the snapshot's captured limits
+        // (Append), land in invisible staging (TxChunk seg files,
+        // mem in-place staging), or stage tombstones in memory
+        // (DeleteBegin/Chunk/Abort) — the copy reads at most the
+        // captured prefix/bytes, and phase-1 capture consistency
+        // never relied on this gate for them (the barrier + repl
+        // write lock, taken by every apply path, already exclude
+        // all applies during capture). INSERTs therefore keep
+        // flowing while a snapshot copy runs; only destructive
+        // applies wait for it.
+        let _gate = state.as_ref().and_then(|s| {
+            fn append_only(kind: &RecordKind) -> bool {
+                match kind {
+                    RecordKind::Append { .. }
+                    | RecordKind::TxChunk { .. }
+                    | RecordKind::SeqAlloc { .. }
+                    | RecordKind::DeleteBegin { .. }
+                    | RecordKind::DeleteChunk { .. }
+                    | RecordKind::DeleteAbort { .. }
+                    | RecordKind::Noop => true,
+                    RecordKind::Batch { entries } => entries.iter().all(append_only),
+                    _ => false,
+                }
+            }
+            if append_only(&record.kind) {
+                None
+            } else {
+                Some(s.snapshot_gate_read())
+            }
+        });
         // Watch partitions this record might vacuum: a filtering seal
         // removes rows, so replay of earlier appends into the sealed
         // tree would false-diverge. Checkpoint after apply if one did.
@@ -543,8 +585,12 @@ impl crate::Engine {
         let is_vacuum_record = matches!(&record.kind, RecordKind::VacuumPartition { .. });
         if !is_vacuum_record
             && (removes_a_table_name(&record.kind)
-                || matches!(&record.kind, RecordKind::DeleteCommit { .. })
-                || matches!(&record.kind, RecordKind::UpdateCommit { .. })
+                || matches!(
+                    &record.kind,
+                    RecordKind::DeleteCommit { .. }
+                        | RecordKind::DeleteCommitMarker { .. }
+                        | RecordKind::UpdateCommit { .. }
+                )
                 || vacuumed)
         {
             self.checkpoint_applied()?;
@@ -604,6 +650,14 @@ impl crate::Engine {
                         open.remove(txid);
                         settled.insert(*txid);
                     }
+                    RecordKind::DeleteBegin { txid, table, .. } => {
+                        open.insert(*txid, table.clone());
+                    }
+                    RecordKind::DeleteCommitMarker { txid, .. }
+                    | RecordKind::DeleteAbort { txid } => {
+                        open.remove(txid);
+                        settled.insert(*txid);
+                    }
                     other => {
                         let Some(name) = removed_table_name(other) else {
                             continue;
@@ -613,6 +667,7 @@ impl crate::Engine {
                             if gone {
                                 settled.insert(*txid);
                                 self.discard_tx_of_removed_table(*txid, name);
+                                self.discard_delete_of_removed_table(*txid);
                             }
                             !gone
                         });
@@ -1299,6 +1354,48 @@ impl crate::Engine {
             } => {
                 self.apply_update_commit(*txid, table, *schema_version, partitions, record_seq)?;
             }
+            RecordKind::DeleteBegin {
+                txid,
+                table,
+                schema_version,
+                now_ns,
+                partitions,
+            } => {
+                self.apply_delete_begin(
+                    record_seq,
+                    *txid,
+                    table,
+                    *schema_version,
+                    *now_ns,
+                    partitions,
+                )?;
+            }
+            RecordKind::DeleteChunk {
+                txid,
+                date,
+                offset,
+                bytes,
+            } => {
+                self.apply_delete_chunk(record_seq, *txid, *date, *offset, bytes)?;
+            }
+            RecordKind::DeleteCommitMarker {
+                txid,
+                table,
+                schema_version,
+                now_ns: _,
+                partitions,
+            } => {
+                self.apply_delete_commit_marker(
+                    *txid,
+                    table,
+                    *schema_version,
+                    partitions,
+                    record_seq,
+                )?;
+            }
+            RecordKind::DeleteAbort { txid } => {
+                self.apply_delete_abort(*txid)?;
+            }
             RecordKind::Batch { .. } => {
                 return Err(Error::CorruptLog("nested Batch entry reached apply".into()));
             }
@@ -1325,6 +1422,85 @@ impl crate::Engine {
             }
         }
         Error::CorruptLog(reason.to_string())
+    }
+
+    /// Apply one chunked `DeleteCommitMarker`: assemble each
+    /// partition's bitmap from the staging fed by `DeleteBegin` /
+    /// `DeleteChunk` records, then run the exact legacy
+    /// `DeleteCommit` publish for it. Staging is dropped (and the
+    /// blocked watermark released) only after a successful publish,
+    /// so a fence/error leaves the delete open for snapshot resync.
+    /// A marker for an already-resolved txid is a duplicate-delivery
+    /// no-op (staging was dropped by the first apply).
+    fn apply_delete_commit_marker(
+        &self,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        partitions: &[super::record::DeletePartitionMeta],
+        record_seq: u64,
+    ) -> Result<()> {
+        // (The AFTER_LOG fault checkpoint fires inside apply_delete_commit.)
+        let Some(staging) = self.peek_delete_staging(txid) else {
+            if self.delete_is_resolved(txid) {
+                // Duplicate marker: advance the subscription watermark
+                // past this seq like a fully-duplicate DeleteCommit.
+                if let Ok(handle) = self.lookup_table(table) {
+                    handle.publish_deleted_batch_at(&[], record_seq);
+                }
+                return Ok(());
+            }
+            return Err(Error::LogGap(format!(
+                "DeleteCommitMarker seq {record_seq} for tx {txid} on {table:?} \
+                 without a staged DeleteBegin (snapshot resync required)"
+            )));
+        };
+        if staging.table != table || staging.schema_version != schema_version {
+            return Err(Error::CorruptLog(format!(
+                "DeleteCommitMarker for tx {txid} disagrees with staged begin \
+                 ({} v{}, marker {table:?} v{schema_version})",
+                staging.table, staging.schema_version
+            )));
+        }
+        let mut assembled: Vec<DeletePartitionCommit> = Vec::with_capacity(partitions.len());
+        for meta in partitions {
+            let part = staging.partitions.get(&meta.date).ok_or_else(|| {
+                Error::CorruptLog(format!(
+                    "DeleteCommitMarker tx {txid} names unstaged partition {}",
+                    meta.date
+                ))
+            })?;
+            if part.layout != meta.layout
+                || part.snapshot_end != meta.snapshot_end
+                || part.deleted_count != meta.deleted_count
+                || part.bitmap_len != meta.bitmap_len
+            {
+                return Err(Error::CorruptLog(format!(
+                    "DeleteCommitMarker tx {txid} partition {} metadata disagrees \
+                     with staged begin",
+                    meta.date
+                )));
+            }
+            if part.received.len() as u64 != meta.bitmap_len {
+                return Err(Error::LogGap(format!(
+                    "DeleteCommitMarker tx {txid} partition {} staged {} of {} \
+                     bitmap bytes (missing DeleteChunk records)",
+                    meta.date,
+                    part.received.len(),
+                    meta.bitmap_len
+                )));
+            }
+            assembled.push(DeletePartitionCommit {
+                date: meta.date,
+                layout: meta.layout,
+                snapshot_end: meta.snapshot_end,
+                deleted_count: meta.deleted_count,
+                bitmap: part.received.clone(),
+            });
+        }
+        self.apply_delete_commit(txid, table, schema_version, &assembled, record_seq)?;
+        self.finish_delete_staging(txid);
+        Ok(())
     }
 
     /// Apply one `DeleteCommit` (DELETE design §8.3). The WAL record is
@@ -1937,16 +2113,24 @@ impl crate::Engine {
             return Ok(Some((Arc::clone(&handle), date, current as usize)));
         }
         let skip = overlap as usize;
-        let to_append: Vec<ColumnData> = if skip == 0 {
-            columns.to_vec()
-        } else {
-            slice_columns_tail(columns, skip)
-        };
-        if to_append.is_empty() || row_count_of(&to_append) == 0 {
-            return Ok(None);
-        }
         let mem_symbols = self.mem_symbols();
-        handle.append_columns_data(date, to_append, mem_symbols.as_deref())?;
+        if skip == 0 {
+            // Common case (fresh append at the physical tail): write
+            // straight from the record's columns. The owned path
+            // deep-cloned every column vector — `SymbolStr` strings
+            // included — only for the writer to immediately replace
+            // the symbol columns with interned indexes.
+            if columns.is_empty() || n == 0 {
+                return Ok(None);
+            }
+            handle.append_columns_data_borrowed(date, columns, mem_symbols.as_deref())?;
+        } else {
+            let to_append = slice_columns_tail(columns, skip);
+            if to_append.is_empty() || row_count_of(&to_append) == 0 {
+                return Ok(None);
+            }
+            handle.append_columns_data(date, to_append, mem_symbols.as_deref())?;
+        }
         // Physical rows now end at start_row + n (the overlap prefix
         // was already present; the tail appended the rest).
         Ok(Some((handle, date, (start_row + n) as usize)))
@@ -3005,16 +3189,20 @@ impl crate::Engine {
             crate::bg_seal::wait_pending_vacuum(root, &targets);
             crate::bg_vacuum::wait_pending_vacuum(root, &targets);
         }
-        let mut specs: Vec<(String, Date, u64, u64)> = Vec::with_capacity(partitions.len());
+        let mut specs: Vec<(String, Date, u64)> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
             let rows = columns.first().map_or(0, ColumnData::len) as u64;
-            let seed = handle.physical_row_count_for_date(*date)? as u64;
-            specs.push((table.to_string(), *date, rows, seed));
+            specs.push((table.to_string(), *date, rows));
         }
-        let starts = state.pipeline_reserve(&specs);
+        // Lazy seed: the physical-count read runs only when the
+        // reservation counter for a key is missing (pipeline idle /
+        // first touch), never per statement mid-flight.
+        let starts = state.pipeline_reserve(&specs, &|_t, d| {
+            handle.physical_row_count_for_date(d).map(|n| n as u64)
+        })?;
         let reservations: Vec<(String, Date, u64)> = specs
             .iter()
-            .map(|(t, d, rows, _)| (t.clone(), *d, *rows))
+            .map(|(t, d, rows)| (t.clone(), *d, *rows))
             .collect();
         // Build the Append entries with the reserved starts.
         let mut appends: Vec<RecordKind> = Vec::with_capacity(partitions.len());

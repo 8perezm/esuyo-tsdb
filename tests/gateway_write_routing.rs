@@ -870,10 +870,17 @@ async fn named_statement_survives_leader_promotion() {
             .roundtrip(&[bind_frame("p", "nv"), execute_frame("p", 0), sync_frame()])
             .await;
         if error_code(&msgs).is_none() {
-            assert_eq!(
-                first_cell(&msgs).as_deref(),
-                Some("2"),
-                "replayed statement allocated the wrong value: {msgs:?}"
+            // Sequence values are allocated in durable blocks (1024 by
+            // default), and an unused remainder is deliberately discarded
+            // on promotion so a failed-over node can never reissue an id.
+            // A gap is therefore expected here; the assertion is that the
+            // named statement allocated a *fresh* value on the new leader
+            // (see `nextval_fails_over_to_promoted_follower`, which uses
+            // the same `>= 2` bound).
+            let value = first_cell(&msgs);
+            assert!(
+                value.as_deref().and_then(|s| s.parse::<i64>().ok()) >= Some(2),
+                "replayed statement allocated a stale value: {msgs:?}"
             );
             break;
         }

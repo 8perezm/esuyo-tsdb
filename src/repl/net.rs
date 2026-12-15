@@ -24,6 +24,7 @@
 //! accidents, not authentication; a secret-configured side never
 //! accepts that mode.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,8 +46,15 @@ use crate::error::{Error, Result};
 /// any other version are refused outright — no rolling compatibility,
 /// no downgrade path. v4 adds the UUID column data tag 12 and default
 /// schema tag 11; a v3 follower cannot decode UUID WAL records and
-/// would silently skip them, so the handshake must refuse it.
-pub const PROTO_VERSION: u32 = 4;
+/// would silently skip them, so the handshake must refuse it. v5 adds
+/// WAL record kinds 20 (compress), 21 (vacuum) and 22 (update) plus
+/// the per-partition generations they publish; a v4 follower cannot
+/// decode those records. The undecodable-record guard already refused
+/// them at apply time, but the version check now refuses the peer at
+/// the handshake so no mixed-version session ever starts. Peers on
+/// any other version are refused outright — no negotiation, no
+/// downgrade.
+pub const PROTO_VERSION: u32 = 5;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript
@@ -747,6 +755,17 @@ fn handshake_error(message: &str) -> Vec<u8> {
     err
 }
 
+/// A version mismatch is a permanent, operational refusal (not a
+/// transient network drop). Print it once per process so an operator
+/// sees why a mixed-version peer never joins, without log spam from
+/// the 200 ms reconnect loop.
+static VERSION_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+fn log_version_refusal(message: &str) {
+    if !VERSION_REFUSAL_LOGGED.swap(true, Ordering::SeqCst) {
+        eprintln!("[repl] REFUSING mixed-version peer: {message}");
+    }
+}
+
 async fn do_handshake_server(
     read: &mut tokio::net::tcp::OwnedReadHalf,
     write: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -785,6 +804,7 @@ async fn do_handshake_server(
              {proto} (expected {PROTO_VERSION}); peers on another protocol \
              version are refused (stop-all upgrade: upgrade every node together)"
         );
+        log_version_refusal(&msg);
         let _ = write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(&msg)).await;
         return Err(Error::Repl(msg));
     }
@@ -1361,11 +1381,13 @@ pub(crate) async fn connect_client_on_stream(
     let mut r = Reader::new(&body);
     let proto = r.u32()?;
     if proto != PROTO_VERSION {
-        return Err(Error::Repl(format!(
+        let msg = format!(
             "expected replication protocol v{PROTO_VERSION} challenge, got protocol \
              version {proto}; peers on another protocol version are refused \
              (stop-all upgrade: upgrade every node together)"
-        )));
+        );
+        log_version_refusal(&msg);
+        return Err(Error::Repl(msg));
     }
     let nonce_server = r.take(32)?.to_vec();
     let term_server = r.u64()?;
@@ -2342,6 +2364,44 @@ mod tests {
         let proof_client = hmac256(b"cluster-secret", &[CLIENT_PROOF_LABEL, &transcript]);
         let proof_server = hmac256(b"cluster-secret", &[SERVER_PROOF_LABEL, &transcript]);
         assert_ne!(proof_client, proof_server);
+    }
+
+    /// A peer advertising an older protocol version is refused at the
+    /// handshake, before any WAL frame is exchanged. Regression for
+    /// the v4/v5 boundary: v4 binaries cannot decode record kinds
+    /// 20/21/22 and must never enter a v5 leader's session.
+    #[tokio::test]
+    async fn handshake_refuses_older_protocol_version() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let old_version = PROTO_VERSION - 1;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut challenge = Vec::new();
+            w_u32(&mut challenge, old_version);
+            challenge.extend_from_slice(&[7u8; 32]);
+            w_u64(&mut challenge, 1);
+            w_str(&mut challenge, "old-leader");
+            write_plain_frame(&mut sock, MSG_CHALLENGE, &challenge)
+                .await
+                .expect("challenge");
+            // Keep the socket open until the client has rejected it.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let err = match connect_client_on_stream(&None, "new-follower", 1, stream).await {
+            Ok(_) => panic!("an older protocol version must be refused"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("another protocol version are refused"),
+            "{msg}"
+        );
+        assert!(msg.contains(&format!("v{PROTO_VERSION}")), "{msg}");
+        server.abort();
     }
 
     /// A follower that receives a record it cannot decode must refuse

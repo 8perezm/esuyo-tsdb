@@ -42,6 +42,22 @@ struct PartitionWriter {
     paths: Vec<PathBuf>,
     /// Designated timestamp column name (first `TIMESTAMP` in schema).
     ts_col: Option<String>,
+    /// Schema index of `ts_col`, resolved once at writer open so the
+    /// append hot path does not clone the name and re-search the
+    /// schema per batch.
+    ts_idx: Option<usize>,
+    /// Physical rows in this partition as written through this
+    /// writer: seeded from the column-file lengths at open, then
+    /// incremented per successful batch. This is the fast source
+    /// for [`Table::writer_row_count`] — the count positional
+    /// replication reserves/applies against — replacing a fresh
+    /// `Partition::row_count` (schema read + CURRENT/CURRENT-gen
+    /// resolution + a stat per column file) on every statement.
+    /// Every path that rewrites the live files behind this
+    /// writer's back (truncate, seal, compress, vacuum, COPY
+    /// merge, ALTER) drops the writer first, so a cached writer's
+    /// count is authoritative until it is dropped.
+    rows: u64,
     /// Persisted `sorted` flag for `ts_col`, maintained on append.
     ts_sorted: bool,
     /// Last timestamp value written (for the next batch boundary check).
@@ -54,14 +70,34 @@ struct PartitionWriter {
 }
 
 impl PartitionWriter {
-    fn write_batch(&mut self, columns: &[ColumnData]) -> Result<()> {
+    fn write_batch(
+        &mut self,
+        columns: &[ColumnData],
+        symbol_overrides: &[Option<Vec<u32>>],
+    ) -> Result<()> {
         // Track per-column growth and apply it only after every write
         // succeeds (F-07): on error the known lengths stay at their
         // pre-batch values so the caller can roll every file back.
         let mut offsets_growth: Vec<u64> = vec![0; columns.len()];
         let mut new_blob_lens: Vec<Option<u64>> = vec![None; columns.len()];
         for idx in 0..columns.len() {
-            let data = &columns[idx];
+            // Borrowed-append path: a `SymbolStr` source column is
+            // written from its pre-interned index vector instead of
+            // the strings, so the caller never deep-cloned the batch
+            // (every `String` in every symbol column) just to
+            // materialize it. The override is cloned into a
+            // temporary `Symbol` column so the write below —
+            // including the column-write fault hook — is identical
+            // to the owned path; one `Vec<u32>` copy per symbol
+            // column replaces one `String` allocation per row.
+            let override_tmp;
+            let data: &ColumnData = match symbol_overrides.get(idx).and_then(|o| o.as_ref()) {
+                Some(indexes) => {
+                    override_tmp = ColumnData::Symbol(indexes.clone());
+                    &override_tmp
+                }
+                None => &columns[idx],
+            };
             if let ColumnData::NumericVar(values) = data {
                 let blob = self
                     .var_blobs
@@ -98,6 +134,9 @@ impl PartitionWriter {
                 self.var_blob_lens[idx] = cur;
             }
         }
+        self.rows = self
+            .rows
+            .saturating_add(columns.first().map_or(0, ColumnData::len) as u64);
         Ok(())
     }
 
@@ -820,7 +859,22 @@ impl Table {
 
     /// Whether the partition for `date` has been sealed (`.closed` marker present).
     pub fn is_closed(&self, date: Date) -> bool {
+        // No cached-writer fast path: `Partition::close` seals
+        // without dropping this table's writer, so the marker must
+        // be statted to answer truthfully (one statx).
         self.partition_path(date).join(".closed").exists()
+    }
+
+    /// Physical row count of `date` from its cached writer, if one
+    /// is open (see [`PartitionWriter::rows`]). `None` when no
+    /// writer is cached: the caller falls back to the on-disk
+    /// metadata count. Read-only: deliberately does not touch the
+    /// writer LRU order (a count probe is not a use).
+    pub(crate) fn writer_row_count(&self, date: Date) -> Option<usize> {
+        crate::lock(&self.writers)
+            .map
+            .get(&date)
+            .map(|w| w.rows as usize)
     }
 
     /// Whether the live generation for `date` is column-compressed
@@ -935,6 +989,40 @@ impl Table {
         Ok(())
     }
 
+    /// Intern one `SymbolStr` column into dictionary indexes, in
+    /// row order. Shared by the owned ([`Table::materialize`]) and
+    /// borrowed ([`Table::materialize_borrowed`]) append paths so
+    /// both assign dictionary numbers in exactly the same sequence
+    /// (column-major over the batch, first-seen order) — replication
+    /// convergence depends on it.
+    fn intern_symbol_column(&self, values: &[Option<String>]) -> Result<Vec<u32>> {
+        let mut dictionary = crate::lock(&self.symbols);
+        // Per-batch repeat cache (Phase 7b), as in
+        // `data_to_mem_columns`: capped linear cache over
+        // the batch's own strings, dictionary on miss.
+        let mut cache: Vec<(&str, u32)> = Vec::new();
+        let mut indexes = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Some(symbol) => {
+                    let idx = match cache.iter().find(|(c, _)| *c == symbol.as_str()) {
+                        Some((_, idx)) => *idx,
+                        None => {
+                            let idx = dictionary.intern(symbol)?;
+                            if cache.len() < 64 {
+                                cache.push((symbol.as_str(), idx));
+                            }
+                            idx
+                        }
+                    };
+                    indexes.push(idx);
+                }
+                None => indexes.push(SYMBOL_NULL),
+            }
+        }
+        Ok(indexes)
+    }
+
     /// Replace `SymbolStr` columns with interned `Symbol` index columns.
     /// Other columns pass through unchanged. Assumes [`Table::validate_batch`]
     /// already ran, so interning cannot fail on invalid symbol text.
@@ -943,36 +1031,68 @@ impl Table {
         for column in columns {
             match column {
                 ColumnData::SymbolStr(values) => {
-                    let mut dictionary = crate::lock(&self.symbols);
-                    // Per-batch repeat cache (Phase 7b), as in
-                    // `data_to_mem_columns`: capped linear cache over
-                    // the batch's own strings, dictionary on miss.
-                    let mut cache: Vec<(&str, u32)> = Vec::new();
-                    let mut indexes = Vec::with_capacity(values.len());
-                    for value in &values {
-                        match value {
-                            Some(symbol) => {
-                                let idx = match cache.iter().find(|(c, _)| *c == symbol.as_str()) {
-                                    Some((_, idx)) => *idx,
-                                    None => {
-                                        let idx = dictionary.intern(symbol)?;
-                                        if cache.len() < 64 {
-                                            cache.push((symbol.as_str(), idx));
-                                        }
-                                        idx
-                                    }
-                                };
-                                indexes.push(idx);
-                            }
-                            None => indexes.push(SYMBOL_NULL),
-                        }
-                    }
+                    let indexes = self.intern_symbol_column(&values)?;
                     out.push(ColumnData::Symbol(indexes));
                 }
                 other => out.push(other),
             }
         }
         Ok(out)
+    }
+
+    /// Borrowed counterpart of [`Table::materialize`]: intern every
+    /// `SymbolStr` column in place-order and report the indexes as
+    /// per-column overrides (`None` for columns written as-is). The
+    /// source batch is only read — no `Vec` or `String` in it is
+    /// cloned — which is what replication apply needs on its hot
+    /// path (`columns.to_vec()` used to deep-copy the whole record,
+    /// string allocations included, only for `materialize` to
+    /// immediately replace the symbol columns anyway). Assumes
+    /// [`Table::validate_batch`] already ran.
+    fn materialize_borrowed(&self, columns: &[ColumnData]) -> Result<Vec<Option<Vec<u32>>>> {
+        let mut out = Vec::with_capacity(columns.len());
+        for column in columns {
+            match column {
+                ColumnData::SymbolStr(values) => {
+                    out.push(Some(self.intern_symbol_column(values)?));
+                }
+                _ => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Shared pre-write gate for the owned and borrowed append
+    /// paths: writability, batch-vs-schema validation, the
+    /// `.closed` fence, and the compressed-generation refusal.
+    /// Runs BEFORE any symbol interning, so a refused append has
+    /// no dictionary side effects.
+    ///
+    /// The `.closed` marker is statted on every append, cached
+    /// writer or not: `Partition::close` seals a partition without
+    /// dropping this table's cached writer (see its docs), so a
+    /// cached writer does NOT prove the partition is still open.
+    /// One statx per statement is the price of that public
+    /// contract. (An earlier fast path skipped the stat when a
+    /// writer was cached and broke exactly that contract —
+    /// `tests/validation.rs`; the expensive per-statement probes
+    /// worth removing were the partition-metadata opens behind
+    /// the physical row count, which the writer-cached count in
+    /// `physical_row_count_for_date` eliminates instead.) The
+    /// compression refusal stays unconditional but is already
+    /// syscall-free unless a compression published in this
+    /// process since the partition was last probed.
+    fn check_appendable(&self, date: Date, columns: &[ColumnData]) -> Result<()> {
+        self.ensure_writable()?;
+        self.validate_batch(columns)?;
+        let path = self.partition_path(date);
+        if path.join(".closed").exists() {
+            return Err(Error::PartitionClosed(date));
+        }
+        // Even with `.closed` lost, a compressed live generation
+        // must never gain raw column files (I7).
+        self.refuse_if_compressed_since_checked(date)?;
+        Ok(())
     }
 
     /// Initialize `(sorted, last_ts)` for the designated timestamp
@@ -1141,6 +1261,24 @@ impl Table {
         if created_any_column {
             crate::partition::sync_dir(&storage)?;
         }
+        // Seed the writer's physical row count from the file
+        // lengths just opened (post-recovery, so columns agree):
+        // the minimum over columns, with the variable-numeric
+        // offsets file holding `rows + 1` entries.
+        let mut rows: u64 = u64::MAX;
+        for (definition, len) in self.schema.iter().zip(byte_lens.iter()) {
+            let r = if definition.is_variable_numeric() {
+                (*len / 8).saturating_sub(1)
+            } else {
+                len / definition.width().max(1) as u64
+            };
+            rows = rows.min(r);
+        }
+        let rows = if rows == u64::MAX { 0 } else { rows };
+        let ts_idx = self
+            .schema
+            .iter()
+            .position(|c| c.ty == ColumnType::Timestamp);
         Ok(PartitionWriter {
             columns,
             var_blobs,
@@ -1148,6 +1286,8 @@ impl Table {
             var_blob_lens,
             paths,
             ts_col,
+            ts_idx,
+            rows,
             ts_sorted,
             last_ts,
             byte_lens,
@@ -1257,6 +1397,10 @@ impl Table {
     /// is WAL-logged, instead of failing mid-apply after earlier
     /// partitions of the statement were already written.
     pub(crate) fn ensure_partition_writer(&self, date: Date) -> Result<()> {
+        // `.closed` is statted even when a writer is cached:
+        // `Partition::close` seals without dropping this table's
+        // writer, and this preflight must surface that before the
+        // statement is WAL-logged (see `check_appendable`).
         let path = self.partition_path(date);
         if path.join(".closed").exists() {
             return Err(Error::PartitionClosed(date));
@@ -1380,18 +1524,41 @@ impl Table {
     ///
     /// Returns the number of rows appended.
     pub fn append(&mut self, date: Date, batch: crate::types::Batch) -> Result<usize> {
-        self.ensure_writable()?;
         let columns = batch.into_columns();
-        self.validate_batch(&columns)?;
-        let path = self.partition_path(date);
-        if path.join(".closed").exists() {
-            return Err(Error::PartitionClosed(date));
-        }
-        // Even with `.closed` lost, a compressed live generation
-        // must never gain raw column files (I7).
-        self.refuse_if_compressed_since_checked(date)?;
+        self.check_appendable(date, &columns)?;
         let materialized = self.materialize(columns)?;
-        let rows = materialized.first().map_or(0, ColumnData::len);
+        self.append_inner(date, &materialized, &[])
+    }
+
+    /// Borrowed-slice counterpart of [`Table::append`] for callers
+    /// that only hold `&[ColumnData]` (replication apply): validates
+    /// and interns from the borrowed batch and writes straight from
+    /// it, cloning nothing — in particular no `SymbolStr` strings.
+    /// Semantics (validation, closed/compressed fence, dictionary
+    /// durability ordering, rollback on mid-batch failure) are
+    /// identical to `append`; see there and [`Table::check_appendable`].
+    pub(crate) fn append_borrowed(&mut self, date: Date, columns: &[ColumnData]) -> Result<usize> {
+        self.check_appendable(date, columns)?;
+        let overrides = self.materialize_borrowed(columns)?;
+        self.append_inner(date, columns, &overrides)
+    }
+
+    /// Shared write path behind `append`/`append_borrowed`: the
+    /// batch is already validated and symbol-materialized — either
+    /// owned and fully materialized (`symbol_overrides` empty) or
+    /// borrowed with per-column symbol index overrides. The
+    /// designated-ts column is a `Timestamp` in both shapes
+    /// (validation guarantees the variant matches the schema), so
+    /// the sorted-attribute maintenance below reads it from
+    /// `columns` either way.
+    fn append_inner(
+        &mut self,
+        date: Date,
+        columns: &[ColumnData],
+        symbol_overrides: &[Option<Vec<u32>>],
+    ) -> Result<usize> {
+        let path = self.partition_path(date);
+        let rows = columns.first().map_or(0, ColumnData::len);
         // Phase 7a auto-seal trigger: the first batch landing in a
         // newer partition seals every still-unsealed older partition
         // of a clustered table. Best-effort — a seal failure never
@@ -1412,7 +1579,7 @@ impl Table {
         }
         // Durability ordering: the symbol dictionary must be durable
         // BEFORE any column bytes referencing newly interned indexes
-        // are written. `materialize` above may have interned new
+        // are written. The caller's materialization may have interned new
         // symbols (buffered only); flushing now fsyncs the dictionary
         // iff it is dirty — one fsync per batch that introduces new
         // symbols, none when all symbols already existed (the engine
@@ -1441,9 +1608,9 @@ impl Table {
             prev_sorted = writer.ts_sorted;
             prev_last_ts = writer.last_ts;
             if rows > 0 {
-                if let Some(ts_name) = writer.ts_col.clone() {
-                    if let Some(ts_idx) = self.schema.iter().position(|c| c.name == ts_name) {
-                        if let Some(ColumnData::Timestamp(values)) = materialized.get(ts_idx) {
+                if let Some(ts_idx) = writer.ts_idx {
+                    {
+                        if let Some(ColumnData::Timestamp(values)) = columns.get(ts_idx) {
                             let mut ok = writer.ts_sorted;
                             if ok {
                                 if let Some(last) = writer.last_ts {
@@ -1468,8 +1635,19 @@ impl Table {
                     }
                 }
             }
-            match writer.write_batch(&materialized) {
-                Ok(()) => Ok((writer.ts_sorted, writer.ts_col.clone())),
+            match writer.write_batch(columns, symbol_overrides) {
+                // The ts column name is needed only when the
+                // sorted flag flipped (the `.attrs` rewrite below);
+                // cloning it per batch was a wasted allocation on
+                // every append.
+                Ok(()) => Ok((
+                    writer.ts_sorted,
+                    if writer.ts_sorted != prev_sorted {
+                        writer.ts_col.clone()
+                    } else {
+                        None
+                    },
+                )),
                 Err(e) => Err(e),
             }
         };
@@ -2361,6 +2539,173 @@ mod tests {
             .expect("append after truncate");
         assert_eq!(table.row_count(date).expect("rc after re-append"), 2);
         table.flush().expect("flush");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The cached-writer physical count tracks every successful
+    /// batch (seeded at open, bumped per append) and agrees with
+    /// the on-disk metadata count; physical-count callers
+    /// (positional replication reserve/apply validation) rely on
+    /// it instead of statting the column files per statement.
+    #[test]
+    fn writer_row_count_tracks_appends() {
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        assert_eq!(table.writer_row_count(date), None, "no writer yet");
+        table
+            .append_columns(
+                date,
+                vec![
+                    ColumnData::Timestamp(vec![base_ts, base_ts + 1, base_ts + 2]),
+                    ColumnData::SymbolStr(vec![
+                        Some("AAPL".to_string()),
+                        Some("AAPL".to_string()),
+                        Some("MSFT".to_string()),
+                    ]),
+                    ColumnData::Float(vec![1.0, 2.0, 3.0]),
+                    ColumnData::Long(vec![7, 8, 9]),
+                ],
+            )
+            .expect("append 3");
+        assert_eq!(table.writer_row_count(date), Some(3));
+        table
+            .append_columns(date, batch(base_ts + 3, 4.0))
+            .expect("append 1 more");
+        assert_eq!(table.writer_row_count(date), Some(4));
+        assert_eq!(
+            table.row_count(date).expect("metadata rc"),
+            4,
+            "writer count must agree with the column files"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rollback truncation drops the writer, so the cached count
+    /// cannot go stale across it: the count falls back to the
+    /// (truncated) files, and the next append reseeds from them.
+    #[test]
+    fn writer_row_count_dropped_by_truncate_and_close() {
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        for i in 0..3i64 {
+            table
+                .append_columns(date, batch(base_ts + i, 1.0))
+                .expect("append");
+        }
+        assert_eq!(table.writer_row_count(date), Some(3));
+        table.truncate_partition_to(date, 1).expect("truncate");
+        assert_eq!(
+            table.writer_row_count(date),
+            None,
+            "truncate drops the writer (and its count)"
+        );
+        assert_eq!(table.row_count(date).expect("rc after truncate"), 1);
+        table
+            .append_columns(date, batch(base_ts + 3, 2.0))
+            .expect("reopen append");
+        assert_eq!(
+            table.writer_row_count(date),
+            Some(2),
+            "reopen reseeds from the truncated files"
+        );
+        // Close drops the writer too, and the cold-path fence
+        // (no cached writer -> `.closed` stat) still refuses.
+        table.close_partition(date).expect("close");
+        assert_eq!(table.writer_row_count(date), None);
+        assert!(table.is_closed(date), "closed partition reports closed");
+        assert!(matches!(
+            table.append_columns(date, batch(base_ts + 4, 3.0)),
+            Err(Error::PartitionClosed(_))
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `append_borrowed` (replication apply's no-clone path) must
+    /// land identical rows to the owned `append`: symbols interned
+    /// in first-seen order across borrowed-then-owned batches, the
+    /// source batch left untouched (still `SymbolStr`), and refused
+    /// batches (type mismatch, closed partition) writing nothing.
+    #[test]
+    fn append_borrowed_matches_owned_append_and_fences() {
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        let borrowed: Vec<ColumnData> = vec![
+            ColumnData::Timestamp(vec![base_ts, base_ts + 1, base_ts + 2]),
+            ColumnData::SymbolStr(vec![
+                Some("MSFT".to_string()),
+                Some("AAPL".to_string()),
+                Some("MSFT".to_string()),
+            ]),
+            ColumnData::Float(vec![1.0, 2.0, 3.0]),
+            ColumnData::Long(vec![7, 8, 9]),
+        ];
+        assert_eq!(
+            table
+                .append_borrowed(date, &borrowed)
+                .expect("borrowed append"),
+            3
+        );
+        assert!(
+            matches!(borrowed[1], ColumnData::SymbolStr(_)),
+            "borrowed append must not consume or mutate its source batch"
+        );
+        assert_eq!(table.writer_row_count(date), Some(3));
+        // Owned append after borrowed: AAPL is already interned.
+        table
+            .append_columns(date, batch(base_ts + 3, 4.0))
+            .expect("owned append");
+        // Type mismatch (Float where LONG expected) is refused and
+        // writes nothing.
+        let bad: Vec<ColumnData> = vec![
+            ColumnData::Timestamp(vec![base_ts + 4]),
+            ColumnData::SymbolStr(vec![Some("AAPL".to_string())]),
+            ColumnData::Float(vec![5.0]),
+            ColumnData::Float(vec![5.0]),
+        ];
+        assert!(
+            table.append_borrowed(date, &bad).is_err(),
+            "type mismatch refused"
+        );
+        assert_eq!(
+            table.writer_row_count(date),
+            Some(4),
+            "refusal wrote nothing"
+        );
+        table.flush().expect("flush");
+        let part = table.partition(date).expect("partition");
+        assert_eq!(
+            part.symbol_column("sym").expect("sym"),
+            &[0, 1, 0, 1],
+            "first-seen order: MSFT=0, AAPL=1, then owned AAPL=1"
+        );
+        assert_eq!(part.long_column("qty").expect("qty"), &[7, 8, 9, 7]);
+        assert_eq!(part.timestamp_column("ts").expect("ts")[3], base_ts + 3);
+        assert_eq!(part.row_count().expect("rc"), 4);
+        drop(part);
+        // Regression: sealing through a `Partition` handle does NOT
+        // drop this table's cached writer, yet later appends (owned
+        // and borrowed) must still refuse via the `.closed` fence.
+        let mut sealed = table.partition(date).expect("partition for seal");
+        sealed.close().expect("partition-handle close");
+        drop(sealed);
+        assert!(table.is_closed(date), "partition-handle seal is visible");
+        assert!(matches!(
+            table.append_borrowed(date, &borrowed),
+            Err(Error::PartitionClosed(_))
+        ));
+        assert!(matches!(
+            table.append_columns(date, batch(base_ts + 9, 9.0)),
+            Err(Error::PartitionClosed(_))
+        ));
+        // The closed fence also applies after `Table::close_partition`.
+        table.close_partition(date).expect("close");
+        assert!(matches!(
+            table.append_borrowed(date, &borrowed),
+            Err(Error::PartitionClosed(_))
+        ));
         let _ = fs::remove_dir_all(&root);
     }
 

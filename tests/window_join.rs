@@ -2071,3 +2071,187 @@ fn window_join_prepared_and_cancellation() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Transpose + partition-skip coverage for the direct executor.
+//
+// The grouped-partition transpose (per-key contiguous owned
+// buffers) only engages when a partition holds >= 1024 right rows
+// and >= 4 distinct left keys are present — shapes the batteries
+// above (3 symbols, ~45-60 rows/day) never reach. The partition
+// skip only engages when every left row's windows miss whole
+// right partitions. Both are pinned against the naive reference
+// (and, for the skip, direct-vs-generic A/B) below.
+// ---------------------------------------------------------------------------
+
+fn gen_wide(seed: u64, per_day: usize, names: &[&str]) -> Vec<Row> {
+    let mut rng = XorShift64::new(seed);
+    let mut out = Vec::new();
+    for &day in DAY_OFFSETS {
+        let day_start = BASE + day * NS_PER_DAY;
+        for _ in 0..per_day {
+            let ts = if rng.chance(0.50) {
+                Some(day_start + (rng.below(12 * 60) as i64) * MIN_NS)
+            } else if rng.chance(0.60) {
+                Some(day_start + (rng.below(12 * 3600) as i64) * NS_PER_SEC)
+            } else {
+                Some(
+                    day_start
+                        + rng.below(12 * 3600) as i64 * NS_PER_SEC
+                        + rng.below(1_000_000) as i64 * 1_000,
+                )
+            };
+            let sym = if rng.chance(0.08) {
+                None
+            } else {
+                Some(names[rng.below(names.len() as u64) as usize].to_string())
+            };
+            let src = if rng.chance(0.10) {
+                None
+            } else if rng.chance(0.5) {
+                Some("X".to_string())
+            } else {
+                Some("Y".to_string())
+            };
+            let px = if rng.chance(0.15) {
+                None
+            } else {
+                Some((180 + rng.below(80) as i64) as f64 / 2.0)
+            };
+            let qty = if rng.chance(0.10) {
+                None
+            } else {
+                Some((rng.below(9) + 1) as i64)
+            };
+            out.push(Row {
+                id: out.len() as i64 + 1,
+                ts,
+                sym,
+                src,
+                px,
+                qty,
+            });
+        }
+    }
+    out
+}
+
+fn sorted_rows(mut v: Vec<Row>) -> Vec<Row> {
+    // Stable sort: storage order = timestamp order, ties keep
+    // generation order (the reference's tie-break) — this makes
+    // the partitions time-sorted so the direct path is eligible.
+    v.sort_by_key(|r| r.ts.unwrap_or(i64::MIN));
+    v
+}
+
+#[test]
+fn window_join_transpose_matches_naive_reference() {
+    let mut failures: Vec<String> = Vec::new();
+    // >= 4 distinct left keys (A-E) and >= 1024 quote rows per
+    // partition-day, so the transposed contiguous-segment route
+    // serves these queries on both layouts.
+    let mut trades = sorted_rows(gen_wide(707, 400, &["A", "B", "C", "D", "E"]));
+    let mut quotes = sorted_rows(gen_wide(808, 1300, &["A", "B", "C", "D", "E", "F"]));
+    // Deterministic tie/NULL edge rows: three quotes at one
+    // timestamp for one symbol (middle px NULL, last qty NULL)
+    // and a trade at exactly that timestamp.
+    let edge_ts = BASE + NS_PER_DAY + 3600 * NS_PER_SEC;
+    let next_id = |rows: &[Row]| rows.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+    for (px, qty) in [(Some(50.0), Some(2)), (None, Some(3)), (Some(100.0), None)] {
+        let id = next_id(&quotes);
+        quotes.push(Row {
+            id,
+            ts: Some(edge_ts),
+            sym: Some("A".to_string()),
+            src: Some("X".to_string()),
+            px,
+            qty,
+        });
+    }
+    let tid = next_id(&trades);
+    trades.push(Row {
+        id: tid,
+        ts: Some(edge_ts),
+        sym: Some("A".to_string()),
+        src: None,
+        px: None,
+        qty: None,
+    });
+    let trades = sorted_rows(trades);
+    let quotes = sorted_rows(quotes);
+
+    let mem = Engine::in_memory();
+    create(&mem, "trades", false);
+    create(&mem, "quotes", false);
+    insert(&mem, "trades", &trades);
+    insert(&mem, "quotes", &quotes);
+    run_plain_battery("transpose-mem", &mem, &trades, &quotes, &mut failures);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let disk = Engine::open(dir.path()).expect("open disk");
+    create(&disk, "trades", false);
+    create(&disk, "quotes", false);
+    insert(&disk, "trades", &trades);
+    insert(&disk, "quotes", &quotes);
+    run_plain_battery("transpose-disk", &disk, &trades, &quotes, &mut failures);
+
+    assert!(
+        failures.is_empty(),
+        "{} transpose-path reference mismatches:\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn window_join_partition_skip_matches_reference() {
+    let mut failures: Vec<String> = Vec::new();
+    let trades_all = sorted_rows(gen(909, true, 60));
+    let quotes = sorted_rows(gen(111, false, 60));
+    // Trades only on the second day (offset 1): day-0 right
+    // partitions lie before every window (skippable for WJ1, and
+    // the prevailing-candidate source for WJ) and day-2/day-4
+    // partitions lie after every window.
+    let day_lo = BASE + NS_PER_DAY;
+    let day_hi = BASE + 2 * NS_PER_DAY;
+    let trades: Vec<Row> = trades_all
+        .iter()
+        .filter(|t| t.ts.is_some_and(|ts| ts >= day_lo && ts < day_hi))
+        .cloned()
+        .collect();
+    assert!(!trades.is_empty(), "subset must keep day-1 trades");
+
+    {
+        let engine = Engine::in_memory();
+        create(&engine, "trades", false);
+        create(&engine, "quotes", false);
+        insert(&engine, "trades", &trades);
+        insert(&engine, "quotes", &quotes);
+        run_plain_battery("skip-mem", &engine, &trades, &quotes, &mut failures);
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let disk = Engine::open(dir.path()).expect("open disk");
+    create(&disk, "trades", false);
+    create(&disk, "quotes", false);
+    insert(&disk, "trades", &trades);
+    insert(&disk, "quotes", &quotes);
+    run_plain_battery("skip-disk", &disk, &trades, &quotes, &mut failures);
+
+    // Direct (skipping) vs generic (full right side) must agree
+    // bit-for-bit on both boundary semantics.
+    for (name, mode) in [("skip-ab-wj", "WJ"), ("skip-ab-wj1", "WJ1")] {
+        let sql = format!(
+            "SELECT t.id, {PLAIN_AGG_COLS} FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+             RANGE BETWEEN 5m PRECEDING AND 5m FOLLOWING {mode} ORDER BY t.id"
+        );
+        ab_compare(name, &disk, &sql, &mut failures);
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} partition-skip mismatches:\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}

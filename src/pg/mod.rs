@@ -162,6 +162,15 @@ pub struct PgConfig {
     /// the guard entirely. Overridable per session with
     /// `SET esuyo_result_memory_limit`.
     pub result_memory_limit_bytes: u64,
+    /// Per-statement materialisation budget in bytes (default 1 GiB).
+    /// Unlike `result_memory_limit_bytes`, this guard runs *while* a
+    /// query is built, so the offending statement is rejected before
+    /// it can exhaust memory; SQLSTATE `53200`. Overridable per session
+    /// with `SET esuyo_query_memory_limit` (`0` disables).
+    pub query_memory_limit_bytes: u64,
+    /// Process-wide budget in bytes across all active statements
+    /// (default 4 GiB; `0` disables).
+    pub total_memory_limit_bytes: u64,
     /// Live subscription cut-off: lag behind `publish_seq` beyond this
     /// many commits ends the COPY cleanly so the client can reconnect from
     /// its cursor (PUBSUB design §7, D3). Default 100_000.
@@ -189,6 +198,8 @@ impl Debug for PgConfig {
             .field("replication", &self.replication)
             .field("copy_chunk_rows", &self.copy_chunk_rows)
             .field("result_memory_limit_bytes", &self.result_memory_limit_bytes)
+            .field("query_memory_limit_bytes", &self.query_memory_limit_bytes)
+            .field("total_memory_limit_bytes", &self.total_memory_limit_bytes)
             .field("subscription_lag_seq", &self.subscription_lag_seq)
             .field("subscription_lag_secs", &self.subscription_lag_secs)
             .field(
@@ -216,6 +227,14 @@ impl Default for PgConfig {
             replication: None,
             copy_chunk_rows: 100_000,
             result_memory_limit_bytes: 0,
+            query_memory_limit_bytes: crate::sql::mem_budget::env_limit(
+                crate::sql::mem_budget::QUERY_LIMIT_ENV,
+            )
+            .unwrap_or_else(crate::sql::mem_budget::default_query_limit),
+            total_memory_limit_bytes: crate::sql::mem_budget::env_limit(
+                crate::sql::mem_budget::TOTAL_LIMIT_ENV,
+            )
+            .unwrap_or_else(crate::sql::mem_budget::default_total_limit),
             subscription_lag_seq: 100_000,
             subscription_lag_secs: 30,
             subscription_max_producers: 16,
@@ -298,6 +317,8 @@ enum StartupKind {
 
 impl ServerInner {
     fn new(engine: Arc<Engine>, config: PgConfig) -> std::io::Result<Arc<Self>> {
+        // The wire server's total budget wins over the engine default.
+        crate::sql::mem_budget::set_total_limit(config.total_memory_limit_bytes);
         if config.auth == AuthMode::Trust && !config.listen.ip().is_loopback() {
             return Err(invalid_input(
                 "trust authentication is only allowed on loopback addresses",
@@ -377,6 +398,7 @@ impl ServerInner {
             "search_path" => Some("\"$user\", public".to_string()),
             "statement_timeout" => Some(self.config.statement_timeout_ms.to_string()),
             "esuyo_result_memory_limit" => Some(self.config.result_memory_limit_bytes.to_string()),
+            "esuyo_query_memory_limit" => Some(self.config.query_memory_limit_bytes.to_string()),
             "is_superuser" => Some("on".to_string()),
             "default_transaction_read_only" => Some(
                 if self
@@ -469,6 +491,7 @@ impl ServerInner {
             "esuyo_commit_index",
             "esuyo_last_write_seq",
             "esuyo_result_memory_limit",
+            "esuyo_query_memory_limit",
             "esuyo_raft_state",
             "esuyo_role",
             "esuyo_status",
@@ -2531,38 +2554,23 @@ const SELECT_STREAM_CHUNK_ROWS: usize = 4096;
 /// spaces) scale to bytes. `None` = unparseable (caller falls back to
 /// the server default). `0` disables the guard.
 fn parse_result_memory_limit_value(raw: &str) -> Option<u64> {
-    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
-    if v.is_empty() || v.starts_with('-') {
-        return None;
+    crate::sql::mem_budget::parse_limit(raw)
+}
+
+/// Effective per-statement materialisation budget: a session
+/// `SET esuyo_query_memory_limit` overrides the server default.
+fn resolve_query_memory_limit(
+    inner: &ServerInner,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> u64 {
+    let raw = lock_session(session)
+        .params
+        .get("esuyo_query_memory_limit")
+        .cloned();
+    match raw.as_deref().and_then(crate::sql::mem_budget::parse_limit) {
+        Some(v) => v,
+        None => inner.config.query_memory_limit_bytes,
     }
-    const SUFFIXES: &[(&str, u64)] = &[
-        ("kilobytes", 1_000),
-        ("kilobyte", 1_000),
-        ("kb", 1_000),
-        ("k", 1_000),
-        ("megabytes", 1_000_000),
-        ("megabyte", 1_000_000),
-        ("mb", 1_000_000),
-        ("m", 1_000_000),
-        ("gigabytes", 1_000_000_000),
-        ("gigabyte", 1_000_000_000),
-        ("gb", 1_000_000_000),
-        ("g", 1_000_000_000),
-        ("bytes", 1),
-        ("byte", 1),
-        ("b", 1),
-    ];
-    let (num, mult) = SUFFIXES
-        .iter()
-        .find(|(suf, _)| v.ends_with(suf))
-        .map_or((v.as_str(), 1u64), |(suf, m)| {
-            (v[..v.len() - suf.len()].trim(), *m)
-        });
-    let n: f64 = num.trim().parse().ok()?;
-    if !n.is_finite() || n < 0.0 {
-        return None;
-    }
-    Some((n * mult as f64).round().min(u64::MAX as f64) as u64)
 }
 
 /// Effective per-query result memory budget: a session
@@ -3700,6 +3708,10 @@ where
     // CancelRequest (watcher task) or the statement deadline aborts
     // the blocking engine call at its next chunk checkpoint.
     let timeout_ms = resolve_statement_timeout(inner, &session);
+    // Per-session override of the engine's materialisation budget; the
+    // engine call runs on a spawn_blocking thread, so the override is
+    // installed inside the closure (thread-local) and dropped with it.
+    let query_limit = resolve_query_memory_limit(inner, &session);
     // N4b: one currval namespace per pgwire connection (design §10.6).
     let seq_session_id = lock_session(&session).seq_session_id;
     let arming = arm_query_cancel(client, timeout_ms).await;
@@ -3725,6 +3737,7 @@ where
                 let hints = hints.clone();
                 let tok = token.clone();
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
+                    let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
                         &values,
@@ -3738,6 +3751,7 @@ where
             None => {
                 let tok = token.clone();
                 run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
+                    let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
                 })
                 .await

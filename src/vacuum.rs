@@ -818,6 +818,16 @@ mod tests {
     use crate::partition::DeletedPointer;
     use crate::types::{ColumnDef, ColumnType};
 
+    // `VACUUM_FAULT_POINT` is a process-global one-shot. The two tests
+    // below both drive `vacuum_partition_dir`, whose build hits every
+    // fault checkpoint, so a fault armed by one test can be consumed by
+    // (or make fail) the other when the test harness runs them in
+    // parallel. Serialize the tests that share the hook.
+    static VACUUM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn vacuum_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        VACUUM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn schema_ts_sym() -> Vec<ColumnDef> {
         vec![
             ColumnDef {
@@ -899,6 +909,7 @@ mod tests {
 
     #[test]
     fn vacuum_partition_dir_reclaims_and_is_idempotent() {
+        let _g = vacuum_test_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("2026.01.01").join("t");
         fs::create_dir_all(&root).expect("mkdir");
@@ -954,6 +965,7 @@ mod tests {
 
     #[test]
     fn vacuum_fault_before_flip_leaves_old_data_intact() {
+        let _g = vacuum_test_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("t");
         fs::create_dir_all(&root).expect("mkdir");

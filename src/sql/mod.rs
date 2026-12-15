@@ -29,6 +29,7 @@ pub(crate) mod catalog;
 pub(crate) mod exec;
 pub(crate) mod expr;
 pub(crate) mod financial;
+pub(crate) mod mem_budget;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod plan;
@@ -124,6 +125,18 @@ pub struct EngineOptions {
     /// Default 10 MiB (`ESUYO_VACUUM_MIN_BYTES`). Only consulted
     /// when auto-vacuum is opted in (ratio < 1.0).
     pub vacuum_min_waste_bytes: u64,
+    /// Per-statement budget for bytes retained by materialising query
+    /// shapes (sorts, high-cardinality GROUP BY, windows, joins, large
+    /// results). `0` disables the guard. Default 1 GiB, overridable with
+    /// `ESUYO_QUERY_MEMORY_LIMIT_BYTES` and, per wire session, with
+    /// `SET esuyo_query_memory_limit`. Fast/streaming paths never charge.
+    pub query_memory_limit_bytes: u64,
+    /// Process-wide budget across all active statements' retained
+    /// bytes. `0` disables the guard. Default 4 GiB, overridable with
+    /// `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`. Engine construction sets the
+    /// process-global limit, so the last engine opened wins (the wire
+    /// server also sets it from its own config).
+    pub total_memory_limit_bytes: u64,
 }
 
 impl Default for EngineOptions {
@@ -146,6 +159,10 @@ impl Default for EngineOptions {
             replication: None,
             vacuum_min_waste_ratio: ratio,
             vacuum_min_waste_bytes: bytes,
+            query_memory_limit_bytes: mem_budget::env_limit(mem_budget::QUERY_LIMIT_ENV)
+                .unwrap_or_else(mem_budget::default_query_limit),
+            total_memory_limit_bytes: mem_budget::env_limit(mem_budget::TOTAL_LIMIT_ENV)
+                .unwrap_or_else(mem_budget::default_total_limit),
         }
     }
 }
@@ -179,6 +196,10 @@ pub struct Engine {
     pub(crate) tx_rebuild_lock: std::sync::Mutex<()>,
     /// Resolved-tx outcomes (design §5.3), pruned on take.
     pub(crate) tx_outcomes: std::sync::Mutex<tx::TxOutcomes>,
+    /// Open chunked replicated DELETEs (DeleteBegin/Chunk staging;
+    /// invisible until DeleteCommitMarker). Feeds the same blocked
+    /// watermark as COPY transactions.
+    pub(crate) delete_registry: std::sync::Mutex<tx::DeleteRegistry>,
     /// Write ban (atomic-COPY commit rollback failure): when a
     /// commit byte-move fails AND rolling touched partitions back
     /// to their allocated starts also fails, the physical state is
@@ -202,6 +223,7 @@ impl Engine {
     /// An in-memory engine with explicit options.
     pub fn in_memory_with_options(options: EngineOptions) -> Self {
         crate::partition::set_decoded_cache_limit(options.decoded_cache_bytes);
+        mem_budget::set_total_limit(options.total_memory_limit_bytes);
         let sequences = Arc::new(sequences::SequenceAllocator::new(None));
         Engine {
             catalog: RwLock::new(BTreeMap::new()),
@@ -217,6 +239,7 @@ impl Engine {
             tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
             tx_rebuild_lock: std::sync::Mutex::new(()),
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
+            delete_registry: std::sync::Mutex::new(tx::DeleteRegistry::default()),
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
             sequences,
@@ -233,6 +256,7 @@ impl Engine {
     /// Like [`Engine::open`], with explicit options.
     pub fn open_with_options(root: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
         crate::partition::set_decoded_cache_limit(options.decoded_cache_bytes);
+        mem_budget::set_total_limit(options.total_memory_limit_bytes);
         let root_buf = root.as_ref().to_path_buf();
         let db = Database::open(&root_buf)?;
         // DELETE design §8.4.3 rule 1: in replicated mode a node never
@@ -255,6 +279,7 @@ impl Engine {
             tx_registry: std::sync::Mutex::new(tx::TxRegistry::default()),
             tx_rebuild_lock: std::sync::Mutex::new(()),
             tx_outcomes: std::sync::Mutex::new(tx::TxOutcomes::default()),
+            delete_registry: std::sync::Mutex::new(tx::DeleteRegistry::default()),
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
             sequences,
@@ -1028,8 +1053,25 @@ impl Engine {
     }
 
     /// Execute an already-parsed (and possibly rewritten/substituted)
-    /// statement.
+    /// statement under this engine's per-query memory budget.
+    ///
+    /// The guard is installed for the whole statement (RAII) so every
+    /// executor checkpoint can charge retained bytes via
+    /// [`mem_budget::charge`] without threading a parameter through
+    /// dozens of internal signatures. Writes never charge, so they are
+    /// unaffected by the budget.
     pub(crate) fn execute_parsed(
+        &self,
+        stmt: &sqlparser::ast::Statement,
+        extras: ts_syntax::TsExtras,
+        token: Option<Arc<CancelToken>>,
+        dict_override: Option<Arc<SymSnapshot>>,
+    ) -> Result<(QueryResult, ExecStats)> {
+        let _budget = mem_budget::QueryGuard::enter(self.options.query_memory_limit_bytes);
+        self.execute_parsed_inner(stmt, extras, token, dict_override)
+    }
+
+    fn execute_parsed_inner(
         &self,
         stmt: &sqlparser::ast::Statement,
         extras: ts_syntax::TsExtras,

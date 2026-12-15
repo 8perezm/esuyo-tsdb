@@ -178,10 +178,15 @@ impl Stream for SubscriptionBody {
 
 impl Drop for SubscriptionBody {
     fn drop(&mut self) {
-        // Disarming releases the cancel watcher and (by dropping the
-        // receiver) lets the producer observe `Closed` and free its
-        // permit. No server-side subscription state is left behind.
+        // The producer is parked in a `tokio::select!` when idle: it
+        // never writes to the channel, so dropping the receiver alone
+        // cannot wake it and its process-global producer permit (and
+        // subscriber registration) leak until some later commit wakes
+        // it. Cancel the statement token first so the producer observes
+        // the cancellation at its next tick (<= WAKE_TICK) and frees
+        // both, then disarm cancel routing for this statement.
         if let Some(arming) = self.arming.take() {
+            arming.token.cancel();
             arming.abort();
         }
     }
@@ -712,6 +717,7 @@ fn entry_row_count(entry: &RecordKind, plan: &Plan, seq: u64) -> u64 {
             table, partitions, ..
         } if plan.matches(table, seq) => partitions.iter().map(|p| p.row_count).sum(),
         RecordKind::DeleteCommit { table, .. } if plan.matches(table, seq) => 1,
+        RecordKind::DeleteCommitMarker { table, .. } if plan.matches(table, seq) => 1,
         RecordKind::UpdateCommit { table, .. } if plan.matches(table, seq) => 1,
         RecordKind::AlterTable { table, .. } | RecordKind::DropTable { name: table }
             if event_matches(plan, table, seq) =>
@@ -754,7 +760,7 @@ fn decode_entry(
                 }
             }
         }
-        RecordKind::DeleteCommit { table, .. } => {
+        RecordKind::DeleteCommit { table, .. } | RecordKind::DeleteCommitMarker { table, .. } => {
             if plan.matches(table, seq) {
                 emit_control(
                     'D',
