@@ -4386,6 +4386,19 @@ where
         designated,
         Some(inner.engine.sequences()),
     );
+    // A file load lands rows immediately; inside an explicit
+    // transaction block that would silently break the block's
+    // all-or-nothing contract, so it is refused there.
+    if inner
+        .engine
+        .explicit_tx_is_active(lock_session(session).seq_session_id)
+    {
+        arming.abort();
+        return Response::Error(Box::new(map_engine_error(&crate::Error::Unsupported(
+            "server-side COPY FROM a file cannot run inside a transaction block; COMMIT or ROLLBACK first"
+                .to_string(),
+        ))));
+    }
     let state = match CopyInState::new(
         inner.engine.clone(),
         spec,
@@ -4394,6 +4407,8 @@ where
         builder,
         inner.config.copy_chunk_rows,
         token.clone(),
+        None,
+        None,
     ) {
         Ok(s) => s,
         Err(e) => {
