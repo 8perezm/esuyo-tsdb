@@ -15236,6 +15236,17 @@ struct PackedKey {
     len: u32,
 }
 
+/// Group key for the general path. Multi-key grouping normally packs each
+/// key into a `PackedKey`, but derived tables can carry TEXT (or exact
+/// numeric) group keys that have no packed word. Those use a canonical
+/// per-column text key so a mixed `(TEXT, DOUBLE)` key set still groups
+/// correctly instead of failing with an internal error.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum MultiGroupKey {
+    Packed(PackedKey),
+    Text(String),
+}
+
 /// Open-addressing single-word key table for the one-key packed
 /// grouping path: 16-byte slots, linear probing, one Fx-style mix per
 /// probe. The NULL flag rides in the top bit of the stored gid
@@ -19072,6 +19083,34 @@ impl KeyCol<'_> {
             },
         }
     }
+
+    /// Canonical text form of row `i`, used when the key set cannot be
+    /// packed (a TEXT or exact-numeric key reached the multi-key path).
+    /// Values are type-prefixed so different SQL types cannot collide.
+    fn key_text(&self, i: usize, dict: &SymSnapshot) -> String {
+        match self {
+            KeyCol::Sym(s) => match s.get(i) {
+                Some(&idx) if canon_symbol(idx, dict.len()) != SYMBOL_NULL => {
+                    format!("s:{}", dict.get_str(idx).unwrap_or("<unknown>"))
+                }
+                _ => "n".to_string(),
+            },
+            KeyCol::I(c) => c
+                .get(i)
+                .map_or_else(|| "n".to_string(), |v| format!("i:{v}")),
+            KeyCol::F(c) => c
+                .get(i)
+                .map_or_else(|| "n".to_string(), |v| format!("f:{}", f64_key_word(v))),
+            KeyCol::B(c) => c
+                .get(i)
+                .map_or_else(|| "n".to_string(), |b| format!("b:{b}")),
+            KeyCol::Text(t) => t
+                .get(i)
+                .and_then(|o| o.as_ref())
+                .map_or_else(|| "n".to_string(), |s| format!("t:{s}")),
+            KeyCol::Any(v) => format!("v:{:?}", v.get_value(i, dict)),
+        }
+    }
 }
 
 struct GidResult {
@@ -19275,19 +19314,24 @@ fn compute_gids(
                 )?;
             }
             _ => {
-                let mut table = SingleTable::new();
+                // A non-packable single key (text/exact numeric from a
+                // derived table): use its canonical text form instead of
+                // failing the whole query.
+                let mut map: FxHashMap<String, u32> = fx_map_with_capacity(len.clamp(16, 8192));
                 for i in 0..len {
                     if !kept(mask, i) {
                         continue;
                     }
-                    let (word, is_null) = keycols[0]
-                        .try_word(i, dict)
-                        .ok_or_else(|| internal_err("text key reached the packed grouping path"))?;
-                    let candidate = next_gid(reps.len())?;
-                    let (gid, inserted) = table.get_or_insert(word, is_null, candidate);
-                    if inserted {
-                        reps.push(i);
-                    }
+                    let key = keycols[0].key_text(i, dict);
+                    let gid = match map.entry(key) {
+                        MapEntry::Occupied(e) => *e.get(),
+                        MapEntry::Vacant(e) => {
+                            let gid = next_gid(reps.len())?;
+                            e.insert(gid);
+                            reps.push(i);
+                            gid
+                        }
+                    };
                     gids[i] = gid;
                 }
             }
@@ -19295,9 +19339,11 @@ fn compute_gids(
         return Ok(GidResult { gids, reps });
     }
 
-    // Packed-key hash path (2..=4 keys — text keys in multi-key
-    // grouping are routed to the generic path by `agg_mode`).
-    let mut map: FxHashMap<PackedKey, u32> = fx_map_with_capacity(len.clamp(16, 8192));
+    // Packed-key hash path (2..=4 keys). A derived table can carry a
+    // TEXT/exact-numeric group key that has no packed word; use a
+    // canonical text key for the whole row in that case so mixed
+    // (TEXT, DOUBLE) key sets still group correctly.
+    let mut map: FxHashMap<MultiGroupKey, u32> = fx_map_with_capacity(len.clamp(16, 8192));
     for i in 0..len {
         if !kept(mask, i) {
             continue;
@@ -19307,16 +19353,33 @@ fn compute_gids(
             nulls: 0,
             len: nkeys as u32,
         };
+        let mut packable = true;
         for (pos, kc) in keycols.iter().enumerate() {
-            let (word, is_null) = kc
-                .try_word(i, dict)
-                .ok_or_else(|| internal_err("text key reached the packed grouping path"))?;
-            pk.w[pos] = word;
-            if is_null {
-                pk.nulls |= 1 << pos;
+            match kc.try_word(i, dict) {
+                Some((word, is_null)) => {
+                    pk.w[pos] = word;
+                    if is_null {
+                        pk.nulls |= 1 << pos;
+                    }
+                }
+                None => {
+                    packable = false;
+                    break;
+                }
             }
         }
-        match map.entry(pk) {
+        let key = if packable {
+            MultiGroupKey::Packed(pk)
+        } else {
+            MultiGroupKey::Text(
+                keycols
+                    .iter()
+                    .map(|kc| kc.key_text(i, dict))
+                    .collect::<Vec<_>>()
+                    .join("\u{1}"),
+            )
+        };
+        match map.entry(key) {
             MapEntry::Occupied(entry) => gids[i] = *entry.get(),
             MapEntry::Vacant(entry) => {
                 let gid = next_gid(reps.len())?;

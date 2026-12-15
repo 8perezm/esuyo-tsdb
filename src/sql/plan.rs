@@ -10513,7 +10513,16 @@ impl<'a> ExprPlanner<'a> {
             }
         } else {
             // Lexicographic: earlier equal fields defer to later ones.
-            let mut acc = cmp(pairs[0].0.clone(), pairs[0].1.clone(), op_kind);
+            // PostgreSQL compares the first field *strictly* for <= / >=:
+            // `a <= c` is `(a < c) OR (a = c AND b <= d)`. Using the
+            // non-strict operator on the first pair would decide the whole
+            // comparison as soon as the leading fields are equal.
+            let first_op = match op_kind {
+                BinaryOp::LtEq => BinaryOp::Lt,
+                BinaryOp::GtEq => BinaryOp::Gt,
+                other => other,
+            };
+            let mut acc = cmp(pairs[0].0.clone(), pairs[0].1.clone(), first_op);
             let mut prefix = cmp(pairs[0].0.clone(), pairs[0].1.clone(), BinaryOp::Eq);
             for (a, b) in pairs.iter().skip(1) {
                 let tail = and(prefix.clone(), cmp(a.clone(), b.clone(), op_kind));
