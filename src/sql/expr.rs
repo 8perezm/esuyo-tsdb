@@ -3099,6 +3099,75 @@ pub fn apply_function_scalar(
                 Ok(Value::Bool(true))
             }
         }
+        "pg_any_array_cmp" => {
+            // `<left> <op> ANY|ALL(<array-as-text>)`: args[2] is a
+            // literal "ANY:<op>" / "ALL:<op>" spec. Full PostgreSQL
+            // three-valued quantified comparison: ANY is TRUE on the
+            // first true comparison, FALSE when every comparison is
+            // false (empty array -> FALSE), else NULL; ALL dual.
+            let l = args.first().copied().unwrap_or(ScalarRef::Null);
+            let r = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            let spec = args
+                .get(2)
+                .and_then(|a| scalar_to_text_string(*a, dict))
+                .unwrap_or_default();
+            let (quant_any, op) = match spec.split_once(':') {
+                Some((q, o)) => (q == "ANY", o.to_string()),
+                None => (true, "=".to_string()),
+            };
+            if r.is_null() {
+                return Ok(Value::Null);
+            }
+            let arr = scalar_to_text_string(r, dict).unwrap_or_default();
+            let t = arr.trim();
+            let inner = t
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .unwrap_or(t);
+            if inner.trim().is_empty() {
+                return Ok(Value::Bool(!quant_any));
+            }
+            let mut saw_null = false;
+            for raw in inner.split(',') {
+                let tok = raw.trim();
+                let (elem, quoted) = if let Some(q) = tok.strip_prefix('"') {
+                    (
+                        q.trim_end_matches('"')
+                            .replace("\\\"", "\"")
+                            .replace("\\\\", "\\"),
+                        true,
+                    )
+                } else {
+                    (tok.to_string(), false)
+                };
+                if !quoted && elem.eq_ignore_ascii_case("NULL") {
+                    saw_null = true;
+                    continue;
+                }
+                match compare_scalars(l, ScalarRef::Text(&elem), dict)? {
+                    None => saw_null = true,
+                    Some(ord) => {
+                        let hit = match op.as_str() {
+                            "=" => ord == Ordering::Equal,
+                            "<>" => ord != Ordering::Equal,
+                            ">" => ord == Ordering::Greater,
+                            ">=" => ord != Ordering::Less,
+                            "<" => ord == Ordering::Less,
+                            "<=" => ord != Ordering::Greater,
+                            _ => return Ok(Value::Null),
+                        };
+                        if hit == quant_any {
+                            return Ok(Value::Bool(quant_any));
+                        }
+                    }
+                }
+            }
+            Ok(if saw_null {
+                Value::Null
+            } else {
+                Value::Bool(!quant_any)
+            })
+        }
         "pg_any_array_eq" => {
             // `left = ANY(array-as-text)`: parse the PG array literal
             // on the right and compare element-wise (array columns in

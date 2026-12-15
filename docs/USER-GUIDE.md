@@ -2518,18 +2518,28 @@ rows:
   over many `unnest` columns, and SRFs depending on row columns are
   refused rather than expanded incorrectly. `LATERAL` is accepted
   (and behaves as a cross join) only for constant-argument TVFs;
-  row-dependent `LATERAL` TVFs are refused.
+  row-dependent `LATERAL` TVFs are refused. `LATERAL` *derived
+  tables* are supported by decorrelation (below): a comma, `JOIN` or
+  `LEFT JOIN ... ON true` lateral is rewritten to a join against a
+  derived table carrying the correlation keys, including a per-row
+  `ORDER BY ... LIMIT` inside the lateral subquery (via a window
+  ranking partitioned by the keys).
 
   ```sql
   SELECT g, ord FROM generate_series(10, 12)
     WITH ORDINALITY AS t(g, ord) ORDER BY ord;
+  SELECT t.sym, s.bid FROM trades t, LATERAL
+    (SELECT q.bid FROM quotes q WHERE q.sym = t.sym
+     ORDER BY q.ts DESC LIMIT 2) s;
   ```
 - **Correlated scalar and `EXISTS` subqueries, `ANY`/`ALL`** — the
   exactly-equivalent decorrelations below run as joins/aggregates,
   so results match PostgreSQL three-valued logic including `NULL`s,
   empty inputs and duplicates, on disk and in memory. The correlated
   conjuncts must be equalities between an inner expression and an
-  outer expression (plus inner-only / outer-only conjuncts):
+  outer expression (plus inner-only / outer-only conjuncts, and — for
+  `EXISTS` and the `LIMIT 1` scalar shapes — single mixed comparisons
+  such as `q.bid > t.px` or the as-of bound `q.ts <= t.ts`):
 
   ```sql
   SELECT t.sym,
@@ -2542,26 +2552,49 @@ rows:
   ```
 
   Supported: `EXISTS`/`NOT EXISTS` (any position in an ungrouped
-  outer select); scalar subqueries whose projection is an aggregate
+  outer select, including mixed comparisons like
+  `EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.bid > t.px)`);
+  scalar subqueries whose projection is an aggregate
   (`max`, `count`, … — a bare `count(...)` coalesces to `0` on the
-  empty set, as in PostgreSQL); correlated `IN`/`NOT IN` and the
+  empty set, as in PostgreSQL); non-aggregate scalar subqueries
+  with `LIMIT 1` — the latest-row-per-key shape is a hash join over
+  a `row_number()` window partitioned by the correlation keys, and
+  the as-of shape
+
+  ```sql
+  SELECT t.ts, (SELECT q.bid FROM quotes q
+                WHERE q.sym = t.sym AND q.ts <= t.ts
+                ORDER BY q.ts DESC LIMIT 1)
+  FROM trades t;
+  ```
+
+  runs as a genuine ASOF join (sorted per-key lookup, not a nested
+  loop of scans); correlated `IN`/`NOT IN` and the
   equivalent `= ANY`/`<> ALL` in `WHERE`, the SELECT list and other
   general expression positions (including under `NOT (…)` and inside
-  `CASE`) of an ungrouped outer select — but not in a grouped outer
-  `HAVING`, which stays refused; and the ordering comparisons `>`,
+  `CASE`) of an ungrouped outer select; correlated subqueries in
+  `HAVING`, `ORDER BY` and inner `JOIN ... ON` (the decorrelated
+  conjunct moves to `WHERE`, exact for inner joins; in a grouped
+  outer `HAVING`/`ORDER BY` the correlation keys must be `GROUP BY`
+  expressions, as in PostgreSQL); and the ordering comparisons `>`,
   `>=`, `<`, `<=` with `ANY`/`ALL` anywhere an expression is allowed,
-  plus `<> ANY` and `= ALL`. The empty-set identity is applied
+  plus `<> ANY` and `= ALL`, over subquery *and* array right sides
+  (`x > ANY(ARRAY[1, 2])`, `x op ANY(array_column)`) for every
+  operator. The empty-set identity is applied
   exactly: `NULL IN (empty)` is `FALSE`, `NULL NOT IN (empty)` is
   `TRUE`, likewise for `= ANY`/`<> ALL`, correlated or not.
   Uncorrelated `= ANY (SELECT …)` is `IN`, `<> ALL (SELECT …)` is
   `NOT IN`, and the other operators reduce to the same
   min/max/count summaries. Everything else stays refused with
   `0A000` rather than risking a silently wrong result: correlated
-  subqueries with non-equality outer references, inner
-  `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate shape),
-  non-aggregate scalar subqueries (PostgreSQL raises a cardinality
-  error there, which a join cannot reproduce), and wildcards in the
-  outer projection. A scalar subquery nested two levels deep may
+  subqueries with non-equality outer references beyond the shapes
+  above, inner
+  `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate and
+  `LIMIT 1` shapes, and `LIMIT` inside `LATERAL`),
+  non-aggregate scalar subqueries without `LIMIT 1` (PostgreSQL
+  raises a cardinality error there, which a join cannot reproduce),
+  correlated subqueries in `UPDATE`/`DELETE` (still refused), and
+  wildcards in the outer projection. A scalar subquery nested two levels deep may
   correlate directly to the outermost alias when it is an aggregate
   over equality conjuncts that do not reference the middle query
   (the innermost aggregate is decorrelated against the outer query

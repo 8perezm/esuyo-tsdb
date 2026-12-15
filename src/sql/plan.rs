@@ -11261,27 +11261,12 @@ impl<'a> ExprPlanner<'a> {
                 compare_op,
                 right,
                 ..
-            } => {
-                // `left = ANY(array)` where the array is an expression
-                // (e.g. psql's `'d' = any(stxkind)` over the
-                // pg_statistic_ext stub, whose array columns are stored
-                // as PG array-literal text). Array-*literal* right sides
-                // were already rewritten to IN lists by pg_compat.
-                if !matches!(compare_op, sast::BinaryOperator::Eq) {
-                    return unsupported("ANY with an operator other than =");
-                }
-                let l = self.plan(left, allow_agg)?;
-                let r = self.plan(right, allow_agg)?;
-                if is_textish(r.ty()) || comparable(l.ty(), r.ty()) {
-                    Ok(Expr::Function {
-                        name: "pg_any_array_eq".to_string(),
-                        args: vec![l, r],
-                        ty: SqlType::Bool,
-                    })
-                } else {
-                    unsupported("expression: = ANY(...)")
-                }
-            }
+            } => self.plan_any_all_array(left, compare_op, right, true, allow_agg),
+            AstExpr::AllOp {
+                left,
+                compare_op,
+                right,
+            } => self.plan_any_all_array(left, compare_op, right, false, allow_agg),
             other => unsupported(format!("expression: {other}")),
         }
     }
@@ -11374,6 +11359,65 @@ impl<'a> ExprPlanner<'a> {
     fn plan_subquery(&mut self, query: &sast::Query) -> Result<QueryPlan> {
         let inner_ctx = self.ctx.with_outer(self.columns);
         plan_query(self.engine, query, &inner_ctx)
+    }
+
+    /// `<left> <op> ANY|ALL(<array expression>)` that reaches the
+    /// planner: subquery right sides are rewritten (or refused) by
+    /// the `sql::tvf` decorrelation pass before planning, and array
+    /// literals are folded to OR/AND chains there, so what remains
+    /// is an array-valued expression (typically a column stored as
+    /// PG array-literal text, e.g. psql's `'d' = any(stxkind)`).
+    /// Evaluated by `pg_any_array_cmp` with full three-valued
+    /// ANY/ALL semantics for every comparison operator.
+    fn plan_any_all_array(
+        &mut self,
+        left: &AstExpr,
+        compare_op: &sast::BinaryOperator,
+        right: &AstExpr,
+        quant_any: bool,
+        allow_agg: bool,
+    ) -> Result<Expr> {
+        use sast::BinaryOperator as B;
+        let op_text = match compare_op {
+            B::Eq => "=",
+            B::NotEq => "<>",
+            B::Gt => ">",
+            B::GtEq => ">=",
+            B::Lt => "<",
+            B::LtEq => "<=",
+            other => return unsupported(format!("ANY/ALL with operator {other}")),
+        };
+        fn is_subquery(e: &AstExpr) -> bool {
+            match e {
+                AstExpr::Nested(inner) => is_subquery(inner),
+                AstExpr::Subquery(_) => true,
+                _ => false,
+            }
+        }
+        if is_subquery(right) {
+            return unsupported(
+                "ANY/ALL with a subquery right side in this position \
+                 (see correlated-subquery decorrelation limits)",
+            );
+        }
+        let l = self.plan(left, allow_agg)?;
+        let r = self.plan(right, allow_agg)?;
+        if is_textish(r.ty()) || comparable(l.ty(), r.ty()) {
+            let quant = if quant_any { "ANY" } else { "ALL" };
+            Ok(Expr::Function {
+                name: "pg_any_array_cmp".to_string(),
+                args: vec![
+                    l,
+                    r,
+                    Expr::Literal(Value::Text(format!("{quant}:{op_text}"))),
+                ],
+                ty: SqlType::Bool,
+            })
+        } else if quant_any {
+            unsupported("expression: ANY(...)")
+        } else {
+            unsupported("expression: ALL(...)")
+        }
     }
 
     fn plan_is_distinct(
