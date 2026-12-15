@@ -1883,6 +1883,15 @@ pub struct TableHandle {
     kind: TableKind,
     /// `CLUSTER BY` symbol column (Phase 7a), when configured.
     cluster_by: Option<String>,
+    /// PRIMARY KEY column names, in key order (empty = unkeyed table).
+    /// Keyed-table uniqueness/upsert design: see `src/sql/keyed.rs`
+    /// and `docs/USER-GUIDE.md`. Persisted on disk as the stable
+    /// column ids in the table-level `<root>/<table>.primarykey`
+    /// file (beside `<table>.cluster`) and in the WAL `CreateTable`
+    /// payload (trailing ids, keyed tables only); loaded at
+    /// discovery/apply. Tables without a key pay only this
+    /// empty-vec check on the append seam.
+    primary_key: Vec<String>,
     /// Schema version (design §4.1): 1 at CREATE, +1 per ALTER.
     /// Loaded from the `.schema` `#version` header at discovery;
     /// in-memory/virtual handles are version 1 until ALTER swaps
@@ -1910,8 +1919,11 @@ pub struct TableHandle {
     /// held for the whole standalone DELETE statement (scan +
     /// commit). INSERT/COPY/SELECT never take it, so a long scan
     /// never stalls appends — their rows simply land beyond the
-    /// DELETE's statement snapshot and survive (§2.2).
-    delete_lock: parking_lot::Mutex<()>,
+    /// DELETE's statement snapshot and survive (§2.2). Reentrant
+    /// since keyed-table upserts (`ON CONFLICT DO UPDATE`) hold it
+    /// across their internal UPDATE calls on the same thread; the
+    /// lock order is always delete_lock before commit_lock.
+    delete_lock: parking_lot::ReentrantMutex<()>,
     /// Set when this handle is superseded in the catalog (ALTER /
     /// RENAME swap, design §2.5): snapshot acquisition on a retired
     /// handle fails `SchemaChanged` instead of reading the old
@@ -2083,6 +2095,27 @@ impl TableHandle {
     /// The `CLUSTER BY` symbol column, when configured.
     pub fn cluster_by(&self) -> Option<&str> {
         self.cluster_by.as_deref()
+    }
+
+    /// PRIMARY KEY column names in key order (empty = unkeyed).
+    pub fn primary_key(&self) -> &[String] {
+        &self.primary_key
+    }
+
+    /// Whether this table carries a PRIMARY KEY.
+    pub fn is_keyed(&self) -> bool {
+        !self.primary_key.is_empty()
+    }
+
+    /// Schema indexes of the PRIMARY KEY columns, in key order.
+    /// Columns missing from the schema (a stale handle across an
+    /// ALTER that we refuse for keyed tables) are skipped, never
+    /// panicked on.
+    pub fn primary_key_indexes(&self) -> Vec<usize> {
+        self.primary_key
+            .iter()
+            .filter_map(|name| self.schema.iter().position(|c| &c.name == name))
+            .collect()
     }
 
     /// Schema version (design §4.1): 1 at CREATE, +1 per ALTER.
@@ -2595,16 +2628,18 @@ impl TableHandle {
     pub(crate) fn delete_guard(
         &self,
         cancel: Option<&super::cancel::CancelToken>,
-    ) -> Result<parking_lot::MutexGuard<'_, ()>> {
+    ) -> Result<parking_lot::ReentrantMutexGuard<'_, ()>> {
+        // `ReentrantMutex` has no timed try-lock in parking_lot 0.12;
+        // spin on `try_lock` (immediate success for the owning
+        // thread, which is what keyed upserts' nested UPDATEs need)
+        // with the same cancellation cadence as before.
         loop {
-            if let Some(guard) = self
-                .delete_lock
-                .try_lock_for(std::time::Duration::from_millis(1))
-            {
+            if let Some(guard) = self.delete_lock.try_lock() {
                 super::cancel::check_token(cancel)?;
                 return Ok(guard);
             }
             super::cancel::check_token(cancel)?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -3167,10 +3202,11 @@ impl TableHandle {
             schema,
             kind: TableKind::Mem(mem),
             cluster_by: None,
+            primary_key: Vec::new(),
             schema_version: 1,
             table_id: 0,
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
-            delete_lock: parking_lot::Mutex::new(()),
+            delete_lock: parking_lot::ReentrantMutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
             publish_seq: std::sync::atomic::AtomicU64::new(0),
@@ -3668,6 +3704,10 @@ impl TableHandle {
                 // cluster setting on reopen.
                 let _ = std::fs::remove_file(root.join(format!("{}.cluster", self.name)));
                 let _ = std::fs::remove_file(root.join(format!("{}.cluster.tmp", self.name)));
+                // Same for the PRIMARY KEY config: a later unkeyed
+                // CREATE of the same name must not resurrect a key.
+                let _ = std::fs::remove_file(root.join(format!("{}.primarykey", self.name)));
+                let _ = std::fs::remove_file(root.join(format!("{}.primarykey.tmp", self.name)));
                 crate::partition::sync_dir_best_effort(root);
                 Ok(())
             }
@@ -4375,11 +4415,36 @@ impl crate::Engine {
     /// transform / RENAME mem: the transformed/shared `MemTable`
     /// replaces the constructor's empty one). Disk backends fall
     /// back to the standard constructor (the mem table is unused).
+    #[allow(dead_code)] // kept as the unkeyed convenience constructor
     pub(crate) fn make_table_handle_with_mem(
         &self,
         name: String,
         schema: Vec<ColumnDef>,
         cluster_by: Option<String>,
+        table_id: u64,
+        schema_version: u64,
+        mem: Arc<MemTable>,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_with_mem_pk(
+            name,
+            schema,
+            cluster_by,
+            Vec::new(),
+            table_id,
+            schema_version,
+            mem,
+        )
+    }
+
+    /// [`Self::make_table_handle_with_mem`] with an explicit PRIMARY
+    /// KEY (ALTER/RENAME publish of a keyed table preserves the key).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_with_mem_pk(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
         table_id: u64,
         schema_version: u64,
         mem: Arc<MemTable>,
@@ -4393,10 +4458,11 @@ impl crate::Engine {
                     schema,
                     kind: TableKind::Mem(mem),
                     cluster_by,
+                    primary_key,
                     schema_version,
                     table_id,
                     commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
-                    delete_lock: parking_lot::Mutex::new(()),
+                    delete_lock: parking_lot::ReentrantMutex::new(()),
                     retired: std::sync::atomic::AtomicBool::new(false),
                     publish_gate: PublishGate::new(),
                     publish_seq: std::sync::atomic::AtomicU64::new(0),
@@ -4404,12 +4470,14 @@ impl crate::Engine {
                     subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
                 }))
             }
-            Backend::Disk { .. } => self.make_table_handle_cluster_versioned(
+            Backend::Disk { .. } => self.make_table_handle_cluster_versioned_pk(
                 name,
                 schema,
                 cluster_by,
+                primary_key,
                 table_id,
                 schema_version,
+                true,
             ),
         }
     }
@@ -4445,7 +4513,60 @@ impl crate::Engine {
         table_id: u64,
         schema_version: u64,
     ) -> Result<Arc<TableHandle>> {
-        self.make_table_handle_inner(name, schema, cluster_by, table_id, schema_version, true)
+        self.make_table_handle_cluster_versioned_pk(
+            name,
+            schema,
+            cluster_by,
+            Vec::new(),
+            table_id,
+            schema_version,
+            true,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster_versioned`] with an explicit
+    /// PRIMARY KEY (CREATE/apply/discovery of a keyed table).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_cluster_versioned_pk(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+        persist_cluster: bool,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_inner(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            persist_cluster,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster`] with an explicit PRIMARY
+    /// KEY (replicated CREATE apply).
+    pub(crate) fn make_table_handle_cluster_pk(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+    ) -> Result<Arc<TableHandle>> {
+        let table_id = crate::types::stable_table_id(&name);
+        self.make_table_handle_cluster_versioned_pk(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            1,
+            true,
+        )
     }
 
     /// Like [`Self::make_table_handle_cluster_versioned`] but does
@@ -4453,6 +4574,7 @@ impl crate::Engine {
     /// publish owns that file with an atomic rewrite of its own, and
     /// a second non-atomic write here could tear it in a crash
     /// window after the flips (design §4.3 step 5).
+    #[allow(dead_code)] // kept as the unkeyed convenience constructor
     pub(crate) fn make_table_handle_cluster_versioned_unpersisted(
         &self,
         name: String,
@@ -4461,7 +4583,38 @@ impl crate::Engine {
         table_id: u64,
         schema_version: u64,
     ) -> Result<Arc<TableHandle>> {
-        self.make_table_handle_inner(name, schema, cluster_by, table_id, schema_version, false)
+        self.make_table_handle_cluster_versioned_pk(
+            name,
+            schema,
+            cluster_by,
+            Vec::new(),
+            table_id,
+            schema_version,
+            false,
+        )
+    }
+
+    /// [`Self::make_table_handle_cluster_versioned_unpersisted`]
+    /// with an explicit PRIMARY KEY (ALTER/RENAME publish).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_table_handle_cluster_versioned_unpersisted_pk(
+        &self,
+        name: String,
+        schema: Vec<ColumnDef>,
+        cluster_by: Option<String>,
+        primary_key: Vec<String>,
+        table_id: u64,
+        schema_version: u64,
+    ) -> Result<Arc<TableHandle>> {
+        self.make_table_handle_cluster_versioned_pk(
+            name,
+            schema,
+            cluster_by,
+            primary_key,
+            table_id,
+            schema_version,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4470,6 +4623,7 @@ impl crate::Engine {
         name: String,
         mut schema: Vec<ColumnDef>,
         cluster_by: Option<String>,
+        primary_key: Vec<String>,
         table_id: u64,
         schema_version: u64,
         persist_cluster: bool,
@@ -4556,10 +4710,11 @@ impl crate::Engine {
             schema,
             kind,
             cluster_by,
+            primary_key,
             schema_version,
             table_id,
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
-            delete_lock: parking_lot::Mutex::new(()),
+            delete_lock: parking_lot::ReentrantMutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
             publish_gate: PublishGate::new(),
             publish_seq: std::sync::atomic::AtomicU64::new(0),

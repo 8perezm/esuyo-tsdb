@@ -564,6 +564,7 @@ async fn pg_replica_write_returns_25006() {
                     esuyo_tsdb::ColumnDef::new("px", esuyo_tsdb::ColumnType::Float).expect("c"),
                 ],
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("apply create");

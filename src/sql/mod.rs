@@ -29,6 +29,7 @@ pub(crate) mod catalog;
 pub(crate) mod exec;
 pub(crate) mod expr;
 pub(crate) mod financial;
+pub(crate) mod keyed;
 pub(crate) mod mem_budget;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
@@ -174,6 +175,11 @@ impl Default for EngineOptions {
 /// `Engine` is `Send + Sync` and may be shared across threads.
 pub struct Engine {
     catalog: RwLock<BTreeMap<String, Arc<TableHandle>>>,
+    /// Named views (`CREATE VIEW`): normalized name -> defining query
+    /// SQL text. Expanded at plan time (`plan::plan_table_factor`);
+    /// persisted to `<root>/.views/<name>.sql` on disk engines and
+    /// replicated via WAL kinds 27/28 (`repl::record`).
+    views: RwLock<BTreeMap<String, String>>,
     backend: Backend,
     options: EngineOptions,
     /// Serializes leader log+apply per statement (and follower apply).
@@ -227,6 +233,7 @@ impl Engine {
         let sequences = Arc::new(sequences::SequenceAllocator::new(None));
         Engine {
             catalog: RwLock::new(BTreeMap::new()),
+            views: RwLock::new(BTreeMap::new()),
             backend: Backend::Mem {
                 symbols: Arc::new(MemSymbols::new()),
             },
@@ -269,6 +276,7 @@ impl Engine {
         let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));
         let engine = Engine {
             catalog: RwLock::new(BTreeMap::new()),
+            views: RwLock::new(BTreeMap::new()),
             backend: Backend::Disk { db },
             options,
             repl_write_lock: parking_lot::Mutex::new(()),
@@ -288,6 +296,7 @@ impl Engine {
         // max-set observations can only advance it, never reuse a value.
         engine.sequences.load()?;
         engine.discover_disk_tables()?;
+        engine.load_views();
         if let Some(state) = engine.replication() {
             // Register before replay: seal jobs scheduled during
             // replay must be able to checkpoint after a vacuum
@@ -338,11 +347,148 @@ impl Engine {
                 }
                 Backend::Mem { .. } => (Vec::new(), None, 0, 1),
             };
-            let handle = self
-                .make_table_handle_cluster_versioned(name, schema, cluster_by, table_id, version)?;
+            // Restore a persisted PRIMARY KEY (`<root>/<table>.primarykey`,
+            // stable column ids): resolution is by id, so the key
+            // survives column reorders that keep ids stable; an
+            // unreadable/malformed file degrades to "unkeyed" rather
+            // than bricking discovery (with a warning).
+            let primary_key = match self.backend().root() {
+                Some(root) => {
+                    let ids = keyed::read_primary_key_ids(root, &name);
+                    if std::path::Path::new(&keyed::primary_key_path(root, &name)).exists()
+                        && ids.is_none()
+                    {
+                        eprintln!(
+                            "warning: ignoring malformed PRIMARY KEY file for table {name:?} during discovery"
+                        );
+                    }
+                    ids.map(|ids| keyed::primary_key_names(&schema, &ids))
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            let handle = self.make_table_handle_cluster_versioned_pk(
+                name,
+                schema,
+                cluster_by,
+                primary_key,
+                table_id,
+                version,
+                true,
+            )?;
             self.register_table(handle);
         }
         Ok(())
+    }
+
+    /// Directory holding persisted view definitions
+    /// (`<root>/.views/`), `None` on in-memory engines.
+    pub(crate) fn views_dir(&self) -> Option<std::path::PathBuf> {
+        self.backend().root().map(|r| r.join(".views"))
+    }
+
+    /// Load persisted views (`<root>/.views/<name>.sql`) into the
+    /// registry. Unreadable entries are skipped with a warning
+    /// (discovery must not brick on a stray file, mirroring table
+    /// discovery).
+    pub(crate) fn load_views(&self) {
+        let Some(dir) = self.views_dir() else {
+            return;
+        };
+        // Clear first (snapshot-swap reload): a tree without a
+        // `.views/` dir means zero views, not stale ones.
+        self.views
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut views = self.views.write().unwrap_or_else(|p| p.into_inner());
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().and_then(|s| s.to_str()) != Some("sql") {
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(sql) => {
+                    views.insert(stem.to_string(), sql);
+                }
+                Err(e) => {
+                    eprintln!("warning: skipping unreadable view {stem:?} during load: {e}");
+                }
+            }
+        }
+    }
+
+    /// The defining query SQL for view `name` (normalized), if any.
+    pub(crate) fn view_query(&self, name: &str) -> Option<String> {
+        self.views
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// Whether a view named `name` (normalized) exists.
+    pub(crate) fn view_exists(&self, name: &str) -> bool {
+        self.views
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(name)
+    }
+
+    /// Create or replace view `name` with defining query `query_sql`,
+    /// persisting it to `<root>/.views/<name>.sql` on disk engines
+    /// (atomic temp-file + rename + fsync, like `.primarykey`).
+    pub(crate) fn store_view(&self, name: &str, query_sql: &str) -> Result<()> {
+        if let Some(dir) = self.views_dir() {
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{name}.sql"));
+            let mut tmp_os = path.as_os_str().to_owned();
+            tmp_os.push(".tmp");
+            let tmp = std::path::PathBuf::from(tmp_os);
+            {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&tmp)?;
+                f.write_all(query_sql.as_bytes())?;
+                f.sync_all()?;
+            }
+            std::fs::rename(&tmp, &path)?;
+            crate::partition::sync_dir_best_effort(&dir);
+        }
+        self.views
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_string(), query_sql.to_string());
+        Ok(())
+    }
+
+    /// Drop view `name` (normalized) if present, removing its
+    /// persisted file on disk engines. Returns whether it existed.
+    pub(crate) fn remove_view(&self, name: &str) -> bool {
+        let removed = self
+            .views
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name)
+            .is_some();
+        if let Some(dir) = self.views_dir() {
+            let path = dir.join(format!("{name}.sql"));
+            let _ = std::fs::remove_file(&path);
+            let mut tmp_os = path.as_os_str().to_owned();
+            tmp_os.push(".tmp");
+            let _ = std::fs::remove_file(std::path::PathBuf::from(tmp_os));
+            crate::partition::sync_dir_best_effort(&dir);
+        }
+        removed
     }
 
     /// Replication state, if this engine is a replicated node.
@@ -535,7 +681,11 @@ impl Engine {
         // reissue ids after promotion (review issue 3). `load` is max-set
         // and invalidates blocks reserved against the old root.
         self.sequences.load()?;
-        self.discover_disk_tables()
+        self.discover_disk_tables()?;
+        // The root was replaced wholesale: views reload from the
+        // incoming tree's `.views/` (registry cleared first).
+        self.load_views();
+        Ok(())
     }
 
     /// This engine's options.

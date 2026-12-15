@@ -575,6 +575,7 @@ fn seed_old_table(engine: &Engine) {
                 name: "c".to_string(),
                 schema,
                 cluster_by: None,
+                primary_key: Vec::new(),
             },
         ))
         .expect("old create");

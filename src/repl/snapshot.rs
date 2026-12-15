@@ -1305,10 +1305,19 @@ pub fn install_snapshot(
             Error::CorruptLog(format!("bad snapshot table schema for {:?}", t.name))
         })?;
         let schema = crate::types::parse_schema_text(&text)?;
-        let handle = engine.make_table_handle_cluster_versioned_unpersisted(
+        // PRIMARY KEY: the manifest carries no key column, but the
+        // snapshot tree copy includes `<root>/<table>.primarykey`
+        // (stable ids) — resolve it from the installed tree.
+        let pk_names = engine
+            .root()
+            .and_then(|root| crate::sql::keyed::read_primary_key_ids(root, &t.name))
+            .map(|ids| crate::sql::keyed::primary_key_names(&schema, &ids))
+            .unwrap_or_default();
+        let handle = engine.make_table_handle_cluster_versioned_unpersisted_pk(
             t.name.clone(),
             schema,
             t.cluster_by.clone(),
+            pk_names,
             t.table_id,
             t.schema_version,
         )?;

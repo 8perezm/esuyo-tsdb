@@ -3263,10 +3263,19 @@ fn publish_and_swap(
     // (pure construction; partition dirs are scanned read-only), so
     // the post-publish tail below (seed + swap) cannot fail and
     // strand converted partitions behind the old catalog handle.
-    let new_handle = engine.make_table_handle_cluster_versioned_unpersisted(
+    // The PRIMARY KEY survives ALTER by stable column id (key
+    // columns cannot be dropped/renamed/retyped — plan-time guards);
+    // remap ids to names in the final schema.
+    let pk_names = crate::sql::keyed::primary_key_names(
+        &spec.final_schema,
+        &crate::sql::keyed::primary_key_ids(old_handle.schema(), old_handle.primary_key())
+            .unwrap_or_default(),
+    );
+    let new_handle = engine.make_table_handle_cluster_versioned_unpersisted_pk(
         spec.table.clone(),
         spec.final_schema.clone(),
         spec.final_cluster_by.clone(),
+        pk_names,
         table_id,
         spec.final_version(),
     )?;
@@ -3922,10 +3931,16 @@ pub(crate) fn apply_alter_table_record(
         {
             new_mem.set_sorted_flags(false);
         }
-        let new_handle = engine.make_table_handle_with_mem(
+        let pk_names = crate::sql::keyed::primary_key_names(
+            final_schema,
+            &crate::sql::keyed::primary_key_ids(handle.schema(), handle.primary_key())
+                .unwrap_or_default(),
+        );
+        let new_handle = engine.make_table_handle_with_mem_pk(
             table.to_string(),
             final_schema.to_vec(),
             final_cluster_by.map(str::to_string),
+            pk_names,
             handle.table_id(),
             new_version,
             Arc::new(new_mem),
@@ -3979,19 +3994,21 @@ pub(crate) fn apply_rename_table_record(
                 rename_table_fs(&root, old_name, new_name)?;
             }
             let new_handle = if let Some(mem) = oh.mem_table_arc() {
-                engine.make_table_handle_with_mem(
+                engine.make_table_handle_with_mem_pk(
                     new_name.to_string(),
                     oh.schema().to_vec(),
                     oh.cluster_by().map(str::to_string),
+                    oh.primary_key().to_vec(),
                     oh.table_id(),
                     oh.schema_version(),
                     mem,
                 )?
             } else {
-                engine.make_table_handle_cluster_versioned_unpersisted(
+                engine.make_table_handle_cluster_versioned_unpersisted_pk(
                     new_name.to_string(),
                     oh.schema().to_vec(),
                     oh.cluster_by().map(str::to_string),
+                    oh.primary_key().to_vec(),
                     oh.table_id(),
                     oh.schema_version(),
                 )?
@@ -4027,6 +4044,7 @@ pub(crate) fn apply_rename_table_record(
             if !nh.is_in_memory() {
                 if let Backend::Disk { db } = engine.backend() {
                     let _ = rename_cluster_file(db.root(), old_name, new_name);
+                    let _ = rename_primary_key_file(db.root(), old_name, new_name);
                 }
             }
             Ok(())
@@ -4057,6 +4075,7 @@ pub(crate) fn apply_rename_table_record(
                     let root = db.root().to_path_buf();
                     oh.remove_disk_partitions(&root)?;
                     let _ = fs::remove_file(root.join(format!("{old_name}.cluster")));
+                    let _ = fs::remove_file(root.join(format!("{old_name}.primarykey")));
                     sync_dir_best_effort(&root);
                 }
             }
@@ -4095,6 +4114,23 @@ pub(crate) fn apply_rename_table_record(
             }
         }
     }
+}
+
+/// Rename `<root>/<old>.primarykey` → `<root>/<new>.primarykey`
+/// (contents unchanged), syncing the root dir — the PRIMARY KEY
+/// twin of [`rename_cluster_file`].
+fn rename_primary_key_file(root: &Path, old: &str, new: &str) -> Result<()> {
+    let old_path = root.join(format!("{old}.primarykey"));
+    let new_path = root.join(format!("{new}.primarykey"));
+    if old_path.exists() {
+        if new_path.exists() {
+            let _ = fs::remove_file(&old_path);
+        } else {
+            fs::rename(&old_path, &new_path)?;
+        }
+        sync_dir_best_effort(root);
+    }
+    Ok(())
 }
 
 /// Rename `<root>/<old>.cluster` → `<root>/<new>.cluster`
@@ -4149,6 +4185,10 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
     let cluster_new = root.join(format!("{new}.cluster"));
     let cluster_old_before = fs::read(&cluster_old).ok();
     let cluster_new_before = fs::read(&cluster_new).ok();
+    let pk_old = root.join(format!("{old}.primarykey"));
+    let pk_new = root.join(format!("{new}.primarykey"));
+    let pk_old_before = fs::read(&pk_old).ok();
+    let pk_new_before = fs::read(&pk_new).ok();
     let mut renamed_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut run = || -> Result<()> {
         let mut renamed_any = false;
@@ -4173,6 +4213,7 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
             }
         }
         rename_cluster_file(root, old, new)?;
+        rename_primary_key_file(root, old, new)?;
         if !renamed_any {
             fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
         }
@@ -4201,6 +4242,18 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
                 eprintln!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     cluster_new.display()
+                );
+            }
+            if let Err(rb_err) = restore_file_bytes(&pk_old, pk_old_before.as_deref()) {
+                eprintln!(
+                    "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
+                    pk_old.display()
+                );
+            }
+            if let Err(rb_err) = restore_file_bytes(&pk_new, pk_new_before.as_deref()) {
+                eprintln!(
+                    "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
+                    pk_new.display()
                 );
             }
             Err(e)

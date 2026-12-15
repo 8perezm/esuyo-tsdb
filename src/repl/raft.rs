@@ -4733,6 +4733,7 @@ mod tests {
                     name: "t".into(),
                     schema: schema.clone(),
                     cluster_by: Some("sym".into()),
+                    primary_key: Vec::new(),
                 },
             ),
             (KIND_DROP_TABLE, RecordKind::DropTable { name: "t".into() }),

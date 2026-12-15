@@ -123,7 +123,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::CompressPartition { table: name, .. }
         | RecordKind::VacuumPartition { table: name, .. }
         | RecordKind::TxBegin { table: name, .. }
-        | RecordKind::TxCommit { table: name, .. } => out.push(name),
+        | RecordKind::TxCommit { table: name, .. }
+        | RecordKind::CreateView { name, .. } => out.push(name),
         RecordKind::RenameTable {
             old_name, new_name, ..
         } => {
@@ -143,6 +144,7 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::TxAbort { .. }
         | RecordKind::DeleteChunk { .. }
         | RecordKind::DeleteAbort { .. }
+        | RecordKind::DropView { .. }
         | RecordKind::RaftMembership { .. } => {}
     }
 }
@@ -876,6 +878,7 @@ impl crate::Engine {
                 name,
                 schema,
                 cluster_by,
+                primary_key,
             } => {
                 // A v1-codec CREATE carries no ids (decode yields id
                 // 0); normalize so it compares equal to the existing
@@ -885,6 +888,10 @@ impl crate::Engine {
                 let mut schema_owned = schema.clone();
                 crate::types::normalize_column_ids(&mut schema_owned);
                 let schema = &schema_owned;
+                // PRIMARY KEY names resolved from the stable ids the
+                // payload carries (validated at decode). Empty for
+                // unkeyed tables and pre-keyed logs.
+                let pk_names = crate::sql::keyed::primary_key_names(schema, primary_key);
                 // Idempotent re-apply needs a same-schema/cluster hit.
                 // A mismatch means the table currently registered is a
                 // LATER generation than this record: startup replay
@@ -909,7 +916,8 @@ impl crate::Engine {
                 if self.table_exists(name) {
                     let handle = self.lookup_table(name)?;
                     let mismatch = handle.schema() != schema.as_slice()
-                        || handle.cluster_by() != cluster_by.as_deref();
+                        || handle.cluster_by() != cluster_by.as_deref()
+                        || handle.primary_key() != pk_names.as_slice();
                     if mismatch && handle.schema_version() > 1 {
                         // ALTER replay hazard (design §5.2, task B4):
                         // the existing handle is a LATER generation than
@@ -957,16 +965,24 @@ impl crate::Engine {
                         // partition is a no-op, and a torn one is
                         // recovered by `open_writer` as on any append.
                         handle.ensure_epoch_partition()?;
+                        // Heal a torn/missing PRIMARY KEY config the
+                        // same way (idempotent rewrite of the same ids).
+                        if !primary_key.is_empty() {
+                            if let Some(root) = self.root() {
+                                crate::sql::keyed::write_primary_key_file(root, name, primary_key)?;
+                            }
+                        }
                     }
                     // Same schema/cluster: idempotent re-apply, no-op.
                 } else {
                     needs_create = true;
                 }
                 if needs_create {
-                    let handle = self.make_table_handle_cluster(
+                    let handle = self.make_table_handle_cluster_pk(
                         name.clone(),
                         schema.clone(),
                         cluster_by.clone(),
+                        pk_names.clone(),
                     )?;
                     if !self.register_table(handle) {
                         // Lost a race with a concurrent create; verify.
@@ -979,6 +995,11 @@ impl crate::Engine {
                     } else {
                         let handle = self.lookup_table(name)?;
                         handle.ensure_epoch_partition()?;
+                        if !primary_key.is_empty() {
+                            if let Some(root) = self.root() {
+                                crate::sql::keyed::write_primary_key_file(root, name, primary_key)?;
+                            }
+                        }
                     }
                 }
             }
@@ -996,6 +1017,17 @@ impl crate::Engine {
                     self.remove_table(name);
                 }
                 // Missing table: idempotent no-op.
+            }
+            RecordKind::CreateView { name, query } => {
+                // Views replicate as definition text (kinds 27/28;
+                // older binaries refuse them as CorruptLog — see
+                // USER-GUIDE). Apply stores the definition in the
+                // same registry + `.views/<name>.sql` file a
+                // standalone CREATE VIEW writes.
+                self.store_view(name, query)?;
+            }
+            RecordKind::DropView { name } => {
+                self.remove_view(name);
             }
             RecordKind::Append {
                 table,
