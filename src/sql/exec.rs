@@ -911,6 +911,7 @@ pub fn execute_plan<'a>(
             or_replace,
             cluster_by,
             primary_key,
+            enforcement,
         } => {
             // Raft cannot allocate serial values safely (review issue 1).
             reject_serial_in_raft(engine, schema)?;
@@ -923,6 +924,7 @@ pub fn execute_plan<'a>(
                     *or_replace,
                     cluster_by.as_deref(),
                     primary_key,
+                    enforcement,
                     stats.cancel_token(),
                 )
             } else {
@@ -934,6 +936,7 @@ pub fn execute_plan<'a>(
                     *or_replace,
                     cluster_by.as_deref(),
                     primary_key,
+                    enforcement,
                 )
             }
         }
@@ -1287,6 +1290,7 @@ fn repl_create(
     or_replace: bool,
     cluster_by: Option<&str>,
     primary_key: &[String],
+    enforcement: &super::catalog_meta::EnforcementState,
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let state = engine
@@ -1332,6 +1336,12 @@ fn repl_create(
             cluster_by: cluster_by.map(str::to_string),
             primary_key: pk_ids.clone(),
         });
+        if !enforcement.is_empty() {
+            entries.push(crate::repl::RecordKind::SetTableConstraints {
+                table: name.to_string(),
+                payload: enforcement.to_text(),
+            });
+        }
         check_token(cancel)?;
         rt.propose_blocking(entries)?;
         return Ok(QueryResult::Command {
@@ -1370,6 +1380,12 @@ fn repl_create(
         cluster_by: cluster_by.map(str::to_string),
         primary_key: pk_ids,
     });
+    if !enforcement.is_empty() {
+        entries.push(crate::repl::RecordKind::SetTableConstraints {
+            table: name.to_string(),
+            payload: enforcement.to_text(),
+        });
+    }
     let rec = engine.log_and_apply_batch_locked(entries)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(QueryResult::Command {
@@ -5732,20 +5748,24 @@ fn check_update_serial_null(def: &ColumnDef, v: &Value) -> Result<()> {
 }
 
 /// Evaluate every SET expression over one chunk's matched rows:
-/// returns, per assignment, the new [`Value`]s aligned with
+/// returns, per target column, the new [`Value`]s aligned with
 /// `matched_local`. `Expr::Default` resolves the column default per
-/// row (serial allocation included).
+/// row (serial allocation included). GENERATED ALWAYS AS (...) STORED
+/// columns are recomputed here from the post-assignment row and
+/// appended to the result, exactly like an assignment.
 #[allow(clippy::too_many_arguments)]
 fn eval_update_assignments(
     engine: &crate::Engine,
     schema: &[ColumnDef],
+    handle: &TableHandle,
     assignments: &[(usize, Expr)],
     chunk: &ChunkView<'_>,
     matched_local: &[usize],
     dict: &SymSnapshot,
-) -> Result<Vec<Vec<Value>>> {
+    now_ns: i64,
+) -> Result<Vec<(usize, Vec<Value>)>> {
     let sequences = engine.sequences();
-    let mut out = Vec::with_capacity(assignments.len());
+    let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(assignments.len());
     for (col_idx, expr) in assignments {
         let def = &schema[*col_idx];
         let mut values = Vec::with_capacity(matched_local.len());
@@ -5767,7 +5787,48 @@ fn eval_update_assignments(
                 values.push(v);
             }
         }
-        out.push(values);
+        out.push((*col_idx, values));
+    }
+    if handle.enforcement().generated.is_empty() {
+        return Ok(out);
+    }
+    // Recompute every generated column from the post-assignment row.
+    // `referenced_cols` has been widened by the caller so every column
+    // the generated expressions read is present in `chunk.slices`.
+    let state = handle.enforcement();
+    let compiled = super::constraints::compile_enforcement(engine, schema, &state)?;
+    for (j, &li) in matched_local.iter().enumerate() {
+        let mut row_values: Vec<Value> = (0..schema.len())
+            .map(|i| match chunk.slices.get(i).and_then(|s| s.as_ref()) {
+                Some(super::expr::ChunkCol::Storage(slice)) => {
+                    slice_value_at(*slice, li, dict, &schema[i])
+                }
+                _ => Value::Null,
+            })
+            .collect();
+        for (col_idx, values) in &out {
+            if let Some(v) = values.get(j) {
+                row_values[*col_idx] = v.clone();
+            }
+        }
+        super::constraints::compute_generated_row(
+            &compiled.generated,
+            &mut row_values,
+            dict,
+            now_ns,
+        )?;
+        for (i, gen) in compiled.generated.iter().enumerate() {
+            if gen.is_some() {
+                // Initialise this generated column's output vector on
+                // the first matched row, then append one value per row.
+                if j == 0 {
+                    out.push((i, Vec::with_capacity(matched_local.len())));
+                }
+                if let Some((_, values)) = out.iter_mut().find(|(idx, _)| *idx == i) {
+                    values.push(row_values[i].clone());
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -5778,7 +5839,7 @@ type UpdateMatchedByDate = Vec<(Date, Vec<u32>, BTreeMap<usize, BTreeMap<u32, Va
 
 /// One UPDATE chunk task's matched physical rows and, per assignment,
 /// their new values (aligned with the positions).
-type UpdateTaskHits = Option<(Vec<u32>, Vec<Vec<Value>>)>;
+type UpdateTaskHits = Option<(Vec<u32>, Vec<(usize, Vec<Value>)>)>;
 
 /// Per-partition output of an UPDATE scan, before commit staging.
 struct UpdatePartitionScan {
@@ -5898,10 +5959,12 @@ fn scan_update_partition(
                 let per_assignment = eval_update_assignments(
                     engine,
                     schema,
+                    handle,
                     assignments,
                     chunk,
                     &matched_local,
                     dict,
+                    now_ns,
                 )?;
                 let phys_matched: Vec<u32> = matched_local.iter().map(|&i| phys[i]).collect();
                 Ok(Some((phys_matched, per_assignment)))
@@ -5920,8 +5983,7 @@ fn scan_update_partition(
     };
     let hits: Vec<UpdateTaskHits> = tasks.iter().map(scan_task).collect::<Result<Vec<_>>>()?;
     for (phys_matched, per_assignment) in hits.into_iter().flatten() {
-        for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
-            let col_idx = assignment.0;
+        for (col_idx, values) in per_assignment {
             let col_new = new_values.entry(col_idx).or_default();
             let mut col_merged = if replicated {
                 Some(merged.entry(col_idx).or_default())
@@ -6072,6 +6134,37 @@ fn execute_update(
     };
 
     let handle = engine.lookup_table(table)?;
+    // A generated column cannot be assigned an explicit value
+    // (PostgreSQL 428C9); `SET col = DEFAULT` recomputes it.
+    {
+        let state = handle.enforcement();
+        if !state.generated.is_empty() {
+            let schema = handle.schema();
+            for (idx, expr) in assignments {
+                let def = &schema[*idx];
+                if state.generated.iter().any(|(id, _)| *id == def.id)
+                    && !matches!(expr, Expr::Default)
+                {
+                    return Err(Error::GeneratedColumn(format!(
+                        "cannot assign to generated column \"{}\"",
+                        def.name
+                    )));
+                }
+            }
+        }
+    }
+    // Generated expressions read their source columns through the
+    // chunk slices, so widen the referenced set to every column when
+    // any generated column exists. Constraint-free tables keep the
+    // original pruned set (no extra work).
+    let expanded_refs: Option<BTreeSet<usize>> = if handle.enforcement().generated.is_empty() {
+        None
+    } else {
+        let mut s = referenced_cols.clone();
+        s.extend(0..handle.schema().len());
+        Some(s)
+    };
+    let referenced_cols = expanded_refs.as_ref().unwrap_or(referenced_cols);
     if handle.is_in_memory() {
         return execute_update_mem(
             engine,
@@ -6222,6 +6315,47 @@ fn execute_update(
         return update_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // NOT NULL / CHECK validation of the post-update rows (before
+    // anything is staged). Constraint-free tables skip this block.
+    if !handle.enforcement().is_empty() {
+        let mut post_rows: Vec<Vec<Value>> = Vec::new();
+        for (date, positions, new_values) in &matched_by_date {
+            let Some((_, snap)) = parts.iter().find(|(d, _)| d == date) else {
+                continue;
+            };
+            let snapshot_end = staged
+                .iter()
+                .find(|s| s.date == *date)
+                .map_or(snap.row_count, |s| s.snapshot_end);
+            let source = PartitionSource::Disk {
+                partition: &snap.partition,
+                row_count: snapshot_end,
+                deleted: None,
+            };
+            let slices: Vec<ColumnSlice<'_>> = (0..schema.len())
+                .map(|i| source.column_slice(schema, i))
+                .collect::<Result<_>>()?;
+            for &pos in positions {
+                let mut row: Vec<Value> = Vec::with_capacity(schema.len());
+                for (idx, def) in schema.iter().enumerate() {
+                    row.push(
+                        new_values
+                            .get(&idx)
+                            .and_then(|m| m.get(&pos))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                slice_value_at(slices[idx], pos as usize, dict, def)
+                            }),
+                    );
+                }
+                post_rows.push(row);
+            }
+        }
+        super::constraints::validate_post_update(
+            engine, schema, &handle, &post_rows, dict, now_ns,
+        )?;
+    }
 
     // UNIQUE secondary-index enforcement, before anything is
     // staged: old keys from the pinned snapshots, new keys with
@@ -6652,13 +6786,14 @@ fn execute_update_mem(
                 let per_assignment = eval_update_assignments(
                     engine,
                     schema,
+                    handle,
                     assignments,
                     &chunk,
                     &matched_local,
                     dict,
+                    now_ns,
                 )?;
-                for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
-                    let col_idx = assignment.0;
+                for (col_idx, values) in per_assignment {
                     let col_new = new_values.entry(col_idx).or_default();
                     let col_merged = merged.entry(col_idx).or_default();
                     for (li, v) in matched_local.iter().zip(values.iter()) {
@@ -6685,6 +6820,42 @@ fn execute_update_mem(
         return update_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // NOT NULL / CHECK validation of the post-update rows (mem
+    // mirror of the disk seam above). Constraint-free tables skip
+    // this block.
+    if !handle.enforcement().is_empty() {
+        let mut post_rows: Vec<Vec<Value>> = Vec::new();
+        for (date, positions, new_values) in &matched_by_date {
+            let Some(cols) = snapshot.get(date) else {
+                continue;
+            };
+            let snapshot_end = cols.first().map_or(0, MemColumn::len);
+            let source = PartitionSource::Mem {
+                columns: cols,
+                row_count: snapshot_end,
+            };
+            let slices: Vec<ColumnSlice<'_>> = (0..schema.len())
+                .map(|i| source.column_slice(schema, i))
+                .collect::<Result<_>>()?;
+            for &pos in positions {
+                let mut row: Vec<Value> = Vec::with_capacity(schema.len());
+                for (idx, def) in schema.iter().enumerate() {
+                    row.push(
+                        new_values
+                            .get(&idx)
+                            .and_then(|m| m.get(&pos))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                slice_value_at(slices[idx], pos as usize, dict, def)
+                            }),
+                    );
+                }
+                post_rows.push(row);
+            }
+        }
+        super::constraints::validate_post_update(engine, schema, handle, &post_rows, dict, now_ns)?;
+    }
 
     // UNIQUE secondary-index enforcement (mem mirror of the disk
     // path in `execute_update`): old values from the cloned
@@ -7190,6 +7361,10 @@ fn execute_alter(
     // tombstones are carried into the rewritten generation by the
     // publish path (schema_alter.rs) — no refusal needed here.
     check_alter_version(engine, &plan.table, plan.expected_version)?;
+    // Validate existing rows against any newly added constraints
+    // (SET NOT NULL / ADD CHECK) before anything is logged or built.
+    super::constraints::validate_existing(engine, &handle, &plan.validation)?;
+    let enforcement_changed = plan.enforcement != handle.enforcement();
     let txid = crate::schema_alter::next_alter_txid();
     let final_cluster_by = plan
         .final_cluster_by
@@ -7225,6 +7400,15 @@ fn execute_alter(
             u64::MAX, // leader/standalone: preflight already proved the table exists
         )
     };
+    // Constraint changes ride the SAME batch as the schema change so
+    // they apply atomically on the leader, on replay, and on followers.
+    let mut entries = vec![kind.clone()];
+    if enforcement_changed {
+        entries.push(crate::repl::RecordKind::SetTableConstraints {
+            table: plan.table.clone(),
+            payload: plan.enforcement.to_text(),
+        });
+    }
 
     if repl_wal_ready(engine)? {
         let state = engine
@@ -7240,7 +7424,7 @@ fn execute_alter(
             rt.wait_applied_through_log(&state)?;
             check_alter_version(engine, &plan.table, plan.expected_version)?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![kind])?;
+            rt.propose_blocking(entries)?;
             return Ok(alter_command());
         }
         if !state.is_write_allowed() {
@@ -7250,7 +7434,7 @@ fn execute_alter(
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_alter_version(engine, &plan.table, plan.expected_version)?;
         check_token(cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![kind])?;
+        let rec = engine.log_and_apply_batch_locked(entries)?;
         engine.wait_ack_mode(rec.seq)?;
         return Ok(alter_command());
     }
@@ -7264,6 +7448,9 @@ fn execute_alter(
     prebuild(engine)?;
     if handle.is_in_memory() {
         apply_now(engine)?;
+        if enforcement_changed {
+            super::constraints::publish_enforcement(engine, &plan.table, plan.enforcement.clone())?;
+        }
         return Ok(alter_command());
     }
     let root = engine_disk_root(engine)
@@ -7283,6 +7470,9 @@ fn execute_alter(
             crate::schema_alter::delete_alter_journal(&journal);
         }
         return Err(e);
+    }
+    if enforcement_changed {
+        super::constraints::publish_enforcement(engine, &plan.table, plan.enforcement.clone())?;
     }
     crate::schema_alter::delete_alter_journal(&journal);
     Ok(alter_command())
@@ -7532,6 +7722,7 @@ fn repl_drop(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_create(
     engine: &crate::Engine,
     name: &str,
@@ -7540,6 +7731,7 @@ fn execute_create(
     or_replace: bool,
     cluster_by: Option<&str>,
     primary_key: &[String],
+    enforcement: &super::catalog_meta::EnforcementState,
 ) -> Result<QueryResult> {
     if engine.table_exists(name) {
         if or_replace {
@@ -7610,6 +7802,15 @@ fn execute_create(
             name: name.to_string(),
         })?;
     }
+    // Publish the enforcement state (live handle + `<table>.constraints`
+    // sidecar) before acknowledging the CREATE, with the same rollback
+    // discipline as the PK file write.
+    if !enforcement.is_empty() {
+        if let Err(e) = super::constraints::publish_enforcement(engine, name, enforcement.clone()) {
+            let _ = remove_table_everywhere(engine, &handle);
+            return Err(e);
+        }
+    }
     engine.record_direct_schema_epochs(&crate::repl::RecordKind::CreateTable {
         name: name.to_string(),
         schema: schema.to_vec(),
@@ -7628,6 +7829,9 @@ fn remove_table_everywhere(engine: &crate::Engine, handle: &TableHandle) -> Resu
             let root = root.to_path_buf();
             handle.remove_disk_partitions(&root)?;
         }
+    }
+    if let Some(root) = engine.root() {
+        super::constraints::remove_constraints_file(root, handle.name());
     }
     engine.remove_table(handle.name());
     Ok(())
@@ -7754,10 +7958,20 @@ fn execute_create_table_as(
             false,
             cluster_by,
             &[],
+            &super::catalog_meta::EnforcementState::default(),
             stats.cancel_token(),
         )?;
     } else {
-        execute_create(engine, &staging, &schema, false, false, cluster_by, &[])?;
+        execute_create(
+            engine,
+            &staging,
+            &schema,
+            false,
+            false,
+            cluster_by,
+            &[],
+            &super::catalog_meta::EnforcementState::default(),
+        )?;
     }
     let handle = engine.lookup_table(&staging)?;
     let target_indexes: Vec<usize> = (0..schema.len()).collect();
@@ -9207,6 +9421,69 @@ fn resolve_default_scalar(
     }
 }
 
+pub(crate) fn wall_now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// Evaluate a column-independent expression default (no column
+/// references) over a synthetic one-row chunk.
+fn eval_row_default(
+    expr: &super::expr::Expr,
+    dict: &super::SymSnapshot,
+    now_ns: i64,
+) -> Result<Value> {
+    let chunk = ChunkView {
+        slices: Vec::new(),
+        len: 1,
+        deleted: None,
+        base_row: 0,
+        dict,
+        now_ns,
+    };
+    let vector = eval_expr(expr, &chunk)?;
+    Ok(vector.get_value(0, dict))
+}
+
+/// Evaluate the per-row expression default for `idx`, when one is
+/// attached (returns `None` on the constraint-free fast path). A
+/// free function over disjoint fields keeps `push_row`'s mutable
+/// borrow of `by_date` intact.
+fn eval_row_default_for(
+    expr_defaults: &[Option<super::expr::Expr>],
+    eval_dict: Option<&Arc<super::SymSnapshot>>,
+    idx: usize,
+    now_ns: i64,
+) -> Result<Option<RawScalar<'static>>> {
+    if let (Some(expr), Some(dict)) = (expr_defaults.get(idx).and_then(|e| e.as_ref()), eval_dict) {
+        Ok(Some(value_to_owned_scalar(eval_row_default(
+            expr, dict, now_ns,
+        )?)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Owned counterpart of `RawScalar::from_value` for computed
+/// VOLATILE DEFAULT / GENERATED values that must outlive a local.
+fn value_to_owned_scalar(v: Value) -> RawScalar<'static> {
+    match v {
+        Value::Null => RawScalar::Null,
+        Value::Bool(b) => RawScalar::Bool(b),
+        Value::Long(n) => RawScalar::Long(n),
+        Value::Float(f) => RawScalar::Float(f),
+        Value::Text(s) => RawScalar::OwnedText(s),
+        Value::Timestamp(ns) | Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
+            RawScalar::Timestamp(ns)
+        }
+        Value::Interval(iv) => RawScalar::OwnedText(super::tz::format_interval_postgres(iv)),
+        Value::Numeric(d) => RawScalar::Numeric(d),
+        Value::Uuid(u) => RawScalar::Uuid(u),
+    }
+}
+
 /// Accumulates rows into per-date typed columns for one table.
 /// Rows are supplied in target-column order; untargeted schema
 /// columns receive NULL sentinels. All validation happens here,
@@ -9227,6 +9504,18 @@ pub(crate) struct PartitionedColumns {
     /// `nextval`) are resolved inside `push_row`, so the returned values
     /// must be captured there rather than from the caller's input row.
     capture: Option<Vec<ColumnData>>,
+    /// Per-schema-index volatile DEFAULT expressions (compiled once per
+    /// statement by `attach_enforcement`).
+    expr_defaults: Vec<Option<super::expr::Expr>>,
+    /// Per-schema-index GENERATED expressions with their distinct column
+    /// nodes (compiled once per statement).
+    generated: Vec<Option<(super::expr::Expr, Vec<super::expr::Expr>)>>,
+    /// Cached "any generated column" flag. Keeps `push_row`'s per-row
+    /// hot path free of Vec scans on constraint-free tables.
+    has_generated: bool,
+    /// Dictionary snapshot + statement `now()` for expression evaluation.
+    eval_dict: Option<Arc<super::SymSnapshot>>,
+    eval_now_ns: i64,
 }
 
 impl PartitionedColumns {
@@ -9252,7 +9541,40 @@ impl PartitionedColumns {
             total_rows: 0,
             sequences,
             capture: None,
+            expr_defaults: Vec::new(),
+            generated: Vec::new(),
+            has_generated: false,
+            eval_dict: None,
+            eval_now_ns: 0,
         }
+    }
+
+    /// Attach compiled constraint expressions from `handle`. On a
+    /// constraint-free table this is a single empty-state check: no
+    /// allocations beyond two empty vecs and the pre-existing fast
+    /// path is unchanged.
+    pub(crate) fn attach_enforcement(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        dict: &Arc<super::SymSnapshot>,
+        now_ns: i64,
+    ) -> Result<()> {
+        let state = handle.enforcement();
+        if state.is_empty() {
+            return Ok(());
+        }
+        let compiled = super::constraints::compile_enforcement(engine, self.schema(), &state)?;
+        self.expr_defaults = compiled.expr_defaults;
+        self.has_generated = compiled.generated.iter().any(|g| g.is_some());
+        self.generated = compiled.generated;
+        self.eval_dict = Some(dict.clone());
+        self.eval_now_ns = now_ns;
+        Ok(())
+    }
+
+    fn schema(&self) -> &[ColumnDef] {
+        &self.schema
     }
 
     /// Capture the materialised (default-resolved) row of every subsequent
@@ -9293,7 +9615,15 @@ impl PartitionedColumns {
                 // `DEFAULT` cell) falls back to its schema default for
                 // routing; an explicitly targeted NULL still errors.
                 let default_owned = if targeted.is_none() || explicit_default {
-                    resolve_default_scalar(&self.schema, self.sequences.as_ref(), didx)?
+                    match resolve_default_scalar(&self.schema, self.sequences.as_ref(), didx)? {
+                        d @ Some(_) => d,
+                        None => eval_row_default_for(
+                            &self.expr_defaults,
+                            self.eval_dict.as_ref(),
+                            didx,
+                            self.eval_now_ns,
+                        )?,
+                    }
                 } else {
                     None
                 };
@@ -9400,6 +9730,23 @@ impl PartitionedColumns {
                     }
                 }
             }
+            let target_pos = self.target_map[idx];
+            let explicit_default = target_pos
+                .and_then(|pos| row.get(pos))
+                .is_some_and(|v| matches!(v, RawScalar::Default));
+            // GENERATED ALWAYS AS (...) STORED columns are computed by
+            // the post-pass below. An explicit non-DEFAULT value is
+            // refused with 428C9 (DEFAULT is allowed and recomputed).
+            if self.has_generated && self.generated.get(idx).is_some_and(|g| g.is_some()) {
+                if target_pos.is_some() && !explicit_default {
+                    push_result = Err(Error::GeneratedColumn(format!(
+                        "cannot insert a non-DEFAULT value into generated column \"{}\"",
+                        def.name
+                    )));
+                    break;
+                }
+                continue;
+            }
             // Omission fill (design §4.1): an untargeted column takes
             // its schema default when it has one, else the NULL
             // sentinel — the single point covering VALUES column
@@ -9409,18 +9756,27 @@ impl PartitionedColumns {
             // (design §10.3). An explicit NULL into a serial column is
             // rejected at ingest (decision D9, SQLSTATE 23502).
             let is_serial = matches!(def.default, Some(ColumnDefault::NextVal(_)));
-            let target_pos = self.target_map[idx];
-            let explicit_default = target_pos
-                .and_then(|pos| row.get(pos))
-                .is_some_and(|v| matches!(v, RawScalar::Default));
             let (default_owned, use_row) = if target_pos.is_some() && !explicit_default {
                 (None, true)
             } else {
                 // Untargeted column or explicit `DEFAULT`: one shared
                 // resolver so a serial default allocates a fresh id in
-                // both cases (design §10.3).
+                // both cases (design §10.3). Volatile expression
+                // defaults are evaluated per row here.
                 match resolve_default_scalar(&self.schema, self.sequences.as_ref(), idx) {
-                    Ok(d) => (d, false),
+                    Ok(Some(d)) => (Some(d), false),
+                    Ok(None) => match eval_row_default_for(
+                        &self.expr_defaults,
+                        self.eval_dict.as_ref(),
+                        idx,
+                        self.eval_now_ns,
+                    ) {
+                        Ok(d) => (d, false),
+                        Err(e) => {
+                            push_result = Err(e);
+                            break;
+                        }
+                    },
                     Err(e) => {
                         push_result = Err(e);
                         break;
@@ -9453,6 +9809,50 @@ impl PartitionedColumns {
                     push_result = Err(e);
                     break;
                 }
+            }
+        }
+        // GENERATED post-pass: materialise the just-pushed row,
+        // recompute every generated column (in schema order, so an
+        // earlier generated column's fresh value is visible), then
+        // push exactly one value into each generated column (which
+        // the main loop skipped) and its RETURNING capture mirror.
+        if push_result.is_ok() && self.has_generated {
+            let dict = self.eval_dict.as_ref().ok_or_else(|| {
+                Error::Unsupported("internal: GENERATED column without an eval dictionary".into())
+            })?;
+            let mut row_values: Vec<Value> = self
+                .schema
+                .iter()
+                .enumerate()
+                .map(|(i, def)| {
+                    super::constraints::column_data_value_at(&cols[i], def, base_len, dict)
+                })
+                .collect();
+            let now_ns = self.eval_now_ns;
+            match super::constraints::compute_generated_row(
+                &self.generated,
+                &mut row_values,
+                dict,
+                now_ns,
+            ) {
+                Ok(()) => {
+                    for (i, def) in self.schema.iter().enumerate() {
+                        if self.generated[i].is_some() {
+                            let v = value_to_owned_scalar(row_values[i].clone());
+                            if let Err(e) = push_typed(&mut cols[i], def, &v) {
+                                push_result = Err(e);
+                                break;
+                            }
+                            if let Some(rc) = self.capture.as_mut() {
+                                if let Err(e) = push_typed(&mut rc[i], def, &v) {
+                                    push_result = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => push_result = Err(e),
             }
         }
         if let Err(e) = push_result {
@@ -9603,6 +10003,13 @@ pub(crate) fn append_partitioned(
         .sum();
     if total_rows == 0 {
         return Ok(0);
+    }
+    // NOT NULL / CHECK enforcement (declared constraints; PK/serial
+    // are handled by the blocks below). Constraint-free tables pay
+    // one empty-state check and take no locks or allocations.
+    {
+        let dict = engine.symbol_snapshot();
+        super::constraints::validate_partitions(engine, handle, &partitions, &dict, wall_now_ns())?;
     }
     // PRIMARY KEY enforcement (keyed tables only; unkeyed tables pay
     // one empty-vec check and take no new locks — inserts stay at
@@ -10609,6 +11016,18 @@ impl CopyTxState {
                     }
                 }
             }
+        }
+        // NOT NULL / CHECK: fail the whole COPY before any chunk is
+        // landed (constraint-free tables pay one empty-state check).
+        {
+            let dict = engine.symbol_snapshot();
+            super::constraints::validate_partitions(
+                engine,
+                handle,
+                &partitions,
+                &dict,
+                wall_now_ns(),
+            )?;
         }
         // Seal pre-existing older partitions this flush's date roll
         // triggers, before the transaction begins (same order as an
@@ -12041,6 +12460,7 @@ pub(crate) fn build_insert_partitions(
         designated,
         Some(engine.sequences()),
     );
+    builder.attach_enforcement(engine, &handle, dict, now_ns)?;
     // RETURNING capture: the builder records each row's *materialised*
     // values (including defaults such as serial nextval) in schema order.
     // ON CONFLICT on a keyed table also captures (it needs the
@@ -12134,6 +12554,13 @@ pub(crate) fn build_insert_partitions(
         Vec::new()
     };
     let partitions = builder.take_partitions();
+    // Staged rows and upsert-proposed rows bypass the ordinary
+    // `append_partitioned` validation (staging defers the append to
+    // COMMIT; upsert rows are filtered by conflict resolution), so
+    // validate them here before returning.
+    if (staged || upsert_mode) && !partitions.is_empty() {
+        super::constraints::validate_partitions(engine, &handle, &partitions, dict, now_ns)?;
+    }
     if staged && capture_returning {
         // The rows will not be appended (hence not interned) until
         // COMMIT, but RETURNING must resolve their symbols now.
@@ -12429,6 +12856,7 @@ fn execute_insert_on_conflict(
                 handle.designated_ts_index(),
                 Some(engine.sequences()),
             );
+            builder.attach_enforcement(engine, handle, dict, now_ns)?;
             if !insert.returning.is_empty() {
                 builder.enable_returning_capture();
             }
@@ -13700,16 +14128,15 @@ fn fast_builder(
     let target_indexes = resolve_target_indexes(&schema, parsed.target_columns.as_deref())?;
     let target_types: Vec<ColumnType> = target_indexes.iter().map(|&i| schema[i].ty).collect();
     let designated = handle.designated_ts_index();
-    Ok((
-        handle,
-        PartitionedColumns::new_with_sequences(
-            schema,
-            &target_indexes,
-            designated,
-            Some(engine.sequences()),
-        ),
-        target_types,
-    ))
+    let mut builder = PartitionedColumns::new_with_sequences(
+        schema,
+        &target_indexes,
+        designated,
+        Some(engine.sequences()),
+    );
+    let dict = engine.symbol_snapshot();
+    builder.attach_enforcement(engine, &handle, &dict, wall_now_ns())?;
+    Ok((handle, builder, target_types))
 }
 
 fn push_fast_row<'a>(

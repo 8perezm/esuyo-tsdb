@@ -188,10 +188,21 @@ async fn n10_unnest_ordinality_order() {
 #[tokio::test(flavor = "multi_thread")]
 async fn n13_column_constraints_accepted() {
     let (client, _server) = start(&[]).await;
+    // NOT NULL is accepted; FOREIGN KEY / REFERENCES is now REFUSED
+    // with SQLSTATE 0A000 (never silently accepted as a no-op).
     client
-        .simple_query("CREATE TABLE px (ts TIMESTAMP NOT NULL, id LONG REFERENCES px(id))")
+        .simple_query("CREATE TABLE px (ts TIMESTAMP NOT NULL, id LONG)")
         .await
-        .expect("CREATE TABLE with NOT NULL and REFERENCES");
+        .expect("CREATE TABLE with NOT NULL");
+    let err = client
+        .simple_query("CREATE TABLE fk_refused (id LONG REFERENCES px(id))")
+        .await
+        .expect_err("REFERENCES must be refused, not silently accepted");
+    assert_eq!(
+        err.code().map(|c| c.code()).unwrap_or(""),
+        "0A000",
+        "expected 0A000 for REFERENCES, got {err:?}"
+    );
     client
         .simple_query("ALTER TABLE px ALTER COLUMN ts SET NOT NULL")
         .await

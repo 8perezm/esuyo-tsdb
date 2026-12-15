@@ -129,6 +129,12 @@ pub const KIND_CREATE_INDEX: u8 = 31;
 /// DROP INDEX (kind 32): payload `[name]`. Same older-binary
 /// behaviour as `KIND_CREATE_INDEX`.
 pub const KIND_DROP_INDEX: u8 = 32;
+/// SET TABLE CONSTRAINTS (kind 33): payload `[table][payload]` where
+/// `payload` is the serialized `EnforcementState` (NOT NULL / CHECK /
+/// volatile defaults / generated columns). Appended after CREATE /
+/// ALTER TABLE in the same WAL batch so constraints replicate and
+/// survive restart. Older binaries reject this kind as `CorruptLog`.
+pub const KIND_SET_TABLE_CONSTRAINTS: u8 = 33;
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -598,6 +604,13 @@ pub enum RecordKind {
     DropIndex {
         name: String,
     },
+    /// SET TABLE CONSTRAINTS (kind 33): replace the table's
+    /// enforcement state with the serialized `payload`
+    /// (`EnforcementState::to_text`).
+    SetTableConstraints {
+        table: String,
+        payload: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -650,6 +663,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::DropFunction { .. } => KIND_DROP_FUNCTION,
         RecordKind::CreateIndex { .. } => KIND_CREATE_INDEX,
         RecordKind::DropIndex { .. } => KIND_DROP_INDEX,
+        RecordKind::SetTableConstraints { .. } => KIND_SET_TABLE_CONSTRAINTS,
     }
 }
 
@@ -1724,6 +1738,17 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             check_name(name)?;
             w_str(&mut out, name);
         }
+        RecordKind::SetTableConstraints { table, payload } => {
+            check_name(table)?;
+            if payload.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "SetTableConstraints payload length {} out of range",
+                    payload.len()
+                )));
+            }
+            w_str(&mut out, table);
+            w_str(&mut out, payload);
+        }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
@@ -2741,6 +2766,18 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             check_name(&name)?;
             RecordKind::DropIndex { name }
         }
+        KIND_SET_TABLE_CONSTRAINTS => {
+            let table = r.string()?;
+            check_name(&table)?;
+            let payload = r.string()?;
+            if payload.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "SetTableConstraints payload length {} out of range",
+                    payload.len()
+                )));
+            }
+            RecordKind::SetTableConstraints { table, payload }
+        }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,
             high_water: r.i64()?,
@@ -2797,6 +2834,25 @@ pub fn slice_columns_tail(columns: &[ColumnData], skip: usize) -> Vec<ColumnData
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_table_constraints_roundtrips() {
+        let kind = RecordKind::SetTableConstraints {
+            table: "events".to_string(),
+            payload: "ESUYO_CONSTRAINTS_V1\nN:2\n".to_string(),
+        };
+        assert_eq!(kind_byte_of(&kind), KIND_SET_TABLE_CONSTRAINTS);
+        let payload = encode_payload(&kind).expect("encode");
+        let back = decode_payload(KIND_SET_TABLE_CONSTRAINTS, &payload).expect("decode");
+        assert_eq!(format!("{back:?}"), format!("{kind:?}"));
+        // Oversized payloads are refused at encode (forged frames at
+        // decode are refused too).
+        let huge = RecordKind::SetTableConstraints {
+            table: "events".to_string(),
+            payload: "x".repeat(1024 * 1024 + 1),
+        };
+        assert!(encode_payload(&huge).is_err());
+    }
 
     #[test]
     fn append_decode_rejects_rows_beyond_payload() {

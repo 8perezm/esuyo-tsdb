@@ -227,6 +227,24 @@ pub enum Error {
     #[error("duplicate key value violates unique constraint {0}")]
     UniqueViolation(String),
 
+    /// A CHECK constraint evaluated to FALSE for a row. Surfaced over
+    /// PostgreSQL as SQLSTATE `23514` (`check_violation`); the message
+    /// names the constraint like PostgreSQL's
+    /// `new row for relation "..." violates check constraint "..."`.
+    #[error("{0}")]
+    CheckViolation(String),
+
+    /// A FOREIGN KEY / referential-integrity violation. Surfaced over
+    /// PostgreSQL as SQLSTATE `23503` (`foreign_key_violation`).
+    #[error("{0}")]
+    FkViolation(String),
+
+    /// An explicit value was supplied for a GENERATED ALWAYS AS (...)
+    /// STORED column. Surfaced over PostgreSQL as SQLSTATE `428C9`
+    /// (`generated_always`).
+    #[error("{0}")]
+    GeneratedColumn(String),
+
     /// An `ON CONFLICT` clause named a conflict target (columns or
     /// constraint) that matches no PRIMARY KEY of the target table.
     /// Surfaced as SQLSTATE `42P10`

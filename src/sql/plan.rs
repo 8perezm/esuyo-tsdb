@@ -24,6 +24,7 @@ use crate::types::{
     Date, NUMERIC_UNCONSTRAINED,
 };
 
+use super::catalog_meta::{CheckDef, EnforcementState};
 use super::expr::{AggFunc, BinaryOp, Expr, UnaryOp};
 use super::ext_agg::ExtAggFunc;
 use super::ts_syntax::{AlterSpec, AlterSpecAction, FillSpec, SharedTsCursor, TsCursor};
@@ -53,6 +54,9 @@ pub enum LogicalPlan {
         /// PRIMARY KEY column names in key order (empty = unkeyed).
         /// Keyed tables: see `super::keyed` / USER-GUIDE "Keyed tables".
         primary_key: Vec<String>,
+        /// NOT NULL / CHECK / volatile-DEFAULT / GENERATED state
+        /// declared by the CREATE (see `catalog_meta`).
+        enforcement: EnforcementState,
     },
     /// `CREATE TABLE <name> [(<col>[, ...])] AS <query>`
     /// (PG `CREATE TABLE AS`): the storage schema is derived at
@@ -287,6 +291,14 @@ pub struct AlterPlan {
     pub noop: bool,
     /// Standalone `REPAIR PARTITIONS` (design §4.8): no schema change.
     pub repair_only: bool,
+    /// Post-ALTER enforcement state (NOT NULL / CHECK / volatile
+    /// defaults). Published by the executor alongside the schema
+    /// swap and replicated as WAL kind 33 when it differs.
+    pub enforcement: EnforcementState,
+    /// Enforcement additions this ALTER must validate against
+    /// existing data before applying (SET NOT NULL columns, ADD
+    /// CHECK expressions): SQLSTATE 23502 / 23514 on violation.
+    pub validation: EnforcementState,
 }
 
 /// One resolved ALTER element (design §4.2 sketch, with column ids
@@ -411,6 +423,30 @@ pub enum AlterAction {
     },
     /// `REPAIR PARTITIONS` (custom form).
     RepairPartitions,
+    /// `ALTER COLUMN ... SET NOT NULL` (schema-state only).
+    SetNotNull {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+    },
+    /// `ALTER COLUMN ... DROP NOT NULL`.
+    DropNotNull {
+        /// Column name.
+        column: String,
+        /// Column id.
+        column_id: u32,
+    },
+    /// `ALTER TABLE ... ADD CONSTRAINT <name> CHECK (...)`.
+    AddConstraint {
+        /// Constraint name.
+        name: String,
+    },
+    /// `ALTER TABLE ... DROP CONSTRAINT <name>`.
+    DropConstraint {
+        /// Constraint name.
+        name: String,
+    },
 }
 
 /// A query: either one `SELECT`, a `UNION [ALL]` of two queries, or
@@ -2396,11 +2432,26 @@ fn plan_create(
         });
     }
     // Table-level constraints: exactly one PRIMARY KEY (…) is
-    // supported (keyed tables); every other table constraint keeps
-    // the historical refusal.
+    // supported (keyed tables), plus any number of CHECK
+    // constraints. FOREIGN KEY / REFERENCES are refused with 0A000
+    // (never silently accepted); UNIQUE and the rest keep the
+    // historical refusal.
     let mut table_level_pk: Vec<String> = Vec::new();
+    let mut table_checks: Vec<(Option<String>, AstExpr)> = Vec::new();
     for constraint in &ct.constraints {
         match constraint {
+            sast::TableConstraint::Check(cc) => {
+                if cc.no_inherit {
+                    return unsupported("CHECK ... NO INHERIT is not supported");
+                }
+                table_checks.push((cc.name.clone().map(|i| norm_ident(&i)), (*cc.expr).clone()));
+            }
+            sast::TableConstraint::ForeignKey(_) => {
+                return Err(Error::Unsupported(
+                    "FOREIGN KEY constraints are not supported yet (refused with 0A000 instead of silently accepted)"
+                        .to_string(),
+                ));
+            }
             sast::TableConstraint::PrimaryKey(pk) => {
                 if !pk.include.is_empty() || !pk.index_options.is_empty() {
                     return unsupported("PRIMARY KEY INCLUDE/index options in CREATE TABLE");
@@ -2430,35 +2481,92 @@ fn plan_create(
     }
     let mut schema = Vec::with_capacity(ct.columns.len());
     // PRIMARY KEY detection: column-level `PRIMARY KEY` options plus
-    // the table-level constraint above. `NOT NULL` (PG's usual
-    // companion spelling) is accepted on key columns only; every
-    // other column option keeps the historical refusal.
+    // the table-level constraint above. NOT NULL / NULL, DEFAULT,
+    // CHECK and GENERATED ... STORED are recorded into the
+    // enforcement state (see `catalog_meta`); REFERENCES / FOREIGN
+    // KEY are refused with 0A000; every other column option keeps
+    // the historical refusal.
     let mut column_level_pk: Vec<String> = Vec::new();
+    let mut pending_not_null: Vec<bool> = Vec::with_capacity(ct.columns.len());
+    let mut pending_expr_default: Vec<Option<String>> = Vec::with_capacity(ct.columns.len());
+    let mut pending_checks: Vec<Vec<(Option<String>, AstExpr)>> =
+        Vec::with_capacity(ct.columns.len());
+    let mut pending_generated: Vec<Option<AstExpr>> = Vec::with_capacity(ct.columns.len());
+    let dict = engine.symbol_snapshot();
+    let now_ns = wall_now_ns();
     for col in &ct.columns {
+        let mut col_not_null = false;
+        let mut col_default_expr: Option<AstExpr> = None;
+        let mut col_checks: Vec<(Option<String>, AstExpr)> = Vec::new();
+        let mut col_generated: Option<AstExpr> = None;
         for opt in &col.options {
             match &opt.option {
                 sast::ColumnOption::PrimaryKey(_) => {
                     column_level_pk.push(norm_ident(&col.name));
                 }
-                sast::ColumnOption::Null | sast::ColumnOption::NotNull => {
-                    // NOT NULL / NULL are accepted on every column (N13).
-                    // Storage is unchanged; PK columns are already reported
-                    // NOT NULL by the catalog views (see pg_compat.rs).
+                sast::ColumnOption::Null => {}
+                sast::ColumnOption::NotNull => col_not_null = true,
+                sast::ColumnOption::Default(expr) => {
+                    if col_default_expr.is_some() {
+                        return Err(Error::Parse("duplicate DEFAULT clause".to_string()));
+                    }
+                    col_default_expr = Some(expr.clone());
+                }
+                sast::ColumnOption::Check(cc) => {
+                    if cc.no_inherit {
+                        return unsupported("CHECK ... NO INHERIT is not supported");
+                    }
+                    let cname = opt
+                        .name
+                        .clone()
+                        .or_else(|| cc.name.clone())
+                        .map(|i| norm_ident(&i));
+                    col_checks.push((cname, (*cc.expr).clone()));
+                }
+                sast::ColumnOption::Generated {
+                    generation_expr: Some(expr),
+                    generation_expr_mode,
+                    generated_as,
+                    ..
+                } => {
+                    let stored = matches!(
+                        generation_expr_mode,
+                        Some(sast::GeneratedExpressionMode::Stored)
+                    ) || matches!(generated_as, sast::GeneratedAs::ExpStored);
+                    if !stored {
+                        return unsupported(
+                            "only GENERATED ALWAYS AS (...) STORED columns are supported (VIRTUAL is not)",
+                        );
+                    }
+                    if col_generated.is_some() {
+                        return type_error("multiple GENERATED clauses for one column");
+                    }
+                    col_generated = Some(expr.clone());
+                }
+                sast::ColumnOption::Generated { .. } => {
+                    return unsupported(
+                        "GENERATED columns without an expression (identity columns) are not supported",
+                    );
+                }
+                sast::ColumnOption::ForeignKey(_) => {
+                    return Err(Error::Unsupported(
+                        "REFERENCES / FOREIGN KEY constraints are not supported yet (refused with 0A000 instead of silently accepted)"
+                            .to_string(),
+                    ));
                 }
                 _ => {
-                    // `REFERENCES <table>(<cols>)` (and other metadata-only
-                    // column options clients emit in DDL) are accepted as
-                    // no-ops so CREATE TABLE succeeds (N13). They are not
-                    // enforced and do not yet produce FK catalog metadata.
-                    let text = opt.option.to_string().to_ascii_uppercase();
-                    if !text.contains("REFERENCES") && !text.contains("FOREIGN KEY") {
-                        return unsupported(format!(
-                            "column options on {:?} in CREATE TABLE",
-                            col.name.value
-                        ));
-                    }
+                    return unsupported(format!(
+                        "column options on {:?} in CREATE TABLE",
+                        col.name.value
+                    ));
                 }
             }
+        }
+        if col_generated.is_some() && col_default_expr.is_some() {
+            return type_error(format!(
+                "column {:?} has both a GENERATED expression and a DEFAULT",
+                col.name.value
+            ));
         }
         let sql_ty = sql_type_from_data_type(&col.data_type)?;
         let storage_ty = sql_ty
@@ -2470,14 +2578,36 @@ fn plan_create(
         // storage type plus an owned sequence default. The seq id is
         // derived from the stable table id + column id, so it survives
         // rename and is unique across tables/columns.
-        let default = if is_serial_type(&col.data_type) {
-            Some(ColumnDefault::NextVal(serial_seq_id(
-                &name,
-                schema.len() as u32 + 1,
-            )))
+        let is_serial = is_serial_type(&col.data_type);
+        let (default, expr_default_sql) = if is_serial {
+            if col_default_expr.is_some() {
+                return type_error(format!(
+                    "column {:?} has both a serial type and a DEFAULT clause",
+                    col.name.value
+                ));
+            }
+            (
+                Some(ColumnDefault::NextVal(serial_seq_id(
+                    &name,
+                    schema.len() as u32 + 1,
+                ))),
+                None,
+            )
         } else {
-            None
+            match &col_default_expr {
+                Some(expr) => {
+                    match classify_default(engine, storage_ty, typmod, expr, &dict, now_ns)? {
+                        ClassifiedDefault::Const(d) => (d, None),
+                        ClassifiedDefault::Expr(sql) => (None, Some(sql)),
+                    }
+                }
+                None => (None, None),
+            }
         };
+        pending_not_null.push(col_not_null);
+        pending_expr_default.push(expr_default_sql);
+        pending_checks.push(col_checks);
+        pending_generated.push(col_generated);
         schema.push(ColumnDef {
             name: norm_ident(&col.name),
             ty: storage_ty,
@@ -2548,6 +2678,81 @@ fn plan_create(
             }
         }
     }
+    // Assemble the enforcement state now that ids and the PRIMARY
+    // KEY are resolved: NOT NULL / volatile defaults by column id,
+    // CHECKs validated against the full schema, GENERATED
+    // expressions validated (boolean-free: any pushable type) and
+    // checked for self-reference.
+    let mut enforcement = EnforcementState::default();
+    for (idx, def) in schema.iter().enumerate() {
+        if pending_not_null[idx] {
+            enforcement.not_null.push(def.id);
+        }
+        if let Some(sql) = &pending_expr_default[idx] {
+            enforcement.expr_defaults.push((def.id, sql.clone()));
+        }
+    }
+    for pk_name in &primary_key {
+        if let Some(def) = schema.iter().find(|c| &c.name == pk_name) {
+            if !enforcement.not_null.contains(&def.id) {
+                enforcement.not_null.push(def.id);
+            }
+        }
+    }
+    let mut taken_check_names: Vec<String> = Vec::new();
+    for (idx, col_checks) in pending_checks.iter().enumerate() {
+        for (cname, cexpr) in col_checks {
+            let defn = plan_check_def(
+                engine,
+                &schema,
+                &name,
+                cname.clone(),
+                cexpr,
+                Some(&schema[idx].name),
+                &taken_check_names,
+            )?;
+            taken_check_names.push(defn.name.clone());
+            enforcement.checks.push(defn);
+        }
+    }
+    for (cname, cexpr) in &table_checks {
+        let defn = plan_check_def(
+            engine,
+            &schema,
+            &name,
+            cname.clone(),
+            cexpr,
+            None,
+            &taken_check_names,
+        )?;
+        taken_check_names.push(defn.name.clone());
+        enforcement.checks.push(defn);
+    }
+    for (idx, gen) in pending_generated.iter().enumerate() {
+        let Some(gen_expr) = gen else { continue };
+        let planned = validate_alter_using(engine, &schema, gen_expr)?;
+        if !using_result_pushable(planned.ty(), schema[idx].ty) {
+            return type_error(format!(
+                "GENERATED expression for column {:?} has result type {:?} which cannot be stored in a {} column",
+                schema[idx].name,
+                planned.ty(),
+                schema[idx].ty
+            ));
+        }
+        for col in super::constraints::distinct_column_exprs(&planned) {
+            if let Expr::Column { idx: ref_idx, .. } = col {
+                if ref_idx == idx {
+                    return type_error(format!(
+                        "generated column {:?} may not reference itself",
+                        schema[idx].name
+                    ));
+                }
+            }
+        }
+        enforcement
+            .generated
+            .push((schema[idx].id, gen_expr.to_string()));
+    }
     Ok(LogicalPlan::Create {
         name,
         schema,
@@ -2555,6 +2760,7 @@ fn plan_create(
         or_replace: ct.or_replace,
         cluster_by,
         primary_key,
+        enforcement,
     })
 }
 
@@ -3705,11 +3911,35 @@ enum RawAlterAction {
         default_expr: Option<AstExpr>,
         /// `IF NOT EXISTS` was given.
         if_not_exists: bool,
+        /// `NOT NULL` was declared on the new column.
+        not_null: bool,
+        /// Column-level `CHECK` clauses: `(constraint name, expr)`.
+        checks: Vec<(Option<String>, AstExpr)>,
     },
     DropColumn {
         name: String,
         /// `IF EXISTS` was given: a missing column is skipped.
         if_exists: bool,
+        /// `CASCADE` was given: dependent CHECK constraints drop too.
+        cascade: bool,
+    },
+    SetNotNull {
+        name: String,
+    },
+    DropNotNull {
+        name: String,
+    },
+    AddCheck {
+        /// Explicit `CONSTRAINT <name>`, if any.
+        name: Option<String>,
+        expr: AstExpr,
+    },
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+        #[allow(dead_code)]
+        // recorded for the action trace; checks have no dependents to cascade into
+        cascade: bool,
     },
     CopyColumn {
         src: String,
@@ -3872,6 +4102,8 @@ fn noop_alter_plan(table: &str, if_table_exists: bool) -> AlterPlan {
         if_table_exists,
         noop: true,
         repair_only: false,
+        enforcement: EnforcementState::default(),
+        validation: EnforcementState::default(),
     }
 }
 
@@ -3887,8 +4119,12 @@ fn alter_storage_ty(dt: &sast::DataType) -> Result<(ColumnType, i32)> {
     Ok((storage_ty, typmod))
 }
 
-/// Convert one ADD COLUMN column definition: only a `DEFAULT` option
-/// is supported (design §4.4); everything else is Unsupported.
+/// Convert one ADD COLUMN column definition: `DEFAULT`, `NOT NULL` /
+/// `NULL` and column `CHECK` are supported (design §4.4);
+/// `GENERATED ... STORED` on ADD COLUMN is refused explicitly (the
+/// backfill of existing rows is not implemented — CREATE supports
+/// it); FOREIGN KEY / REFERENCES are refused with 0A000 rather than
+/// silently accepted.
 fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlterAction> {
     // Serial pseudo-types expand only in CREATE (design §10.7). ACCEPTING
     // them here would silently create a plain INTEGER column with no
@@ -3900,6 +4136,8 @@ fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlt
         ));
     }
     let mut default_expr = None;
+    let mut not_null = false;
+    let mut checks: Vec<(Option<String>, AstExpr)> = Vec::new();
     for opt in &def.options {
         match &opt.option {
             sast::ColumnOption::Default(expr) => {
@@ -3907,6 +4145,28 @@ fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlt
                     return Err(Error::Parse("duplicate DEFAULT clause".to_string()));
                 }
                 default_expr = Some(expr.clone());
+            }
+            sast::ColumnOption::NotNull => not_null = true,
+            sast::ColumnOption::Null => {}
+            sast::ColumnOption::Check(cc) => {
+                let name = opt
+                    .name
+                    .clone()
+                    .or_else(|| cc.name.clone())
+                    .map(|i| norm_ident(&i));
+                checks.push((name, (*cc.expr).clone()));
+            }
+            sast::ColumnOption::ForeignKey(_) => {
+                return Err(Error::Unsupported(
+                    "FOREIGN KEY / REFERENCES in ADD COLUMN is not supported yet (refused with 0A000 instead of silently accepted)"
+                        .to_string(),
+                ));
+            }
+            sast::ColumnOption::Generated { .. } => {
+                return Err(Error::Unsupported(
+                    "ADD COLUMN ... GENERATED ALWAYS AS (...) STORED is not supported yet (CREATE TABLE supports it)"
+                        .to_string(),
+                ));
             }
             other => {
                 return unsupported(format!("ADD COLUMN option {other}"));
@@ -3924,6 +4184,8 @@ fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlt
         },
         default_expr,
         if_not_exists,
+        not_null,
+        checks,
     })
 }
 
@@ -3950,14 +4212,54 @@ fn convert_alter_operations(
             sast::AlterTableOperation::DropColumn {
                 column_names,
                 if_exists,
+                drop_behavior,
                 ..
             } => {
+                let cascade = matches!(drop_behavior, Some(sast::DropBehavior::Cascade));
                 for name in column_names {
                     raw.push(RawAlterAction::DropColumn {
                         name: norm_ident(name),
                         if_exists: *if_exists,
+                        cascade,
                     });
                 }
+            }
+            sast::AlterTableOperation::AddConstraint {
+                constraint,
+                not_valid,
+            } => match constraint {
+                sast::TableConstraint::Check(cc) => {
+                    if *not_valid {
+                        return unsupported("ADD CONSTRAINT ... CHECK NOT VALID is not supported");
+                    }
+                    if cc.no_inherit {
+                        return unsupported("CHECK ... NO INHERIT is not supported");
+                    }
+                    raw.push(RawAlterAction::AddCheck {
+                        name: cc.name.clone().map(|i| norm_ident(&i)),
+                        expr: (*cc.expr).clone(),
+                    });
+                }
+                sast::TableConstraint::ForeignKey(_) => {
+                    return Err(Error::Unsupported(
+                            "FOREIGN KEY constraints are not supported yet (refused with 0A000 instead of silently accepted)"
+                                .to_string(),
+                        ));
+                }
+                other => {
+                    return unsupported(format!("ALTER TABLE ADD CONSTRAINT {other}"));
+                }
+            },
+            sast::AlterTableOperation::DropConstraint {
+                name,
+                if_exists,
+                drop_behavior,
+            } => {
+                raw.push(RawAlterAction::DropConstraint {
+                    name: norm_ident(name),
+                    if_exists: *if_exists,
+                    cascade: matches!(drop_behavior, Some(sast::DropBehavior::Cascade)),
+                });
             }
             sast::AlterTableOperation::AlterColumn { column_name, op } => {
                 let name = norm_ident(column_name);
@@ -3970,6 +4272,12 @@ fn convert_alter_operations(
                     }
                     sast::AlterColumnOperation::DropDefault => {
                         raw.push(RawAlterAction::DropDefault { name });
+                    }
+                    sast::AlterColumnOperation::SetNotNull => {
+                        raw.push(RawAlterAction::SetNotNull { name });
+                    }
+                    sast::AlterColumnOperation::DropNotNull => {
+                        raw.push(RawAlterAction::DropNotNull { name });
                     }
                     sast::AlterColumnOperation::SetDataType {
                         data_type, using, ..
@@ -4089,6 +4397,63 @@ fn implicit_retype_ok(from: ColumnType, to: ColumnType) -> bool {
     }
 }
 
+/// Validate one CHECK expression against `schema` and build its
+/// [`CheckDef`]: the expression must plan over the schema and be
+/// boolean-typed. Unnamed constraints get PostgreSQL's default
+/// name (`{table}_{col}_check` for a column check, `{table}_check`
+/// for a table check), suffixed `_1`, `_2`, … on collision; an
+/// explicit name that is already taken is an error.
+fn plan_check_def(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    table: &str,
+    explicit_name: Option<String>,
+    ast: &AstExpr,
+    default_col: Option<&str>,
+    taken: &[String],
+) -> Result<CheckDef> {
+    let planned = validate_alter_using(engine, schema, ast)?;
+    super::constraints::require_bool_expr(&planned, "CHECK constraint expression")?;
+    let mut columns: Vec<String> = Vec::new();
+    for col in super::constraints::distinct_column_exprs(&planned) {
+        if let Expr::Column { idx, .. } = col {
+            if let Some(def) = schema.get(idx) {
+                if !columns.contains(&def.name) {
+                    columns.push(def.name.clone());
+                }
+            }
+        }
+    }
+    let name = match explicit_name {
+        Some(n) => {
+            if taken.iter().any(|t| t == &n) {
+                return type_error(format!(
+                    "constraint {n:?} for relation {table:?} already exists"
+                ));
+            }
+            n
+        }
+        None => {
+            let base = match default_col {
+                Some(c) => format!("{table}_{c}_check"),
+                None => format!("{table}_check"),
+            };
+            let mut candidate = base.clone();
+            let mut n = 1;
+            while taken.iter().any(|t| t == &candidate) {
+                candidate = format!("{base}_{n}");
+                n += 1;
+            }
+            candidate
+        }
+    };
+    Ok(CheckDef {
+        name,
+        expr_sql: ast.to_string(),
+        columns,
+    })
+}
+
 /// Sequentially resolve raw ALTER actions against the handle's
 /// current schema (design §4.4/§4.7 invariants).
 fn plan_alter_actions(
@@ -4123,6 +4488,13 @@ fn plan_alter_actions(
     let mut ops: Vec<AlterOp> = Vec::new();
     let mut actions: Vec<AlterAction> = Vec::new();
     let mut repair_only = false;
+    // Working enforcement state (NOT NULL / CHECK / volatile
+    // defaults), carried into the plan and published by the
+    // executor; `validation` collects the additions that must be
+    // checked against existing data before the ALTER applies.
+    let mut enforcement = handle.enforcement();
+    let initial_enforcement = enforcement.clone();
+    let mut validation = EnforcementState::default();
     let dict = engine.symbol_snapshot();
     let now_ns = wall_now_ns();
 
@@ -4132,6 +4504,8 @@ fn plan_alter_actions(
                 def,
                 default_expr,
                 if_not_exists,
+                not_null,
+                checks,
             } => {
                 if find_working(&working, &def.name).is_some() {
                     if if_not_exists {
@@ -4151,20 +4525,57 @@ fn plan_alter_actions(
                         def.name
                     )));
                 }
-                let default = match &default_expr {
+                let (default, expr_default_sql) = match &default_expr {
                     Some(expr) => {
-                        eval_alter_default(engine, def.ty, def.typmod, expr, &dict, now_ns)?
+                        match classify_default(engine, def.ty, def.typmod, expr, &dict, now_ns)? {
+                            ClassifiedDefault::Const(d) => (d, None),
+                            ClassifiedDefault::Expr(sql) => (None, Some(sql)),
+                        }
                     }
-                    None => None,
+                    None => (None, None),
                 };
                 let col_name = def.name.clone();
                 let id = next_id;
                 next_id += 1;
+                // ADD COLUMN ... NOT NULL without a usable default
+                // would leave NULLs in existing rows (23502).
+                if not_null
+                    && default.is_none()
+                    && expr_default_sql.is_none()
+                    && handle.row_count_total() > 0
+                {
+                    return Err(Error::NotNull(format!(
+                        "column \"{col_name}\" of relation \"{table}\" contains null values \
+                         (ADD COLUMN ... NOT NULL requires a non-null DEFAULT on a non-empty table)"
+                    )));
+                }
                 working.push(ColumnDef {
                     id,
                     default: default.clone(),
                     ..def
                 });
+                if not_null && !enforcement.not_null.contains(&id) {
+                    enforcement.not_null.push(id);
+                }
+                if let Some(sql) = expr_default_sql {
+                    enforcement.expr_defaults.retain(|(i, _)| *i != id);
+                    enforcement.expr_defaults.push((id, sql));
+                }
+                for (check_name, check_expr) in &checks {
+                    let taken: Vec<String> =
+                        enforcement.checks.iter().map(|c| c.name.clone()).collect();
+                    let defn = plan_check_def(
+                        engine,
+                        &working,
+                        table,
+                        check_name.clone(),
+                        check_expr,
+                        Some(&col_name),
+                        &taken,
+                    )?;
+                    enforcement.checks.push(defn.clone());
+                    validation.checks.push(defn);
+                }
                 ops.push(AlterOp::AddColumn { id });
                 actions.push(AlterAction::AddColumn {
                     column: col_name,
@@ -4173,7 +4584,11 @@ fn plan_alter_actions(
                     default,
                 });
             }
-            RawAlterAction::DropColumn { name, if_exists } => {
+            RawAlterAction::DropColumn {
+                name,
+                if_exists,
+                cascade,
+            } => {
                 // `IF EXISTS` skips a missing column (PostgreSQL issues a
                 // notice and succeeds); without it the error is kept. A
                 // skipped action emits no op and leaves `working`
@@ -4204,6 +4619,54 @@ fn plan_alter_actions(
                         "cannot drop PRIMARY KEY column {col_name:?} (drop the table's PRIMARY KEY first — not supported; see USER-GUIDE)"
                     )));
                 }
+                // Dependency check (PostgreSQL 2BP01): a column used
+                // by a CHECK or another column's GENERATED expression
+                // cannot drop without CASCADE.
+                let dependent_checks: Vec<String> = enforcement
+                    .checks
+                    .iter()
+                    .filter(|c| c.columns.iter().any(|x| x == &col_name))
+                    .map(|c| c.name.clone())
+                    .collect();
+                let mut dependent_generated: Vec<u32> = Vec::new();
+                for (gid, sql) in enforcement.generated.clone() {
+                    if gid == id {
+                        continue;
+                    }
+                    if let Ok(ast) = parse_alter_using_text(&sql) {
+                        if let Ok(planned) = validate_alter_using(engine, &working, &ast) {
+                            for col in super::constraints::distinct_column_exprs(&planned) {
+                                if let Expr::Column { idx, .. } = col {
+                                    if working.get(idx).is_some_and(|c| c.id == id) {
+                                        dependent_generated.push(gid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!dependent_checks.is_empty() || !dependent_generated.is_empty()) && !cascade {
+                    let what = if dependent_checks.is_empty() {
+                        "a GENERATED column expression".to_string()
+                    } else {
+                        format!("constraint {:?}", dependent_checks[0])
+                    };
+                    return Err(Error::DependentColumn(format!(
+                        "cannot drop column {col_name:?} because {what} depends on it \
+                         (use DROP COLUMN ... CASCADE to drop the dependent constraint)"
+                    )));
+                }
+                if cascade {
+                    enforcement
+                        .checks
+                        .retain(|c| !dependent_checks.contains(&c.name));
+                    enforcement
+                        .generated
+                        .retain(|(gid, _)| !dependent_generated.contains(gid));
+                }
+                enforcement.not_null.retain(|x| *x != id);
+                enforcement.expr_defaults.retain(|(i, _)| *i != id);
+                enforcement.generated.retain(|(gid, _)| *gid != id);
                 working.remove(idx);
                 ops.push(AlterOp::DropColumn { id });
                 actions.push(AlterAction::DropColumn {
@@ -4270,6 +4733,20 @@ fn plan_alter_actions(
                     )));
                 }
                 working[idx].name = new.clone();
+                // Stored CHECK/generated expression text follows the
+                // rename (volatile defaults cannot reference columns).
+                for check in enforcement.checks.iter_mut() {
+                    check.expr_sql =
+                        super::constraints::rename_ident_in_expr(&check.expr_sql, &col_name, &new);
+                    for c in check.columns.iter_mut() {
+                        if *c == col_name {
+                            *c = new.clone();
+                        }
+                    }
+                }
+                for (_, sql) in enforcement.generated.iter_mut() {
+                    *sql = super::constraints::rename_ident_in_expr(sql, &col_name, &new);
+                }
                 actions.push(AlterAction::RenameColumn {
                     column: col_name,
                     column_id: id,
@@ -4316,6 +4793,11 @@ fn plan_alter_actions(
                         "cannot retype PRIMARY KEY column {col_name:?} (key columns keep their type on keyed tables; see USER-GUIDE)"
                     )));
                 }
+                if enforcement.generated.iter().any(|(gid, _)| *gid == id) {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot retype GENERATED column {col_name:?} (drop and re-add the column instead)"
+                    )));
+                }
                 if cluster_id == Some(id) && new_ty != ColumnType::Symbol {
                     return Err(Error::DependentColumn(format!(
                         "cannot retype clustered column {col_name:?} away from SYMBOL"
@@ -4359,8 +4841,10 @@ fn plan_alter_actions(
                 if old_ty != new_ty || old_typmod != working[idx].typmod {
                     // Defaults are typed values and no cast rule is
                     // specified for them: a type (or typmod) change
-                    // drops the column default.
+                    // drops the column default (constant and
+                    // expression alike).
                     working[idx].default = None;
+                    enforcement.expr_defaults.retain(|(i, _)| *i != id);
                 }
                 ops.push(AlterOp::RetypeColumn {
                     id,
@@ -4382,11 +4866,18 @@ fn plan_alter_actions(
                     working[idx].typmod,
                     working[idx].name.clone(),
                 );
-                let default = match &expr {
-                    Some(e) => eval_alter_default(engine, ty, typmod, e, &dict, now_ns)?,
-                    None => None,
+                let (default, expr_default_sql) = match &expr {
+                    Some(e) => match classify_default(engine, ty, typmod, e, &dict, now_ns)? {
+                        ClassifiedDefault::Const(d) => (d, None),
+                        ClassifiedDefault::Expr(sql) => (None, Some(sql)),
+                    },
+                    None => (None, None),
                 };
                 working[idx].default = default.clone();
+                enforcement.expr_defaults.retain(|(i, _)| *i != id);
+                if let Some(sql) = expr_default_sql {
+                    enforcement.expr_defaults.push((id, sql));
+                }
                 // Schema-only change: no WAL op; rides in final_schema.
                 actions.push(AlterAction::SetDefault {
                     column: col_name,
@@ -4398,10 +4889,65 @@ fn plan_alter_actions(
                 let idx = resolve_working(&working, &name)?;
                 let (id, col_name) = (working[idx].id, working[idx].name.clone());
                 working[idx].default = None;
+                enforcement.expr_defaults.retain(|(i, _)| *i != id);
                 actions.push(AlterAction::DropDefault {
                     column: col_name,
                     column_id: id,
                 });
+            }
+            RawAlterAction::SetNotNull { name } => {
+                let idx = resolve_working(&working, &name)?;
+                let (id, col_name) = (working[idx].id, working[idx].name.clone());
+                if !enforcement.not_null.contains(&id) {
+                    enforcement.not_null.push(id);
+                    // Existing data must be validated before apply
+                    // (executor scans; 23502 on any NULL).
+                    validation.not_null.push(id);
+                }
+                actions.push(AlterAction::SetNotNull {
+                    column: col_name,
+                    column_id: id,
+                });
+            }
+            RawAlterAction::DropNotNull { name } => {
+                let idx = resolve_working(&working, &name)?;
+                let (id, col_name) = (working[idx].id, working[idx].name.clone());
+                enforcement.not_null.retain(|x| *x != id);
+                actions.push(AlterAction::DropNotNull {
+                    column: col_name,
+                    column_id: id,
+                });
+            }
+            RawAlterAction::AddCheck { name, expr } => {
+                let taken: Vec<String> =
+                    enforcement.checks.iter().map(|c| c.name.clone()).collect();
+                let defn = plan_check_def(engine, &working, table, name, &expr, None, &taken)?;
+                let constraint_name = defn.name.clone();
+                enforcement.checks.push(defn.clone());
+                validation.checks.push(defn);
+                actions.push(AlterAction::AddConstraint {
+                    name: constraint_name,
+                });
+            }
+            RawAlterAction::DropConstraint {
+                name,
+                if_exists,
+                cascade: _,
+            } => {
+                if let Some(pos) = enforcement.checks.iter().position(|c| c.name == name) {
+                    enforcement.checks.remove(pos);
+                    actions.push(AlterAction::DropConstraint { name });
+                } else if handle.is_keyed() && name == format!("{table}_pkey") {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot drop PRIMARY KEY constraint {name:?} (keyed-table DROP CONSTRAINT is not supported; see USER-GUIDE)"
+                    )));
+                } else if if_exists {
+                    continue;
+                } else {
+                    return type_error(format!(
+                        "constraint {name:?} of relation {table:?} does not exist"
+                    ));
+                }
             }
             RawAlterAction::SetClustered { name, on } => {
                 let idx = resolve_working(&working, &name)?;
@@ -4555,7 +5101,12 @@ fn plan_alter_actions(
         None => None,
     };
     let cluster_unchanged = final_cluster_idx.map(|i| i as usize) == initial_cluster_idx;
-    let noop = ops.is_empty() && working == initial && cluster_unchanged && !repair_only;
+    let enforcement_unchanged = enforcement == initial_enforcement;
+    let noop = ops.is_empty()
+        && working == initial
+        && cluster_unchanged
+        && enforcement_unchanged
+        && !repair_only;
     Ok(AlterPlan {
         table: table.to_string(),
         table_id: handle.table_id(),
@@ -4567,12 +5118,14 @@ fn plan_alter_actions(
         if_table_exists,
         noop,
         repair_only,
+        enforcement,
+        validation,
     })
 }
 
 /// Re-parse a USING expression text stripped by the pre-parser
 /// (design §4.4) via a synthetic `SELECT <expr>` projection.
-fn parse_alter_using_text(text: &str) -> Result<AstExpr> {
+pub(crate) fn parse_alter_using_text(text: &str) -> Result<AstExpr> {
     let sql = format!("SELECT {text}");
     let stmts = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, &sql)
         .map_err(|e| Error::Parse(e.to_string()))?;
@@ -4598,6 +5151,177 @@ fn wall_now_ns() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
+}
+
+/// How a DEFAULT expression was classified: a typed constant that
+/// freezes into the schema, or a volatile expression text that must
+/// be evaluated per inserted row (stored in the enforcement state).
+enum ClassifiedDefault {
+    Const(Option<ColumnDefault>),
+    Expr(String),
+}
+
+/// Whether a planned expression contains a volatile function call
+/// (`now()`, `random()`, `nextval()`, …) that must not freeze at
+/// plan time.
+fn planned_has_volatile(expr: &Expr) -> bool {
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Function { name, args, .. } => {
+                if is_volatile_function(name) {
+                    return true;
+                }
+                stack.extend(args.iter());
+            }
+            Expr::Literal(_) | Expr::Default | Expr::Column { .. } => {}
+            Expr::Aggregate { .. } | Expr::Window { .. } => {}
+            Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => {}
+            Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Extract { expr, .. } => stack.push(expr),
+            Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                stack.extend(list.iter());
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (cond, val) in whens {
+                    stack.push(cond);
+                    stack.push(val);
+                }
+                if let Some(els) = else_result {
+                    stack.push(els);
+                }
+            }
+            Expr::StrictNull { args, body, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(body);
+            }
+        }
+    }
+    false
+}
+
+/// If `ast` (through casts/nests) is exactly `nextval('<seq>')`,
+/// resolve the sequence id now so the default allocates per row
+/// through the ordinary serial path. An unresolvable sequence name
+/// is an error here (clearer than failing every later INSERT).
+fn nextval_default_id(engine: &crate::Engine, ast: &AstExpr) -> Option<Result<u64>> {
+    let mut cur = ast;
+    loop {
+        match cur {
+            AstExpr::Cast { expr, .. } => cur = expr,
+            AstExpr::Nested(inner) => cur = inner,
+            _ => break,
+        }
+    }
+    let AstExpr::Function(f) = cur else {
+        return None;
+    };
+    let name = f
+        .name
+        .0
+        .last()
+        .and_then(|p| p.as_ident())
+        .map(|i| i.value.to_ascii_lowercase());
+    if name.as_deref() != Some("nextval") {
+        return None;
+    }
+    let sast::FunctionArguments::List(list) = &f.args else {
+        return Some(Err(Error::TypeError(
+            "nextval in DEFAULT expects one string-literal argument".to_string(),
+        )));
+    };
+    let Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(arg))) = list.args.first()
+    else {
+        return Some(Err(Error::TypeError(
+            "nextval in DEFAULT expects one string-literal argument".to_string(),
+        )));
+    };
+    if list.args.len() != 1 {
+        return Some(Err(Error::TypeError(
+            "nextval expects 1 argument(s)".to_string(),
+        )));
+    }
+    Some(super::seq_functions::resolve(engine, arg).map(|(id, _)| id))
+}
+
+/// Classify a DEFAULT expression for a column of (`ty`, `typmod`):
+/// constant expressions freeze into a typed [`ColumnDefault`]
+/// (existing behaviour); `nextval('<seq>')` resolves to the serial
+/// allocation path; other volatile expressions (`now()`,
+/// `clock_timestamp()`, `random()`, …) are stored as expression
+/// text and evaluated per row. Column references, aggregates,
+/// windows and subqueries are refused.
+fn classify_default(
+    engine: &crate::Engine,
+    ty: ColumnType,
+    typmod: i32,
+    expr_ast: &AstExpr,
+    dict: &super::SymSnapshot,
+    now_ns: i64,
+) -> Result<ClassifiedDefault> {
+    if let Some(resolved) = nextval_default_id(engine, expr_ast) {
+        let seq_id = resolved?;
+        return Ok(ClassifiedDefault::Const(Some(ColumnDefault::NextVal(
+            seq_id,
+        ))));
+    }
+    let ctx = PlanCtx::default();
+    let planned = plan_value_expr(engine, expr_ast, &ctx)?;
+    if !super::constraints::distinct_column_exprs(&planned).is_empty() {
+        return Err(Error::TypeError(
+            "DEFAULT expressions may not reference columns".to_string(),
+        ));
+    }
+    reject_nonconstant_expr(&planned, false, "DEFAULT").or_else(|e| {
+        // `reject_nonconstant_expr` also refuses volatile functions;
+        // those are exactly the per-row expressions we keep.
+        if planned_has_volatile(&planned) {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    })?;
+    if planned_has_volatile(&planned) {
+        if !using_result_pushable(planned.ty(), ty) {
+            return type_error(format!(
+                "DEFAULT expression result type {:?} cannot be stored in a {} column",
+                planned.ty(),
+                ty
+            ));
+        }
+        return Ok(ClassifiedDefault::Expr(expr_ast.to_string()));
+    }
+    Ok(ClassifiedDefault::Const(eval_alter_default(
+        engine, ty, typmod, expr_ast, dict, now_ns,
+    )?))
 }
 
 /// Evaluate a constant `DEFAULT` expression (design §4.4) into a
@@ -4680,7 +5404,7 @@ pub(crate) fn plan_alter_using_sql(
 
 /// Plan and validate a USING expression against the working schema
 /// (columns allowed; aggregates/windows/subqueries/volatiles not).
-fn validate_alter_using(
+pub(crate) fn validate_alter_using(
     engine: &crate::Engine,
     schema: &[ColumnDef],
     ast: &AstExpr,
@@ -4710,7 +5434,7 @@ fn validate_alter_using(
 /// Whether a USING result of SQL type `result` can be stored in a
 /// `target` column: mirrors `push_typed`'s acceptance at the type
 /// level, plus the implicit-conversion pairs of design §4.4.
-fn using_result_pushable(result: SqlType, target: ColumnType) -> bool {
+pub(crate) fn using_result_pushable(result: SqlType, target: ColumnType) -> bool {
     use ColumnType::*;
     let strict = match target {
         Symbol => true, // push_typed textifies any scalar
@@ -15687,11 +16411,13 @@ mod tests {
     #[test]
     fn default_volatile_and_bad_cast_rejected() {
         let e = std_engine();
-        // now() is volatile: it plans as a function, the walker rejects.
-        match plan_err(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT now()") {
-            Error::Unsupported(msg) => assert!(msg.contains("volatile"), "{msg}"),
-            other => panic!("expected Unsupported, got {other:?}"),
-        }
+        // now() is volatile: it is stored as a per-row expression
+        // default in the enforcement state, not frozen at plan time.
+        let p = alter_plan(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT now()");
+        assert_eq!(p.final_schema[2].default, None);
+        assert_eq!(p.enforcement.expr_defaults.len(), 1);
+        assert_eq!(p.enforcement.expr_defaults[0].1, "now()");
+        assert!(!p.noop);
         // Bad cast under INSERT rules (push_typed): TypeError.
         assert!(matches!(
             plan_err(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT 'abc'"),

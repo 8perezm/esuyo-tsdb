@@ -6058,6 +6058,9 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Secondary-index statistics (appended after `_key_columns` so
     // every oid above stays stable).
     "pg_stat_user_indexes",
+    // Declared CHECK constraints (appended last so every oid above
+    // stays stable across builds).
+    "check_constraints",
 ];
 
 /// Whether `name` is a virtual catalog/view relation (legacy list or
@@ -6584,6 +6587,12 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("initially_deferred", text),
             ("enforced", text),
         ]),
+        "check_constraints" => s(&[
+            ("constraint_catalog", text),
+            ("constraint_schema", text),
+            ("constraint_name", text),
+            ("check_clause", text),
+        ]),
         "key_column_usage" => s(&[
             ("constraint_catalog", text),
             ("constraint_schema", text),
@@ -6793,6 +6802,28 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
 /// All declared constraints, read from the table handles rather than
 /// guessed from column types. Empty until the keyed-table branch calls
 /// `TableHandle::set_constraints` (see `catalog_meta` module docs).
+/// SQL text of a column's volatile expression default (stored in the
+/// table's enforcement state), for `pg_attribute.atthasdef` /
+/// `.attmissingval` and `information_schema.columns.column_default`.
+fn expr_column_default(engine: &crate::Engine, table: &str, col: &str) -> Option<String> {
+    let cat = engine
+        .catalog()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, handle) = cat.iter().find(|(n, _)| *n == table)?;
+    let state = handle.enforcement();
+    let id = handle
+        .schema()
+        .iter()
+        .find(|c| c.name == col)
+        .map(|c| c.id)?;
+    state
+        .expr_defaults
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, sql)| sql.clone())
+}
+
 fn all_constraints(engine: &crate::Engine) -> Vec<super::catalog_meta::TableConstraint> {
     use super::catalog_meta::TableConstraint;
     let catalog = engine
@@ -6805,6 +6836,17 @@ fn all_constraints(engine: &crate::Engine) -> Vec<super::catalog_meta::TableCons
             continue;
         }
         out.extend(handle.constraints());
+        // Declared CHECK constraints (named, with their column list)
+        // live in the table's enforcement state.
+        for check in handle.enforcement().checks {
+            let mut tc = super::catalog_meta::TableConstraint::new(
+                handle.name().to_string(),
+                super::catalog_meta::ConstraintKind::Check,
+                check.columns.clone(),
+            );
+            tc.name = check.name;
+            out.push(tc);
+        }
         // Keyed tables (PRIMARY KEY): the key is engine metadata, so the
         // constraint views report it without a separate hook call.
         if handle.is_keyed()
@@ -6859,6 +6901,42 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 ]
             })
             .collect(),
+    ));
+
+    // --- check_constraints ---
+    defs.push((
+        "check_constraints".into(),
+        compat_view_schema("check_constraints").expect("schema"),
+        {
+            let cat = engine
+                .catalog()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut rows: Vec<Vec<Value>> = Vec::new();
+            for c in constraints
+                .iter()
+                .filter(|c| c.kind == ConstraintKind::Check)
+            {
+                let clause = cat
+                    .iter()
+                    .find(|(n, _)| **n == c.table)
+                    .and_then(|(_, h)| {
+                        h.enforcement()
+                            .checks
+                            .iter()
+                            .find(|d| d.name == c.name)
+                            .map(|d| format!("({})", d.expr_sql))
+                    })
+                    .unwrap_or_default();
+                rows.push(vec![
+                    txt("esuyo"),
+                    txt("public"),
+                    txt(&c.name),
+                    txt(&clause),
+                ]);
+            }
+            rows
+        },
     ));
 
     // --- key_column_usage ---
@@ -7350,9 +7428,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
     ));
 
-    // Tables whose columns are NOT NULL (primary keys): used by
-    // pg_attribute.attnotnull and information_schema.columns.is_nullable.
-    let pk_cols: HashSet<(String, String)> = constraints
+    // Tables whose columns are NOT NULL (primary keys + declared
+    // NOT NULL): used by pg_attribute.attnotnull and
+    // information_schema.columns.is_nullable.
+    let mut pk_cols: HashSet<(String, String)> = constraints
         .iter()
         .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey))
         .flat_map(|c| {
@@ -7362,6 +7441,29 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 .map(move |col| (table.clone(), col.clone()))
         })
         .collect();
+    {
+        let cat = engine
+            .catalog()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (name, handle) in cat.iter() {
+            if is_virtual_name(name) {
+                continue;
+            }
+            let state = handle.enforcement();
+            let schema = handle.schema();
+            for id in &state.not_null {
+                if let Some(def) = schema.iter().find(|c| c.id == *id) {
+                    pk_cols.insert((handle.name().to_string(), def.name.clone()));
+                }
+            }
+            for def in schema {
+                if matches!(def.default, Some(crate::types::ColumnDefault::NextVal(_))) {
+                    pk_cols.insert((handle.name().to_string(), def.name.clone()));
+                }
+            }
+        }
+    }
     // Tables with a backing index (PK / UNIQUE): used by
     // pg_class.relhasindex (N15), which psql `\d+` relies on.
     let mut indexed_tables: HashSet<String> =
@@ -7605,7 +7707,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
                 match &cdef.default {
                     Some(dflt) => txt(&render_column_default(dflt)),
-                    None => nul(),
+                    None => match expr_column_default(engine, &rel.name, &cdef.name) {
+                        Some(sql) => txt(&sql),
+                        None => nul(),
+                    },
                 },
                 lng(i64::from(cdef.typmod)),
                 lng(0),
@@ -8148,8 +8253,25 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     .collect::<Vec<_>>()
                     .join(" ");
                 // Same definition registry as pg_get_indexdef. CHECK
-                // expressions are not retained by the engine, so no
-                // definition is published for them (NULL, not a guess).
+                // expressions come from the table's enforcement state.
+                let check_def = if c.kind == ConstraintKind::Check {
+                    let cat = engine
+                        .catalog()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cat.iter()
+                        .find(|(n, _)| **n == c.table)
+                        .and_then(|(_, h)| {
+                            h.enforcement()
+                                .checks
+                                .iter()
+                                .find(|d| d.name == c.name)
+                                .map(|d| d.expr_sql.clone())
+                        })
+                        .map(|sql| format!("CHECK ({sql})"))
+                } else {
+                    None
+                };
                 let def = match c.kind {
                     ConstraintKind::PrimaryKey => {
                         format!("PRIMARY KEY ({})", c.columns.join(", "))
@@ -8163,7 +8285,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                         c.ref_table.as_deref().unwrap_or(""),
                         c.ref_columns.join(", ")
                     ),
-                    ConstraintKind::Check => String::new(),
+                    ConstraintKind::Check => check_def.unwrap_or_default(),
                 };
                 if !def.is_empty() {
                     super::catalog_meta::set_definition(i as i64 + 400_000, def);
@@ -8288,7 +8410,25 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("adnum", ColumnType::Long),
             col("adbin", ColumnType::Symbol),
         ],
-        Vec::new(),
+        {
+            let mut rows: Vec<Vec<Value>> = Vec::new();
+            let mut oid = 700_000i64;
+            for u in users {
+                for (i, cdef) in u.schema.iter().enumerate() {
+                    let mut expr = expr_column_default(engine, &u.name, &cdef.name);
+                    if expr.is_none() {
+                        if let Some(default) = cdef.default.as_ref() {
+                            expr = Some(render_column_default(default));
+                        }
+                    }
+                    if let Some(sql) = expr {
+                        rows.push(vec![lng(oid), lng(u.oid), lng(i as i64 + 1), txt(&sql)]);
+                        oid += 1;
+                    }
+                }
+            }
+            rows
+        },
     ));
 
     // --- pg_am / pg_tablespace ---
@@ -8459,7 +8599,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 lng(i as i64 + 1),
                 match &cdef.default {
                     Some(dflt) => txt(&render_column_default(dflt)),
-                    None => nul(),
+                    None => match expr_column_default(engine, &u.name, &cdef.name) {
+                        Some(sql) => txt(&sql),
+                        None => nul(),
+                    },
                 },
                 // Serial columns are NOT NULL (decision D9); primary key
                 // columns are NOT NULL in PostgreSQL (N4).

@@ -3215,8 +3215,12 @@ mod tests {
         let target_defs: Vec<ColumnDef> =
             target_indexes.iter().map(|&i| schema[i].clone()).collect();
         let designated = handle.designated_ts_index();
-        let builder =
+        let mut builder =
             PartitionedColumns::new_with_sequences(schema, &target_indexes, designated, None);
+        let dict = engine.symbol_snapshot();
+        builder
+            .attach_enforcement(&engine, &handle, &dict, crate::sql::exec::wall_now_ns())
+            .expect("attach enforcement");
         CopyInState::new(
             engine,
             spec,

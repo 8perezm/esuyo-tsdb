@@ -3084,6 +3084,65 @@ SELECT sym FROM trades FETCH FIRST 2 ROWS ONLY;
 See `tests/report_sql.rs` for examples checked against an independent
 Python model.
 
+## Constraints and column defaults
+
+Table constraints are enforced with PostgreSQL-compatible SQLSTATEs.
+They are declared in `CREATE TABLE` or added with `ALTER TABLE`, are
+persisted in a sidecar (`<table>.constraints`) and replicate with the
+schema, so they survive restart and apply on every replica.
+
+```sql
+CREATE TABLE trades (
+    ts        TIMESTAMP NOT NULL,
+    symbol    SYMBOL,
+    price     DOUBLE PRECISION CHECK (price > 0),
+    quantity  LONG CHECK (quantity > 0),
+    doubled   LONG GENERATED ALWAYS AS (quantity * 2) STORED,
+    loaded_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT positive_pair CHECK (price > 0 AND quantity > 0)
+);
+```
+
+* **NOT NULL** is enforced on `INSERT`, `INSERT … SELECT`, upserts,
+  `COPY` and `UPDATE`. A violation is `23502`. `ALTER COLUMN SET NOT
+  NULL` scans existing data first (a NULL fails with `23502`);
+  `DROP NOT NULL` is immediate. `ALTER TABLE … ADD COLUMN c T NOT NULL
+  DEFAULT x` backfills the default, while `ADD COLUMN … NOT NULL`
+  without a default on a non-empty table fails with `23502`.
+* **DEFAULT `<expr>`** accepts constants, simple arithmetic, `now()` /
+  `current_timestamp`, `clock_timestamp()`, `random()` and
+  `nextval('<seq>')`. Volatile expressions are evaluated **per row**
+  when the column is omitted or the `DEFAULT` keyword is used;
+  constant expressions are frozen into the schema. `ALTER COLUMN
+  SET/DROP DEFAULT` and `ADD COLUMN … DEFAULT` work as in PostgreSQL.
+  Default expressions cannot reference other columns. An unresolvable
+  sequence in `nextval()` is an error at DDL time.
+* **CHECK** constraints (column or table, named or auto-named) reject
+  rows whose expression evaluates to FALSE with `23514`; NULL passes
+  (PostgreSQL semantics). `ALTER TABLE … ADD CONSTRAINT … CHECK`
+  validates existing data first; `DROP CONSTRAINT` removes a named
+  CHECK. CHECK expressions must be immutable and boolean-typed.
+  Dropping a column used by a CHECK is refused with `2BP01` unless
+  `CASCADE` is given.
+* **GENERATED ALWAYS AS (…) STORED** computes the column after every
+  INSERT/UPDATE from the other columns. Supplying an explicit
+  non-`DEFAULT` value is refused with `428C9`; `DEFAULT` recomputes.
+  A generated expression cannot reference itself. `ALTER TABLE …
+  ADD COLUMN … GENERATED` is not supported (`0A000`).
+* **FOREIGN KEY / REFERENCES are refused with `0A000`** at DDL time —
+  they are never silently accepted as no-ops. Deferrable constraints
+  and parent-side FK actions are not implemented.
+* Reflection: `information_schema.columns.is_nullable` and
+  `.column_default`, `information_schema.table_constraints`,
+  `information_schema.check_constraints`, `pg_constraint` (CHECK rows
+  with definitions) and `pg_attrdef` expose the declared constraints.
+* Tables without constraints keep the original fast paths: a one-time
+  empty-state check per statement plus a cached boolean guard in the row
+  pusher; no expression evaluation or locking. A before/after probe of
+  COPY (5M rows) and single-row INSERT on a constraint-free table showed
+  no regression (differences were within measurement noise; the probe
+  is `tests/constraint_perf.rs`, ignored by default).
+
 ## Limits and differences from PostgreSQL
 
 Differences that will bite if you assume stock PostgreSQL behaviour,
@@ -3108,9 +3167,11 @@ each verified against the code/tests on this branch:
   one statement; `RENAME TO` must stand alone. Deleted rows stay
   deleted across an ALTER on clustered and unclustered tables: the
   tombstone bitmaps are carried into the rewritten generation
-  ([Deleting rows](#deleting-rows)). Column options such as `NOT NULL`
-  are unsupported (`0A000`), and serial pseudo-types cannot be added
-  with ALTER. A `BOOLEAN` column added without a `DEFAULT` cannot be
+  ([Deleting rows](#deleting-rows)). `NOT NULL`, `DEFAULT`, `CHECK`
+  and `SET/DROP NOT NULL` are supported (see [Constraints and column
+  defaults](#constraints-and-column-defaults)); `REFERENCES` / FK and
+  `ADD COLUMN … GENERATED` are refused with `0A000`. Serial pseudo-types
+  cannot be added with ALTER. A `BOOLEAN` column added without a `DEFAULT` cannot be
   omitted from later inserts (it has no NULL — see the types bullet below).
 - **Ties have no fixed order.** Where rows tie (for example equal
   timestamps), results that follow storage order, such as `first()`,

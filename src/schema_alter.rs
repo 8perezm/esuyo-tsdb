@@ -3337,6 +3337,9 @@ fn publish_and_swap(
     // constructor's physical scan — keeps any unpublished tail
     // invisible exactly as before.
     new_handle.seed_visible_map(old_handle.visible_map_snapshot());
+    // Constraint state is keyed by stable column ids and survives
+    // the handle swap (ALTER that changes it republishes afterwards).
+    new_handle.set_enforcement_state(old_handle.enforcement());
     engine.swap_table_handle(&spec.table, new_handle);
     Ok(())
 }
@@ -3965,6 +3968,7 @@ pub(crate) fn apply_alter_table_record(
             Arc::new(new_mem),
             Some(handle.pk_index().clone()),
         )?;
+        new_handle.set_enforcement_state(handle.enforcement());
         engine.swap_table_handle(table, new_handle);
         return Ok(());
     }
@@ -4067,6 +4071,11 @@ pub(crate) fn apply_rename_table_record(
                 if let Backend::Disk { db } = engine.backend() {
                     let _ = rename_cluster_file(db.root(), old_name, new_name);
                     let _ = rename_primary_key_file(db.root(), old_name, new_name);
+                    let _ = crate::sql::constraints::rename_constraints_file(
+                        db.root(),
+                        old_name,
+                        new_name,
+                    );
                 }
             }
             Ok(())
@@ -4098,6 +4107,7 @@ pub(crate) fn apply_rename_table_record(
                     oh.remove_disk_partitions(&root)?;
                     let _ = fs::remove_file(root.join(format!("{old_name}.cluster")));
                     let _ = fs::remove_file(root.join(format!("{old_name}.primarykey")));
+                    crate::sql::constraints::remove_constraints_file(&root, old_name);
                     sync_dir_best_effort(&root);
                 }
             }
@@ -4211,6 +4221,10 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
     let pk_new = root.join(format!("{new}.primarykey"));
     let pk_old_before = fs::read(&pk_old).ok();
     let pk_new_before = fs::read(&pk_new).ok();
+    let cons_old = crate::sql::constraints::constraints_path(root, old);
+    let cons_new = crate::sql::constraints::constraints_path(root, new);
+    let cons_old_before = fs::read(&cons_old).ok();
+    let cons_new_before = fs::read(&cons_new).ok();
     let mut renamed_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut run = || -> Result<()> {
         let mut renamed_any = false;
@@ -4236,6 +4250,7 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
         }
         rename_cluster_file(root, old, new)?;
         rename_primary_key_file(root, old, new)?;
+        crate::sql::constraints::rename_constraints_file(root, old, new)?;
         if !renamed_any {
             fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
         }
@@ -4276,6 +4291,18 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
                 eprintln!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     pk_new.display()
+                );
+            }
+            if let Err(rb_err) = restore_file_bytes(&cons_old, cons_old_before.as_deref()) {
+                eprintln!(
+                    "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
+                    cons_old.display()
+                );
+            }
+            if let Err(rb_err) = restore_file_bytes(&cons_new, cons_new_before.as_deref()) {
+                eprintln!(
+                    "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
+                    cons_new.display()
                 );
             }
             Err(e)

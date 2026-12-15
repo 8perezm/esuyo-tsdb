@@ -273,7 +273,7 @@ fn literal_string(expr: &sast::Expr) -> Option<String> {
 /// `pg_get_serial_sequence` returns) and the `sequence_<id>` spelling the
 /// catalogs render. Schema qualification and casing are normalised as
 /// PostgreSQL normalises unquoted identifiers.
-fn resolve(engine: &Engine, expr: &sast::Expr) -> Result<(u64, ColumnType)> {
+pub(crate) fn resolve(engine: &Engine, expr: &sast::Expr) -> Result<(u64, ColumnType)> {
     let raw = literal_string(expr)
         .ok_or_else(|| Error::TypeError("sequence name must be a string literal".into()))?;
     let name = raw

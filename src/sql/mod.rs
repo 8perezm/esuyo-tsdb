@@ -29,6 +29,7 @@ pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub mod catalog_meta;
 pub(crate) mod compensated;
+pub(crate) mod constraints;
 pub(crate) mod exec;
 pub(crate) mod explain_json;
 pub(crate) mod explicit_tx;
@@ -500,6 +501,16 @@ impl Engine {
                     crate::partition::sync_dir_best_effort(root);
                 }
                 continue;
+            }
+            // Restore the persisted enforcement state
+            // (`<root>/<table>.constraints`): NOT NULL / CHECK /
+            // volatile defaults / generated columns. A malformed file
+            // degrades to the empty state rather than bricking
+            // discovery (like `.primarykey`).
+            if let Some(root) = self.backend().root() {
+                if let Some(state) = constraints::read_constraints_file(root, &name) {
+                    handle.set_enforcement_state(state);
+                }
             }
             self.register_table(Arc::clone(&handle));
             // Rebuild the in-memory PRIMARY KEY index from the live
