@@ -2367,10 +2367,7 @@ impl crate::Engine {
             return Ok(());
         }
         let body_keys = &record_keys[..body_overlap];
-        let ts_idx = handle
-            .schema()
-            .iter()
-            .position(|c| c.ty == ColumnType::Timestamp);
+        let ts_idx = handle.schema().iter().position(|c| c.is_timestamp_column());
         if handle.is_in_memory() {
             let guard = handle
                 .mem_guard()

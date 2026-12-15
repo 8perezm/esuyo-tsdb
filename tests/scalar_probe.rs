@@ -214,28 +214,24 @@ fn time_fields_match_python_reference() {
     assert_eq!(one(&e, &format!("SELECT day({ts})")), "11");
     assert_eq!(one(&e, &format!("SELECT hour({ts})")), "10");
     assert_eq!(one(&e, &format!("SELECT minute({ts})")), "20");
-    assert_eq!(one(&e, &format!("SELECT second({ts})")), "30");
+    // PostgreSQL keeps the fractional part for SECOND too.
+    assert_eq!(one(&e, &format!("SELECT second({ts})")), "30.123456");
 }
 
 #[test]
 fn time_construction_and_formatting() {
     let e = Engine::in_memory();
     let ts = "'2026-12-11 10:20:30.123456'::TIMESTAMP";
-    assert_eq!(
-        one(&e, &format!("SELECT date({ts})")),
-        "2026-12-11 00:00:00.000000"
-    );
-    assert_eq!(
-        one(&e, "SELECT make_date(2026, 12, 11)"),
-        "2026-12-11 00:00:00.000000"
-    );
+    // Date-returning helpers produce a DATE (no time-of-day suffix).
+    assert_eq!(one(&e, &format!("SELECT date({ts})")), "2026-12-11");
+    assert_eq!(one(&e, "SELECT make_date(2026, 12, 11)"), "2026-12-11");
     assert_eq!(
         one(&e, "SELECT make_timestamp(2026, 12, 11, 10, 20, 30.123456)"),
         "2026-12-11 10:20:30.123456"
     );
     assert_eq!(
         one(&e, "SELECT to_date('2026-12-11', 'YYYY-MM-DD')"),
-        "2026-12-11 00:00:00.000000"
+        "2026-12-11"
     );
     assert_eq!(
         one(
@@ -269,7 +265,8 @@ fn time_construction_and_formatting() {
         "2026-12-11 10:20:30.123456"
     );
     let today = one(&e, "SELECT current_date");
-    assert!(today.ends_with(" 00:00:00.000000"), "current_date: {today}");
+    assert_eq!(today.len(), 10, "current_date must be a DATE: {today}");
+    assert!(today.contains('-'), "current_date must be a DATE: {today}");
 }
 
 #[test]

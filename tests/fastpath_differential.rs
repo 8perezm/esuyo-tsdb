@@ -968,10 +968,14 @@ fn window_spec_cycle() -> Vec<WinSpec> {
             start: Preceding(3),
             end: Preceding(1),
         },
+        // A PRECEDING..PRECEDING frame whose end is before its start is
+        // legal in PostgreSQL (it produces an empty frame) and must stay
+        // accepted; the impossible FOLLOWING..PRECEDING form is now refused
+        // by the planner and is covered in tests/sql_window_ext.rs.
         WinSpec::RowsAgg {
             kind: AggKind::AvgPx,
-            start: Following(1),
-            end: Preceding(1),
+            start: Preceding(1),
+            end: Preceding(3),
         },
         WinSpec::RowsAgg {
             kind: AggKind::SumQty,

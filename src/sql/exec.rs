@@ -12954,16 +12954,32 @@ pub(crate) fn median_value(values: &[Value], dict: &SymSnapshot) -> Result<Value
     }
     let (a, b) = (&sorted[mid - 1], &sorted[mid]);
     Ok(match (a, b) {
-        (Value::Long(x), Value::Long(y)) => float_value((*x as f64 + *y as f64) / 2.0),
-        (Value::Float(x), Value::Float(y)) => float_value((x + y) / 2.0),
-        (Value::Long(x), Value::Float(y)) => float_value((*x as f64 + y) / 2.0),
-        (Value::Float(x), Value::Long(y)) => float_value((x + *y as f64) / 2.0),
-        (Value::Timestamp(x), Value::Timestamp(y)) => Value::Timestamp(x + (y - x) / 2),
+        // Split before adding so even the extremes of f64 cannot overflow
+        // the intermediate sum. Longs are exact integers but the result is
+        // a float, so route them through f64 as before (i64 -> f64 cannot
+        // overflow); i128 is used where an integer result is required.
+        (Value::Long(x), Value::Long(y)) => float_value((*x as f64) / 2.0 + (*y as f64) / 2.0),
+        (Value::Float(x), Value::Float(y)) => float_value(x / 2.0 + y / 2.0),
+        (Value::Long(x), Value::Float(y)) => float_value((*x as f64) / 2.0 + y / 2.0),
+        (Value::Float(x), Value::Long(y)) => float_value(x / 2.0 + (*y as f64) / 2.0),
+        (Value::Timestamp(x), Value::Timestamp(y)) => Value::Timestamp(ns_midpoint(*x, *y)),
+        (Value::Date(x), Value::Date(y)) => Value::Date(ns_midpoint(*x, *y)),
         (Value::Numeric(x), Value::Numeric(y)) => {
             Value::Numeric(x.add(y)?.div(&Decimal::from_i64(2))?)
         }
         _ => a.clone(),
     })
+}
+
+/// Midpoint of two nanosecond timestamps/dates stored as `i64`.
+///
+/// `y - x` overflows for values more than ~292 years apart (release builds
+/// wrap), so compute the non-negative half-distance in `i128` and add it to
+/// the lower value. The result is always between `x` and `y` and therefore
+/// fits back into `i64`. This is shared by plain/window `MEDIAN`, `MMED` and
+/// any other caller of [`median_value`].
+fn ns_midpoint(x: i64, y: i64) -> i64 {
+    (i128::from(x) + (i128::from(y) - i128::from(x)) / 2) as i64
 }
 
 /// Render collected values as a PostgreSQL array literal (`{1,2,NULL}`),
@@ -26455,7 +26471,10 @@ fn try_sample_by_parted(
     if handle.designated_ts_index() != Some(sample.ts_idx) {
         return None;
     }
-    if schema.get(sample.ts_idx).map(|c| c.ty) != Some(ColumnType::Timestamp) {
+    if schema
+        .get(sample.ts_idx)
+        .is_some_and(|c| !c.is_timestamp_column())
+    {
         return None;
     }
     if schema.get(key_idx).map(|c| c.ty) != Some(ColumnType::Symbol) {
@@ -26915,7 +26934,10 @@ fn try_sample_by_streaming(
     if handle.designated_ts_index() != Some(sample.ts_idx) {
         return None;
     }
-    if schema.get(sample.ts_idx).map(|c| c.ty) != Some(ColumnType::Timestamp) {
+    if schema
+        .get(sample.ts_idx)
+        .is_some_and(|c| !c.is_timestamp_column())
+    {
         return None;
     }
     let key_idx: Option<usize> = match sample.key_cols.len() {
@@ -34926,7 +34948,7 @@ fn try_window_join_direct(
     }
     let schema = handle.schema().to_vec();
     let time_name = schema.get(rt)?.name.clone();
-    if schema[rt].ty != ColumnType::Timestamp {
+    if !schema[rt].is_timestamp_column() {
         return None;
     }
     let key_name = schema.get(rk)?.name.clone();
@@ -35454,7 +35476,10 @@ fn try_asof_direct(
     };
     let schema = handle.schema().to_vec();
     let time_col_name = schema.get(right_time_idx)?.name.clone();
-    if schema.get(right_time_idx).map(|c| c.ty) != Some(ColumnType::Timestamp) {
+    if schema
+        .get(right_time_idx)
+        .is_some_and(|c| !c.is_timestamp_column())
+    {
         return None;
     }
     let key_col_name: Option<String> = key_right_idx.map(|idx| schema[idx].name.clone());
@@ -36871,7 +36896,10 @@ fn try_execute_asof_streaming_agg(
         Err(e) => return Some(Err(e)),
     };
     let right_schema = right_handle.schema().to_vec();
-    if right_schema.get(right_time_local).map(|c| c.ty) != Some(ColumnType::Timestamp) {
+    if right_schema
+        .get(right_time_local)
+        .is_some_and(|c| !c.is_timestamp_column())
+    {
         return None;
     }
     let time_col_name = right_schema[right_time_local].name.clone();
