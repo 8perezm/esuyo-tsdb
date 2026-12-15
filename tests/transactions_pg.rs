@@ -1396,3 +1396,441 @@ async fn multi_table_crash_before_commit_publishes_nothing() {
         server.shutdown().await;
     }
 }
+
+/// Review defect D1 (data loss): an ALTER TABLE inside a block — by
+/// the SAME session, applied immediately with publish-first — bumps
+/// the table's schema_version. Rows staged after it are built
+/// against the new schema and must COMMIT normally; before the fix
+/// the COPY frontend wrote schema_version 1 unconditionally and the
+/// commit discarded them with 40001 ("schema changed"), losing
+/// acknowledged rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn alter_inside_block_then_staged_rows_commit() {
+    let (addr, server) = start_server(in_memory_engine()).await;
+    let client = connect(addr).await;
+    let observer = connect(addr).await;
+
+    // Minimal review repro: stage, ALTER ADD COLUMN, stage, COMMIT.
+    exec_ok(
+        &observer,
+        "CREATE TABLE d1 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d1 VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)",
+    )
+    .await;
+    exec_ok(&client, "ALTER TABLE d1 ADD COLUMN extra LONG DEFAULT 0").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d1 VALUES (2, '2026-12-02 01:00:00', 'B', 2.5, 99)",
+    )
+    .await;
+    // The owning session sees both rows; the observer sees the
+    // publish-first row only until COMMIT.
+    assert_eq!(count(&client, "d1").await, 2, "own read after ALTER");
+    assert_eq!(count(&observer, "d1").await, 1, "publish-first visibility");
+    exec_ok(&client, "COMMIT").await;
+    let rows = simple_rows(&observer, "SELECT sym, extra FROM d1 ORDER BY id").await;
+    assert_eq!(rows.len(), 2, "rows after commit: {rows:?}");
+    assert_eq!(
+        rows[0][1].as_deref(),
+        Some("0"),
+        "pre-ALTER row extra default"
+    );
+    assert_eq!(rows[1][1].as_deref(), Some("99"), "post-ALTER row extra");
+
+    // ALTER first in the block, then stage.
+    exec_ok(
+        &observer,
+        "CREATE TABLE d2 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(&client, "ALTER TABLE d2 ADD COLUMN extra LONG DEFAULT 0").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d2 VALUES (2, '2026-12-02 01:00:00', 'B', 2.5, 99)",
+    )
+    .await;
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(
+        count(&observer, "d2").await,
+        1,
+        "ALTER-first block lost its row"
+    );
+
+    // Several ALTERs in one block.
+    exec_ok(
+        &observer,
+        "CREATE TABLE d3 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d3 VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)",
+    )
+    .await;
+    exec_ok(&client, "ALTER TABLE d3 ADD COLUMN c1 LONG DEFAULT 0").await;
+    exec_ok(&client, "ALTER TABLE d3 ADD COLUMN c2 LONG DEFAULT 0").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d3 VALUES (2, '2026-12-02 01:00:00', 'B', 2.5, 7, 8)",
+    )
+    .await;
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(count(&observer, "d3").await, 2, "multi-ALTER block");
+
+    // DROP COLUMN inside the block.
+    exec_ok(
+        &observer,
+        "CREATE TABLE d4 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d4 VALUES (1, '2026-12-01 01:00:00', 'A', 1.5, 10)",
+    )
+    .await;
+    exec_ok(&client, "ALTER TABLE d4 DROP COLUMN qty").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d4 VALUES (2, '2026-12-02 01:00:00', 'B', 2.5)",
+    )
+    .await;
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(count(&observer, "d4").await, 2, "DROP COLUMN block");
+
+    // RENAME COLUMN + type change inside the block.
+    exec_ok(
+        &observer,
+        "CREATE TABLE d5 (id LONG, ts TIMESTAMP, sym SYMBOL, qty LONG)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d5 VALUES (1, '2026-12-01 01:00:00', 'A', 10)",
+    )
+    .await;
+    exec_ok(&client, "ALTER TABLE d5 RENAME COLUMN qty TO amt").await;
+    exec_ok(
+        &client,
+        "ALTER TABLE d5 ALTER COLUMN amt SET DATA TYPE DOUBLE USING amt * 1.0",
+    )
+    .await;
+    exec_ok(
+        &client,
+        "INSERT INTO d5 VALUES (2, '2026-12-02 01:00:00', 'B', 2.5)",
+    )
+    .await;
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(count(&observer, "d5").await, 2, "RENAME+retype block");
+    let rows = simple_rows(&observer, "SELECT sym, amt FROM d5 ORDER BY id").await;
+    assert_eq!(rows.len(), 2, "d5 rows: {rows:?}");
+    assert!(
+        rows[1][1].as_deref().is_some_and(|v| v.contains("2.5")),
+        "retyped column value: {rows:?}"
+    );
+
+    // ALTER on a DIFFERENT table than the staged one.
+    exec_ok(
+        &observer,
+        "CREATE TABLE d6 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(
+        &observer,
+        "CREATE TABLE d7 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d6 VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)",
+    )
+    .await;
+    exec_ok(&client, "ALTER TABLE d7 ADD COLUMN extra LONG DEFAULT 0").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d6 VALUES (2, '2026-12-02 01:00:00', 'B', 2.5)",
+    )
+    .await;
+    exec_ok(
+        &client,
+        "INSERT INTO d7 VALUES (3, '2026-12-03 01:00:00', 'C', 3.5, 42)",
+    )
+    .await;
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(
+        count(&observer, "d6").await,
+        2,
+        "staged-table rows after other-table ALTER"
+    );
+    assert_eq!(count(&observer, "d7").await, 1, "altered-table row");
+
+    // COPY FROM after an in-block ALTER (new shape from the COPY
+    // builder), with a pre-ALTER INSERT in the same block.
+    exec_ok(
+        &observer,
+        "CREATE TABLE d8 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO d8 VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)",
+    )
+    .await;
+    exec_ok(&client, "ALTER TABLE d8 ADD COLUMN extra LONG DEFAULT 0").await;
+    let n = copy_in_payload(
+        &client,
+        "COPY d8 FROM STDIN",
+        b"2\t2026-12-02 01:00:00\tB\t2.5\t77\n",
+    )
+    .await
+    .expect("COPY after ALTER in block");
+    assert_eq!(n, 1);
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(count(&observer, "d8").await, 2, "COPY-after-ALTER block");
+
+    server.shutdown().await;
+}
+
+/// D1's other half: a CONCURRENT ALTER by another session must still
+/// fail the block's COMMIT with the clear 40001 and discard the
+/// staged rows (never land rows shaped for the old schema, never
+/// misalign columns).
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_alter_discards_staged_with_40001() {
+    let (addr, server) = start_server(in_memory_engine()).await;
+    let client = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(
+        &observer,
+        "CREATE TABLE cv (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO cv VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)",
+    )
+    .await;
+    // Another session ALTERs the table mid-block.
+    exec_ok(&observer, "ALTER TABLE cv ADD COLUMN extra LONG DEFAULT 0").await;
+    // Staging more against the new shape also fails loud (the
+    // earlier rows are still old-shape in the buffer).
+    let code = exec_err_code(
+        &client,
+        "INSERT INTO cv VALUES (2, '2026-12-02 01:00:00', 'B', 2.5, 99)",
+    )
+    .await;
+    assert_eq!(code, "40001", "stage after concurrent ALTER");
+    exec_ok(&client, "ROLLBACK").await;
+    assert_eq!(
+        count(&observer, "cv").await,
+        0,
+        "concurrent-ALTER rows leaked"
+    );
+
+    // And the plain COMMIT path: stage old-shape, concurrent ALTER,
+    // COMMIT -> 40001, everything discarded, connection usable.
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO cv VALUES (3, '2026-12-03 01:00:00', 'C', 3.5, 1)",
+    )
+    .await;
+    exec_ok(&observer, "ALTER TABLE cv ADD COLUMN more LONG DEFAULT 0").await;
+    let code = exec_err_code(&client, "COMMIT").await;
+    assert_eq!(code, "40001", "COMMIT after concurrent ALTER");
+    assert_eq!(
+        count(&observer, "cv").await,
+        0,
+        "40001 COMMIT published rows"
+    );
+    // The failed COMMIT leaves the block in the aborted state, as
+    // in PostgreSQL: ROLLBACK ends it and the session is usable.
+    exec_ok(&client, "ROLLBACK").await;
+    assert_eq!(
+        count(&client, "cv").await,
+        0,
+        "session unusable after 40001 COMMIT"
+    );
+    server.shutdown().await;
+}
+
+/// D1 across a restart (standalone disk): rows staged after an
+/// in-block ALTER and committed survive reopening; rows staged
+/// after an in-block ALTER but never committed vanish with the
+/// process, exactly like any other staged block.
+#[tokio::test(flavor = "multi_thread")]
+async fn alter_inside_block_survives_restart_rules() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    {
+        let engine =
+            Arc::new(Engine::open_with_options(&root, EngineOptions::default()).expect("open 1"));
+        engine
+            .execute("CREATE TABLE d1 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create d1");
+        let (addr, server) = start_server(engine.clone()).await;
+        let client = connect(addr).await;
+        exec_ok(&client, "BEGIN").await;
+        exec_ok(&client, "ALTER TABLE d1 ADD COLUMN extra LONG DEFAULT 0").await;
+        exec_ok(
+            &client,
+            "INSERT INTO d1 VALUES (1, '2026-12-01 01:00:00', 'A', 1.5, 5)",
+        )
+        .await;
+        exec_ok(&client, "COMMIT").await;
+        drop(client);
+        server.shutdown().await;
+        drop(engine);
+    }
+    {
+        let engine =
+            Arc::new(Engine::open_with_options(&root, EngineOptions::default()).expect("open 2"));
+        let (addr, server) = start_server(engine.clone()).await;
+        let client = connect(addr).await;
+        assert_eq!(
+            count(&client, "d1").await,
+            1,
+            "committed ALTER-block row lost"
+        );
+        let rows = simple_rows(&client, "SELECT extra FROM d1").await;
+        assert_eq!(rows[0][0].as_deref(), Some("5"));
+        // Stage after ALTER, then die before COMMIT.
+        exec_ok(&client, "BEGIN").await;
+        exec_ok(
+            &client,
+            "INSERT INTO d1 VALUES (2, '2026-12-02 01:00:00', 'B', 2.5, 6)",
+        )
+        .await;
+        drop(client);
+        server.shutdown().await;
+        drop(engine);
+    }
+    {
+        let engine =
+            Arc::new(Engine::open_with_options(&root, EngineOptions::default()).expect("open 3"));
+        let (addr, server) = start_server(engine).await;
+        let client = connect(addr).await;
+        assert_eq!(
+            count(&client, "d1").await,
+            1,
+            "uncommitted ALTER-block row survived"
+        );
+        server.shutdown().await;
+    }
+}
+
+/// Review defect D2: the per-session `SET esuyo_query_memory_limit`
+/// must bound in-block COPY FROM staging exactly like INSERT (the
+/// COPY protocol path installs no statement guard, so the override
+/// was invisible and the server default applied). Also audits the
+/// other staging paths under the same session limit:
+/// INSERT...SELECT and cumulative statement-by-statement INSERTs.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_memory_limit_bounds_copy_and_insert_select_staging() {
+    let (addr, server) = start_server(in_memory_engine()).await;
+    let client = connect(addr).await;
+    let observer = connect(addr).await;
+
+    // 40 fixed-width rows ≈ 1.1–1.4 KB estimated — over a 500-byte
+    // session limit, far under any server default.
+    let mut tuples = String::new();
+    let mut payload = String::new();
+    for i in 0..40 {
+        tuples.push_str(&format!(
+            "{}('2026-12-11 10:00:{:02}', 'S{i}', 1.5, {i})",
+            if i == 0 { "" } else { "," },
+            i % 60
+        ));
+        payload.push_str(&format!(
+            "2026-12-11 10:{:02}:{:02}\tS{i}\t1.5\t{i}\n",
+            i % 60,
+            i % 60
+        ));
+    }
+    // Preload the INSERT...SELECT source in autocommit (observer
+    // session: no small limit).
+    exec_ok(&observer, &format!("INSERT INTO other VALUES {tuples}")).await;
+    assert_eq!(count(&observer, "other").await, 40);
+
+    exec_ok(&client, "SET esuyo_query_memory_limit = 500").await;
+
+    // INSERT (control — already honoured the session limit).
+    exec_ok(&client, "BEGIN").await;
+    let code = exec_err_code(&client, &format!("INSERT INTO trades VALUES {tuples}")).await;
+    assert_eq!(code, "53200", "INSERT under session limit");
+    exec_ok(&client, "ROLLBACK").await;
+
+    // INSERT ... SELECT staging honours it too.
+    exec_ok(&client, "BEGIN").await;
+    let code = exec_err_code(&client, "INSERT INTO trades SELECT * FROM other").await;
+    assert_eq!(code, "53200", "INSERT...SELECT under session limit");
+    exec_ok(&client, "ROLLBACK").await;
+
+    // Cumulative single-row INSERTs cross it and fail loud.
+    exec_ok(&client, "BEGIN").await;
+    let mut code = String::new();
+    for i in 0..200 {
+        let sql = format!(
+            "INSERT INTO trades VALUES ('2026-12-11 10:{:02}:{:02}', 'C{i}', 1.5, {i})",
+            i % 60,
+            i % 60
+        );
+        match client.simple_query(&sql).await {
+            Ok(_) => {}
+            Err(e) => {
+                code = e
+                    .as_db_error()
+                    .map(|d| d.code().code().to_string())
+                    .unwrap_or_default();
+                break;
+            }
+        }
+    }
+    assert_eq!(code, "53200", "cumulative INSERTs under session limit");
+    exec_ok(&client, "ROLLBACK").await;
+
+    // COPY FROM in-block staging — the D2 defect.
+    exec_ok(&client, "BEGIN").await;
+    let err = copy_in_payload(&client, "COPY trades FROM STDIN", payload.as_bytes())
+        .await
+        .expect_err("in-block COPY over the session limit must fail");
+    let code = err
+        .as_db_error()
+        .map(|d| d.code().code().to_string())
+        .unwrap_or_default();
+    assert_eq!(code, "53200", "COPY under session limit: {err}");
+    exec_ok(&client, "ROLLBACK").await;
+    assert_eq!(
+        count(&observer, "trades").await,
+        0,
+        "oversize staging leaked"
+    );
+
+    // Control: raising the session limit (0 disables) lets the same
+    // COPY stage and commit.
+    exec_ok(&client, "SET esuyo_query_memory_limit = 0").await;
+    exec_ok(&client, "BEGIN").await;
+    let n = copy_in_payload(&client, "COPY trades FROM STDIN", payload.as_bytes())
+        .await
+        .expect("COPY with limit disabled");
+    assert_eq!(n, 40);
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(
+        count(&observer, "trades").await,
+        40,
+        "control COPY lost rows"
+    );
+    server.shutdown().await;
+}

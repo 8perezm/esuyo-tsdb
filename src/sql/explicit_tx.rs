@@ -56,6 +56,14 @@ type StagedPartitions = Vec<(Date, Vec<ColumnData>)>;
 pub(crate) struct StagedTable {
     partitions: BTreeMap<Date, Vec<ColumnData>>,
     rows: u64,
+    /// The table's `schema_version` the staged rows were built
+    /// against (0 = untracked). A same-session ALTER publish-firsts
+    /// the buffer before bumping the version, so rows staged after
+    /// it record the new version and commit normally; a CONCURRENT
+    /// ALTER leaves a mismatch, which staging/commit reject with
+    /// `SchemaChanged` (40001) instead of landing rows shaped for
+    /// the wrong schema (review D1).
+    schema_version: u64,
 }
 
 /// One savepoint's snapshot of the staging buffer: per-(table,
@@ -347,6 +355,29 @@ impl crate::Engine {
         table: &str,
         partitions: Vec<(Date, Vec<ColumnData>)>,
     ) -> Result<u64> {
+        self.explicit_tx_stage_with_limit(session_id, table, partitions, None)
+    }
+
+    /// [`Self::explicit_tx_stage`] with the byte bound resolved by
+    /// the caller. The COPY IN path runs on a protocol thread with
+    /// no statement memory guard installed, so it passes the
+    /// session's resolved `esuyo_query_memory_limit` (session `SET`
+    /// wins over the server flag) explicitly; the SQL statement
+    /// paths pass `None` and resolve it from the installed guard.
+    pub(crate) fn explicit_tx_stage_with_limit(
+        &self,
+        session_id: u64,
+        table: &str,
+        partitions: Vec<(Date, Vec<ColumnData>)>,
+        limit_override: Option<u64>,
+    ) -> Result<u64> {
+        // The table's schema version right now, resolved before
+        // taking the buffer lock (0 when the table no longer
+        // resolves — commit then fails the lookup itself).
+        let current_version = self
+            .lookup_table(table)
+            .map(|h| h.schema_version())
+            .unwrap_or(0);
         let added_rows: u64 = partitions
             .iter()
             .map(|(_, cols)| cols.first().map_or(0, ColumnData::len) as u64)
@@ -367,7 +398,7 @@ impl crate::Engine {
                 ))
             }
         };
-        let limit = self.explicit_tx_limit();
+        let limit = limit_override.unwrap_or_else(|| self.explicit_tx_limit());
         let new_bytes = st.bytes.saturating_add(added_bytes);
         if limit > 0 && new_bytes > limit {
             return Err(Error::ResultTooLarge(format!(
@@ -378,6 +409,32 @@ impl crate::Engine {
             )));
         }
         let entry = st.tables.entry(table.to_string()).or_default();
+        if entry.rows == 0 {
+            // Nothing live staged for this table (fresh entry, or a
+            // savepoint rollback truncated it to zero rows): stale
+            // empty partitions from an older schema shape must not
+            // merge-zip against new-shape columns — rebase cleanly.
+            entry.partitions.clear();
+            entry.schema_version = current_version;
+        } else if current_version != 0
+            && entry.schema_version != 0
+            && entry.schema_version != current_version
+        {
+            // Rows already staged were built against another schema
+            // version (a CONCURRENT ALTER; this session's own ALTER
+            // publish-firsts the buffer before bumping). Merging
+            // would misalign columns — fail this statement loud;
+            // the block enters the failed state and COMMIT/ROLLBACK
+            // discards everything staged.
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} changed schema since rows were staged in \
+                 this transaction (version {} -> {}); retry the statement \
+                 after COMMIT or ROLLBACK",
+                entry.schema_version, current_version
+            )));
+        } else if entry.schema_version == 0 {
+            entry.schema_version = current_version;
+        }
         merge_partitions(&mut entry.partitions, partitions);
         entry.rows += added_rows;
         st.rows += added_rows;
@@ -527,6 +584,21 @@ impl crate::Engine {
                 continue;
             }
             let handle = self.lookup_table(&name)?;
+            // A concurrent ALTER since staging changed the schema
+            // the rows were built against: fail the whole COMMIT
+            // with 40001 before landing anything (nothing was
+            // logged yet). This session's own ALTER cannot reach
+            // here with a mismatch — it publish-firsts the buffer
+            // first, so post-ALTER rows record the new version.
+            if staged.schema_version != 0 && handle.schema_version() != staged.schema_version {
+                return Err(Error::SchemaChanged(format!(
+                    "table {name:?} changed schema since rows were staged in \
+                     this transaction (version {} -> {}); whole transaction \
+                     discarded — retry after re-staging",
+                    staged.schema_version,
+                    handle.schema_version()
+                )));
+            }
             per_table.push((name, handle, staged.partitions.into_iter().collect()));
         }
         let total_rows: u64 = per_table

@@ -8181,7 +8181,7 @@ fn raft_append_partitioned(
 use crate::repl::record::{
     RecordKind, TxPartitionChunk, TxPartitionCommit, TxPlacement, TxPurpose, TX_CHUNK_MAX_PAYLOAD,
 };
-use crate::sql::tx::{CopyJournal, TxOutcome, CURRENT_SCHEMA_VERSION};
+use crate::sql::tx::{CopyJournal, TxOutcome};
 
 /// Which commit-marker transport a COPY transaction uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8261,6 +8261,18 @@ pub(crate) struct CopyTxState {
     txid: u64,
     mode: CopyTxMode,
     table: String,
+    /// The table's schema version captured when this frontend was
+    /// created. Every record this transaction writes (journal
+    /// BEGIN/COMMIT, `TxBegin`/`TxCommit`) carries it, and apply
+    /// compares it against the handle's then-current version: a
+    /// mismatch means the table was ALTERed between BEGIN and
+    /// COMMIT, so the transaction discards with `SchemaChanged`
+    /// (40001) instead of publishing rows shaped for another
+    /// schema. Capturing the handle's real version (instead of
+    /// assuming 1) is what lets a COPY — or an explicit block whose
+    /// own session ALTERed the table before staging — commit rows
+    /// against an ALTERed table (review D1).
+    schema_version: u64,
     chunk_seq: u64,
     begun: bool,
     resolved: bool,
@@ -8385,6 +8397,7 @@ impl CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
             table: handle.name().to_string(),
+            schema_version: handle.schema_version(),
             chunk_seq: 0,
             begun: false,
             resolved: false,
@@ -8432,11 +8445,11 @@ impl CopyTxState {
                             root,
                             self.txid,
                             &self.table,
-                            CURRENT_SCHEMA_VERSION,
+                            self.schema_version,
                         )?);
                     }
                 }
-                engine.tx_begin_local(self.txid, &self.table, CURRENT_SCHEMA_VERSION)
+                engine.tx_begin_local(self.txid, &self.table, self.schema_version)
             }
             CopyTxMode::Manual => {
                 let state = engine
@@ -8451,7 +8464,7 @@ impl CopyTxState {
                 let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxBegin {
                     txid: self.txid,
                     table: self.table.clone(),
-                    schema_version: CURRENT_SCHEMA_VERSION,
+                    schema_version: self.schema_version,
                     purpose: TxPurpose::Copy,
                 }])?;
                 engine.wait_ack_mode(rec.seq)
@@ -8471,7 +8484,7 @@ impl CopyTxState {
                         vec![RecordKind::TxBegin {
                             txid: self.txid,
                             table: self.table.clone(),
-                            schema_version: CURRENT_SCHEMA_VERSION,
+                            schema_version: self.schema_version,
                             purpose: TxPurpose::Copy,
                         }],
                     )?;
@@ -9054,12 +9067,12 @@ impl CopyTxState {
     /// (Batch record / journal group) can never publish one table
     /// and discard another. Runs under the mode's write gates.
     fn precheck_tx_group(tx: &CopyTxState, handle: &TableHandle) -> Result<()> {
-        if handle.schema_version() != CURRENT_SCHEMA_VERSION {
+        if handle.schema_version() != tx.schema_version {
             return Err(Error::SchemaChanged(format!(
                 "table {:?} changed schema since the transaction staged \
                  (version {} -> {}); whole transaction discarded",
                 handle.name(),
-                CURRENT_SCHEMA_VERSION,
+                tx.schema_version,
                 handle.schema_version()
             )));
         }
@@ -9134,7 +9147,7 @@ impl CopyTxState {
         }
         parts.sort_by_key(|p| p.date);
         if let Some(journal) = &mut self.journal {
-            journal.commit(&self.table, CURRENT_SCHEMA_VERSION, &parts)?;
+            journal.commit(&self.table, self.schema_version, &parts)?;
         }
         if timing {
             eprintln!(
@@ -9146,7 +9159,7 @@ impl CopyTxState {
         }
         let t_apply = std::time::Instant::now();
         let targets =
-            match engine.tx_commit_local(self.txid, &self.table, CURRENT_SCHEMA_VERSION, &parts) {
+            match engine.tx_commit_local(self.txid, &self.table, self.schema_version, &parts) {
                 Ok(t) => t,
                 Err(e) => {
                     if engine.writes_banned() {
@@ -9337,7 +9350,7 @@ impl CopyTxState {
         let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxCommit {
             txid: self.txid,
             table: self.table.clone(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: self.schema_version,
             partitions: self.commit_parts(handle)?,
         }])?;
         if timing {
@@ -9419,7 +9432,7 @@ impl CopyTxState {
                 vec![RecordKind::TxCommit {
                     txid: self.txid,
                     table: self.table.clone(),
-                    schema_version: CURRENT_SCHEMA_VERSION,
+                    schema_version: self.schema_version,
                     partitions: self.commit_parts(handle)?,
                 }],
             )?;
@@ -9664,7 +9677,7 @@ fn commit_txs_group_standalone(
     for (idx, (tx, _handle)) in txs.iter_mut().enumerate() {
         let table_name = tx.table.clone();
         let commit_result = match &mut tx.journal {
-            Some(journal) => journal.commit(&table_name, CURRENT_SCHEMA_VERSION, &all_parts[idx]),
+            Some(journal) => journal.commit(&table_name, tx.schema_version, &all_parts[idx]),
             None => Ok(()),
         };
         // Undecided on error: recovery discards every grouped
@@ -9684,7 +9697,7 @@ fn commit_txs_group_standalone(
         let targets = match engine.tx_commit_local(
             tx.txid,
             &tx.table.clone(),
-            CURRENT_SCHEMA_VERSION,
+            tx.schema_version,
             &all_parts[idx],
         ) {
             Ok(t) => t,
@@ -9822,7 +9835,7 @@ fn commit_txs_group_manual(
         entries.push(RecordKind::TxCommit {
             txid: tx.txid,
             table: tx.table.clone(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: tx.schema_version,
             partitions: tx.commit_parts(handle)?,
         });
     }
@@ -9879,7 +9892,7 @@ fn commit_txs_group_raft(
             entries.push(RecordKind::TxCommit {
                 txid: tx.txid,
                 table: tx.table.clone(),
-                schema_version: CURRENT_SCHEMA_VERSION,
+                schema_version: tx.schema_version,
                 partitions: tx.commit_parts(handle)?,
             });
         }

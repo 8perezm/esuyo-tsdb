@@ -288,6 +288,40 @@ async fn manual_replica_multi_table_block_converges_atomically() {
     assert_eq!(engine_count_table(&follower, "trades"), 1);
     assert_eq!(engine_count_table(&follower, "other"), 1);
 
+    // Review D1 in manual-WAL mode: same-session ALTER inside the
+    // block (publish-first), then staged rows against the new
+    // schema must commit and converge on the follower — the TxBegin
+    // now carries the post-ALTER schema version on both nodes.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-13 10:00:00', 'GGG', 7.5, 70)",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "ALTER TABLE trades ADD COLUMN extra LONG DEFAULT 0",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-14 10:00:00', 'HHH', 8.5, 80, 99)",
+    )
+    .await;
+    exec_ok(&writer, "COMMIT").await;
+    let alter_seq = lstate.applied_seq();
+    wait_seq(&fstate, alter_seq, "follower (alter-block commit)");
+    assert_eq!(
+        engine_count_table(&leader, "trades"),
+        3,
+        "leader alter-block"
+    );
+    assert_eq!(
+        engine_count_table(&follower, "trades"),
+        3,
+        "replica alter-block rows lost or diverged"
+    );
+
     pg.shutdown().await;
     leader_node.shutdown();
 }
@@ -584,6 +618,38 @@ async fn raft_cluster_converges_on_committed_block_only() {
             engine_count_table(&node.eng(), "other"),
             1,
             "node {} other after multi-table commit",
+            node.id
+        );
+    }
+
+    // Review D1 in Raft mode: same-session ALTER inside the block,
+    // then rows staged against the new schema commit in one entry
+    // and apply identically on every follower.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 13:00:00', 'GGG', 7.5, 70)",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "ALTER TABLE trades ADD COLUMN extra LONG DEFAULT 0",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 14:00:00', 'HHH', 8.5, 80, 99)",
+    )
+    .await;
+    exec_ok(&writer, "COMMIT").await;
+    wait_all_counts(&cluster, 6, "alter-block after commit").await;
+    let alter_seq = cluster.nodes[leader_idx].st().applied_seq();
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), alter_seq, "alter-block applied");
+        assert_eq!(
+            engine_count_table(&node.eng(), "trades"),
+            6,
+            "node {} trades after alter-block",
             node.id
         );
     }

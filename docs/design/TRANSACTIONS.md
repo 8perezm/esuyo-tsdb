@@ -136,6 +136,16 @@ two loudness rules rather than being refused:
 Each such effect is recorded for the block. A later `ROLLBACK` — or a
 `COMMIT` of a failed block (§1.3) — repeats a WARNING listing precisely
 which changes remain applied; a successful `COMMIT` needs no recap.
+`ALTER TABLE` deserves a specific note: it bumps the table's
+`schema_version`, and staged rows record the version they were built
+against. Because publish-first empties the buffer before the ALTER
+runs, rows staged *after* the same session's ALTER record the new
+version and commit normally (in every mode — the COPY frontend
+captures the handle's current version when the commit transaction is
+created). A *concurrent* ALTER by another session leaves a version
+mismatch instead: further staging and the COMMIT fail with `40001`
+and the block's staged rows are discarded, never landed against the
+wrong schema.
 The statements are never silently swallowed and `ROLLBACK` never lies:
 what remains is exactly what was warned about. Making UPDATE/DELETE/DDL
 themselves transactional would require staging tombstone/patch state
@@ -164,7 +174,12 @@ half of RAM): the INSERT that would exceed it fails with SQLSTATE
 `53200`, stages nothing, and puts the block in the failed state.
 COPY FROM has the same bound, checked per chunk flush against
 buffer + already-staged bytes, so a huge in-block COPY fails at
-CopyDone with `53200` and stages nothing from that COPY. The bound
+CopyDone with `53200` and stages nothing from that COPY. The COPY
+handler resolves the effective limit at COPY start (session `SET`
+wins over the server flag), because the COPY data path runs without
+the statement memory guard installed — the same resolved bound
+governs `INSERT`, `INSERT … SELECT`, executemany and pipelined
+statements staging into the block. The bound
 is on the retained estimate (fixed-width columns exact, text/numeric
 cells estimated with per-cell overhead). `0` disables it, as for
 query memory generally. Statement timeouts/cancels apply to

@@ -766,6 +766,14 @@ pub(crate) struct CopyInState {
     /// never lands or commits. Any COPY error discards the temp
     /// buffer whole, exactly like an autocommit COPY abort.
     stage_session: Option<u64>,
+    /// Byte bound for in-block staging, resolved by the COPY
+    /// handler at COPY start (session `SET esuyo_query_memory_limit`
+    /// wins over the server flag). The COPY protocol path runs with
+    /// no statement memory guard installed on this thread, so
+    /// `Engine::explicit_tx_limit` cannot see the per-session
+    /// override here — the handler resolves and passes it instead
+    /// (review D2). `None` outside a block.
+    stage_limit: Option<u64>,
     staged_partitions: std::collections::BTreeMap<Date, Vec<ColumnData>>,
     staged_rows: u64,
     staged_bytes: u64,
@@ -877,6 +885,7 @@ impl CopyInState {
         chunk_rows: usize,
         cancel_token: Arc<crate::CancelToken>,
         stage_session: Option<u64>,
+        stage_limit: Option<u64>,
     ) -> Result<Self, crate::Error> {
         // Synchronous mode/role gate (design §3.4): a follower or
         // read-only engine fails here, before CopyInResponse.
@@ -915,6 +924,7 @@ impl CopyInState {
             cancel_token: Some(cancel_token),
             chunk_rows: chunk_rows.max(1) as u64,
             stage_session,
+            stage_limit,
             staged_partitions: std::collections::BTreeMap::new(),
             staged_rows: 0,
             staged_bytes: 0,
@@ -959,7 +969,12 @@ impl CopyInState {
                 .iter()
                 .map(|(_, cols)| cols.first().map_or(0, ColumnData::len) as u64)
                 .sum();
-            let limit = engine.explicit_tx_limit();
+            // The handler-resolved session limit when staging;
+            // the engine query (guard thread-local / server flag)
+            // only as a fallback for direct constructors.
+            let limit = self
+                .stage_limit
+                .unwrap_or_else(|| engine.explicit_tx_limit());
             let projected = engine
                 .explicit_tx_buffer_bytes(sid)
                 .saturating_add(self.staged_bytes)
@@ -1088,7 +1103,7 @@ impl CopyInState {
                     .into_iter()
                     .collect();
             let table = self.spec.table.clone();
-            match engine.explicit_tx_stage(sid, &table, partitions) {
+            match engine.explicit_tx_stage_with_limit(sid, &table, partitions, self.stage_limit) {
                 Ok(_) => {
                     self.committed_rows = self.staged_rows;
                 }
@@ -2649,6 +2664,7 @@ mod tests {
             builder,
             chunk_rows,
             Arc::new(crate::CancelToken::new()),
+            None,
             None,
         )
         .expect("copy state")

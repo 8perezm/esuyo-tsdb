@@ -4034,6 +4034,18 @@ fn start_copy_in(
     } else {
         None
     };
+    // Resolve the staging byte bound HERE, on the session thread:
+    // the COPY data path runs with no statement memory guard
+    // installed, so the engine-side thread-local session override
+    // (`SET esuyo_query_memory_limit`) would be invisible to it and
+    // the server default would silently apply (review D2). The
+    // resolved value already folds session SET over the server
+    // flag, exactly as statement execution resolves it.
+    let stage_limit = if stage_session.is_some() {
+        Some(resolve_query_memory_limit(inner, session))
+    } else {
+        None
+    };
     let state = match CopyInState::new(
         inner.engine.clone(),
         spec,
@@ -4043,6 +4055,7 @@ fn start_copy_in(
         inner.config.copy_chunk_rows,
         cancel_token,
         stage_session,
+        stage_limit,
     ) {
         Ok(s) => s,
         Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
