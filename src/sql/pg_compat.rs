@@ -6156,6 +6156,15 @@ fn all_constraints(engine: &crate::Engine) -> Vec<super::catalog_meta::TableCons
             continue;
         }
         out.extend(handle.constraints());
+        // Keyed tables (PRIMARY KEY): the key is engine metadata, so the
+        // constraint views report it without a separate hook call.
+        if handle.is_keyed() && !out.iter().any(|c| c.table == handle.name() && c.kind == super::catalog_meta::ConstraintKind::PrimaryKey) {
+            out.push(TableConstraint::new(
+                handle.name().to_string(),
+                super::catalog_meta::ConstraintKind::PrimaryKey,
+                handle.primary_key().to_vec(),
+            ));
+        }
     }
     out.sort_by(|a, b| a.table.cmp(&b.table).then(a.name.cmp(&b.name)));
     out
