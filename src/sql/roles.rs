@@ -252,6 +252,14 @@ pub struct RoleCatalog {
     pub sequence_grants: BTreeMap<(String, String), (u8, bool)>,
     /// (sequence, grantee, grantor) -> (bits, grant_option)
     pub sequence_grant_grantors: BTreeMap<(String, String, String), (u8, bool)>,
+    /// (function ACL key, grantee) -> grant_option. The ACL key is
+    /// `func:<name>(<identity-type-list>)` (one entry per overload);
+    /// ownership stays keyed by `func:<name>` as before.
+    pub function_grants: BTreeMap<(String, String), bool>,
+    /// Function ACL keys whose EXECUTE privilege has been explicitly
+    /// managed (a GRANT/REVOKE ran): unmanaged functions keep the
+    /// PostgreSQL default PUBLIC EXECUTE.
+    pub function_acl_managed: BTreeSet<String>,
     pub next_oid: u64,
     /// Bumped on every mutation; per-session effective sets are cached
     /// against it (O(1) check per statement between mutations).
@@ -350,6 +358,12 @@ impl RoleCatalog {
                 seq_privs_to_string(*bits),
                 *go as u8
             ));
+        }
+        for key in &self.function_acl_managed {
+            out.push_str(&format!("FUNCMANAGED\t{key}\n"));
+        }
+        for ((key, grantee), go) in &self.function_grants {
+            out.push_str(&format!("FUNCGRANT\t{key}\t{grantee}\t{}\n", *go as u8));
         }
         out
     }
@@ -503,6 +517,19 @@ impl RoleCatalog {
                         (f[1].to_string(), f[2].to_string(), f[3].to_string()),
                         (parse_seq_privs(f[4]), f[5] == "1"),
                     );
+                }
+                "FUNCMANAGED" => {
+                    if f.len() != 2 {
+                        return None;
+                    }
+                    cat.function_acl_managed.insert(f[1].to_string());
+                }
+                "FUNCGRANT" => {
+                    if f.len() != 4 {
+                        return None;
+                    }
+                    cat.function_grants
+                        .insert((f[1].to_string(), f[2].to_string()), f[3] == "1");
                 }
                 _ => return None,
             }
@@ -1413,6 +1440,36 @@ pub fn format_verifier(parts: &ScramParts) -> String {
     )
 }
 
+/// RFC 4013 SASLprep for passwords, matching PostgreSQL's
+/// `pg_saslprep`: normalize for SCRAM/cleartext comparison and fall back
+/// to the original string when the input is prohibited/unassigned (as
+/// PostgreSQL does so clients that skip SASLprep still interoperate).
+#[cfg(feature = "server")]
+pub fn saslprep_password(password: &str) -> String {
+    match stringprep::saslprep(password) {
+        Ok(prep) => prep.into_owned(),
+        Err(_) => password.to_string(),
+    }
+}
+
+#[cfg(feature = "server")]
+fn saslprep_candidate_bytes(candidate: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(candidate) {
+        Ok(s) => saslprep_password(s).into_bytes(),
+        Err(_) => candidate.to_vec(),
+    }
+}
+
+/// Compare a presented cleartext password against a configured
+/// plaintext password with SASLprep applied to both sides (constant
+/// time).
+#[cfg(feature = "server")]
+pub fn cleartext_password_matches(expected_plain: &str, candidate: &[u8]) -> bool {
+    let expected = saslprep_password(expected_plain);
+    let got = saslprep_candidate_bytes(candidate);
+    ct_eq(expected.as_bytes(), &got)
+}
+
 /// Build (scram verifier string, md5 inner hex) from a plaintext
 /// password. Server-feature only (pbkdf2/sha2/hmac/md-5 crates); the
 /// plaintext exists only for this call and is never stored.
@@ -1424,8 +1481,9 @@ pub fn make_verifiers(password: &str, username: &str) -> Result<(String, String)
     let salt = crate::rng::fill_vec(16)
         .map_err(|e| Error::Repl(format!("cannot generate password salt: {e}")))?;
     let mut salted = vec![0u8; 32];
+    let scram_password = saslprep_password(password);
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
-        password.as_bytes(),
+        scram_password.as_bytes(),
         &salt,
         ROLE_SCRAM_ITERATIONS as u32,
         &mut salted,
@@ -1468,9 +1526,10 @@ pub fn verify_cleartext(verifier: &str, candidate: &[u8]) -> bool {
     if parts.iterations == 0 || parts.iterations > 10_000_000 {
         return false;
     }
+    let normalized = saslprep_candidate_bytes(candidate);
     let mut salted = vec![0u8; 32];
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
-        candidate,
+        &normalized,
         &parts.salt,
         parts.iterations as u32,
         &mut salted,
@@ -1579,6 +1638,63 @@ pub fn current_identity() -> Arc<IdentitySnapshot> {
 
 fn permission_denied(msg: impl Into<String>) -> Error {
     Error::PermissionDenied(msg.into())
+}
+
+/// Canonical overload-identity type name for the small type-name
+/// grammar accepted by `GRANT ... ON FUNCTION f(types)` (matches
+/// `udf::identity_type_name` spellings).
+fn role_type_identity(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let norm = lower.rsplit('.').next().unwrap_or(&lower);
+    let canon = match norm {
+        "bool" | "boolean" => "boolean",
+        "smallint" | "int2" | "smallserial" | "serial2" => "smallint",
+        "int" | "integer" | "int4" | "serial" | "serial4" => "integer",
+        "bigint" | "int8" | "int16" | "int32" | "int64" | "long" | "bigserial" | "serial8" => {
+            "bigint"
+        }
+        "real" | "float4" => "real",
+        "float" | "double" | "double precision" | "float8" | "float32" | "float64" => {
+            "double precision"
+        }
+        "text" | "varchar" | "character varying" | "char" | "character" | "name" | "bpchar"
+        | "symbol" | "string" => "text",
+        "timestamp" | "timestamp without time zone" | "datetime" => "timestamp",
+        "timestamptz" | "timestamp with time zone" => "timestamptz",
+        "date" => "date",
+        "time" | "time without time zone" => "time",
+        "interval" => "interval",
+        "json" => "json",
+        "jsonb" => "jsonb",
+        "uuid" | "guid" => "uuid",
+        "numeric" | "decimal" | "dec" => "numeric",
+        _ => return None,
+    };
+    Some(canon.to_string())
+}
+
+/// Create `path` and any missing parents with mode 0700 (on unix),
+/// leaving pre-existing directories untouched.
+fn create_dir_all_private(path: &std::path::Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_dir_all_private(parent)?;
+        }
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn must_be_owner(table: &str) -> Error {
@@ -1929,6 +2045,12 @@ impl crate::Engine {
         self.roles.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// Current role-catalog mutation counter (cheap long-lived-stream
+    /// revalidation gate: a change means GRANT/REVOKE/role DDL ran).
+    pub fn role_catalog_version(&self) -> u64 {
+        self.roles_snapshot_arc().version
+    }
+
     pub fn has_roles(&self) -> bool {
         !self.roles_snapshot().roles.is_empty()
     }
@@ -2004,18 +2126,30 @@ impl crate::Engine {
     pub(crate) fn persist_roles(&self, cat: &RoleCatalog) -> Result<()> {
         if let Some(path) = self.roles_dir_file() {
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+                create_dir_all_private(parent)?;
             }
             let mut tmp_os = path.as_os_str().to_owned();
             tmp_os.push(".tmp");
             let tmp = std::path::PathBuf::from(tmp_os);
             {
                 use std::io::Write as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&tmp)?;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true).write(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // N5: the catalog holds password verifier material
+                    // (SCRAM + MD5 inner hash); never create it
+                    // group/world readable regardless of umask.
+                    opts.mode(0o600);
+                }
+                let mut f = opts.open(&tmp)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Tighten a pre-existing tmp left by an older build.
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
                 f.write_all(cat.serialize().as_bytes())?;
                 f.sync_all()?;
             }
@@ -2162,6 +2296,24 @@ impl crate::Engine {
             return;
         }
         let mut changed = cat.owners.remove(key).is_some();
+        if let Some(func_name) = key.strip_prefix("func:") {
+            // Drop every per-overload EXECUTE ACL for this name.
+            let prefix = format!("func:{func_name}(");
+            let before = cat.function_grants.len();
+            cat.function_grants.retain(|(k, _), _| {
+                let keep = !k.starts_with(&prefix);
+                changed |= !keep;
+                keep
+            });
+            let before_managed = cat.function_acl_managed.len();
+            cat.function_acl_managed.retain(|k| {
+                let keep = !k.starts_with(&prefix);
+                changed |= !keep;
+                keep
+            });
+            changed |= cat.function_grants.len() != before
+                || cat.function_acl_managed.len() != before_managed;
+        }
         cat.table_grants.retain(|(t, _), _| {
             let keep = t != key;
             changed |= !keep;
@@ -2456,6 +2608,51 @@ impl crate::Engine {
             }
         }
         false
+    }
+
+    /// N7: function EXECUTE privilege check for a resolved overload.
+    /// Unmanaged functions keep the PostgreSQL default PUBLIC EXECUTE;
+    /// once GRANT/REVOKE ON FUNCTION has touched the overload, only
+    /// explicit grantees (plus owner/superuser) pass.
+    pub(crate) fn check_function_execute(
+        &self,
+        ident: &IdentitySnapshot,
+        name: &str,
+        signature_types: &str,
+    ) -> Result<()> {
+        if !self.enforcement_active(ident) || ident.superuser {
+            return Ok(());
+        }
+        let acl_key = format!("func:{name}({signature_types})");
+        let owner = ident
+            .catalog
+            .owners
+            .get(&format!("func:{name}"))
+            .cloned()
+            .unwrap_or_else(|| ident.bootstrap_user.clone());
+        if ident.effective.contains(&owner) {
+            return Ok(());
+        }
+        let allowed = if !ident.catalog.function_acl_managed.contains(&acl_key) {
+            true
+        } else {
+            ident.effective.iter().any(|g| {
+                ident
+                    .catalog
+                    .function_grants
+                    .contains_key(&(acl_key.clone(), g.clone()))
+            }) || ident
+                .catalog
+                .function_grants
+                .contains_key(&(acl_key.clone(), PUBLIC_GRANTEE.to_string()))
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(permission_denied(format!(
+                "permission denied for function {name}"
+            )))
+        }
     }
 
     pub(crate) fn require_table_priv(
@@ -2923,6 +3120,17 @@ impl crate::Engine {
         }
         if let Err(e) = self.require_owner(ident, &table, &table) {
             return Some(Err(e));
+        }
+        // N1: PostgreSQL requires the current role to be a member of
+        // the new owner (unless superuser), mirroring SET ROLE.
+        if !ident.superuser
+            && !ident
+                .catalog
+                .is_member_of_any_inherit(&ident.current_user, &new_owner)
+        {
+            return Some(Err(permission_denied(format!(
+                "must be able to SET ROLE \"{new_owner}\""
+            ))));
         }
         let res: Result<RoleCatalog> = {
             let mut cat = self.roles_snapshot();
@@ -3812,6 +4020,25 @@ impl crate::Engine {
         Ok((bits, columns))
     }
 
+    /// Parse an optional trailing `GRANTED BY <role>`. N2: PostgreSQL
+    /// refuses any grantor other than the current user (0A000).
+    fn parse_granted_by(cur: &mut Cursor, ident: &IdentitySnapshot) -> Result<()> {
+        if cur.eat_word("granted") {
+            if !cur.eat_word("by") {
+                return Err(parse_error("expected BY after GRANTED"));
+            }
+            let grantor = cur
+                .ident()
+                .ok_or_else(|| parse_error("expected role name after GRANTED BY"))?;
+            if grantor != ident.current_user {
+                return Err(Error::Unsupported(
+                    "grantor must be current user".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn parse_grantees(&self, cur: &mut Cursor) -> Result<Vec<String>> {
         let mut out = Vec::new();
         loop {
@@ -3905,10 +4132,31 @@ impl crate::Engine {
         if revoke && first_word == "admin" {
             return self.stmt_grant_membership(cur, ident, cancel, revoke, true);
         }
-        let is_priv_start =
-            priv_bit(&first_word).is_some() || first_word == "all" || first_word == "usage";
+        let is_priv_start = priv_bit(&first_word).is_some()
+            || matches!(first_word.as_str(), "all" | "usage" | "execute");
         if !is_priv_start {
             return self.stmt_grant_membership(cur, ident, cancel, revoke, false);
+        }
+        // ON FUNCTION form (EXECUTE privilege).
+        let is_function = {
+            let mut found = false;
+            let mut i = cur.pos;
+            while i < cur.toks.len() {
+                if matches!(cur.toks.get(i), Some(Tok::Word(w)) if w == "on")
+                    && matches!(cur.toks.get(i + 1), Some(Tok::Word(w)) if w == "function" || w == "procedure")
+                {
+                    found = true;
+                    break;
+                }
+                if matches!(cur.toks.get(i), Some(Tok::Word(w)) if w == "to" || w == "from") {
+                    break;
+                }
+                i += 1;
+            }
+            found
+        };
+        if is_function {
+            return self.stmt_grant_function(cur, ident, cancel, revoke, grant_option_for);
         }
         // ON SEQUENCE form (SELECT/UPDATE overlap table privileges,
         // so look ahead for the ON SEQUENCE keywords).
@@ -3992,11 +4240,7 @@ impl crate::Engine {
                 cur.eat_word("restrict");
             }
         }
-        cur.eat_word("granted");
-        if cur.peek_word() == Some("by") {
-            cur.pos += 1;
-            let _ = cur.ident();
-        }
+        Self::parse_granted_by(cur, ident)?;
         if !cur.at_end() {
             return Err(parse_error("unexpected trailing tokens in GRANT/REVOKE"));
         }
@@ -4163,11 +4407,7 @@ impl crate::Engine {
                 cur.eat_word("restrict");
             }
         }
-        cur.eat_word("granted");
-        if cur.peek_word() == Some("by") {
-            cur.pos += 1;
-            let _ = cur.ident();
-        }
+        Self::parse_granted_by(cur, ident)?;
         if !cur.at_end() {
             return Err(parse_error(
                 "unexpected trailing tokens in GRANT/REVOKE role form",
@@ -4358,11 +4598,7 @@ impl crate::Engine {
                 cur.eat_word("restrict");
             }
         }
-        cur.eat_word("granted");
-        if cur.peek_word() == Some("by") {
-            cur.pos += 1;
-            let _ = cur.ident();
-        }
+        Self::parse_granted_by(cur, ident)?;
         if !cur.at_end() {
             return Err(parse_error("unexpected trailing tokens in GRANT/REVOKE"));
         }
@@ -4424,6 +4660,206 @@ impl crate::Engine {
             }
             if revoke {
                 cat.sequence_grants.retain(|_, (b, go)| *b != 0 || *go);
+            }
+            Ok(())
+        })?;
+        let tag = if revoke { "REVOKE" } else { "GRANT" };
+        crate::sql::exec::commit_role_catalog(self, cat, tag, cancel)
+    }
+
+    /// `GRANT/REVOKE [EXECUTE|ALL [PRIVILEGES]] ON FUNCTION f[(types)][, ...]`
+    /// (N7). Function ACLs are per overload; an unmanaged function
+    /// keeps PostgreSQL's default PUBLIC EXECUTE.
+    fn stmt_grant_function(
+        &self,
+        cur: &mut Cursor,
+        ident: &IdentitySnapshot,
+        cancel: Option<&crate::sql::cancel::CancelToken>,
+        revoke: bool,
+        grant_option_for: bool,
+    ) -> Result<QueryResult> {
+        loop {
+            let w = cur
+                .peek_word()
+                .map(str::to_string)
+                .ok_or_else(|| parse_error("expected function privilege name"))?;
+            if w == "all" {
+                cur.pos += 1;
+                cur.eat_word("privileges");
+            } else if w == "execute" {
+                cur.pos += 1;
+            } else {
+                return Err(parse_error(format!("unknown function privilege {w:?}")));
+            }
+            if !cur.eat_sym(',') {
+                break;
+            }
+        }
+        if !cur.eat_word("on") {
+            return Err(parse_error("expected ON in GRANT/REVOKE"));
+        }
+        if !(cur.eat_word("function") || cur.eat_word("procedure")) {
+            return Err(parse_error("expected FUNCTION after ON"));
+        }
+        let mut funcs: Vec<crate::sql::udf::UserFunction> = Vec::new();
+        loop {
+            let name = cur
+                .object_name()
+                .ok_or_else(|| parse_error("expected function name in GRANT/REVOKE ON"))?;
+            let mut sig_types: Option<String> = None;
+            if cur.eat_sym('(') {
+                let mut tys: Vec<String> = Vec::new();
+                if !cur.eat_sym(')') {
+                    loop {
+                        let mut parts: Vec<String> = Vec::new();
+                        loop {
+                            match cur.peek() {
+                                Some(Tok::Word(w)) => {
+                                    parts.push(w.clone());
+                                    cur.pos += 1;
+                                }
+                                Some(Tok::Ident(s)) => {
+                                    parts.push(s.clone());
+                                    cur.pos += 1;
+                                }
+                                Some(Tok::Sym(',')) | Some(Tok::Sym(')')) => break,
+                                _ => return Err(parse_error("expected argument type list")),
+                            }
+                        }
+                        if parts.is_empty() {
+                            return Err(parse_error("expected argument type"));
+                        }
+                        let raw = parts.join(" ");
+                        let canon = role_type_identity(&raw)
+                            .ok_or_else(|| parse_error(format!("unknown argument type {raw:?}")))?;
+                        tys.push(canon);
+                        if !cur.eat_sym(',') {
+                            break;
+                        }
+                    }
+                    if !cur.eat_sym(')') {
+                        return Err(parse_error("expected ) after function argument types"));
+                    }
+                }
+                sig_types = Some(tys.join(","));
+            }
+            let overloads = self.user_functions_named(&name);
+            let found = match &sig_types {
+                Some(st) => overloads.into_iter().find(|f| f.signature_types() == *st),
+                None => {
+                    if overloads.len() == 1 {
+                        overloads.into_iter().next()
+                    } else if overloads.is_empty() {
+                        None
+                    } else {
+                        return Err(Error::TypeError(format!(
+                            "function name {name} is not unique (specify argument types)"
+                        )));
+                    }
+                }
+            };
+            let f = found.ok_or_else(|| {
+                Error::UndefinedFunction(format!(
+                    "function {name}{} does not exist",
+                    sig_types
+                        .as_deref()
+                        .map(|s| format!("({s})"))
+                        .unwrap_or_default()
+                ))
+            })?;
+            funcs.push(f);
+            if !cur.eat_sym(',') {
+                break;
+            }
+        }
+        if revoke {
+            if !cur.eat_word("from") {
+                return Err(parse_error("expected FROM in REVOKE"));
+            }
+        } else if !cur.eat_word("to") {
+            return Err(parse_error("expected TO in GRANT"));
+        }
+        let grantees = self.parse_grantees(cur)?;
+        let mut with_grant_option = false;
+        let mut cascade = false;
+        if !revoke {
+            if cur.eat_word("with") {
+                if !cur.eat_word("grant") || !cur.eat_word("option") {
+                    return Err(parse_error("expected GRANT OPTION after WITH"));
+                }
+                with_grant_option = true;
+            }
+        } else {
+            cascade = cur.eat_word("cascade");
+            if !cascade {
+                cur.eat_word("restrict");
+            }
+        }
+        Self::parse_granted_by(cur, ident)?;
+        if !cur.at_end() {
+            return Err(parse_error(
+                "unexpected trailing tokens in GRANT/REVOKE ON FUNCTION",
+            ));
+        }
+        for g in &grantees {
+            if g != PUBLIC_GRANTEE && self.role_def(g).is_none() {
+                return Err(Error::UndefinedRole(g.clone()));
+            }
+        }
+        if self.enforcement_active(ident) && !ident.superuser {
+            for f in &funcs {
+                let acl_key = format!("func:{}({})", f.name, f.signature_types());
+                let owner_key = format!("func:{}", f.name);
+                let owner = ident
+                    .catalog
+                    .owners
+                    .get(&owner_key)
+                    .cloned()
+                    .unwrap_or_else(|| ident.bootstrap_user.clone());
+                let is_owner = ident.effective.contains(&owner);
+                let has_go = ident.catalog.function_acl_managed.contains(&acl_key)
+                    && ident.effective.iter().any(|g| {
+                        ident
+                            .catalog
+                            .function_grants
+                            .get(&(acl_key.clone(), g.clone()))
+                            .copied()
+                            .unwrap_or(false)
+                    });
+                if !is_owner && !has_go {
+                    return Err(permission_denied(format!(
+                        "permission denied for function {}",
+                        f.name
+                    )));
+                }
+            }
+        }
+        let _ = (cascade, grant_option_for);
+        let cat = self.mutate_catalog(|cat, _eng| {
+            for f in &funcs {
+                let acl_key = format!("func:{}({})", f.name, f.signature_types());
+                cat.function_acl_managed.insert(acl_key.clone());
+                for g in &grantees {
+                    if revoke {
+                        if grant_option_for {
+                            if let Some(go) =
+                                cat.function_grants.get_mut(&(acl_key.clone(), g.clone()))
+                            {
+                                *go = false;
+                            }
+                        } else {
+                            cat.function_grants.remove(&(acl_key.clone(), g.clone()));
+                        }
+                    } else {
+                        let e = cat
+                            .function_grants
+                            .entry((acl_key.clone(), g.clone()))
+                            .or_insert(false);
+                        if with_grant_option {
+                            *e = true;
+                        }
+                    }
+                }
             }
             Ok(())
         })?;
@@ -5029,13 +5465,25 @@ const SYSTEM_TABLES: &[&str] = &[
 ];
 
 impl crate::Engine {
-    /// Virtual catalog tables (incl. pg_authid) are sequence-free and
-    /// readable by any login role; row-level masking in the catalog
-    /// builders hides secrets from non-superusers.
+    /// Virtual catalog tables are sequence-free and readable by any
+    /// login role; row-level masking in the catalog builders hides
+    /// secrets from non-superusers. N3: match only the exact virtual
+    /// catalog names (never a `pg_` prefix), and do not exempt a real
+    /// user table or view that shadows such a name.
     fn is_system_table(&self, name: &str) -> bool {
-        name.starts_with("pg_")
-            || SYSTEM_TABLES.contains(&name)
-            || crate::sql::pg_compat::is_virtual_name(name)
+        let lower = name.to_ascii_lowercase();
+        if self.view_exists(&lower) {
+            return false;
+        }
+        if let Ok(handle) = self.lookup_table(&lower) {
+            // Virtual catalog handles carry table_id 0; user tables get
+            // a stable non-zero id and therefore shadow the catalog.
+            if handle.table_id() != 0 {
+                return false;
+            }
+        }
+        SYSTEM_TABLES.contains(&lower.as_str())
+            || crate::sql::pg_compat::is_virtual_name(lower.as_str())
     }
 
     fn check_query_select(&self, ident: &IdentitySnapshot, query: &QueryPlan) -> Result<()> {
@@ -5044,14 +5492,15 @@ impl crate::Engine {
         collect_query_tables(query, &mut tables, &mut quals);
         let cols_by_table = referenced_columns_by_table(query);
         for t in &tables {
-            // S5: pg_authid (password verifiers) is superuser-only;
-            // other pg_* catalogs stay world-readable (masked where
-            // needed, e.g. pg_roles returns NULL verifiers).
-            if t.eq_ignore_ascii_case("pg_authid") {
-                self.require_superuser(ident, "select from pg_authid")?;
-                continue;
-            }
             if self.is_system_table(t) {
+                // S5/N6: password-verifier catalogs are superuser-only;
+                // other system views stay world-readable (masked where
+                // needed, e.g. pg_roles returns masked verifiers).
+                if t.eq_ignore_ascii_case("pg_authid") {
+                    self.require_superuser(ident, "select from pg_authid")?;
+                } else if t.eq_ignore_ascii_case("pg_shadow") {
+                    self.require_superuser(ident, "select from pg_shadow")?;
+                }
                 continue;
             }
             // TVFs/functions-as-sources are not real tables; the
@@ -5071,16 +5520,115 @@ impl crate::Engine {
                 }
             }
         }
+        // N4: SELECT ... FOR UPDATE/SHARE takes row locks and needs
+        // UPDATE on the locked table(s).
+        self.check_query_locks(ident, query)
+    }
+
+    fn check_source_locks(&self, ident: &IdentitySnapshot, source: &SourcePlan) -> Result<()> {
+        match source {
+            SourcePlan::Derived { query, .. } => self.check_query_locks(ident, query),
+            SourcePlan::CteRef { query, .. } => self.check_query_locks(ident, query),
+            SourcePlan::Join { left, right, .. } => {
+                self.check_source_locks(ident, left)?;
+                self.check_source_locks(ident, right)
+            }
+            SourcePlan::Table { .. } => Ok(()),
+        }
+    }
+
+    fn check_expr_locks(
+        &self,
+        ident: &IdentitySnapshot,
+        expr: &crate::sql::expr::Expr,
+    ) -> Result<()> {
+        let mut subs = Vec::new();
+        collect_subqueries(expr, &mut subs);
+        for q in &subs {
+            self.check_query_locks(ident, q)?;
+        }
         Ok(())
+    }
+
+    fn check_query_locks(&self, ident: &IdentitySnapshot, query: &QueryPlan) -> Result<()> {
+        match query {
+            QueryPlan::Select(sel) => {
+                if !sel.locks.is_empty() {
+                    let mut tables: Vec<String> = Vec::new();
+                    let mut quals: HashMap<String, String> = HashMap::new();
+                    if let Some(t) = &sel.table {
+                        if !tables.contains(t) {
+                            tables.push(t.clone());
+                        }
+                        quals.insert(t.clone(), t.clone());
+                    }
+                    if let Some(src) = &sel.source {
+                        collect_source_tables(src, &mut tables, &mut quals);
+                    }
+                    let mut targets: Vec<String> = Vec::new();
+                    for lock in &sel.locks {
+                        if let Some(of) = &lock.of {
+                            let table = quals
+                                .get(of)
+                                .cloned()
+                                .or_else(|| {
+                                    tables.iter().find(|t| t.eq_ignore_ascii_case(of)).cloned()
+                                })
+                                .unwrap_or_else(|| of.clone());
+                            if !targets.contains(&table) {
+                                targets.push(table);
+                            }
+                        }
+                    }
+                    if targets.is_empty() {
+                        targets = tables;
+                    }
+                    for t in targets {
+                        if self.is_system_table(&t) {
+                            continue;
+                        }
+                        if !self.table_exists(&t) && !self.view_exists(&t) {
+                            continue;
+                        }
+                        self.require_table_priv(ident, &t, PRIV_UPDATE, None)?;
+                    }
+                }
+                if let Some(src) = &sel.source {
+                    self.check_source_locks(ident, src)?;
+                }
+                for p in &sel.projection {
+                    self.check_expr_locks(ident, &p.expr)?;
+                }
+                if let Some(e) = &sel.where_expr {
+                    self.check_expr_locks(ident, e)?;
+                }
+                if let Some(e) = &sel.having {
+                    self.check_expr_locks(ident, e)?;
+                }
+                for o in &sel.order_by {
+                    self.check_expr_locks(ident, &o.expr)?;
+                }
+                Ok(())
+            }
+            QueryPlan::Union(u) => {
+                self.check_query_locks(ident, &u.left)?;
+                self.check_query_locks(ident, &u.right)
+            }
+            QueryPlan::SetOp(s) => {
+                self.check_query_locks(ident, &s.left)?;
+                self.check_query_locks(ident, &s.right)
+            }
+        }
     }
 
     fn check_sql_tables_select(&self, ident: &IdentitySnapshot, sql: &str) -> Result<()> {
         for t in extract_from_tables(sql) {
-            if t.eq_ignore_ascii_case("pg_authid") {
-                self.require_superuser(ident, "select from pg_authid")?;
-                continue;
-            }
             if self.is_system_table(&t) {
+                if t.eq_ignore_ascii_case("pg_authid") {
+                    self.require_superuser(ident, "select from pg_authid")?;
+                } else if t.eq_ignore_ascii_case("pg_shadow") {
+                    self.require_superuser(ident, "select from pg_shadow")?;
+                }
                 continue;
             }
             if !self.table_exists(&t) && !self.view_exists(&t) {
@@ -5258,7 +5806,15 @@ impl crate::Engine {
                 Ok(())
             }
             LogicalPlan::Insert(insert) => {
-                self.require_table_priv(&ident, &insert.table, PRIV_INSERT, None)?;
+                // N8: honour column-level INSERT grants for an explicit
+                // target column list; a bare INSERT touches all columns
+                // and still needs a table-level grant.
+                self.require_table_priv(
+                    &ident,
+                    &insert.table,
+                    PRIV_INSERT,
+                    insert.target_columns.as_deref(),
+                )?;
                 if let crate::sql::plan::InsertSource::Query(q) = &insert.source {
                     self.check_query_select(&ident, q)?;
                 }

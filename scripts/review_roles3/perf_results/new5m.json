@@ -1,0 +1,30 @@
+{
+ "tag": "new5m",
+ "binary": "/home/miguel/bench/wt-review-roles3-srv/target/release/esuyo-server",
+ "port": 19951,
+ "rows": 5000000,
+ "inserts": 100000,
+ "copy_load_ms": 3904.708218993619,
+ "loaded_rows": 5000000,
+ "agg_superuser_ms": {
+  "best": 7.3746180278249085,
+  "median": 7.382087002042681,
+  "all": [
+   7.3746180278249085,
+   7.382087002042681,
+   8.306745032314211
+  ]
+ },
+ "role_setup": "ok",
+ "agg_role_ms": {
+  "best": 8.395202981773764,
+  "median": 8.872742007952183,
+  "all": [
+   8.395202981773764,
+   8.872742007952183,
+   9.702486044261605
+  ]
+ },
+ "inserts_ms": 197858.22047805414,
+ "inserts_per_sec": 505.41240974666357
+}

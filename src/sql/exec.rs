@@ -13829,9 +13829,14 @@ pub(crate) fn try_fast_insert(
     {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
-            if let Err(e) =
-                engine.require_table_priv(&ident, &parsed.table, super::roles::PRIV_INSERT, None)
-            {
+            // N8: explicit target column lists use column-level INSERT
+            // grants; a bare INSERT still needs the table-level grant.
+            if let Err(e) = engine.require_table_priv(
+                &ident,
+                &parsed.table,
+                super::roles::PRIV_INSERT,
+                parsed.target_columns.as_deref(),
+            ) {
                 return Some(Err(e));
             }
         }
@@ -13885,9 +13890,14 @@ pub(crate) fn try_execute_insert_many(
     {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
-            if let Err(e) =
-                engine.require_table_priv(&ident, &parsed.table, super::roles::PRIV_INSERT, None)
-            {
+            // N8: explicit target column lists use column-level INSERT
+            // grants; a bare INSERT still needs the table-level grant.
+            if let Err(e) = engine.require_table_priv(
+                &ident,
+                &parsed.table,
+                super::roles::PRIV_INSERT,
+                parsed.target_columns.as_deref(),
+            ) {
                 return Some(Err(InsertManyFailure {
                     error: e,
                     committed_executes: 0,

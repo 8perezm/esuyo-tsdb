@@ -7765,6 +7765,11 @@ fn plan_udf_table_factor(
             )));
         }
     };
+    {
+        // N7: EXECUTE privilege on the resolved overload.
+        let ident = engine.session_identity_for(None);
+        engine.check_function_execute(&ident, &cand.name, &cand.signature_types())?;
+    }
     let declared = cand.output_columns();
     let mut query = super::udf::parse_query_body(&cand.body_sql)?;
     let names: Vec<Option<String>> = cand.params.iter().map(|p| p.name.clone()).collect();
@@ -13043,6 +13048,13 @@ impl<'a> ExprPlanner<'a> {
                 )));
             }
         };
+        // N7: EXECUTE privilege on the resolved overload (default
+        // PUBLIC EXECUTE until the function ACL is managed).
+        {
+            let ident = self.engine.session_identity_for(None);
+            self.engine
+                .check_function_execute(&ident, &cand.name, &cand.signature_types())?;
+        }
         // Coerce arguments to the declared parameter types
         // (text literals are parsed at plan time, as elsewhere).
         for (expr, p) in planned_args.iter_mut().zip(cand.params.iter()) {

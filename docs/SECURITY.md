@@ -39,7 +39,36 @@ with this pass:
   permits offline dictionary attacks, and the stored MD5 inner hash
   is directly usable for MD5 login (pass-the-hash, as in PostgreSQL).
   Superuser sessions can read verifiers via `pg_authid` /
-  `esuyo_role_verifier`; non-superusers see `NULL`s and are refused.
+  `esuyo_role_verifier`; non-superusers see `NULL`s and are refused
+  (`pg_shadow` is superuser-only with `42501`; `pg_roles.rolpassword`
+  shows `********` to non-superusers). Newly written `.roles`,
+  `.roles.tmp`, `.repl_state` and Raft state files are created mode
+  `0600`, and directories created by the roles/replication writers are
+  `0700`; operators upgrading an existing data directory should
+  restrict any pre-existing `.roles`/data directory themselves
+  (`chmod 600 .roles`, `chmod 700 <data-dir>`). Backups/snapshots copy
+  those files and must be protected like the data directory.
+- **Role/grant hardening (round 2).** `ALTER TABLE ... OWNER TO` also
+  requires membership in the new owner (`42501 must be able to SET
+  ROLE`); `GRANTED BY` accepts only the current user (`0A000`);
+  `SELECT ... FOR UPDATE/SHARE` requires UPDATE; a user table is never
+  treated as a system catalog just because its name starts with `pg_`
+  (only the exact virtual catalog names are exempt, and a real table or
+  view with such a name shadows/gets normal privilege checks);
+  column-level INSERT grants are honoured for explicit target column
+  lists; and `GRANT/REVOKE EXECUTE ON FUNCTION` is supported (functions
+  default to PUBLIC EXECUTE until their ACL is first managed).
+- **Live subscriptions and password normalisation (round 3).**
+  Long-lived `COPY ... WITH (SUBSCRIBE)` streams revalidate their
+  session's `SELECT`/`COPY` privilege whenever the role catalog changes
+  and before every flushed batch; a `REVOKE` terminates the feed with
+  `42501` instead of delivering further rows. Passwords use RFC 4013
+  SASLprep (NFC normalisation) for SCRAM verifiers, cleartext wire /
+  gateway / bootstrap verification and gateway SCRAM, matching
+  PostgreSQL; MD5 wire compatibility still hashes the raw password
+  bytes as PostgreSQL does. Authentication failures keep SQLSTATE
+  `28P01` with PostgreSQL's lowercase message naming the startup-packet
+  user (no empty username).
 - **No existence leak.** Unknown role, `NOLOGIN` role, expired
   `VALID UNTIL` and wrong password all fail with the same `28P01`
   message, against dummy verifier material where no real verifier

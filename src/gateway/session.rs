@@ -804,7 +804,10 @@ pub async fn handle_connection(
                     }
                     _ => {
                         auth_user.is_none()
-                            && crate::rng::constant_time_eq(got.as_bytes(), password.as_bytes())
+                            && crate::sql::roles::cleartext_password_matches(
+                                &password,
+                                got.as_bytes(),
+                            )
                     }
                 }
             };

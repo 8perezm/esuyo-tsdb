@@ -22,6 +22,8 @@ fn sqlstate(e: &Error) -> &'static str {
         Error::DependentColumn(_) => "2BP01",
         Error::InvalidGrantOperation(_) => "0LP01",
         Error::InvalidParameterValue(_) => "22023",
+        Error::Unsupported(_) => "0A000",
+        Error::UndefinedFunction(_) => "42883",
         _ => "other",
     }
 }
@@ -294,9 +296,9 @@ fn catalog_views_have_real_rows() {
     let names: Vec<&str> = rows.iter().filter_map(|r| r[0].as_deref()).collect();
     assert!(names.contains(&"alice"), "pg_roles: {rows:?}");
     assert!(names.contains(&"esuyo"), "pg_roles bootstrap row: {rows:?}");
-    // S5: pg_authid (verifier material) is superuser-only — a plain
+    // S5: pg_authid (verifier material) is superuser-only - a plain
     // role gets 42501, PostgreSQL-style. pg_roles stays readable with
-    // the verifier masked to NULL.
+    // the verifier masked to "********" (PostgreSQL parity, N6).
     let err = e
         .execute_as_user(
             "SELECT count(*) FROM pg_authid WHERE rolpassword IS NOT NULL",
@@ -313,7 +315,11 @@ fn catalog_views_have_real_rows() {
         )
         .unwrap();
     let rows = rows_text(&r);
-    assert_eq!(rows[0][0], None, "pg_roles masked: {rows:?}");
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("********"),
+        "pg_roles masked: {rows:?}"
+    );
     // superusers can read pg_authid
     let r = e
         .execute("SELECT count(*) FROM pg_authid WHERE rolpassword IS NOT NULL")
@@ -1260,4 +1266,587 @@ async fn wire_connection_limit_53300() {
     assert_eq!(err.code().map(|c| c.code()), Some("53300"), "{err}");
     drop(first);
     drop(server);
+}
+
+// ---------------------------------------------------------------------
+// Round-2 security review regressions (N1-N8)
+// ---------------------------------------------------------------------
+
+/// N1/N2: ALTER TABLE OWNER TO requires membership in the new owner;
+/// GRANTED BY only accepts the current user (0A000) on table,
+/// sequence and membership grants.
+#[test]
+fn round2_owner_membership_and_granted_by() {
+    let e = seeded();
+    for r in ["alice", "other", "mem"] {
+        e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'pw'"))
+            .unwrap();
+    }
+    let sid_a = 9211;
+    let sid_m = 9212;
+    e.execute_as_user("CREATE TABLE at (a LONG)", sid_a, "alice")
+        .unwrap();
+    // N1: no membership in `other` -> refused with PostgreSQL wording.
+    let err = e
+        .execute_as_user("ALTER TABLE at OWNER TO other", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    assert_eq!(e.object_owner("at"), "alice");
+    // Membership makes the transfer legal.
+    e.execute("GRANT other TO alice").unwrap();
+    e.execute_as_user("ALTER TABLE at OWNER TO other", sid_a, "alice")
+        .unwrap();
+    assert_eq!(e.object_owner("at"), "other");
+
+    // N2: forged GRANTED BY on a table grant is 0A000 and grants nothing.
+    e.execute("GRANT SELECT ON t TO alice WITH GRANT OPTION")
+        .unwrap();
+    let err = e
+        .execute_as_user("GRANT SELECT ON t TO mem GRANTED BY other", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "0A000", "{err}");
+    let err = e
+        .execute_as_user("SELECT a FROM t", sid_m, "mem")
+        .unwrap_err();
+    assert_eq!(
+        sqlstate(&err),
+        "42501",
+        "forged grant must not apply: {err}"
+    );
+    // Truthful GRANTED BY works.
+    e.execute_as_user("GRANT SELECT ON t TO mem GRANTED BY alice", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("SELECT a FROM t", sid_m, "mem").unwrap();
+    // Bootstrap's current user is esuyo, not alice.
+    let err = e
+        .execute("GRANT SELECT ON t TO mem GRANTED BY alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "0A000", "{err}");
+
+    // Forged GRANTED BY on the membership form.
+    let err = e
+        .execute_as_user("GRANT other TO mem GRANTED BY esuyo", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "0A000", "{err}");
+    let err = e
+        .execute_as_user("SET ROLE other", sid_m, "mem")
+        .unwrap_err();
+    assert_eq!(
+        sqlstate(&err),
+        "42501",
+        "forged membership must not apply: {err}"
+    );
+    // Truthful membership GRANTED BY (executed by the named grantor).
+    e.execute("GRANT other TO mem GRANTED BY esuyo").unwrap();
+    e.execute_as_user("SET ROLE other", sid_m, "mem").unwrap();
+
+    // Forged GRANTED BY on the sequence form.
+    e.execute("CREATE SEQUENCE sq").unwrap();
+    let err = e
+        .execute("GRANT USAGE ON SEQUENCE sq TO mem GRANTED BY alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "0A000", "{err}");
+    e.execute("GRANT USAGE ON SEQUENCE sq TO mem GRANTED BY esuyo")
+        .unwrap();
+}
+
+/// N3/N6: only exact virtual catalog names are system tables (a real
+/// `pg_`-prefixed user table gets normal privilege checks), and
+/// pg_shadow is superuser-only.
+#[test]
+fn round2_system_table_prefix_and_pg_shadow() {
+    let e = seeded();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    let sid_a = 9221;
+    e.execute("CREATE TABLE pg_userdata_x (a LONG)").unwrap();
+    e.execute("INSERT INTO pg_userdata_x VALUES (1)").unwrap();
+    let err = e
+        .execute_as_user("SELECT a FROM pg_userdata_x", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Granting SELECT makes the ordinary table readable again.
+    e.execute("GRANT SELECT ON pg_userdata_x TO alice").unwrap();
+    let r = e
+        .execute_as_user("SELECT a FROM pg_userdata_x", sid_a, "alice")
+        .unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("1"));
+    // Exact virtual catalogs remain world-readable (masked).
+    e.execute_as_user("SELECT rolname FROM pg_roles", sid_a, "alice")
+        .unwrap();
+    // pg_shadow is superuser-only, both bare and schema-qualified.
+    for sql in [
+        "SELECT usename, passwd FROM pg_shadow",
+        "SELECT usename FROM pg_catalog.pg_shadow",
+    ] {
+        let err = e.execute_as_user(sql, sid_a, "alice").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // Superusers keep access to the (currently empty stub) view.
+    e.execute("SELECT usename FROM pg_shadow").unwrap();
+}
+
+/// N4: SELECT ... FOR UPDATE/SHARE requires UPDATE on the locked
+/// table(s); FOR UPDATE OF targets only the named relation.
+#[test]
+fn round2_for_update_requires_update() {
+    let e = seeded();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    let sid_a = 9231;
+    e.execute("GRANT SELECT ON t TO alice").unwrap();
+    for sql in ["SELECT a FROM t FOR UPDATE", "SELECT a FROM t FOR SHARE"] {
+        let err = e.execute_as_user(sql, sid_a, "alice").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    e.execute("GRANT UPDATE ON t TO alice").unwrap();
+    e.execute_as_user("SELECT a FROM t FOR UPDATE", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("SELECT a FROM t FOR SHARE", sid_a, "alice")
+        .unwrap();
+
+    // Join with OF: t has UPDATE, u only SELECT.
+    e.execute("CREATE TABLE u (a LONG)").unwrap();
+    e.execute("GRANT SELECT ON u TO alice").unwrap();
+    e.execute_as_user(
+        "SELECT t.a FROM t JOIN u ON t.a = u.a FOR UPDATE OF t",
+        sid_a,
+        "alice",
+    )
+    .unwrap();
+    let err = e
+        .execute_as_user(
+            "SELECT t.a FROM t JOIN u ON t.a = u.a FOR UPDATE OF u",
+            sid_a,
+            "alice",
+        )
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "FOR UPDATE OF u: {err}");
+}
+
+/// N8: column-level INSERT grants are honoured for an explicit target
+/// column list (planner and fast-insert paths); a bare INSERT still
+/// needs a table-level grant.
+#[test]
+fn round2_insert_column_grants() {
+    let e = seeded();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    let sid_a = 9241;
+    e.execute("GRANT INSERT (a) ON t TO alice").unwrap();
+    e.execute_as_user("INSERT INTO t (a) VALUES (5)", sid_a, "alice")
+        .unwrap();
+    let err = e
+        .execute_as_user("INSERT INTO t (a, b) VALUES (6, 'q')", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    let err = e
+        .execute_as_user("INSERT INTO t VALUES (7, 'r', 7.5)", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Granting the second column covers the two-column list.
+    e.execute("GRANT INSERT (b) ON t TO alice").unwrap();
+    e.execute_as_user("INSERT INTO t (a, b) VALUES (8, 's')", sid_a, "alice")
+        .unwrap();
+    // Table-level INSERT allows a bare INSERT again.
+    e.execute("GRANT INSERT ON t TO alice").unwrap();
+    e.execute_as_user("INSERT INTO t VALUES (9, 'w', 9.5)", sid_a, "alice")
+        .unwrap();
+}
+
+/// N7: GRANT/REVOKE EXECUTE ON FUNCTION is parsed and enforced per
+/// overload; unmanaged functions default to PUBLIC EXECUTE.
+#[test]
+fn round2_function_execute_grants() {
+    let e = seeded();
+    for r in ["alice", "bob"] {
+        e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'pw'"))
+            .unwrap();
+    }
+    let sid_a = 9251;
+    let sid_b = 9252;
+    e.execute("CREATE FUNCTION f1(x LONG) RETURNS LONG AS $$ SELECT x + 1 $$")
+        .unwrap();
+    // Default PUBLIC EXECUTE: any role may call before the ACL is managed.
+    let r = e.execute_as_user("SELECT f1(1)", sid_a, "alice").unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("2"));
+    e.execute("REVOKE EXECUTE ON FUNCTION f1(LONG) FROM PUBLIC")
+        .unwrap();
+    let err = e
+        .execute_as_user("SELECT f1(1)", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // A non-owner without grant option cannot grant EXECUTE.
+    let err = e
+        .execute_as_user("GRANT EXECUTE ON FUNCTION f1(LONG) TO bob", sid_b, "bob")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Owner grants EXECUTE back to alice only.
+    e.execute("GRANT EXECUTE ON FUNCTION f1(LONG) TO alice")
+        .unwrap();
+    let r = e.execute_as_user("SELECT f1(1)", sid_a, "alice").unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("2"));
+    let err = e.execute_as_user("SELECT f1(1)", sid_b, "bob").unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // ALL PRIVILEGES and type synonyms parse.
+    e.execute("GRANT ALL PRIVILEGES ON FUNCTION f1(BIGINT) TO bob")
+        .unwrap();
+    let r = e.execute_as_user("SELECT f1(2)", sid_b, "bob").unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("3"));
+    // Unknown function is 42883.
+    let err = e
+        .execute("REVOKE EXECUTE ON FUNCTION nosuch(LONG) FROM PUBLIC")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42883", "{err}");
+    // ACLs are per overload: the TEXT overload is independent.
+    e.execute("CREATE FUNCTION f1(x TEXT) RETURNS TEXT AS $$ SELECT x $$")
+        .unwrap();
+    e.execute("REVOKE EXECUTE ON FUNCTION f1(TEXT) FROM PUBLIC")
+        .unwrap();
+    let err = e
+        .execute_as_user("SELECT f1('a'::TEXT)", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute_as_user("SELECT f1(3)", sid_a, "alice").unwrap();
+    // The function owner keeps EXECUTE (and may revoke PUBLIC).
+    e.execute_as_user(
+        "CREATE FUNCTION af(x LONG) RETURNS LONG AS $$ SELECT x $$",
+        sid_a,
+        "alice",
+    )
+    .unwrap();
+    e.execute_as_user(
+        "REVOKE EXECUTE ON FUNCTION af(LONG) FROM PUBLIC",
+        sid_a,
+        "alice",
+    )
+    .unwrap();
+    e.execute_as_user("SELECT af(4)", sid_a, "alice").unwrap();
+    let err = e.execute_as_user("SELECT af(4)", sid_b, "bob").unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+}
+
+/// N7 persistence: managed function ACLs survive a restart via the
+/// `.roles` catalog.
+#[test]
+fn round2_function_acl_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        for r in ["alice", "bob"] {
+            e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'pw'"))
+                .unwrap();
+        }
+        e.execute("CREATE FUNCTION f1(x LONG) RETURNS LONG AS $$ SELECT x + 1 $$")
+            .unwrap();
+        e.execute("REVOKE EXECUTE ON FUNCTION f1(LONG) FROM PUBLIC")
+            .unwrap();
+        e.execute("GRANT EXECUTE ON FUNCTION f1(LONG) TO alice")
+            .unwrap();
+    }
+    let e = Engine::open(dir.path()).unwrap();
+    let r = e.execute_as_user("SELECT f1(1)", 9261, "alice").unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("2"));
+    let err = e.execute_as_user("SELECT f1(1)", 9262, "bob").unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+}
+
+/// N5: the `.roles` verifier catalog is written mode 0600 on unix.
+#[test]
+fn round2_roles_file_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    }
+    let path = dir.path().join(".roles");
+    assert!(path.exists(), ".roles must exist after a role DDL");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, ".roles must be 0600, got {mode:o}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// Round-3 runtime findings (R3-1/R3-2/R3-3)
+// ---------------------------------------------------------------------
+
+/// R3-1: a live subscription is revalidated against the role catalog;
+/// a REVOKE terminates an in-flight feed with 42501 and delivers no
+/// rows committed after the revocation. Covers both the plain `COPY
+/// table` form and the `COPY (SELECT ...)` re-plan form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round3_subscribe_revoke_terminates_feed() {
+    use esuyo_tsdb::repl::state::Role;
+    use esuyo_tsdb::{EngineOptions, ReplConfig, ReplState};
+    use futures::StreamExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rcfg = ReplConfig {
+        node_id: "roles-r3-subscribe".to_string(),
+        initial_role: Some(Role::Leader),
+        wal_sync: esuyo_tsdb::WalSync::Always,
+        ..Default::default()
+    };
+    let state = ReplState::new(dir.path().to_path_buf(), rcfg).expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            dir.path(),
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("open engine"),
+    );
+    engine.execute("CREATE TABLE t (a LONG, b TEXT)").unwrap();
+    engine
+        .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw'")
+        .unwrap();
+    engine
+        .execute("CREATE ROLE mallory LOGIN PASSWORD 'mallorypw'")
+        .unwrap();
+    engine.execute("GRANT SELECT ON t TO alice").unwrap();
+    let server = pg_start(engine.clone(), pg_config(AuthMode::Scram))
+        .await
+        .expect("pg start");
+    let addr = server.local_addr();
+    let writer = connect_as(addr, "esuyo", "bootpw")
+        .await
+        .expect("bootstrap writer");
+
+    // Initial denial: no SELECT privilege refuses the subscription.
+    let mallory = connect_as(addr, "mallory", "mallorypw")
+        .await
+        .expect("mallory login");
+    for sql in [
+        "COPY t TO STDOUT WITH (FORMAT binary, SUBSCRIBE)",
+        "COPY (SELECT a FROM t) TO STDOUT WITH (FORMAT binary, SUBSCRIBE)",
+    ] {
+        let stmt = mallory.prepare(sql).await.expect("prepare denied");
+        let err = match mallory.copy_out(&stmt).await {
+            Ok(stream) => {
+                let mut stream = Box::pin(stream);
+                match tokio::time::timeout(Duration::from_secs(10), stream.next()).await {
+                    Ok(Some(Err(e))) => e,
+                    Ok(Some(Ok(_))) => panic!("denied subscription delivered data: {sql}"),
+                    Ok(None) => panic!("denied subscription ended without error: {sql}"),
+                    Err(_) => panic!("denied subscription timed out: {sql}"),
+                }
+            }
+            Err(e) => e,
+        };
+        assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{sql}: {err}");
+    }
+    drop(mallory);
+
+    async fn expect_revoked(
+        writer: &Client,
+        engine: &Engine,
+        alice: &Client,
+        subscribe_sql: &str,
+        insert_sql: &str,
+    ) {
+        let stmt = alice
+            .prepare(subscribe_sql)
+            .await
+            .expect("prepare subscribe");
+        let mut stream = Box::pin(alice.copy_out(&stmt).await.expect("copy_out subscribe"));
+        writer
+            .execute(insert_sql, &[])
+            .await
+            .expect("insert before revoke");
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("timed out waiting for first row")
+            .expect("stream ended before first row")
+            .expect("stream error before first row");
+        assert!(
+            first.len() > 19,
+            "expected a data row chunk, got {} bytes: {subscribe_sql}",
+            first.len()
+        );
+        engine.execute("REVOKE SELECT ON t FROM alice").unwrap();
+        writer
+            .execute(insert_sql, &[])
+            .await
+            .expect("insert after revoke");
+        let next = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("timed out waiting for 42501 after revoke")
+            .expect("stream ended without revocation error");
+        let err = match next {
+            Ok(_) => panic!("post-revoke row delivered: {subscribe_sql}"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("42501"),
+            "{subscribe_sql}: {err}"
+        );
+    }
+
+    // Plain COPY form: re-runs check_copy_privilege with the original
+    // column list on a catalog version change.
+    let alice = connect_as(addr, "alice", "alicepw").await.unwrap();
+    expect_revoked(
+        &writer,
+        &engine,
+        &alice,
+        "COPY t TO STDOUT WITH (FORMAT binary, SUBSCRIBE)",
+        "INSERT INTO t VALUES (1, 'a')",
+    )
+    .await;
+    drop(alice);
+
+    // Query form: re-plans and re-validates the SELECT on catalog change.
+    engine.execute("GRANT SELECT ON t TO alice").unwrap();
+    let alice = connect_as(addr, "alice", "alicepw").await.unwrap();
+    expect_revoked(
+        &writer,
+        &engine,
+        &alice,
+        "COPY (SELECT a FROM t) TO STDOUT WITH (FORMAT binary, SUBSCRIBE)",
+        "INSERT INTO t VALUES (2, 'b')",
+    )
+    .await;
+    drop(alice);
+    drop(server);
+}
+
+/// R3-2: RFC 4013 SASLprep is applied to SCRAM verifiers, cleartext
+/// verification, bootstrap/wire passwords and gateway SCRAM so NFD and
+/// NFC forms of the same password authenticate interchangeably; MD5
+/// stays raw bytes for PostgreSQL parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round3_saslprep_password_parity() {
+    use esuyo_tsdb::gateway::proto::{
+        parse_client_first, scram_client_final, scram_client_first, scram_server_first,
+        scram_verify_client_final2,
+    };
+    use esuyo_tsdb::sql::roles::{make_verifiers, saslprep_password, verify_cleartext};
+
+    let nfd = "pa\u{0308}ss";
+    let nfc = "p\u{00e4}ss";
+    assert_eq!(saslprep_password(nfd), nfc);
+    assert_eq!(saslprep_password(nfc), nfc);
+
+    // Stored verifier from NFD accepts both presentations; wrong fails.
+    let (verifier, _) = make_verifiers(nfd, "alice").unwrap();
+    assert!(verify_cleartext(&verifier, nfc.as_bytes()));
+    assert!(verify_cleartext(&verifier, nfd.as_bytes()));
+    assert!(!verify_cleartext(&verifier, b"wrong"));
+
+    // Engine role cleartext verification normalizes the candidate.
+    let e = seeded();
+    e.execute(&format!("CREATE ROLE alice LOGIN PASSWORD '{nfd}'"))
+        .unwrap();
+    assert!(e.verify_role_cleartext("alice", nfc.as_bytes()));
+    assert!(e.verify_role_cleartext("alice", nfd.as_bytes()));
+    assert!(!e.verify_role_cleartext("alice", b"wrong"));
+
+    // Gateway SCRAM handshake normalizes both the configured password
+    // and the client presentation, in either normalization direction.
+    fn gateway_scram_accepts(stored: &str, presented: &str) -> bool {
+        let (client_first, mut client) = scram_client_first("alice", 0).expect("client-first");
+        let (gs2, bare, _user, nonce) =
+            parse_client_first(client_first.as_bytes()).expect("parse client-first");
+        let (server_first, server) =
+            scram_server_first(stored, &nonce, &bare, &gs2).expect("server-first");
+        let client_final =
+            scram_client_final(&mut client, &server_first, presented).expect("client-final");
+        scram_verify_client_final2(&server, &server_first, client_final.as_bytes()).is_some()
+    }
+    assert!(gateway_scram_accepts(nfd, nfc));
+    assert!(gateway_scram_accepts(nfc, nfd));
+    assert!(!gateway_scram_accepts(nfd, "wrong"));
+
+    // Wire parity: SCRAM and cleartext accept the equivalent form for
+    // both a role password and the bootstrap password, both directions.
+    for (stored, presented) in [(nfd, nfc), (nfc, nfd)] {
+        for auth in [AuthMode::Scram, AuthMode::Cleartext] {
+            let engine = Arc::new(seeded());
+            engine
+                .execute(&format!("CREATE ROLE alice LOGIN PASSWORD '{stored}'"))
+                .unwrap();
+            engine.execute("GRANT SELECT ON t TO alice").unwrap();
+            let mut cfg = pg_config(auth);
+            cfg.password = Some(stored.to_string());
+            let server: ServerHandle = pg_start(engine.clone(), cfg).await.expect("pg start");
+            let addr = server.local_addr();
+            let alice = connect_as(addr, "alice", presented)
+                .await
+                .unwrap_or_else(|e| panic!("{auth:?} alice {presented}: {e}"));
+            alice
+                .query("SELECT a FROM t ORDER BY a", &[])
+                .await
+                .expect("alice select");
+            drop(alice);
+            let boot = connect_as(addr, "esuyo", presented)
+                .await
+                .unwrap_or_else(|e| panic!("{auth:?} bootstrap {presented}: {e}"));
+            drop(boot);
+            drop(server);
+        }
+    }
+
+    // MD5 stays raw bytes (PostgreSQL does not SASLprep MD5 passwords):
+    // the NFD credential works and the normalized NFC form does not.
+    {
+        let engine = Arc::new(seeded());
+        engine
+            .execute(&format!("CREATE ROLE alice LOGIN PASSWORD '{nfd}'"))
+            .unwrap();
+        let server: ServerHandle = pg_start(engine.clone(), pg_config(AuthMode::Md5))
+            .await
+            .expect("pg start");
+        let addr = server.local_addr();
+        let alice = connect_as(addr, "alice", nfd).await.expect("md5 raw login");
+        drop(alice);
+        let err = connect_as(addr, "alice", nfc).await.unwrap_err();
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("28P01"),
+            "md5 must not SASLprep: {err}"
+        );
+        drop(server);
+    }
+}
+
+/// R3-3: password failures report SQLSTATE 28P01 with PostgreSQL's
+/// lowercase message naming the startup-packet user (not pgwire's
+/// Display text or an empty SCRAM client-first `n=`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round3_auth_failure_message_names_startup_user() {
+    for auth in [AuthMode::Scram, AuthMode::Md5, AuthMode::Cleartext] {
+        let engine = Arc::new(seeded());
+        engine
+            .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw'")
+            .unwrap();
+        let server: ServerHandle = pg_start(engine.clone(), pg_config(auth))
+            .await
+            .expect("pg start");
+        let addr = server.local_addr();
+        for (user, want) in [
+            ("alice", "password authentication failed for user \"alice\""),
+            ("esuyo", "password authentication failed for user \"esuyo\""),
+        ] {
+            let err = connect_as(addr, user, "definitely-wrong")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code().map(|c| c.code()),
+                Some("28P01"),
+                "{auth:?} {user}: {err}"
+            );
+            let db = err.as_db_error().expect("db error");
+            assert_eq!(db.message(), want, "{auth:?} {user}");
+            assert!(
+                !db.message().contains("Password authentication"),
+                "message must be lowercase: {}",
+                db.message()
+            );
+        }
+        drop(server);
+    }
 }

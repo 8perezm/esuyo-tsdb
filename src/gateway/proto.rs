@@ -577,7 +577,8 @@ pub fn scram_server_first(
     let server_nonce_part = base64_encode(&random_bytes(18)?);
     let full_nonce = format!("{client_nonce}{server_nonce_part}");
     let mut salted = vec![0u8; 32];
-    pbkdf2_sha256(password.as_bytes(), &salt, SCRAM_ITERATIONS, &mut salted);
+    let normalized = crate::sql::roles::saslprep_password(password);
+    pbkdf2_sha256(normalized.as_bytes(), &salt, SCRAM_ITERATIONS, &mut salted);
     let first = format!(
         "r={full_nonce},s={},i={SCRAM_ITERATIONS}",
         base64_encode(&salt)
@@ -738,7 +739,8 @@ pub fn scram_client_final(
         )));
     }
     let mut salted = vec![0u8; 32];
-    pbkdf2_sha256(password.as_bytes(), &salt, iterations, &mut salted);
+    let normalized = crate::sql::roles::saslprep_password(password);
+    pbkdf2_sha256(normalized.as_bytes(), &salt, iterations, &mut salted);
     let client_key = hmac_sha256(&salted, &[b"Client Key"]);
     let stored_key = sha256(&client_key);
     let without_proof = format!("c={},r={}", base64_encode(b"n,,"), full_nonce);

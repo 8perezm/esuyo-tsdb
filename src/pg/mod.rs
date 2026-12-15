@@ -815,6 +815,7 @@ impl AuthSource for EsuyoAuthSource {
         Ok(match self.mode {
             AuthMode::Scram => {
                 let salt = random_bytes(16)?;
+                let password = crate::sql::roles::saslprep_password(&password);
                 Password::new(
                     Some(salt.clone()),
                     gen_salted_password(&password, &salt, SCRAM_ITERATIONS),
@@ -848,9 +849,9 @@ impl AuthSource for EsuyoAuthSource {
             return Err(PgWireError::InvalidPassword(presented_user));
         }
         if presented_user == self.user
-            && crate::sql::roles::ct_eq(
+            && crate::sql::roles::cleartext_password_matches(
+                self.password.as_deref().unwrap_or_default(),
                 presented_password,
-                self.password.as_deref().unwrap_or_default().as_bytes(),
             )
         {
             return Ok(None);
@@ -880,6 +881,7 @@ impl AuthSource for EsuyoAuthSource {
         }
         if presented_user == self.user {
             let password = self.password.clone().unwrap_or_default();
+            let password = crate::sql::roles::saslprep_password(&password);
             let salt = random_bytes(16)?;
             return Ok((
                 ScramSecret::SaltedPassword {
@@ -8247,6 +8249,10 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
     // (simple Query or extended Sync): only then may pending
     // LISTEN notifications be inserted between messages.
     let mut notify_pump_ok = false;
+    // Startup-packet user for authentication error messages: pgwire's
+    // SCRAM failure path names the client-first `n=` user, which stock
+    // clients (psycopg/tokio-postgres) leave empty.
+    let mut auth_startup_user: Option<String> = None;
     loop {
         let awaiting_startup = matches!(
             socket.codec().client_info.state,
@@ -8331,6 +8337,11 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
             break;
         }
+        if let PgWireFrontendMessage::Startup(ref startup) = msg {
+            if let Some(user) = startup.parameters.get("user") {
+                auth_startup_user = Some(user.clone());
+            }
+        }
         let is_cancel = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
         let is_extended = match socket.codec().client_info.state {
             pgwire::api::PgWireConnectionState::CopyInProgress(b) => b,
@@ -8351,6 +8362,22 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         )
         .await;
         if let Err(e) = result {
+            let e = match e {
+                PgWireError::InvalidPassword(who) => {
+                    // Match PostgreSQL's message (lowercase, startup user)
+                    // instead of pgwire's Display text + empty SCRAM user.
+                    let name = match auth_startup_user.as_deref() {
+                        Some(u) if !u.is_empty() => u.to_string(),
+                        _ => who,
+                    };
+                    PgWireError::UserError(Box::new(ErrorInfo::new(
+                        "FATAL".to_string(),
+                        "28P01".to_string(),
+                        format!("password authentication failed for user \"{name}\""),
+                    )))
+                }
+                other => other,
+            };
             let fatal = e.is_fatal();
             if process_error(&mut socket, e, is_extended).await.is_err() {
                 break;

@@ -12,6 +12,7 @@
 
 use std::collections::HashSet;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -192,10 +193,25 @@ impl Drop for SubscriptionBody {
     }
 }
 
+/// Live authorization state for the producer: a subscription is
+/// authorized at start, then revalidated whenever the role catalog
+/// changes (GRANT/REVOKE/role DDL) before any further rows are sent.
+struct SubscriptionAuth {
+    engine: Arc<Engine>,
+    sid: u64,
+    /// Query-form subscribe: re-plan/re-check this SELECT on a catalog
+    /// change (preserves column-level grant semantics).
+    query_sql: Option<String>,
+    /// Plain `COPY table [(cols)]`: same column-list form used at start.
+    copy_columns: Option<Vec<String>>,
+    verified_version: AtomicU64,
+}
+
 /// What the producer needs to decode, filter and project commits.
 struct Plan {
     handle: Arc<TableHandle>,
     table: String,
+    auth: SubscriptionAuth,
     /// Symbol filters extracted from the planned WHERE (conjuncts only):
     /// `(schema column index, allowed values)`; a row must satisfy every
     /// filter. Empty when the query has no WHERE.
@@ -235,6 +251,31 @@ impl Plan {
         self.intervals
             .iter()
             .any(|(n, from, to)| n.eq_ignore_ascii_case(name) && seq >= *from && seq < *to)
+    }
+
+    /// Re-check SELECT/COPY privilege when the role catalog changed since
+    /// the last verification. Cheap (one atomic + one catalog version
+    /// load) when nothing changed.
+    fn check_auth(&self) -> Result<()> {
+        let current = self.auth.engine.role_catalog_version();
+        if self.auth.verified_version.load(Ordering::Acquire) == current {
+            return Ok(());
+        }
+        match &self.auth.query_sql {
+            Some(sql) => {
+                planned_and_validated(&self.auth.engine, sql, self.auth.sid)?;
+            }
+            None => {
+                self.auth.engine.check_copy_privilege(
+                    self.auth.sid,
+                    &self.table,
+                    self.auth.copy_columns.as_deref(),
+                    false,
+                )?;
+            }
+        }
+        self.auth.verified_version.store(current, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -395,11 +436,7 @@ fn envelope_types(defs: &[ColumnDef]) -> Vec<SqlType> {
         .collect()
 }
 
-fn planned_and_validated(
-    engine: &Arc<Engine>,
-    sql: &str,
-    sid: u64,
-) -> Result<(String, Option<Expr>)> {
+fn planned_and_validated(engine: &Engine, sql: &str, sid: u64) -> Result<(String, Option<Expr>)> {
     let (stmt, extras) = engine.parse_one(sql)?;
     let ts = Arc::new(std::sync::Mutex::new(crate::sql::ts_syntax::TsCursor::new(
         extras,
@@ -526,6 +563,15 @@ fn generation_intervals(wal: &Wal, table: &str) -> Result<(Vec<NameInterval>, u6
 }
 
 fn build_plan(engine: &Arc<Engine>, spec: CopySpec, sid: u64) -> Result<(Plan, (u64, u64))> {
+    // Capture before authorization so any catalog mutation racing the
+    // initial check forces a re-check in the producer.
+    let auth_version = engine.role_catalog_version();
+    let auth_query_sql = spec.query.clone();
+    let auth_copy_columns = if spec.query.is_some() {
+        None
+    } else {
+        spec.columns.clone()
+    };
     let sub = spec.subscribe.expect("subscription spec");
     let (sql, explicit_columns) = match spec.query.as_deref() {
         Some(q) => (q.to_string(), parse_projection(q)),
@@ -617,6 +663,13 @@ fn build_plan(engine: &Arc<Engine>, spec: CopySpec, sid: u64) -> Result<(Plan, (
         Plan {
             handle,
             table,
+            auth: SubscriptionAuth {
+                engine: Arc::clone(engine),
+                sid,
+                query_sql: auth_query_sql,
+                copy_columns: auth_copy_columns,
+                verified_version: AtomicU64::new(auth_version),
+            },
             sym_filters,
             targets,
             copy_spec: spec,
@@ -923,6 +976,13 @@ async fn flush_emitted(
 ) -> SendOutcome {
     if emitted.is_empty() {
         return SendOutcome::Sent;
+    }
+    // Revalidate SELECT/COPY privilege before every flushed batch: a
+    // REVOKE that landed after the producer woke must cut the feed
+    // (42501) instead of delivering another row.
+    if let Err(e) = plan.check_auth() {
+        send_error(tx, &e).await;
+        return SendOutcome::Stop;
     }
     let chunks = match encode_emitted(
         &plan.copy_spec,
@@ -1287,6 +1347,13 @@ pub(crate) fn start_subscription(
 
         while !end {
             if token.is_cancelled() {
+                break;
+            }
+            // REVOKE/role DDL must also terminate an idle feed: check on
+            // every wakeup (catalog version gate is one load when
+            // unchanged).
+            if let Err(e) = plan.check_auth() {
+                send_error(&tx, &e).await;
                 break;
             }
             // WAL compaction can overtake a live cursor between wakeups.

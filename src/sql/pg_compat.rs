@@ -8064,6 +8064,16 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             } else {
                 nul()
             };
+            // N6 parity: non-superusers see the PostgreSQL mask
+            // (`********`) in pg_roles.rolpassword when a verifier
+            // exists, not NULL. pg_user.usepassword stays NULL.
+            let roles_password = if show_passwords {
+                d.pg_verifier().map(|v| txt(&v)).unwrap_or_else(nul)
+            } else if d.pg_verifier().is_some() {
+                txt("********")
+            } else {
+                nul()
+            };
             pg_roles_rows.push(vec![
                 lng(d.oid as i64),
                 txt(&d.name),
@@ -8074,7 +8084,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 boolean(d.login),
                 boolean(false),
                 lng(d.connlimit),
-                password.clone(),
+                roles_password,
                 valid_until(d),
                 boolean(false),
                 nul(),
