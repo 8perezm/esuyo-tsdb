@@ -186,6 +186,30 @@ Replaces the publish-first behaviour in `design/TRANSACTIONS.md` section 1.5.
 
 Everything else deliberately left out is listed in `ROADMAP-V2.md`.
 
+## 7a. Bug batches (owner request 2026-12-16: group the open bugs by type, one worker session takes several)
+
+Nothing is removed from section 8: this table only groups it. A batch is one
+branch from `main`, one author, one independent review, one gate. Every bug in
+a batch gets its own commit and its own test that fails on `main` and passes on
+the branch; the reviewer checks that for each one. High-severity items keep a
+dedicated lead place in their batch and are never squeezed. A batch is closed
+only when every item is fixed, or moved to "decision" with the reason.
+
+| Batch | Type | Items (short names; details in section 8) | Status |
+|---|---|---|---|
+| A | Raft cluster resilience (cluster mode) | permanent failed-stop after `raft fatal on write (channel closed)` (in progress, `fix/raft-fatal`); power-loss non-convergence (4 to 9 of 30 cuts); torn-WAL follower failed-stop; snapshot over about 256 MiB cannot catch a node up; snapshots held whole in RAM; snapshot time limit 200 ms; other paths holding the commit lock across a Raft proposal (`CREATE INDEX`, some `ALTER`/`DROP`); `40001` DDL timeouts under multi-cluster load; soak verdict after the wedge fix; `DROP`/`CREATE` power-cut torn column set | A1 running (`fix/raft-fatal`); rest queued, Ember first, DeepSeek for the hardest from 10:00 UTC |
+| B | SQL correctness against PostgreSQL | window frame/`EXCLUDE` boundaries (0.6%); float underflow error; 48 of 2,500 expression differences; time zone and `date_trunc` items; SQLSTATE classes; catalog column type OIDs; `ON CONFLICT` and secondary unique indexes; `INSERT ... SELECT` racing DDL; generated columns; unsupported finance idioms (`count(DISTINCT)` kernel, `first/last/corr OVER`, window inside aggregate, `TABLESAMPLE`); the documentation of unsupported joins and clauses | queued (the fuzz branch `fix/fuzz-sql6` and `fix/tz6` carry part of it) |
+| C | Security and limits hardening | `SCRAM` salt oracle; `VACUUM` plus newline plus `(` parse panic; `SET` accepts unknown parameter names; `esuyo_query_memory_limit = 0` bypass; `VALUES` memory estimates and the 16 GiB default; memory charges for unique-index builds and `SAMPLE BY` buffers; `pg_backend_pid()` mismatch; `admin snapshot` advertised but rejected; client disconnect does not cancel a backup; role password policy (owner decision, 12 characters with letters, a digit and a symbol) | queued |
+| D | Performance regressions | single-row `INSERT` rate under read load; integer times decimal literal 106 times slower than float; `executemany` 4.4% slower; tiering writer fence stalls inserts for a whole move; window and GROUP BY float vs `main` (in `fix/fuzz-sql6`) | queued |
+| E | Flaky and slow tests, test infrastructure | `replay_end_checkpoint_does_not_synced_past_queued_seal_record`; `snapshot_carries_index_definitions`; `mem_insert_during_scan_survives` (`PAUSE_BUSY`); checkpoint certify and bit-rot tests; `sql_robust_fuzz` 10 s threshold; `seal_during_delete_scan_reports_corruption` stall; `pg_protocol` binary time under load; merge about 190 test binaries into about 10 (owner decision pending on the disk question) | queued: test-only changes, lowest risk, good first batch |
+| F | Already fixed on a branch, waiting for review or merge (merge work, not bug work) | `fix/fuzz-sql6`, `fix/backup4`, `fix/wirefuzz6`; reviews and merges of `feat/txdml`, `fix/constraints3`, `fix/catalog4`, `fix/roles6`, `fix/matviews3`, `fix/tiering2`, `fix/tz6`, version gate (job 7 and job 10) | in the job table |
+| G | Owner decisions, not work | `NUMERIC 'NaN'`; `tokio-postgres` default; `stringprep`; format version 3 vs 4; test binary merge vs bigger disk; memory-limit privilege | to ask when relevant |
+
+Order: E first (test-only, fast, makes every later gate less noisy), then C
+and B in parallel (different files), then D, with A running next to them
+because it is the one that decides cluster safety. Batches that touch
+`src/sql/exec.rs` run before the file split (job 11), as the owner decided.
+
 ## 8. Open bugs and findings
 
 Everything known and not yet fixed, so nothing is forgotten. Severity: H =
