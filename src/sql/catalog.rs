@@ -2042,6 +2042,13 @@ pub struct TableHandle {
     /// generation under the new schema (or vice versa). In-flight
     /// snapshots already acquired keep reading the old generation.
     retired: std::sync::atomic::AtomicBool,
+    /// In-place layout generation (review round 2 N2): bumped by
+    /// operations that replace the table's row contents without
+    /// swapping the handle (TRUNCATE). Explicit transactions record
+    /// this at statement/staging time and reject a COMMIT with
+    /// `SchemaChanged` (40001) if it changed, rather than silently
+    /// committing writes that no longer match the table contents.
+    layout_generation: std::sync::atomic::AtomicU64,
     /// Publish gate for the visible-row watermark (design §3.6):
     /// snapshot acquisition takes it read-shared (grouped, once per
     /// query, so a multi-partition query cannot straddle a publish);
@@ -2235,6 +2242,10 @@ impl TableHandle {
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
             delete_lock: parking_lot::ReentrantMutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
+            // Merge: main added `layout_generation` to TableHandle;
+            // a shadow inherits the base table's generation at clone
+            // time (commit prechecks use shadow_meta separately).
+            layout_generation: std::sync::atomic::AtomicU64::new(self.layout_generation()),
             publish_gate: PublishGate::new(),
             publish_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "server")]
@@ -2907,6 +2918,18 @@ impl TableHandle {
     pub(crate) fn mark_retired(&self) {
         self.retired
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Monotonic layout generation for in-place rewrites (TRUNCATE).
+    pub(crate) fn layout_generation(&self) -> u64 {
+        self.layout_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Record an in-place rewrite of the table's contents (TRUNCATE).
+    pub(crate) fn bump_layout_generation(&self) {
+        self.layout_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Snapshot-acquisition guard for the retired-handle rule:
@@ -3583,6 +3606,7 @@ impl TableHandle {
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
             delete_lock: parking_lot::ReentrantMutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
+            layout_generation: std::sync::atomic::AtomicU64::new(0),
             publish_gate: PublishGate::new(),
             publish_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "server")]
@@ -4772,8 +4796,14 @@ impl crate::Engine {
             };
             catalog.remove(&key)
         };
-        #[cfg(feature = "server")]
         if let Some(h) = &removed {
+            // A removed table is gone for new snapshot acquisitions
+            // (review round 2 N2): in-flight statements racing DROP /
+            // CREATE OR REPLACE see a retired handle and fail with
+            // retryable SchemaChanged (40001) instead of a schema or
+            // lookup error.
+            h.mark_retired();
+            #[cfg(feature = "server")]
             h.publish_invalidated_live();
         }
         // Secondary indexes die with their table (PostgreSQL
@@ -4902,6 +4932,7 @@ impl crate::Engine {
                     commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
                     delete_lock: parking_lot::ReentrantMutex::new(()),
                     retired: std::sync::atomic::AtomicBool::new(false),
+                    layout_generation: std::sync::atomic::AtomicU64::new(0),
                     publish_gate: PublishGate::new(),
                     publish_seq: std::sync::atomic::AtomicU64::new(0),
                     #[cfg(feature = "server")]
@@ -5218,6 +5249,7 @@ impl crate::Engine {
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
             delete_lock: parking_lot::ReentrantMutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
+            layout_generation: std::sync::atomic::AtomicU64::new(0),
             publish_gate: PublishGate::new(),
             publish_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "server")]

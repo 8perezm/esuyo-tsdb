@@ -1563,6 +1563,56 @@ mod server_tests {
         );
     }
 
+    #[test]
+    fn snapshot_skips_index_temp_files() {
+        // Regression for the ~1-in-6 `create snapshot: Io(NotFound)`
+        // flake in `snapshot_carries_index_definitions`: background
+        // index builds write `<index>.sidx.tmp` beside the partition
+        // data and definition publishes write `<index>.sql.tmp`,
+        // both renamed into place without the snapshot's locks, so
+        // a temp can vanish between the snapshot walk and its
+        // phase-1 read. Temps are staging, never snapshot data:
+        // they must be excluded from the copy plan.
+        let base = tempfile::tempdir().expect("tempdir");
+        let leader_root = base.path().join("leader");
+        let snap_dir = base.path().join("snap");
+        let (leader, lstate) = repl_engine(&leader_root, Role::Leader, "snap-leader-tmp");
+        ok(&leader, "CREATE TABLE t (a LONG, v LONG)");
+        ok(&leader, "INSERT INTO t VALUES (1, 10), (2, 20)");
+        ok(&leader, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        // Leftover build/publish temps, as a background build in
+        // flight would leave them at walk time.
+        let sidecar_tmp_dir = leader_root.join("2099-01-01").join("t");
+        std::fs::create_dir_all(&sidecar_tmp_dir).expect("sidecar tmp dir");
+        std::fs::write(sidecar_tmp_dir.join("uq_t_a.sidx.tmp"), b"partial")
+            .expect("write sidx tmp");
+        std::fs::write(
+            leader_root.join(".indexes").join("uq_t_a.sql.tmp"),
+            b"partial",
+        )
+        .expect("write sql tmp");
+        let _manifest = esuyo_tsdb::repl::snapshot::create_snapshot(&leader, &lstate, &snap_dir)
+            .expect("create snapshot with index temps present");
+        assert!(
+            find_file(&snap_dir, "uq_t_a.sidx.tmp").is_none(),
+            "sidx temp must not ride the snapshot"
+        );
+        assert!(
+            find_file(&snap_dir, "uq_t_a.sql.tmp").is_none(),
+            "sql temp must not ride the snapshot"
+        );
+        assert!(
+            find_file(&snap_dir, "uq_t_a.sql").is_some(),
+            "index definition file still carried"
+        );
+        let manifest_text =
+            std::fs::read_to_string(snap_dir.join("snapshot.manifest")).expect("manifest");
+        assert!(
+            !manifest_text.contains(".sidx.tmp") && !manifest_text.contains(".sql.tmp"),
+            "manifest must not list index temps: {manifest_text}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_writers_exactly_one_wins_unique_key() {
         let dir = tempfile::tempdir().expect("tempdir");

@@ -18,6 +18,7 @@ prioritised by the owner.
 |---|---|---|
 | TLS | Encrypted client, gateway and replication connections. Passwords other than `trust` currently travel in the clear. | Owner |
 | Faster cluster mode | Version 1 is best effort. Waiting for the disk on a majority of nodes dominates each write today. | Owner |
+| Transactional `UPDATE`, `DELETE` and DDL | Inside `BEGIN` … `COMMIT`, behave like PostgreSQL 18 (owner decision 2026-12-16: "Do the same as postgres 18 does"). Phase 1: `UPDATE` and `DELETE` are staged per session; `ROLLBACK` and `ROLLBACK TO SAVEPOINT` undo them; the session reads its own changes; other sessions see them only at `COMMIT`; a second writer on the same rows waits and re-checks; `COMMIT` is one atomic WAL record that replicates as a unit; autocommit and insert-only transactions must not slow down. Phase 2: `CREATE TABLE`, `DROP TABLE`, `TRUNCATE`, `ALTER TABLE ADD/DROP COLUMN` and `CREATE`/`DROP INDEX` become transactional; anything that cannot is refused with a clear error rather than run immediately. Replaces the publish-first behaviour in `docs/design/TRANSACTIONS.md` §1.5 and `docs/reviews/DELETE-IN-TRANSACTION.md`. Status: in progress on branch `feat/txdml`; to be differentially tested against PostgreSQL 18 and independently reviewed before it is merged. | Owner |
 
 ## 2. Proposed first
 
@@ -25,7 +26,7 @@ These are the gaps most likely to be noticed by a financial user.
 
 | Item | Detail | Source |
 |---|---|---|
-| Real transactions | **Delivered for DML (in-memory and disk, 2026-12-16):** staged `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`COPY FROM` are invisible until `COMMIT` and discarded by `ROLLBACK`; disk DML uses a sparse per-session overlay and publishes as ONE atomic `TxDmlCommit` WAL record (kind 38) across standalone, manual replication, Raft and crash recovery (design `docs/design/TRANSACTIONS.md`; tests `tests/transactions_pg.rs`, `tests/transactions_repl.rs`, `scripts/txdml/`). DDL (`CREATE`/`DROP`/`ALTER`/`SEAL`/`COMPRESS`/`VACUUM`) inside a block deliberately still runs immediately after a loud *publish-first* / *not covered* `WARNING` (design §1.5) — **transactional DDL (Phase 2) remains open**. | Delivered (Limit: immediate DDL; node-local in-memory shadow commit) |
+| Real transactions | **Partly delivered:** staged `INSERT`s are invisible until `COMMIT` and discarded by `ROLLBACK`. `UPDATE`/`DELETE`/DDL inside a block still run immediately after a loud *publish-first* / *not covered* `WARNING` (design `docs/design/TRANSACTIONS.md` §1.5; tests `tests/transactions_pg.rs`, `tests/transactions_repl.rs`). The owner has decided this must behave like PostgreSQL 18; see section 1, *Transactional UPDATE, DELETE and DDL*. | Owner (decided 2026-12-16) |
 | User accounts and privileges | One configured user, no per-table permissions, no separate admin credential. | Gap |
 | Online backup | Backup needs the server stopped. Also no backup encryption. | Gap |
 | Rolling upgrades | A cluster must be stopped and upgraded together. New record types have no version gate. | Limit |

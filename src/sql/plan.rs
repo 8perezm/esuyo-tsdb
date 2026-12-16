@@ -183,6 +183,9 @@ pub enum LogicalPlan {
         tables: Vec<String>,
         /// Partition date, or `None` for all partitions.
         date: Option<Date>,
+        /// `VACUUM FULL`: takes ACCESS EXCLUSIVE locks on the
+        /// targets (review N6); plain `VACUUM` does not.
+        full: bool,
     },
     /// `DROP TABLE`.
     Drop {
@@ -6454,7 +6457,17 @@ fn attach_lock_specs(qp: &mut QueryPlan, specs: Vec<super::locks::LockSpec>) -> 
             Ok(())
         }
         QueryPlan::Union(_) | QueryPlan::SetOp(_) => {
-            unsupported("locking clauses (FOR UPDATE/SHARE) with set operations")
+            // PostgreSQL's exact refusal (verified on PG 18):
+            // "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT".
+            let clause = match specs.first().map(|s| s.mode) {
+                Some(super::locks::LockMode::Share | super::locks::LockMode::KeyShare) => {
+                    "FOR SHARE"
+                }
+                _ => "FOR UPDATE",
+            };
+            unsupported(format!(
+                "{clause} is not allowed with UNION/INTERSECT/EXCEPT"
+            ))
         }
     }
 }

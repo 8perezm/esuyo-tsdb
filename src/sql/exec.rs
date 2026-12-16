@@ -878,35 +878,135 @@ pub fn execute_plan<'a>(
     }
     // Row-lock writer side (`SELECT ... FOR UPDATE/SHARE/...`,
     // see `super::locks`): UPDATE/DELETE take a table-granularity
-    // Update lock on their target, held to the end of the
+    // writer lock on their target, held to the end of the
     // explicit block when inside one, else to the end of the
     // statement. It blocks (bounded by the statement token)
     // against a conflicting FOR-lock holder instead of writing
-    // through — never a silent no-op.
+    // through — never a silent no-op. The mode is the internal
+    // `WriterUpdate`: it conflicts with every tuple lock like
+    // `FOR UPDATE` does, but ACCESS EXCLUSIVE DDL does not wait
+    // behind it — DDL racing a writer statement is reconciled
+    // by the storage layer's optimistic publish checks (schema
+    // generation), not by lock blocking (see `LockMode`).
+    // (Merge: this branch keeps the plural `writer_tables` so a
+    // multi-table TRUNCATE locks every target; main's singular
+    // `writer_table` is the same set for UPDATE/DELETE.)
     let writer_tables: Vec<&str> = match plan {
         LogicalPlan::Update { table, .. }
         | LogicalPlan::Delete { table, .. }
         | LogicalPlan::UpdateFrom { table, .. }
         | LogicalPlan::DeleteUsing { table, .. } => vec![table.as_str()],
-        // TRUNCATE is the whole-table DELETE machinery; take the same
-        // table-granularity Update lock on every target so concurrent
-        // writers serialize against it (and inside an explicit block it is
-        // staged transactionally on disk tables).
-        LogicalPlan::Truncate { tables, .. } => tables.iter().map(String::as_str).collect(),
+        // (Merge: TRUNCATE is deliberately NOT a WriterUpdate target,
+        // as on main. It takes the ACCESS EXCLUSIVE ddl lock below,
+        // which does not wait behind a held WriterUpdate; racing
+        // writers/blocks are instead invalidated by the layout
+        // generation bump in execute_truncate and, for staged disk
+        // deletes, by base-txid/layout revalidation at COMMIT.
+        // Taking WriterUpdate here would block a TRUNCATE behind an
+        // open block's writer lock until block end — a deadlock for
+        // sequential clients and the opposite of main's N2 design.)
         _ => Vec::new(),
     };
     let writer_sid = super::sequences::current_session_id();
     let writer_in_tx = writer_sid != 0 && engine.explicit_tx_is_active(writer_sid);
+    // Review round 2 N2: capture the writer's target handle identity
+    // and layout generation before execution. A racing ALTER/DROP/
+    // RENAME/TRUNCATE invalidates it; the statement fails with
+    // retryable SchemaChanged (40001) instead of returning a
+    // downstream schema/lookup error or "ok", and an explicit block
+    // records the touch so COMMIT re-validates it.
+    // (Merge: TRUNCATE is excluded from touch tracking — inside an
+    // explicit block it is staged in the disk overlay and validated
+    // by layout/base-txid checks at COMMIT, and execute_truncate
+    // itself bumps the layout generation, so recording a
+    // pre-truncate touch would spuriously fail its own COMMIT.)
+    let touch_table: Option<&str> = match plan {
+        LogicalPlan::Update { table, .. }
+        | LogicalPlan::Delete { table, .. }
+        | LogicalPlan::UpdateFrom { table, .. }
+        | LogicalPlan::DeleteUsing { table, .. } => Some(table.as_str()),
+        LogicalPlan::Insert(ins) => Some(ins.table.as_str()),
+        _ => None,
+    };
+    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || !writer_tables.is_empty() {
+        // Merge: resolve the REAL catalog handle, bypassing this
+        // session's in-memory shadow view — touch identity/generation
+        // must describe the catalog table. If the statement resolved
+        // to a private shadow (in-memory table inside a block), skip
+        // touch tracking entirely: the shadow commit precheck
+        // (base handle + rewrite generation + row counts) already
+        // fails COMMIT with 40001 if the real table changed under
+        // the block, and recording the real generation here would
+        // spuriously fail same-session publish-first ALTERs, which
+        // are ordered statements in the block, not races.
+        touch_table.and_then(|t| {
+            let real = engine.lookup_table_real(t).ok()?;
+            match engine.lookup_table(t) {
+                Ok(view) if Arc::ptr_eq(&view, &real) => Some(real),
+                _ => None,
+            }
+        })
+    } else {
+        None
+    };
+    let touched_layout_generation = touched_handle
+        .as_ref()
+        .map(|h| h.layout_generation())
+        .unwrap_or(0);
     let mut writer_new: Vec<&str> = Vec::new();
     for table in &writer_tables {
         if let super::locks::AcquireOutcome::Granted { preexisting } = engine.acquire_current_lock(
             table,
-            super::locks::LockMode::Update,
+            super::locks::LockMode::WriterUpdate,
             super::locks::LockWait::Wait,
             stats.cancel_token(),
         )? {
             if !preexisting {
                 writer_new.push(table);
+            }
+        }
+    }
+    // DDL side (review N6): `DROP TABLE` / `TRUNCATE` / `ALTER
+    // TABLE` / `RENAME` / `VACUUM FULL` / `DROP INDEX` take an
+    // ACCESS EXCLUSIVE lock on each target table, exactly as
+    // PostgreSQL's relation locks do: they wait (bounded by the
+    // statement cancel token, deadlock-detected) behind another
+    // session's `FOR UPDATE`/`FOR SHARE` tuple locks instead of
+    // writing through. Acquired here — the single choke point
+    // every DDL plan (standalone, WAL-replicated, Raft) funnels
+    // through — targeting only tables that currently exist, so a
+    // missing-name error from the executor itself never leaves
+    // an orphan lock row. Autocommit releases at statement end
+    // (below); inside a block the lock is held to block end,
+    // except that a same-session DROP/RENAME clears the dropped
+    // name's rows at once (the table is gone; PostgreSQL keeps
+    // no lock row for it either).
+    let ddl_tables = ddl_lock_tables(engine, plan);
+    let mut ddl_new: Vec<String> = Vec::new();
+    for table in &ddl_tables {
+        match engine.acquire_current_lock(
+            table,
+            super::locks::LockMode::AccessExclusive,
+            super::locks::LockWait::Wait,
+            stats.cancel_token(),
+        ) {
+            Ok(super::locks::AcquireOutcome::Granted { preexisting }) => {
+                if !preexisting {
+                    ddl_new.push(table.clone());
+                }
+            }
+            Ok(super::locks::AcquireOutcome::Skipped) => {
+                unreachable!("LockWait::Wait never skips")
+            }
+            Err(e) => {
+                if !writer_in_tx {
+                    for t in &ddl_new {
+                        engine
+                            .lock_manager()
+                            .release(super::locks::current_lock_key(), t);
+                    }
+                }
+                return Err(e);
             }
         }
     }
@@ -1054,7 +1154,7 @@ pub fn execute_plan<'a>(
                 execute_compress(engine, table, *date)
             }
         }
-        LogicalPlan::Vacuum { tables, date } => {
+        LogicalPlan::Vacuum { tables, date, .. } => {
             let result = if repl_wal_ready(engine)? {
                 repl_vacuum(engine, tables, *date, stats.cancel_token())
             } else {
@@ -1253,6 +1353,46 @@ pub fn execute_plan<'a>(
             "SELECT is dispatched by the engine entry point".into(),
         )),
     };
+    // Review round 2 N2: if DDL raced this writer statement, surface
+    // a retryable 40001 in every case — before the fix a DROP/RENAME
+    // produced 42P01, DROP COLUMN 42804, and ALTER/SEAL could return
+    // success after retrying internally. Cancellation keeps its own
+    // SQLSTATE so statement timeout still reports 57014.
+    let handle_invalidated = match (touch_table, &touched_handle) {
+        (Some(table), Some(handle)) => {
+            handle.is_retired()
+                || handle.layout_generation() != touched_layout_generation
+                || !engine
+                    .lookup_table_real(table)
+                    .is_ok_and(|cur| Arc::ptr_eq(&cur, handle))
+        }
+        _ => false,
+    };
+    let result = if handle_invalidated && !matches!(result, Err(Error::Cancelled(_))) {
+        match result {
+            Err(Error::SchemaChanged(msg)) => Err(Error::SchemaChanged(msg)),
+            _ => Err(Error::SchemaChanged(format!(
+                "table {:?} changed during the statement (ALTER/DROP/RENAME/TRUNCATE \
+                 raced it); retry the statement",
+                touch_table.unwrap_or("?")
+            ))),
+        }
+    } else {
+        result
+    };
+    if writer_in_tx && result.is_ok() {
+        if let (Some(table), Some(handle)) = (touch_table, &touched_handle) {
+            engine.explicit_tx_record_touched(
+                writer_sid,
+                table,
+                Arc::clone(handle),
+                touched_layout_generation,
+            );
+        }
+    }
+    // (Merge: release every newly acquired writer lock — the plural
+    // form covers multi-table TRUNCATE; main's singular release is
+    // the one-table case of this loop.)
     if !writer_new.is_empty() && !writer_in_tx {
         for table in &writer_new {
             engine
@@ -1260,7 +1400,102 @@ pub fn execute_plan<'a>(
                 .release(super::locks::current_lock_key(), table);
         }
     }
+    // DDL locks (review N6): a same-session DROP TABLE / RENAME
+    // clears the target's lock rows outright once it succeeds —
+    // including a lock row this session held from before the
+    // statement — so `pg_locks` never shows orphans for a table
+    // that no longer exists under that name. Every other DDL
+    // lock taken here releases at statement end in autocommit
+    // and is held to block end inside an explicit block.
+    if result.is_ok()
+        && matches!(
+            plan,
+            LogicalPlan::Drop { .. } | LogicalPlan::RenameTable { .. }
+        )
+    {
+        for t in &ddl_tables {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), t);
+            ddl_new.retain(|x| x != t);
+        }
+    }
+    if !writer_in_tx {
+        for t in &ddl_new {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), t);
+        }
+    }
     result
+}
+
+/// Tables a DDL plan must ACCESS EXCLUSIVE-lock before executing
+/// (review N6), deduplicated, restricted to tables that exist
+/// right now (missing targets keep the executor's own error and
+/// never gain a lock row).
+fn ddl_lock_tables(engine: &crate::Engine, plan: &LogicalPlan) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push_existing = |name: &str, out: &mut Vec<String>| {
+        if engine.lookup_table(name).is_ok() && !out.iter().any(|t| t == name) {
+            out.push(name.to_string());
+        }
+    };
+    match plan {
+        LogicalPlan::Drop { names, .. } => {
+            for n in names {
+                push_existing(n, &mut out);
+            }
+        }
+        // Review round 2 N6: CREATE OR REPLACE replaces/drops an
+        // existing table (same effect as DROP TABLE) and SEAL /
+        // COMPRESS rewrite the table's partition layout; all take
+        // ACCESS EXCLUSIVE against explicit FOR UPDATE/SHARE holders.
+        LogicalPlan::Create {
+            name,
+            or_replace: true,
+            ..
+        }
+        | LogicalPlan::CreateTableAs {
+            name,
+            or_replace: true,
+            ..
+        } => push_existing(name, &mut out),
+        LogicalPlan::Seal { table, .. } | LogicalPlan::Compress { table, .. } => {
+            push_existing(table, &mut out)
+        }
+        LogicalPlan::Truncate { tables, .. } => {
+            for t in tables {
+                push_existing(t, &mut out);
+            }
+        }
+        LogicalPlan::Alter(ap) => push_existing(&ap.table, &mut out),
+        LogicalPlan::RenameTable { old, .. } => push_existing(old, &mut out),
+        LogicalPlan::Vacuum { tables, full, .. } if *full => {
+            if tables.is_empty() {
+                for t in super::pg_compat::user_table_names(engine) {
+                    push_existing(&t, &mut out);
+                }
+            } else {
+                for t in tables {
+                    push_existing(t, &mut out);
+                }
+            }
+        }
+        LogicalPlan::DropIndex { names, .. } => {
+            let targets: Vec<String> = engine
+                .all_indexes()
+                .iter()
+                .filter(|idx| names.iter().any(|n| n == &idx.def.name))
+                .map(|idx| idx.def.table.clone())
+                .collect();
+            for t in &targets {
+                push_existing(t, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Whether this engine logs writes to a WAL (repl configured + WAL open).
@@ -4048,6 +4283,7 @@ fn execute_delete(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
 
     // Pruning (§5.2): an unknown-symbol conjunct empties the
@@ -4485,6 +4721,7 @@ fn execute_delete(
             &staged,
             txid,
             schema_version,
+            layout_generation,
             now_ns,
             total_newly,
             cancel,
@@ -4529,6 +4766,11 @@ fn execute_delete(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during DELETE; retry the statement"
             )));
         }
         for s in &staged {
@@ -4680,6 +4922,7 @@ fn execute_delete_mem(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
 
     let schema = handle.schema();
@@ -4838,6 +5081,11 @@ fn execute_delete_mem(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during DELETE; retry the statement"
             )));
         }
         Ok(())
@@ -5421,6 +5669,7 @@ fn commit_delete_replicated(
     staged: &[StagedDelete],
     txid: u64,
     schema_version: u64,
+    layout_generation: u64,
     now_ns: i64,
     total_newly: u64,
     cancel: Option<&CancelToken>,
@@ -5437,6 +5686,7 @@ fn commit_delete_replicated(
                 .lookup_table(table)
                 .is_ok_and(|h| Arc::ptr_eq(&h, handle))
             || handle.schema_version() != schema_version
+            || handle.layout_generation() != layout_generation
         {
             return Err(Error::SchemaChanged(format!(
                 "table {table:?} changed during DELETE; retry the statement"
@@ -6487,6 +6737,7 @@ fn execute_update(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
     let capture_cols = returning_columns(returning);
     let assigned_cols: BTreeSet<usize> = assignments.iter().map(|(c, _)| *c).collect();
@@ -6872,6 +7123,7 @@ fn execute_update(
             &staged,
             txid,
             schema_version,
+            layout_generation,
             now_ns,
             total_matched,
             cancel,
@@ -6964,6 +7216,11 @@ fn execute_update(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during UPDATE; retry the statement"
             )));
         }
         for (i, s) in staged.iter().enumerate() {
@@ -7120,6 +7377,7 @@ fn execute_update_mem(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
     let schema = handle.schema();
     let capture_cols = returning_columns(returning);
@@ -7317,6 +7575,11 @@ fn execute_update_mem(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during UPDATE; retry the statement"
             )));
         }
         Ok(())
@@ -7542,6 +7805,7 @@ fn commit_update_replicated(
     staged: &[StagedUpdate],
     txid: u64,
     schema_version: u64,
+    layout_generation: u64,
     now_ns: i64,
     total_matched: u64,
     cancel: Option<&CancelToken>,
@@ -7556,6 +7820,7 @@ fn commit_update_replicated(
                 .lookup_table(table)
                 .is_ok_and(|h| Arc::ptr_eq(&h, handle))
             || handle.schema_version() != schema_version
+            || handle.layout_generation() != layout_generation
         {
             return Err(Error::SchemaChanged(format!(
                 "table {table:?} changed during UPDATE; retry the statement"
@@ -8403,6 +8668,10 @@ fn execute_truncate(
             Err(e) => return Err(e),
         };
         let schema = handle.schema().to_vec();
+        // Signal in-flight writers that the table contents are being
+        // replaced (review round 2 N2): their commit recheck observes
+        // the generation bump and aborts with retryable 40001.
+        handle.bump_layout_generation();
         let result = execute_delete(
             engine,
             name,
@@ -8423,9 +8692,18 @@ fn execute_truncate(
         // committed: leave the live index intact so other sessions
         // still see the committed rows and a ROLLBACK restores them;
         // COMMIT rebuilds the index after publishing the tombstones.
+        // (Merge note: main's unconditional clear+bump becomes a
+        // conditional clear plus an unconditional bump — the bump
+        // still invalidates other writers'/blocks' captured layout
+        // generations (also bumped pre-delete above), while the
+        // conditional clear preserves the staged-delete index.
+        // The pre-delete bump already fires for staged deletes too;
+        // this second bump keeps main's post-replacement signal so
+        // a writer racing the delete machinery is still caught.)
         if !(engine.explicit_tx_is_active_current() && !handle.is_in_memory()) {
             handle.pk_index().clear();
         }
+        handle.bump_layout_generation();
         if restart_identity {
             for def in &schema {
                 if let Some(ColumnDefault::NextVal(seq_id)) = def.default {

@@ -562,10 +562,21 @@ pub fn create_snapshot(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // Index build/persist temp files (background `.sidx.tmp`
+        // sidecar builds and `.sql.tmp` definition publishes) are
+        // renamed into place by other threads without taking the
+        // snapshot's locks: they can vanish between the walk and
+        // the phase-1 read (the `snapshot_carries_index_definitions`
+        // ~1-in-6 `Io(NotFound)` flake). Like the other staging
+        // temps above they are never snapshot data — on the
+        // follower the definition rides `.indexes/<name>.sql` and
+        // derived sidecars are rebuilt from it.
         if fname.ends_with(".bm.tmp")
             || fname == ".deleted.tmp"
             || fname.ends_with(".bin.tmp")
             || fname == ".updated.tmp"
+            || fname.ends_with(".sidx.tmp")
+            || fname.ends_with(".sql.tmp")
         {
             continue;
         }
