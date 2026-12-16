@@ -32,6 +32,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::sql::value::QueryResult;
@@ -279,6 +280,63 @@ pub struct RoleCatalog {
     /// Bumped on every mutation; per-session effective sets are cached
     /// against it (O(1) check per statement between mutations).
     pub version: u64,
+}
+
+/// R5-4 commit-coordination state for role-catalog mutations. The
+/// snapshot->mutate->install step is optimistic (brief
+/// `roles_write_lock` only, see `mutate_catalog`); the expensive,
+/// blocking parts of a commit — `.roles` fsync (standalone) and
+/// WAL/Raft proposal+ack (replicated) — happen *outside* that lock,
+/// coordinated here:
+///
+/// * `persisted_version` / `pending` / `persisting`: group-commit
+///   `.roles` persistence. One flusher writes the newest pending
+///   snapshot (tmp+fsync+rename) while concurrent committers wait
+///   only until *their* version (or a newer cumulative snapshot) is
+///   durable, so N concurrent role DDLs share one fsync instead of
+///   queueing N serialized fsyncs under the old lock.
+/// * `next_proposal_ticket` / `abandoned_tickets`: replicated
+///   proposals must reach the WAL in catalog-version order (each
+///   record is a full snapshot; an out-of-order older snapshot would
+///   regress followers). Tickets are assigned atomically with the
+///   in-memory install in `mutate_catalog`, and a committer waits
+///   for its ticket turn before proposing — without holding
+///   `roles_write_lock`, so logins, checks and object DDL proceed.
+#[derive(Debug, Default)]
+pub(crate) struct RolesCommitState {
+    /// Highest catalog version known durable in `.roles` on disk.
+    pub persisted_version: u64,
+    /// Newest snapshot waiting for the group-commit flusher.
+    pub pending: Option<RoleCatalog>,
+    /// A flusher thread is currently writing `pending` snapshots out.
+    pub persisting: bool,
+    /// Last persist failure `(version, message)`; committers waiting
+    /// on that version (or older) surface it instead of hanging.
+    pub persist_error: Option<(u64, String)>,
+    /// Ticket whose proposal turn is current (tickets start at 1).
+    pub next_proposal_ticket: u64,
+    /// Tickets abandoned by cancelled/failed committers; the turn
+    /// advancer skips them so one dead committer cannot wedge the
+    /// sequencer.
+    pub abandoned_tickets: std::collections::BTreeSet<u64>,
+}
+
+/// RAII handle for a held replicated-proposal turn (R5-4): dropping
+/// it (on success, error, or panic unwind) advances the sequencer so
+/// the next mutation's proposal can proceed in version order.
+pub(crate) struct RolesProposalGuard<'a> {
+    engine: &'a crate::Engine,
+    ticket: u64,
+    active: bool,
+}
+
+impl Drop for RolesProposalGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.engine.finish_roles_proposal_turn(self.ticket);
+        }
+    }
 }
 
 impl RoleCatalog {
@@ -2184,12 +2242,27 @@ impl crate::Engine {
             );
             RoleCatalog::default()
         });
+        let version = cat.version;
         *self.roles.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(cat);
+        // The loaded file already holds this version durably.
+        let mut st = self
+            .roles_commit_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.persisted_version = st.persisted_version.max(version);
     }
 
-    /// Persist `cat` to `<root>/.roles` (atomic temp-file + rename +
-    /// fsync, like `.views/`). In-memory engines keep it in RAM only.
-    pub(crate) fn persist_roles(&self, cat: &RoleCatalog) -> Result<()> {
+    fn commit_state(&self) -> std::sync::MutexGuard<'_, RolesCommitState> {
+        self.roles_commit_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Physical `.roles` write (atomic temp-file + rename + fsync,
+    /// like `.views/`). Callers hold `roles_file_lock`; in-memory
+    /// engines keep the catalog in RAM only. Does not touch
+    /// `persisted_version` — callers update it after success.
+    fn write_roles_file(&self, cat: &RoleCatalog) -> Result<()> {
         if let Some(path) = self.roles_dir_file() {
             if let Some(parent) = path.parent() {
                 create_dir_all_private(parent)?;
@@ -2227,11 +2300,185 @@ impl crate::Engine {
         Ok(())
     }
 
-    /// Install `cat` as the live catalog (memory + disk) and repair
-    /// session state: sessions whose user was dropped (or whose
-    /// current role was dropped) are terminated / reset.
+    /// Synchronously persist `cat` to `<root>/.roles` (apply path).
+    /// Version-guarded: a snapshot at or below the already-durable
+    /// version is skipped (catalogs are cumulative, so the durable
+    /// file already contains its changes). Physical writes are
+    /// serialized by `roles_file_lock` (the tmp path is fixed).
+    pub(crate) fn persist_roles(&self, cat: &RoleCatalog) -> Result<()> {
+        if self.roles_dir_file().is_none() {
+            return Ok(());
+        }
+        let _file_guard = self.roles_file_lock.lock();
+        {
+            let st = self.commit_state();
+            if st.persisted_version >= cat.version {
+                return Ok(());
+            }
+        }
+        self.write_roles_file(cat)?;
+        let mut st = self.commit_state();
+        st.persisted_version = st.persisted_version.max(cat.version);
+        if st
+            .persist_error
+            .as_ref()
+            .is_some_and(|(v, _)| *v <= cat.version)
+        {
+            st.persist_error = None;
+        }
+        self.roles_commit_cond.notify_all();
+        Ok(())
+    }
+
+    /// Group-commit persist for the standalone commit path (R5-4):
+    /// records `cat` as the newest pending snapshot and returns once
+    /// a version >= `cat.version` is durable. The first caller (or a
+    /// waiter after a failed flush) becomes the flusher and writes
+    /// outside every catalog lock; concurrent committers coalesce
+    /// onto the same fsync instead of serializing one fsync each
+    /// behind `roles_write_lock`. Durability-before-ack is preserved:
+    /// no caller returns successfully before its version is on disk.
+    pub(crate) fn persist_roles_coalesced(&self, cat: &RoleCatalog) -> Result<()> {
+        if self.roles_dir_file().is_none() {
+            return Ok(());
+        }
+        let version = cat.version;
+        let mut st = self.commit_state();
+        if st.persisted_version >= version {
+            return Ok(());
+        }
+        if let Some(err) = &st.persist_error {
+            if err.0 >= version {
+                return Err(Error::Io(std::io::Error::other(err.1.clone())));
+            }
+        }
+        let replace = match &st.pending {
+            Some(p) => version > p.version,
+            None => true,
+        };
+        if replace {
+            st.pending = Some(cat.clone());
+        }
+        if st.persisting {
+            // Waiter: sleep until our version is durable or the
+            // flusher reports failure for it.
+            loop {
+                let (st2, timeout) = self
+                    .roles_commit_cond
+                    .wait_timeout(st, Duration::from_millis(200))
+                    .unwrap_or_else(|p| p.into_inner());
+                st = st2;
+                if st.persisted_version >= version {
+                    return Ok(());
+                }
+                if let Some(err) = &st.persist_error {
+                    if err.0 >= version {
+                        return Err(Error::Io(std::io::Error::other(err.1.clone())));
+                    }
+                }
+                if timeout.timed_out() && !st.persisting {
+                    // Flusher exited without persisting our version:
+                    // the success path always drains `pending` before
+                    // clearing `persisting`, but the error path may
+                    // leave a waiter's snapshot queued with
+                    // `persisting == false` — taken over here, keeping
+                    // the newest queued snapshot (ours or a newer
+                    // waiter's) and writing it as the new flusher.
+                    // (Previously this required `pending.is_none()`,
+                    // which a queued waiter's own snapshot defeats:
+                    // the waiter would loop forever.)
+                    let replace = match &st.pending {
+                        Some(p) => version > p.version,
+                        None => true,
+                    };
+                    if replace {
+                        st.pending = Some(cat.clone());
+                    }
+                    break;
+                }
+            }
+        }
+        // Flusher path (first caller, or takeover after wait): claim
+        // the flusher role and drain pending snapshots until none
+        // remain, writing without holding the commit-state lock.
+        st.persisting = true;
+        loop {
+            let to_write = st.pending.take();
+            let Some(to_write) = to_write else {
+                st.persisting = false;
+                self.roles_commit_cond.notify_all();
+                return if st.persisted_version >= version {
+                    Ok(())
+                } else {
+                    // Our snapshot was superseded by a newer one the
+                    // flusher already wrote is impossible here (we
+                    // just took the newest pending); treat as error
+                    // rather than acknowledging undurably.
+                    Err(Error::Io(std::io::Error::other(
+                        ".roles persist lost its snapshot",
+                    )))
+                };
+            };
+            let write_version = to_write.version;
+            drop(st);
+            let result = {
+                let _file_guard = self.roles_file_lock.lock();
+                self.write_roles_file(&to_write)
+            };
+            st = self.commit_state();
+            match result {
+                Ok(()) => {
+                    st.persisted_version = st.persisted_version.max(write_version);
+                    if st
+                        .persist_error
+                        .as_ref()
+                        .is_some_and(|(v, _)| *v <= write_version)
+                    {
+                        st.persist_error = None;
+                    }
+                    self.roles_commit_cond.notify_all();
+                    if st.pending.is_none() {
+                        st.persisting = false;
+                        self.roles_commit_cond.notify_all();
+                        return Ok(());
+                    }
+                    // Newer snapshot arrived meanwhile: keep flushing.
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    st.persist_error = Some((write_version, msg.clone()));
+                    st.persisting = false;
+                    self.roles_commit_cond.notify_all();
+                    return Err(Error::Io(std::io::Error::other(msg)));
+                }
+            }
+        }
+    }
+
+    /// Install `cat` as the live catalog (disk + memory) and repair
+    /// session state. Version-guarded: a snapshot older than the live
+    /// catalog is ignored (replicated apply is log-ordered, but a
+    /// locally pre-installed optimistic mutation (R5-4) may already
+    /// be ahead of an older snapshot being applied).
     pub(crate) fn install_role_catalog(&self, cat: RoleCatalog) -> Result<()> {
+        if cat.version < self.roles_snapshot().version {
+            return Ok(());
+        }
         self.persist_roles(&cat)?;
+        let _install_guard = self.roles_write_lock.lock();
+        if cat.version < self.roles_snapshot().version {
+            return Ok(());
+        }
+        self.install_in_memory(cat);
+        Ok(())
+    }
+
+    /// Swap `cat` in as the live in-memory catalog (no disk I/O) and
+    /// repair session state: sessions whose user was dropped (or
+    /// whose current role was dropped) are terminated / reset.
+    /// Callers that need atomicity with a version check hold
+    /// `roles_write_lock` across check+call (see `mutate_catalog`).
+    pub(crate) fn install_in_memory(&self, cat: RoleCatalog) {
         let dropped: Vec<String> = {
             let mut guard = self.roles.write().unwrap_or_else(|p| p.into_inner());
             let old = std::mem::replace(&mut *guard, Arc::new(cat.clone()));
@@ -2273,7 +2520,6 @@ impl crate::Engine {
                 s.cached_version = u64::MAX;
             }
         }
-        Ok(())
     }
 
     /// Apply a replicated catalog snapshot (WAL kind 33 apply).
@@ -2314,21 +2560,55 @@ impl crate::Engine {
         })
     }
 
+    /// Optimistic catalog mutation shared by the standalone
+    /// object-lifecycle hooks (R5-4): run `f` on a snapshot clone,
+    /// then install under a brief `roles_write_lock` only if the
+    /// catalog version is still the snapshot's; otherwise re-run
+    /// `f` on the fresh snapshot. `f` must be idempotent on a fresh
+    /// clone and return whether it changed anything. Returns the
+    /// installed catalog (already live in memory; disk persistence
+    /// is the caller's coalesced step). No lock is ever held across
+    /// closure evaluation or disk I/O.
+    fn install_optimistic<F>(&self, mut f: F) -> Option<RoleCatalog>
+    where
+        F: FnMut(&mut RoleCatalog) -> bool,
+    {
+        loop {
+            let base = self.roles_snapshot_arc();
+            let base_version = base.version;
+            let mut cat = (*base).clone();
+            if !f(&mut cat) {
+                return None;
+            }
+            cat.version = base_version.wrapping_add(1);
+            let _guard = self.roles_write_lock.lock();
+            if self.roles_snapshot_arc().version == base_version {
+                self.install_in_memory(cat.clone());
+                return Some(cat);
+            }
+            // A concurrent mutation installed first: retry on the
+            // fresh snapshot so neither update is lost.
+        }
+    }
+
     /// Standalone (non-replicated) counterpart of
     /// [`Self::object_created_record`]: mutate + persist locally.
     pub(crate) fn note_object_created(&self, key: &str) {
-        let _roles_guard = self.roles_write_lock.lock();
-        let mut cat = self.roles_snapshot();
-        if cat.roles.is_empty() {
-            return;
-        }
         let owner = self.session_identity_for(None).current_user;
-        cat.owners.insert(key.to_string(), owner.clone());
-        if !key.starts_with("func:") && !self.view_exists(key) {
-            self.apply_default_privs(&mut cat, &owner, key);
+        let key_owned = key.to_string();
+        let installed = self.install_optimistic(|cat| {
+            if cat.roles.is_empty() {
+                return false;
+            }
+            cat.owners.insert(key_owned.clone(), owner.clone());
+            if !key_owned.starts_with("func:") && !self.view_exists(&key_owned) {
+                self.apply_default_privs(cat, &owner, &key_owned);
+            }
+            true
+        });
+        if let Some(cat) = installed {
+            let _ = self.persist_roles_coalesced(&cat);
         }
-        cat.version = cat.version.wrapping_add(1);
-        let _ = self.install_role_catalog(cat);
     }
 
     fn apply_default_privs(&self, cat: &mut RoleCatalog, creator: &str, table: &str) {
@@ -2356,21 +2636,35 @@ impl crate::Engine {
     }
 
     /// Local deterministic cleanup when a DROP TABLE/VIEW/FUNCTION
-    /// record applies (every node derives the same catalog).
+    /// executes standalone (optimistic install, R5-4: never holds
+    /// `roles_write_lock` across the `.roles` persist).
     pub(crate) fn catalog_object_dropped(&self, key: &str) {
-        let _roles_guard = self.roles_write_lock.lock();
-        self.catalog_object_dropped_applied(key);
+        let key_owned = key.to_string();
+        if let Some(cat) = self.install_optimistic(|cat| Self::catalog_drop_inner(cat, &key_owned))
+        {
+            let _ = self.persist_roles_coalesced(&cat);
+        }
     }
 
     /// Apply-path variant of [`Self::catalog_object_dropped`]: the
     /// caller is already inside the ordered WAL/raft apply path and
-    /// must not re-acquire `roles_write_lock` (the committer may hold
-    /// it across proposal, and apply runs synchronously there).
+    /// installs the snapshot directly (replicated order makes the
+    /// install race-free; `install_role_catalog` version-guards it).
     pub(crate) fn catalog_object_dropped_applied(&self, key: &str) {
         let mut cat = self.roles_snapshot();
         if cat.roles.is_empty() && cat.owners.is_empty() {
             return;
         }
+        if Self::catalog_drop_inner(&mut cat, key) {
+            cat.version = cat.version.wrapping_add(1);
+            let _ = self.install_role_catalog(cat);
+        }
+    }
+
+    /// The drop-cleanup mutation itself; returns whether anything
+    /// changed. Pure function of the catalog (every node derives the
+    /// same result from the same snapshot).
+    fn catalog_drop_inner(cat: &mut RoleCatalog, key: &str) -> bool {
         let mut changed = cat.owners.remove(key).is_some();
         if let Some(func_name) = key.strip_prefix("func:") {
             // Drop every per-overload EXECUTE ACL for this name.
@@ -2410,17 +2704,18 @@ impl crate::Engine {
             changed |= !keep;
             keep
         });
-        if changed {
-            cat.version = cat.version.wrapping_add(1);
-            let _ = self.install_role_catalog(cat);
-        }
+        changed
     }
 
     /// Local deterministic rename of owner/grant keys (RENAME TABLE
-    /// apply on every node).
+    /// standalone; optimistic install, R5-4).
     pub(crate) fn catalog_object_renamed(&self, old: &str, new: &str) {
-        let _roles_guard = self.roles_write_lock.lock();
-        self.catalog_object_renamed_applied(old, new);
+        let (old_owned, new_owned) = (old.to_string(), new.to_string());
+        if let Some(cat) =
+            self.install_optimistic(|cat| Self::catalog_rename_inner(cat, &old_owned, &new_owned))
+        {
+            let _ = self.persist_roles_coalesced(&cat);
+        }
     }
 
     /// Apply-path variant of [`Self::catalog_object_renamed`] (see
@@ -2430,6 +2725,14 @@ impl crate::Engine {
         if cat.roles.is_empty() && cat.owners.is_empty() {
             return;
         }
+        if Self::catalog_rename_inner(&mut cat, old, new) {
+            cat.version = cat.version.wrapping_add(1);
+            let _ = self.install_role_catalog(cat);
+        }
+    }
+
+    /// The rename mutation itself; returns whether anything changed.
+    fn catalog_rename_inner(cat: &mut RoleCatalog, old: &str, new: &str) -> bool {
         let mut changed = false;
         if let Some(owner) = cat.owners.remove(old) {
             cat.owners.insert(new.to_string(), owner);
@@ -2488,10 +2791,7 @@ impl crate::Engine {
                 .insert((new.to_string(), col, grantee, grantor), v);
             changed = true;
         }
-        if changed {
-            cat.version = cat.version.wrapping_add(1);
-            let _ = self.install_role_catalog(cat);
-        }
+        changed
     }
 
     // -- sessions ---------------------------------------------------
@@ -2928,12 +3228,69 @@ impl crate::Engine {
         verify_cleartext(verifier, candidate)
     }
 
-    /// Whether a connection limit applies and is already reached.
+    /// Whether a connection limit applies and is already reached,
+    /// counting live sessions plus in-flight login reservations.
     pub fn role_connection_limit_reached(&self, user: &str) -> bool {
         let Some(def) = self.role_def(user) else {
             return false;
         };
-        def.connlimit >= 0 && (self.role_connection_count(user) as i64) >= def.connlimit
+        def.connlimit >= 0
+            && (self.role_connection_count(user) + self.role_conn_reservation_count(user)) as i64
+                >= def.connlimit
+    }
+
+    /// Reserved (not yet session-registered) logins for `user`.
+    fn role_conn_reservation_count(&self, user: &str) -> usize {
+        self.role_conn_reservations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(user)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Atomically claim a CONNECTION LIMIT slot for a new login
+    /// (R5-4): increments the user's reservation count when a limit
+    /// applies and is not yet reached (sessions + reservations).
+    /// Returns false when the limit is already reached. Callers
+    /// must pair a successful reservation with
+    /// [`Self::release_role_connection`] — normally by transferring
+    /// it to the registered session via
+    /// [`Self::register_role_session`]-time release, or on
+    /// disconnect/auth failure via an RAII guard.
+    pub fn reserve_role_connection(&self, user: &str) -> bool {
+        let Some(def) = self.role_def(user) else {
+            return true;
+        };
+        if def.connlimit < 0 {
+            return true;
+        }
+        let mut reservations = self
+            .role_conn_reservations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let reserved = reservations.get(user).copied().unwrap_or(0);
+        if (self.role_connection_count(user) + reserved) as i64 >= def.connlimit {
+            return false;
+        }
+        *reservations.entry(user.to_string()).or_insert(0) += 1;
+        true
+    }
+
+    /// Release one login reservation previously taken with
+    /// [`Self::reserve_role_connection`]. Idempotent-safe: releasing
+    /// without a matching reservation is a no-op.
+    pub fn release_role_connection(&self, user: &str) {
+        let mut reservations = self
+            .role_conn_reservations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = reservations.get_mut(user) {
+            *v = v.saturating_sub(1);
+            if *v == 0 {
+                reservations.remove(user);
+            }
+        }
     }
 
     /// Internal gateway channel:
@@ -3029,29 +3386,135 @@ fn parse_timestamp_literal(s: &str) -> Result<Option<i64>> {
 }
 
 impl crate::Engine {
-    fn mutate_catalog<'a, F>(
-        &'a self,
-        f: F,
-    ) -> Result<(RoleCatalog, parking_lot::MutexGuard<'a, ()>)>
+    /// Optimistic snapshot -> mutate -> install (R5-4; replaces the
+    /// R4-3 whole-commit `roles_write_lock`).
+    ///
+    /// The closure runs lock-free on a snapshot clone. Installation
+    /// is atomic under a brief `roles_write_lock`: it proceeds only
+    /// if the live catalog version still equals the snapshot's,
+    /// otherwise the closure is re-run against the fresh snapshot
+    /// (closures must therefore be idempotent on a fresh clone —
+    /// they only read `cat`/`eng` and insert/replace rows). This
+    /// keeps the no-lost-update guarantee while never holding a
+    /// lock across validation, hashing, `.roles` fsync, or
+    /// WAL/Raft proposal+ack waits, which were the R5-4 stall.
+    ///
+    /// Returns `(new_catalog, base_catalog, proposal_ticket)`. The
+    /// new catalog is already live in memory (optimistic install);
+    /// `commit_role_catalog` makes it durable/replicated and rolls
+    /// back to `base_catalog` on commit failure. The ticket is
+    /// assigned atomically with the install so replicated proposals
+    /// can be issued in version order via the sequencer.
+    fn mutate_catalog<F>(&self, mut f: F) -> Result<(RoleCatalog, RoleCatalog, u64)>
     where
-        F: FnOnce(&mut RoleCatalog, &Self) -> Result<()>,
+        F: FnMut(&mut RoleCatalog, &Self) -> Result<()>,
     {
-        // Serialize the whole snapshot -> mutate -> commit sequence.
-        // The returned guard must be kept alive by the caller until
-        // the catalog is installed (commit_role_catalog), otherwise
-        // two concurrent role DDL statements can lose an update.
-        let guard = self.roles_write_lock.lock();
-        let engine = self;
-        let mut cat = self.roles_snapshot();
-        // Give mutations based on the virtual bootstrap row a real row
-        // to edit only when the statement targets it explicitly - the
-        // closure handles that via `ensure_real_role`.
-        f(&mut cat, engine)?;
-        cat.next_oid = cat
-            .next_oid
-            .max(cat.roles.values().map(|r| r.oid + 1).max().unwrap_or(11));
-        cat.version = cat.version.wrapping_add(1);
-        Ok((cat, guard))
+        loop {
+            let base = self.roles_snapshot_arc();
+            let base_version = base.version;
+            let mut cat = (*base).clone();
+            // Give mutations based on the virtual bootstrap row a real
+            // row to edit only when the statement targets it
+            // explicitly - the closure handles that via
+            // `ensure_real_role`.
+            f(&mut cat, self)?;
+            cat.next_oid = cat
+                .next_oid
+                .max(cat.roles.values().map(|r| r.oid + 1).max().unwrap_or(11));
+            cat.version = base_version.wrapping_add(1);
+            let _guard = self.roles_write_lock.lock();
+            if self.roles_snapshot_arc().version == base_version {
+                let ticket = self
+                    .roles_ticket
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                self.install_in_memory(cat.clone());
+                return Ok((cat, (*base).clone(), ticket));
+            }
+            // Lost the race: re-run the closure on the fresh snapshot.
+        }
+    }
+
+    /// Roll back an optimistic install after a failed replicated
+    /// commit (R5-4): restore `base` only if our version is still
+    /// live (a later mutation may already have chained onto it, in
+    /// which case the change rides along — the client saw an error,
+    /// a deviation confined to the cancel/error race).
+    pub(crate) fn rollback_role_install(&self, base: &RoleCatalog, failed_version: u64) {
+        let _guard = self.roles_write_lock.lock();
+        if self.roles_snapshot_arc().version == failed_version {
+            self.install_in_memory(base.clone());
+            let mut st = self.commit_state();
+            if st.persisted_version == failed_version {
+                st.persisted_version = base.version;
+            }
+            self.roles_commit_cond.notify_all();
+        }
+    }
+
+    /// Wait for this mutation's replicated-proposal turn (R5-4
+    /// sequencer). Returns a guard that advances the turn on drop,
+    /// whatever the proposal outcome. If the wait is cancelled, the
+    /// ticket is marked abandoned instead so later tickets proceed.
+    pub(crate) fn wait_roles_proposal_turn(
+        &self,
+        ticket: u64,
+        cancel: Option<&crate::sql::cancel::CancelToken>,
+    ) -> Result<RolesProposalGuard<'_>> {
+        let mut st = self.commit_state();
+        if st.next_proposal_ticket == 0 {
+            st.next_proposal_ticket = 1;
+        }
+        loop {
+            Self::advance_roles_turn_locked(&mut st);
+            if st.next_proposal_ticket >= ticket {
+                return Ok(RolesProposalGuard {
+                    engine: self,
+                    ticket,
+                    active: true,
+                });
+            }
+            if let Err(e) = crate::sql::exec::check_token_pub(cancel) {
+                st.abandoned_tickets.insert(ticket);
+                Self::advance_roles_turn_locked(&mut st);
+                self.roles_commit_cond.notify_all();
+                return Err(e);
+            }
+            let (st2, _) = self
+                .roles_commit_cond
+                .wait_timeout(st, Duration::from_millis(5))
+                .unwrap_or_else(|p| p.into_inner());
+            st = st2;
+        }
+    }
+
+    /// Advance the proposal turn past completed/abandoned tickets.
+    fn advance_roles_turn_locked(st: &mut RolesCommitState) {
+        if st.next_proposal_ticket == 0 {
+            st.next_proposal_ticket = 1;
+        }
+        while st.abandoned_tickets.remove(&st.next_proposal_ticket) {
+            st.next_proposal_ticket = st.next_proposal_ticket.wrapping_add(1);
+            if st.next_proposal_ticket == 0 {
+                st.next_proposal_ticket = 1;
+            }
+        }
+    }
+
+    /// Mark a held proposal turn finished and wake the next ticket.
+    pub(crate) fn finish_roles_proposal_turn(&self, ticket: u64) {
+        let mut st = self.commit_state();
+        if st.next_proposal_ticket == ticket {
+            st.next_proposal_ticket = ticket.wrapping_add(1);
+            if st.next_proposal_ticket == 0 {
+                st.next_proposal_ticket = 1;
+            }
+            Self::advance_roles_turn_locked(&mut st);
+        } else {
+            st.abandoned_tickets.insert(ticket);
+            Self::advance_roles_turn_locked(&mut st);
+        }
+        self.roles_commit_cond.notify_all();
     }
 
     fn ensure_real_role(&self, cat: &mut RoleCatalog, name: &str) -> Result<RoleDef> {
@@ -3114,10 +3577,13 @@ impl crate::Engine {
             if let Some(res) = self.try_internal_role_query(&toks, &ident) {
                 return Some(res);
             }
-            // ALTER TABLE ... OWNER TO (also handled here so the
-            // planner never sees the unsupported form).
-            if first == "alter" && second == "table" {
-                if let Some(res) = self.try_alter_table_owner(&toks, &ident, cancel) {
+            // ALTER TABLE|VIEW|SEQUENCE|FUNCTION ... OWNER TO (also
+            // handled here so the planner never sees the unsupported
+            // form). R5-2: ALTER VIEW OWNER TO was missing, which
+            // made the view owner-rights model untestable via the
+            // supported path.
+            if first == "alter" && matches!(second, "table" | "view" | "sequence" | "function") {
+                if let Some(res) = self.try_alter_object_owner(second, &toks, &ident, cancel) {
                     return Some(res);
                 }
             }
@@ -3169,15 +3635,23 @@ impl crate::Engine {
         )
     }
 
-    fn try_alter_table_owner(
+    /// `ALTER TABLE|VIEW|SEQUENCE|FUNCTION [IF EXISTS] <name>
+    /// [(argtypes)] OWNER TO <role>` with PostgreSQL semantics
+    /// (R5-2): the caller must own the object (or be superuser) and
+    /// be able to SET ROLE to the new owner; the new owner must
+    /// exist. Replicated and persisted through the shared
+    /// role-catalog commit. Returns `None` for non-OWNER forms so
+    /// the planner keeps handling (or refusing) them as before.
+    fn try_alter_object_owner(
         &self,
+        kind: &str,
         toks: &[Tok],
         ident: &IdentitySnapshot,
         cancel: Option<&crate::sql::cancel::CancelToken>,
     ) -> Option<Result<QueryResult>> {
         let mut cur = Cursor::new(toks);
         cur.eat_word("alter");
-        cur.eat_word("table");
+        cur.eat_word(kind);
         // optional IF EXISTS
         let if_exists = if cur.eat_word("if") {
             cur.eat_word("exists");
@@ -3185,7 +3659,23 @@ impl crate::Engine {
         } else {
             false
         };
-        let table = cur.object_name()?;
+        let name = cur.object_name()?;
+        if kind == "function" && cur.eat_sym('(') {
+            // Skip the (unused for ownership) argument-type list.
+            let mut depth = 1i32;
+            while depth > 0 {
+                match cur.next() {
+                    Some(Tok::Sym('(')) => depth += 1,
+                    Some(Tok::Sym(')')) => depth -= 1,
+                    Some(_) => {}
+                    None => {
+                        return Some(Err(parse_error(
+                            "unterminated argument list in ALTER FUNCTION",
+                        )))
+                    }
+                }
+            }
+        }
         if !cur.eat_word("owner") {
             return None;
         }
@@ -3197,20 +3687,36 @@ impl crate::Engine {
             None => return Some(Err(parse_error("expected role name after OWNER TO"))),
         };
         if !cur.at_end() {
-            return Some(Err(parse_error(
-                "unexpected trailing tokens in ALTER TABLE OWNER TO",
-            )));
+            return Some(Err(parse_error(format!(
+                "unexpected trailing tokens in ALTER {} OWNER TO",
+                kind.to_ascii_uppercase()
+            ))));
         }
-        if !self.table_exists(&table) {
+        let tag = format!("ALTER {}", kind.to_ascii_uppercase());
+        let exists = match kind {
+            "table" => self.table_exists(&name),
+            "view" => self.view_exists(&name),
+            "sequence" => self.roles_snapshot().sequences.contains_key(&name),
+            _ => !self.user_functions_named(&name).is_empty(),
+        };
+        if !exists {
             if if_exists {
-                return Some(command("ALTER TABLE"));
+                return Some(command(&tag));
             }
-            return Some(Err(Error::TableNotFound(table.clone())));
+            return Some(Err(match kind {
+                "function" => Error::UndefinedFunction(name.clone()),
+                _ => Error::TableNotFound(name.clone()),
+            }));
         }
         if self.role_def(&new_owner).is_none() {
             return Some(Err(Error::UndefinedRole(new_owner.clone())));
         }
-        if let Err(e) = self.require_owner(ident, &table, &table) {
+        let key = if kind == "function" {
+            format!("func:{name}")
+        } else {
+            name.clone()
+        };
+        if let Err(e) = self.require_owner(ident, &key, &name) {
             return Some(Err(e));
         }
         // N1: PostgreSQL requires the current role to be a member of
@@ -3224,19 +3730,12 @@ impl crate::Engine {
                 "must be able to SET ROLE \"{new_owner}\""
             ))));
         }
-        let _roles_guard = self.roles_write_lock.lock();
-        let res: Result<RoleCatalog> = {
-            let mut cat = self.roles_snapshot();
-            cat.owners.insert(table.clone(), new_owner.clone());
-            cat.version = cat.version.wrapping_add(1);
-            Ok(cat)
-        };
-        match res {
-            Ok(cat) => Some(crate::sql::exec::commit_role_catalog(
-                self,
-                cat,
-                "ALTER TABLE",
-                cancel,
+        match self.mutate_catalog(|cat, _eng| {
+            cat.owners.insert(key.clone(), new_owner.clone());
+            Ok(())
+        }) {
+            Ok((cat, base, ticket)) => Some(crate::sql::exec::commit_role_catalog(
+                self, cat, &base, ticket, &tag, cancel,
             )),
             Err(e) => Some(Err(e)),
         }
@@ -3472,7 +3971,7 @@ impl crate::Engine {
             Some(Some(pw)) => make_verifiers(pw, &name)?,
             _ => (String::new(), String::new()),
         };
-        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
             for r in &opts.in_role {
                 if !cat.roles.contains_key(r) && r != &name {
                     return Err(Error::UndefinedRole(r.clone()));
@@ -3514,7 +4013,7 @@ impl crate::Engine {
             }
             Ok(())
         })?;
-        crate::sql::exec::commit_role_catalog(self, cat, "CREATE ROLE", cancel)
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, "CREATE ROLE", cancel)
     }
 
     fn stmt_alter_role(
@@ -3554,7 +4053,7 @@ impl crate::Engine {
             if self.role_def(&name).is_none() {
                 return Err(Error::UndefinedRole(name.clone()));
             }
-            let (cat, _guard) = self.mutate_catalog(|cat, eng| {
+            let (cat, base, ticket) = self.mutate_catalog(|cat, eng| {
                 let mut role = eng.ensure_real_role(cat, &name)?;
                 cat.roles.remove(&name);
                 role.name = new_name.clone();
@@ -3720,7 +4219,14 @@ impl crate::Engine {
                     s.cached_version = u64::MAX;
                 }
             }
-            return crate::sql::exec::commit_role_catalog(self, cat, "ALTER ROLE", cancel);
+            return crate::sql::exec::commit_role_catalog(
+                self,
+                cat,
+                &base,
+                ticket,
+                "ALTER ROLE",
+                cancel,
+            );
         }
         // SET / RESET configuration forms: accepted as no-ops
         // (documented; role config storage is out of scope).
@@ -3774,7 +4280,7 @@ impl crate::Engine {
             _ => (String::new(), String::new()),
         };
         let has_password_opt = opts.password.is_some();
-        let (cat, _guard) = self.mutate_catalog(|cat, eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, eng| {
             let mut role = eng.ensure_real_role(cat, &name)?;
             if let Some(v) = opts.login {
                 role.login = v;
@@ -3812,7 +4318,7 @@ impl crate::Engine {
             cat.roles.insert(name.clone(), role);
             Ok(())
         })?;
-        crate::sql::exec::commit_role_catalog(self, cat, "ALTER ROLE", cancel)
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, "ALTER ROLE", cancel)
     }
 
     fn stmt_drop_role(
@@ -3864,7 +4370,7 @@ impl crate::Engine {
         if drop_names.is_empty() {
             return command("DROP ROLE");
         }
-        let (cat, _guard) = self.mutate_catalog(|cat, eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, eng| {
             // Last-superuser guard across the whole drop set.
             let supers: Vec<String> = eng
                 .all_role_defs_in(cat)
@@ -3917,7 +4423,7 @@ impl crate::Engine {
             }
             Ok(())
         })?;
-        crate::sql::exec::commit_role_catalog(self, cat, "DROP ROLE", cancel)
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, "DROP ROLE", cancel)
     }
 
     fn stmt_set_role(&self, cur: &mut Cursor, ident: &IdentitySnapshot) -> Result<QueryResult> {
@@ -4376,7 +4882,7 @@ impl crate::Engine {
         }
         let executor = ident.current_user.clone();
         let bootstrap = ident.bootstrap_user.clone();
-        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
             for t in &tables {
                 let owner = cat
                     .owners
@@ -4460,7 +4966,7 @@ impl crate::Engine {
             Ok(())
         })?;
         let tag = if revoke { "REVOKE" } else { "GRANT" };
-        crate::sql::exec::commit_role_catalog(self, cat, tag, cancel)
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, tag, cancel)
     }
 
     fn stmt_grant_membership(
@@ -4543,7 +5049,7 @@ impl crate::Engine {
             }
         }
         let executor = ident.current_user.clone();
-        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
             for m in &members {
                 for r in &roles {
                     if revoke {
@@ -4606,7 +5112,7 @@ impl crate::Engine {
             Ok(())
         })?;
         let tag = if revoke { "REVOKE ROLE" } else { "GRANT ROLE" };
-        crate::sql::exec::commit_role_catalog(self, cat, tag, cancel)
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, tag, cancel)
     }
 
     fn grantor_may_grant_sequence(&self, ident: &IdentitySnapshot, seq: &str, bits: u8) -> bool {
@@ -4723,7 +5229,7 @@ impl crate::Engine {
         }
         let executor = ident.current_user.clone();
         let bootstrap = ident.bootstrap_user.clone();
-        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
             for s in &seqs {
                 let owner = cat
                     .owners
@@ -4768,7 +5274,7 @@ impl crate::Engine {
             Ok(())
         })?;
         let tag = if revoke { "REVOKE" } else { "GRANT" };
-        crate::sql::exec::commit_role_catalog(self, cat, tag, cancel)
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, tag, cancel)
     }
 
     /// `GRANT/REVOKE [EXECUTE|ALL [PRIVILEGES]] ON FUNCTION f[(types)][, ...]`
@@ -4939,7 +5445,7 @@ impl crate::Engine {
             }
         }
         let _ = (cascade, grant_option_for);
-        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
             for f in &funcs {
                 let acl_key = format!("func:{}({})", f.name, f.signature_types());
                 cat.function_acl_managed.insert(acl_key.clone());
@@ -4968,7 +5474,7 @@ impl crate::Engine {
             Ok(())
         })?;
         let tag = if revoke { "REVOKE" } else { "GRANT" };
-        crate::sql::exec::commit_role_catalog(self, cat, tag, cancel)
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, tag, cancel)
     }
 
     fn stmt_create_sequence(
@@ -5101,12 +5607,12 @@ impl crate::Engine {
                 .sequences()
                 .set_value(id, start, false, crate::types::ColumnType::Long);
         }
-        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
-            cat.sequences.insert(def.name.clone(), def);
+        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
+            cat.sequences.insert(def.name.clone(), def.clone());
             cat.owners.insert(name.clone(), owner.clone());
             Ok(())
         })?;
-        crate::sql::exec::commit_role_catalog(self, cat, "CREATE SEQUENCE", cancel)
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, "CREATE SEQUENCE", cancel)
     }
 
     fn stmt_drop_sequence(
@@ -5166,7 +5672,7 @@ impl crate::Engine {
             }
             self.require_owner(ident, n, n)?;
         }
-        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
             for n in &names {
                 cat.sequences.remove(n);
                 cat.owners.remove(n);
@@ -5175,7 +5681,7 @@ impl crate::Engine {
             }
             Ok(())
         })?;
-        crate::sql::exec::commit_role_catalog(self, cat, "DROP SEQUENCE", cancel)
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, "DROP SEQUENCE", cancel)
     }
 
     fn stmt_alter_default_privileges(
@@ -5263,7 +5769,7 @@ impl crate::Engine {
                 return Err(Error::UndefinedRole(g.clone()));
             }
         }
-        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
             for g in &grantees {
                 let entry = cat
                     .default_privs
@@ -5278,7 +5784,14 @@ impl crate::Engine {
             cat.default_privs.retain(|_, b| *b != 0);
             Ok(())
         })?;
-        crate::sql::exec::commit_role_catalog(self, cat, "ALTER DEFAULT PRIVILEGES", cancel)
+        crate::sql::exec::commit_role_catalog(
+            self,
+            cat,
+            &base,
+            ticket,
+            "ALTER DEFAULT PRIVILEGES",
+            cancel,
+        )
     }
 }
 
@@ -5286,21 +5799,348 @@ impl crate::Engine {
 // Plan-level enforcement
 // ---------------------------------------------------------------------------
 
-use crate::sql::plan::{LogicalPlan, QueryPlan, SourcePlan};
+use crate::sql::expr::Expr;
+use crate::sql::plan::{LogicalPlan, QueryPlan, SelectPlan, SourcePlan};
 
-fn collect_source_tables(
-    source: &SourcePlan,
-    tables: &mut Vec<String>,
-    qualifiers: &mut HashMap<String, String>,
+/// R5-1: the ONE exhaustive privilege walk over a planned query tree.
+///
+/// A single recursive traversal of `QueryPlan` / `SelectPlan` /
+/// `SourcePlan` / `Expr` collecting, in one pass:
+/// * every real table/view a statement touches (`tables` + qualifier
+///   map, for table-level checks),
+/// * every column referenced per underlying table (`cols`, for
+///   column-level SELECT grants) — from every expression slot of
+///   every select (projection, WHERE, GROUP BY, HAVING, ORDER BY,
+///   DISTINCT ON, aggregate and window arguments/keys), from join
+///   `ON`/`USING`/window-join expressions, and crucially from
+///   subqueries embedded in expressions at any depth (scalar, IN,
+///   EXISTS, ANY/ALL) by recursing into their plans with their own
+///   scope — the path the pre-R5-1 collector never visited, which
+///   let `SELECT a, (SELECT b FROM t LIMIT 1) FROM t` leak column
+///   `b` to a `SELECT(a)`-only role,
+/// * every expanded view (`views`) for owner-rights checks.
+///
+/// Every match in the walk is exhaustive with no wildcard arm:
+/// adding an `Expr`, `QueryPlan`, `SourcePlan`, aggregate/window
+/// registry, or select-slot field without handling it here is a
+/// compile error, so a future plan node cannot silently become a
+/// new hiding place for ungranted columns. `eng` is optional:
+/// callers that only need tables/qualifiers/views (lock checks)
+/// pass `None` and join-ON column attribution (which needs table
+/// schemas) is skipped.
+struct PrivCollector {
+    tables: Vec<String>,
+    quals: HashMap<String, String>,
+    cols: HashMap<String, Vec<String>>,
+    views: Vec<(String, QueryPlan)>,
+    too_deep: bool,
+}
+
+impl PrivCollector {
+    fn new() -> Self {
+        Self {
+            tables: Vec::new(),
+            quals: HashMap::new(),
+            cols: HashMap::new(),
+            views: Vec::new(),
+            too_deep: false,
+        }
+    }
+
+    fn add_table(&mut self, name: &str) {
+        if !self.tables.iter().any(|t| t == name) {
+            self.tables.push(name.to_string());
+        }
+    }
+
+    fn add_col(&mut self, table: &str, col: &str) {
+        if table.is_empty() {
+            return;
+        }
+        let v = self.cols.entry(table.to_string()).or_default();
+        if !v.iter().any(|c| c == col) {
+            v.push(col.to_string());
+        }
+    }
+}
+
+const PRIV_WALK_MAX_DEPTH: usize = 256;
+
+/// Entry point: walk a whole query plan into a fresh collector.
+fn priv_collect(eng: Option<&crate::Engine>, query: &QueryPlan) -> PrivCollector {
+    let mut c = PrivCollector::new();
+    priv_walk_query(eng, query, &mut c, 0);
+    c
+}
+
+fn priv_walk_query(
+    eng: Option<&crate::Engine>,
+    query: &QueryPlan,
+    c: &mut PrivCollector,
+    depth: usize,
 ) {
+    if depth > PRIV_WALK_MAX_DEPTH {
+        c.too_deep = true;
+        return;
+    }
+    match query {
+        QueryPlan::Select(sel) => priv_walk_select(eng, sel, c, depth),
+        QueryPlan::Union(u) => {
+            priv_walk_query(eng, &u.left, c, depth + 1);
+            priv_walk_query(eng, &u.right, c, depth + 1);
+            for o in &u.order_by {
+                priv_walk_expr(eng, &o.expr, c, depth + 1);
+            }
+        }
+        QueryPlan::SetOp(s) => {
+            priv_walk_query(eng, &s.left, c, depth + 1);
+            priv_walk_query(eng, &s.right, c, depth + 1);
+            for o in &s.order_by {
+                priv_walk_expr(eng, &o.expr, c, depth + 1);
+            }
+        }
+    }
+}
+
+/// Every expression slot of a select that can reference columns or
+/// embed subqueries. Grouping sets and DISTINCT ON included; the
+/// aggregate/window registries carry the arguments of the
+/// `Expr::Aggregate`/`Expr::Window` references in projections.
+fn priv_select_exprs(sel: &SelectPlan) -> Vec<&Expr> {
+    let mut out: Vec<&Expr> = Vec::new();
+    for p in &sel.projection {
+        out.push(&p.expr);
+    }
+    if let Some(e) = &sel.where_expr {
+        out.push(e);
+    }
+    for e in &sel.group_by {
+        out.push(e);
+    }
+    for leg in &sel.grouping_sets {
+        for e in leg {
+            out.push(e);
+        }
+    }
+    if let Some(e) = &sel.having {
+        out.push(e);
+    }
+    for e in &sel.distinct_on {
+        out.push(e);
+    }
+    for o in &sel.order_by {
+        out.push(&o.expr);
+    }
+    for a in &sel.aggregates {
+        if let Some(e) = &a.arg {
+            out.push(e);
+        }
+        for e in &a.extra_args {
+            out.push(e);
+        }
+        for o in &a.order_by {
+            out.push(&o.expr);
+        }
+    }
+    for w in &sel.windows {
+        if let Some(e) = &w.arg {
+            out.push(e);
+        }
+        if let Some(e) = &w.default {
+            out.push(e);
+        }
+        for e in &w.partition_by {
+            out.push(e);
+        }
+        for o in &w.order_by {
+            out.push(&o.expr);
+        }
+    }
+    out
+}
+
+/// Attribute referenced column indexes of `sel` (its own scope) to
+/// underlying tables: fast path through `schema`, complex path
+/// through the flattened `columns` + qualifier map.
+fn priv_attribute_select(
+    sel: &SelectPlan,
+    idxs: &std::collections::BTreeSet<usize>,
+    c: &mut PrivCollector,
+) {
+    if sel.source.is_none() {
+        if let Some(t) = &sel.table {
+            for &idx in idxs {
+                if let Some(col) = sel.schema.get(idx) {
+                    c.add_col(t, &col.name);
+                }
+            }
+        }
+        return;
+    }
+    for &idx in idxs {
+        let Some(col) = sel.columns.get(idx) else {
+            continue;
+        };
+        let table = match &col.underlying {
+            Some(u) => Some(u.clone()),
+            None => c.quals.get(&col.qualifier).cloned(),
+        };
+        if let Some(t) = table {
+            c.add_col(&t, &col.name);
+        }
+    }
+}
+
+fn priv_walk_select(
+    eng: Option<&crate::Engine>,
+    sel: &SelectPlan,
+    c: &mut PrivCollector,
+    depth: usize,
+) {
+    // Source first: registers tables/qualifiers/views (and recurses
+    // into derived/CTE bodies with their own scopes).
+    if let Some(src) = &sel.source {
+        priv_walk_source(eng, src, c, depth + 1);
+    } else if let Some(t) = &sel.table {
+        c.add_table(t);
+        c.quals.insert(t.clone(), t.clone());
+    }
+    // Own-scope columns: planner's referenced set unioned with every
+    // column index appearing in any expression slot (the union
+    // guards plans rebuilt after planning, e.g. DISTINCT ON /
+    // QUALIFY rewrites, whose referenced set lags their exprs).
+    let mut idxs: std::collections::BTreeSet<usize> = sel.referenced_columns.clone();
+    let exprs = priv_select_exprs(sel);
+    for e in &exprs {
+        e.collect_columns(&mut idxs);
+    }
+    if let Some(sample) = &sel.sample_by {
+        idxs.insert(sample.ts_idx);
+        idxs.extend(sample.key_cols.iter().copied());
+    }
+    if let Some(latest) = &sel.latest_on {
+        idxs.insert(latest.ts_idx);
+        idxs.extend(latest.key_cols.iter().copied());
+    }
+    priv_attribute_select(sel, &idxs, c);
+    // Subqueries embedded in expressions: recurse with their own
+    // scope (their columns attribute to their own tables).
+    for e in exprs {
+        priv_walk_expr(eng, e, c, depth + 1);
+    }
+}
+
+/// Output columns of a FROM source as `(underlying table, name)`
+/// pairs, for join-ON attribution. Derived/CTE sides attribute to
+/// `None` (their inner walk covers the base tables); view sides to
+/// the view name; table sides through the engine schema.
+fn priv_source_output(
+    eng: Option<&crate::Engine>,
+    source: &SourcePlan,
+) -> Vec<(Option<String>, String)> {
+    fn renamed(
+        mut cols: Vec<(Option<String>, String)>,
+        aliases: &[String],
+    ) -> Vec<(Option<String>, String)> {
+        for (col, alias) in cols.iter_mut().zip(aliases.iter()) {
+            col.1 = alias.clone();
+        }
+        cols
+    }
+    match source {
+        SourcePlan::Table {
+            name,
+            column_aliases,
+            ..
+        } => {
+            let Some(engine) = eng else {
+                return Vec::new();
+            };
+            if engine.view_exists(name) {
+                return Vec::new();
+            }
+            let cols = engine
+                .lookup_table(name)
+                .map(|h| {
+                    h.schema()
+                        .iter()
+                        .map(|cd| (Some(name.clone()), cd.name.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            renamed(cols, column_aliases)
+        }
+        SourcePlan::Derived {
+            query,
+            column_aliases,
+            view,
+            ..
+        } => {
+            let cols: Vec<(Option<String>, String)> = query
+                .output_names()
+                .into_iter()
+                .map(|n| (view.clone(), n))
+                .collect();
+            renamed(cols, column_aliases)
+        }
+        SourcePlan::CteRef {
+            query,
+            column_aliases,
+            cte_column_aliases,
+            ..
+        } => {
+            let cols: Vec<(Option<String>, String)> = query
+                .output_names()
+                .into_iter()
+                .map(|n| (None, n))
+                .collect();
+            let cols = renamed(cols, cte_column_aliases);
+            renamed(cols, column_aliases)
+        }
+        SourcePlan::Join { output, .. } => output
+            .iter()
+            .map(|col| {
+                let table = col.underlying.clone().or_else(|| {
+                    if !col.qualifier.is_empty() {
+                        Some(col.qualifier.clone())
+                    } else {
+                        None
+                    }
+                });
+                (table, col.name.clone())
+            })
+            .collect(),
+    }
+}
+
+fn priv_attribute_against(
+    cols: &[(Option<String>, String)],
+    idxs: &std::collections::BTreeSet<usize>,
+    c: &mut PrivCollector,
+) {
+    for &idx in idxs {
+        if let Some((Some(table), name)) = cols.get(idx) {
+            c.add_col(table, name);
+        }
+    }
+}
+
+fn priv_walk_source(
+    eng: Option<&crate::Engine>,
+    source: &SourcePlan,
+    c: &mut PrivCollector,
+    depth: usize,
+) {
+    if depth > PRIV_WALK_MAX_DEPTH {
+        c.too_deep = true;
+        return;
+    }
     match source {
         SourcePlan::Table { name, alias, .. } => {
-            if !tables.contains(name) {
-                tables.push(name.clone());
-            }
-            qualifiers.insert(name.clone(), name.clone());
+            c.add_table(name);
+            c.quals.insert(name.clone(), name.clone());
             if let Some(a) = alias {
-                qualifiers.insert(a.clone(), name.clone());
+                c.quals.insert(a.clone(), name.clone());
             }
         }
         SourcePlan::Derived {
@@ -5312,195 +6152,178 @@ fn collect_source_tables(
             if let Some(v) = view {
                 // R4-6: a view is checked via its own ACL; the inner
                 // defining query is checked separately with the view
-                // owner's rights in `check_query_view_owners`.
-                if !tables.contains(v) {
-                    tables.push(v.clone());
-                }
+                // owner's rights (collected in `views`).
+                c.add_table(v);
+                c.views.push((v.clone(), (**query).clone()));
             } else {
-                collect_query_tables(query, tables, qualifiers);
+                priv_walk_query(eng, query, c, depth + 1);
             }
             if !qualifier.is_empty() {
                 // Derived columns have no single underlying table;
-                // map the qualifier to nothing (column checks fall
-                // back to table-level on the inner tables).
-                qualifiers.insert(qualifier.clone(), String::new());
+                // the inner query's own walk attributes its columns.
+                c.quals.insert(qualifier.clone(), String::new());
             }
         }
         SourcePlan::CteRef {
             query, name, alias, ..
         } => {
-            collect_query_tables(query, tables, qualifiers);
-            qualifiers.insert(name.clone(), String::new());
+            priv_walk_query(eng, query, c, depth + 1);
+            c.quals.insert(name.clone(), String::new());
             if let Some(a) = alias {
-                qualifiers.insert(a.clone(), String::new());
+                c.quals.insert(a.clone(), String::new());
             }
         }
-        SourcePlan::Join { left, right, .. } => {
-            collect_source_tables(left, tables, qualifiers);
-            collect_source_tables(right, tables, qualifiers);
+        SourcePlan::Join {
+            left,
+            right,
+            on,
+            using,
+            window,
+            ..
+        } => {
+            // Join-condition columns are read by the statement and
+            // need SELECT coverage on their underlying tables.
+            let left_cols = priv_source_output(eng, left);
+            let right_cols = priv_source_output(eng, right);
+            let mut combined: Vec<(Option<String>, String)> = Vec::new();
+            combined.extend(left_cols.iter().cloned());
+            combined.extend(right_cols.iter().cloned());
+            if let Some(on_expr) = on {
+                let mut idxs = std::collections::BTreeSet::new();
+                on_expr.collect_columns(&mut idxs);
+                priv_attribute_against(&combined, &idxs, c);
+                priv_walk_expr(eng, on_expr, c, depth + 1);
+            }
+            for u in using {
+                for (table, name) in &combined {
+                    if name == u {
+                        if let Some(t) = table {
+                            c.add_col(t, name);
+                        }
+                    }
+                }
+            }
+            if let Some(w) = window {
+                let mut lidx = std::collections::BTreeSet::new();
+                w.left_time.collect_columns(&mut lidx);
+                priv_attribute_against(&left_cols, &lidx, c);
+                priv_walk_expr(eng, &w.left_time, c, depth + 1);
+                let mut ridx = std::collections::BTreeSet::new();
+                w.right_time.collect_columns(&mut ridx);
+                let shifted: std::collections::BTreeSet<usize> = ridx
+                    .iter()
+                    .map(|i| i.saturating_sub(w.left_width))
+                    .collect();
+                priv_attribute_against(&right_cols, &shifted, c);
+                priv_walk_expr(eng, &w.right_time, c, depth + 1);
+            }
+            priv_walk_source(eng, left, c, depth + 1);
+            priv_walk_source(eng, right, c, depth + 1);
         }
     }
 }
 
-fn collect_query_tables(
-    query: &QueryPlan,
+/// Exhaustive expression walk: recurse every child expression and
+/// every embedded subquery plan. No wildcard arm — a new `Expr`
+/// variant fails compilation until it is handled here.
+fn priv_walk_expr(eng: Option<&crate::Engine>, expr: &Expr, c: &mut PrivCollector, depth: usize) {
+    if depth > PRIV_WALK_MAX_DEPTH {
+        c.too_deep = true;
+        return;
+    }
+    match expr {
+        Expr::Literal(_) => {}
+        Expr::Default => {}
+        Expr::Column { .. } => {}
+        Expr::Unary { expr, .. } => priv_walk_expr(eng, expr, c, depth + 1),
+        Expr::Binary { left, right, .. } => {
+            priv_walk_expr(eng, left, c, depth + 1);
+            priv_walk_expr(eng, right, c, depth + 1);
+        }
+        Expr::IsNull { expr, .. } => priv_walk_expr(eng, expr, c, depth + 1),
+        Expr::InList { expr, list, .. } => {
+            priv_walk_expr(eng, expr, c, depth + 1);
+            for x in list {
+                priv_walk_expr(eng, x, c, depth + 1);
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            priv_walk_expr(eng, expr, c, depth + 1);
+            priv_walk_expr(eng, low, c, depth + 1);
+            priv_walk_expr(eng, high, c, depth + 1);
+        }
+        Expr::Like { expr, pattern, .. } => {
+            priv_walk_expr(eng, expr, c, depth + 1);
+            priv_walk_expr(eng, pattern, c, depth + 1);
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                priv_walk_expr(eng, op, c, depth + 1);
+            }
+            for (cond, res) in whens {
+                priv_walk_expr(eng, cond, c, depth + 1);
+                priv_walk_expr(eng, res, c, depth + 1);
+            }
+            if let Some(x) = else_result {
+                priv_walk_expr(eng, x, c, depth + 1);
+            }
+        }
+        Expr::Cast { expr, .. } => priv_walk_expr(eng, expr, c, depth + 1),
+        Expr::Function { args, .. } => {
+            for a in args {
+                priv_walk_expr(eng, a, c, depth + 1);
+            }
+        }
+        Expr::Extract { expr, .. } => priv_walk_expr(eng, expr, c, depth + 1),
+        // Aggregate/Window arguments live in the owning SelectPlan's
+        // registries and are walked by `priv_select_exprs`.
+        Expr::Aggregate { .. } => {}
+        Expr::IsDistinctFrom { left, right, .. } => {
+            priv_walk_expr(eng, left, c, depth + 1);
+            priv_walk_expr(eng, right, c, depth + 1);
+        }
+        Expr::ScalarSubquery { plan, .. } => priv_walk_query(eng, plan, c, depth + 1),
+        Expr::InSubquery { expr, plan, .. } => {
+            priv_walk_expr(eng, expr, c, depth + 1);
+            priv_walk_query(eng, plan, c, depth + 1);
+        }
+        Expr::Window { .. } => {}
+        Expr::AnyAllSubquery { expr, plan, .. } => {
+            priv_walk_expr(eng, expr, c, depth + 1);
+            priv_walk_query(eng, plan, c, depth + 1);
+        }
+        Expr::Exists { plan, .. } => priv_walk_query(eng, plan, c, depth + 1),
+        Expr::StrictNull { args, body, .. } => {
+            for a in args {
+                priv_walk_expr(eng, a, c, depth + 1);
+            }
+            priv_walk_expr(eng, body, c, depth + 1);
+        }
+    }
+}
+
+fn collect_source_tables(
+    source: &SourcePlan,
     tables: &mut Vec<String>,
     qualifiers: &mut HashMap<String, String>,
 ) {
-    match query {
-        QueryPlan::Select(sel) => {
-            if let Some(t) = &sel.table {
-                if !tables.contains(t) {
-                    tables.push(t.clone());
-                }
-                qualifiers.insert(t.clone(), t.clone());
-            }
-            if let Some(src) = &sel.source {
-                collect_source_tables(src, tables, qualifiers);
-            }
-            // Subqueries embedded in expressions/aggregates/windows.
-            let mut subs: Vec<QueryPlan> = Vec::new();
-            let walk_expr = |e: &crate::sql::expr::Expr, subs: &mut Vec<QueryPlan>| {
-                collect_subqueries(e, subs);
-            };
-            for p in &sel.projection {
-                walk_expr(&p.expr, &mut subs);
-            }
-            if let Some(e) = &sel.where_expr {
-                walk_expr(e, &mut subs);
-            }
-            for e in &sel.group_by {
-                walk_expr(e, &mut subs);
-            }
-            if let Some(e) = &sel.having {
-                walk_expr(e, &mut subs);
-            }
-            for o in &sel.order_by {
-                walk_expr(&o.expr, &mut subs);
-            }
-            for a in &sel.aggregates {
-                if let Some(e) = &a.arg {
-                    walk_expr(e, &mut subs);
-                }
-                for e in &a.extra_args {
-                    walk_expr(e, &mut subs);
-                }
-                for o in &a.order_by {
-                    walk_expr(&o.expr, &mut subs);
-                }
-            }
-            for w in &sel.windows {
-                if let Some(e) = &w.arg {
-                    walk_expr(e, &mut subs);
-                }
-                if let Some(e) = &w.default {
-                    walk_expr(e, &mut subs);
-                }
-                for e in &w.partition_by {
-                    walk_expr(e, &mut subs);
-                }
-                for o in &w.order_by {
-                    walk_expr(&o.expr, &mut subs);
-                }
-            }
-            for s in subs {
-                collect_query_tables(&s, tables, qualifiers);
-            }
-        }
-        QueryPlan::Union(u) => {
-            collect_query_tables(&u.left, tables, qualifiers);
-            collect_query_tables(&u.right, tables, qualifiers);
-        }
-        QueryPlan::SetOp(s) => {
-            collect_query_tables(&s.left, tables, qualifiers);
-            collect_query_tables(&s.right, tables, qualifiers);
+    // R5-1: delegate to the one exhaustive walk (no engine: only
+    // tables/qualifiers are needed by lock checks).
+    let mut c = PrivCollector::new();
+    priv_walk_source(None, source, &mut c, 0);
+    for t in c.tables {
+        if !tables.contains(&t) {
+            tables.push(t);
         }
     }
-}
-
-/// Collect every expanded view (name, defining query) reachable from
-/// `query`, without descending into a view's defining query (the
-/// owner-rights check recurses on that query itself).
-fn collect_view_expansions(query: &QueryPlan, out: &mut Vec<(String, QueryPlan)>) {
-    fn from_source(s: &SourcePlan, out: &mut Vec<(String, QueryPlan)>) {
-        match s {
-            SourcePlan::Derived { view, query, .. } => {
-                if let Some(v) = view {
-                    out.push((v.clone(), (**query).clone()));
-                } else {
-                    collect_view_expansions(query, out);
-                }
-            }
-            SourcePlan::CteRef { query, .. } => collect_view_expansions(query, out),
-            SourcePlan::Join { left, right, .. } => {
-                from_source(left, out);
-                from_source(right, out);
-            }
-            SourcePlan::Table { .. } => {}
-        }
-    }
-    match query {
-        QueryPlan::Select(sel) => {
-            if let Some(src) = &sel.source {
-                from_source(src, out);
-            }
-            let mut subs: Vec<QueryPlan> = Vec::new();
-            let walk_expr = |e: &crate::sql::expr::Expr, subs: &mut Vec<QueryPlan>| {
-                collect_subqueries(e, subs);
-            };
-            for p in &sel.projection {
-                walk_expr(&p.expr, &mut subs);
-            }
-            if let Some(e) = &sel.where_expr {
-                walk_expr(e, &mut subs);
-            }
-            for e in &sel.group_by {
-                walk_expr(e, &mut subs);
-            }
-            if let Some(e) = &sel.having {
-                walk_expr(e, &mut subs);
-            }
-            for o in &sel.order_by {
-                walk_expr(&o.expr, &mut subs);
-            }
-            for a in &sel.aggregates {
-                if let Some(e) = &a.arg {
-                    walk_expr(e, &mut subs);
-                }
-                for e in &a.extra_args {
-                    walk_expr(e, &mut subs);
-                }
-                for o in &a.order_by {
-                    walk_expr(&o.expr, &mut subs);
-                }
-            }
-            for w in &sel.windows {
-                if let Some(e) = &w.arg {
-                    walk_expr(e, &mut subs);
-                }
-                if let Some(e) = &w.default {
-                    walk_expr(e, &mut subs);
-                }
-                for e in &w.partition_by {
-                    walk_expr(e, &mut subs);
-                }
-                for o in &w.order_by {
-                    walk_expr(&o.expr, &mut subs);
-                }
-            }
-            for sub in subs {
-                collect_view_expansions(&sub, out);
-            }
-        }
-        QueryPlan::Union(u) => {
-            collect_view_expansions(&u.left, out);
-            collect_view_expansions(&u.right, out);
-        }
-        QueryPlan::SetOp(s) => {
-            collect_view_expansions(&s.left, out);
-            collect_view_expansions(&s.right, out);
-        }
-    }
+    qualifiers.extend(c.quals);
 }
 
 fn collect_subqueries(expr: &crate::sql::expr::Expr, out: &mut Vec<QueryPlan>) {
@@ -5584,76 +6407,10 @@ fn collect_subqueries(expr: &crate::sql::expr::Expr, out: &mut Vec<QueryPlan>) {
     }
 }
 
-/// Referenced column names per table for a query (best effort; used
-/// for column-level SELECT grants).
-fn referenced_columns_by_table(query: &QueryPlan) -> HashMap<String, Vec<String>> {
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
-    fn visit(q: &QueryPlan, out: &mut HashMap<String, Vec<String>>) {
-        match q {
-            QueryPlan::Select(sel) => {
-                // Single-table fast path.
-                if let Some(t) = &sel.table {
-                    if sel.source.is_none() {
-                        let cols: Vec<String> = sel
-                            .referenced_columns
-                            .iter()
-                            .filter_map(|&i| sel.schema.get(i).map(|c| c.name.clone()))
-                            .collect();
-                        out.entry(t.clone()).or_default().extend(cols);
-                    }
-                }
-                if let Some(src) = &sel.source {
-                    let mut tables = Vec::new();
-                    let mut quals: HashMap<String, String> = HashMap::new();
-                    collect_source_tables(src, &mut tables, &mut quals);
-                    for &idx in &sel.referenced_columns {
-                        let Some(col) = sel.columns.get(idx) else {
-                            continue;
-                        };
-                        let table = match &col.underlying {
-                            Some(u) => Some(u.clone()),
-                            None => quals.get(&col.qualifier).cloned(),
-                        };
-                        if let Some(t) = table {
-                            if !t.is_empty() {
-                                out.entry(t).or_default().push(col.name.clone());
-                            }
-                        }
-                    }
-                }
-                // Inner derived/cte queries contribute their own.
-                fn visit_source(s: &SourcePlan, out: &mut HashMap<String, Vec<String>>) {
-                    match s {
-                        SourcePlan::Derived { query, view, .. } => {
-                            if view.is_none() {
-                                visit(query, out);
-                            }
-                        }
-                        SourcePlan::CteRef { query, .. } => visit(query, out),
-                        SourcePlan::Join { left, right, .. } => {
-                            visit_source(left, out);
-                            visit_source(right, out);
-                        }
-                        SourcePlan::Table { .. } => {}
-                    }
-                }
-                if let Some(src) = &sel.source {
-                    visit_source(src, out);
-                }
-            }
-            QueryPlan::Union(u) => {
-                visit(&u.left, out);
-                visit(&u.right, out);
-            }
-            QueryPlan::SetOp(s) => {
-                visit(&s.left, out);
-                visit(&s.right, out);
-            }
-        }
-    }
-    visit(query, &mut out);
-    out
-}
+// (R5-1: `referenced_columns_by_table` was replaced by the single
+// exhaustive walk in `priv_collect` above, which also descends into
+// expression subqueries — the old collector never did, which was
+// the column-grant bypass.)
 
 const SYSTEM_TABLES: &[&str] = &[
     "pg_class",
@@ -5697,11 +6454,18 @@ impl crate::Engine {
     }
 
     fn check_query_select(&self, ident: &IdentitySnapshot, query: &QueryPlan) -> Result<()> {
-        let mut tables: Vec<String> = Vec::new();
-        let mut quals: HashMap<String, String> = HashMap::new();
-        collect_query_tables(query, &mut tables, &mut quals);
-        let cols_by_table = referenced_columns_by_table(query);
-        for t in &tables {
+        // R5-1: one exhaustive walk collects tables, per-table
+        // referenced columns (including inside every expression
+        // subquery), and expanded views.
+        let collected = priv_collect(Some(self), query);
+        if collected.too_deep {
+            return Err(Error::Unsupported(
+                "query nested too deeply for privilege analysis".to_string(),
+            ));
+        }
+        let tables = &collected.tables;
+        let cols_by_table = &collected.cols;
+        for t in tables {
             if self.is_system_table(t) {
                 // S5/N6: password-verifier catalogs are superuser-only;
                 // other system views stay world-readable (masked where
@@ -5732,7 +6496,7 @@ impl crate::Engine {
         }
         // R4-6: evaluating any expanded view's defining query uses the
         // view owner's privileges (PostgreSQL view semantics).
-        self.check_query_view_owners(query)?;
+        self.check_query_view_owners(&collected.views)?;
         // N4: SELECT ... FOR UPDATE/SHARE takes row locks and needs
         // UPDATE on the locked table(s).
         self.check_query_locks(ident, query)
@@ -5760,13 +6524,11 @@ impl crate::Engine {
         }
     }
 
-    fn check_query_view_owners(&self, query: &QueryPlan) -> Result<()> {
-        let mut views: Vec<(String, QueryPlan)> = Vec::new();
-        collect_view_expansions(query, &mut views);
+    fn check_query_view_owners(&self, views: &[(String, QueryPlan)]) -> Result<()> {
         for (view, inner) in views {
-            let owner = self.object_owner(&view);
+            let owner = self.object_owner(view);
             let owner_ident = self.identity_for_owner(&owner);
-            self.check_query_select(&owner_ident, &inner)?;
+            self.check_query_select(&owner_ident, inner)?;
         }
         Ok(())
     }
@@ -5885,6 +6647,25 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// R5-1: every subquery embedded in these expressions must pass
+    /// the full SELECT privilege check (tables + column grants) as
+    /// the caller, wherever the expression sits (INSERT VALUES,
+    /// UPDATE SET/WHERE, DELETE WHERE, RETURNING, ON CONFLICT, ...).
+    fn check_expr_subquery_privs(
+        &self,
+        ident: &IdentitySnapshot,
+        exprs: &[&crate::sql::expr::Expr],
+    ) -> Result<()> {
+        for e in exprs {
+            let mut subs = Vec::new();
+            collect_subqueries(e, &mut subs);
+            for q in &subs {
+                self.check_query_select(ident, q)?;
+            }
+        }
+        Ok(())
+    }
+
     fn check_returning(
         &self,
         ident: &IdentitySnapshot,
@@ -5894,17 +6675,26 @@ impl crate::Engine {
         if returning.is_empty() {
             return Ok(());
         }
+        // R5-1: subqueries inside RETURNING expressions are checked
+        // as SELECTs (previously collected and silently discarded).
+        let returning_exprs: Vec<&crate::sql::expr::Expr> =
+            returning.iter().map(|item| &item.expr).collect();
+        self.check_expr_subquery_privs(ident, &returning_exprs)?;
         // Column indexes in RETURNING expressions refer to the target
         // schema; collect them best-effort.
         let mut cols: Vec<String> = Vec::new();
         if let Ok(handle) = self.lookup_table(table) {
             let schema = handle.schema();
             for item in returning {
-                let mut subs = Vec::new();
-                collect_subqueries(&item.expr, &mut subs);
                 collect_column_refs(&item.expr, &mut cols, schema);
             }
         }
+        // A RETURNING over a view target attributes columns to the
+        // view itself (lookup_table misses views): fall back to the
+        // collected names being empty -> table-level check inside
+        // require_table_priv only when a grant names them; views
+        // reached here were already column-checked by the caller
+        // paths that plan through check_query_select.
         self.require_table_priv(ident, table, PRIV_SELECT, Some(&cols))
     }
 
@@ -5969,6 +6759,7 @@ impl crate::Engine {
             LogicalPlan::CreateView {
                 name,
                 query_sql,
+                columns: _,
                 or_replace,
             } => {
                 if *or_replace && self.view_exists(name) {
@@ -6047,6 +6838,14 @@ impl crate::Engine {
                 if !self.is_system_table(source_table) {
                     self.require_table_priv(&ident, source_table, PRIV_SELECT, None)?;
                 }
+                // R5-1: subqueries embedded in SET/WHERE read as the
+                // caller and need full SELECT coverage.
+                let mut check_exprs: Vec<&crate::sql::expr::Expr> =
+                    assignments.iter().map(|(_, e)| e).collect();
+                if let Some(e) = where_expr {
+                    check_exprs.push(e);
+                }
+                self.check_expr_subquery_privs(&ident, &check_exprs)?;
                 self.check_returning(&ident, table, returning)
             }
             LogicalPlan::DeleteUsing {
@@ -6076,6 +6875,10 @@ impl crate::Engine {
                 }
                 if !self.is_system_table(source_table) {
                     self.require_table_priv(&ident, source_table, PRIV_SELECT, None)?;
+                }
+                // R5-1: subqueries embedded in WHERE read as the caller.
+                if let Some(e) = where_expr {
+                    self.check_expr_subquery_privs(&ident, &[e])?;
                 }
                 self.check_returning(&ident, table, returning)
             }
@@ -6112,21 +6915,63 @@ impl crate::Engine {
                 if let crate::sql::plan::InsertSource::Query(q) = &insert.source {
                     self.check_query_select(&ident, q)?;
                 }
+                // R5-1: subqueries embedded in VALUES expressions read
+                // as the caller and need full SELECT coverage.
+                if let crate::sql::plan::InsertSource::Values(rows) = &insert.source {
+                    let exprs: Vec<&crate::sql::expr::Expr> = rows.iter().flatten().collect();
+                    self.check_expr_subquery_privs(&ident, &exprs)?;
+                }
                 if let Some(oc) = &insert.on_conflict {
-                    if matches!(
-                        oc.action,
-                        crate::sql::plan::OnConflictActionPlan::DoUpdate { .. }
-                    ) {
+                    if let crate::sql::plan::OnConflictActionPlan::DoUpdate {
+                        assignments,
+                        where_expr,
+                    } = &oc.action
+                    {
                         self.require_table_priv(&ident, &insert.table, PRIV_UPDATE, None)?;
+                        // R5-1: DO UPDATE reads target columns in the
+                        // combined scope (target `0..n`, EXCLUDED
+                        // `n..2n`); the target reads need SELECT
+                        // coverage and embedded subqueries are checked
+                        // as caller SELECTs.
+                        let schema = self
+                            .lookup_table(&insert.table)
+                            .map(|h| h.schema().to_vec())
+                            .unwrap_or_default();
+                        let mut refs = std::collections::BTreeSet::new();
+                        let mut check_exprs: Vec<&crate::sql::expr::Expr> = Vec::new();
+                        for (_, e) in assignments {
+                            e.collect_columns(&mut refs);
+                            check_exprs.push(e);
+                        }
+                        if let Some(e) = where_expr {
+                            e.collect_columns(&mut refs);
+                            check_exprs.push(e);
+                        }
+                        let read: Vec<String> = refs
+                            .into_iter()
+                            .filter(|&i| i < schema.len())
+                            .filter_map(|i| schema.get(i).map(|c| c.name.clone()))
+                            .collect();
+                        if !read.is_empty()
+                            && !Self::snapshot_has_table_priv(
+                                &ident,
+                                &insert.table,
+                                PRIV_SELECT,
+                                Some(&read),
+                            )
+                        {
+                            return Err(denied_table(&insert.table));
+                        }
+                        self.check_expr_subquery_privs(&ident, &check_exprs)?;
                     }
                 }
                 self.check_returning(&ident, &insert.table, &insert.returning)
             }
             LogicalPlan::Delete {
                 table,
+                where_expr,
                 referenced_cols,
                 returning,
-                ..
             } => {
                 self.require_table_priv(&ident, table, PRIV_DELETE, None)?;
                 // PostgreSQL: DELETE ... WHERE reads the predicate columns
@@ -6147,14 +6992,18 @@ impl crate::Engine {
                         return Err(denied_table(table));
                     }
                 }
+                // R5-1: subqueries embedded in WHERE read as the caller.
+                if let Some(e) = where_expr {
+                    self.check_expr_subquery_privs(&ident, &[e])?;
+                }
                 self.check_returning(&ident, table, returning)
             }
             LogicalPlan::Update {
                 table,
                 assignments,
+                where_expr,
                 referenced_cols,
                 returning,
-                ..
             } => {
                 // UPDATE privilege: table-level, or column-level on
                 // every assigned column (plus SELECT on read columns).
@@ -6181,6 +7030,14 @@ impl crate::Engine {
                 } else {
                     return Err(denied_table(table));
                 }
+                // R5-1: subqueries embedded in SET/WHERE read as the
+                // caller and need full SELECT coverage.
+                let mut check_exprs: Vec<&crate::sql::expr::Expr> =
+                    assignments.iter().map(|(_, e)| e).collect();
+                if let Some(e) = where_expr {
+                    check_exprs.push(e);
+                }
+                self.check_expr_subquery_privs(&ident, &check_exprs)?;
                 self.check_returning(&ident, table, returning)
             }
             LogicalPlan::Select(query) => self.check_query_select(&ident, query),

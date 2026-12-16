@@ -969,12 +969,26 @@ impl StartupHandler for EnumStartupHandler {
                     format!("role \"{user}\" does not exist"),
                 ))));
             }
-            if self.inner.engine.role_connection_limit_reached(user) {
+            // Atomically reserve a CONNECTION LIMIT slot (R5-4): the
+            // session is only counted once `session_state` registers
+            // it, which happens after ReadyForQuery is sent — two
+            // racing logins could otherwise both pass the check and
+            // exceed the limit. The reservation guard transfers the
+            // slot to the registered session (see `session_state`)
+            // or releases it on auth failure/disconnect.
+            if !self.inner.engine.reserve_role_connection(user) {
                 return Err(PgWireError::UserError(Box::new(err_info(
                     "53300",
                     "sorry, too many clients already".to_string(),
                 ))));
             }
+            client
+                .session_extensions()
+                .insert::<RoleConnReservation>(RoleConnReservation {
+                    engine: Arc::clone(&self.inner.engine),
+                    user: user.clone(),
+                    released: AtomicBool::new(false),
+                });
         }
         match &self.inner.startup {
             StartupKind::Scram(h) => h.on_startup(client, message).await,
@@ -1000,6 +1014,32 @@ impl StartupHandler for EnumStartupHandler {
 /// intentionally never read: dropping it is the whole point.
 #[allow(dead_code)]
 struct PgSessionRegistration(crate::sql::sessions::SessionGuard);
+
+/// RAII CONNECTION LIMIT reservation for one in-flight login (R5-4):
+/// taken at startup before authentication, released exactly once —
+/// either when `session_state` registers the real session (the slot
+/// transfers to the session count) or when the connection's
+/// extensions are dropped (auth failure / disconnect). Dropping the
+/// guard is the release path; `release` is idempotent.
+struct RoleConnReservation {
+    engine: Arc<Engine>,
+    user: String,
+    released: AtomicBool,
+}
+
+impl RoleConnReservation {
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.engine.release_role_connection(&self.user);
+        }
+    }
+}
+
+impl Drop for RoleConnReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 /// Publish one pgwire connection in the shared session registry so SQL
 /// (`pg_stat_activity`, `pg_cancel_backend`) can see it. The guard is
@@ -1222,7 +1262,7 @@ fn session_state<C>(client: &C, engine: &Arc<Engine>) -> Arc<std::sync::Mutex<Se
 where
     C: ClientInfo,
 {
-    client.session_extensions().get_or_insert_with(|| {
+    let state = client.session_extensions().get_or_insert_with(|| {
         let mut state = SessionState::default();
         state.seq_session_id = NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed);
         state.engine = Some(Arc::clone(engine));
@@ -1238,7 +1278,17 @@ where
         let metadata = client.metadata().clone();
         seed_params_from_startup(&metadata, &mut state.params);
         std::sync::Mutex::new(state)
-    })
+    });
+    // R5-4: the registered session now counts against the CONNECTION
+    // LIMIT itself, so release the login reservation taken at
+    // startup (transfers the slot; no gap, no double count). Done
+    // AFTER `get_or_insert_with` returns: pgwire holds the
+    // extensions write lock while running the closure, so touching
+    // the extensions from inside it would deadlock.
+    if let Some(reservation) = client.session_extensions().get::<RoleConnReservation>() {
+        reservation.release();
+    }
+    state
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

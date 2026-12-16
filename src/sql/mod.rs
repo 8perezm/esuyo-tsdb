@@ -309,16 +309,37 @@ pub struct Engine {
     pub(crate) explicit_tx_any_active: std::sync::atomic::AtomicBool,
     /// Multi-user role catalog (`.roles`, WAL kind 33); see `roles`.
     pub(crate) roles: std::sync::RwLock<std::sync::Arc<roles::RoleCatalog>>,
-    /// Serializes role-catalog read-modify-write mutations (snapshot
-    /// -> closure -> commit/install). Held from snapshot through
-    /// commit so concurrent CREATE ROLE / GRANT / REVOKE / ALTER ROLE
-    /// cannot lose each other's updates (R4-3). Not taken inside
-    /// `install_role_catalog` so synchronous WAL apply does not
-    /// deadlock; callers on the apply path already hold it or apply
-    /// an ordered replicated snapshot.
+    /// Serializes the brief snapshot-check + in-memory install step
+    /// of a role-catalog mutation (R5-4): held only for the version
+    /// compare and `Arc` swap, never across `.roles` fsync or
+    /// WAL/Raft proposal waits (those are coordinated by
+    /// `roles_commit_state`). The optimistic retry loop in
+    /// `mutate_catalog` keeps concurrent CREATE ROLE / GRANT /
+    /// REVOKE / ALTER ROLE from losing each other's updates (the
+    /// R4-3 guarantee), without queueing every committer behind the
+    /// previous one's commit I/O.
     pub(crate) roles_write_lock: parking_lot::Mutex<()>,
+    /// R5-4 group-commit persist + ordered-proposal state (see
+    /// `roles::RolesCommitState`), guarded by `roles_commit_lock`
+    /// with `roles_commit_cond` for waiters.
+    pub(crate) roles_commit_lock: std::sync::Mutex<roles::RolesCommitState>,
+    /// Condition variable signalled whenever a persist completes or
+    /// a proposal turn advances.
+    pub(crate) roles_commit_cond: std::sync::Condvar,
+    /// Monotone ticket source for replicated proposal ordering;
+    /// assigned atomically with each in-memory catalog install.
+    pub(crate) roles_ticket: std::sync::atomic::AtomicU64,
+    /// Serializes physical `.roles` file writes (fixed tmp path) for
+    /// the synchronous apply-path persist; held only around the
+    /// write+rename+fsync itself, never around snapshot/mutate.
+    pub(crate) roles_file_lock: parking_lot::Mutex<()>,
     /// Registered wire-session identities keyed by pgwire session id.
     pub(crate) role_sessions: std::sync::Mutex<std::collections::HashMap<u64, roles::SessionRole>>,
+    /// In-flight login reservations per user (R5-4 follow-up): a
+    /// startup that passed the CONNECTION LIMIT check but whose
+    /// session is not registered yet still counts against the limit,
+    /// so two racing logins cannot both slip under it.
+    pub(crate) role_conn_reservations: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     /// Sessions terminated because their role was dropped.
     pub(crate) terminated_role_sessions: std::sync::Mutex<std::collections::HashSet<u64>>,
     /// Bootstrap single `--user` identity (virtual superuser, oid 10).
@@ -367,7 +388,12 @@ impl Engine {
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
             roles: std::sync::RwLock::new(Arc::new(roles::RoleCatalog::default())),
             roles_write_lock: parking_lot::Mutex::new(()),
+            roles_commit_lock: std::sync::Mutex::new(roles::RolesCommitState::default()),
+            roles_commit_cond: std::sync::Condvar::new(),
+            roles_ticket: std::sync::atomic::AtomicU64::new(0),
+            roles_file_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
             notify_hub: Arc::new(notify::NotifyHub::default()),
@@ -419,7 +445,12 @@ impl Engine {
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
             roles: std::sync::RwLock::new(Arc::new(roles::RoleCatalog::default())),
             roles_write_lock: parking_lot::Mutex::new(()),
+            roles_commit_lock: std::sync::Mutex::new(roles::RolesCommitState::default()),
+            roles_commit_cond: std::sync::Condvar::new(),
+            roles_ticket: std::sync::atomic::AtomicU64::new(0),
+            roles_file_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
             notify_hub: Arc::new(notify::NotifyHub::default()),
@@ -598,13 +629,116 @@ impl Engine {
         out
     }
 
+    /// Leading-comment marker carrying a view's explicit column list
+    /// (R5-3) inside its stored SQL text, so the list survives the
+    /// `.views/<name>.sql` files and the `CreateView` replication
+    /// record without a format change.
+    const VIEW_COLS_PREFIX: &'static str = "--esuyo-view-cols:";
+
+    /// Percent-escape one column name for the view-cols header
+    /// (`%`, `,`, CR and LF are the structural characters).
+    fn view_cols_escape(name: &str) -> String {
+        let mut out = String::with_capacity(name.len());
+        for ch in name.chars() {
+            match ch {
+                '%' => out.push_str("%25"),
+                ',' => out.push_str("%2C"),
+                '\r' => out.push_str("%0D"),
+                '\n' => out.push_str("%0A"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    /// Inverse of [`Self::view_cols_escape`]; unknown escapes pass
+    /// through literally.
+    fn view_cols_unescape(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '%' {
+                let a = chars.next();
+                let b = chars.next();
+                match (a, b) {
+                    (Some('2'), Some('5')) => out.push('%'),
+                    (Some('2'), Some('C')) => out.push(','),
+                    (Some('0'), Some('D')) => out.push('\r'),
+                    (Some('0'), Some('A')) => out.push('\n'),
+                    _ => {
+                        out.push('%');
+                        if let Some(x) = a {
+                            out.push(x);
+                        }
+                        if let Some(x) = b {
+                            out.push(x);
+                        }
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Split stored view SQL into its explicit column list (empty
+    /// when the header is absent) and the defining query text.
+    fn split_view_columns(stored: &str) -> (Vec<String>, &str) {
+        let Some(rest) = stored.strip_prefix(Self::VIEW_COLS_PREFIX) else {
+            return (Vec::new(), stored);
+        };
+        let Some(nl) = rest.find('\n') else {
+            return (Vec::new(), stored);
+        };
+        let header = &rest[..nl];
+        let cols = if header.is_empty() {
+            Vec::new()
+        } else {
+            header
+                .split(',')
+                .map(Self::view_cols_unescape)
+                .collect::<Vec<String>>()
+        };
+        (cols, &rest[nl + 1..])
+    }
+
+    /// Encode `columns` (when non-empty) as a leading
+    /// `--esuyo-view-cols:...` comment line over `query_sql` (R5-3).
+    pub(crate) fn encode_view_columns_sql(columns: &[String], query_sql: &str) -> String {
+        if columns.is_empty() {
+            return query_sql.to_string();
+        }
+        let header = columns
+            .iter()
+            .map(|c| Self::view_cols_escape(c))
+            .collect::<Vec<String>>()
+            .join(",");
+        format!("{}{header}\n{query_sql}", Self::VIEW_COLS_PREFIX)
+    }
+
+    /// The explicit column list of view `name` (normalized), empty
+    /// when the view was created without one (or does not exist).
+    pub(crate) fn view_columns(&self, name: &str) -> Vec<String> {
+        let raw = {
+            let views = self.views.read().unwrap_or_else(|p| p.into_inner());
+            views.get(name).cloned()
+        };
+        match raw {
+            Some(stored) => Self::split_view_columns(&stored).0,
+            None => Vec::new(),
+        }
+    }
+
     /// The defining query SQL for view `name` (normalized), if any.
+    /// The explicit-column-list header (R5-3), when present, is
+    /// stripped: callers get the bare defining query.
     pub(crate) fn view_query(&self, name: &str) -> Option<String> {
-        self.views
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(name)
-            .cloned()
+        let raw = {
+            let views = self.views.read().unwrap_or_else(|p| p.into_inner());
+            views.get(name).cloned()
+        }?;
+        Some(Self::split_view_columns(&raw).1.to_string())
     }
 
     /// Whether a view named `name` (normalized) exists.

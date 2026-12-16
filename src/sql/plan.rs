@@ -87,8 +87,15 @@ pub enum LogicalPlan {
     CreateView {
         /// View name (normalized).
         name: String,
-        /// Defining query SQL text.
+        /// Defining query SQL text (the decorrelated form; the
+        /// explicit column list below is encoded into the stored
+        /// text as a leading `--esuyo-view-cols:...` comment line by
+        /// execution, so it survives the stored-SQL and
+        /// replication-record shapes unchanged).
         query_sql: String,
+        /// Explicit `CREATE VIEW name (c1, c2, ...)` column names
+        /// (normalized), empty when no list was given.
+        columns: Vec<String>,
         /// `OR REPLACE` was given.
         or_replace: bool,
     },
@@ -2600,11 +2607,12 @@ fn plan_truncate(tr: &sast::Truncate) -> Result<LogicalPlan> {
     })
 }
 
-/// Plan `CREATE [OR REPLACE] VIEW <name> AS <query>`. The defining
-/// query is validated by planning it now (PostgreSQL validates view
-/// definitions at CREATE) and stored as SQL text for plan-time
-/// expansion. Materialized/secure views and explicit column lists
-/// are unsupported.
+/// Plan `CREATE [OR REPLACE] VIEW <name> [(<col>[, ...])] AS <query>`.
+/// The defining query is validated by planning it now (PostgreSQL
+/// validates view definitions at CREATE) and stored as SQL text for
+/// plan-time expansion. Materialized/secure views are unsupported;
+/// explicit column lists rename the view's output columns
+/// positionally (R5-3).
 fn plan_create_view(
     engine: &crate::Engine,
     cv: &sast::CreateView,
@@ -2619,16 +2627,42 @@ fn plan_create_view(
     if cv.to.is_some() || cv.params.is_some() || !cv.cluster_by.is_empty() {
         return unsupported("CREATE VIEW ... TO / algorithm params / CLUSTER BY");
     }
-    if !cv.columns.is_empty() {
-        return unsupported("CREATE VIEW with an explicit column list");
+    // R5-3: an explicit column list names the view's output columns.
+    let mut columns: Vec<String> = Vec::with_capacity(cv.columns.len());
+    for c in &cv.columns {
+        if c.data_type.is_some() || c.options.is_some() {
+            return unsupported("CREATE VIEW column types/options");
+        }
+        columns.push(norm_ident(&c.name));
     }
     let name = object_name_last(&cv.name)?;
+    // R5-3: `tvf::rewrite` does not descend into CREATE VIEW, so run
+    // the decorrelation/TVF rewrite over the defining query here;
+    // the rewritten (decorrelated) text is what gets stored.
+    let mut stmt = sast::Statement::Query(cv.query.clone());
+    super::tvf::rewrite(engine, &mut stmt)?;
+    let sast::Statement::Query(query) = stmt else {
+        return unsupported("CREATE VIEW query rewrite");
+    };
     // Validate now: replan the parsed query (expansion included, so
     // views over views validate transitively).
-    plan_query(engine, &cv.query, ctx)?;
+    let planned = plan_query(engine, &query, ctx)?;
+    if !columns.is_empty() {
+        let width = planned.output_columns().len();
+        if columns.len() != width {
+            return type_error(format!(
+                "CREATE VIEW {name} has {} column names for {width} view columns",
+                columns.len()
+            ));
+        }
+    }
+    // The column list is carried in `columns`; execution encodes it
+    // into the stored SQL header (see `execute_create_view`).
+    let query_sql = query.to_string();
     Ok(LogicalPlan::CreateView {
         name,
-        query_sql: cv.query.to_string(),
+        query_sql,
+        columns,
         or_replace: cv.or_replace,
     })
 }
@@ -8032,6 +8066,20 @@ fn plan_table_factor(
                         )));
                     }
                 };
+                // R5-3: decorrelation/TVF rewrites never ran over the
+                // stored text (views created before the CREATE-time
+                // rewrite, or replicated verbatim), so apply them at
+                // expansion too. Idempotent on already-rewritten text.
+                let mut stmt = sast::Statement::Query(view_query_ast);
+                super::tvf::rewrite(engine, &mut stmt)?;
+                let view_query_ast = match stmt {
+                    sast::Statement::Query(q) => q,
+                    _ => {
+                        return Err(Error::TypeError(format!(
+                            "view {table:?} definition is not a query"
+                        )));
+                    }
+                };
                 let mut inner_ctx = ctx.clone();
                 inner_ctx.view_depth = ctx.view_depth + 1;
                 inner_ctx.ctes.clear();
@@ -8042,6 +8090,12 @@ fn plan_table_factor(
                 for col in &mut cols {
                     col.qualifier = qualifier.clone();
                     col.underlying = Some(table.clone());
+                }
+                // R5-3: the view's own column list renames first;
+                // use-site `AS alias(c1, ...)` renames on top of it.
+                let view_cols = engine.view_columns(&table);
+                if !view_cols.is_empty() {
+                    apply_column_aliases(&mut cols, &view_cols)?;
                 }
                 apply_column_aliases(&mut cols, &col_aliases)?;
                 return Ok((

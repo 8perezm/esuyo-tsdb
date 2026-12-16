@@ -1040,8 +1040,16 @@ pub fn execute_plan<'a>(
         LogicalPlan::CreateView {
             name,
             query_sql,
+            columns,
             or_replace,
-        } => execute_create_view(engine, name, query_sql, *or_replace, stats.cancel_token()),
+        } => execute_create_view(
+            engine,
+            name,
+            query_sql,
+            columns,
+            *or_replace,
+            stats.cancel_token(),
+        ),
         LogicalPlan::DropView { names, if_exists } => {
             execute_drop_view(engine, names, *if_exists, stats.cancel_token())
         }
@@ -1467,43 +1475,73 @@ fn repl_wal_ready(engine: &crate::Engine) -> Result<bool> {
     }
 }
 
+/// Cancellation probe re-exported for the roles commit sequencer
+/// (R5-4), which polls the token while waiting for its proposal turn.
+pub(crate) fn check_token_pub(cancel: Option<&CancelToken>) -> Result<()> {
+    check_token(cancel)
+}
+
 /// Commit a whole role-catalog mutation (multi-user access control):
 /// replicated nodes log one `RoleCatalog` record (kind 31) and apply
 /// it locally through the shared apply path; standalone engines
 /// persist `<root>/.roles` directly. Mirrors the CreateView shape.
+///
+/// R5-4: the catalog is already installed in memory by
+/// `mutate_catalog` (optimistic install with `base` retained for
+/// rollback) and `ticket` orders replicated proposals. No catalog
+/// lock is held across proposal/ack waits or the `.roles` fsync:
+/// standalone commits group-commit the persist, replicated commits
+/// wait for their sequencer turn (the guard advances the turn on
+/// every exit path) and roll the in-memory install back on failure.
 pub(crate) fn commit_role_catalog(
     engine: &crate::Engine,
     cat: super::roles::RoleCatalog,
+    base: &super::roles::RoleCatalog,
+    ticket: u64,
     tag: &str,
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let text = cat.serialize();
+    let version = cat.version;
     if repl_wal_ready(engine)? {
+        let turn = match engine.wait_roles_proposal_turn(ticket, cancel) {
+            Ok(turn) => turn,
+            Err(e) => {
+                engine.rollback_role_install(base, version);
+                return Err(e);
+            }
+        };
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let record = crate::repl::RecordKind::RoleCatalog { text };
-        #[cfg(feature = "server")]
-        if let Some(rt) = engine.raft_runtime() {
-            let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
-            check_token(cancel)?;
-            rt.propose_blocking(vec![record])?;
-            return Ok(QueryResult::Command {
-                tag: tag.to_string(),
-                rows_affected: 0,
-            });
-        }
-        if !state.is_write_allowed() {
-            return Err(state.read_only_error());
-        }
-        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![record])?;
-        engine.wait_ack_mode(rec.seq)?;
-    } else {
-        engine.install_role_catalog(cat)?;
+        #[allow(unused_variables)]
+        let committed: Result<()> = (|| {
+            #[cfg(feature = "server")]
+            if let Some(rt) = engine.raft_runtime() {
+                let _gate = rt.lock_write_gate();
+                let _barrier = rt.pipeline_barrier_begin(&state)?;
+                rt.wait_applied_through_log(&state)?;
+                check_token(cancel)?;
+                rt.propose_blocking(vec![record])?;
+                return Ok(());
+            }
+            if !state.is_write_allowed() {
+                return Err(state.read_only_error());
+            }
+            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+            let _lock = lock_repl_write_cancellable(engine, cancel)?;
+            let rec = engine.log_and_apply_batch_locked(vec![record])?;
+            engine.wait_ack_mode(rec.seq)?;
+            Ok(())
+        })();
+        drop(turn);
+        committed.inspect_err(|_e| {
+            engine.rollback_role_install(base, version);
+        })?;
+    } else if let Err(e) = engine.persist_roles_coalesced(&cat) {
+        engine.rollback_role_install(base, version);
+        return Err(e);
     }
     Ok(QueryResult::Command {
         tag: tag.to_string(),
@@ -8243,6 +8281,7 @@ fn execute_create_view(
     engine: &crate::Engine,
     name: &str,
     query_sql: &str,
+    columns: &[String],
     or_replace: bool,
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
@@ -8252,13 +8291,16 @@ fn execute_create_view(
     if engine.view_exists(name) && !or_replace {
         return Err(Error::TableExists(name.to_string()));
     }
+    // R5-3: the explicit column list rides along as a leading
+    // comment header in the stored/replicated SQL text.
+    let stored_sql = crate::Engine::encode_view_columns_sql(columns, query_sql);
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let record = crate::repl::RecordKind::CreateView {
             name: name.to_string(),
-            query: query_sql.to_string(),
+            query: stored_sql.clone(),
         };
         let mut records = vec![record];
         if let Some(rec) = engine.object_created_record(name) {
@@ -8284,7 +8326,7 @@ fn execute_create_view(
         let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
-        engine.store_view(name, query_sql)?;
+        engine.store_view(name, &stored_sql)?;
         engine.note_object_created(name);
     }
     Ok(QueryResult::Command {
