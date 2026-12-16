@@ -772,6 +772,7 @@ fn take_opt_value(
     Ok(argv[*i].clone())
 }
 
+#[cfg(feature = "pg-client")]
 fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -780,6 +781,9 @@ fn sql_string_literal(s: &str) -> String {
 /// PostgreSQL wire: connect as the admin user and send the SQL
 /// `BACKUP TO '<dest>' …` statement. Returns the result row
 /// `(dest, wal_seq, term, files, bytes)`.
+/// Requires the `pg-client` feature (tokio-postgres); see the stub
+/// below for builds without it.
+#[cfg(feature = "pg-client")]
 async fn run_online_backup_cli(
     addr: &str,
     user: &str,
@@ -787,6 +791,7 @@ async fn run_online_backup_cli(
     dest: &str,
     incremental_from: Option<&str>,
     rate_limit_mb_s: u64,
+    allow_corrupt: bool,
 ) -> Result<(String, Option<i64>, Option<i64>, i64, i64), String> {
     let (host, port_s) = addr
         .rsplit_once(':')
@@ -825,6 +830,9 @@ async fn run_online_backup_cli(
     if rate_limit_mb_s > 0 {
         sql.push_str(&format!(" RATE LIMIT {rate_limit_mb_s}"));
     }
+    if allow_corrupt {
+        sql.push_str(" ALLOW CORRUPT");
+    }
     let rows = client
         .query(&sql, &[])
         .await
@@ -842,6 +850,28 @@ async fn run_online_backup_cli(
     ))
 }
 
+/// Stub for builds without the `pg-client` feature (see Cargo.toml):
+/// the shipped server excludes the tokio-postgres client stack, so
+/// wire online backup is unavailable with a clear error; offline
+/// backup/restore/verify and SQL `BACKUP TO` (server-side) are
+/// unaffected.
+#[cfg(not(feature = "pg-client"))]
+async fn run_online_backup_cli(
+    _addr: &str,
+    _user: &str,
+    _password_file: Option<&str>,
+    _dest: &str,
+    _incremental_from: Option<&str>,
+    _rate_limit_mb_s: u64,
+    _allow_corrupt: bool,
+) -> Result<(String, Option<i64>, Option<i64>, i64, i64), String> {
+    Err(
+        "admin backup --online: this binary was built without the pg-client feature \
+         (tokio-postgres); rebuild with --features pg-client to back up from a running server"
+            .to_string(),
+    )
+}
+
 /// Backup/restore/verify: `esuyo-server admin backup <data-dir>
 /// <dest>` (offline; server stopped), `admin backup --online
 /// <dest>` (running server, over the wire), `admin restore
@@ -855,6 +885,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
     let mut online = false;
     let mut prefer_follower = false;
     let mut deep = false;
+    let mut allow_corrupt = false;
     let mut addr = "127.0.0.1:5432".to_string();
     let mut user = "esuyo".to_string();
     let mut password_file: Option<String> = None;
@@ -885,6 +916,8 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             prefer_follower = true;
         } else if bool_flag("--deep", &inline_val) {
             deep = true;
+        } else if bool_flag("--allow-corrupt", &inline_val) {
+            allow_corrupt = true;
         } else if name == "--addr" || name == "--listen" {
             match take_opt_value(argv, &mut i, inline_val, &name) {
                 Ok(v) => addr = v,
@@ -985,6 +1018,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                     &positional[0],
                     incremental_from.as_deref(),
                     rate_limit_mb_s,
+                    allow_corrupt,
                 )
                 .await
                 {
@@ -1020,14 +1054,33 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             }
             let src = std::path::Path::new(&positional[0]);
             let dest = std::path::Path::new(&positional[1]);
-            match esuyo_tsdb::ops::backup_data_dir(src, dest) {
+            match esuyo_tsdb::ops::backup_data_dir_allow_corrupt(src, dest, allow_corrupt) {
                 Ok(r) => {
-                    println!(
-                        "BACKUP files={} bytes={} dest={}",
-                        r.files,
-                        r.bytes,
-                        r.dest.display()
-                    );
+                    if r.source_corrupt_files.is_empty() {
+                        println!(
+                            "BACKUP files={} bytes={} dest={} source_verified_files={} \
+                             source_unverified_partitions={}",
+                            r.files,
+                            r.bytes,
+                            r.dest.display(),
+                            r.source_verified_files,
+                            r.source_unverified_partitions
+                        );
+                    } else {
+                        println!(
+                            "BACKUP files={} bytes={} dest={} source_verified_files={} \
+                             source_unverified_partitions={} source_corrupt_files={}",
+                            r.files,
+                            r.bytes,
+                            r.dest.display(),
+                            r.source_verified_files,
+                            r.source_unverified_partitions,
+                            r.source_corrupt_files.len()
+                        );
+                        for s in &r.source_corrupt_files {
+                            eprintln!("esuyo-server admin backup: source_corrupt {s}");
+                        }
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -1045,13 +1098,16 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             let src = std::path::Path::new(&positional[0]);
             let dest = std::path::Path::new(&positional[1]);
             let restore_result = match (&until_raw, &wal_dir) {
-                (None, None) => esuyo_tsdb::ops::restore_backup(src, dest),
+                (None, None) => {
+                    esuyo_tsdb::ops::restore_backup_allow_corrupt(src, dest, allow_corrupt)
+                }
                 (Some(u), Some(w)) => match u.parse::<u64>() {
-                    Ok(seq) => esuyo_tsdb::ops::restore_backup_until(
+                    Ok(seq) => esuyo_tsdb::ops::restore_backup_until_allow_corrupt(
                         src,
                         dest,
                         std::path::Path::new(w),
                         seq,
+                        allow_corrupt,
                     ),
                     Err(_) => {
                         eprintln!(
@@ -1117,6 +1173,12 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                             r.bytes,
                             r.src.display()
                         );
+                    }
+                    if !r.source_corrupt.is_empty() {
+                        for s in &r.source_corrupt {
+                            println!("VERIFY-SOURCE-CORRUPT {s}");
+                        }
+                        return ExitCode::from(1);
                     }
                     ExitCode::SUCCESS
                 }

@@ -175,6 +175,26 @@ empty peers, and followers behind the base converge by snapshot
 install. Any other shape (existing log history or meta coverage)
 is left to the normal startup paths.
 
+Round-3 correction (the end-to-end behaviour above initially did
+not hold): log-base seeding alone is insufficient to bootstrap.
+Openraft reports a node carrying any log id as already initialized,
+so the bootstrap `initialize()` is skipped on a restored node; with
+no persisted membership it stays a voteless learner, never
+campaigns, and no leader is ever elected. Seeding therefore also
+persists the configured peer set as the voting membership at the
+base LogId (exactly what `initialize()` would install) plus an
+uncommitted vote for the restored node in the backup term; normal
+election then takes over at `term + 1`. The manual-mode analogue:
+a restored/snapshot-installed tree has an empty WAL (next seq 1)
+with `applied_seq` at its snapshot base, so leader tail records
+failed `append_at` as a permanent log gap; manual startup now
+resets the empty WAL's floor to the snapshot base for exactly that
+shape, mirroring the Raft seeding. A corrupt source is likewise no
+longer shipped silently: both backup paths verify column files
+against their `.checksums` sidecars and refuse unless explicitly
+allow-corrupt, in which case the manifest marks the files
+(`source_corrupt` lines) and verify/restore refuse by default.
+
 ## Verification status (honest)
 
 Covered by `tests/backup_online.rs` (21 tests: online backup vs

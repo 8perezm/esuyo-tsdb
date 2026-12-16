@@ -6,8 +6,17 @@ description = "Phase 1 storage engine for a Rust time-series database: mmap colu
 license = "Apache-2.0"
 
 [features]
-default = ["server"]
-server = ["dep:pgwire", "dep:tokio", "dep:tokio-util", "dep:tokio-postgres", "dep:async-trait", "dep:futures", "dep:bytes", "dep:sha2", "dep:hmac", "dep:md-5", "dep:pbkdf2", "dep:digest", "dep:openraft", "dep:serde", "dep:serde_json", "dep:getrandom"]
+default = ["server", "pg-client"]
+server = ["dep:pgwire", "dep:tokio", "dep:tokio-util", "dep:async-trait", "dep:futures", "dep:bytes", "dep:sha2", "dep:hmac", "dep:md-5", "dep:pbkdf2", "dep:digest", "dep:openraft", "dep:serde", "dep:serde_json", "dep:getrandom"]
+# PostgreSQL wire *client* (tokio-postgres), used only by
+# `esuyo-server admin backup --online` to send BACKUP TO a running
+# server. Split out of `server` (round-3 INFO) so deployments that
+# never take online backups over the wire can exclude the client
+# stack with `--no-default-features --features server`; defaults are
+# unchanged (default still enables it, owner decision pending).
+# Without it, `admin backup --online` fails with a clear
+# build-feature error and the rest of the server builds/runs as-is.
+pg-client = ["dep:tokio-postgres"]
 # Test-only WAL fault-injection hooks (off by default; see docs/RAFT.md).
 fault-inject = []
 

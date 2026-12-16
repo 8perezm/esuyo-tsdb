@@ -1906,6 +1906,17 @@ pub struct BackupReport {
     /// was cut at; `None` for offline backups.
     pub wal_seq: Option<u64>,
     pub term: Option<u64>,
+    /// Column files verified against their `.checksums` sidecar at
+    /// backup time (prefix CRC matched the recorded checkpointed
+    /// length).
+    pub source_verified_files: usize,
+    /// Partition directories with no `.checksums` sidecar (never
+    /// checkpointed/sealed, or pre-F3 trees): shipped unverified.
+    pub source_unverified_partitions: usize,
+    /// Source column files that failed their sidecar check. Empty
+    /// unless the backup was taken with allow-corrupt; each entry is
+    /// `"<rel> (<detail>)"` and is also recorded in the manifest.
+    pub source_corrupt_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1923,6 +1934,13 @@ pub struct VerifyReport {
     pub wal_seq: Option<u64>,
     pub term: Option<u64>,
     pub kind: String,
+    /// Source-corruption marks recorded in the manifest chain at
+    /// backup time (`source_corrupt` lines). Non-empty means the
+    /// backup was taken allow-corrupt over a source whose column
+    /// files failed their `.checksums` sidecars: plain verification
+    /// still validates the backup bytes themselves, but operators
+    /// (and CLI exit codes) must treat the backup as corrupt-source.
+    pub source_corrupt: Vec<String>,
 }
 
 /// Per-table logical statistics recorded in a v2 manifest.
@@ -1971,6 +1989,11 @@ struct Manifest {
     incr_from_crc: Option<u32>,
     /// CRC of this manifest itself (from its `end` line).
     crc: u32,
+    /// Source-corruption marks (`source_corrupt` lines, v3): column
+    /// files that failed their `.checksums` sidecar check at backup
+    /// time. Only present on allow-corrupt backups; verify reports
+    /// them and restore refuses them unless allow-corrupt.
+    source_corrupt: Vec<String>,
     dirs: Vec<String>,
     files: Vec<ManifestEntry>,
     total_bytes: u64,
@@ -2287,6 +2310,231 @@ fn file_crc(path: &Path) -> OpsResult<FileHash> {
     Ok((total, hasher.finish(), sha.finish_hex()))
 }
 
+/// Outcome of checking a backup source tree against the per-partition
+/// `.checksums` sidecars (round-3 MED: a corrupt column file must not
+/// be backed up silently). `corrupt` entries are
+/// `"<rel> (<detail>)"`, ready for the manifest `source_corrupt` line.
+#[derive(Debug, Clone, Default)]
+struct SourceCheck {
+    verified_files: usize,
+    unverified_partitions: usize,
+    corrupt: Vec<String>,
+}
+
+/// CRC32C of the first `len` bytes of `path`; `None` when the file
+/// ends before `len` bytes (short read).
+fn prefix_crc32c(path: &Path, len: u64) -> OpsResult<Option<u32>> {
+    use std::io::Read;
+    let mut input = fs::File::open(path)?;
+    let mut hasher = Crc32c::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = (remaining.min(buf.len() as u64)) as usize;
+        let n = input.read(&mut buf[..want])?;
+        if n == 0 {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(Some(hasher.finish()))
+}
+
+enum SidecarVerdict {
+    Ok,
+    Mismatch(u32),
+    Shorter(u64),
+    Missing,
+}
+
+/// Verdict of one column file against its recorded sidecar entry.
+fn sidecar_verdict(path: &Path, recorded_len: u64, recorded_crc: u32) -> OpsResult<SidecarVerdict> {
+    let actual_len = match fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SidecarVerdict::Missing),
+        Err(e) => return Err(OpsError::Io(e)),
+    };
+    if actual_len < recorded_len {
+        return Ok(SidecarVerdict::Shorter(actual_len));
+    }
+    match prefix_crc32c(path, recorded_len)? {
+        Some(c) if c == recorded_crc => Ok(SidecarVerdict::Ok),
+        Some(c) => Ok(SidecarVerdict::Mismatch(c)),
+        None => Ok(SidecarVerdict::Shorter(actual_len)),
+    }
+}
+
+/// Partition storage directories under `root` (dirs holding a
+/// `.schema` file), sorted.
+fn find_partition_dirs(root: &Path) -> OpsResult<Vec<PathBuf>> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> OpsResult<()> {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            entries.push(entry?.path());
+        }
+        entries.sort();
+        // Record after recursing so parents precede children only by
+        // sort order anyway; the caller sorts the final list.
+        if dir.join(".schema").is_file() {
+            out.push(dir.to_path_buf());
+        }
+        for path in entries {
+            let ft = fs::symlink_metadata(&path)?.file_type();
+            if ft.is_dir() {
+                walk(&path, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if root.is_dir() {
+        walk(root, &mut out)?;
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Check every partition in the tree at `root` against its
+/// `.checksums` sidecar: each recorded column file must be at least
+/// its recorded (checkpointed) length with a matching prefix CRC32C.
+///
+/// `live_root` is `Some` for online backups, where `root` is the
+/// staged snapshot tree: staged files are capped at the cut seq, so
+/// a staged file shorter than recorded is re-checked against the
+/// live source file (whose append-only prefix is immutable; a live
+/// file that has since met the recorded length proves the difference
+/// is post-cut growth, while a live file still short/mismatching —
+/// or a prefix mismatch in the staged bytes themselves — is source
+/// corruption). A live file gone entirely (generation replaced
+/// mid-backup) is unverified, never corrupt, so concurrent VACUUM/
+/// compaction cannot false-refuse a healthy backup. Offline backups
+/// pass `None` and are strict: shorter/missing/mismatching recorded
+/// files are corruption. Partitions without a sidecar (never
+/// checkpointed) and compressed generations' absent raw files are
+/// unverified, not corruption.
+fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCheck> {
+    let mut check = SourceCheck::default();
+    for dir in find_partition_dirs(root)? {
+        // Sealed partitions keep column files + sidecar in the
+        // generation directory named by `CURRENT`
+        // (`resolve_storage_dir`); raw partitions store in-place.
+        let storage = crate::partition::resolve_storage_dir(&dir);
+        let rel_path = storage
+            .strip_prefix(root)
+            .map(|r| r.to_path_buf())
+            .unwrap_or_default();
+        let rel_dir = rel_path.to_string_lossy().replace('\\', "/");
+        let sidecar_name = crate::partition::CHECKSUMS_FILE;
+        let sidecar_rel = if rel_dir.is_empty() {
+            sidecar_name.to_string()
+        } else {
+            format!("{rel_dir}/{sidecar_name}")
+        };
+        let sidecar_path = storage.join(sidecar_name);
+        if !sidecar_path.is_file() {
+            check.unverified_partitions += 1;
+            continue;
+        }
+        let bytes = match fs::read(&sidecar_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                check.unverified_partitions += 1;
+                continue;
+            }
+            Err(e) => return Err(OpsError::Io(e)),
+        };
+        let entries = match crate::partition::parse_checksums(&bytes) {
+            Ok(v) => v,
+            Err(detail) => {
+                check.corrupt.push(format!(
+                    "{sidecar_rel} (malformed .checksums sidecar: {detail})"
+                ));
+                continue;
+            }
+        };
+        let compressed = crate::compression::generation_is_compressed(&storage);
+        for (name, recorded_len, recorded_crc) in &entries {
+            let rel_file = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            let staged_path = storage.join(name);
+            // Live re-check for staged-short/missing files (online).
+            let live_verdict = |check: &mut SourceCheck| -> OpsResult<()> {
+                let Some(live) = live_root else {
+                    return Ok(());
+                };
+                let live_path = live.join(&rel_path).join(name);
+                match sidecar_verdict(&live_path, *recorded_len, *recorded_crc)? {
+                    SidecarVerdict::Ok => check.verified_files += 1,
+                    SidecarVerdict::Missing => {
+                        // Generation replaced underfoot: unverified.
+                    }
+                    SidecarVerdict::Shorter(actual) => check.corrupt.push(format!(
+                        "{rel_file} (shorter than recorded in .checksums: {actual} < {recorded_len} bytes)"
+                    )),
+                    SidecarVerdict::Mismatch(c) => check.corrupt.push(format!(
+                        "{rel_file} (prefix CRC mismatch vs .checksums: recorded {recorded_crc:08x} \
+                         over {recorded_len} bytes, computed {c:08x})"
+                    )),
+                }
+                Ok(())
+            };
+            match sidecar_verdict(&staged_path, *recorded_len, *recorded_crc)? {
+                SidecarVerdict::Ok => check.verified_files += 1,
+                SidecarVerdict::Mismatch(c) => check.corrupt.push(format!(
+                    "{rel_file} (prefix CRC mismatch vs .checksums: recorded {recorded_crc:08x} \
+                     over {recorded_len} bytes, computed {c:08x})"
+                )),
+                SidecarVerdict::Shorter(actual) => {
+                    if live_root.is_some() {
+                        live_verdict(&mut check)?;
+                    } else {
+                        check.corrupt.push(format!(
+                            "{rel_file} (shorter than recorded in .checksums: {actual} < {recorded_len} bytes)"
+                        ));
+                    }
+                }
+                SidecarVerdict::Missing => {
+                    if compressed {
+                        // Compressed generations legitimately have no
+                        // raw column files (see verify_partition_checksums_report).
+                        continue;
+                    }
+                    if live_root.is_some() {
+                        live_verdict(&mut check)?;
+                    } else {
+                        check.corrupt.push(format!(
+                            "{rel_file} (recorded in .checksums but missing from source)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    check.corrupt.sort();
+    check.corrupt.dedup();
+    Ok(check)
+}
+
+/// Refuse a backup whose source failed its sidecar checks, unless
+/// the operator explicitly allowed corrupt sources. The error names
+/// every offending file.
+fn refuse_corrupt_source(check: &SourceCheck, allow_corrupt: bool) -> OpsResult<()> {
+    if !allow_corrupt && !check.corrupt.is_empty() {
+        return Err(corrupt(format!(
+            "backup refused: {} source column file(s) failed their .checksums sidecar check \
+             ({}); re-run with --allow-corrupt (SQL: ALLOW CORRUPT) to ship a backup \
+             explicitly marked source_corrupt instead",
+            check.corrupt.len(),
+            check.corrupt.join("; ")
+        )));
+    }
+    Ok(())
+}
+
 fn create_parent_dirs(path: &Path) -> OpsResult<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2311,6 +2559,21 @@ fn create_parent_dirs(path: &Path) -> OpsResult<()> {
 /// torn mix of live files. The root `.lock` file itself is lock
 /// state and is never backed up.
 pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
+    backup_data_dir_allow_corrupt(src, dest, false)
+}
+
+/// [`backup_data_dir`] with an explicit corrupt-source policy: when
+/// `allow_corrupt` is false (the default) a source column file that
+/// fails its `.checksums` sidecar refuses the backup before any
+/// destination bytes are written; when true the backup ships with
+/// the failures recorded as manifest `source_corrupt` lines (plain
+/// verify reports them, restore refuses them) instead of silently
+/// presenting damaged data as a valid backup.
+pub fn backup_data_dir_allow_corrupt(
+    src: &Path,
+    dest: &Path,
+    allow_corrupt: bool,
+) -> OpsResult<BackupReport> {
     let src_meta = fs::metadata(src).map_err(|e| {
         invalid(format!(
             "backup source {} is not accessible: {e}",
@@ -2336,6 +2599,11 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
     let _lock_guard = lock_for_offline("back up", src)?;
 
     let (dirs, files) = collect_tree(src)?;
+    // Round-3 MED: refuse to silently ship a source whose column
+    // files fail their `.checksums` sidecars. Checked before any
+    // destination bytes are written (strict offline semantics).
+    let source_check = scan_tree_source(src, None)?;
+    refuse_corrupt_source(&source_check, allow_corrupt)?;
     let data_root = dest.join(BACKUP_DATA_DIR);
     create_dir_0700(&data_root)?;
     set_dir_mode_0700(dest);
@@ -2346,6 +2614,7 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
     let mut manifest = Manifest {
         version: 3,
         kind: "offline".to_string(),
+        source_corrupt: source_check.corrupt.clone(),
         dirs,
         ..Manifest::default()
     };
@@ -2377,6 +2646,9 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
         bytes: verify.bytes,
         wal_seq: None,
         term: None,
+        source_verified_files: source_check.verified_files,
+        source_unverified_partitions: source_check.unverified_partitions,
+        source_corrupt_files: source_check.corrupt.clone(),
     })
 }
 
@@ -2443,6 +2715,11 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
         }
         if let (Some(parent), Some(pcrc)) = (&manifest.incr_from, manifest.incr_from_crc) {
             body.push_str(&format!("incr_from\t{}\t{pcrc:08x}\n", escape_rel(parent)));
+        }
+        if v3 {
+            for s in &manifest.source_corrupt {
+                body.push_str(&format!("source_corrupt\t{}\n", escape_rel(s)));
+            }
         }
     }
     for rel in &manifest.dirs {
@@ -2603,6 +2880,11 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
+            Some("source_corrupt") if fields.len() == 2 && version >= 3 => {
+                manifest.source_corrupt.push(unescape_rel(fields[1])?);
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
             Some("dir") if fields.len() == 2 => {
                 let rel = unescape_rel(fields[1])?;
                 rel_path_from_slash(&rel)?;
@@ -2728,6 +3010,10 @@ struct ResolvedBackup {
     total_bytes: u64,
     /// Every link from leaf to root ancestor.
     chain: Vec<PathBuf>,
+    /// Aggregated `source_corrupt` marks across the whole chain
+    /// (sorted, deduped): any link taken allow-corrupt over a
+    /// failing source marks the effective backup.
+    source_corrupt: Vec<String>,
 }
 
 impl ResolvedBackup {
@@ -2745,6 +3031,7 @@ impl ResolvedBackup {
             incr_from: self.leaf.incr_from.clone(),
             incr_from_crc: self.leaf.incr_from_crc,
             crc: self.leaf.crc,
+            source_corrupt: self.source_corrupt.clone(),
             dirs: self.dirs.clone(),
             files: self
                 .files
@@ -2871,6 +3158,15 @@ fn resolve_chain(backup_dir: &Path) -> OpsResult<ResolvedBackup> {
             sources.push(leaf_dir.clone());
         }
     }
+    let mut source_corrupt: Vec<String> = Vec::new();
+    for m in &manifests {
+        for s in &m.source_corrupt {
+            if !source_corrupt.contains(s) {
+                source_corrupt.push(s.clone());
+            }
+        }
+    }
+    source_corrupt.sort();
     Ok(ResolvedBackup {
         leaf: leaf_manifest,
         files,
@@ -2881,6 +3177,7 @@ fn resolve_chain(backup_dir: &Path) -> OpsResult<ResolvedBackup> {
         },
         total_bytes,
         chain: chain_dirs,
+        source_corrupt,
     })
 }
 
@@ -3040,6 +3337,7 @@ pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
         } else {
             resolved.leaf.kind.clone()
         },
+        source_corrupt: resolved.source_corrupt.clone(),
     })
 }
 
@@ -3057,7 +3355,19 @@ pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
 /// again — so no half-restored tree a server could open as valid
 /// is left behind.
 pub fn restore_backup(src_backup: &Path, dest: &Path) -> OpsResult<RestoreReport> {
-    restore_backup_inner(src_backup, dest, None)
+    restore_backup_allow_corrupt(src_backup, dest, false)
+}
+
+/// [`restore_backup`] with an explicit corrupt-source policy: a
+/// backup marked `source_corrupt` (taken allow-corrupt over a source
+/// whose column files failed their `.checksums` sidecars) is refused
+/// before the target is touched unless `allow_corrupt` is set.
+pub fn restore_backup_allow_corrupt(
+    src_backup: &Path,
+    dest: &Path,
+    allow_corrupt: bool,
+) -> OpsResult<RestoreReport> {
+    restore_backup_inner(src_backup, dest, None, allow_corrupt)
 }
 
 /// Restore implementation. `fail_after` is a test hook: when set,
@@ -3067,10 +3377,20 @@ fn restore_backup_inner(
     src_backup: &Path,
     dest: &Path,
     fail_after: Option<usize>,
+    allow_corrupt: bool,
 ) -> OpsResult<RestoreReport> {
     check_no_overlap(src_backup, dest, "backup source", "restore destination")?;
     // Verify first: a corrupt backup must not create/modify the target.
     let resolved = resolve_chain(src_backup)?;
+    if !allow_corrupt && !resolved.source_corrupt.is_empty() {
+        return Err(corrupt(format!(
+            "restore refused: backup is marked source_corrupt ({} source file(s) failed \
+             their .checksums sidecar checks at backup time: {}); restore with \
+             --allow-corrupt to proceed anyway",
+            resolved.source_corrupt.len(),
+            resolved.source_corrupt.join("; ")
+        )));
+    }
     verify_resolved(&resolved)?;
     for link in &resolved.chain {
         check_no_overlap(link, dest, "backup source", "restore destination")?;
@@ -3217,6 +3537,10 @@ pub struct OnlineBackupOptions {
     pub incremental_from: Option<PathBuf>,
     /// Copy-rate ceiling in MiB/s (0 = unlimited).
     pub rate_limit_mb_s: u64,
+    /// Ship a backup of a source whose column files fail their
+    /// `.checksums` sidecars, marked `source_corrupt` in the
+    /// manifest, instead of refusing the backup (round-3 MED).
+    pub allow_corrupt: bool,
     /// `(bytes_copied, planned_bytes)` progress callback.
     pub progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
     /// Cooperative cancellation.
@@ -3394,6 +3718,21 @@ pub fn backup_online(
         sync_tree_files(&staging)?;
         tighten_tree_modes(&staging);
 
+        // Round-3 MED: check the staged snapshot against the
+        // `.checksums` sidecars it shipped with (live-root fallback
+        // for staged-short files; see `scan_tree_source`). Refuses
+        // before any destination bytes are written unless
+        // allow-corrupt, in which case the manifest marks the files.
+        let source_check = scan_tree_source(&staging, Some(&root))?;
+        refuse_corrupt_source(&source_check, opts.allow_corrupt)?;
+        eprintln!(
+            "esuyo-server: online backup source check: verified_files={} \
+             unverified_partitions={} corrupt_files={}",
+            source_check.verified_files,
+            source_check.unverified_partitions,
+            source_check.corrupt.len()
+        );
+
         // Per-table logical stats from the static staging tree.
         let table_names: Vec<String> = snap.tables.iter().map(|t| t.name.clone()).collect();
         let tables = {
@@ -3441,6 +3780,7 @@ pub fn backup_online(
                     .into_owned()
             }),
             incr_from_crc: parent_crc,
+            source_corrupt: source_check.corrupt.clone(),
             dirs,
             ..Manifest::default()
         };
@@ -3511,6 +3851,9 @@ pub fn backup_online(
             bytes: verify.bytes,
             wal_seq: Some(snap.seq),
             term: Some(snap.term),
+            source_verified_files: source_check.verified_files,
+            source_unverified_partitions: source_check.unverified_partitions,
+            source_corrupt_files: source_check.corrupt.clone(),
         })
     })();
 
@@ -3536,6 +3879,14 @@ pub fn backup_online(
 /// row counts and content CRCs against the manifest (v2 backups).
 pub fn verify_backup_deep(backup_dir: &Path) -> OpsResult<VerifyReport> {
     let report = verify_backup(backup_dir)?;
+    if !report.source_corrupt.is_empty() {
+        return Err(corrupt(format!(
+            "deep verify refused: backup is marked source_corrupt ({} source file(s) \
+             failed their .checksums sidecar checks at backup time: {})",
+            report.source_corrupt.len(),
+            report.source_corrupt.join("; ")
+        )));
+    }
     let leaf = read_manifest(backup_dir)?;
     let scratch_root = std::env::temp_dir().join(format!(
         "esuyo-deep-verify-{}-{}",
@@ -3865,6 +4216,18 @@ pub fn restore_backup_until(
     archive_wal: &Path,
     until_seq: u64,
 ) -> OpsResult<RestoreReport> {
+    restore_backup_until_allow_corrupt(src_backup, dest, archive_wal, until_seq, false)
+}
+
+/// [`restore_backup_until`] with an explicit corrupt-source policy
+/// (see [`restore_backup_allow_corrupt`]).
+pub fn restore_backup_until_allow_corrupt(
+    src_backup: &Path,
+    dest: &Path,
+    archive_wal: &Path,
+    until_seq: u64,
+    allow_corrupt: bool,
+) -> OpsResult<RestoreReport> {
     let resolved = resolve_chain(src_backup)?;
     let base_seq = resolved.leaf.wal_seq.ok_or_else(|| {
         invalid(
@@ -3919,7 +4282,7 @@ pub fn restore_backup_until(
         }
     }
     let dest_existed = dest.exists();
-    let report = restore_backup(src_backup, dest)?;
+    let report = restore_backup_allow_corrupt(src_backup, dest, allow_corrupt)?;
     if until_seq == base_seq {
         return Ok(report);
     }
@@ -4361,7 +4724,7 @@ mod tests {
         // empty as found — not a half-restored tree.
         let empty = tmp.path().join("empty");
         fs::create_dir_all(&empty).unwrap();
-        let err = restore_backup_inner(&backup, &empty, Some(0)).unwrap_err();
+        let err = restore_backup_inner(&backup, &empty, Some(0), false).unwrap_err();
         assert!(err.to_string().contains("injected"), "{err}");
         assert!(empty.is_dir());
         assert_eq!(
@@ -4372,7 +4735,7 @@ mod tests {
 
         // Failure into a not-yet-existing target removes it entirely.
         let missing = tmp.path().join("missing-target");
-        assert!(restore_backup_inner(&backup, &missing, Some(0)).is_err());
+        assert!(restore_backup_inner(&backup, &missing, Some(0), false).is_err());
         assert!(!missing.exists());
 
         // The emptied directory is reusable for a full restore.

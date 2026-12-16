@@ -1145,11 +1145,13 @@ pub fn execute_plan<'a>(
             dest,
             incremental_from,
             rate_limit_mb_s,
+            allow_corrupt,
         } => execute_backup(
             engine,
             dest,
             incremental_from.as_deref(),
             *rate_limit_mb_s,
+            *allow_corrupt,
             stats.cancel_token.clone(),
         ),
         LogicalPlan::Drop { names, if_exists } => {
@@ -2606,6 +2608,7 @@ fn execute_backup(
     dest: &str,
     incremental_from: Option<&str>,
     rate_limit_mb_s: u64,
+    allow_corrupt: bool,
     cancel: Option<Arc<CancelToken>>,
 ) -> Result<QueryResult> {
     // HIGH-4 defence in depth (the `sql/mod.rs` funnel refuses
@@ -2619,6 +2622,7 @@ fn execute_backup(
     let opts = crate::ops::OnlineBackupOptions {
         incremental_from: incremental_from.map(std::path::PathBuf::from),
         rate_limit_mb_s,
+        allow_corrupt,
         progress: None,
         cancel,
     };

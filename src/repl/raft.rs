@@ -3866,7 +3866,28 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// election sees a longer log than empty peers, `applied_state`
 /// covers the base, and followers behind the base are healed by
 /// snapshot install instead of silently diverging.
-fn seed_backup_log_base(state: &ReplState, meta_file: &RaftMetaFile, raft_id: u64) -> Result<()> {
+///
+/// Membership and vote are seeded too (when absent): without them
+/// the restored node can never bootstrap a *new* cluster. Openraft
+/// reports a node with any log id as "already initialized", so the
+/// smallest-id bootstrap node's `initialize()` call is skipped —
+/// and a node with no membership is a learner that neither
+/// campaigns nor counts votes, so no election ever happens (the
+/// round-3 review's `raft-new-cluster-from-backup` failure: the
+/// base was seeded, `membership` stayed null, and no leader was
+/// elected). The configured peer set is exactly what
+/// `initialize()` would have installed, so seeding it (at the base
+/// LogId, like a snapshot install persists membership) plus an
+/// uncommitted vote for this node in the backup term lets the
+/// normal election machinery take over: this node campaigns at
+/// `term + 1`, empty peers grant votes against its longer log,
+/// and snapshot install heals them to the base.
+fn seed_backup_log_base(
+    state: &ReplState,
+    meta_file: &RaftMetaFile,
+    raft_id: u64,
+    peers: &BTreeMap<u64, BasicNode>,
+) -> Result<()> {
     let Some(wal) = state.wal() else {
         return Ok(());
     };
@@ -3890,12 +3911,33 @@ fn seed_backup_log_base(state: &ReplState, meta_file: &RaftMetaFile, raft_id: u6
     };
     wal.reset_to(base_seq)?;
     let lid = make_log_id(term, raft_id, base_seq - 1);
+    // The configured peers are the initial voter set of the new
+    // cluster (the same set `initialize(peers_map)` installs on a
+    // pristine bootstrap node).
+    let membership_seed = if meta.membership.is_none() && !peers.is_empty() {
+        let voters: BTreeSet<u64> = peers.keys().copied().collect();
+        let membership = Membership::new(vec![voters], peers.clone());
+        Some(StoredMembership::new(Some(lid), membership))
+    } else {
+        None
+    };
+    let vote_seed = if meta.vote.is_none() && term > 0 {
+        Some(Vote::new(term, raft_id))
+    } else {
+        None
+    };
     meta_file.update(|m| {
         m.purged = Some(lid);
         m.snapshot = Some(lid);
         m.snapshot_installed = Some(lid);
         m.committed = Some(lid);
         m.term_leaders.insert(term, raft_id);
+        if let Some(sm) = membership_seed {
+            m.membership = Some(sm);
+        }
+        if let Some(v) = vote_seed {
+            m.vote = Some(v);
+        }
     })?;
     eprintln!(
         "esuyo-server: raft: seeded log base at wal_seq {base_seq} (term {term}) \
@@ -4025,7 +4067,7 @@ pub async fn start_raft_node(
     // restored tree; new entries append at `wal_seq + 1` on every
     // node. Works for same-id and fresh-id clusters alike (the
     // base LogId's node id is this node's configured raft id).
-    seed_backup_log_base(&state, &meta, cfg.raft_id)?;
+    seed_backup_log_base(&state, &meta, cfg.raft_id, &peers_map)?;
     // A single-voter cluster has nobody to heal from: resetting would
     // only discard its log and leave it unable to elect.
     if cfg.peers.len() > 1 {
@@ -4309,7 +4351,12 @@ mod tests {
         assert_eq!(state.applied_seq(), 10, "seeded applied_seq loaded");
         assert_eq!(state.snapshot_base(), Some((10, 1, Some(1))));
         let meta = RaftMetaFile::open(&state).expect("meta open");
-        seed_backup_log_base(&state, &meta, 1).expect("seed backup log base");
+        let peers: BTreeMap<u64, BasicNode> = BTreeMap::from([
+            (1, BasicNode::new("127.0.0.1:1")),
+            (2, BasicNode::new("127.0.0.1:2")),
+            (3, BasicNode::new("127.0.0.1:3")),
+        ]);
+        seed_backup_log_base(&state, &meta, 1, &peers).expect("seed backup log base");
         let snap = meta.snapshot();
         let lid = make_log_id(1, 1, 9);
         assert_eq!(snap.purged, Some(lid), "base must be recorded purged");
@@ -4320,6 +4367,20 @@ mod tests {
             "base must be recorded snapshot_installed"
         );
         assert_eq!(snap.committed, Some(lid), "base must be recorded committed");
+        // Membership + vote must be seeded too: openraft treats any
+        // node with a log id as already initialized, so without a
+        // persisted membership the bootstrap `initialize()` is
+        // skipped and the node (a learner with no voters) can never
+        // campaign — the round-3 new-cluster deadlock.
+        let seeded = snap.membership.expect("membership must be seeded");
+        assert_eq!(seeded.log_id(), &Some(lid));
+        let voters: Vec<u64> = seeded.voter_ids().collect();
+        assert_eq!(voters, vec![1, 2, 3], "seeded membership voters = peers");
+        assert_eq!(
+            snap.vote,
+            Some(Vote::new(1, 1)),
+            "uncommitted vote in the backup term must be seeded"
+        );
         let wal = state.wal().expect("wal attached");
         assert_eq!(wal.next_seq(), 11, "WAL floor must move to the base seq");
 
@@ -4329,7 +4390,7 @@ mod tests {
         let (_engine2, state2) = make_engine_and_state(&root2, 1);
         _engine2.init_replication().expect("init replication 2");
         let meta2 = RaftMetaFile::open(&state2).expect("meta open 2");
-        seed_backup_log_base(&state2, &meta2, 1).expect("seed no-op");
+        seed_backup_log_base(&state2, &meta2, 1, &peers).expect("seed no-op");
         let snap2 = meta2.snapshot();
         assert_eq!(snap2.purged, None, "mismatched tree must not be seeded");
         assert_eq!(snap2.committed, None);

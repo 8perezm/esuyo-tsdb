@@ -123,16 +123,30 @@ Commands (`backup`/`restore` refuse while a server holds the
 data-dir lock — see below; `verify` is read-only):
 
 ```
-esuyo-server admin backup  <data-dir> <dest>
+esuyo-server admin backup  <data-dir> <dest> [--allow-corrupt]
 esuyo-server admin backup  --online <dest> [--addr host:port] [--user name]
        [--password-file path] [--incremental-from <parent>] [--rate-limit-mb-s <n>]
+       [--allow-corrupt]
 esuyo-server admin restore <backup-dir> <data-dir> [--until <wal_seq> --wal-dir <archive>]
+       [--allow-corrupt]
 esuyo-server admin verify  <backup-dir> [--deep]
 ```
 
-Library equivalents: `esuyo_tsdb::ops::{backup_data_dir, backup_online,
-restore_backup, restore_backup_until, verify_backup, verify_backup_deep,
+Library equivalents: `esuyo_tsdb::ops::{backup_data_dir,
+backup_data_dir_allow_corrupt, backup_online, restore_backup,
+restore_backup_allow_corrupt, restore_backup_until,
+restore_backup_until_allow_corrupt, verify_backup, verify_backup_deep,
 archive_wal_segments}`.
+
+`admin backup --online` additionally needs the `pg-client` Cargo
+feature (tokio-postgres wire client; **on by default**). A minimal
+server built with `--no-default-features --features server` excludes
+the client stack and still builds/runs everything else — that one
+command then fails with a clear "built without the pg-client
+feature" error (offline backup/restore/verify and server-side SQL
+`BACKUP TO` are unaffected). A bare `--no-default-features` build
+(no `server` feature) is not a supported configuration: the library
+frontends are part of the `server` feature.
 
 ### Online backup (running server)
 
@@ -181,6 +195,49 @@ incomplete; a failed backup removes everything it created.
 Library engines need replication state for the cut: every
 `esuyo-server` disk engine has it; a library engine opened without
 `EngineOptions::replication` gets a clear refusal.
+
+### Corrupt sources: backup refuses, or ships explicitly marked
+
+Before copying, both backup paths check every partition's column
+files against its `.checksums` sidecar (§6.3): each recorded file
+must reach its recorded (checkpointed) length with a matching
+prefix CRC32C. Manifest CRCs alone are self-consistent — they are
+computed from whatever bytes were copied — so without this check a
+damaged source (truncated/zeroed/bit-rotted column file) would be
+backed up silently and even pass `verify --deep`.
+
+- **Offline** (`admin backup`, server stopped) is strict: a recorded
+  file that is shorter, missing, prefix-mismatching, or whose
+  sidecar is malformed refuses the backup **before any destination
+  bytes are written**, naming every offending file, e.g.
+  `backup refused: 1 source column file(s) failed their .checksums
+  sidecar check (2026.12.11/t/qty (shorter than recorded …))`.
+- **Online** checks the staged snapshot bytes with the same rules. A
+  staged file shorter than recorded is re-checked against the live
+  source file (append-only prefixes are immutable, so post-cut
+  growth to the recorded length proves a race, while a live file
+  still short/mismatching is corruption); a live file replaced
+  mid-backup (generation GC) is unverified, never corrupt, so
+  concurrent VACUUM/compaction cannot false-refuse a healthy backup.
+- Partitions with **no sidecar** (never checkpointed/sealed, pre-F3
+  trees) ship as *unverified* — counted in the offline summary
+  (`source_unverified_partitions=N`) and the server's online-backup
+  source-check log line — never refused for absence alone.
+
+To ship a backup of a known-damaged source anyway, pass
+`--allow-corrupt` (offline/online CLI, SQL `BACKUP TO … ALLOW
+CORRUPT`, library `*_allow_corrupt` / `OnlineBackupOptions::allow_corrupt`).
+The backup then completes but is **marked**: the manifest gains one
+`source_corrupt\t<rel> (<detail>)` line per failing file, and
+downstream handling refuses by default — plain `admin verify`
+prints `VERIFY-SOURCE-CORRUPT …` lines and exits 1, `verify --deep`
+fails, and `admin restore` refuses (target untouched) unless
+`--allow-corrupt` is given there too. The offline summary reports
+`source_verified_files=N source_unverified_partitions=N
+source_corrupt_files=K` so scripts can gate on K. Restoring a
+marked backup with `--allow-corrupt` copies the damaged bytes
+exactly as backed up; `admin verify-data` on the restored tree
+(§6.3) then names the same files against their sidecars.
 
 ### Incremental backups
 
@@ -265,6 +322,7 @@ base_crc\t<crc32c hex of payload of record wal_seq> (v3 only, online/incr)
 mode\t<manual|raft>   node\t<node id>              (v3 only, online/incr)
 table\t<name>\t<rows>\t<content crc32c>            (v2+ only, per table)
 incr_from\t<absolute parent path>\t<parent manifest crc32c>   (incremental only)
+source_corrupt\t<escaped "rel (detail)">        (v3, allow-corrupt backups only)
 dir\t<escaped relative path>                       (one per directory)
 file\t<crc32c hex>\t<bytes>\t<escaped relative path>   (one per file, v1)
 file|reffile\t<crc32c hex>\t<bytes>\t<source mtime ms>\t<escaped path>   (v2)
@@ -499,15 +557,43 @@ member without stopping the cluster:
    row counts) before returning the node to service.
 
 **Bootstrapping a brand-new Raft cluster from an online backup.**
-Restore the backup into the first node's data dir and start the
-cluster (fresh or reused node ids both work). Raft startup recognizes
-the restored-backup shape (empty WAL, `applied_seq` == the seeded
-snapshot base, no Raft meta coverage yet) and seeds the log base:
-the WAL floor is reset to `wal_seq` and the base log id is recorded
-as purged/snapshot/committed, so the restored node reports the
-backup prefix as already-applied history, wins election over empty
-peers, and followers that cannot match the base are healed by
-snapshot install. New entries append at `wal_seq + 1` on every node.
+Exact supported procedure (all steps with the server stopped on the
+new nodes; fresh node ids are fine — identity comes from the new
+nodes' Raft configuration, never from the backup):
+
+1. Take an online backup from any node of the old cluster (leader or
+   follower; verify it without `--allow-corrupt` marks, §2 above).
+2. Restore it into each new node's fresh data dir
+   (`admin restore <backup> <data-dir>`); or restore into just the
+   first node and start the others empty — both converge (step 4).
+3. Start all nodes with the **new** peer set (their usual
+   `--raft-peer` flags / Raft config, e.g. ids 21/22/23). The
+   restored node recognizes the restored-backup shape (empty WAL,
+   `applied_seq` == the seeded snapshot base, no Raft meta coverage
+   yet) and seeds its log base at `wal_seq`: WAL floor reset to
+   `wal_seq`, base log id recorded as purged/snapshot/committed —
+   **and** the configured peer set persisted as its voting
+   membership plus an uncommitted vote for itself in the backup
+   term. (Membership seeding is load-bearing: Openraft treats any
+   node carrying a log id as already initialized, so the normal
+   bootstrap `initialize()` is skipped; without a persisted
+   membership the restored node would be a voteless learner that can
+   never campaign and no leader would ever be elected.)
+4. The restored node campaigns at `term + 1`, wins over empty peers
+   (longer log), and heals followers that cannot match the base by
+   snapshot install; new entries append at `wal_seq + 1` everywhere.
+   In manual (non-Raft) mode the same shape is handled at engine
+   startup: an empty WAL whose `applied_seq` equals its snapshot
+   base has its floor reset to that base, so the leader's tail
+   records starting at `wal_seq + 1` append normally instead of
+   failing as a log gap forever (round-3 regression: follower-backup
+   restores freezing at the backup seq).
+5. Verify before trusting it: a leader is elected, a probe write
+   replicates to all nodes, `SHOW esuyo_status` applied seqs agree,
+   and a table dump equals the backup's state (plus the probe).
+   Kill and restart one node: it rejoins from the same base/tail
+   without operator action.
+
 This seeding runs only for that exact shape — a node that already
 has log history or Raft meta coverage is untouched.
 

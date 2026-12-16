@@ -154,6 +154,9 @@ pub struct BackupSpec {
     pub incremental_from: Option<String>,
     /// Copy-rate ceiling in MiB/s (0 = unlimited).
     pub rate_limit_mb_s: u64,
+    /// Ship a backup of a corrupt source, marked `source_corrupt`,
+    /// instead of refusing it (`ALLOW CORRUPT`).
+    pub allow_corrupt: bool,
 }
 
 /// One whole-statement custom `ALTER TABLE` extension form
@@ -2386,6 +2389,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     let mut j = i + 3;
                     let mut incremental_from: Option<String> = None;
                     let mut rate_limit_mb_s: u64 = 0;
+                    let mut allow_corrupt = false;
                     loop {
                         if is_word(sql, toks.get(j), "INCREMENTAL") {
                             if !is_word(sql, toks.get(j + 1), "FROM") {
@@ -2440,6 +2444,13 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                             }
                             continue;
                         }
+                        if is_word(sql, toks.get(j), "ALLOW")
+                            && is_word(sql, toks.get(j + 1), "CORRUPT")
+                        {
+                            allow_corrupt = true;
+                            j += 2;
+                            continue;
+                        }
                         break;
                     }
                     let end = toks
@@ -2450,6 +2461,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                         dest,
                         incremental_from,
                         rate_limit_mb_s,
+                        allow_corrupt,
                     });
                     edits.push(Edit {
                         start: tok.start,

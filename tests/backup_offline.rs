@@ -21,7 +21,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use esuyo_tsdb::ops::{
-    backup_data_dir, restore_backup, verify_backup, BACKUP_DATA_DIR, BACKUP_MANIFEST_NAME,
+    backup_data_dir, backup_data_dir_allow_corrupt, restore_backup, restore_backup_allow_corrupt,
+    verify_backup, verify_backup_deep, BACKUP_DATA_DIR, BACKUP_MANIFEST_NAME,
 };
 use esuyo_tsdb::{Database, Engine, QueryResult};
 
@@ -413,4 +414,148 @@ fn offline_backup_preserves_serial_high_water() {
         *after.iter().max().expect("max after") > max_before,
         "restored tree reissued an id (max before {max_before})"
     );
+}
+
+/// Files named `name` anywhere under `root` (column files live in
+/// `<date>/t/` raw or in a sealed `<date>/t/gen-N/` generation).
+fn find_named_files(root: &Path, name: &str) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &Path, name: &str, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).expect("read_dir") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                walk(&p, name, out);
+            } else if p.file_name().map(|n| n == name).unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, name, &mut out);
+    out.sort();
+    out
+}
+
+/// Build a stopped data dir holding one sealed partition (SEAL
+/// publishes a generation + `.checksums` sidecar), return its path.
+fn sealed_stopped_tree(tmp: &Path) -> std::path::PathBuf {
+    let data = tmp.join("data");
+    fs::create_dir_all(&data).expect("create data dir");
+    {
+        let engine = Engine::open(&data).expect("open");
+        ok(&engine, CREATE);
+        let mut rows = String::new();
+        for i in 0..20 {
+            if !rows.is_empty() {
+                rows.push_str(", ");
+            }
+            rows.push_str(&format!(
+                "('2026-12-11 10:{i:02}:00', 'S{}', {}.0, {i})",
+                i % 3,
+                i as f64
+            ));
+        }
+        ok(&engine, &format!("INSERT INTO t VALUES {rows}"));
+        ok(&engine, "SEAL TABLE t");
+    }
+    wait_data_dir_unlocked(&data);
+    assert!(
+        !find_named_files(&data, ".checksums").is_empty(),
+        "SEAL must publish a .checksums sidecar"
+    );
+    assert!(
+        !find_named_files(&data, "qty").is_empty(),
+        "sealed tree must hold qty column files"
+    );
+    data
+}
+
+/// Round-3 MED (reviewer repro): truncating a sealed `qty` column
+/// file to 16 zero bytes must refuse the offline backup (naming the
+/// file) instead of silently shipping damaged data as valid;
+/// `--allow-corrupt` ships a manifest-marked backup that plain
+/// verify reports, deep verify refuses, and restore refuses unless
+/// explicitly allowed.
+#[test]
+fn offline_backup_refuses_truncated_column_unless_allow_corrupt() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = sealed_stopped_tree(tmp.path());
+    for p in find_named_files(&data, "qty") {
+        fs::write(&p, [0u8; 16]).expect("truncate qty");
+    }
+
+    let dest = tmp.path().join("backup-corrupt");
+    let err = backup_data_dir(&data, &dest).expect_err("corrupt source must refuse backup");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("qty") && msg.contains(".checksums"),
+        "refusal must name the file and sidecar: {msg}"
+    );
+    assert!(
+        !dest.exists(),
+        "refused backup must not create the destination"
+    );
+
+    // Allow-corrupt: backup ships, explicitly marked.
+    let marked = tmp.path().join("backup-marked");
+    let report = backup_data_dir_allow_corrupt(&data, &marked, true).expect("allow-corrupt backup");
+    assert!(
+        !report.source_corrupt_files.is_empty()
+            && report
+                .source_corrupt_files
+                .iter()
+                .any(|s| s.contains("qty")),
+        "report must list corrupt source files: {:?}",
+        report.source_corrupt_files
+    );
+    let manifest = fs::read_to_string(marked.join(BACKUP_MANIFEST_NAME)).expect("marked manifest");
+    assert!(
+        manifest.contains("source_corrupt\t") && manifest.contains("qty"),
+        "manifest must record source_corrupt lines:\n{manifest}"
+    );
+
+    // Plain verify sees through the manifest self-consistency and
+    // reports the marks; deep verify refuses outright.
+    let v = verify_backup(&marked).expect("plain verify of marked backup");
+    assert!(
+        !v.source_corrupt.is_empty(),
+        "verify report must carry source_corrupt marks"
+    );
+    let deep_err = verify_backup_deep(&marked).expect_err("deep verify must refuse marked backup");
+    assert!(
+        deep_err.to_string().contains("source_corrupt"),
+        "{deep_err}"
+    );
+
+    // Restore refuses the marked backup (target untouched) unless allowed.
+    let restored = tmp.path().join("restored-strict");
+    let rerr = restore_backup(&marked, &restored).expect_err("strict restore must refuse");
+    assert!(rerr.to_string().contains("source_corrupt"), "{rerr}");
+    assert!(!restored.exists());
+    restore_backup_allow_corrupt(&marked, &restored, true).expect("allow-corrupt restore");
+}
+
+/// Same-length bit damage (flip one byte of `qty`) is caught by the
+/// sidecar prefix CRC exactly like truncation.
+#[test]
+fn offline_backup_refuses_bit_flipped_column() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = sealed_stopped_tree(tmp.path());
+    let mut flipped = 0;
+    for p in find_named_files(&data, "qty") {
+        let mut bytes = fs::read(&p).expect("read qty");
+        if bytes.is_empty() {
+            continue; // epoch placeholder files carry no rows
+        }
+        bytes[0] ^= 0xFF;
+        fs::write(&p, &bytes).expect("flip qty byte");
+        flipped += 1;
+    }
+    assert!(flipped > 0, "must flip at least one non-empty qty file");
+    let dest = tmp.path().join("backup-bitflip");
+    let err = backup_data_dir(&data, &dest).expect_err("bit-flipped source must refuse backup");
+    assert!(
+        err.to_string().contains("qty"),
+        "refusal must name the flipped file: {err}"
+    );
+    assert!(!dest.exists());
 }

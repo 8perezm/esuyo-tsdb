@@ -1292,3 +1292,108 @@ fn low3_backup_tree_modes_tightened() {
         "data files must be 0600"
     );
 }
+
+/// Column files named `name` under `root` (raw or sealed `gen-N/`).
+fn find_named_files_online(root: &Path, name: &str) -> Vec<PathBuf> {
+    fn walk(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("read_dir") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                walk(&p, name, out);
+            } else if p.file_name().map(|n| n == name).unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, name, &mut out);
+    out.sort();
+    out
+}
+
+/// Round-3 MED (online half): same-length zeroing of a sealed
+/// partition's live `qty` bytes must refuse the online backup
+/// (naming `qty`); SQL `BACKUP ... ALLOW CORRUPT` ships a marked
+/// backup whose verify reports the marks and whose strict restore
+/// refuses.
+#[test]
+fn online_backup_refuses_corrupt_sealed_column_unless_allow_corrupt() {
+    use std::io::{Seek, SeekFrom, Write};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 10);
+    ok(&leader, "SEAL TABLE t");
+    assert!(
+        !find_named_files_online(&data, ".checksums").is_empty(),
+        "SEAL must publish a .checksums sidecar"
+    );
+    // Zero the first qty value in every sealed qty file (same
+    // length: no truncation, engine keeps running).
+    let qtys = find_named_files_online(&data, "qty");
+    assert!(!qtys.is_empty(), "sealed tree must hold qty files");
+    for p in &qtys {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(p)
+            .expect("open qty");
+        f.seek(SeekFrom::Start(0)).expect("seek");
+        f.write_all(&[0u8; 8]).expect("zero qty");
+    }
+
+    let dest = tmp.path().join("backup-corrupt");
+    let err = backup_online(&leader, &dest, &opts_default())
+        .expect_err("corrupt sealed source must refuse online backup");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("qty") && msg.contains(".checksums"),
+        "refusal must name the file and sidecar: {msg}"
+    );
+    assert!(!dest.exists(), "refused backup must leave no destination");
+
+    // SQL ALLOW CORRUPT ships the marked backup.
+    let marked = tmp.path().join("backup-marked");
+    ok(
+        &leader,
+        &format!("BACKUP TO '{}' ALLOW CORRUPT", marked.display()),
+    );
+    let manifest = fs::read_to_string(marked.join(BACKUP_MANIFEST_NAME)).expect("marked manifest");
+    assert!(
+        manifest.contains("source_corrupt\t") && manifest.contains("qty"),
+        "manifest must record source_corrupt lines:\n{manifest}"
+    );
+    let v = verify_backup(&marked).expect("plain verify of marked backup");
+    assert!(
+        !v.source_corrupt.is_empty(),
+        "verify report must carry source_corrupt marks"
+    );
+    let restored = tmp.path().join("restored-strict");
+    assert!(
+        restore_backup(&marked, &restored).is_err(),
+        "strict restore must refuse a source-corrupt marked backup"
+    );
+    assert!(!restored.exists());
+}
+
+/// Healthy open (unsealed, never-checkpointed) partitions carry no
+/// sidecar evidence and must never false-refuse an online backup:
+/// they ship unverified with an empty corrupt list.
+#[test]
+fn online_backup_open_partition_without_sidecar_ships_unverified() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 5);
+    let backup = tmp.path().join("backup-open");
+    let report = backup_online(&leader, &backup, &opts_default()).expect("healthy backup");
+    assert!(
+        report.source_corrupt_files.is_empty(),
+        "open partition must not be flagged corrupt: {:?}",
+        report.source_corrupt_files
+    );
+    let v = verify_backup(&backup).expect("verify open backup");
+    assert!(v.source_corrupt.is_empty());
+}

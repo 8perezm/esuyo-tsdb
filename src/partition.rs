@@ -3492,7 +3492,9 @@ fn crc32c_of_prefix(path: &Path, len: u64) -> Result<u32> {
 /// Parse `.checksums` content: header + `<name> <len> <crc32c-hex>`
 /// lines + `#end <crc32c-hex>` trailer over all preceding bytes.
 /// Err(String) describes the malformation.
-fn parse_checksums(bytes: &[u8]) -> std::result::Result<Vec<(String, u64, u32)>, String> {
+pub(crate) fn parse_checksums(
+    bytes: &[u8],
+) -> std::result::Result<Vec<(String, u64, u32)>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not utf-8: {e}"))?;
     let (body, trailer) = text
         .rsplit_once("#end ")

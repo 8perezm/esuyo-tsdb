@@ -198,6 +198,8 @@ pub enum LogicalPlan {
         incremental_from: Option<String>,
         /// Copy-rate ceiling in MiB/s (0 = unlimited).
         rate_limit_mb_s: u64,
+        /// Ship a corrupt source marked `source_corrupt` (`ALLOW CORRUPT`).
+        allow_corrupt: bool,
     },
     /// `DROP TABLE`.
     Drop {
