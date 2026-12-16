@@ -238,10 +238,10 @@ fn sample_by_parted_direct_aggs_variable_numeric() {
         );
         assert_eq!(rows.len(), 4);
         let expect = [
-            ("2026-01-05 00:00:00.000000", "AAA", "3.75", "2", "3"),
-            ("2026-01-05 00:00:00.000000", "BBB", "-3.5", "1", "1"),
-            ("2026-01-05 01:00:00.000000", "AAA", "100.000001", "1", "1"),
-            ("2026-01-05 01:00:00.000000", "BBB", "0.25", "1", "1"),
+            ("2026-01-05 00:00:00", "AAA", "3.75", "2", "3"),
+            ("2026-01-05 00:00:00", "BBB", "-3.5", "1", "1"),
+            ("2026-01-05 01:00:00", "AAA", "100.000001", "1", "1"),
+            ("2026-01-05 01:00:00", "BBB", "0.25", "1", "1"),
         ];
         for (i, (ts, sym, sum, cnt_v, cnt_all)) in expect.iter().enumerate() {
             assert_eq!(rows[i][0].as_deref(), Some(*ts), "bucket ts row {i}");
@@ -256,6 +256,50 @@ fn sample_by_parted_direct_aggs_variable_numeric() {
     });
 }
 
+/// F3: NUMERIC join keys are refused by the streaming probe path
+/// (`stream_key_mode` has no numeric `KeyMode`), so the join must fall back to
+/// the materialised executor and still match by exact decimal value — never
+/// drop every probe row, never compare through `f64`.
+#[test]
+fn numeric_key_join_falls_back_and_compares_exactly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Engine::open(dir.path()).expect("disk engine");
+    ok(
+        &engine,
+        "CREATE TABLE nj_l (ts TIMESTAMP, k NUMERIC, v DOUBLE)",
+    );
+    ok(
+        &engine,
+        "CREATE TABLE nj_r (ts TIMESTAMP, k NUMERIC, w DOUBLE)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO nj_l VALUES \
+         ('2026-01-05 00:00:01', '1.5', 10.0), \
+         ('2026-01-05 00:00:02', '100000000000000000.1', 20.0), \
+         ('2026-01-05 00:00:03', NULL, 30.0)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO nj_r VALUES \
+         ('2026-01-05 00:00:01', '1.50', 100.0), \
+         ('2026-01-05 00:00:02', '100000000000000000.2', 200.0), \
+         ('2026-01-05 00:00:03', NULL, 300.0)",
+    );
+    let rows = value_rows(
+        &engine,
+        "SELECT l.v, r.w FROM nj_l l JOIN nj_r r ON l.k = r.k ORDER BY l.v",
+    );
+    // 1.5 == 1.50 by value; 100000000000000000.1 != ...0.2 exactly (f64 would
+    // round both to the same double); NULL keys never match.
+    assert_eq!(
+        rows,
+        vec![vec![Value::Float(10.0), Value::Float(100.0)]],
+        "NUMERIC-key join must fall back to the materialised executor"
+    );
+    bg_seal::wait_all_settled(dir.path());
+}
+
 // ---------------------------------------------------------------------------
 // #15: keyed + clustered INSERT/DDL deadlock and lock release
 // ---------------------------------------------------------------------------
@@ -267,7 +311,11 @@ mod keyed_lock {
     use std::time::Duration;
 
     use esuyo_tsdb::repl::state::Role;
-    use esuyo_tsdb::{AckMode, CancelToken, EngineOptions, Error, ReplConfig, ReplState};
+    use esuyo_tsdb::{
+        arm_delete_pause_for, arm_update_pause_for, delete_pause_reached, release_delete_pause,
+        release_update_pause, update_pause_reached, AckMode, CancelToken, EngineOptions, Error,
+        ReplConfig, ReplState,
+    };
 
     fn repl_leader(root: &std::path::Path, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
         let rcfg = ReplConfig {
@@ -500,6 +548,195 @@ mod keyed_lock {
             "AAA day1, AAA day2, AAA day7, AAA day9 (cancelled insert absent)"
         );
     }
+
+    fn seed_replicated_day1(engine: &Engine, root: &std::path::Path) {
+        create_keyed_clustered(engine);
+        ok(
+            engine,
+            "INSERT INTO kc VALUES \
+             ('2026-01-05 09:00:00', 'AAA', 1.0), \
+             ('2026-01-05 10:00:00', 'BBB', 2.0)",
+        );
+        bg_seal::wait_all_settled(root);
+    }
+
+    #[test]
+    fn replicated_update_waits_for_parked_seal_and_retries_without_poison() {
+        let _g = seal_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, state) = repl_leader(dir.path(), "leader-keyed-update-seal");
+        seed_replicated_day1(&engine, dir.path());
+
+        arm_update_pause_for("kc");
+        let (upd_tx, upd_rx) = mpsc::channel();
+        let upd = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let r = engine.execute("UPDATE kc SET px = 9.0 WHERE sym = 'AAA'");
+                let _ = upd_tx.send(());
+                r
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !update_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "replicated UPDATE never reached its pause"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Park an explicit SEAL after its build (before its publish).
+        bg_seal::set_pause(2);
+        let (seal_tx, seal_rx) = mpsc::channel();
+        let seal = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let r = engine.execute("SEAL TABLE kc FOR DATE '2026-01-05'");
+                let _ = seal_tx.send(());
+                r
+            })
+        };
+        assert!(
+            bg_seal::wait_pause(2, Duration::from_secs(10)),
+            "explicit seal must park at the after-build pause"
+        );
+
+        // Resume the UPDATE: its replicated commit must wait for the parked
+        // publish (holding the transport write lock must not deadlock it).
+        release_update_pause();
+        assert!(
+            upd_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "replicated UPDATE must wait for the parked seal to settle"
+        );
+
+        bg_seal::release_pause();
+        seal_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("explicit SEAL hung");
+        seal.join().expect("seal thread").expect("seal succeeds");
+        upd_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("replicated UPDATE hung waiting for seal settle");
+        let res = upd.join().expect("update thread");
+        assert!(
+            matches!(res, Err(Error::SchemaChanged(_))),
+            "UPDATE racing SEAL must abort retryably with SchemaChanged, got {res:?}"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "layout race must not poison the leader: {:?}",
+            state.apply_poison()
+        );
+        let rows = value_rows(&engine, "SELECT sym, px FROM kc ORDER BY sym");
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Text("AAA".into()), Value::Float(1.0)],
+                vec![Value::Text("BBB".into()), Value::Float(2.0)],
+            ],
+            "aborted UPDATE must not change rows"
+        );
+
+        // Retrying the UPDATE succeeds on the new layout.
+        ok(&engine, "UPDATE kc SET px = 9.0 WHERE sym = 'AAA'");
+        bg_seal::wait_all_settled(dir.path());
+        let rows = value_rows(&engine, "SELECT sym, px FROM kc ORDER BY sym");
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Text("AAA".into()), Value::Float(9.0)],
+                vec![Value::Text("BBB".into()), Value::Float(2.0)],
+            ]
+        );
+        assert_eq!(count(&engine, "kc"), 2);
+    }
+
+    #[test]
+    fn replicated_delete_waits_for_parked_seal_and_retries_without_poison() {
+        let _g = seal_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, state) = repl_leader(dir.path(), "leader-keyed-delete-seal");
+        seed_replicated_day1(&engine, dir.path());
+
+        arm_delete_pause_for("kc");
+        let (del_tx, del_rx) = mpsc::channel();
+        let del = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let r = engine.execute("DELETE FROM kc WHERE sym = 'AAA'");
+                let _ = del_tx.send(());
+                r
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !delete_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "replicated DELETE never reached its pause"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        bg_seal::set_pause(2);
+        let (seal_tx, seal_rx) = mpsc::channel();
+        let seal = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let r = engine.execute("SEAL TABLE kc FOR DATE '2026-01-05'");
+                let _ = seal_tx.send(());
+                r
+            })
+        };
+        assert!(
+            bg_seal::wait_pause(2, Duration::from_secs(10)),
+            "explicit seal must park at the after-build pause"
+        );
+
+        release_delete_pause();
+        assert!(
+            del_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "replicated DELETE must wait for the parked seal to settle"
+        );
+
+        bg_seal::release_pause();
+        seal_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("explicit SEAL hung");
+        seal.join().expect("seal thread").expect("seal succeeds");
+        del_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("replicated DELETE hung waiting for seal settle");
+        let res = del.join().expect("delete thread");
+        assert!(
+            matches!(res, Err(Error::SchemaChanged(_))),
+            "DELETE racing SEAL must abort retryably with SchemaChanged, got {res:?}"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "layout race must not poison the leader: {:?}",
+            state.apply_poison()
+        );
+        assert_eq!(count(&engine, "kc"), 2, "aborted DELETE must keep rows");
+        let rows = value_rows(&engine, "SELECT sym, px FROM kc ORDER BY sym");
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Text("AAA".into()), Value::Float(1.0)],
+                vec![Value::Text("BBB".into()), Value::Float(2.0)],
+            ]
+        );
+
+        ok(&engine, "DELETE FROM kc WHERE sym = 'AAA'");
+        bg_seal::wait_all_settled(dir.path());
+        assert_eq!(count(&engine, "kc"), 1);
+        let rows = value_rows(&engine, "SELECT sym, px FROM kc");
+        assert_eq!(
+            rows,
+            vec![vec![Value::Text("BBB".into()), Value::Float(2.0)]],
+            "retried DELETE removes the intended row only"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,74 +783,24 @@ fn sample_by_fill_range_is_per_key_within_filtered_rows() {
         // C: observed 07:00, 09:00, 13:00 -> 07..13 with fills between.
         let expected = vec![
             // 07:00 C observed
-            (
-                some("2026-01-05 07:00:00.000000"),
-                some("C"),
-                some("1"),
-                some("8"),
-            ),
+            (some("2026-01-05 07:00:00"), some("C"), some("1"), some("8")),
             // 08:00 A observed, C fill
-            (
-                some("2026-01-05 08:00:00.000000"),
-                some("A"),
-                some("1"),
-                some("2"),
-            ),
-            (
-                some("2026-01-05 08:00:00.000000"),
-                some("C"),
-                some("0"),
-                None,
-            ),
+            (some("2026-01-05 08:00:00"), some("A"), some("1"), some("2")),
+            (some("2026-01-05 08:00:00"), some("C"), some("0"), None),
             // 09:00 A fill, B observed, C observed
-            (
-                some("2026-01-05 09:00:00.000000"),
-                some("A"),
-                some("0"),
-                None,
-            ),
-            (
-                some("2026-01-05 09:00:00.000000"),
-                some("B"),
-                some("1"),
-                some("5"),
-            ),
-            (
-                some("2026-01-05 09:00:00.000000"),
-                some("C"),
-                some("1"),
-                some("9"),
-            ),
+            (some("2026-01-05 09:00:00"), some("A"), some("0"), None),
+            (some("2026-01-05 09:00:00"), some("B"), some("1"), some("5")),
+            (some("2026-01-05 09:00:00"), some("C"), some("1"), some("9")),
             // 10:00 A observed, C fill
-            (
-                some("2026-01-05 10:00:00.000000"),
-                some("A"),
-                some("1"),
-                some("3"),
-            ),
-            (
-                some("2026-01-05 10:00:00.000000"),
-                some("C"),
-                some("0"),
-                None,
-            ),
+            (some("2026-01-05 10:00:00"), some("A"), some("1"), some("3")),
+            (some("2026-01-05 10:00:00"), some("C"), some("0"), None),
             // 11:00 C fill
-            (
-                some("2026-01-05 11:00:00.000000"),
-                some("C"),
-                some("0"),
-                None,
-            ),
+            (some("2026-01-05 11:00:00"), some("C"), some("0"), None),
             // 12:00 C fill; A's 12:00 row was filtered out
-            (
-                some("2026-01-05 12:00:00.000000"),
-                some("C"),
-                some("0"),
-                None,
-            ),
+            (some("2026-01-05 12:00:00"), some("C"), some("0"), None),
             // 13:00 C observed
             (
-                some("2026-01-05 13:00:00.000000"),
+                some("2026-01-05 13:00:00"),
                 some("C"),
                 some("1"),
                 some("10"),
