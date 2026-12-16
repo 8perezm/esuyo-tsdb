@@ -529,6 +529,19 @@ impl Decimal {
         }
     }
 
+    /// Signed coefficient for the i128 fast paths in `add`/`mul`/
+    /// `div`/`rem`: `Small`/`Wide` only. (`coeff_i128` also accepts
+    /// a `Big` whose limbs fit, but limb magnitudes there are
+    /// unsigned, so the sign would need re-attaching — the fast
+    /// paths decline `Big` and the limb kernels handle it.)
+    fn i128_fast_coeff(&self) -> Option<i128> {
+        match self {
+            Decimal::Small { coeff, .. } => Some(i128::from(*coeff)),
+            Decimal::Wide { coeff, .. } => Some(*coeff),
+            _ => None,
+        }
+    }
+
     fn mag_parts(&self) -> (bool, Vec<u32>) {
         match self {
             Decimal::Small { coeff, .. } => {
@@ -774,6 +787,25 @@ impl Decimal {
             (Decimal::NegInf, _) | (_, Decimal::NegInf) => return Ok(Decimal::NegInf),
             _ => {}
         }
+        // i128 fast path (P1b): align both coefficients at the
+        // common scale in-register; any overflow declines to the
+        // limb kernel below, which promotes to `Big` exactly as
+        // before.
+        if let (Some(ac), Some(bc)) = (self.i128_fast_coeff(), other.i128_fast_coeff()) {
+            let scale = self.scale().max(other.scale());
+            let aligned = |coeff: i128, from: i32| -> Option<i128> {
+                coeff.checked_mul(pow10_i128(scale - from)?)
+            };
+            if let (Some(av), Some(bv)) = (aligned(ac, self.scale()), aligned(bc, other.scale())) {
+                if let Some(sum) = av.checked_add(bv) {
+                    return Ok(decimal_from_i128_scales(
+                        sum,
+                        scale,
+                        self.dscale().max(other.dscale()),
+                    ));
+                }
+            }
+        }
         let a = self.parts();
         let b = other.parts();
         let scale = a.scale.max(b.scale);
@@ -824,6 +856,22 @@ impl Decimal {
                 dscale,
             });
         }
+        // i128 fast path: a checked product that fits stays exact
+        // in-register (scale/dscale are the operand sums, as in the
+        // limb path); overflow declines to `mul_mag` below.
+        if let (Some(ac), Some(bc)) = (self.i128_fast_coeff(), other.i128_fast_coeff()) {
+            if let Some(prod) = ac.checked_mul(bc) {
+                let scale = self
+                    .scale()
+                    .checked_add(other.scale())
+                    .ok_or_else(overflow_err)?;
+                let dscale_sum = i64::from(self.dscale()) + i64::from(other.dscale());
+                if dscale_sum > i64::from(i16::MAX) {
+                    return Err(overflow_err());
+                }
+                return Ok(decimal_from_i128_scales(prod, scale, dscale_sum as i16));
+            }
+        }
         let est_digits = self.coeff_digits() + other.coeff_digits();
         if est_digits > MAX_COEFF_DIGITS {
             return Err(Error::Overflow("numeric field overflow".into()));
@@ -864,6 +912,41 @@ impl Decimal {
         if self.is_zero() {
             return Ok(Decimal::zero(rscale as i16));
         }
+        // i128 fast path: the PG-rounded quotient at `rscale` from
+        // unsigned i128 magnitudes (2*r >= den rounds up, computed
+        // as r >= den - r to avoid u128 overflow). Anything that
+        // does not fit declines to the limb kernel below.
+        if let (Some(ac), Some(bc)) = (self.i128_fast_coeff(), other.i128_fast_coeff()) {
+            let fast: Option<Decimal> = (|| {
+                let shift = i64::from(other.scale()) - i64::from(self.scale()) + i64::from(rscale);
+                let (num, den) = if shift >= 0 {
+                    (
+                        ac.unsigned_abs()
+                            .checked_mul(pow10_u128(i32::try_from(shift).ok()?)?)?,
+                        bc.unsigned_abs(),
+                    )
+                } else {
+                    (
+                        ac.unsigned_abs(),
+                        bc.unsigned_abs()
+                            .checked_mul(pow10_u128(i32::try_from(-shift).ok()?)?)?,
+                    )
+                };
+                if den == 0 {
+                    return None;
+                }
+                let mut q = num / den;
+                let r = num % den;
+                if r >= den - r {
+                    q = q.checked_add(1)?;
+                }
+                let coeff = signed_i128_from_mag(q, (ac < 0) ^ (bc < 0))?;
+                Some(decimal_from_i128_scales(coeff, rscale, rscale as i16))
+            })();
+            if let Some(d) = fast {
+                return Ok(d);
+            }
+        }
         let a = self.parts();
         let b = other.parts();
         // quotient coeff Q = round( A * 10^(b.scale - a.scale + rscale) / B )
@@ -901,6 +984,31 @@ impl Decimal {
         }
         if self.is_zero() {
             return Ok(self.clone());
+        }
+        // i128 fast path: truncating remainder of the aligned
+        // magnitudes, sign of the dividend (matching the limb path).
+        if let (Some(ac), Some(bc)) = (self.i128_fast_coeff(), other.i128_fast_coeff()) {
+            let fast: Option<Decimal> = (|| {
+                let scale = self.scale().max(other.scale());
+                let am = ac
+                    .unsigned_abs()
+                    .checked_mul(pow10_u128(scale - self.scale())?)?;
+                let bm = bc
+                    .unsigned_abs()
+                    .checked_mul(pow10_u128(scale - other.scale())?)?;
+                if bm == 0 {
+                    return None;
+                }
+                let coeff = signed_i128_from_mag(am % bm, ac < 0)?;
+                Some(decimal_from_i128_scales(
+                    coeff,
+                    scale,
+                    self.dscale().max(other.dscale()),
+                ))
+            })();
+            if let Some(d) = fast {
+                return Ok(d);
+            }
         }
         let a = self.parts();
         let b = other.parts();
@@ -1303,6 +1411,61 @@ fn from_parts(neg: bool, mag: Vec<u32>, scale: i32, dscale: i16) -> Decimal {
             scale,
             dscale,
         },
+    }
+}
+
+/// `10^exp` in i128 (`None` on overflow or a negative exponent).
+fn pow10_i128(exp: i32) -> Option<i128> {
+    if exp < 0 {
+        return None;
+    }
+    let mut v: i128 = 1;
+    for _ in 0..exp {
+        v = v.checked_mul(10)?;
+    }
+    Some(v)
+}
+
+/// `10^exp` in u128 (`None` on overflow or a negative exponent).
+fn pow10_u128(exp: i32) -> Option<u128> {
+    if exp < 0 {
+        return None;
+    }
+    let mut v: u128 = 1;
+    for _ in 0..exp {
+        v = v.checked_mul(10)?;
+    }
+    Some(v)
+}
+
+/// Smallest-tier `Decimal` from a signed i128 coefficient at the
+/// given scales (zero is unsigned `Small`, as in `from_parts`).
+fn decimal_from_i128_scales(coeff: i128, scale: i32, dscale: i16) -> Decimal {
+    match i64::try_from(coeff) {
+        Ok(c) => Decimal::Small {
+            coeff: c,
+            scale,
+            dscale,
+        },
+        Err(_) => Decimal::Wide {
+            coeff,
+            scale,
+            dscale,
+        },
+    }
+}
+
+/// Signed i128 from an unsigned magnitude (`None` when it exceeds
+/// the i128 range on its side).
+fn signed_i128_from_mag(mag: u128, neg: bool) -> Option<i128> {
+    if neg {
+        if mag == (1u128 << 127) {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i128::try_from(mag).ok()
     }
 }
 
@@ -1966,6 +2129,57 @@ mod tests {
         assert_eq!(Decimal::PosInf.mul(&d("0")).unwrap(), Decimal::Nan);
         assert_eq!(Decimal::PosInf.mul(&d("-2")).unwrap(), Decimal::NegInf);
         assert_eq!(d("5").div(&d("Infinity")).unwrap().to_display_string(), "0");
+    }
+
+    #[test]
+    fn i128_fast_paths_match_limb_semantics() {
+        // Scale alignment across differing scales, dscale = max.
+        assert_eq!(
+            d("1.5").add(&d("2.250")).unwrap().to_display_string(),
+            "3.750"
+        );
+        assert_eq!(d("5").sub(&d("7.5")).unwrap().to_display_string(), "-2.5");
+        assert_eq!(
+            d("1.20e3").add(&d("1")).unwrap().to_display_string(),
+            "1201"
+        );
+        // Multiplication: scale/dscale are the operand sums.
+        assert_eq!(
+            d("1.10").mul(&d("1.1")).unwrap().to_display_string(),
+            "1.210"
+        );
+        assert_eq!(d("-2.5").mul(&d("4")).unwrap().to_display_string(), "-10.0");
+        // Division rounds half away from zero at the PG result scale.
+        assert_eq!(
+            d("1").div(&d("3")).unwrap().to_display_string(),
+            "0.33333333333333333333"
+        );
+        assert_eq!(
+            d("10").div(&d("3")).unwrap().to_display_string(),
+            "3.3333333333333333"
+        );
+        assert_eq!(
+            d("-1").div(&d("2")).unwrap().to_display_string(),
+            "-0.50000000000000000000"
+        );
+        // Remainder: truncating, sign of the dividend, aligned scale.
+        assert_eq!(d("-10.5").rem(&d("3")).unwrap().to_display_string(), "-1.5");
+        assert_eq!(
+            d("10").rem(&d("-3.25")).unwrap().to_display_string(),
+            "0.25"
+        );
+        assert_eq!(d("1e2").rem(&d("30")).unwrap().to_display_string(), "10");
+        // Overflow of the i128 product declines to the limb kernel,
+        // which promotes to the exact `Big` tier (39+ digits).
+        let big_prod = d("99999999999999999999")
+            .mul(&d("99999999999999999999"))
+            .unwrap();
+        let want_big = format!("{}8{}1", "9".repeat(19), "0".repeat(19));
+        assert_eq!(big_prod.to_display_string(), want_big);
+        assert!(matches!(big_prod, Decimal::Big { .. }));
+        // Division by zero stays an error on the fast path.
+        assert!(d("1").div(&d("0")).is_err());
+        assert!(d("1").rem(&d("0")).is_err());
     }
 
     #[test]

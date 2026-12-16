@@ -1,0 +1,143 @@
+{
+ "phase": "pg_subset",
+ "entries": [
+  {
+   "id": "A01",
+   "pg_sql": "SELECT sym, count(*), sum(qty) FROM trades GROUP BY sym ORDER BY sym",
+   "secs": 0.069,
+   "rows": 100,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.003
+  },
+  {
+   "id": "A02",
+   "pg_sql": "SELECT sym, avg(px) FROM trades GROUP BY sym ORDER BY sym",
+   "secs": 0.067,
+   "rows": 100,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.003
+  },
+  {
+   "id": "A03",
+   "pg_sql": "SELECT sym, sum(px*qty)/sum(qty) FROM trades GROUP BY sym ORDER BY sym",
+   "secs": 0.073,
+   "rows": 100,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.006
+  },
+  {
+   "id": "B-5m",
+   "pg_sql": "SELECT date_bin('5min', ts, '2026-01-01') AS ts, sym, (array_agg(px ORDER BY ts))[1], max(px), min(px), (array_agg(px ORDER BY ts DESC))[1], sum(qty), count(*) FROM trades GROUP BY 1, sym ORDER BY 1, sym",
+   "secs": 1.498,
+   "rows": 146102,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.309
+  },
+  {
+   "id": "B-1h",
+   "pg_sql": "SELECT date_bin('1h', ts, '2026-01-01') AS ts, sym, (array_agg(px ORDER BY ts))[1], max(px), min(px), (array_agg(px ORDER BY ts DESC))[1], sum(qty), count(*) FROM trades GROUP BY 1, sym ORDER BY 1, sym",
+   "secs": 1.346,
+   "rows": 13706,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.031
+  },
+  {
+   "id": "B-1d",
+   "pg_sql": "SELECT date_bin('1d', ts, '2026-01-01') AS ts, sym, (array_agg(px ORDER BY ts))[1], max(px), min(px), (array_agg(px ORDER BY ts DESC))[1], sum(qty), count(*) FROM trades GROUP BY 1, sym ORDER BY 1, sym",
+   "secs": 1.428,
+   "rows": 1958,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.01
+  },
+  {
+   "id": "C01",
+   "pg_sql": "SELECT DISTINCT ON (sym) sym, ts, px, qty FROM trades ORDER BY sym, ts DESC",
+   "secs": 0.489,
+   "rows": 100,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.002
+  },
+  {
+   "id": "J04",
+   "pg_sql": "SELECT o.side, avg(f.px - o.px) FROM fills f JOIN orders o ON f.order_id=o.order_id GROUP BY o.side ORDER BY o.side",
+   "secs": 0.006,
+   "rows": 2,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.002
+  },
+  {
+   "id": "B-1m",
+   "pg_sql": "SELECT date_bin('1 minute', ts, '2026-01-01') AS ts, sym, (array_agg(px ORDER BY ts))[1], max(px), min(px), (array_agg(px ORDER BY ts DESC))[1], sum(qty), count(*) FROM trades GROUP BY 1, sym ORDER BY 1, sym",
+   "secs": 2.0,
+   "rows": 443406,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": null
+  },
+  {
+   "id": "D01",
+   "pg_sql": "SELECT t.sym, t.ts, t.px, q.bid, q.ask FROM trades t LEFT JOIN LATERAL (SELECT bid, ask FROM quotes q WHERE q.sym = t.sym AND q.ts <= t.ts ORDER BY q.ts DESC LIMIT 1) q ON true ORDER BY t.ts, t.sym",
+   "secs": 6.53,
+   "rows": 985482,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": null
+  },
+  {
+   "id": "F01",
+   "pg_sql": "SELECT ts, sym, avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "secs": 0.091,
+   "rows": 6788,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": null
+  }
+ ],
+ "load": {
+  "symbols": {
+   "rows": 100,
+   "secs": 0.0
+  },
+  "calendar": {
+   "rows": 28,
+   "secs": 0.0
+  },
+  "corp_actions": {
+   "rows": 29,
+   "secs": 0.0
+  },
+  "trades": {
+   "rows": 985482,
+   "secs": 1.08
+  },
+  "quotes": {
+   "rows": 1001855,
+   "secs": 1.13
+  },
+  "orders": {
+   "rows": 11286,
+   "secs": 0.03
+  },
+  "fills": {
+   "rows": 15532,
+   "secs": 0.04
+  },
+  "bars_1s": {
+   "rows": 956791,
+   "secs": 1.35
+  },
+  "bars_1m": {
+   "rows": 443406,
+   "secs": 0.65
+  }
+ },
+ "pg_version": "PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit"
+}
