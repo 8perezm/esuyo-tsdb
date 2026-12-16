@@ -1653,6 +1653,166 @@ fn unique_secondary_with_on_conflict_do_nothing_and_update() {
     });
 }
 
+/// MED-2 (review-perf3): `ON CONFLICT DO NOTHING` without a target
+/// must catch conflicts on ANY unique index (PostgreSQL semantics,
+/// verified against PG 18.7), on keyed and unkeyed tables alike.
+#[test]
+fn on_conflict_no_target_do_nothing_catches_secondary_unique() {
+    both_backends(|engine| {
+        // Keyed table: secondary-only conflict is skipped.
+        ok(
+            engine,
+            "CREATE TABLE t (id LONG PRIMARY KEY, a LONG, v LONG)",
+        );
+        ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        ok(engine, "INSERT INTO t VALUES (1, 10, 100), (2, 20, 200)");
+        assert_eq!(
+            affected(
+                engine,
+                "INSERT INTO t VALUES (3, 10, 300) ON CONFLICT DO NOTHING"
+            ),
+            0
+        );
+        assert_eq!(count(engine, "t"), 2);
+        // Non-conflicting rows still insert; PK conflicts skip too.
+        assert_eq!(
+            affected(
+                engine,
+                "INSERT INTO t VALUES (3, 30, 300), (1, 40, 400), (4, 50, 500) \
+                 ON CONFLICT DO NOTHING"
+            ),
+            2
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT id, a, v FROM t ORDER BY id"),
+            vec![
+                vec![l(1), l(10), l(100)],
+                vec![l(2), l(20), l(200)],
+                vec![l(3), l(30), l(300)],
+                vec![l(4), l(50), l(500)],
+            ]
+        );
+
+        // Unkeyed table with only a secondary UNIQUE index: the
+        // same no-target semantics (previously a hard 23505).
+        ok(engine, "CREATE TABLE u (a LONG, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_u_a ON u (a)");
+        ok(engine, "INSERT INTO u VALUES (10, 100), (20, 200)");
+        assert_eq!(
+            affected(
+                engine,
+                "INSERT INTO u VALUES (10, 999) ON CONFLICT DO NOTHING"
+            ),
+            0
+        );
+        assert_eq!(
+            affected(
+                engine,
+                "INSERT INTO u VALUES (30, 300), (20, 201) ON CONFLICT DO NOTHING"
+            ),
+            1
+        );
+        assert_eq!(count(engine, "u"), 3);
+    });
+}
+
+/// MED-2: a secondary UNIQUE index as conflict arbiter
+/// (`ON CONFLICT (a) ...`), including PG's arbiter precedence:
+/// an arbiter hit decides the row without consulting other unique
+/// indexes; other-index conflicts error only on the insert path
+/// (all verified against PostgreSQL 18.7).
+#[test]
+fn on_conflict_secondary_unique_index_as_arbiter() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE t (id LONG PRIMARY KEY, a LONG, v LONG)",
+        );
+        ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        ok(engine, "INSERT INTO t VALUES (1, 10, 100), (2, 20, 200)");
+
+        // Secondary arbiter DO UPDATE updates the row matched by
+        // `a`; the proposed id is NOT inserted.
+        assert_eq!(
+            value_rows(
+                engine,
+                "INSERT INTO t VALUES (7, 10, 999) \
+                 ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v RETURNING id, a, v"
+            ),
+            vec![vec![l(1), l(10), l(999)]]
+        );
+        assert_eq!(count(engine, "t"), 2);
+
+        // Secondary arbiter DO NOTHING skips.
+        assert_eq!(
+            affected(
+                engine,
+                "INSERT INTO t VALUES (8, 10, 555) ON CONFLICT (a) DO NOTHING"
+            ),
+            0
+        );
+
+        // PG precedence: arbiter (a) matches row 1 while the
+        // proposed PRIMARY KEY collides with row 2 — the arbiter
+        // row is updated, no error.
+        assert_eq!(
+            value_rows(
+                engine,
+                "INSERT INTO t VALUES (2, 10, 111) \
+                 ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v RETURNING id, a, v"
+            ),
+            vec![vec![l(1), l(10), l(111)]]
+        );
+
+        // PG precedence, DO NOTHING: PRIMARY KEY arbiter matches
+        // row 1 while `a` collides with row 2 — silently skipped.
+        assert_eq!(
+            affected(
+                engine,
+                "INSERT INTO t VALUES (1, 20, 222) ON CONFLICT (id) DO NOTHING"
+            ),
+            0
+        );
+
+        // No arbiter hit, other-index conflict: hard 23505 naming
+        // the violated index, statement atomic.
+        let msg = unique_err(
+            engine,
+            "INSERT INTO t VALUES (2, 30, 300) \
+             ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v",
+        );
+        assert!(msg.contains("_pkey"), "{msg}");
+        assert_eq!(
+            value_rows(engine, "SELECT id, a, v FROM t ORDER BY id"),
+            vec![vec![l(1), l(10), l(111)], vec![l(2), l(20), l(200)]]
+        );
+
+        // A fresh arbiter key inserts normally through DO UPDATE.
+        assert_eq!(
+            affected(
+                engine,
+                "INSERT INTO t VALUES (8, 80, 800) \
+                 ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v"
+            ),
+            1
+        );
+
+        // Unkeyed table: secondary arbiter DO UPDATE.
+        ok(engine, "CREATE TABLE u (a LONG, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_u_a ON u (a)");
+        ok(engine, "INSERT INTO u VALUES (10, 100)");
+        assert_eq!(
+            value_rows(
+                engine,
+                "INSERT INTO u VALUES (10, 999) \
+                 ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v RETURNING a, v"
+            ),
+            vec![vec![l(10), l(999)]]
+        );
+        assert_eq!(count(engine, "u"), 1);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Server-feature tests: COPY, explicit transactions, manual replication,
 // SIGKILL durability.

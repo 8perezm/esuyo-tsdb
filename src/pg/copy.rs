@@ -982,10 +982,15 @@ impl CopyInState {
         cancel_token: Arc<crate::CancelToken>,
         stage_session: Option<u64>,
         stage_limit: Option<u64>,
+        memory_limit: Option<u64>,
     ) -> Result<Self, crate::Error> {
         // Synchronous mode/role gate (design §3.4): a follower or
         // read-only engine fails here, before CopyInResponse.
-        let tx = CopyTxState::new(&engine, &handle)?;
+        // `memory_limit` is the handler-resolved per-statement
+        // query-memory limit (session SET folded over the server
+        // flag); it bounds the COPY's retained UNIQUE key set
+        // (MED-1) since the data path runs with no statement guard.
+        let tx = CopyTxState::new(&engine, &handle, memory_limit.or(stage_limit))?;
         let parser = match spec.format {
             CopyFormat::Text => CopyParser::Text(TextParser {
                 pending: Vec::new(),
@@ -3225,6 +3230,7 @@ mod tests {
             builder,
             chunk_rows,
             Arc::new(crate::CancelToken::new()),
+            None,
             None,
             None,
         )

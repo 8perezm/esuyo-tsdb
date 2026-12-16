@@ -9993,18 +9993,28 @@ pub(crate) fn append_partitioned(
             if batch_keys.windows(2).any(|w| w[0] == w[1]) {
                 return Err(super::indexes::unique_violation_index(def));
             }
+            // Charge the materialised batch keys to the statement
+            // budget (MED-1): key bytes plus per-key overhead.
+            crate::sql::mem_budget::charge(
+                batch_keys
+                    .iter()
+                    .map(|k| k.len() as u64 + super::indexes::UNIQUE_KEY_OVERHEAD_BYTES)
+                    .sum(),
+            )?;
             // Index-accelerated membership (sort-merge/gallop) when
             // the index is built; scan fallback (sorted merge
             // against live ordered keys) while it builds. Runs under
             // the delete+commit guards taken above, so check +
             // append are atomic w.r.t. other writers here.
-            match super::indexes::index_contains_any(engine, handle, def, &batch_keys) {
+            match super::indexes::index_contains_any(engine, handle, def, &batch_keys, cancel) {
                 Some(true) => return Err(super::indexes::unique_violation_index(def)),
                 Some(false) => {}
                 None => {
+                    check_token(cancel)?;
                     let existing =
                         super::indexes::existing_ordered_keys(engine, handle.name(), def)?;
-                    if super::indexes::sorted_sets_intersect(&batch_keys, &existing) {
+                    if super::indexes::sorted_sets_intersect_cancel(&batch_keys, &existing, cancel)?
+                    {
                         return Err(super::indexes::unique_violation_index(def));
                     }
                 }
@@ -10548,6 +10558,16 @@ pub(crate) struct CopyTxState {
     /// committed data fail at commit after one sort of the set.
     unique_defs: Vec<super::indexes::IndexDef>,
     unique_seen: Vec<std::collections::HashSet<Vec<u8>>>,
+    /// Per-COPY query-memory limit captured at `new` (the COPY data
+    /// path runs with no statement guard installed across its
+    /// spawn_blocking chunks, so the limit is resolved by the wire
+    /// layer / `explicit_tx` and carried here; `0` = disabled).
+    unique_limit: u64,
+    /// Cumulative estimated bytes retained by `unique_seen` across
+    /// all `land` calls, charged against `unique_limit` as keys
+    /// land (MED-1) so an oversized UNIQUE COPY fails with 53200
+    /// while streaming instead of growing without bound.
+    unique_bytes: u64,
     /// Standalone-mode live-row retention for the commit tick (no WAL
     /// to re-read rows from). Unused in WAL modes.
     #[cfg(feature = "server")]
@@ -10659,8 +10679,108 @@ struct CopyLandWork {
     rows: usize,
 }
 
+/// Sort landed unique-key references with periodic cancellation
+/// checks (LOW-4): the plain `sort_unstable` is formally
+/// uninterruptible, so the comparator samples the token every
+/// 8192 comparisons and, once cancelled, short-circuits the rest
+/// of the sort (returning `Equal`) before the caller surfaces the
+/// cancellation error. With no token this is the library sort.
+fn sort_unique_key_refs(sorted: &mut Vec<&Vec<u8>>, cancel: Option<&CancelToken>) -> Result<()> {
+    if cancel.is_none() {
+        sorted.sort_unstable();
+        return Ok(());
+    }
+    let aborted = std::cell::Cell::new(false);
+    let counter = std::cell::Cell::new(0u32);
+    sorted.sort_unstable_by(|a, b| {
+        if aborted.get() {
+            return std::cmp::Ordering::Equal;
+        }
+        let c = counter.get() + 1;
+        counter.set(c);
+        if c.is_multiple_of(8192) && check_token(cancel).is_err() {
+            aborted.set(true);
+            return std::cmp::Ordering::Equal;
+        }
+        a.cmp(b)
+    });
+    if aborted.get() {
+        check_token(cancel)?;
+    }
+    Ok(())
+}
+
+/// Fault-inject barrier for the concurrent-COPY UNIQUE race
+/// regression test (review HIGH-1): when armed, the FIRST COPY
+/// commit to reach [`copy_commit_pause_checkpoint`] blocks until
+/// released, letting the test land a competing writer in the exact
+/// window between commits deterministically. Test-only; compiled
+/// out of production builds.
+#[cfg(any(test, feature = "fault-inject"))]
+static COPY_COMMIT_PAUSE_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static COPY_COMMIT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_arm() {
+    COPY_COMMIT_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    COPY_COMMIT_PAUSE_STATE.store(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_wait_reached(timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if COPY_COMMIT_PAUSE_STATE.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_release() {
+    COPY_COMMIT_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn copy_commit_pause_checkpoint() {
+    use std::sync::atomic::Ordering;
+    if COPY_COMMIT_PAUSE_STATE
+        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let start = std::time::Instant::now();
+        while !COPY_COMMIT_PAUSE_RELEASE.load(Ordering::SeqCst) {
+            if start.elapsed() > std::time::Duration::from_secs(120) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        COPY_COMMIT_PAUSE_STATE.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn copy_commit_pause_checkpoint() {}
+
 impl CopyTxState {
-    pub(crate) fn new(engine: &crate::Engine, handle: &TableHandle) -> Result<Self> {
+    /// `memory_limit`: the resolved per-statement query-memory
+    /// limit for this COPY when the caller runs outside a statement
+    /// guard (pgwire COPY, where the handler resolves the session
+    /// limit and passes it in); `None` captures the installing
+    /// guard's limit, else the engine default (explicit-tx commit
+    /// land, library callers).
+    pub(crate) fn new(
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        memory_limit: Option<u64>,
+    ) -> Result<Self> {
         engine.check_writes_allowed()?;
         // COPY lands through TxChunk apply, which bypasses the
         // `append_partitioned` key-enforcement seam; refuse loudly
@@ -10679,6 +10799,12 @@ impl CopyTxState {
             .collect();
         let unique_seen: Vec<std::collections::HashSet<Vec<u8>>> =
             vec![std::collections::HashSet::new(); unique_defs.len()];
+        let unique_limit = match memory_limit {
+            Some(l) => l,
+            None => crate::sql::mem_budget::current_limit().unwrap_or_else(|| {
+                crate::sql::mem_budget::effective_limit(engine.options.query_memory_limit_bytes)
+            }),
+        };
         let state = CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
@@ -10692,6 +10818,8 @@ impl CopyTxState {
             landed_rows: 0,
             unique_defs,
             unique_seen,
+            unique_limit,
+            unique_bytes: 0,
             #[cfg(feature = "server")]
             live_retention: LiveCopyRetention::default(),
         };
@@ -10863,6 +10991,28 @@ impl CopyTxState {
                     if keys.is_empty() {
                         continue;
                     }
+                    // Charge the retained key set incrementally
+                    // (MED-1): projected accumulated bytes (key
+                    // bytes + per-key ownership overhead) against
+                    // this COPY's captured limit, with the same
+                    // 53200 error shape as `mem_budget::charge`.
+                    // The charge also lands on an installed
+                    // statement guard/total budget when one exists
+                    // (explicit-tx commit land).
+                    let added: u64 = keys
+                        .iter()
+                        .map(|k| k.len() as u64 + super::indexes::UNIQUE_KEY_OVERHEAD_BYTES)
+                        .sum();
+                    let projected = self.unique_bytes.saturating_add(added);
+                    if self.unique_limit > 0 && projected > self.unique_limit {
+                        return Err(Error::ResultTooLarge(format!(
+                            "query requires at least {projected} bytes of memory, exceeding \
+                             the per-query limit of {} bytes",
+                            self.unique_limit
+                        )));
+                    }
+                    crate::sql::mem_budget::charge(added)?;
+                    self.unique_bytes = projected;
                     let seen = &mut self.unique_seen[di];
                     seen.reserve(keys.len());
                     for key in keys {
@@ -11365,10 +11515,14 @@ impl CopyTxState {
             engine.tx_frontend_unregister(self.txid);
             return Ok(());
         }
-        // UNIQUE pre-marker check (single-transaction commit;
-        // group commits check in `precheck_tx_group`): landed keys
-        // against committed data, before any decision record.
-        self.check_unique_vs_existing(engine, handle)?;
+        // UNIQUE verification against committed data runs inside
+        // each mode's commit, AFTER its serialization point (table
+        // commit guard / repl write lock / Raft gate+barrier) and
+        // before its decision record — check + publish are atomic
+        // w.r.t. every other writer (HIGH-1). Only the landed-key
+        // sort is prepared beforehand, outside the serialization;
+        // parse/convert/land are never serialized. Group commits
+        // verify in `precheck_tx_group` under their guards.
         let result = match self.mode {
             CopyTxMode::Standalone => self.commit_standalone(engine, handle, cancel),
             CopyTxMode::Manual => self.commit_manual(engine, handle, cancel),
@@ -11382,46 +11536,132 @@ impl CopyTxState {
         result
     }
 
-    /// UNIQUE check of this transaction's landed keys against the
-    /// committed live keys of every unique-indexed column set.
-    /// Runs before the commit decision point (single `commit` and
-    /// group `precheck_tx_group` paths), so a violation discards
-    /// the whole transaction unpublished.
-    fn check_unique_vs_existing(&self, engine: &crate::Engine, handle: &TableHandle) -> Result<()> {
+    /// Prepare the landed unique keys for verification: per unique
+    /// definition, the landed key set as sorted references (one
+    /// sort, outside any commit serialization), or `None` when the
+    /// sort is unnecessary at prepare time (no landed key, inert
+    /// definition, or the table currently has no committed rows —
+    /// the common COPY into a fresh UNIQUE-indexed table).
+    /// [`Self::verify_unique_prepared`] re-derives emptiness under
+    /// the caller's commit serialization, so a concurrent writer
+    /// filling the table between prepare and verify is still
+    /// checked (sorting then, inside the guard — the rare race
+    /// path only).
+    fn prepare_unique_sorted(
+        &self,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<Option<Vec<&Vec<u8>>>>> {
+        let mut prepared: Vec<Option<Vec<&Vec<u8>>>> = Vec::with_capacity(self.unique_defs.len());
         if self.unique_defs.is_empty() {
-            return Ok(());
+            return Ok(prepared);
         }
+        check_token(cancel)?;
         let schema = handle.schema();
-        // A table with no committed rows has no existing key that the
-        // landed batch could collide with; skip materialising and
-        // sorting the batch keys (the common COPY into a fresh table
-        // with a unique index created on the empty table).
         let table_empty = handle.list_dates_with_rows()?.is_empty();
         for (di, def) in self.unique_defs.iter().enumerate() {
             let seen = &self.unique_seen[di];
             if seen.is_empty() || def.column_indexes(schema).is_none() || table_empty {
+                prepared.push(None);
                 continue;
             }
-            // Single sort of the landed key set at commit; references
-            // only (keys stay owned by the set, no clones).
             let mut sorted: Vec<&Vec<u8>> = seen.iter().collect();
-            sorted.sort_unstable();
-            // Index-accelerated membership when built (commit runs
-            // under the table's commit guard at both call sites, so
-            // check + publish are atomic w.r.t. other writers);
-            // scan fallback while building (sorted merge against
-            // live ordered keys).
-            match super::indexes::index_contains_any(engine, handle, def, &sorted) {
+            sort_unique_key_refs(&mut sorted, cancel)?;
+            prepared.push(Some(sorted));
+        }
+        Ok(prepared)
+    }
+
+    /// Verify this transaction's landed keys against the committed
+    /// live keys. MUST be called under the mode's commit
+    /// serialization (table commit guard / repl write lock / Raft
+    /// gate+barrier) so check + publish are atomic w.r.t. INSERT,
+    /// COPY, UPSERT and UPDATE writers — there is no re-check
+    /// window between this and the decision record/publish that
+    /// follows under the same hold. A violation discards the whole
+    /// transaction unpublished.
+    fn verify_unique_prepared(
+        &self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        prepared: &[Option<Vec<&Vec<u8>>>],
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        if self.unique_defs.is_empty() {
+            return Ok(());
+        }
+        check_token(cancel)?;
+        let schema = handle.schema();
+        // Re-derived here, under the caller's guard: the prepare
+        // time emptiness answer is stale by the time we verify.
+        let table_empty = handle.list_dates_with_rows()?.is_empty();
+        for (di, def) in self.unique_defs.iter().enumerate() {
+            let seen = &self.unique_seen[di];
+            if seen.is_empty() || def.column_indexes(schema).is_none() {
+                continue;
+            }
+            // Sorted references: prepared outside the guard in the
+            // common case; sorted here only when the table was
+            // empty at prepare but a concurrent writer filled it
+            // before the guard was taken.
+            let mut fallback: Vec<&Vec<u8>>;
+            let sorted: &[&Vec<u8>] = match prepared.get(di).and_then(Option::as_ref) {
+                Some(s) => s,
+                None => {
+                    if table_empty {
+                        continue;
+                    }
+                    fallback = seen.iter().collect();
+                    sort_unique_key_refs(&mut fallback, cancel)?;
+                    &fallback
+                }
+            };
+            check_token(cancel)?;
+            // Index-accelerated membership when built; scan
+            // fallback while building (sorted merge against live
+            // ordered keys).
+            match super::indexes::index_contains_any(engine, handle, def, sorted, cancel) {
                 Some(true) => return Err(super::indexes::unique_violation_index(def)),
                 Some(false) => continue,
                 None => {}
             }
+            check_token(cancel)?;
             let existing = super::indexes::existing_ordered_keys(engine, handle.name(), def)?;
-            if super::indexes::sorted_sets_intersect(&sorted, &existing) {
+            // The scan materialisation is charged to a statement
+            // guard inside `existing_ordered_keys`; on the COPY
+            // path (no guard installed) enforce this COPY's
+            // captured limit against the same estimate (MED-1).
+            let existing_bytes: u64 = existing
+                .iter()
+                .map(|k| k.len() as u64 + super::indexes::UNIQUE_KEY_OVERHEAD_BYTES)
+                .sum();
+            let projected = self.unique_bytes.saturating_add(existing_bytes);
+            if self.unique_limit > 0 && projected > self.unique_limit {
+                return Err(Error::ResultTooLarge(format!(
+                    "query requires at least {projected} bytes of memory, exceeding \
+                     the per-query limit of {} bytes",
+                    self.unique_limit
+                )));
+            }
+            if super::indexes::sorted_sets_intersect_cancel(sorted, &existing, cancel)? {
                 return Err(super::indexes::unique_violation_index(def));
             }
         }
         Ok(())
+    }
+
+    /// UNIQUE check of this transaction's landed keys against the
+    /// committed live keys (group-commit precheck; the single
+    /// commit paths call prepare/verify directly around their
+    /// serialization point). Caller holds the mode's guards.
+    fn check_unique_vs_existing(
+        &self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        let prepared = self.prepare_unique_sorted(handle, cancel)?;
+        self.verify_unique_prepared(engine, handle, &prepared, cancel)
     }
 
     /// Precheck a group commit before its single decision point:
@@ -11433,8 +11673,9 @@ impl CopyTxState {
         tx: &CopyTxState,
         handle: &TableHandle,
         engine: &crate::Engine,
+        cancel: Option<&CancelToken>,
     ) -> Result<()> {
-        tx.check_unique_vs_existing(engine, handle)?;
+        tx.check_unique_vs_existing(engine, handle, cancel)?;
         if handle.schema_version() != tx.schema_version {
             return Err(Error::SchemaChanged(format!(
                 "table {:?} changed schema since the transaction staged \
@@ -11470,6 +11711,11 @@ impl CopyTxState {
         // pause below is only allocation + journal + merge +
         // publish — live-file fsyncs are deferred past unlock.
         self.fsync_segment_files(engine, handle)?;
+        copy_commit_pause_checkpoint();
+        // Prepare the landed-key sort OUTSIDE the commit guard so
+        // the serialized window is only membership + publish
+        // (HIGH-1; parse/convert/land were never serialized).
+        let prepared = self.prepare_unique_sorted(handle, cancel)?;
         if timing {
             eprintln!(
                 "[commit-timing] standalone tx {} pre-lock (flush+segment fsync) {:?}",
@@ -11478,15 +11724,20 @@ impl CopyTxState {
             );
         }
         check_token(cancel)?;
-        // Hold the (reentrant) commit lock across allocation,
-        // journal COMMIT, merge and publish: standalone INSERTs
-        // take the same lock for their whole statement, so none
-        // can move `visible` between allocation and publish (an
-        // INSERT publishing over unmerged-but-allocated rows would
-        // hide them). INSERTs wait out only this window — never
-        // streaming, which held no token at all.
+        // Hold the (reentrant) commit lock across verification,
+        // allocation, journal COMMIT, merge and publish: standalone
+        // INSERTs take the same lock for their whole statement, so
+        // none can move `visible` between allocation and publish
+        // (an INSERT publishing over unmerged-but-allocated rows
+        // would hide them), and no writer (INSERT/COPY/UPSERT/
+        // UPDATE) can land a duplicate unique key between the
+        // verification below and the publish (HIGH-1). INSERTs
+        // wait out only this window — never streaming, which held
+        // no token at all.
         let t_lock_wait = std::time::Instant::now();
         let _commit = handle.commit_guard();
+        self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+        drop(prepared);
         if timing {
             eprintln!(
                 "[commit-timing] standalone tx {} commit-lock wait {:?}, total so far {:?}",
@@ -11697,6 +11948,12 @@ impl CopyTxState {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        copy_commit_pause_checkpoint();
+        // Landed-key sort prepared before the barrier (outside the
+        // serialization); membership verification runs under the
+        // repl write lock below, before the TxCommit record
+        // (HIGH-1).
+        let prepared = self.prepare_unique_sorted(handle, cancel)?;
         let t_lock_wait = std::time::Instant::now();
         // Barrier first: no INSERT record may sit
         // appended-but-unapplied ahead of the commit marker (its
@@ -11715,6 +11972,8 @@ impl CopyTxState {
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+        drop(prepared);
         let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxCommit {
             txid: self.txid,
             table: self.table.clone(),
@@ -11780,6 +12039,11 @@ impl CopyTxState {
             // applied log with no INSERT able to interleave
             // between allocation and merge. INSERTs wait only for
             // this short window — streaming held nothing.
+            copy_commit_pause_checkpoint();
+            // Landed-key sort prepared before the write gate;
+            // membership verification under gate+barrier, before
+            // the TxCommit proposal (HIGH-1).
+            let prepared = self.prepare_unique_sorted(handle, cancel)?;
             let timing = crate::sql::tx::commit_timing_enabled();
             let t_gate = std::time::Instant::now();
             let _gate = rt.lock_write_gate();
@@ -11793,6 +12057,8 @@ impl CopyTxState {
                     t_barrier.elapsed()
                 );
             }
+            self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+            drop(prepared);
             let t_prop = std::time::Instant::now();
             raft_propose_one(
                 &rt,
@@ -12029,7 +12295,7 @@ fn commit_txs_group_standalone(
         _guards.push(handles[idx].commit_guard());
     }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle, engine)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
     }
     // Allocate segment starts (persisted before journal COMMITs).
     let mut all_parts: Vec<Vec<TxPartitionCommit>> = Vec::with_capacity(txs.len());
@@ -12212,7 +12478,7 @@ fn commit_txs_group_manual(
         return Err(state.read_only_error());
     }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle, engine)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
     }
     let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
     for (tx, handle) in txs.iter() {
@@ -12269,7 +12535,7 @@ fn commit_txs_group_raft(
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         for (tx, handle) in txs.iter() {
-            CopyTxState::precheck_tx_group(tx, handle, engine)?;
+            CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
         }
         let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
         for (tx, handle) in txs.iter() {
@@ -12340,7 +12606,17 @@ pub(crate) fn build_insert_partitions(
     // stays a plain INSERT.
     let want_returning = !insert.returning.is_empty();
     let capture_returning = want_returning;
-    let upsert_mode = insert.on_conflict.is_some() && handle.is_keyed();
+    // ON CONFLICT runs the conflict-aware path on keyed tables
+    // (PRIMARY KEY arbiter) and on any table with a UNIQUE
+    // secondary index (secondary arbiter, or no-target DO NOTHING
+    // catching conflicts on ANY unique index — PG semantics,
+    // MED-2). No-target DO NOTHING on a table with no unique index
+    // at all stays a plain INSERT (nothing can conflict).
+    let has_unique_secondary = engine
+        .indexes_for_table(handle.name())
+        .iter()
+        .any(|i| i.def.unique);
+    let upsert_mode = insert.on_conflict.is_some() && (handle.is_keyed() || has_unique_secondary);
     if want_returning || upsert_mode {
         builder.enable_returning_capture();
     }
@@ -12536,75 +12812,278 @@ fn execute_insert_on_conflict(
     let mut actions: Vec<Action> = Vec::with_capacity(proposed_rows.len());
     let mut batch_seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut any_update = false;
-    // Phase 1: classify every proposed row and (for DO UPDATE
-    // conflicts) pre-evaluate assignments/WHERE against the stored
-    // row. Nothing has mutated yet, so any error here — NULL key (above),
-    // within-batch duplicate, evaluation failure — aborts the whole
-    // statement cleanly.
-    for (i, proposed) in proposed_rows.iter().enumerate() {
-        check_token(cancel)?;
-        let key = super::keyed::encode_key(proposed, &pk_indexes);
-        let dup_in_batch = batch_seen.contains(&key);
-        match &oc.action {
-            OnConflictActionPlan::DoNothing => {
-                if dup_in_batch || is_conflict(&key) {
-                    actions.push(Action::Skipped);
-                } else {
-                    batch_seen.insert(key);
+    // ── Constraint set + arbiter (MED-2) ───────────────────────
+    // The fast path below (keyed table, PRIMARY KEY arbiter or
+    // no-target, no UNIQUE secondary index) keeps its O(1)
+    // pk-index classification. Everything else — a secondary
+    // unique arbiter, no-target DO NOTHING on a table with
+    // secondary uniques, any ON CONFLICT on an unkeyed table —
+    // classifies against a one-time snapshot of the live rows,
+    // with PostgreSQL precedence (verified on PG 18.7): an
+    // arbiter-index hit decides the row (skip for DO NOTHING,
+    // update that row for DO UPDATE) WITHOUT consulting the other
+    // unique indexes; only on the insert path do other-index
+    // conflicts raise 23505.
+    let secondary_defs: Vec<super::indexes::IndexDef> = engine
+        .indexes_for_table(handle.name())
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect();
+    let set_eq = |a: &[usize], b: &[usize]| -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut x = a.to_vec();
+        let mut y = b.to_vec();
+        x.sort_unstable();
+        y.sort_unstable();
+        x == y
+    };
+    let arbiter_is_pk =
+        oc.has_target && !pk_indexes.is_empty() && set_eq(&oc.arbiter_indexes, &pk_indexes);
+    let use_scan_path =
+        !(handle.is_keyed() && secondary_defs.is_empty() && (!oc.has_target || arbiter_is_pk));
+    struct ScanConstraint {
+        indexes: Vec<usize>,
+        def: Option<super::indexes::IndexDef>,
+    }
+    let mut scan_constraints: Vec<ScanConstraint> = Vec::new();
+    if handle.is_keyed() {
+        scan_constraints.push(ScanConstraint {
+            indexes: pk_indexes.clone(),
+            def: None,
+        });
+    }
+    for def in &secondary_defs {
+        if let Some(idxs) = def.column_indexes(schema) {
+            scan_constraints.push(ScanConstraint {
+                indexes: idxs,
+                def: Some(def.clone()),
+            });
+        }
+    }
+    let arbiter_constraint: Option<usize> = if oc.has_target {
+        scan_constraints
+            .iter()
+            .position(|c| set_eq(&c.indexes, &oc.arbiter_indexes))
+    } else {
+        None
+    };
+    let constraint_violation = |ci: usize| -> Error {
+        match &scan_constraints[ci].def {
+            Some(def) => super::indexes::unique_violation_index(def),
+            None => super::keyed::unique_violation(handle.name(), &pk_names),
+        }
+    };
+    if use_scan_path {
+        // Phase 1 (scan classification): snapshot live rows once,
+        // index them by every unique constraint, then classify
+        // each proposed row (PG precedence above). Pre-evaluate
+        // DO UPDATE assignments/WHERE against the snapshot row,
+        // exactly as the fast path does against its lookup.
+        let all_cols: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
+        let existing_rows = super::keyed::scan_rows(engine, handle.name(), &all_cols)?;
+        let mut existing_maps: Vec<std::collections::HashMap<Vec<u8>, usize>> =
+            Vec::with_capacity(scan_constraints.len());
+        for c in &scan_constraints {
+            let mut m: std::collections::HashMap<Vec<u8>, usize> = Default::default();
+            for (ri, row) in existing_rows.iter().enumerate() {
+                if let Some(k) = super::indexes::ordered_key_of(row, &c.indexes) {
+                    m.entry(k).or_insert(ri);
+                }
+            }
+            existing_maps.push(m);
+        }
+        let mut batch_inserted: Vec<std::collections::HashSet<Vec<u8>>> = scan_constraints
+            .iter()
+            .map(|_| std::collections::HashSet::new())
+            .collect();
+        let mut batch_arbiter_seen: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        for (i, proposed) in proposed_rows.iter().enumerate() {
+            check_token(cancel)?;
+            let keys: Vec<Option<Vec<u8>>> = scan_constraints
+                .iter()
+                .map(|c| super::indexes::ordered_key_of(proposed, &c.indexes))
+                .collect();
+            match &oc.action {
+                OnConflictActionPlan::DoNothing => {
+                    let mut skip = false;
+                    if let Some(ai) = arbiter_constraint {
+                        if let Some(k) = &keys[ai] {
+                            if existing_maps[ai].contains_key(k) || batch_inserted[ai].contains(k) {
+                                skip = true;
+                            }
+                        }
+                        if !skip {
+                            for ci in 0..scan_constraints.len() {
+                                if ci == ai {
+                                    continue;
+                                }
+                                if let Some(k) = &keys[ci] {
+                                    if existing_maps[ci].contains_key(k)
+                                        || batch_inserted[ci].contains(k)
+                                    {
+                                        return Err(constraint_violation(ci));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (ci, k) in keys.iter().enumerate() {
+                            if let Some(k) = k {
+                                if existing_maps[ci].contains_key(k)
+                                    || batch_inserted[ci].contains(k)
+                                {
+                                    skip = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if skip {
+                        actions.push(Action::Skipped);
+                    } else {
+                        for (ci, k) in keys.iter().enumerate() {
+                            if let Some(k) = k {
+                                batch_inserted[ci].insert(k.clone());
+                            }
+                        }
+                        actions.push(Action::Inserted(i));
+                    }
+                }
+                OnConflictActionPlan::DoUpdate {
+                    assignments,
+                    where_expr,
+                } => {
+                    let ai = arbiter_constraint.expect("DO UPDATE requires an arbiter");
+                    let arbiter_key = keys[ai].clone();
+                    if let Some(k) = &arbiter_key {
+                        if !batch_arbiter_seen.insert(k.clone()) {
+                            // Same arbiter key twice in one statement
+                            // (fast-path parity): unique-violation shape.
+                            return Err(constraint_violation(ai));
+                        }
+                    }
+                    let arbiter_existing = arbiter_key
+                        .as_ref()
+                        .and_then(|k| existing_maps[ai].get(k).copied());
+                    if let Some(er) = arbiter_existing {
+                        any_update = true;
+                        let existing_row = &existing_rows[er];
+                        let chunk = ChunkView {
+                            slices: Vec::new(),
+                            len: 1,
+                            deleted: None,
+                            base_row: 0,
+                            dict: dict.as_ref(),
+                            now_ns,
+                        };
+                        for (_, e) in assignments {
+                            let sub = super::keyed::substitute_excluded(e, n, proposed);
+                            let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
+                            eval_expr(&sub, &chunk)?;
+                        }
+                        if let Some(w) = where_expr {
+                            let sub = super::keyed::substitute_excluded(w, n, proposed);
+                            let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
+                            eval_bool_literal_expr(&sub, dict, now_ns)?;
+                        }
+                        actions.push(Action::Update(i));
+                        continue;
+                    }
+                    for ci in 0..scan_constraints.len() {
+                        if ci == ai {
+                            continue;
+                        }
+                        if let Some(k) = &keys[ci] {
+                            if existing_maps[ci].contains_key(k) || batch_inserted[ci].contains(k) {
+                                return Err(constraint_violation(ci));
+                            }
+                        }
+                    }
+                    for (ci, k) in keys.iter().enumerate() {
+                        if let Some(k) = k {
+                            batch_inserted[ci].insert(k.clone());
+                        }
+                    }
                     actions.push(Action::Inserted(i));
                 }
             }
-            OnConflictActionPlan::DoUpdate {
-                assignments,
-                where_expr,
-            } => {
-                if dup_in_batch {
-                    // PostgreSQL: "ON CONFLICT DO UPDATE command
-                    // cannot affect row a second time" (21000); this
-                    // engine surfaces the unique-violation shape.
-                    return Err(super::keyed::unique_violation(handle.name(), &pk_names));
-                }
-                batch_seen.insert(key.clone());
-                if !is_conflict(&key) {
-                    actions.push(Action::Inserted(i));
-                    continue;
-                }
-                any_update = true;
-                // Fetch the stored row for pre-evaluation (the apply
-                // phase re-evaluates through `execute_update`).
-                let sql = super::keyed::pk_lookup_sql(schema, &pk_indexes, &insert.table, proposed);
-                let existing_row: Vec<Value> = match engine.execute(&sql)? {
-                    QueryResult::Rows(rs) => rs.rows().into_iter().next().ok_or_else(|| {
-                        Error::TypeError(format!(
-                            "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
-                            handle.name()
-                        ))
-                    })?,
-                    other => {
-                        return Err(Error::TypeError(format!(
-                            "internal: ON CONFLICT pre-evaluation scan returned {other:?}"
-                        )))
+        }
+    } else {
+        // Phase 1: classify every proposed row and (for DO UPDATE
+        // conflicts) pre-evaluate assignments/WHERE against the stored
+        // row. Nothing has mutated yet, so any error here — NULL key (above),
+        // within-batch duplicate, evaluation failure — aborts the whole
+        // statement cleanly.
+        for (i, proposed) in proposed_rows.iter().enumerate() {
+            check_token(cancel)?;
+            let key = super::keyed::encode_key(proposed, &pk_indexes);
+            let dup_in_batch = batch_seen.contains(&key);
+            match &oc.action {
+                OnConflictActionPlan::DoNothing => {
+                    if dup_in_batch || is_conflict(&key) {
+                        actions.push(Action::Skipped);
+                    } else {
+                        batch_seen.insert(key);
+                        actions.push(Action::Inserted(i));
                     }
-                };
-                let chunk = ChunkView {
-                    slices: Vec::new(),
-                    len: 1,
-                    deleted: None,
-                    base_row: 0,
-                    dict: dict.as_ref(),
-                    now_ns,
-                };
-                for (_, e) in assignments {
-                    let sub = super::keyed::substitute_excluded(e, n, proposed);
-                    let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                    eval_expr(&sub, &chunk)?;
                 }
-                if let Some(w) = where_expr {
-                    let sub = super::keyed::substitute_excluded(w, n, proposed);
-                    let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                    eval_bool_literal_expr(&sub, dict, now_ns)?;
+                OnConflictActionPlan::DoUpdate {
+                    assignments,
+                    where_expr,
+                } => {
+                    if dup_in_batch {
+                        // PostgreSQL: "ON CONFLICT DO UPDATE command
+                        // cannot affect row a second time" (21000); this
+                        // engine surfaces the unique-violation shape.
+                        return Err(super::keyed::unique_violation(handle.name(), &pk_names));
+                    }
+                    batch_seen.insert(key.clone());
+                    if !is_conflict(&key) {
+                        actions.push(Action::Inserted(i));
+                        continue;
+                    }
+                    any_update = true;
+                    // Fetch the stored row for pre-evaluation (the apply
+                    // phase re-evaluates through `execute_update`).
+                    let sql =
+                        super::keyed::pk_lookup_sql(schema, &pk_indexes, &insert.table, proposed);
+                    let existing_row: Vec<Value> = match engine.execute(&sql)? {
+                        QueryResult::Rows(rs) => rs.rows().into_iter().next().ok_or_else(|| {
+                            Error::TypeError(format!(
+                                "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
+                                handle.name()
+                            ))
+                        })?,
+                        other => {
+                            return Err(Error::TypeError(format!(
+                                "internal: ON CONFLICT pre-evaluation scan returned {other:?}"
+                            )))
+                        }
+                    };
+                    let chunk = ChunkView {
+                        slices: Vec::new(),
+                        len: 1,
+                        deleted: None,
+                        base_row: 0,
+                        dict: dict.as_ref(),
+                        now_ns,
+                    };
+                    for (_, e) in assignments {
+                        let sub = super::keyed::substitute_excluded(e, n, proposed);
+                        let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                        eval_expr(&sub, &chunk)?;
+                    }
+                    if let Some(w) = where_expr {
+                        let sub = super::keyed::substitute_excluded(w, n, proposed);
+                        let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                        eval_bool_literal_expr(&sub, dict, now_ns)?;
+                    }
+                    actions.push(Action::Update(i));
                 }
-                actions.push(Action::Update(i));
             }
         }
     }
@@ -12639,12 +13118,19 @@ fn execute_insert_on_conflict(
                     .iter()
                     .map(|(idx, e)| (*idx, super::keyed::substitute_excluded(e, n, proposed)))
                     .collect();
-                // Key columns of the conflicting stored row equal the
-                // proposed row's by definition of the conflict.
-                let pk_where = super::keyed::pk_equality_where(schema, &pk_indexes, proposed)
+                // Arbiter-key columns of the conflicting stored row
+                // equal the proposed row's by definition of the
+                // conflict (PRIMARY KEY on the fast path, the
+                // matched unique index on the scan path — MED-2).
+                let where_indexes: &[usize] = if use_scan_path {
+                    &oc.arbiter_indexes
+                } else {
+                    &pk_indexes
+                };
+                let pk_where = super::keyed::pk_equality_where(schema, where_indexes, proposed)
                     .ok_or_else(|| {
                         Error::TypeError(
-                            "internal: cannot build PRIMARY KEY equality for ON CONFLICT".into(),
+                            "internal: cannot build ON CONFLICT arbiter equality".into(),
                         )
                     });
                 // Release the commit guard around execute_update
@@ -28326,6 +28812,26 @@ fn compute_window_column_fast(
             perm_cache.key = Some(part_col_idx);
             perm_cache.perm = perm.clone();
             perm_cache.segments = segments.clone();
+            // Invariant the window already-ordered skips rely on
+            // for their FAST path (LOW-3): within a partition
+            // segment, rows are row-id ascending (stable counting
+            // sort / identity / (key,row) total-order sort above).
+            // The skips check the tiebreak themselves regardless;
+            // this assertion makes a future perm source that is
+            // merely key-sorted fail loudly in debug builds.
+            #[cfg(debug_assertions)]
+            if let Some(col) = &part_col {
+                for &(gs, ge) in &segments {
+                    for p in gs + 1..ge {
+                        if col.packed(perm[p - 1] as usize) == col.packed(perm[p] as usize) {
+                            debug_assert!(
+                                perm[p - 1] < perm[p],
+                                "window perm segment is not row-id ascending within its partition"
+                            );
+                        }
+                    }
+                }
+            }
             (perm, segments)
         };
 
@@ -28602,16 +29108,39 @@ fn compute_window_column_fast(
                         ),
                     }
                 };
+                // Mirror the parallel branch's check exactly,
+                // INCLUDING the row-id tiebreak (LOW-3): equal
+                // oriented keys must also be row-id ascending or
+                // the sort is not a no-op. (Every perm segment is
+                // row-id-ascending within equal keys by
+                // construction today — stable counting sort,
+                // identity, or (key,row) total-order sort — but
+                // the skip must not silently depend on it: the
+                // debug assertion below guards the invariant and
+                // this check keeps the skip sound regardless.)
                 let mut already = true;
+                let mut prev = oriented(perm[gs] as usize);
                 for p in 1..m {
                     if cancelled_at(gs + p) {
                         return None;
                     }
-                    if oriented(perm[gs + p] as usize) < oriented(perm[gs + p - 1] as usize) {
+                    let cur = oriented(perm[gs + p] as usize);
+                    if cur < prev || (cur == prev && perm[gs + p] < perm[gs + p - 1]) {
                         already = false;
                         break;
                     }
+                    prev = cur;
                 }
+                debug_assert!(
+                    !already
+                        || (1..m).all(|p| {
+                            let a = oriented(perm[gs + p - 1] as usize);
+                            let b = oriented(perm[gs + p] as usize);
+                            a < b || (a == b && perm[gs + p - 1] < perm[gs + p])
+                        }),
+                    "sequential window skip: segment marked already-ordered but \
+                     order/tiebreak scan disagrees"
+                );
                 if !already {
                     let seg = perm.get_mut(gs..ge)?;
                     if cancel.is_some() {
@@ -33758,8 +34287,16 @@ fn nk_finalize(plan: NkAggPlan, acc: &NkAcc, idx: usize) -> Value {
 /// the serial BTreeMap/AggState kernel for the supported aggregate
 /// set (Count/First/Last/Min/Max over plain numeric/timestamp
 /// columns, no WHERE). Rows are visited in the same storage order
-/// within each partition, so First/Last and equal-key Min/Max follow
-/// the exact sequential semantics. Cancellation is checked every
+/// within each partition as the serial SAMPLE BY kernel, so
+/// First/Last and equal-key Min/Max are bit-identical to it.
+/// NOTE (LOW-2): First/Last here follow scan visit (storage)
+/// order, not timestamp order — identical to the pre-existing
+/// plain SAMPLE BY path, but a differently-shaped query forced
+/// onto another kernel (e.g. a WHERE tautology) may visit rows in
+/// a different order and thus answer First/Last from the other
+/// end when storage order differs from timestamp order. See
+/// USER-GUIDE, "SAMPLE BY ... first()/last() visit order".
+/// Cancellation is checked every
 /// `CHUNK_ROWS` rows in each partition. Returns `None` for anything
 /// outside the covered shape so the serial kernel keeps ownership.
 fn try_sample_by_nokey_dense_rows(
@@ -33795,12 +34332,22 @@ fn try_sample_by_nokey_dense_rows(
     if let Err(e) = check_token(cancel) {
         return Some(Err(e));
     }
+    // Charge the dense slot arrays to the statement budget
+    // (MED-1): per partition, `slots` present bytes plus one
+    // 8-byte slot per accumulator (count u64 / f64 / i64 lanes).
+    // Captured here because rayon workers carry no thread-local
+    // guard; an over-limit charge fails the statement with 53200
+    // instead of silently allocating past the configured bound.
+    let mem = crate::sql::mem_budget::current();
+    let per_part_bytes: u64 =
+        (slots as u64).saturating_mul(1u64.saturating_add(8u64.saturating_mul(plans.len() as u64)));
     let per_part: Vec<Result<Option<Vec<Vec<Value>>>>> = dates
         .par_iter()
         .zip(sources.par_iter())
         .map(|(date, source)| -> Result<Option<Vec<Vec<Value>>>> {
-            if let Err(e) = check_token(cancel) {
-                return Err(e);
+            check_token(cancel)?;
+            if let Some(m) = &mem {
+                m.charge(per_part_bytes)?;
             }
             let date = *date;
             let nrows = source.row_count();
@@ -33845,11 +34392,10 @@ fn try_sample_by_nokey_dense_rows(
                     },
                 })
                 .collect();
-            for i in 0..nrows {
+            for (i, &ts) in ts_all.iter().take(nrows).enumerate() {
                 if i & (CHUNK_ROWS - 1) == 0 {
                     check_token(cancel)?;
                 }
-                let ts = ts_all[i];
                 // NULL timestamps all share the i64::MIN bucket across
                 // partitions; leave that rare shape to the serial
                 // kernel which merges it globally.
@@ -33964,6 +34510,16 @@ fn try_sample_by_nokey_dense_rows(
             for &p in present.iter() {
                 count += usize::from(p != 0);
             }
+            // Charge the materialised output rows (bucket + one
+            // Value per aggregate, with Vec overhead) like other
+            // retained result structures (MED-1).
+            if let Some(m) = &mem {
+                m.charge(
+                    (count as u64)
+                        .saturating_mul((plans.len() as u64).saturating_add(1))
+                        .saturating_mul(48),
+                )?;
+            }
             let mut rows: Vec<Vec<Value>> = Vec::with_capacity(count);
             if present[nb] != 0 {
                 let mut row = Vec::with_capacity(1 + plans.len());
@@ -33973,11 +34529,11 @@ fn try_sample_by_nokey_dense_rows(
                 }
                 rows.push(row);
             }
-            for bidx in 0..nb {
+            for (bidx, &p) in present.iter().enumerate().take(nb) {
                 if bidx & (CHUNK_ROWS - 1) == 0 {
                     check_token(cancel)?;
                 }
-                if present[bidx] == 0 {
+                if p == 0 {
                     continue;
                 }
                 let mut row = Vec::with_capacity(1 + plans.len());
@@ -48636,5 +49192,249 @@ mod tests {
             );
             assert_eq!(stream_rows, mat_rows, "{name}: streamed row count differs");
         }
+    }
+
+    // ── perf4 (review-perf3) regression tests ───────────────────
+
+    /// Serializes the COPY-commit race tests: the fault-inject
+    /// pause state is process-global, so the deterministic test
+    /// and the concurrent stress test must not run (and commit)
+    /// at the same time in one test binary.
+    static COPY_COMMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn copytx_test_engine() -> (crate::Engine, Arc<TableHandle>) {
+        let engine = crate::Engine::in_memory();
+        engine
+            .execute("CREATE TABLE ct (ts TIMESTAMP, k LONG, v LONG)")
+            .expect("create ct");
+        engine
+            .execute("CREATE UNIQUE INDEX uq_ct_k ON ct (k)")
+            .expect("unique index");
+        let handle = engine.lookup_table("ct").expect("ct handle");
+        (engine, handle)
+    }
+
+    /// Landed COPY tx for `keys` on its own day partition
+    /// (`day_offset` days after 2024-01-01 UTC): two concurrently
+    /// OPEN txs cannot both place InPlace on the same partition
+    /// (the substrate's in-place token rejects the second land),
+    /// while the UNIQUE check under test is cross-partition.
+    fn copytx_test_make(
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        keys: &[i64],
+        vbase: i64,
+        day_offset: i64,
+    ) -> CopyTxState {
+        let mut tx = CopyTxState::new(engine, handle, None).expect("copy tx");
+        let targets = [0usize, 1, 2];
+        let mut builder = PartitionedColumns::new_with_sequences(
+            handle.schema().to_vec(),
+            &targets,
+            handle.designated_ts_index(),
+            None,
+        );
+        // 2024-01-01T00:00:00Z in ns; one row per second of `k`.
+        let day_ns = (1_704_067_200 + day_offset * 86_400) * 1_000_000_000;
+        for &k in keys {
+            builder
+                .push_row(&[
+                    RawScalar::Timestamp(day_ns + k * 1_000_000_000),
+                    RawScalar::Long(k),
+                    RawScalar::Long(vbase + k),
+                ])
+                .expect("push row");
+        }
+        tx.land(engine, handle, builder.take_partitions(), None)
+            .expect("land");
+        tx
+    }
+
+    fn copytx_test_count(engine: &crate::Engine) -> i64 {
+        match engine.execute("SELECT count(*) FROM ct").expect("count") {
+            QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                Value::Long(n) => *n,
+                other => panic!("count cell: {other:?}"),
+            },
+            other => panic!("count result: {other:?}"),
+        }
+    }
+
+    /// HIGH-1 regression (review-perf3): two COPYs landing the same
+    /// UNIQUE keys must not both publish. The fault-inject barrier
+    /// pauses the first committer after its flush/fsync — exactly
+    /// the old check→publish window — while the competing COPY
+    /// publishes fully. On release, the paused committer must
+    /// re-verify under the commit guard, observe the duplicate,
+    /// and fail with a unique violation: exactly one copy's rows
+    /// are live. (Pre-fix code checked BEFORE the flush and never
+    /// re-checked, so this interleaving landed both copies.)
+    #[test]
+    fn copy_commit_race_paused_first_committer_loses_under_guard() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (engine, handle) = copytx_test_engine();
+        let engine = Arc::new(engine);
+        let keys: Vec<i64> = (0..500).collect();
+        let tx_a = copytx_test_make(&engine, &handle, &keys, 0, 0);
+        let mut tx_b = copytx_test_make(&engine, &handle, &keys, 100_000, 1);
+
+        fault_copy_commit_pause_arm();
+        let engine_a = Arc::clone(&engine);
+        let handle_a = Arc::clone(&handle);
+        let first = std::thread::spawn(move || {
+            let mut tx_a = tx_a;
+            let result = tx_a.commit(&engine_a, &handle_a, None);
+            if result.is_err() {
+                tx_a.abort(&engine_a, &handle_a);
+            }
+            result
+        });
+        assert!(
+            fault_copy_commit_pause_wait_reached(Duration::from_secs(30)),
+            "first committer never reached the pause checkpoint"
+        );
+        // Competing COPY publishes completely inside the window.
+        // Release BEFORE asserting on its result so a failure here
+        // can never leave the first committer parked at the barrier.
+        let b_result = tx_b.commit(&engine, &handle, None);
+        fault_copy_commit_pause_release();
+        b_result.expect("competing copy publishes first");
+        match first.join().expect("join first committer") {
+            Err(Error::UniqueViolation(_)) => {}
+            other => panic!("paused committer must lose with UniqueViolation, got {other:?}"),
+        }
+        assert_eq!(copytx_test_count(&engine), keys.len() as i64);
+        // The winner's rows are the live ones (vbase 100_000).
+        match engine
+            .execute("SELECT v FROM ct WHERE k = 7")
+            .expect("winner row")
+        {
+            QueryResult::Rows(rs) => assert_eq!(rs.rows()[0][0], Value::Long(100_007)),
+            other => panic!("winner row: {other:?}"),
+        }
+    }
+
+    /// HIGH-1 stress: many rounds of barrier-started concurrent
+    /// COPYs of the same key set into a fresh UNIQUE table. Exactly
+    /// one committer wins per round; the rest fail with
+    /// UniqueViolation and the table holds exactly one copy.
+    #[test]
+    fn concurrent_copy_commits_same_unique_keys_one_winner() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const WORKERS: usize = 8;
+        for round in 0..200 {
+            let (engine, handle) = copytx_test_engine();
+            let keys: Vec<i64> = (0..64).collect();
+            let barrier = std::sync::Barrier::new(WORKERS);
+            // Transactions are landed on the main thread first: a
+            // panic inside a worker before `barrier.wait()` would
+            // otherwise deadlock the round forever.
+            let txs: Vec<CopyTxState> = (0..WORKERS)
+                .map(|w| copytx_test_make(&engine, &handle, &keys, (w as i64) * 10_000, w as i64))
+                .collect();
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let mut joins = Vec::with_capacity(WORKERS);
+                for tx in txs {
+                    let engine = &engine;
+                    let handle = &handle;
+                    let barrier = &barrier;
+                    joins.push(scope.spawn(move || {
+                        let mut tx = tx;
+                        barrier.wait();
+                        let result = tx.commit(engine, handle, None);
+                        if result.is_err() {
+                            tx.abort(engine, handle);
+                        }
+                        result
+                    }));
+                }
+                joins
+                    .into_iter()
+                    .map(|j| j.join().expect("worker join"))
+                    .collect()
+            });
+            let winners = results.iter().filter(|r| r.is_ok()).count();
+            assert_eq!(winners, 1, "round {round}: results {results:?}");
+            for r in &results {
+                if let Err(e) = r {
+                    assert!(
+                        matches!(e, Error::UniqueViolation(_)),
+                        "round {round}: loser error {e:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                copytx_test_count(&engine),
+                keys.len() as i64,
+                "round {round}"
+            );
+        }
+    }
+
+    /// MED-1 regression (review-perf3): the COPY's retained UNIQUE
+    /// key set is charged against the COPY's captured per-statement
+    /// memory limit at `land` time. A land that would retain more
+    /// than the limit fails with the 53200 `ResultTooLarge` shape
+    /// instead of accumulating unbounded owned keys; a small land
+    /// under the limit still succeeds.
+    #[test]
+    fn copy_land_unique_keys_charged_to_captured_limit() {
+        let engine = crate::Engine::in_memory();
+        engine
+            .execute("CREATE TABLE ctt (k TEXT, v LONG)")
+            .expect("create ctt");
+        engine
+            .execute("CREATE UNIQUE INDEX uq_ctt_k ON ctt (k)")
+            .expect("unique index");
+        let handle = engine.lookup_table("ctt").expect("ctt handle");
+        let targets = [0usize, 1];
+
+        // Under the limit: lands fine.
+        let mut tx = CopyTxState::new(&engine, &handle, Some(1 << 20)).expect("copy tx");
+        let mut builder = PartitionedColumns::new_with_sequences(
+            handle.schema().to_vec(),
+            &targets,
+            handle.designated_ts_index(),
+            None,
+        );
+        for i in 0..10i64 {
+            let row = [
+                RawScalar::OwnedText(format!("key-{i:04}")),
+                RawScalar::Long(i),
+            ];
+            builder.push_row(&row).expect("push small");
+        }
+        tx.land(&engine, &handle, builder.take_partitions(), None)
+            .expect("small land under limit");
+        tx.abort(&engine, &handle);
+
+        // Over the limit: retained keys (~200 B each + overhead)
+        // blow a 1 KiB budget long before all 50 land.
+        let keys: Vec<String> = (0..50)
+            .map(|i| format!("{}-{i}", "x".repeat(200)))
+            .collect();
+        let mut tx = CopyTxState::new(&engine, &handle, Some(1024)).expect("copy tx");
+        let mut builder = PartitionedColumns::new_with_sequences(
+            handle.schema().to_vec(),
+            &targets,
+            handle.designated_ts_index(),
+            None,
+        );
+        for (i, k) in keys.iter().enumerate() {
+            builder
+                .push_row(&[RawScalar::Text(k), RawScalar::Long(i as i64)])
+                .expect("push large");
+        }
+        match tx.land(&engine, &handle, builder.take_partitions(), None) {
+            Err(Error::ResultTooLarge(msg)) => {
+                assert!(msg.contains("per-query limit"), "unexpected message: {msg}");
+            }
+            other => panic!("expected ResultTooLarge from land charge, got {other:?}"),
+        }
+        tx.abort(&engine, &handle);
     }
 }

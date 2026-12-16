@@ -57,7 +57,7 @@ const AGG_COLS: &str = "count(*), count(price), count(rl), count(size), count(n)
 
 fn build(seed: u64) -> (tempfile::TempDir, Engine) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let engine = Engine::open(dir.path().to_path_buf()).expect("open");
+    let engine = Engine::open(dir.path()).expect("open");
     ok(
         &engine,
         "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, price DOUBLE, rl REAL, \
@@ -212,7 +212,7 @@ fn dense_keyless_sample_by_declines_unsupported_shapes_cleanly() {
     // Empty result shape: month bucket is not a day divisor -> dense
     // kernel declines; empty table returns zero rows cleanly.
     let empty_dir = tempfile::tempdir().expect("tmp2");
-    let empty_engine = Engine::open(empty_dir.path().to_path_buf()).expect("open2");
+    let empty_engine = Engine::open(empty_dir.path()).expect("open2");
     ok(
         &empty_engine,
         "CREATE TABLE e (ts TIMESTAMP, sym SYMBOL, price DOUBLE) CLUSTER BY (sym)",

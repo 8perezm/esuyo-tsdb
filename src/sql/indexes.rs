@@ -1189,10 +1189,15 @@ impl SecondaryIndex {
         col_indexes: &[usize],
         dict: &SymSnapshot,
         keys: &[K],
+        cancel: Option<&super::cancel::CancelToken>,
     ) -> Option<bool> {
         if keys.is_empty() {
             return Some(false);
         }
+        // `None` from the search means "cancelled while probing"
+        // (indistinguishable from not-ready here; every caller
+        // re-checks its token on the `None` arm before falling back).
+        let cancelled = std::cell::Cell::new(false);
         let found = self.with_entries(
             handle,
             date,
@@ -1202,14 +1207,28 @@ impl SecondaryIndex {
             dict,
             false,
             |c: &PartitionCache| {
-                if contains_in_sorted_run(&c.entries, keys) {
-                    return true;
+                match contains_in_sorted_run(&c.entries, keys, cancel) {
+                    Some(true) => return true,
+                    Some(false) => {}
+                    None => {
+                        cancelled.set(true);
+                        return false;
+                    }
                 }
                 let (sorted_tail, suffix) = c.tail.split_at(c.tail_sorted);
-                if contains_in_sorted_run(sorted_tail, keys) {
-                    return true;
+                match contains_in_sorted_run(sorted_tail, keys, cancel) {
+                    Some(true) => return true,
+                    Some(false) => {}
+                    None => {
+                        cancelled.set(true);
+                        return false;
+                    }
                 }
                 if suffix.is_empty() {
+                    return false;
+                }
+                if super::cancel::check_token(cancel).is_err() {
+                    cancelled.set(true);
                     return false;
                 }
                 if keys.len() <= 8 {
@@ -1221,6 +1240,9 @@ impl SecondaryIndex {
                 }
             },
         )?;
+        if cancelled.get() {
+            return None;
+        }
         Some(found)
     }
 }
@@ -1228,30 +1250,42 @@ impl SecondaryIndex {
 /// Whether any sorted `keys` batch key occurs in a sorted entry
 /// run. Dense batches merge-scan both runs once; sparse batches
 /// gallop from the previous hit position (keys are ascending, so
-/// the lower bound only moves forward).
-fn contains_in_sorted_run<K: AsRef<[u8]>>(entries: &[(Vec<u8>, u32)], keys: &[K]) -> bool {
+/// the lower bound only moves forward). `None` = cancelled
+/// mid-probe (the caller re-checks its token and fails the
+/// statement; a membership answer must never be guessed).
+fn contains_in_sorted_run<K: AsRef<[u8]>>(
+    entries: &[(Vec<u8>, u32)],
+    keys: &[K],
+    cancel: Option<&super::cancel::CancelToken>,
+) -> Option<bool> {
     if entries.is_empty() || keys.is_empty() {
-        return false;
+        return Some(false);
     }
     if keys.len() > 64 && keys.len() > entries.len() / 64 {
         let (mut i, mut j) = (0usize, 0usize);
         while i < entries.len() && j < keys.len() {
+            if i & 8191 == 0 && super::cancel::check_token(cancel).is_err() {
+                return None;
+            }
             match entries[i].0.as_slice().cmp(keys[j].as_ref()) {
                 std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Equal => return Some(true),
                 std::cmp::Ordering::Greater => j += 1,
             }
         }
-        return false;
+        return Some(false);
     }
     let mut cursor = 0usize;
-    for key in keys {
+    for (ki, key) in keys.iter().enumerate() {
+        if ki & 1023 == 0 && super::cancel::check_token(cancel).is_err() {
+            return None;
+        }
         cursor = lower_bound_from(entries, key.as_ref(), cursor);
         if cursor < entries.len() && entries[cursor].0.as_slice() == key.as_ref() {
-            return true;
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 /// First index `>= key` in `entries`, searching from `start`
@@ -2019,21 +2053,44 @@ pub(crate) fn existing_ordered_keys(
         .iter()
         .filter_map(|row| ordered_key_of(row, &idxs))
         .collect();
+    // Charge the materialised key set to the statement budget like
+    // every other retained structure (MED-1): key bytes plus a
+    // per-key ownership overhead. A no-op when no statement guard
+    // is installed on this thread (background builds, library
+    // callers outside `execute`).
+    let bytes: u64 = keys
+        .iter()
+        .map(|k| k.len() as u64 + UNIQUE_KEY_OVERHEAD_BYTES)
+        .sum();
+    super::mem_budget::charge(bytes)?;
     keys.sort();
     Ok(keys)
 }
 
-/// Whether two ascending key slices share any key (merge scan).
-pub(crate) fn sorted_sets_intersect<K: AsRef<[u8]>, L: AsRef<[u8]>>(a: &[K], b: &[L]) -> bool {
+/// Per-key ownership overhead estimate used when charging index
+/// key materialisations (Vec header/allocation + hash-set slot).
+pub(crate) const UNIQUE_KEY_OVERHEAD_BYTES: u64 = 56;
+
+/// Whether two ascending key slices share any key (merge scan),
+/// with periodic cancellation checks: `Err` is the statement's
+/// cancellation error, never a guessed `false`.
+pub(crate) fn sorted_sets_intersect_cancel<K: AsRef<[u8]>, L: AsRef<[u8]>>(
+    a: &[K],
+    b: &[L],
+    cancel: Option<&super::cancel::CancelToken>,
+) -> Result<bool> {
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
+        if (i + j) & 8191 == 0 {
+            super::cancel::check_token(cancel)?;
+        }
         match a[i].as_ref().cmp(b[j].as_ref()) {
             std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Equal => return Ok(true),
             std::cmp::Ordering::Greater => j += 1,
         }
     }
-    false
+    Ok(false)
 }
 
 /// Encode one key component straight from a typed column vector
@@ -2210,6 +2267,7 @@ pub(crate) fn index_contains_any<K: AsRef<[u8]>>(
     handle: &TableHandle,
     def: &IndexDef,
     keys: &[K],
+    cancel: Option<&super::cancel::CancelToken>,
 ) -> Option<bool> {
     if keys.is_empty() {
         return Some(false);
@@ -2239,7 +2297,16 @@ pub(crate) fn index_contains_any<K: AsRef<[u8]>>(
                 columns: cols,
                 row_count: rows,
             };
-            match arc.contains_keys(handle, date, schema, &source, &col_indexes, &dict, keys) {
+            match arc.contains_keys(
+                handle,
+                date,
+                schema,
+                &source,
+                &col_indexes,
+                &dict,
+                keys,
+                cancel,
+            ) {
                 Some(true) => return Some(true),
                 Some(false) => {}
                 None => return None,
@@ -2248,13 +2315,25 @@ pub(crate) fn index_contains_any<K: AsRef<[u8]>>(
         return Some(false);
     }
     for date in handle.list_dates().ok()? {
+        if super::cancel::check_token(cancel).is_err() {
+            return None;
+        }
         let snap = handle.disk_snapshot(date).ok()?;
         let source = PartitionSource::Disk {
             partition: &snap.partition,
             row_count: snap.row_count,
             deleted: snap.deleted.clone(),
         };
-        match arc.contains_keys(handle, date, schema, &source, &col_indexes, &dict, keys) {
+        match arc.contains_keys(
+            handle,
+            date,
+            schema,
+            &source,
+            &col_indexes,
+            &dict,
+            keys,
+            cancel,
+        ) {
             Some(true) => return Some(true),
             Some(false) => {}
             None => {
@@ -2307,7 +2386,16 @@ pub(crate) fn update_unique_via_index(
         to_check.push(k);
     }
     to_check.sort();
-    match index_contains_any(engine, handle, def, &to_check) {
+    // Charge the materialised probe keys like other retained
+    // structures (MED-1); a no-op without a statement guard.
+    let bytes: u64 = to_check
+        .iter()
+        .map(|k| k.len() as u64 + UNIQUE_KEY_OVERHEAD_BYTES)
+        .sum();
+    if let Err(e) = super::mem_budget::charge(bytes) {
+        return Some(Err(e));
+    }
+    match index_contains_any(engine, handle, def, &to_check, None) {
         Some(true) => Some(Err(unique_violation_index(def))),
         Some(false) => Some(Ok(())),
         None => None,
