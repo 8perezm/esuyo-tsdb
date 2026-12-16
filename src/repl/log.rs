@@ -2239,6 +2239,57 @@ pub fn decode_frame_bytes(buf: &[u8]) -> Result<Option<LogRecord>> {
     decode_frame(buf)
 }
 
+/// Read-only scan of a WAL directory: returns every complete,
+/// CRC-valid frame in segment/seq order, stopping at the first torn or
+/// invalid frame (a crash tail is not corruption). Never opens a
+/// writer, truncates anything, or spawns a flusher — safe for offline
+/// `admin verify-data` on a directory that may not boot.
+pub fn scan_wal_dir_read_only(dir: &Path) -> Result<Vec<LogRecord>> {
+    let mut segments: Vec<(u64, PathBuf)> = Vec::new();
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(first) = parse_segment_name(&name) {
+            segments.push((first, entry.path()));
+        }
+    }
+    segments.sort_by_key(|(first, _)| *first);
+    let mut out = Vec::new();
+    for (_first, path) in segments {
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let mut off = 0usize;
+        while bytes.len().saturating_sub(off) >= 4 {
+            let len =
+                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    as usize;
+            if !(21..=512 * 1024 * 1024).contains(&len) {
+                break;
+            }
+            let total = 4 + len;
+            if bytes.len() - off < total {
+                break;
+            }
+            let frame = &bytes[off..off + total];
+            match decode_frame_bytes(frame) {
+                Ok(Some(rec)) => out.push(rec),
+                _ => break,
+            }
+            off += total;
+        }
+    }
+    Ok(out)
+}
+
 /// Cheap structural validation of a stored frame: the length/CRC32C
 /// checks `decode_frame` performs before decoding the payload. Raw
 /// readers use it so a torn or bit-rotted frame (e.g. an indexed frame

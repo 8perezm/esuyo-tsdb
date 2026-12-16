@@ -526,6 +526,22 @@ impl crate::Engine {
         self.delete_registry_lock().txs.get(&txid).cloned()
     }
 
+    /// Install staging rebuilt from the WAL by startup recovery (used
+    /// when replay starts at the `DeleteCommitMarker` because the
+    /// persisted watermark split `DeleteBegin`/`DeleteChunk` below the
+    /// replay floor). Keeps the blocked watermark pinned to the
+    /// original `DeleteBegin` seq until the marker's checkpoint lands.
+    pub(crate) fn install_reconstructed_delete_staging(&self, txid: u64, staging: DeleteStaging) {
+        {
+            let mut reg = self.delete_registry_lock();
+            if reg.resolved.contains(&txid) || reg.txs.contains_key(&txid) {
+                return;
+            }
+            reg.txs.insert(txid, staging);
+        }
+        self.tx_rebuild_blocked();
+    }
+
     pub(crate) fn delete_is_resolved(&self, txid: u64) -> bool {
         self.delete_registry_lock().resolved.contains(&txid)
     }

@@ -3882,11 +3882,39 @@ impl TableHandle {
                 // Drop open writers too: their buffered files would
                 // also block deletion, and a lingering writer must
                 // never recreate the partition after the DROP.
+                // Write a durable root marker BEFORE removing anything:
+                // a crash mid-`remove_dir_all` leaves the marker behind,
+                // and the next writable open finishes the deletion
+                // (`complete_pending_drops`) before discovering tables.
+                // Without this, a partially deleted partition can be
+                // discovered from its surviving `.schema` and WAL replay
+                // fails on the missing rows.
+                let marker = crate::database::drop_marker_path(root, &self.name);
+                let marker_tmp = {
+                    let mut tmp = marker.clone().into_os_string();
+                    tmp.push(".tmp");
+                    std::path::PathBuf::from(tmp)
+                };
+                {
+                    use std::io::Write as _;
+                    let mut f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&marker_tmp)?;
+                    f.write_all(self.name.as_bytes())?;
+                    f.sync_all()?;
+                }
+                std::fs::rename(&marker_tmp, &marker)?;
+                crate::partition::sync_dir(root)?;
+
                 self.drop_disk_writers();
                 disk.clear_cache();
                 let dates = self.list_dates()?;
+                let mut touched_date_dirs: Vec<std::path::PathBuf> = Vec::new();
                 for date in dates {
-                    let dir = root.join(date.to_string()).join(&self.name);
+                    let date_dir = root.join(date.to_string());
+                    let dir = date_dir.join(&self.name);
                     if dir.exists() {
                         std::fs::remove_dir_all(&dir).map_err(|e| {
                             Error::Io(std::io::Error::new(
@@ -3898,20 +3926,46 @@ impl TableHandle {
                                 ),
                             ))
                         })?;
+                        touched_date_dirs.push(date_dir);
                     }
+                }
+                // Journal every partition-directory unlink in its PARENT
+                // date directory (the old code fsynced only the root,
+                // leaving the date dir's entry removals pending on power
+                // loss — a surviving `.schema` beside missing columns).
+                touched_date_dirs.sort();
+                touched_date_dirs.dedup();
+                for date_dir in &touched_date_dirs {
+                    crate::partition::sync_dir(date_dir)?;
                 }
                 // The CLUSTER BY config file must not survive the
                 // DROP: a later CREATE of the same name without
                 // CLUSTER BY would otherwise resurrect the stale
                 // cluster setting on reopen.
-                let _ = std::fs::remove_file(root.join(format!("{}.cluster", self.name)));
-                let _ = std::fs::remove_file(root.join(format!("{}.cluster.tmp", self.name)));
-                // Same for the PRIMARY KEY config: a later unkeyed
-                // CREATE of the same name must not resurrect a key.
-                let _ = std::fs::remove_file(root.join(format!("{}.primarykey", self.name)));
-                let _ = std::fs::remove_file(root.join(format!("{}.primarykey.tmp", self.name)));
+                for path in [
+                    root.join(format!("{}.cluster", self.name)),
+                    root.join(format!("{}.cluster.tmp", self.name)),
+                    // Same for the PRIMARY KEY config: a later unkeyed
+                    // CREATE of the same name must not resurrect a key.
+                    root.join(format!("{}.primarykey", self.name)),
+                    root.join(format!("{}.primarykey.tmp", self.name)),
+                ] {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(Error::Io(e)),
+                    }
+                }
                 // F5: strict — these removals decide that a later
                 // same-name CREATE cannot resurrect stale config.
+                crate::partition::sync_dir(root)?;
+                // Marker last: only after every destructive change is
+                // durable does the root stop saying "drop pending".
+                match std::fs::remove_file(&marker) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Error::Io(e)),
+                }
                 crate::partition::sync_dir(root)?;
                 Ok(())
             }

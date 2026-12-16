@@ -1022,6 +1022,39 @@ impl ReplState {
         Ok(())
     }
 
+    /// Startup recovery rewind: the on-disk state of a table generation
+    /// is damaged (e.g. an interrupted DROP left a half-deleted
+    /// partition), so replay must restart from the record before the
+    /// generation's CREATE and rebuild it from the WAL. Lowers
+    /// `applied_seq` and every replay/sync watermark to `seq` and
+    /// persists the state synchronously. Preserves the durable name
+    /// epochs (the replay needs them to recognise generations),
+    /// `acked_floor`, term/role/node identity and `last_write_seq`
+    /// (acknowledged writes are not forgotten — they are replayed from
+    /// the WAL). Clears per-process replay state (open-tx settlement,
+    /// pending publishes, positional pipeline counters).
+    pub(crate) fn rewind_applied_for_recovery(&self, seq: u64) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            g.applied_seq = seq;
+            g.synced_seq = seq;
+            g.replay_floor = seq;
+            g.seal_synced_seq = seq;
+            g.seal_replay_floor = seq;
+            g.blocked_before_seq = 0;
+            g.pending_seal_seqs.clear();
+            g.settled_txs.clear();
+            g.pipeline_entries.clear();
+            g.pipeline_last_submitted_seq = g.pipeline_last_submitted_seq.min(seq);
+            self.persist_locked(&g)?;
+        }
+        self.applied_mirror
+            .store(seq, std::sync::atomic::Ordering::Relaxed);
+        self.changed.notify_all();
+        self.turn_changed.notify_all();
+        Ok(())
+    }
+
     /// Force `applied_seq` to the snapshot base `seq` (including
     /// DOWNWARDS) and fsync the persisted state, for snapshot
     /// install. Installing a snapshot older than this node's

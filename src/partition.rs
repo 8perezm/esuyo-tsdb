@@ -3397,6 +3397,10 @@ pub struct PartitionChecksumReport {
     pub storage: PathBuf,
     pub sidecar: ChecksumsSidecarState,
     pub columns: Vec<(String, ColumnChecksumStatus)>,
+    /// Offline WAL/watermark cross-check findings (only populated by
+    /// [`verify_data_dir`]): a partition whose physical rows are behind
+    /// a WAL Append that startup replay would refuse (`LogGap`).
+    pub wal_issues: Vec<String>,
 }
 
 impl PartitionChecksumReport {
@@ -3427,9 +3431,19 @@ impl PartitionChecksumReport {
         None
     }
 
-    /// Whether the report carries any hard corruption.
+    /// Whether the report carries no actionable corruption: no hard
+    /// corruption (see [`Self::corruption`]), no missing/short column
+    /// file, and no WAL/watermark inconsistency.
     pub fn is_clean(&self) -> bool {
         self.corruption().is_none()
+            && self.wal_issues.is_empty()
+            && !self.columns.iter().any(|(_, s)| {
+                matches!(
+                    s,
+                    ColumnChecksumStatus::MissingFile { .. }
+                        | ColumnChecksumStatus::ShorterThanRecorded { .. }
+                )
+            })
     }
 }
 
@@ -3534,7 +3548,12 @@ pub fn verify_partition_checksums_report(
         storage: storage.to_path_buf(),
         sidecar: ChecksumsSidecarState::Absent,
         columns: Vec::with_capacity(schema.len()),
+        wal_issues: Vec::new(),
     };
+    // A compressed generation legitimately has no raw column files for
+    // its encoded fixed columns; only raw generations must carry every
+    // schema column file.
+    let raw_generation = !crate::compression::generation_is_compressed(storage);
     let entries: HashMap<String, (u64, u32)> = match fs::read(storage.join(CHECKSUMS_FILE)) {
         Ok(bytes) => match parse_checksums(&bytes) {
             Ok(entries) => {
@@ -3553,7 +3572,7 @@ pub fn verify_partition_checksums_report(
         Err(e) => return Err(Error::Io(e)),
     };
     for name in column_sidecar_files(schema) {
-        let status = verify_sidecar_file(storage, &name, entries.get(&name))?;
+        let status = verify_sidecar_file(storage, &name, entries.get(&name), raw_generation)?;
         report.columns.push((name, status));
     }
     Ok(report)
@@ -3564,17 +3583,27 @@ fn verify_sidecar_file(
     storage: &Path,
     name: &str,
     entry: Option<&(u64, u32)>,
+    raw_generation: bool,
 ) -> Result<ColumnChecksumStatus> {
-    let Some(&(recorded_len, recorded_crc)) = entry else {
-        return Ok(ColumnChecksumStatus::Unverified);
-    };
     let path = storage.join(name);
-    let actual_len = match fs::metadata(&path) {
-        Ok(meta) => meta.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ColumnChecksumStatus::MissingFile { recorded_len });
-        }
+    let meta = match fs::metadata(&path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(Error::Io(e)),
+    };
+    let Some(&(recorded_len, recorded_crc)) = entry else {
+        // No sidecar entry: normally unverified, but a raw generation
+        // with a missing schema column file (e.g. an interrupted DROP
+        // left `.schema` behind without its columns) can never be
+        // healthy; surface it even without a sidecar.
+        return match (meta, raw_generation) {
+            (None, true) => Ok(ColumnChecksumStatus::MissingFile { recorded_len: 0 }),
+            _ => Ok(ColumnChecksumStatus::Unverified),
+        };
+    };
+    let actual_len = match meta {
+        Some(m) => m.len(),
+        None => return Ok(ColumnChecksumStatus::MissingFile { recorded_len }),
     };
     if actual_len < recorded_len {
         return Ok(ColumnChecksumStatus::ShorterThanRecorded {
@@ -3786,13 +3815,163 @@ pub(crate) fn write_all_partition_checksums_best_effort(root: &Path) -> usize {
     written
 }
 
+struct ReplStateWatermark {
+    applied_seq: u64,
+    synced_seq: u64,
+}
+
+struct WalPartitionMeta {
+    part_root: PathBuf,
+    table: String,
+    date: String,
+    rows: u64,
+}
+
+/// Parse `.repl_state` without opening any writer (offline verify).
+fn read_repl_watermark(root: &Path) -> Option<ReplStateWatermark> {
+    let text = fs::read_to_string(root.join(".repl_state")).ok()?;
+    let mut applied: Option<u64> = None;
+    let mut synced: Option<u64> = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "applied_seq" => {
+                if let Ok(n) = v.trim().parse() {
+                    applied = Some(n);
+                }
+            }
+            "synced_seq" => {
+                if let Ok(n) = v.trim().parse() {
+                    synced = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    if applied.is_none() && synced.is_none() {
+        return None;
+    }
+    Some(ReplStateWatermark {
+        applied_seq: applied.unwrap_or(0),
+        synced_seq: synced.unwrap_or(0),
+    })
+}
+
+/// Conservative read-only WAL-vs-physical cross-check: flag a raw
+/// partition whose physical row count is BEHIND a WAL Append's
+/// `start_row` (the exact condition that makes startup replay fail
+/// with `LogGap`). Rewrites that can legitimately reduce/reorder rows
+/// (seal, vacuum, compress, close, ALTER, repair, in-place tx),
+/// compressed/sealed generations, and names whose current generation
+/// was not established by a CREATE in the retained WAL are skipped to
+/// keep this free of false positives.
+fn wal_append_behind_issues(
+    state: &ReplStateWatermark,
+    records: &[crate::repl::LogRecord],
+    partitions: &[WalPartitionMeta],
+) -> HashMap<PathBuf, Vec<String>> {
+    use crate::repl::RecordKind;
+    let watermark = state.applied_seq.max(state.synced_seq);
+    let mut gen_create: HashMap<String, Option<u64>> = HashMap::new();
+    let mut unsafe_tables: std::collections::HashSet<String> = Default::default();
+    let mut unsafe_parts: std::collections::HashSet<(String, String)> = Default::default();
+    let mut issues: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for record in records {
+        let seq = record.seq;
+        let entries: &[RecordKind] = match &record.kind {
+            RecordKind::Batch { entries } => entries.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        for kind in entries {
+            match kind {
+                RecordKind::CreateTable { name, .. } => {
+                    if seq <= watermark {
+                        gen_create.insert(name.clone(), Some(seq));
+                        unsafe_tables.remove(name);
+                        unsafe_parts.retain(|(t, _)| t != name);
+                    } else {
+                        // Future (unapplied) generation switch: stop
+                        // checking later appends for this name.
+                        gen_create.insert(name.clone(), None);
+                    }
+                }
+                RecordKind::DropTable { name } => {
+                    gen_create.insert(name.clone(), None);
+                }
+                RecordKind::RenameTable {
+                    old_name, new_name, ..
+                } => {
+                    gen_create.insert(old_name.clone(), None);
+                    gen_create.insert(new_name.clone(), None);
+                    unsafe_tables.insert(new_name.clone());
+                }
+                RecordKind::AlterTable { table, .. }
+                | RecordKind::RepairPartitions { table, .. }
+                | RecordKind::TxBegin { table, .. }
+                | RecordKind::TxCommit { table, .. } => {
+                    unsafe_tables.insert(table.clone());
+                }
+                RecordKind::SealPartition { table, date, .. }
+                | RecordKind::VacuumPartition { table, date, .. }
+                | RecordKind::CompressPartition { table, date, .. }
+                | RecordKind::ClosePartition { table, date } => {
+                    unsafe_parts.insert((table.clone(), date.to_string()));
+                }
+                RecordKind::Append {
+                    table,
+                    date,
+                    start_row,
+                    ..
+                } => {
+                    let Some(Some(create_seq)) = gen_create.get(table).copied() else {
+                        continue;
+                    };
+                    if seq < create_seq {
+                        continue;
+                    }
+                    let date_s = date.to_string();
+                    if unsafe_tables.contains(table)
+                        || unsafe_parts.contains(&(table.clone(), date_s.clone()))
+                    {
+                        continue;
+                    }
+                    let Some(meta) = partitions
+                        .iter()
+                        .find(|m| m.table == *table && m.date == date_s)
+                    else {
+                        continue;
+                    };
+                    if *start_row > meta.rows {
+                        let msg = format!(
+                            "WAL append seq {seq} to {table:?} {date} start_row={start_row} \
+                             ahead of physical rows={} (state applied={} synced={})",
+                            meta.rows, state.applied_seq, state.synced_seq
+                        );
+                        let entry = issues.entry(meta.part_root.clone()).or_default();
+                        if !entry.contains(&msg) {
+                            entry.push(msg);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    issues
+}
+
 /// Offline verification walk (`admin verify-data`): verify every
 /// partition under `root` (`<root>/<date>/<table>` with a `.schema`)
 /// against its checksum sidecar, read-only. Returns one report per
 /// partition sorted by partition path. A partition whose `.schema`
 /// cannot be parsed fails the walk loudly (its startup would too).
+/// Also runs a read-only WAL/watermark cross-check when the root
+/// carries `.repl_state` and a `wal/` directory.
 pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumReport)>> {
     let mut out = Vec::new();
+    let mut wal_parts: Vec<WalPartitionMeta> = Vec::new();
     let Ok(date_dirs) = fs::read_dir(root) else {
         return Ok(out);
     };
@@ -3801,6 +3980,11 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
         if !date_path.is_dir() {
             continue;
         }
+        let date_name = date_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
         let Ok(table_dirs) = fs::read_dir(&date_path) else {
             continue;
         };
@@ -3816,10 +4000,35 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
             let schema = crate::types::read_schema_file(&schema_path)?;
             let storage = resolve_storage_dir(&part_root);
             let report = verify_partition_checksums_report(&storage, &schema)?;
+            let table_name = table_entry.file_name().to_string_lossy().into_owned();
+            let raw_generation = !crate::compression::generation_is_compressed(&storage);
+            let eligible = raw_generation
+                && !part_root.join(CURRENT_FILE).exists()
+                && !part_root.join(".closed").exists();
+            if eligible {
+                wal_parts.push(WalPartitionMeta {
+                    part_root: part_root.clone(),
+                    table: table_name,
+                    date: date_name.clone(),
+                    rows: live_partition_rows(&part_root, &schema) as u64,
+                });
+            }
             out.push((part_root, report));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(state) = read_repl_watermark(root) {
+        let wal_dir = root.join("wal");
+        if wal_dir.is_dir() {
+            let records = crate::repl::log::scan_wal_dir_read_only(&wal_dir)?;
+            let issues = wal_append_behind_issues(&state, &records, &wal_parts);
+            for (part_root, report) in &mut out {
+                if let Some(list) = issues.get(part_root) {
+                    report.wal_issues.extend(list.iter().cloned());
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -10255,5 +10464,177 @@ mod tests {
             16,
             "verify-data is read-only"
         );
+    }
+
+    /// F-R1: missing raw column files must be reported as
+    /// `missing-file` even when no sidecar entry exists (an interrupted
+    /// DROP left `.schema` alone), and `is_clean` must be false. A
+    /// compressed generation legitimately omits encoded raw files.
+    #[test]
+    fn verify_reports_missing_raw_column_without_sidecar_and_skips_compressed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+        let schema = schema();
+        std::fs::remove_file(part.join("px")).expect("remove px");
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert_eq!(report.sidecar, ChecksumsSidecarState::Absent);
+        assert_eq!(
+            column_status(&report, "px"),
+            &ColumnChecksumStatus::MissingFile { recorded_len: 0 }
+        );
+        assert!(!report.is_clean(), "{report:?}");
+        // Recovery gate semantics are unchanged (corruption() only):
+        assert!(report.corruption().is_none(), "{report:?}");
+        verify_partition_checksums(&part, &schema).expect("gate unaffected");
+
+        // With a sidecar that recorded bytes for the deleted file:
+        std::fs::write(
+            part.join("px"),
+            [1.5f64.to_le_bytes(), 2.5f64.to_le_bytes()].concat(),
+        )
+        .expect("restore px");
+        write_partition_checksums(&part, &schema).expect("sidecar");
+        std::fs::remove_file(part.join("px")).expect("remove px again");
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert!(matches!(
+            column_status(&report, "px"),
+            ColumnChecksumStatus::MissingFile { recorded_len: 16 }
+        ));
+        assert!(!report.is_clean(), "{report:?}");
+
+        // Compressed generation marker: no raw column files is expected,
+        // so absence is NOT reported as missing-file.
+        let comp = dir.path().join("2026.12.12").join("ct");
+        std::fs::create_dir_all(&comp).expect("mkdir comp");
+        std::fs::write(
+            comp.join(crate::compress::MANIFEST_FILE_NAME),
+            b"manifest-placeholder",
+        )
+        .expect("manifest");
+        let report = verify_partition_checksums_report(&comp, &schema).expect("report");
+        assert!(
+            report
+                .columns
+                .iter()
+                .all(|(_, s)| matches!(s, ColumnChecksumStatus::Unverified)),
+            "compressed generation must not flag absent raw files: {report:?}"
+        );
+        assert!(report.is_clean(), "{report:?}");
+    }
+
+    fn write_repl_state(root: &Path, applied: u64, synced: u64) {
+        std::fs::write(
+            root.join(".repl_state"),
+            format!("mode=manual\nrole=leader\nterm=1\nnode_id=t\napplied_seq={applied}\nsynced_seq={synced}\n"),
+        )
+        .expect("repl state");
+    }
+
+    fn write_wal_frames(root: &Path, records: &[crate::repl::LogRecord]) {
+        let wal_dir = root.join("wal");
+        std::fs::create_dir_all(&wal_dir).expect("wal dir");
+        let mut bytes = Vec::new();
+        for rec in records {
+            bytes.extend_from_slice(
+                &crate::repl::log::encode_frame_bytes(rec).expect("encode frame"),
+            );
+        }
+        std::fs::write(wal_dir.join("00000000000000000001.seg"), bytes).expect("wal segment");
+    }
+
+    fn create_rec(seq: u64, table: &str) -> crate::repl::LogRecord {
+        crate::repl::LogRecord::new(
+            seq,
+            1,
+            crate::repl::RecordKind::CreateTable {
+                name: table.to_string(),
+                schema: schema(),
+                cluster_by: None,
+                primary_key: Vec::new(),
+            },
+        )
+    }
+
+    fn append_rec(seq: u64, table: &str, start_row: u64) -> crate::repl::LogRecord {
+        crate::repl::LogRecord::new(
+            seq,
+            1,
+            crate::repl::RecordKind::Append {
+                table: table.to_string(),
+                date: Date::new(1970, 1, 1).expect("date"),
+                start_row,
+                columns: vec![
+                    crate::types::ColumnData::Timestamp(vec![1]),
+                    crate::types::ColumnData::SymbolStr(vec![Some("A".to_string())]),
+                    crate::types::ColumnData::Float(vec![1.0]),
+                ],
+            },
+        )
+    }
+
+    /// F-R1: `verify_data_dir` flags a raw partition whose physical rows
+    /// are BEHIND a WAL Append's `start_row` (the exact startup LogGap
+    /// shape), even when its sidecar column files themselves verify Ok.
+    /// Rewrites that can legitimately reduce rows (e.g. seal) suppress
+    /// the cross-check.
+    #[test]
+    fn verify_data_dir_flags_partition_behind_wal_append() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let part = root.join("1970.01.01").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        write_raw_partition(&part); // 2 physical rows
+        crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
+        write_partition_checksums(&part, &schema()).expect("sidecar");
+        write_repl_state(&root, 1, 1);
+        // seq1 CreateTable, seq2 Append start_row=5 (> 2 physical rows).
+        write_wal_frames(&root, &[create_rec(1, "t"), append_rec(2, "t", 5)]);
+
+        let reports = verify_data_dir(&root).expect("verify");
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0].1;
+        assert!(
+            report
+                .columns
+                .iter()
+                .all(|(_, s)| *s == ColumnChecksumStatus::Ok),
+            "column sidecars are healthy: {report:?}"
+        );
+        assert_eq!(report.wal_issues.len(), 1, "{report:?}");
+        assert!(
+            report.wal_issues[0].contains("start_row=5")
+                && report.wal_issues[0].contains("ahead of physical rows=2"),
+            "{report:?}"
+        );
+        assert!(!report.is_clean(), "{report:?}");
+
+        // A rewrite record (SealPartition) makes row-count reduction
+        // legitimate: the cross-check is skipped (no false positive).
+        let root2 = dir.path().join("db2");
+        let part2 = root2.join("1970.01.01").join("t");
+        std::fs::create_dir_all(&part2).expect("mkdir");
+        write_raw_partition(&part2);
+        crate::types::write_schema_file(&part2.join(".schema"), &schema()).expect("schema");
+        write_partition_checksums(&part2, &schema()).expect("sidecar");
+        write_repl_state(&root2, 2, 2);
+        let seal = crate::repl::LogRecord::new(
+            2,
+            1,
+            crate::repl::RecordKind::SealPartition {
+                table: "t".to_string(),
+                date: Date::new(1970, 1, 1).expect("date"),
+                target_rows: None,
+                expected_epoch: None,
+            },
+        );
+        write_wal_frames(&root2, &[create_rec(1, "t"), seal, append_rec(3, "t", 5)]);
+        let reports = verify_data_dir(&root2).expect("verify");
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports[0].1.wal_issues.is_empty(),
+            "sealed/rewritten partition must not be flagged: {:?}",
+            reports[0].1
+        );
+        assert!(reports[0].1.is_clean(), "{:?}", reports[0].1);
     }
 }

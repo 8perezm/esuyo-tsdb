@@ -867,35 +867,61 @@ fn run_offline_verify_data(argv: &[String]) -> ExitCode {
                     esuyo_tsdb::ChecksumsSidecarState::Absent => {
                         println!("PARTITION {} NO-SIDECAR unverified", part_root.display());
                     }
-                    esuyo_tsdb::ChecksumsSidecarState::Present => {
-                        for (column, status) in &report.columns {
-                            match status {
-                                esuyo_tsdb::ColumnChecksumStatus::Mismatch {
-                                    recorded_len,
-                                    recorded_crc,
-                                    computed_crc,
-                                } => {
-                                    corrupt += 1;
-                                    println!(
-                                        "COLUMN {}/{} MISMATCH len={} \
-                                         recorded_crc={recorded_crc:#010x} \
-                                         computed_crc={computed_crc:#010x}",
-                                        part_root.display(),
-                                        column,
-                                        recorded_len
-                                    );
-                                }
-                                other => {
-                                    println!(
-                                        "COLUMN {}/{} {}",
-                                        part_root.display(),
-                                        column,
-                                        other.label()
-                                    );
-                                }
+                    esuyo_tsdb::ChecksumsSidecarState::Present => {}
+                }
+                let present = matches!(&report.sidecar, esuyo_tsdb::ChecksumsSidecarState::Present);
+                for (column, status) in &report.columns {
+                    match status {
+                        esuyo_tsdb::ColumnChecksumStatus::Mismatch {
+                            recorded_len,
+                            recorded_crc,
+                            computed_crc,
+                        } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} MISMATCH len={} \
+                                 recorded_crc={recorded_crc:#010x} \
+                                 computed_crc={computed_crc:#010x}",
+                                part_root.display(),
+                                column,
+                                recorded_len
+                            );
+                        }
+                        esuyo_tsdb::ColumnChecksumStatus::MissingFile { recorded_len } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} missing-file recorded_len={recorded_len}",
+                                part_root.display(),
+                                column
+                            );
+                        }
+                        esuyo_tsdb::ColumnChecksumStatus::ShorterThanRecorded {
+                            recorded_len,
+                            actual_len,
+                        } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} shorter-than-recorded recorded_len={recorded_len} \
+                                 actual_len={actual_len}",
+                                part_root.display(),
+                                column
+                            );
+                        }
+                        other => {
+                            if present {
+                                println!(
+                                    "COLUMN {}/{} {}",
+                                    part_root.display(),
+                                    column,
+                                    other.label()
+                                );
                             }
                         }
                     }
+                }
+                for issue in &report.wal_issues {
+                    corrupt += 1;
+                    println!("WAL {} {issue}", part_root.display());
                 }
             }
             println!(
