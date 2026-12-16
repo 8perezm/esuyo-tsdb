@@ -989,8 +989,78 @@ impl SelectPlan {
 
     /// Output column types.
     pub fn output_types(&self) -> Vec<SqlType> {
-        self.projection.iter().map(|p| p.expr.ty()).collect()
+        // W1: under `SAMPLE BY ... FILL(LINEAR)`, integral-result
+        // aggregates projected directly (count, integer sums/min/max)
+        // interpolate in float and therefore report `float8`. The
+        // executor converts those aggregate columns to `Float` in
+        // `apply_sample_fill`; keeping the plan type in shape here is
+        // what makes the wire OID agree. Compound expressions over an
+        // aggregate keep the ordinary type (and the executor keeps
+        // integer interpolation for them), so scalar evaluation sees
+        // the value kind its planned type expects.
+        let linear_float = sample_linear_float_agg_flags(self);
+        self.projection
+            .iter()
+            .map(|p| {
+                if let Expr::Aggregate { id, .. } = &p.expr {
+                    if linear_float.get(*id).copied().unwrap_or(false) {
+                        return SqlType::Float;
+                    }
+                }
+                p.expr.ty()
+            })
+            .collect()
     }
+}
+
+/// Whether an aggregate's result is integral-valued (so LINEAR fill
+/// must interpolate it in float rather than rounding to an integer:
+/// a straight line between counts 1 and 2 passes through 1.5, and
+/// rounding it half-away made mirror gaps disagree). True numerics
+/// (a numeric-typed argument, `avg` results) keep exact decimal
+/// interpolation; float results are already float.
+pub(crate) fn linear_float_agg(def: &AggregateDef) -> bool {
+    let arg_ty = def.arg.as_ref().map(|a| a.ty());
+    match def.func {
+        AggFunc::Count => true,
+        AggFunc::Sum => matches!(arg_ty, Some(SqlType::Short | SqlType::Int | SqlType::Long)),
+        AggFunc::Min | AggFunc::Max => matches!(arg_ty, Some(t) if t.is_integer()),
+        _ => false,
+    }
+}
+
+/// Per-aggregate flags for W1: `true` for aggregates whose column the
+/// executor converts to `float8` under `FILL(LINEAR)`. Only direct
+/// projections participate; if any projection/`ORDER BY` item is a
+/// compound expression over an aggregate, every flag is cleared so
+/// those expressions keep evaluating against integer/numeric values
+/// exactly as their planned types require.
+pub(crate) fn sample_linear_float_agg_flags(plan: &SelectPlan) -> Vec<bool> {
+    let mut flags = vec![false; plan.aggregates.len()];
+    if !matches!(
+        plan.sample_by.as_ref().map(|s| &s.fill),
+        Some(FillSpec::Linear)
+    ) {
+        return flags;
+    }
+    let compound = plan
+        .projection
+        .iter()
+        .map(|p| &p.expr)
+        .chain(plan.order_by.iter().map(|o| &o.expr))
+        .any(|e| e.contains_aggregate() && !matches!(e, Expr::Aggregate { .. }));
+    if compound {
+        return flags;
+    }
+    for id in plan.projection.iter().filter_map(|p| match &p.expr {
+        Expr::Aggregate { id, .. } => Some(*id),
+        _ => None,
+    }) {
+        if plan.aggregates.get(id).is_some_and(linear_float_agg) {
+            flags[id] = true;
+        }
+    }
+    flags
 }
 
 // ---------------------------------------------------------------------------
