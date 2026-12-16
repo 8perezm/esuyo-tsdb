@@ -186,7 +186,7 @@ fn query_lines(qp: &QueryPlan, out: &mut Vec<String>, indent: usize) {
             }
         }
         QueryPlan::Values(v) => {
-            out.push(format!("{pad}Values ({} rows)", v.rows.len()));
+            out.push(format!("{pad}Values ({} rows)", v.row_count()));
             if !v.order_by.is_empty() {
                 out.push(format!("{pad}Sort (values tail)"));
             }

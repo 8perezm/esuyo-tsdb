@@ -111,6 +111,63 @@ fn offending_query_does_not_stop_writes_or_small_reads() {
 }
 
 #[test]
+fn large_values_list_is_charged_against_query_memory_limit() {
+    // B2: a query-shape VALUES list charges its (compact, flat)
+    // plan storage against `esuyo_query_memory_limit` at planning
+    // time, so an over-limit list fails with ResultTooLarge (53200)
+    // instead of materialising unbounded rows; a small list on the
+    // same engine still works, and the budget is released after the
+    // rejection (the small list works again afterwards).
+    let engine = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 64 * 1024,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    let mut big = String::from("VALUES ");
+    for i in 0..20_000 {
+        if i > 0 {
+            big.push(',');
+        }
+        big.push_str(&format!("({i})"));
+    }
+    let err = engine
+        .execute(&big)
+        .expect_err("20k-row VALUES must exceed a 64 KiB query budget");
+    assert!(matches!(err, Error::ResultTooLarge(_)), "{err:?}");
+    assert!(err.to_string().contains("per-query limit"), "{err}");
+
+    // Small VALUES (literal + non-literal cells) still works, and
+    // the rejected statement released its budget.
+    match engine.execute("VALUES (1, 'a'), (1 + 2, 'b'), (4, 'c')") {
+        Ok(QueryResult::Rows(rs)) => {
+            assert_eq!(rs.row_count(), 3);
+            assert_eq!(
+                rs.to_text_rows(),
+                vec![
+                    vec![Some("1".to_string()), Some("a".to_string())],
+                    vec![Some("3".to_string()), Some("b".to_string())],
+                    vec![Some("4".to_string()), Some("c".to_string())],
+                ]
+            );
+        }
+        other => panic!("small VALUES must work under the limit: {other:?}"),
+    }
+
+    // Under a generous limit the same shape runs and counts right.
+    let roomy = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 64 * 1024 * 1024,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    match roomy.execute("SELECT count(*) FROM (VALUES (1), (2), (3)) AS v(a)") {
+        Ok(QueryResult::Rows(rs)) => {
+            assert_eq!(rs.to_text_rows(), vec![vec![Some("3".to_string())]]);
+        }
+        other => panic!("VALUES under generous limit: {other:?}"),
+    }
+}
+
+#[test]
 fn high_cardinality_group_by_is_rejected_but_small_group_by_is_not() {
     let engine = Engine::in_memory_with_options(EngineOptions {
         query_memory_limit_bytes: 200_000,

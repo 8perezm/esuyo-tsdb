@@ -78,6 +78,53 @@ fn frame_memory_budget() -> usize {
     })
 }
 
+/// Per-frame read deadline (B1): once a header declares a body, the
+/// body must complete within this long or the read fails and the
+/// caller closes the connection. Time between frames is NOT timed
+/// (idle pooled connections stay open). `ESUYO_FRAME_READ_TIMEOUT_SECS`,
+/// default 30 s, 0 = off. Same knob as the PG and replication readers.
+pub fn frame_read_timeout() -> std::time::Duration {
+    static TIMEOUT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| std::time::Duration::from_secs(frame_read_timeout_secs_from_env()))
+}
+
+/// Uncached env lookup for the default above. Binaries that layer a
+/// CLI flag over the env var must use this for their default: calling
+/// [`frame_read_timeout`] during argument parsing would cache the
+/// env-derived value in the `OnceLock` before the CLI value is
+/// published back into the env var, silently discarding the flag.
+pub fn frame_read_timeout_secs_from_env() -> u64 {
+    std::env::var("ESUYO_FRAME_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(30)
+}
+
+/// Small frames may use the full budget; large frames may not use
+/// the last 1/16 (B1 reserve, matching the PG port).
+fn frame_budget_limit(max: usize, n: usize) -> usize {
+    if max == 0 {
+        return usize::MAX;
+    }
+    let reserve = (max / 16).min(4 * 1024 * 1024);
+    if n <= 64 * 1024 {
+        max
+    } else {
+        max - reserve
+    }
+}
+
+/// Per-connection cap (B1): reads on one connection are sequential,
+/// so capping a single frame's charge at a quarter of the budget
+/// (at least 1 MiB) caps the connection's in-flight charge.
+fn per_connection_frame_cap(max: usize) -> usize {
+    if max == 0 {
+        usize::MAX
+    } else {
+        (max / 4).max(max.min(1024 * 1024))
+    }
+}
+
 struct InflightCharge(usize);
 
 impl InflightCharge {
@@ -86,11 +133,15 @@ impl InflightCharge {
         if max == 0 || n == 0 {
             return Some(InflightCharge(0));
         }
+        if n > per_connection_frame_cap(max) {
+            return None;
+        }
+        let limit = frame_budget_limit(max, n);
         use std::sync::atomic::Ordering;
         let mut cur = FRAME_INFLIGHT.load(Ordering::SeqCst);
         loop {
             let next = cur.checked_add(n)?;
-            if next > max {
+            if next > limit {
                 return None;
             }
             match FRAME_INFLIGHT.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
@@ -110,6 +161,22 @@ impl Drop for InflightCharge {
 }
 
 pub async fn read_frame<R>(reader: &mut R, max_len: usize) -> GwResult<Option<(u8, Vec<u8>)>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    read_frame_with_timeout(reader, max_len, frame_read_timeout()).await
+}
+
+/// [`read_frame`] with an explicit per-frame read deadline (B1):
+/// the deadline starts once the length header is in and is not
+/// extended by arriving chunks, so a declared-but-stalled (or
+/// slow-dripping) frame fails instead of holding its budget charge
+/// and connection task forever. `timeout == 0` disables.
+pub async fn read_frame_with_timeout<R>(
+    reader: &mut R,
+    max_len: usize,
+    timeout: std::time::Duration,
+) -> GwResult<Option<(u8, Vec<u8>)>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -148,9 +215,24 @@ where
     let mut payload = Vec::with_capacity(payload_len.min(64 * 1024));
     let mut chunk = [0u8; 8192];
     let mut remaining = payload_len;
+    // B1: fixed deadline from declaration; arriving chunks do not
+    // extend it.
+    let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
     while remaining > 0 {
         let want = remaining.min(chunk.len());
-        reader.read_exact(&mut chunk[..want]).await.map_err(|e| {
+        let read = reader.read_exact(&mut chunk[..want]);
+        let res = match deadline {
+            Some(d) => match tokio::time::timeout_at(d, read).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return Err(protocol(format!(
+                        "frame body read timed out after {timeout:?} (declared {payload_len} bytes)"
+                    )))
+                }
+            },
+            None => read.await,
+        };
+        res.map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
                 GwError::Closed
             } else {
@@ -810,6 +892,43 @@ mod tests {
             .expect("reader ends on EOF")
             .expect("join");
         assert!(matches!(joined, Err(GwError::Closed)), "{joined:?}");
+    }
+
+    #[tokio::test]
+    async fn stalled_frame_body_times_out_and_cap_refuses_huge_charge() {
+        // B1: a header declaring a large body followed by a stall
+        // must fail at the per-frame deadline (releasing the budget
+        // charge), not pend forever; and a single frame larger than
+        // the per-connection cap (budget/4) is refused outright.
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut head = vec![b'B'];
+        head.extend_from_slice(&(1024 * 1024 + 4i32).to_be_bytes());
+        client.write_all(&head).await.expect("head");
+        client.flush().await.expect("flush");
+        let joined = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_frame_with_timeout(
+                &mut server,
+                128 * 1024 * 1024,
+                std::time::Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("reader must finish at the deadline");
+        match joined {
+            Err(GwError::Protocol(m)) => {
+                assert!(m.contains("timed out"), "unexpected error: {m}")
+            }
+            other => panic!("expected Protocol timeout, got {other:?}"),
+        }
+        drop(client);
+        drop(server);
+        // Cap: budget default 256 MiB -> cap 64 MiB; a 65 MiB charge
+        // is refused regardless of concurrent charges.
+        assert!(InflightCharge::new(65 * 1024 * 1024).is_none());
+        let ok = InflightCharge::new(1024).expect("small charge fits");
+        drop(ok);
     }
 
     #[test]

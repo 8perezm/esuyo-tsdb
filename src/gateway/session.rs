@@ -785,12 +785,17 @@ pub async fn handle_connection(
         mock_gateway_password(cfg.password.as_deref().unwrap_or_default(), &params.user)
     };
 
-    // M-4: delay this attempt if this source IP (hard) or username
-    // (soft) has failed repeatedly. The auth deadline restarts after
-    // the wait so throttling does not eat the credential-exchange
-    // window. Trust mode has no password to guess.
+    // M-4 / B3: delay this attempt if this source IP (hard) or username
+    // (soft) has failed repeatedly. Reserve the attempt (count +
+    // claim the next slot) at check time, exactly as the PG port
+    // does (`reserve_for` in `src/pg/mod.rs`), so a parallel burst
+    // cannot share one short check-then-record delay; the auth
+    // paths below therefore must NOT also `record_failure` a
+    // reserved attempt. The auth deadline restarts after the wait
+    // so throttling does not eat the credential-exchange window.
+    // Trust mode has no password to guess.
     if cfg.auth != AuthMode::Trust && cluster.auth_throttle.enabled() {
-        let wait = cluster.auth_throttle.delay_for(peer.ip(), &params.user);
+        let wait = cluster.auth_throttle.reserve_for(peer.ip(), &params.user);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
@@ -825,9 +830,6 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
-                    cluster
-                        .auth_throttle
-                        .record_failure(peer.ip(), &params.user);
                     let _ = proto::write_raw(
                         &mut stream,
                         &proto::msg_error_response(
@@ -871,9 +873,6 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
-                    cluster
-                        .auth_throttle
-                        .record_failure(peer.ip(), &params.user);
                     let _ = proto::write_raw(
                         &mut stream,
                         &proto::msg_error_response(
@@ -923,9 +922,6 @@ pub async fn handle_connection(
                     None => return Ok(()),
                 };
             if mech != "SCRAM-SHA-256" {
-                cluster
-                    .auth_throttle
-                    .record_failure(peer.ip(), &params.user);
                 let _ = proto::write_raw(
                     &mut stream,
                     &proto::msg_error_response(
@@ -938,9 +934,6 @@ pub async fn handle_connection(
                 return Ok(());
             }
             let Some((gs2, bare, scram_user, nonce)) = proto::parse_client_first(&initial) else {
-                cluster
-                    .auth_throttle
-                    .record_failure(peer.ip(), &params.user);
                 let _ = proto::write_raw(
                     &mut stream,
                     &proto::msg_error_response(
@@ -998,9 +991,6 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 None => {
-                    cluster
-                        .auth_throttle
-                        .record_failure(peer.ip(), &params.user);
                     let _ = proto::write_raw(
                         &mut stream,
                         &proto::msg_error_response(

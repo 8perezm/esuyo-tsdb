@@ -44366,34 +44366,61 @@ fn execute_values(
         cols: Vec::new(),
         len: 1,
     };
-    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(values.rows.len());
-    for (ri, row) in values.rows.iter().enumerate() {
+    // B2: charge the materialised result rows against the same
+    // per-query budget (the plan charge in `plan_values_query`
+    // already counts the plan; plan + result coexist here, so both
+    // count toward the peak, conservatively).
+    let row_count = values.row_count();
+    let result_bytes = (row_count as u64).saturating_mul(
+        std::mem::size_of::<Vec<Value>>() as u64
+            + (values.width as u64).saturating_mul(std::mem::size_of::<Value>() as u64),
+    );
+    crate::sql::mem_budget::charge(result_bytes)?;
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(row_count);
+    for ri in 0..row_count {
         if ri & 0x3FFF == 0 {
             stats.check_cancel()?;
         }
-        let mut out_row: Vec<Value> = Vec::with_capacity(row.len());
-        for expr in row {
-            let value = match expr {
-                Expr::Literal(v) => v.clone(),
-                _ => {
-                    let rewritten = rewrite_expr(engine, expr, dict, now_ns, stats)?;
-                    if let Expr::Literal(v) = &rewritten {
-                        v.clone()
-                    } else {
-                        let chunk = relation_chunk(&empty, 0..1, dict_ref, now_ns);
-                        eval_expr(&rewritten, &chunk)?.get_value(0, dict_ref)
+        let base = ri * values.width;
+        let mut out_row: Vec<Value> = Vec::with_capacity(values.width);
+        for ci in 0..values.width {
+            let idx = base + ci;
+            let value = match &values.exprs[idx] {
+                // Literal fast path (B2): the value is already flat.
+                None => values.values[idx].clone(),
+                Some(expr) => match &**expr {
+                    Expr::Literal(v) => v.clone(),
+                    _ => {
+                        let rewritten = rewrite_expr(engine, expr, dict, now_ns, stats)?;
+                        if let Expr::Literal(v) = &rewritten {
+                            v.clone()
+                        } else {
+                            let chunk = relation_chunk(&empty, 0..1, dict_ref, now_ns);
+                            eval_expr(&rewritten, &chunk)?.get_value(0, dict_ref)
+                        }
                     }
-                }
+                },
             };
             out_row.push(value);
         }
         rows.push(out_row);
     }
 
+    // B2 fast tail: no ORDER BY — apply OFFSET/LIMIT directly and
+    // move rows into columns, instead of materialising an empty
+    // key Vec per row, an `Entry` per row, and a clone pass.
+    if values.order_by.is_empty() {
+        let start = values.offset.min(rows.len());
+        let take = match values.limit {
+            Some(l) => l,
+            None => rows.len().saturating_sub(start),
+        };
+        let sliced: Vec<Vec<Value>> = rows.into_iter().skip(start).take(take).collect();
+        return ResultSet::from_owned_rows(names, &types, sliced);
+    }
+
     // ORDER BY keys over the unified output (same tail as UNION).
-    let keys_per_row: Vec<Vec<Value>> = if values.order_by.is_empty() {
-        vec![Vec::new(); rows.len()]
-    } else {
+    let keys_per_row: Vec<Vec<Value>> = {
         let rel = relation_from_rows(&rows, &types);
         let mut all: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
         let mut start = 0;
@@ -44426,7 +44453,7 @@ fn execute_values(
     )?;
     let entries = apply_offset_limit(entries, values.offset, values.limit);
     let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
-    ResultSet::from_rows(names, &types, out_rows)
+    ResultSet::from_owned_rows(names, &types, out_rows)
 }
 
 fn execute_union(

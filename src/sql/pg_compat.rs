@@ -5538,12 +5538,88 @@ fn shape_tokens(sql: &str) -> Vec<ShapeTok<'_>> {
     toks
 }
 
+/// B2 (round 3): refuse an over-cap `VALUES` list from the token
+/// stream, BEFORE the parser allocates the row AST. One
+/// `VALUES` list may hold at most
+/// [`super::plan::MAX_VALUES_ROWS`] rows; the row count is the
+/// number of parenthesised groups at the list's own nesting level
+/// (commas/expressions inside a row do not count, nested lists
+/// inside a row expression are left to the planner's own cap check
+/// as a backstop). String literals/comments/quoted identifiers are
+/// single `Atom` tokens in this stream and never match. This runs
+/// over the already-tokenised shape stream, so it adds no second
+/// tokenisation pass; lists over the cap previously allocated
+/// ~1.4-3.4 GB of parser/planner rows before the planner refused
+/// them with the same `54001` error.
+fn check_values_row_cap(toks: &[ShapeTok]) -> Result<()> {
+    let max_rows = super::plan::MAX_VALUES_ROWS;
+    let mut depth: i64 = 0;
+    let mut active = false;
+    let mut base: i64 = 0;
+    let mut in_row = false;
+    let mut rows: usize = 0;
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok.kind {
+            ShapeTokKind::Word => {
+                let next_is_row_open = matches!(toks.get(idx + 1), Some(t) if t.text == "(")
+                    || (matches!(toks.get(idx + 1), Some(t) if t.kind == ShapeTokKind::Word && t.text.eq_ignore_ascii_case("row"))
+                        && matches!(toks.get(idx + 2), Some(t) if t.text == "("));
+                if tok.text.eq_ignore_ascii_case("values") && !active {
+                    if next_is_row_open {
+                        active = true;
+                        base = depth;
+                        in_row = false;
+                        rows = 0;
+                    }
+                } else if active && !in_row && depth == base {
+                    // A keyword at list level (ORDER/UNION/SELECT/...)
+                    // ends the list — except `ROW(` of the next row in
+                    // the `VALUES ROW(...)` spelling.
+                    let is_row_kw = tok.text.eq_ignore_ascii_case("row")
+                        && matches!(toks.get(idx + 1), Some(t) if t.text == "(");
+                    if !is_row_kw {
+                        active = false;
+                    }
+                }
+            }
+            ShapeTokKind::Sym => match tok.text {
+                "(" => {
+                    depth += 1;
+                    if active && !in_row && depth == base + 1 {
+                        rows += 1;
+                        if rows > max_rows {
+                            return Err(Error::StackDepthExceeded(format!(
+                                "VALUES list has more than {max_rows} rows (refused before parsing)"
+                            )));
+                        }
+                        in_row = true;
+                    }
+                }
+                ")" => {
+                    if active && in_row && depth == base + 1 {
+                        in_row = false;
+                    }
+                    depth -= 1;
+                    if active && depth < base {
+                        active = false;
+                    }
+                }
+                ";" => active = false,
+                _ => {}
+            },
+            ShapeTokKind::Atom => {}
+        }
+    }
+    Ok(())
+}
+
 /// Reject SQL text whose simulated AST depth would exceed
 /// `MAX_EXPR_RAW_DEPTH`, before any recursive AST is built from it
 /// (review2, Finding 2). Runs on the raw text and again on the
 /// pre-parsed text in `Engine::parse_one`.
 pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
     let toks = shape_tokens(sql);
+    check_values_row_cap(&toks)?;
     let mut frames = vec![ShapeFrame::new(ShapeFrameKind::Root, None)];
     let mut pos = 0usize;
     while pos < toks.len() {
@@ -10138,6 +10214,40 @@ mod tests {
         );
         let err = validate_sql_text_shape(&and_chain).expect_err("real AND chain must reject");
         assert!(err.to_string().contains("raw depth"), "{err}");
+    }
+
+    #[test]
+    fn values_row_cap_scan_counts_list_rows_only() {
+        // B2: legitimate VALUES shapes (standalone, derived, CTE,
+        // set-op operand, INSERT list, ROW spelling, nested list in
+        // a row expression, and `values` inside literals or as a
+        // plain identifier) pass the pre-parse cap scan; the depth
+        // validator alone must accept them.
+        for sql in [
+            "VALUES (1), (2), (3)",
+            "VALUES ROW(1, 2), ROW(3, 4)",
+            "SELECT * FROM (VALUES (1), (2)) AS v(a) ORDER BY a",
+            "WITH v(a) AS (VALUES (1), (2)) SELECT count(*) FROM v",
+            "SELECT 1 UNION ALL VALUES (2), (3)",
+            "INSERT INTO t VALUES (1), (2), (3)",
+            "SELECT 'VALUES (1), (2)'",
+            "SELECT values FROM t",
+            "VALUES ((SELECT max(a) FROM (VALUES (1), (2)) AS s(a))), (4)",
+        ] {
+            validate_sql_text_shape(sql).unwrap_or_else(|e| panic!("{sql:?} must pass: {e}"));
+        }
+        // Over-cap is refused from tokens alone (the full 1M-row
+        // engine-level case is in tests/depth_safety.rs).
+        let mut over = String::from("VALUES ");
+        for i in 0..=crate::sql::plan::MAX_VALUES_ROWS {
+            if i > 0 {
+                over.push(',');
+            }
+            over.push_str("(1)");
+        }
+        let err = validate_sql_text_shape(&over).expect_err("over-cap VALUES must refuse");
+        assert!(err.to_string().contains("more than"), "{err}");
+        assert!(matches!(err, Error::StackDepthExceeded(_)), "{err:?}");
     }
 
     #[test]

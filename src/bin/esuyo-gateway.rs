@@ -44,6 +44,7 @@ Options:
   --wait-for-seq-timeout-ms <n>  read-your-writes verification budget (default 2000)
   --max-connections <n>      Maximum concurrent client connections (default 100)
   --idle-timeout-secs <n>    Close idle client connections after n seconds; 0 disables (default 0)
+  --frame-read-timeout-secs <n>  Per-frame read deadline in seconds: a declared frame body must complete within n seconds or the connection closes (mid-frame only); 0 disables (default 30, env ESUYO_FRAME_READ_TIMEOUT_SECS)
   --max-frame-bytes <n>      Per-message size bound, frontend and backend (default 67108864)
   --log-routing              Log every routing decision to stderr
   --metrics-listen <addr|off>  HTTP /health+/ready+/metrics listen address (default off); loopback only unless --metrics-allow-non-loopback
@@ -67,6 +68,7 @@ struct Args {
     wait_for_seq_timeout_ms: u64,
     max_connections: usize,
     idle_timeout_secs: u64,
+    frame_read_timeout_secs: u64,
     max_frame_bytes: usize,
     log_routing: bool,
     metrics_listen: Option<SocketAddr>,
@@ -118,6 +120,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         wait_for_seq_timeout_ms: 2000,
         max_connections: 100,
         idle_timeout_secs: 0,
+        frame_read_timeout_secs: esuyo_tsdb::gateway::proto::frame_read_timeout_secs_from_env(),
         max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
         log_routing: false,
         metrics_listen: None,
@@ -204,6 +207,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     .parse()
                     .unwrap_or(0)
             }
+            "--frame-read-timeout-secs" => {
+                args.frame_read_timeout_secs = take_num(&mut i, "--frame-read-timeout-secs")?
+                    .parse()
+                    .unwrap_or(30)
+            }
             "--max-frame-bytes" => {
                 args.max_frame_bytes = take_num(&mut i, "--max-frame-bytes")?
                     .parse()
@@ -275,6 +283,14 @@ async fn run_main() -> ExitCode {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    // All gateway frame readers share the per-frame deadline knob
+    // through the env var (read once, lazily, in `gateway::proto`);
+    // publish the parsed CLI value (already env-derived by default)
+    // before serving.
+    std::env::set_var(
+        "ESUYO_FRAME_READ_TIMEOUT_SECS",
+        args.frame_read_timeout_secs.to_string(),
+    );
     if args.nodes.is_empty() {
         eprintln!("esuyo-gateway: at least one --node <pg@repl> is required\n{USAGE}");
         return ExitCode::from(2);

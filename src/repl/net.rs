@@ -115,6 +115,23 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound for handshake-phase writes (Challenge/Welcome/errors).
 const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Per-frame read deadline for secure frames (B1): once a frame
+/// header declares a body, the body must complete within this long
+/// or the connection is closed. Time BETWEEN frames is not timed
+/// here (long-lived Subscribe/Raft sessions stay open across their
+/// own recv timeouts). `ESUYO_FRAME_READ_TIMEOUT_SECS` (the same
+/// knob as the PG/gateway readers), default 30 s, 0 = off.
+fn frame_read_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        let secs = std::env::var("ESUYO_FRAME_READ_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(30);
+        Duration::from_secs(secs)
+    })
+}
+
 // ---------------------------------------------------------------------
 // Encoding helpers
 // ---------------------------------------------------------------------
@@ -411,6 +428,22 @@ pub(crate) async fn read_secure_frame<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send,
 {
+    read_secure_frame_with_timeout(r, rx, frame_read_timeout()).await
+}
+
+/// [`read_secure_frame`] with an explicit per-frame read deadline
+/// (B1): the deadline starts once the header (len/seq/type) is in
+/// and is not extended by arriving chunks, so a declared-but-
+/// stalled bulk frame fails instead of pinning the connection task
+/// forever. `timeout == 0` disables.
+pub(crate) async fn read_secure_frame_with_timeout<R>(
+    r: &mut R,
+    rx: &mut RxState,
+    timeout: Duration,
+) -> Result<Option<(u8, Vec<u8>)>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send,
+{
     let mut len_buf = [0u8; 4];
     match r.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -466,15 +499,37 @@ where
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut remaining = payload_len;
+    // B1: fixed deadline from declaration; arriving chunks do not
+    // extend it. Covers the MAC trailer too.
+    let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
+    let timed_out = || {
+        Error::Repl(format!(
+            "timed out reading replication frame body after {timeout:?} \
+             (declared {payload_len} payload bytes); closing connection"
+        ))
+    };
     while remaining > 0 {
         let want = remaining.min(chunk.len());
-        r.read_exact(&mut chunk[..want]).await.map_err(Error::Io)?;
+        let read = r.read_exact(&mut chunk[..want]);
+        match deadline {
+            Some(d) => tokio::time::timeout_at(d, read)
+                .await
+                .map_err(|_| timed_out())?
+                .map_err(Error::Io)?,
+            None => read.await.map_err(Error::Io)?,
+        };
         mac.update(&chunk[..want]);
         buf.extend_from_slice(&chunk[..want]);
         remaining -= want;
     }
     let mut mac_buf = [0u8; FRAME_MAC_LEN];
-    r.read_exact(&mut mac_buf).await.map_err(Error::Io)?;
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d, r.read_exact(&mut mac_buf))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(Error::Io)?,
+        None => r.read_exact(&mut mac_buf).await.map_err(Error::Io)?,
+    };
     let expected_mac = mac.finalize().into_bytes();
     if !crate::rng::constant_time_eq(&expected_mac, &mac_buf) {
         return Err(Error::Repl(
@@ -928,11 +983,16 @@ async fn do_handshake_server(
         &node_server,
         &node_id,
     );
-    // M-4: throttle repeated bad proofs from this source IP. The
+    // M-4 / B3: throttle repeated bad proofs from this source IP. The
     // presented node id is unauthenticated, so it is only the soft
-    // key; the hard key is the IP (see `AuthThrottle`).
+    // key; the hard key is the IP (see `AuthThrottle`). Reserve the
+    // attempt (count + claim the next slot) BEFORE verifying, exactly
+    // as the PG port does (`reserve_for` in `src/pg/mod.rs`): a
+    // parallel burst of wrong proofs can no longer share one short
+    // check-then-record delay. The reserved attempt is already
+    // counted, so the failure path below must NOT `record_failure`.
     if secret.is_some() && auth_throttle.enabled() {
-        let wait = auth_throttle.delay_for(peer_ip, &node_id);
+        let wait = auth_throttle.reserve_for(peer_ip, &node_id);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
@@ -941,7 +1001,6 @@ async fn do_handshake_server(
         Some(sec) => {
             let expected = hmac256(sec, &[CLIENT_PROOF_LABEL, &transcript]);
             if !crate::rng::constant_time_eq(&expected, &proof) {
-                auth_throttle.record_failure(peer_ip, &node_id);
                 let msg = "authentication failed: client proof mismatch \
                            (wrong cluster secret or unauthenticated/old-format peer refused)";
                 let _ = write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg)).await;
@@ -2682,6 +2741,31 @@ mod tests {
             .expect("reader must end on EOF")
             .expect("join");
         assert!(joined.is_err(), "truncated huge frame must error");
+    }
+
+    #[tokio::test]
+    async fn secure_frame_stalled_body_times_out() {
+        // B1: a header declaring a bulk frame whose body stalls
+        // must fail at the per-frame read deadline, not pend
+        // forever on the connection task.
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut head = Vec::new();
+        w_u32(&mut head, MAX_FRAME as u32);
+        head.extend_from_slice(&0u64.to_le_bytes());
+        head.push(MSG_ENTRIES);
+        client.write_all(&head).await.expect("write head");
+        client.flush().await.expect("flush");
+        let mut rx = RxState::new(key(13));
+        let joined = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_secure_frame_with_timeout(&mut server, &mut rx, Duration::from_millis(50)),
+        )
+        .await
+        .expect("reader must finish at the deadline");
+        let err = joined.expect_err("stalled body must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        drop(client);
     }
 
     #[tokio::test]

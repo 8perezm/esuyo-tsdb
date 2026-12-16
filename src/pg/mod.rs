@@ -139,7 +139,17 @@ pub struct PgConfig {
     /// Maximum concurrent connections.
     pub max_connections: usize,
     /// Close connections idle for this many seconds (0 = disabled).
+    /// This is a whole-connection idle timeout and stays OFF by
+    /// default: application connection pools legitimately sit idle.
     pub idle_timeout_secs: u64,
+    /// Per-frame read deadline in seconds (B1): once a frame header
+    /// declares a body, the body must complete within this many
+    /// seconds or the connection is closed and its declared-frame
+    /// budget charge released. Unlike `idle_timeout_secs` this only
+    /// applies *mid-frame*, so idle pooled connections (no frame in
+    /// flight) are unaffected. Default 30 (`ESUYO_FRAME_READ_TIMEOUT_SECS`
+    /// overrides, 0 = off).
+    pub frame_read_timeout_secs: u64,
     /// Default per-statement timeout in milliseconds (0 = disabled),
     /// overridable per session with `SET statement_timeout`. The
     /// engine checks the deadline cooperatively at chunk granularity,
@@ -202,6 +212,7 @@ impl Debug for PgConfig {
             .field("auth", &self.auth)
             .field("max_connections", &self.max_connections)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("frame_read_timeout_secs", &self.frame_read_timeout_secs)
             .field("statement_timeout_ms", &self.statement_timeout_ms)
             .field("max_message_bytes", &self.max_message_bytes)
             .field("log_queries", &self.log_queries)
@@ -233,6 +244,7 @@ impl Default for PgConfig {
             auth: AuthMode::Scram,
             max_connections: 100,
             idle_timeout_secs: 0,
+            frame_read_timeout_secs: frame_read_timeout_secs_from_env(),
             statement_timeout_ms: 0,
             max_message_bytes: 16 * 1024 * 1024,
             log_queries: false,
@@ -8226,11 +8238,56 @@ struct FrameMemoryBudget {
     max: usize,
 }
 
+/// Default per-frame read deadline (B1): `ESUYO_FRAME_READ_TIMEOUT_SECS`,
+/// else 30 s. `0` disables. Shared knob name with the gateway and
+/// replication readers (each reads the same env var).
+fn frame_read_timeout_secs_from_env() -> u64 {
+    std::env::var("ESUYO_FRAME_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(30)
+}
+
+/// Bodies at or below this size may use the budget reserve (B1), so a
+/// small legitimate frame (e.g. `SELECT 1`) still gets through while
+/// large declared frames hold most of the budget.
+const SMALL_FRAME_RESERVE_BYTES: usize = 64 * 1024;
+
+/// Per-connection cap on one declared frame's budget charge (B1):
+/// at most a quarter of the total budget (at least 1 MiB when the
+/// budget allows it), so no single connection can take the whole
+/// budget with one declaration. With the default 256 MiB budget the
+/// cap is 64 MiB — exactly the largest regular data frame.
+fn per_connection_frame_cap(max_budget: usize) -> usize {
+    if max_budget == 0 {
+        usize::MAX
+    } else {
+        (max_budget / 4).max(max_budget.min(1024 * 1024))
+    }
+}
+
 impl FrameMemoryBudget {
     fn new(max: usize) -> Self {
         FrameMemoryBudget {
             current: std::sync::atomic::AtomicUsize::new(0),
             max,
+        }
+    }
+
+    /// Effective charge limit for a frame of `n` bytes (B1 reserve):
+    /// large frames may not consume the last 1/16 of the budget
+    /// (capped at 4 MiB); small frames may use the full budget. The
+    /// reserve guarantees headroom for small legitimate frames even
+    /// when stalled large frames hold the rest.
+    fn limit_for(&self, n: usize) -> usize {
+        if self.max == 0 {
+            return usize::MAX;
+        }
+        let reserve = (self.max / 16).min(4 * 1024 * 1024);
+        if n <= SMALL_FRAME_RESERVE_BYTES {
+            self.max
+        } else {
+            self.max - reserve
         }
     }
 
@@ -8246,13 +8303,14 @@ impl FrameMemoryBudget {
         if self.max == 0 || n == 0 {
             return true;
         }
+        let limit = self.limit_for(n);
         let mut cur = self.current.load(Ordering::SeqCst);
         loop {
             let next = match cur.checked_add(n) {
                 Some(v) => v,
                 None => return false,
             };
-            if next > self.max {
+            if next > limit {
                 return false;
             }
             match self
@@ -8311,6 +8369,14 @@ struct FrameScanner {
     /// shared `budget` for the frame currently in flight.
     budget: Option<Arc<FrameMemoryBudget>>,
     charged: usize,
+    /// Per-connection cap on one frame's charge (B1).
+    conn_cap: usize,
+    /// Per-frame read deadline (B1): a declared frame that does not
+    /// complete within this duration overflows the scanner (the
+    /// connection is then closed and the charge released). Zero
+    /// disables.
+    frame_timeout: Duration,
+    frame_deadline: Option<std::time::Instant>,
 }
 
 impl Drop for FrameScanner {
@@ -8329,7 +8395,23 @@ impl FrameScanner {
     }
 
     fn with_budget(max_message_bytes: usize, budget: Option<Arc<FrameMemoryBudget>>) -> Self {
+        FrameScanner::with_budget_and_timeout(
+            max_message_bytes,
+            budget,
+            Duration::from_secs(frame_read_timeout_secs_from_env()),
+        )
+    }
+
+    fn with_budget_and_timeout(
+        max_message_bytes: usize,
+        budget: Option<Arc<FrameMemoryBudget>>,
+        frame_timeout: Duration,
+    ) -> Self {
         let max_statement = max_message_bytes.min(i32::MAX as usize);
+        let conn_cap = match &budget {
+            Some(b) => per_connection_frame_cap(b.max),
+            None => usize::MAX,
+        };
         FrameScanner {
             max_statement,
             max_data: max_statement.max(MIN_DATA_FRAME_LIMIT),
@@ -8341,7 +8423,26 @@ impl FrameScanner {
             overflow: false,
             budget,
             charged: 0,
+            conn_cap,
+            frame_timeout,
+            frame_deadline: None,
         }
+    }
+
+    /// B1: if a declared frame is still incomplete past its read
+    /// deadline, mark overflow (the connection closes, releasing
+    /// its budget charge). Returns true when expired. The PG
+    /// connection loop re-polls the stream on a 10 ms tick while
+    /// awaiting the next message, so a stalled frame is reaped
+    /// promptly even though no bytes arrive.
+    fn check_frame_deadline(&mut self) -> bool {
+        if let Some(d) = self.frame_deadline {
+            if std::time::Instant::now() >= d {
+                self.overflow = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// The client is authenticated: from here on `Bind`/`CopyData` may
@@ -8361,6 +8462,9 @@ impl FrameScanner {
                 self.charged -= rel;
                 if let Some(b) = &self.budget {
                     b.release(rel);
+                }
+                if self.body_left == 0 {
+                    self.frame_deadline = None;
                 }
                 bytes = &bytes[n..];
                 continue;
@@ -8408,13 +8512,32 @@ impl FrameScanner {
                     // now counts immediately, so `max_connections`
                     // stalled 64 MiB frames cannot all pin buffers.
                     // The charge drains as bytes actually arrive.
-                    let ok = match &self.budget {
-                        Some(b) => b.try_charge(body),
-                        None => true,
-                    };
-                    if ok {
+                    // B1: per-connection cap — one connection may
+                    // not charge more than conn_cap with a single
+                    // declaration, whatever the global budget allows.
+                    if body > self.conn_cap {
+                        self.overflow = true;
+                    }
+                    // Never charge when the cap already refused the
+                    // frame (the charge would leak: `charged` stays 0).
+                    let ok = !self.overflow
+                        && match &self.budget {
+                            Some(b) => b.try_charge(body),
+                            None => true,
+                        };
+                    if ok && !self.overflow {
                         self.charged = body;
                         self.body_left = body;
+                        // B1: arm the per-frame read deadline. It
+                        // starts at declaration and is NOT extended
+                        // by arriving bytes, so a slow-drip stall
+                        // is reaped too; idle time between frames
+                        // (no header yet) is never timed here.
+                        self.frame_deadline = if self.frame_timeout.is_zero() || body == 0 {
+                            None
+                        } else {
+                            Some(std::time::Instant::now() + self.frame_timeout)
+                        };
                     } else {
                         self.overflow = true;
                     }
@@ -8434,14 +8557,33 @@ impl LimitedFrameStream {
         }
     }
 
+    #[allow(dead_code)]
     fn with_budget(
         inner: TcpStream,
         max_message_bytes: usize,
         budget: Arc<FrameMemoryBudget>,
     ) -> Self {
+        LimitedFrameStream::with_budget_and_timeout(
+            inner,
+            max_message_bytes,
+            budget,
+            Duration::from_secs(frame_read_timeout_secs_from_env()),
+        )
+    }
+
+    fn with_budget_and_timeout(
+        inner: TcpStream,
+        max_message_bytes: usize,
+        budget: Arc<FrameMemoryBudget>,
+        frame_timeout: Duration,
+    ) -> Self {
         LimitedFrameStream {
             inner,
-            scanner: FrameScanner::with_budget(max_message_bytes, Some(budget)),
+            scanner: FrameScanner::with_budget_and_timeout(
+                max_message_bytes,
+                Some(budget),
+                frame_timeout,
+            ),
         }
     }
 }
@@ -8453,6 +8595,8 @@ impl AsyncRead for LimitedFrameStream {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.as_mut().get_mut();
+        // B1: reap a declared-but-stalled frame at its deadline.
+        this.scanner.check_frame_deadline();
         if this.scanner.overflow {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -8604,10 +8748,11 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
     // No TLS is offered (see module docs): wrap the socket in the
     // transport frame limiter and run the plaintext negotiation loop
     // ourselves (refuse SSL/GSS requests with 'N', then await Startup).
-    let limited = LimitedFrameStream::with_budget(
+    let limited = LimitedFrameStream::with_budget_and_timeout(
         tcp,
         inner.config.max_message_bytes,
         Arc::clone(&inner.frame_budget),
+        Duration::from_secs(inner.config.frame_read_timeout_secs),
     );
     let mut socket = Framed::new(
         limited,
@@ -8935,35 +9080,105 @@ mod tests {
 
     #[test]
     fn frame_memory_budget_bounds_declared_inflight_frames() {
-        // M-5: declared-but-stalled frames charge the shared budget
-        // at header time; once it is exhausted further declarations
-        // overflow the scanner, and charges drain as bytes arrive.
+        // M-5 + B1: declared-but-stalled frames charge the shared
+        // budget at header time; large frames may not use the last
+        // 1/16 (the small-frame reserve), small frames may; charges
+        // drain as bytes arrive and release on drop.
         let budget = Arc::new(FrameMemoryBudget::new(1024 * 1024));
         let header = |tag: u8, len: i32| -> Vec<u8> {
             let mut v = vec![tag];
             v.extend_from_slice(&len.to_be_bytes());
             v
         };
-        let mut s1 = FrameScanner::with_budget(1024, Some(Arc::clone(&budget)));
-        s1.startup = false;
-        s1.authenticated();
-        // Declare a 1 MiB Bind body (len includes the 4 length bytes)
-        // and stall: the whole budget is now charged by s1.
-        s1.scan(&header(b'B', 4 + 1024 * 1024));
+        let mk = || {
+            let mut s = FrameScanner::with_budget_and_timeout(
+                1024,
+                Some(Arc::clone(&budget)),
+                Duration::ZERO,
+            );
+            s.startup = false;
+            s.authenticated();
+            s
+        };
+        let mut s1 = mk();
+        // Declare a large Bind body (len includes the 4 length
+        // bytes): 960 KiB is the large-frame limit (1 MiB - 64 KiB
+        // reserve) and stalls there.
+        s1.scan(&header(b'B', 4 + 960 * 1024));
         assert!(!s1.overflow);
-        assert_eq!(budget.current.load(Ordering::SeqCst), 1024 * 1024);
-        // A second connection declaring anything more overflows.
-        let mut s2 = FrameScanner::with_budget(1024, Some(Arc::clone(&budget)));
-        s2.startup = false;
-        s2.authenticated();
+        assert_eq!(budget.current.load(Ordering::SeqCst), 960 * 1024);
+        // A small frame may still charge against the reserve, so a
+        // legitimate `SELECT 1` gets through (B1).
+        let mut s2 = mk();
         s2.scan(&header(b'B', 100));
-        assert!(s2.overflow, "second stalled declaration must overflow");
+        assert!(!s2.overflow, "small frame must fit in the reserve");
+        assert_eq!(budget.current.load(Ordering::SeqCst), 960 * 1024 + 96);
+        // Another large declaration overflows: the large limit is
+        // already passed by the small charge above.
+        let mut s3 = mk();
+        s3.scan(&header(b'B', 4 + 200 * 1024));
+        assert!(s3.overflow, "large over-limit declaration must overflow");
         // Delivering the body releases the charge byte-by-byte.
-        s1.scan(&vec![0u8; 1024 * 1024]);
-        assert_eq!(budget.current.load(Ordering::SeqCst), 0);
+        s1.scan(&vec![0u8; 960 * 1024]);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 96);
         drop(s1);
         drop(s2);
+        drop(s3);
         assert_eq!(budget.current.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn frame_scanner_per_connection_cap_and_deadline() {
+        // B1: one connection cannot charge more than the
+        // per-connection cap with a single declaration, and a
+        // declared frame that stalls past the read deadline
+        // expires (overflow -> connection closed, charge freed).
+        let budget = Arc::new(FrameMemoryBudget::new(1024 * 1024));
+        let header = |tag: u8, len: i32| -> Vec<u8> {
+            let mut v = vec![tag];
+            v.extend_from_slice(&len.to_be_bytes());
+            v
+        };
+        let mk = |timeout: Duration| {
+            let mut s =
+                FrameScanner::with_budget_and_timeout(1024, Some(Arc::clone(&budget)), timeout);
+            s.startup = false;
+            s.authenticated();
+            s
+        };
+        // Cap isolation: a 16 MiB budget has a 4 MiB per-connection
+        // cap and room for an 8 MiB charge globally, so only the cap
+        // can refuse this declaration (and it must not charge).
+        let budget16 = Arc::new(FrameMemoryBudget::new(16 * 1024 * 1024));
+        let mut capped =
+            FrameScanner::with_budget_and_timeout(1024, Some(budget16.clone()), Duration::ZERO);
+        capped.startup = false;
+        capped.authenticated();
+        capped.scan(&header(b'B', 4 + 8 * 1024 * 1024));
+        assert!(capped.overflow, "over-cap declaration must overflow");
+        assert_eq!(budget16.current.load(Ordering::SeqCst), 0);
+        drop(capped);
+        assert_eq!(budget16.current.load(Ordering::SeqCst), 0);
+        // Deadline: declare, stall past the deadline, expire.
+        let mut slow = mk(Duration::from_millis(30));
+        slow.scan(&header(b'B', 4 + 1024));
+        assert!(!slow.overflow);
+        assert!(!slow.check_frame_deadline(), "not yet expired");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(slow.check_frame_deadline(), "stalled frame must expire");
+        assert!(slow.overflow);
+        drop(slow);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 0);
+        // Completing the body in time clears the deadline; a zero
+        // timeout never expires.
+        let mut fast = mk(Duration::from_secs(60));
+        fast.scan(&header(b'B', 4 + 8));
+        fast.scan(&[0u8; 8]);
+        assert!(!fast.check_frame_deadline());
+        let mut never = mk(Duration::ZERO);
+        never.scan(&header(b'B', 4 + 8));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!never.check_frame_deadline(), "0 disables the deadline");
     }
 
     #[tokio::test]

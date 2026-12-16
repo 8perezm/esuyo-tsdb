@@ -37,6 +37,7 @@ Options:
   --auth <mode>            scram|md5|cleartext|trust (default scram; trust is loopback-only)
   --max-connections <n>    Maximum concurrent connections (default 100)
   --idle-timeout-secs <n>  Close connections idle this long; 0 disables (default 0)
+  --frame-read-timeout-secs <n>  Per-frame read deadline in seconds: a declared frame body must complete within n seconds or the connection closes (mid-frame only; idle pooled connections unaffected); 0 disables (default 30, env ESUYO_FRAME_READ_TIMEOUT_SECS). Applies to PG + replication ports
   --statement-timeout-ms <n> Per-statement timeout in ms (cooperative; SQLSTATE 57014), overridable per session via SET statement_timeout; 0 disables (default 0)
   --max-message-bytes <n>  Maximum query message size in bytes (default 16777216)
   --copy-chunk-rows <n>    Rows per invisible chunk during COPY FROM STDIN (default 100000; the whole COPY is atomic — a failed COPY lands zero rows)
@@ -105,6 +106,7 @@ struct Args {
     auth: AuthMode,
     max_connections: usize,
     idle_timeout_secs: u64,
+    frame_read_timeout_secs: u64,
     statement_timeout_ms: u64,
     max_message_bytes: usize,
     copy_chunk_rows: usize,
@@ -225,6 +227,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         auth: AuthMode::Scram,
         max_connections: 100,
         idle_timeout_secs: 0,
+        frame_read_timeout_secs: PgConfig::default().frame_read_timeout_secs,
         statement_timeout_ms: 0,
         max_message_bytes: 16 * 1024 * 1024,
         copy_chunk_rows: 100_000,
@@ -303,6 +306,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 args.idle_timeout_secs = v
                     .parse()
                     .map_err(|_| format!("--idle-timeout-secs expects a number, got {v}"))?;
+            }
+            "--frame-read-timeout-secs" => {
+                let v = take_value(&mut i)?;
+                args.frame_read_timeout_secs = v
+                    .parse()
+                    .map_err(|_| format!("--frame-read-timeout-secs expects a number, got {v}"))?;
             }
             "--statement-timeout-ms" => {
                 let v = take_value(&mut i)?;
@@ -462,6 +471,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         "--idle-timeout-secs" => {
                             args.idle_timeout_secs = value.parse().map_err(|_| {
                                 format!("--idle-timeout-secs expects a number, got {value}")
+                            })?;
+                        }
+                        "--frame-read-timeout-secs" => {
+                            args.frame_read_timeout_secs = value.parse().map_err(|_| {
+                                format!("--frame-read-timeout-secs expects a number, got {value}")
                             })?;
                         }
                         "--statement-timeout-ms" => {
@@ -1020,6 +1034,14 @@ async fn run() -> ExitCode {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    // The replication readers share the PG port's frame-read knob
+    // through the env var (read once, lazily, by `repl::net`); publish
+    // the parsed CLI value (already env-derived by default) before
+    // any listener starts.
+    std::env::set_var(
+        "ESUYO_FRAME_READ_TIMEOUT_SECS",
+        args.frame_read_timeout_secs.to_string(),
+    );
     let data_dir = match &args.data_dir {
         Some(d) => d.clone(),
         None => {
@@ -1388,6 +1410,7 @@ async fn run() -> ExitCode {
         auth: args.auth,
         max_connections: args.max_connections,
         idle_timeout_secs: args.idle_timeout_secs,
+        frame_read_timeout_secs: args.frame_read_timeout_secs,
         statement_timeout_ms: args.statement_timeout_ms,
         max_message_bytes: args.max_message_bytes,
         copy_chunk_rows: args.copy_chunk_rows,

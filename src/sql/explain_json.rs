@@ -307,7 +307,7 @@ fn query_node(engine: &crate::Engine, qp: &QueryPlan, index: &ExplainIndex) -> N
         }
         QueryPlan::Values(v) => Node {
             node_type: "Values".to_string(),
-            plan_rows: Some(v.rows.len()),
+            plan_rows: Some(v.row_count()),
             ..Node::default()
         },
         QueryPlan::SetOp(s) => {

@@ -442,12 +442,26 @@ pub enum QueryPlan {
 /// `54001` via [`Error::StackDepthExceeded`].
 pub const MAX_VALUES_ROWS: usize = 1_000_000;
 
-/// A planned query-shape `VALUES`: every row's planned expressions
-/// in one flat vector — no per-row plan nodes, no recursion.
+/// A planned query-shape `VALUES`: every cell in flat row-major
+/// vectors — no per-row plan nodes, no recursion, and (B2) no
+/// per-row `Vec<Expr>` either. Literal cells (the overwhelmingly
+/// common case, e.g. `(1),(2),...`) are stored directly as
+/// [`Value`]s in `values`; a non-literal cell keeps a placeholder
+/// `Value::Null` there and its planned expression in the parallel
+/// `exprs` slot. Per-cell plan storage is therefore
+/// `size_of::<Value>() + size_of::<Option<Box<Expr>>>()` (~40 B)
+/// instead of a heap `Vec` per row plus a full-size `Expr`
+/// (~100+ B) per cell.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValuesPlan {
-    /// One planned expression per cell, row-major in input order.
-    pub rows: Vec<Vec<Expr>>,
+    /// Number of columns per row.
+    pub width: usize,
+    /// Flat row-major cell values (`rows * width` entries); literal
+    /// cells hold their value here.
+    pub values: Vec<Value>,
+    /// Flat row-major planned expressions, parallel to `values`:
+    /// `Some` only for non-literal cells.
+    pub exprs: Vec<Option<Box<Expr>>>,
     /// Unified output types (one per column).
     pub output_types: Vec<SqlType>,
     /// Output column names (`column1`, `column2`, ... unless renamed
@@ -459,6 +473,13 @@ pub struct ValuesPlan {
     pub limit: Option<usize>,
     /// `OFFSET` rows.
     pub offset: usize,
+}
+
+impl ValuesPlan {
+    /// Number of rows (`values.len() / width`).
+    pub fn row_count(&self) -> usize {
+        self.values.len().checked_div(self.width).unwrap_or(0)
+    }
 }
 
 /// Which set operation a [`SetOpPlan`] applies.
@@ -6623,17 +6644,45 @@ fn plan_values_query(
     if width == 0 {
         return type_error("VALUES row is empty");
     }
+    // B2: charge the plan's row storage against the per-query memory
+    // budget BEFORE allocating it, so a statement over
+    // `esuyo_query_memory_limit` fails with the existing `53200`
+    // error instead of growing without bound. The estimate is the
+    // compact flat layout (`Value` + optional boxed expr per cell);
+    // heap text payloads and non-literal expr trees are charged
+    // incrementally in the loop below. No guard installed (describe
+    // planning) => `charge` is a no-op, as elsewhere.
+    let cell_count = (values.rows.len() as u64).saturating_mul(width as u64);
+    let per_cell = (std::mem::size_of::<Value>() + std::mem::size_of::<Option<Box<Expr>>>()) as u64;
+    super::mem_budget::charge(cell_count.saturating_mul(per_cell))?;
     let mut out_types: Option<Vec<SqlType>> = None;
-    let mut planned_rows: Vec<Vec<Expr>> = Vec::with_capacity(values.rows.len());
+    let mut flat_values: Vec<Value> = Vec::with_capacity(values.rows.len() * width);
+    let mut flat_exprs: Vec<Option<Box<Expr>>> = Vec::with_capacity(values.rows.len() * width);
     for row in &values.rows {
         if row.len() != width {
             return type_error("VALUES lists must all be the same length");
         }
-        let mut planned: Vec<Expr> = Vec::with_capacity(width);
+        let mut row_types: Vec<SqlType> = Vec::with_capacity(width);
         for e in row.iter() {
-            planned.push(plan_value_expr(engine, e, ctx)?);
+            let planned = plan_value_expr(engine, e, ctx)?;
+            row_types.push(planned.ty());
+            match planned {
+                // Literal fast path (B2): store the value directly,
+                // no boxed/full Expr retained per cell.
+                Expr::Literal(v) => {
+                    if let Value::Text(s) = &v {
+                        super::mem_budget::charge(s.len() as u64)?;
+                    }
+                    flat_values.push(v);
+                    flat_exprs.push(None);
+                }
+                other => {
+                    super::mem_budget::charge(128)?;
+                    flat_values.push(Value::Null);
+                    flat_exprs.push(Some(Box::new(other)));
+                }
+            }
         }
-        let row_types: Vec<SqlType> = planned.iter().map(|p| p.ty()).collect();
         out_types = Some(match out_types {
             None => row_types,
             Some(prev) => {
@@ -6644,10 +6693,11 @@ fn plan_values_query(
                 unified
             }
         });
-        planned_rows.push(planned);
     }
     Ok(QueryPlan::Values(Box::new(ValuesPlan {
-        rows: planned_rows,
+        width,
+        values: flat_values,
+        exprs: flat_exprs,
         output_types: out_types.expect("VALUES rows verified non-empty"),
         output_names: (1..=width).map(|i| format!("column{i}")).collect(),
         order_by: Vec::new(),
