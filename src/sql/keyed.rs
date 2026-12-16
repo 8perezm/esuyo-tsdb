@@ -53,7 +53,8 @@ pub(crate) fn write_primary_key_file(root: &Path, table: &str, ids: &[u32]) -> R
     let path = primary_key_path(root, table);
     if ids.is_empty() {
         let _ = std::fs::remove_file(&path);
-        crate::partition::sync_dir_best_effort(root);
+        // F5: strict — a lost unlink resurrects a stale primary key.
+        crate::partition::sync_dir(root)?;
         return Ok(());
     }
     use std::io::Write as _;
@@ -75,7 +76,7 @@ pub(crate) fn write_primary_key_file(root: &Path, table: &str, ids: &[u32]) -> R
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
-    crate::partition::sync_dir_best_effort(root);
+    crate::partition::sync_dir(root)?;
     Ok(())
 }
 

@@ -876,6 +876,10 @@ impl crate::Engine {
             return Ok(());
         };
         if let Some(root) = self.root() {
+            // F3: refresh every partition's checksum sidecar BEFORE
+            // the sync + watermark below certify these bytes as the
+            // checkpointed state that recovery verifies against.
+            crate::partition::write_all_partition_checksums(root)?;
             sync_filesystem(root)?;
         }
         if epoch_marker_fault_armed() {
@@ -2104,6 +2108,18 @@ impl crate::Engine {
             Vec::with_capacity(plans.len());
         let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
         for (date, part_root, pointer, bitmap_bytes, previous) in plans {
+            // F7 ordering: the pointer being published indexes
+            // snapshot_end column rows, so sync the live column
+            // files before any bitmap/pointer byte can become
+            // durable — a durable pointer must always imply
+            // durable columns (recovery hard-refuses a live
+            // pointer whose snapshot_end is past the recovered
+            // physical rows, rather than resurrecting deletions,
+            // so publishing out of order bricks the next boot).
+            // Flush first: buffered appends still in userspace are
+            // invisible to a path fsync.
+            handle.flush_disk_date(date)?;
+            crate::partition::sync_live_partition(&part_root, handle.schema())?;
             if !bitmap_bytes.is_empty() {
                 write_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
             }
@@ -2316,6 +2332,12 @@ impl crate::Engine {
             Vec::with_capacity(plans.len());
         let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
         for (date, part_root, pointer, patches, previous) in plans {
+            // F7 ordering (see apply_delete_commit): flush writers
+            // (buffered appends live in userspace until flushed),
+            // then sync live columns before patch/pointer bytes
+            // become durable.
+            handle.flush_disk_date(date)?;
+            crate::partition::sync_live_partition(&part_root, handle.schema())?;
             let bytes = encode_updated_patches(&patches);
             write_updated_patch_file(&part_root, txid, &bytes)?;
             pointer.write_atomic(&part_root)?;
@@ -2515,14 +2537,14 @@ impl crate::Engine {
         // permanent NULL symbol. Legitimate idempotent replay —
         // including replay of a pre-seal Append after a seal has
         // physically reordered the partition — passes verification.
-        let fully_overlapping = start_row + n <= current;
-        let overlap: u64 = if fully_overlapping {
+        let mut fully_overlapping = start_row + n <= current;
+        let mut overlap: u64 = if fully_overlapping {
             n
         } else {
             current - start_row
         };
         if overlap > 0 {
-            self.verify_overlapping_prefix(
+            match self.verify_overlapping_prefix(
                 &handle,
                 table,
                 date,
@@ -2530,8 +2552,37 @@ impl crate::Engine {
                 current,
                 overlap as usize,
                 columns,
-            )?;
-            self.flush_replayed_symbols()?;
+            ) {
+                Ok(()) => self.flush_replayed_symbols()?,
+                Err(e) => {
+                    // F4 (durability audit): startup replay refusing
+                    // to boot on a torn column tail. The record is
+                    // power-loss durable in the WAL but its column
+                    // append lost a page to the crash, so the stored
+                    // overlap diverges. When — and only when — this
+                    // is an uncheckpointed record replayed at
+                    // startup (see `torn_tail_healable`), the WAL is
+                    // the authority for the tail: cut the partition
+                    // back to this record's start row and re-land
+                    // the whole record below. Divergence anywhere
+                    // else (live stream, checkpointed records,
+                    // sealed body) stays a loud CorruptLog.
+                    if !matches!(e, Error::CorruptLog(_))
+                        || !self.torn_tail_healable(&handle, date, start_row, record_seq)
+                    {
+                        return Err(e);
+                    }
+                    handle.truncate_partition_date(date, start_row)?;
+                    replay_verify_invalidate(&handle, date);
+                    eprintln!(
+                        "[repl] healed torn Append tail on {table:?} at {date} \
+                         start_row={start_row} (record seq {record_seq}): truncated \
+                         partition to the record start and re-landing from the WAL"
+                    );
+                    fully_overlapping = false;
+                    overlap = 0;
+                }
+            }
         }
         if fully_overlapping {
             // Idempotent skip (verified): publish target is the
@@ -2638,6 +2689,47 @@ impl crate::Engine {
         match self.backend() {
             Backend::Disk { db } => db.flush(),
             Backend::Mem { .. } => Ok(()),
+        }
+    }
+
+    /// F4 (durability audit) heal gate for a divergent overlapping
+    /// Append found during startup replay: the overlap may be
+    /// truncated away and re-landed from the WAL only when ALL of
+    /// these hold:
+    ///
+    /// * we are inside `replay_wal` on this thread (the
+    ///   [`ReplayVerifyGuard`] thread-local is installed) — a live
+    ///   stream never heals: divergence there is a divergent log
+    ///   and stays `CorruptLog`;
+    /// * the record is past the startup checkpoint floor
+    ///   ([`ReplState::replay_floor`]): at/below the floor the
+    ///   durable bytes are checkpointed state (F3 checksums guard
+    ///   them) and replay must never rewrite them from the log;
+    /// * the overlap does not reach into a sealed clustered body
+    ///   (no parted index, or the record starts at/after
+    ///   `body_rows` in the post-seal tail): the body's storage
+    ///   order is permuted, so truncating to `start_row` would cut
+    ///   the sealed generation.
+    fn torn_tail_healable(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+        start_row: u64,
+        record_seq: u64,
+    ) -> bool {
+        if !replay_verify_enabled() {
+            return false;
+        }
+        let Some(state) = self.replication() else {
+            return false;
+        };
+        if record_seq <= state.replay_floor() {
+            return false;
+        }
+        match self.sealed_parted_index(handle, date) {
+            Ok(None) => true,
+            Ok(Some((_, pi))) => start_row >= pi.body_rows() as u64,
+            Err(_) => false,
         }
     }
 
@@ -4568,5 +4660,414 @@ mod tests {
             state.applied_seq() >= *seqs.last().expect("last seq"),
             "all tickets applied"
         );
+    }
+
+    /// F4 (durability audit): startup replay must not refuse to
+    /// boot when an uncheckpointed Append's column tail was torn
+    /// by a crash (WAL record durable, stored overlap diverged).
+    /// Replay truncates the partition back to the record's start
+    /// row and re-lands the record from the WAL, so the node boots
+    /// with the WAL's rows. The same divergence on a live stream
+    /// (`apply_log_record` outside `replay_wal`) stays a loud
+    /// `CorruptLog` — healing is startup-replay-only — and a
+    /// record at/below the checkpoint floor is never rewritten
+    /// from the log (checkpointed bytes are F3's checksums'
+    /// territory, not replay's).
+    #[test]
+    fn torn_append_tail_healed_by_startup_replay_only() {
+        use std::io::{Seek, SeekFrom, Write as _};
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, Error, QueryResult};
+
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let open = |root: &Path| -> (Arc<Engine>, Arc<ReplState>) {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "f4-torn-tail".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let _ = state.set_role(Role::Leader);
+            let engine = Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(&state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("engine"),
+            );
+            (engine, state)
+        };
+        // Phase 1 (the pre-crash process): WAL-append Create+Append
+        // and apply both. `mark` checkpoints (raises the persisted
+        // replay floor past the Append) before the "crash" drop.
+        let build = |root: &Path, mark: bool| -> LogRecord {
+            let (engine, state) = open(root);
+            let wal = state.wal().expect("wal open");
+            let create = wal
+                .append_no_wait(
+                    RecordKind::CreateTable {
+                        name: "trades".to_string(),
+                        schema: schema.clone(),
+                        cluster_by: None,
+                        primary_key: Vec::new(),
+                    },
+                    1,
+                )
+                .expect("append create");
+            engine.apply_log_record(&create).expect("apply create");
+            let append = wal
+                .append_no_wait(
+                    RecordKind::Append {
+                        table: "trades".to_string(),
+                        date,
+                        start_row: 0,
+                        columns: vec![
+                            ColumnData::Timestamp(vec![
+                                1_765_440_000_000_000_000,
+                                1_765_440_000_000_000_001,
+                            ]),
+                            ColumnData::SymbolStr(vec![
+                                Some("AAPL".to_string()),
+                                Some("MSFT".to_string()),
+                            ]),
+                            ColumnData::Float(vec![1.5, 2.5]),
+                        ],
+                    },
+                    1,
+                )
+                .expect("append rows");
+            engine.apply_log_record(&append).expect("apply append");
+            if mark {
+                state.mark_synced().expect("mark synced");
+            }
+            append
+        };
+        // Simulate the torn tail: row 0 of `px` holds garbage bytes
+        // where the WAL says 1.5 (same length — a torn page, not a
+        // torn length).
+        let flip_px = |root: &Path| {
+            let px = root.join("2026.12.11").join("trades").join("px");
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&px)
+                .expect("open px");
+            f.seek(SeekFrom::Start(0)).expect("seek px");
+            f.write_all(&999.0f64.to_le_bytes()).expect("flip px row 0");
+        };
+        let px_texts = |engine: &Engine| -> Vec<Option<String>> {
+            match engine
+                .execute("SELECT px FROM trades ORDER BY ts")
+                .expect("query px")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten())
+                    .collect(),
+                other => panic!("expected rows, got {other:?}"),
+            }
+        };
+        let original = vec![Some("1.5".to_string()), Some("2.5".to_string())];
+
+        // Happy path: uncheckpointed torn tail healed at startup.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let _ = build(dir.path(), false);
+            flip_px(dir.path());
+            let (engine, state) = open(dir.path());
+            // Force the crash-before-any-checkpoint startup floors
+            // (a clean phase-1 drop may have persisted a checkpoint;
+            // the real F4 crash persisted none).
+            state.set_replay_scope(0, 0, std::collections::HashSet::new());
+            engine
+                .replay_wal()
+                .expect("startup replay must heal the torn tail, not refuse boot");
+            assert_eq!(
+                px_texts(&engine),
+                original,
+                "healed rows must come from the WAL record"
+            );
+        }
+
+        // Negative: the same divergence on a live stream is never
+        // healed — it stays a loud CorruptLog. The flip lands AFTER
+        // open (whose startup replay would legitimately heal), so
+        // the divergence is only ever seen by `apply_log_record`.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let append_rec = build(dir.path(), false);
+            let (engine, _state) = open(dir.path());
+            flip_px(dir.path());
+            let err = engine
+                .apply_log_record(&append_rec)
+                .expect_err("live-stream divergence must be refused");
+            // Refusal is the property: either the divergent-overlap
+            // comparison or F3's checksum verdict (its visible
+            // snapshot probe surfaces first on this path) — both
+            // loud, neither heals on a live stream.
+            assert!(
+                matches!(&err, Error::CorruptLog(m) if m.contains("divergent"))
+                    || matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+                "expected divergent-overlap/refusal error, got {err:?}"
+            );
+        }
+
+        // Negative: a checkpointed (at/below-floor) record's bytes
+        // are never rewritten by replay — the flipped row survives
+        // (detecting it is F3's checksum job, not F4 healing).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let append_rec = build(dir.path(), true);
+            flip_px(dir.path());
+            let (engine, state) = open(dir.path());
+            // Checkpointed at startup: replay floor covers the
+            // Append (seq 2 was applied + mark_synced in phase 1).
+            state.set_replay_scope(
+                append_rec.seq,
+                append_rec.seq,
+                std::collections::HashSet::new(),
+            );
+            engine
+                .replay_wal()
+                .expect("replay skips below-floor record");
+            let texts = px_texts(&engine);
+            assert_eq!(texts.len(), 2, "rows still served: {texts:?}");
+            assert_ne!(
+                texts[0],
+                Some("1.5".to_string()),
+                "below-floor bytes must NOT be healed from the WAL: {texts:?}"
+            );
+        }
+    }
+
+    /// F3 (durability audit): after a checkpoint writes the
+    /// `.checksums` sidecar, a flipped byte in a checkpointed raw
+    /// column file is detected instead of served silently:
+    /// `VERIFY TABLE` reports the mismatch, and after reopen the
+    /// partition is refused with `CorruptColumnFile` (SQLSTATE
+    /// XX001 at the pgwire layer) rather than serving wrong rows.
+    /// Before F3 the reopen served the corrupted double forever.
+    #[test]
+    fn checkpointed_bit_rot_detected_by_verify_table_and_reopen() {
+        use std::io::{Seek, SeekFrom, Write as _};
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, Error, QueryResult};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let open = |root: &Path| -> (Arc<Engine>, Arc<ReplState>) {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "f3-bitrot".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let _ = state.set_role(Role::Leader);
+            let engine = Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(&state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("engine"),
+            );
+            (engine, state)
+        };
+
+        // Phase 1: create + append via WAL, apply, checkpoint.
+        {
+            let (engine, state) = open(&root);
+            let wal = state.wal().expect("wal open");
+            let create = wal
+                .append_no_wait(
+                    RecordKind::CreateTable {
+                        name: "trades".to_string(),
+                        schema: schema.clone(),
+                        cluster_by: None,
+                        primary_key: Vec::new(),
+                    },
+                    1,
+                )
+                .expect("append create");
+            engine.apply_log_record(&create).expect("apply create");
+            let append = wal
+                .append_no_wait(
+                    RecordKind::Append {
+                        table: "trades".to_string(),
+                        date,
+                        start_row: 0,
+                        columns: vec![
+                            ColumnData::Timestamp(vec![
+                                1_765_440_000_000_000_000,
+                                1_765_440_000_000_000_001,
+                            ]),
+                            ColumnData::SymbolStr(vec![
+                                Some("AAPL".to_string()),
+                                Some("MSFT".to_string()),
+                            ]),
+                            ColumnData::Float(vec![1.5, 2.5]),
+                        ],
+                    },
+                    1,
+                )
+                .expect("append rows");
+            engine.apply_log_record(&append).expect("apply append");
+            engine.checkpoint_applied().expect("checkpoint");
+        }
+        let sidecar = root.join("2026.12.11").join("trades").join(".checksums");
+        assert!(sidecar.exists(), "checkpoint must write the sidecar");
+
+        // Bit rot lands while the server is down.
+        {
+            let px = root.join("2026.12.11").join("trades").join("px");
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&px)
+                .expect("open px");
+            f.seek(SeekFrom::Start(0)).expect("seek px");
+            let mut byte = [0u8; 1];
+            use std::io::Read as _;
+            f.read_exact(&mut byte).expect("read px byte");
+            f.seek(SeekFrom::Start(0)).expect("seek px back");
+            f.write_all(&[byte[0] ^ 0xFF]).expect("flip px byte");
+        }
+
+        // Reopen: recovery refuses the partition; VERIFY TABLE
+        // reports the mismatch; SELECT surfaces CorruptColumnFile
+        // instead of the wrong double.
+        let (engine, _state) = open(&root);
+        match engine.execute("VERIFY TABLE trades").expect("verify table") {
+            QueryResult::Rows(rs) => {
+                let rows = rs.to_text_rows();
+                assert!(
+                    rows.iter().any(|r| r
+                        == &vec![
+                            Some("2026.12.11".to_string()),
+                            Some("px".to_string()),
+                            Some("mismatch".to_string()),
+                        ]),
+                    "VERIFY TABLE must report px mismatch, got {rows:?}"
+                );
+            }
+            other => panic!("VERIFY TABLE must return rows, got {other:?}"),
+        }
+        let err = engine
+            .execute("SELECT px FROM trades")
+            .expect_err("query on bit-rotted partition must fail");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(_)),
+            "expected CorruptColumnFile (XX001), got {err:?}"
+        );
+    }
+
+    /// F7 ordering (powerloss monotonic cuts): a tombstone/update
+    /// pointer must not become durable before the column bytes it
+    /// indexes. With the deferred-sync fault armed (the primitive
+    /// `sync_live_partition` fails), standalone DELETE/UPDATE must
+    /// fail BEFORE publishing any pointer. Previously they
+    /// published fsynced bitmaps/pointers while column tails could
+    /// still tear short of snapshot_end on power loss — the next
+    /// boot then hard-refused (`snapshot_end exceeds recovered
+    /// physical rows`) on a directory whose acked work was intact
+    /// in the WAL-less journal sense.
+    #[test]
+    fn delete_update_sync_columns_before_publishing_pointer() {
+        use crate::QueryResult;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("disk engine"));
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00','AAA',1.5), \
+                 ('2026-12-11 10:00:01','BBB',2.5), \
+                 ('2026-12-11 10:00:02','CCC',3.5)",
+            )
+            .expect("seed");
+        let part = dir.path().join("2026.12.11").join("t");
+        let syms = |engine: &Engine| -> Vec<String> {
+            match engine
+                .execute("SELECT sym FROM t ORDER BY ts")
+                .expect("select")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r[0].clone().expect("sym"))
+                    .collect(),
+                other => panic!("select must return rows, got {other:?}"),
+            }
+        };
+
+        crate::partition::set_deferred_sync_fault(true);
+        let res = engine.execute("DELETE FROM t WHERE sym = 'BBB'");
+        let ures = engine.execute("UPDATE t SET px = 9.5 WHERE sym = 'AAA'");
+        crate::partition::set_deferred_sync_fault(false);
+        assert!(
+            res.is_err(),
+            "DELETE must fail when pre-publish column sync fails: {res:?}"
+        );
+        assert!(
+            ures.is_err(),
+            "UPDATE must fail when pre-publish column sync fails: {ures:?}"
+        );
+        assert_eq!(syms(&engine), ["AAA", "BBB", "CCC"], "nothing published");
+        assert!(
+            !part.join(".deleted").exists(),
+            "tombstone pointer must not be published"
+        );
+        assert!(
+            !part.join(".updated").exists(),
+            "update pointer must not be published"
+        );
+
+        // Clean retry works once the fault clears.
+        engine
+            .execute("DELETE FROM t WHERE sym = 'BBB'")
+            .expect("delete after disarm");
+        assert_eq!(syms(&engine), ["AAA", "CCC"]);
+        engine
+            .execute("UPDATE t SET px = 9.5 WHERE sym = 'AAA'")
+            .expect("update after disarm");
+        match engine
+            .execute("SELECT px FROM t WHERE sym = 'AAA'")
+            .expect("px")
+        {
+            QueryResult::Rows(rs) => {
+                assert_eq!(rs.to_text_rows()[0][0].as_deref(), Some("9.5"));
+            }
+            other => panic!("select must return rows, got {other:?}"),
+        }
     }
 }

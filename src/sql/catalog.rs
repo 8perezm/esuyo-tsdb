@@ -1695,7 +1695,7 @@ impl DiskTable {
             // file lengths (Phase 7e flake).
             let table = self.lock();
             let mut p = table.partition(date)?;
-            let rc_physical = p.live_row_count()?;
+            let rc_physical = p.scan_row_count(physical_only)?;
             p.pin_snapshot_state();
             drop(table);
             let rc = watermark(rc_physical)?;
@@ -1748,12 +1748,16 @@ impl DiskTable {
                 // `storage_dir` check: a seal flips CURRENT to a new
                 // generation under the same row count — the template
                 // must be refreshed when the live generation moved.
-                if closed_current
+                // F3: visible snapshots never reuse a template whose
+                // sidecar verdict failed — closed shortcut included.
+                if (closed_current
                     || (entry.generation == gen
                         && crate::partition::resolve_storage_dir(entry.template.path())
                             == entry.template.storage_dir()
-                        && entry.template.live_row_count().ok() == Some(entry.row_count)
-                        && entry.template.is_closed() == entry.closed)
+                        && entry.template.scan_row_count(physical_only).ok()
+                            == Some(entry.row_count)
+                        && entry.template.is_closed() == entry.closed))
+                    && (physical_only || entry.template.live_row_count().is_ok())
                 {
                     entry.last_used = used;
                     let rc = watermark(entry.row_count)?;
@@ -1793,7 +1797,10 @@ impl DiskTable {
         let (mut fresh, rc) = {
             let table = self.lock();
             let fresh = table.partition(date)?;
-            let rc = fresh.row_count()?;
+            // F3: scan_row_count so a memoized sidecar bit-rot
+            // verdict refuses visible snapshots here too (physical
+            // snapshots keep pure metadata counts for replay).
+            let rc = fresh.scan_row_count(physical_only)?;
             // Pin under the table lock so a SEAL cannot remove a column
             // file before the scan opens it, and cannot change `.attrs`
             // out from under this generation's row order.
@@ -3887,7 +3894,9 @@ impl TableHandle {
                 // CREATE of the same name must not resurrect a key.
                 let _ = std::fs::remove_file(root.join(format!("{}.primarykey", self.name)));
                 let _ = std::fs::remove_file(root.join(format!("{}.primarykey.tmp", self.name)));
-                crate::partition::sync_dir_best_effort(root);
+                // F5: strict — these removals decide that a later
+                // same-name CREATE cannot resurrect stale config.
+                crate::partition::sync_dir(root)?;
                 Ok(())
             }
         }
@@ -4959,11 +4968,34 @@ impl crate::Engine {
                                 Ok(partition) => {
                                     let physical = partition.physical_min_row_count();
                                     visible.insert(date, physical);
-                                    let state = crate::partition::load_deleted_state(
+                                    // F7 deferral twin: recovery may have
+                                    // deferred this pointer to WAL replay
+                                    // (snapshot_end past physical rows
+                                    // after a crash mid-DROP). Don't
+                                    // re-raise it here — skipping the seed
+                                    // leaves the lazy load to fence loudly
+                                    // on access if replay never resolves it.
+                                    match crate::partition::load_deleted_state(
                                         partition.path(),
                                         physical as u64,
-                                    )?;
-                                    deleted.insert(date, state);
+                                    ) {
+                                        Ok(state) => {
+                                            deleted.insert(date, state);
+                                        }
+                                        Err(e)
+                                            if crate::partition::deleted_pointer_deferred(
+                                                partition.path(),
+                                                physical as u64,
+                                            ) =>
+                                        {
+                                            eprintln!(
+                                                "warning: deferring tombstone validation for \
+                                                 partition {date} of table {name:?} to WAL \
+                                                 replay: {e}"
+                                            );
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
                                 }
                                 Err(e) => {
                                     eprintln!(

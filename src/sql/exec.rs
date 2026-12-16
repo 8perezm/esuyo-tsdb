@@ -4364,6 +4364,22 @@ fn execute_delete(
             }
         }
     }
+    // F7 ordering: sync live column files before the journal
+    // marker below can become durable — a durable tombstone
+    // pointer must imply durable columns up to snapshot_end
+    // (recovery hard-refuses snapshot_end past physical rows).
+    for s in &staged {
+        // Flush writer buffers first (userspace bytes are
+        // invisible to a path fsync), then sync the files.
+        if let Err(e) = handle.flush_disk_date(s.date) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
+        }
+        if let Err(e) = crate::partition::sync_live_partition(&s.part_root, schema) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
+        }
+    }
     delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
 
     let root = engine_disk_root(engine)
@@ -6623,6 +6639,12 @@ fn execute_update(
             let _ = std::fs::remove_file(s.part_root.join(updated_patch_staging_name(txid)));
         }
     };
+    // F7 ordering (see the DELETE twin): sync live column files
+    // before patch/pointer files become durable.
+    for s in &staged {
+        handle.flush_disk_date(s.date)?;
+        crate::partition::sync_live_partition(&s.part_root, schema)?;
+    }
     for s in &staged {
         // Byte-merged successor patches (the normal standalone
         // path); the typed successor is only a defensive fallback.
@@ -7560,11 +7582,17 @@ fn execute_alter(
             &plan.table,
             plan.expected_version,
         ) {
-            crate::schema_alter::delete_alter_journal(&journal);
+            if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+                engine.ban_writes(format!(
+                    "failed ALTER rollback: journal delete failed: {je}"
+                ));
+            }
         }
         return Err(e);
     }
-    crate::schema_alter::delete_alter_journal(&journal);
+    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+        engine.ban_writes(format!("ALTER journal delete failed: {je}"));
+    }
     Ok(alter_command())
 }
 
@@ -7731,7 +7759,11 @@ fn execute_rename(
             ) {
                 // As for ALTER: a reported failure must not replay.
                 if crate::schema_alter::rename_fully_undone(&root, new_name) {
-                    crate::schema_alter::delete_alter_journal(&journal);
+                    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+                        engine.ban_writes(format!(
+                            "failed RENAME rollback: journal delete failed: {je}"
+                        ));
+                    }
                 }
                 return Err(e);
             }
@@ -7739,7 +7771,9 @@ fn execute_rename(
         _ => unreachable!("rename kind by construction"),
     }
     engine.record_direct_schema_epochs(&kind)?;
-    crate::schema_alter::delete_alter_journal(&journal);
+    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+        engine.ban_writes(format!("RENAME journal delete failed: {je}"));
+    }
     Ok(alter_command())
 }
 
@@ -11327,7 +11361,9 @@ impl CopyTxState {
                     .open(&path)?;
                 file.sync_all()?;
             }
-            crate::partition::sync_dir_best_effort(&part_root);
+            // F5: strict — segment entries must be durable before
+            // the journal COMMIT that makes them the redo source.
+            crate::partition::sync_dir(&part_root)?;
         }
         Ok(())
     }
@@ -11633,14 +11669,32 @@ impl CopyTxState {
         // segments + journal stay on disk until this completes, so
         // a crash here redoes the merge from the journal at restart.
         // Failure bans writes (journal retained for recovery redo).
+        //
+        // F2 (durability audit): the rows are already PUBLISHED
+        // (visible above, under the commit lock) and the journal
+        // COMMIT + segments were fsynced before publish, so the
+        // outcome is already decided COMMITTED — a crash redoes
+        // the merge from the journal and the rows are present.
+        // Returning Err here told the client the COPY failed while
+        // the rows survived in-process and after restart
+        // (outcome-unknown without the error kind). Deterministic
+        // fix: ban writes (nothing new is acked until a restart
+        // reconciles from the journal), KEEP the journal, and
+        // report success — committed and acked, or redo-committed
+        // after any crash, never absent-after-ack.
         let t_sync = std::time::Instant::now();
+        let mut deferred_failed = false;
         if let Err(e) = engine.tx_finish_deferred_sync(handle, self.txid, &parts) {
             engine.ban_writes(format!(
                 "deferred live fsync for tx {} failed: {e}",
                 self.txid
             ));
-            self.resolved = true;
-            return Err(e);
+            eprintln!(
+                "[repl] standalone COPY tx {} committed; deferred live fsync failed ({e}); \
+                 journal retained for recovery redo, writes banned until restart",
+                self.txid
+            );
+            deferred_failed = true;
         }
         if timing {
             eprintln!(
@@ -11650,8 +11704,20 @@ impl CopyTxState {
                 t_all.elapsed()
             );
         }
-        if let Some(journal) = self.journal.take() {
-            let _ = journal.discard();
+        if !deferred_failed {
+            if let Some(journal) = self.journal.take() {
+                // Discard failure after a successful commit sync:
+                // a resurrected journal redoes this same committed
+                // merge idempotently at restart, so the outcome
+                // stays COMMITTED (acked Ok); ban writes because
+                // the on-disk journal state is uncertain.
+                if let Err(je) = journal.discard() {
+                    engine.ban_writes(format!(
+                        "COPY tx {} journal discard failed after commit: {je}",
+                        self.txid
+                    ));
+                }
+            }
         }
         // Standalone multi-date COPY: seal the older partition(s)
         // this transaction created (best-effort local seal, exactly
@@ -12097,12 +12163,20 @@ fn commit_txs_group_standalone(
                 // discipline (delete this journal COMMIT, abort
                 // the rest) rather than leave a redoable record.
                 if let Some(journal) = tx.journal.take() {
-                    let _ = journal.discard();
+                    if let Err(je) = journal.discard() {
+                        engine.ban_writes(format!(
+                            "failed tx group rollback: journal discard failed: {je}"
+                        ));
+                    }
                 }
                 let _ = engine.tx_abort_local(tx.txid);
                 for (tx2, _) in txs.iter_mut().skip(idx + 1) {
                     if let Some(journal) = tx2.journal.take() {
-                        let _ = journal.discard();
+                        if let Err(je) = journal.discard() {
+                            engine.ban_writes(format!(
+                                "failed tx group rollback: journal discard failed: {je}"
+                            ));
+                        }
                     }
                     let _ = engine.tx_abort_local(tx2.txid);
                 }
@@ -12150,21 +12224,42 @@ fn commit_txs_group_standalone(
     drop(_guards);
     // Deferred live fsyncs after unlock; journals + group files
     // stay on disk until every sync completes (crash redo).
+    // F2 (durability audit): rows were already published under the
+    // commit guards and every journal COMMIT was fsynced before
+    // publish, so the group outcome is decided COMMITTED; a
+    // deferred-sync failure keeps journals + group files for
+    // recovery redo, bans writes, and still reports success
+    // (committed-and-acked, redo-committed after any crash —
+    // never error-to-client yet present after restart).
+    let mut deferred_failed = false;
     for (idx, (tx, handle)) in txs.iter_mut().enumerate() {
         if let Err(e) = engine.tx_finish_deferred_sync(handle, tx.txid, &all_parts[idx]) {
             engine.ban_writes(format!(
                 "deferred live fsync for tx {} failed: {e}",
                 tx.txid
             ));
-            for (tx2, _) in txs.iter_mut() {
-                engine.tx_frontend_unregister(tx2.txid);
-            }
-            return Err(e);
+            eprintln!(
+                "[repl] standalone tx group committed; deferred live fsync for tx {} failed ({e}); \
+                 journals retained for recovery redo, writes banned until restart",
+                tx.txid
+            );
+            deferred_failed = true;
+            break;
         }
+    }
+    if deferred_failed {
+        for (tx2, _) in txs.iter_mut() {
+            engine.tx_frontend_unregister(tx2.txid);
+        }
+        return Ok(());
     }
     for (tx, _) in txs.iter_mut() {
         if let Some(journal) = tx.journal.take() {
-            let _ = journal.discard();
+            if let Err(je) = journal.discard() {
+                engine.ban_writes(format!(
+                    "tx group journal discard failed after commit: {je}"
+                ));
+            }
         }
     }
     if let Some(root) = root {

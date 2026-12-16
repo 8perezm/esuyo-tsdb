@@ -686,7 +686,10 @@ impl Database {
                 }
                 None => {
                     let _ = fs::remove_file(&path);
-                    crate::partition::sync_dir_best_effort(&self.root);
+                    // F5: strict — clearing CLUSTER BY is a publish
+                    // point; a lost unlink would resurrect the old
+                    // cluster config on reopen.
+                    crate::partition::sync_dir(&self.root)?;
                 }
             }
         }

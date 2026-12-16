@@ -1402,6 +1402,21 @@ impl Wal {
         if let Some(m) = &g.broken {
             return Err(Error::Io(std::io::Error::new(g.kind(), m.clone())));
         }
+        // F1 (durability audit): a sticky flusher `sync_error` means
+        // the tail of this WAL is NOT durable (an fsync wave failed
+        // with EIO/ENOSPC and `synced_seq` never advanced past it).
+        // Refuse further appends instead of growing a page-cache-only
+        // tail that callers could ack as durable: the leader/Raft
+        // paths surface this immediately (and `sync()` /
+        // `truncate_after` / reopen clear the error), the manual
+        // replica path ends its session without acking, so
+        // `--ack-mode replicas=N` can never rest on unsynced bytes.
+        if let Some(m) = &g.sync_error {
+            return Err(Error::Io(std::io::Error::new(
+                g.kind(),
+                format!("wal fsync previously failed; refusing appends until sync/reopen: {m}"),
+            )));
+        }
         let frame = encode_frame(record)?;
         let frame_len = frame.len() as u64;
         let need_rotate = g.active_first != 0
@@ -1596,9 +1611,14 @@ impl Wal {
                 // the WAL lock (Phase 7b).
             }
             WalSync::Batch => {
-                // The flusher group-commits immediately; `append`
-                // callers wait for synced_seq, `append_at` (replica)
-                // callers do not block their ack on the fsync.
+                // The flusher group-commits immediately. Leader
+                // `append` callers wait for synced_seq before
+                // applying; replica (`append_at`) callers MUST wait
+                // via `wait_synced_through` before applying/acking
+                // (F1: the manual-replication follower waits once
+                // per Entries frame, so a whole frame shares one
+                // fsync wave). `append_at` alone never implies
+                // durability under Batch.
             }
             WalSync::None => {
                 g.synced_seq = record.seq;
@@ -2772,6 +2792,52 @@ mod tests {
         wal.set_fault_fsync(false);
         wal.wait_synced_through(2)
             .expect("wait releases once the fault is disarmed");
+        wal.close().expect("close");
+    }
+
+    /// F1 (durability audit): after a flusher fsync wave fails and
+    /// the error sticks (`sync_error`), further appends must be
+    /// REFUSED — growing a page-cache-only tail is what let the
+    /// manual replica keep acking under `--wal-sync batch` after a
+    /// sticky failure. Before the fix `append_at`/`append_locked`
+    /// checked only `broken`, so appends kept succeeding and
+    /// `synced_seq` never advanced: an ack built on them was not
+    /// power-loss durable. (The flusher only records `sync_error`
+    /// on a genuine wave I/O failure — the injected-fault knob
+    /// short-circuits waves — so the test pokes the same field a
+    /// failed wave would set, then proves the refusal and the
+    /// recovery via `sync()`.)
+    #[test]
+    fn append_refused_after_sticky_sync_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        let rec = LogRecord::new(1, 1, RecordKind::Noop);
+        assert!(wal.append_at(&rec).expect("append_at"), "stored");
+        wal.wait_synced_through(1).expect("initial sync");
+        {
+            let mut g = wal.lock();
+            g.sync_error = Some("injected fsync failure (fault_fsync)".to_string());
+        }
+        let rec2 = LogRecord::new(2, 1, RecordKind::Noop);
+        let err = wal
+            .append_at(&rec2)
+            .expect_err("append after sticky sync_error must be refused");
+        assert!(
+            err.to_string().contains("refusing appends"),
+            "expected sticky-sync refusal, got {err}"
+        );
+        assert_eq!(wal.last_seq(), 1, "refused append must not be indexed");
+        // Recovery: an explicit sync succeeds and clears the error.
+        wal.sync().expect("sync clears sticky error");
+        assert!(wal.append_at(&rec2).expect("append after sync"), "stored");
+        wal.wait_synced_through(2).expect("wait after recovery");
         wal.close().expect("close");
     }
 

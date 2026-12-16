@@ -13,7 +13,12 @@ def free_port(base=19100):
     for k in range(n):
         cand = lo + ((_PORT_COUNTER[0] + k) % n)
         try:
-            s2 = socket.socket(); s2.bind(("127.0.0.1", cand)); s2.close()
+            # SO_REUSEADDR: match the server listener's own bind
+            # semantics — without it, TIME_WAIT entries from hundreds
+            # of short-lived recon servers exhaust the 50-port range
+            # mid-run ("no free port") although the server could bind.
+            s2 = socket.socket(); s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s2.bind(("127.0.0.1", cand)); s2.close()
         except OSError:
             continue
         _PORT_COUNTER[0] += k + 1

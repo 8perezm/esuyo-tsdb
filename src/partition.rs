@@ -119,6 +119,21 @@ pub fn set_staging_sync_fault(on: bool) {
     STAGING_SYNC_FAULT.with(|c| c.set(on));
 }
 
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static DEFERRED_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm/disarm a failure of ONLY the deferred live-partition sync
+/// (`sync_live_partition`, the standalone COPY commit completion)
+/// on the calling thread — simulates EIO at exactly that commit
+/// point without tripping earlier strict dir syncs in the same
+/// commit (F2 regression test).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_deferred_sync_fault(on: bool) {
+    DEFERRED_SYNC_FAULT.with(|c| c.set(on));
+}
+
 /// Sync a directory, propagating failure. This is the durability
 /// commit-point variant of [`sync_dir_best_effort`]: callers that
 /// ack data as durable after a rename/creation must use this so a
@@ -201,6 +216,10 @@ pub(crate) fn flip_current(partition_root: &Path, generation: &str) -> Result<()
         f.write_all(b"\n")?;
         f.sync_all()?;
     }
+    // F3: certify the generation's bytes in its checksum sidecar
+    // before the flip publishes it (best-effort; checkpoints
+    // rewrite every sidecar).
+    write_generation_checksums_best_effort(partition_root, generation);
     fs::rename(&tmp, partition_root.join(CURRENT_FILE))?;
     // F-10: the flip is a commit point — a failed dir fsync must
     // surface instead of leaving CURRENT's durability to chance
@@ -3204,8 +3223,11 @@ pub(crate) fn rollback_segment_rename(
             }
         }
     }
-    sync_dir_best_effort(&storage);
-    sync_dir_best_effort(partition_root);
+    // F5: strict — rollback renames decide the pre-transaction
+    // shape a crash must restore; a lost rename would resurrect
+    // published bytes after the client was told the COPY failed.
+    sync_dir(&storage)?;
+    sync_dir(partition_root)?;
     Ok(())
 }
 
@@ -3239,7 +3261,9 @@ pub(crate) fn rollback_new_partition_publish(
         }
         _ => {
             let _ = fs::remove_file(partition_root.join(CURRENT_FILE));
-            sync_dir_best_effort(partition_root);
+            // F5: strict — a lost CURRENT removal would resurrect
+            // the rolled-back generation after restart.
+            sync_dir(partition_root)?;
         }
     }
     Ok(())
@@ -3249,6 +3273,13 @@ pub(crate) fn rollback_new_partition_publish(
 /// directories. Used by the standalone commit's deferred sync
 /// after publish (segments + journal retained until this returns).
 pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    if DEFERRED_SYNC_FAULT.with(|c| c.get()) {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "injected deferred live sync failure",
+        )));
+    }
     let storage = resolve_storage_dir(partition_root);
     if storage.is_dir() {
         for def in schema {
@@ -3259,9 +3290,480 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
             }
         }
     }
-    sync_dir_best_effort(&storage);
-    sync_dir_best_effort(partition_root);
+    // F5 (durability audit): strict — this sync is the deferred
+    // commit completion for standalone COPY; the renames it covers
+    // (segment merge publish) decide whether committed rows are
+    // power-loss durable once the journal is discarded.
+    sync_dir(&storage)?;
+    sync_dir(partition_root)?;
+    // F3 (durability audit): record the just-fsynced bytes in the
+    // checksum sidecar so later corruption of this (now durable)
+    // state is detectable at recovery instead of served silently.
+    write_partition_checksums(&storage, schema)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------
+// F3 (durability audit): per-storage `.checksums` sidecar.
+//
+// Bit-rot in a checkpointed raw column file was served silently
+// forever (mmap'd bytes trusted; WAL overlap-compare only covers
+// uncheckpointed records). The sidecar records, per column file
+// (variable-numeric blobs included), the length + CRC32C at the
+// last checkpoint / generation publish / deferred sync. Recovery
+// verifies BEFORE any truncation:
+//
+// * actual == recorded → full-content CRC must match;
+// * actual >  recorded → the recorded prefix must CRC-match (the
+//   uncheckpointed tail belongs to length reconciliation + WAL
+//   replay, exactly as before);
+// * actual <  recorded → stale sidecar from a truncate (rollback /
+//   F4 heal / torn-append reconciliation shortened the files after
+//   the sidecar was written): skipped until the next checkpoint
+//   rewrites it.
+//
+// A missing sidecar = pre-F3 directory: unverified, opens exactly
+// as before (additive file, no format bump). A malformed sidecar
+// (bad trailer CRC / unparseable line) is itself corruption:
+// recovery refuses loudly — delete the sidecar to fall back to
+// unverified recovery. The tombstone `.del-*.bm` files are out of
+// scope v1: they already carry length+CRC in the `.deleted`
+// pointer and are validated on load.
+// ---------------------------------------------------------------------
+
+/// Column-checksum sidecar file inside a partition storage directory.
+pub const CHECKSUMS_FILE: &str = ".checksums";
+
+/// Sidecar header line (format version 1).
+const CHECKSUMS_HEADER: &str = "# esuyo-checksums v1";
+
+/// Per-file verdict of [`verify_partition_checksums_report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnChecksumStatus {
+    /// Length and CRC match the sidecar exactly.
+    Ok,
+    /// File is longer than recorded (appends since the checkpoint)
+    /// and the recorded prefix CRC matches.
+    OkPrefix { recorded_len: u64, extra_bytes: u64 },
+    /// Bytes in the recorded range do not match the recorded CRC:
+    /// bit rot, or a torn write inside checkpointed territory.
+    Mismatch {
+        recorded_len: u64,
+        recorded_crc: u32,
+        computed_crc: u32,
+    },
+    /// File is shorter than the sidecar recorded (a truncate landed
+    /// after the sidecar was written); verification skipped until
+    /// the next checkpoint rewrites it.
+    ShorterThanRecorded { recorded_len: u64, actual_len: u64 },
+    /// No sidecar entry covers this file (no sidecar yet, or the
+    /// column was added by ALTER after the sidecar was written).
+    Unverified,
+    /// The sidecar records bytes for a file that does not exist
+    /// (recovery's missing-file logic owns the verdict).
+    MissingFile { recorded_len: u64 },
+}
+
+impl ColumnChecksumStatus {
+    /// Short stable label for SQL/admin reporting.
+    pub fn label(&self) -> &'static str {
+        match self {
+            ColumnChecksumStatus::Ok => "ok",
+            ColumnChecksumStatus::OkPrefix { .. } => "ok-prefix",
+            ColumnChecksumStatus::Mismatch { .. } => "mismatch",
+            ColumnChecksumStatus::ShorterThanRecorded { .. } => "shorter-than-recorded",
+            ColumnChecksumStatus::Unverified => "unverified",
+            ColumnChecksumStatus::MissingFile { .. } => "missing-file",
+        }
+    }
+}
+
+/// Sidecar-level verdict: the `.checksums` file itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChecksumsSidecarState {
+    /// Present and structurally valid (trailer CRC matches).
+    Present,
+    /// Absent (pre-F3 directory, or never checkpointed): files are
+    /// unverified but recovery proceeds exactly as before F3.
+    Absent,
+    /// Present but malformed (unparseable / trailer CRC mismatch).
+    Corrupt(String),
+}
+
+/// Full verification report for one partition storage directory:
+/// sidecar state + one status per schema column file (blobs too).
+#[derive(Debug, Clone)]
+pub struct PartitionChecksumReport {
+    pub storage: PathBuf,
+    pub sidecar: ChecksumsSidecarState,
+    pub columns: Vec<(String, ColumnChecksumStatus)>,
+}
+
+impl PartitionChecksumReport {
+    /// First hard-corruption verdict, if any (malformed sidecar or a
+    /// CRC mismatch): the message recovery refuses boot with.
+    pub fn corruption(&self) -> Option<String> {
+        if let ChecksumsSidecarState::Corrupt(detail) = &self.sidecar {
+            return Some(format!(
+                "{}: checksum sidecar corrupt: {detail}",
+                self.storage.display()
+            ));
+        }
+        for (name, status) in &self.columns {
+            if let ColumnChecksumStatus::Mismatch {
+                recorded_len,
+                recorded_crc,
+                computed_crc,
+            } = status
+            {
+                return Some(format!(
+                    "{}: column file checksum mismatch over {recorded_len} bytes \
+                     (recorded crc {recorded_crc:#010x}, computed {computed_crc:#010x}) \
+                     — bit rot or torn write in checkpointed data",
+                    self.storage.join(name).display()
+                ));
+            }
+        }
+        None
+    }
+
+    /// Whether the report carries any hard corruption.
+    pub fn is_clean(&self) -> bool {
+        self.corruption().is_none()
+    }
+}
+
+/// Column data files covered by the sidecar, in schema order:
+/// each column's main file plus its `~var` blob when variable-numeric.
+fn column_sidecar_files(schema: &[ColumnDef]) -> Vec<String> {
+    let mut out = Vec::with_capacity(schema.len());
+    for def in schema {
+        out.push(def.name.clone());
+        if def.is_variable_numeric() {
+            out.push(crate::types::var_blob_file_name(&def.name));
+        }
+    }
+    out
+}
+
+/// CRC32C of the first `len` bytes of `path` (streaming; stops
+/// early if the file shrank underfoot).
+fn crc32c_of_prefix(path: &Path, len: u64) -> Result<u32> {
+    use std::io::Read as _;
+    let mut f = File::open(path)?;
+    let mut hasher = Crc32cStream::new();
+    let mut remaining = len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hasher.finish())
+}
+
+/// Parse `.checksums` content: header + `<name> <len> <crc32c-hex>`
+/// lines + `#end <crc32c-hex>` trailer over all preceding bytes.
+/// Err(String) describes the malformation.
+fn parse_checksums(bytes: &[u8]) -> std::result::Result<Vec<(String, u64, u32)>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not utf-8: {e}"))?;
+    let (body, trailer) = text
+        .rsplit_once("#end ")
+        .ok_or_else(|| "missing #end trailer".to_string())?;
+    let trailer_crc = u32::from_str_radix(trailer.trim(), 16)
+        .map_err(|_| format!("unparseable #end trailer {trailer:?}"))?;
+    let computed = crc32c_fast(body.as_bytes());
+    if computed != trailer_crc {
+        return Err(format!(
+            "trailer CRC {trailer_crc:#010x} != computed {computed:#010x} over preceding bytes"
+        ));
+    }
+    let mut lines = body.lines();
+    match lines.next() {
+        Some(header) if header == CHECKSUMS_HEADER => {}
+        other => {
+            return Err(format!(
+                "bad header {other:?} (expected {CHECKSUMS_HEADER:?})"
+            ));
+        }
+    }
+    let mut entries = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(len), Some(crc)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("malformed entry line {line:?}"));
+        };
+        if fields.next().is_some() {
+            return Err(format!("malformed entry line {line:?} (extra fields)"));
+        }
+        let len: u64 = len
+            .parse()
+            .map_err(|_| format!("unparseable length in entry {line:?}"))?;
+        let crc = u32::from_str_radix(crc, 16)
+            .map_err(|_| format!("unparseable crc in entry {line:?}"))?;
+        entries.push((name.to_string(), len, crc));
+    }
+    Ok(entries)
+}
+
+/// Verify one storage directory's column files against its sidecar,
+/// reporting a per-file verdict (never fails on data mismatch —
+/// see [`PartitionChecksumReport::corruption`]; Io errors propagate).
+pub fn verify_partition_checksums_report(
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> Result<PartitionChecksumReport> {
+    let mut report = PartitionChecksumReport {
+        storage: storage.to_path_buf(),
+        sidecar: ChecksumsSidecarState::Absent,
+        columns: Vec::with_capacity(schema.len()),
+    };
+    let entries: HashMap<String, (u64, u32)> = match fs::read(storage.join(CHECKSUMS_FILE)) {
+        Ok(bytes) => match parse_checksums(&bytes) {
+            Ok(entries) => {
+                report.sidecar = ChecksumsSidecarState::Present;
+                entries
+                    .into_iter()
+                    .map(|(name, len, crc)| (name, (len, crc)))
+                    .collect()
+            }
+            Err(detail) => {
+                report.sidecar = ChecksumsSidecarState::Corrupt(detail);
+                HashMap::new()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    for name in column_sidecar_files(schema) {
+        let status = verify_sidecar_file(storage, &name, entries.get(&name))?;
+        report.columns.push((name, status));
+    }
+    Ok(report)
+}
+
+/// Per-file sidecar verdict (see [`ColumnChecksumStatus`]).
+fn verify_sidecar_file(
+    storage: &Path,
+    name: &str,
+    entry: Option<&(u64, u32)>,
+) -> Result<ColumnChecksumStatus> {
+    let Some(&(recorded_len, recorded_crc)) = entry else {
+        return Ok(ColumnChecksumStatus::Unverified);
+    };
+    let path = storage.join(name);
+    let actual_len = match fs::metadata(&path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ColumnChecksumStatus::MissingFile { recorded_len });
+        }
+        Err(e) => return Err(Error::Io(e)),
+    };
+    if actual_len < recorded_len {
+        return Ok(ColumnChecksumStatus::ShorterThanRecorded {
+            recorded_len,
+            actual_len,
+        });
+    }
+    let computed_crc = crc32c_of_prefix(&path, recorded_len)?;
+    if computed_crc != recorded_crc {
+        return Ok(ColumnChecksumStatus::Mismatch {
+            recorded_len,
+            recorded_crc,
+            computed_crc,
+        });
+    }
+    if actual_len == recorded_len {
+        Ok(ColumnChecksumStatus::Ok)
+    } else {
+        Ok(ColumnChecksumStatus::OkPrefix {
+            recorded_len,
+            extra_bytes: actual_len - recorded_len,
+        })
+    }
+}
+
+/// Recovery gate: hard-refuse (`CorruptColumnFile`) when the
+/// sidecar is malformed or a checkpointed column file's bytes no
+/// longer match it. Unverified / prefix-only / shorter-than-recorded
+/// states are not corruption (see the F3 block comment above).
+pub(crate) fn verify_partition_checksums(storage: &Path, schema: &[ColumnDef]) -> Result<()> {
+    let report = verify_partition_checksums_report(storage, schema)?;
+    match report.corruption() {
+        Some(msg) => Err(Error::CorruptColumnFile(msg)),
+        None => Ok(()),
+    }
+}
+
+/// Process-lifetime memo for partition checksum verdicts, keyed by
+/// (storage dir, sidecar content CRC): a sidecar rewrite
+/// (checkpoint / generation publish / deferred sync) changes the
+/// key and forces a fresh verification, while appends — which
+/// never rewrite checkpointed prefix bytes — reuse the verdict.
+/// Recovery, `VERIFY TABLE`, and `admin verify-data` always verify
+/// fresh and never consult this cache.
+type ChecksumVerdictKey = (PathBuf, u32);
+static CHECKSUM_VERDICTS: OnceLock<Mutex<HashMap<ChecksumVerdictKey, Option<String>>>> =
+    OnceLock::new();
+
+/// Memoized hard-corruption verdict for one storage dir: `Some`
+/// when the sidecar is malformed or a checkpointed column file
+/// fails its recorded CRC (see [`PartitionChecksumReport::corruption`]).
+/// Absent sidecar (pre-F3 dir) or an Io error reading the files
+/// yields `None` (unverified here; recovery owns those verdicts).
+fn partition_checksum_error(storage: &Path, schema: &[ColumnDef]) -> Option<String> {
+    let sidecar_bytes = fs::read(storage.join(CHECKSUMS_FILE)).ok()?;
+    let key = (storage.to_path_buf(), crc32c_fast(&sidecar_bytes));
+    let cache = CHECKSUM_VERDICTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(verdict) = crate::lock(cache).get(&key) {
+        return verdict.clone();
+    }
+    let report = verify_partition_checksums_report(storage, schema).ok()?;
+    let verdict = report.corruption();
+    let mut cache = crate::lock(cache);
+    if cache.len() >= 4096 && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, verdict.clone());
+    verdict
+}
+
+/// (Re)write a storage directory's `.checksums` sidecar from the
+/// current column-file bytes: temp + fsync + rename + dir fsync,
+/// so a crash leaves the old or the new sidecar, never a torn one.
+/// Files that do not exist are omitted (their absence is
+/// recovery's missing-file logic, not the sidecar's business).
+pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) -> Result<()> {
+    use std::io::Write as _;
+    if !storage.is_dir() {
+        return Ok(());
+    }
+    let mut content = String::from(CHECKSUMS_HEADER);
+    content.push('\n');
+    for name in column_sidecar_files(schema) {
+        let path = storage.join(&name);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let crc = crc32c_of_prefix(&path, meta.len())?;
+        content.push_str(&format!("{name} {} {crc:08x}\n", meta.len()));
+    }
+    let trailer = crc32c_fast(content.as_bytes());
+    content.push_str(&format!("#end {trailer:08x}\n"));
+    let tmp = storage.join(".checksums.tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, storage.join(CHECKSUMS_FILE))?;
+    sync_dir(storage)?;
+    Ok(())
+}
+
+/// Refresh the sidecar of every partition under `root`
+/// (`<root>/<date>/<table>` with a readable `.schema`). Partitions
+/// that vanish mid-walk are skipped; genuine IO errors propagate
+/// (a checkpoint must not certify bytes it could not checksum).
+pub(crate) fn write_all_partition_checksums(root: &Path) -> Result<usize> {
+    let mut written = 0usize;
+    let Ok(date_dirs) = fs::read_dir(root) else {
+        return Ok(0);
+    };
+    for date_entry in date_dirs.flatten() {
+        let date_path = date_entry.path();
+        if !date_path.is_dir() {
+            continue;
+        }
+        let Ok(table_dirs) = fs::read_dir(&date_path) else {
+            continue;
+        };
+        for table_entry in table_dirs.flatten() {
+            let part_root = table_entry.path();
+            if !part_root.is_dir() {
+                continue;
+            }
+            let schema_path = part_root.join(".schema");
+            if !schema_path.is_file() {
+                continue;
+            }
+            let Ok(schema) = crate::types::read_schema_file(&schema_path) else {
+                continue;
+            };
+            let storage = resolve_storage_dir(&part_root);
+            if !storage.is_dir() {
+                continue;
+            }
+            write_partition_checksums(&storage, &schema)?;
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
+/// Offline verification walk (`admin verify-data`): verify every
+/// partition under `root` (`<root>/<date>/<table>` with a `.schema`)
+/// against its checksum sidecar, read-only. Returns one report per
+/// partition sorted by partition path. A partition whose `.schema`
+/// cannot be parsed fails the walk loudly (its startup would too).
+pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumReport)>> {
+    let mut out = Vec::new();
+    let Ok(date_dirs) = fs::read_dir(root) else {
+        return Ok(out);
+    };
+    for date_entry in date_dirs.flatten() {
+        let date_path = date_entry.path();
+        if !date_path.is_dir() {
+            continue;
+        }
+        let Ok(table_dirs) = fs::read_dir(&date_path) else {
+            continue;
+        };
+        for table_entry in table_dirs.flatten() {
+            let part_root = table_entry.path();
+            if !part_root.is_dir() {
+                continue;
+            }
+            let schema_path = part_root.join(".schema");
+            if !schema_path.is_file() {
+                continue;
+            }
+            let schema = crate::types::read_schema_file(&schema_path)?;
+            let storage = resolve_storage_dir(&part_root);
+            let report = verify_partition_checksums_report(&storage, &schema)?;
+            out.push((part_root, report));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Best-effort sidecar write into a generation directory about to
+/// be published by a CURRENT flip: the generation's files are
+/// complete + fsynced by the publisher at this point, so recording
+/// their checksums now certifies the sealed bytes from birth.
+/// Failures are swallowed: the flip is the commit point, and the
+/// next checkpoint rewrites every sidecar anyway.
+pub(crate) fn write_generation_checksums_best_effort(partition_root: &Path, generation: &str) {
+    if !is_generation_name(generation) {
+        return;
+    }
+    let storage = partition_root.join(generation);
+    if !storage.is_dir() {
+        return;
+    }
+    let Ok(schema) = crate::types::read_schema_file(&partition_root.join(".schema")) else {
+        return;
+    };
+    let _ = write_partition_checksums(&storage, &schema);
 }
 
 /// Merge a `Segment` transaction's segment files into the live
@@ -4276,6 +4778,38 @@ fn alter_keeps_deleted(partition_root: &Path) -> bool {
         .is_ok_and(|marker| marker.lines().any(|line| line.trim() == "carry_deleted=1"))
 }
 
+/// Whether a WAL sits beside this data root (`partition_root` is
+/// `<root>/<date>/<table>`/`). When it does, WAL replay runs after
+/// recovery and can complete the operation (DROP/DELETE) whose
+/// torn files make a pointer's `snapshot_end` exceed the recovered
+/// physical rows — e.g. a crash mid-`remove_dir_all` in DROP TABLE
+/// leaves `.deleted` behind after the column files are gone.
+/// Validation of such a pointer defers to replay (which re-applies
+/// the resolving record or fences loudly) instead of hard-refusing
+/// the boot before replay gets its chance (F7).
+fn wal_present(partition_root: &Path) -> bool {
+    partition_root
+        .parent()
+        .and_then(|d| d.parent())
+        .is_some_and(|root| root.join("wal").is_dir())
+}
+
+/// Whether a live tombstone pointer's validation should defer to
+/// WAL replay (see [`recover_deleted_pointers`]): a WAL sits beside
+/// the root and the pointer's `snapshot_end` exceeds the recovered
+/// physical rows. Used by handle seeding at engine discovery, which
+/// runs after recovery and would otherwise re-raise the deferred
+/// error and brick the boot the deferral just saved; skipping the
+/// seed leaves the lazy access-time load to fence loudly if replay
+/// never resolves the pointer.
+pub(crate) fn deleted_pointer_deferred(partition_root: &Path, physical_rows: u64) -> bool {
+    wal_present(partition_root)
+        && matches!(
+            DeletedPointer::read_from(partition_root),
+            Ok(Some(ptr)) if ptr.snapshot_end > physical_rows
+        )
+}
+
 /// Pointer validation + inert/orphan GC for one partition (design
 /// §18 steps 4–5), run by `Database::recover_all` after DELETE-journal
 /// roll-forward and generation cleanup. A pointer whose generation
@@ -4312,6 +4846,12 @@ pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDe
             if ptr.bitmap_len != 0 {
                 let _ = fs::remove_file(ptr.bitmap_path(partition_root));
             }
+        } else if ptr.snapshot_end > physical_rows && wal_present(partition_root) {
+            // Deferred to WAL replay (see `wal_present`): replay
+            // re-applies the DROP/DELETE records that resolve this
+            // pointer, or fences loudly if it cannot. Keep pointer
+            // + bitmap byte-intact (and exempt from orphan GC).
+            keep_txid = Some(ptr.txid);
         } else {
             let bitmap = if ptr.bitmap_len == 0 {
                 Vec::new()
@@ -4633,6 +5173,9 @@ pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDe
         if ptr.gen_name != live_gen || ptr.layout != layout {
             let _ = fs::remove_file(partition_root.join(UPDATED_POINTER_FILE));
             let _ = fs::remove_file(ptr.patch_path(partition_root));
+        } else if ptr.snapshot_end > physical_rows && wal_present(partition_root) {
+            // Deferred to WAL replay (see `wal_present`).
+            keep_txid = Some(ptr.txid);
         } else {
             let bytes = fs::read(ptr.patch_path(partition_root)).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
@@ -5383,6 +5926,13 @@ fn recover_partition_dir_inner(
             }
         }
     }
+    // F3 (durability audit): verify checkpointed column bytes
+    // against the `.checksums` sidecar BEFORE any truncation
+    // modifies them — a mismatch is genuine corruption of
+    // checkpointed state (bit rot), refused loudly with the live
+    // files still untouched. No sidecar (pre-F3 directory) reads
+    // as unverified and recovery proceeds exactly as before.
+    verify_partition_checksums(&storage, schema)?;
     let min_rows = row_counts.iter().copied().min().unwrap_or(0);
     report.row_count = min_rows;
     let mut rows_dropped_total: usize = 0;
@@ -5677,6 +6227,15 @@ pub struct Partition {
     /// the expensive decode still happens only when a statement
     /// actually touches the column (`decoded_for_index`).
     cz_mmaps: Arc<Vec<OnceLock<Option<Arc<Mmap>>>>>,
+    /// F3 memoized sidecar verdict for this handle's storage dir:
+    /// `Some(msg)` = checkpointed bytes failed verification (bit
+    /// rot) — surfaced as `CorruptColumnFile` by `live_row_count`
+    /// so scans refuse instead of serving wrong bytes (recovery
+    /// already refused the partition at open; this keeps that
+    /// verdict past the startup warning). Computed once per
+    /// (dir, sidecar version) at construction; compressed
+    /// generations are CRC-validated by their containers instead.
+    checksum_error: Option<String>,
 }
 
 impl Partition {
@@ -5684,6 +6243,13 @@ impl Partition {
         let column_count = schema.len();
         let storage_dir = resolve_storage_dir(&path);
         let compression = Arc::new(CompressionState::load(&storage_dir, &schema));
+        // F3: memoized sidecar verdict (raw generations only —
+        // compressed generations carry container CRCs instead).
+        let checksum_error = if compression.plan.is_none() {
+            partition_checksum_error(&storage_dir, &schema)
+        } else {
+            None
+        };
         Partition {
             path,
             storage_dir,
@@ -5695,6 +6261,7 @@ impl Partition {
             compression,
             decoded: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
             cz_mmaps: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
+            checksum_error,
             opened: Mutex::new(Vec::new()),
             attrs_cache: Arc::new(Mutex::new(None)),
             gidx_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -5843,6 +6410,7 @@ impl Partition {
             compression: Arc::clone(&self.compression),
             decoded: Arc::clone(&self.decoded),
             cz_mmaps: Arc::clone(&self.cz_mmaps),
+            checksum_error: self.checksum_error.clone(),
         }
     }
 
@@ -6171,8 +6739,33 @@ impl Partition {
 
     /// Row count from current column-file lengths, ignoring any pinned
     /// snapshot hint (cache validation).
+    ///
+    /// F3: a memoized sidecar verdict (`checksum_error`) surfaces
+    /// here as `CorruptColumnFile` — the scan snapshot path always
+    /// funnels through this fn, so a bit-rotted checkpointed
+    /// partition refuses scans instead of serving wrong bytes.
+    /// `row_count` deliberately keeps pure metadata semantics
+    /// (replay/`physical_row_count_for_date` must still observe
+    /// torn tails so WAL overlap-compare + F4 heal can act).
     pub(crate) fn live_row_count(&self) -> Result<usize> {
+        if let Some(msg) = &self.checksum_error {
+            return Err(Error::CorruptColumnFile(msg.clone()));
+        }
         self.metadata_row_count()
+    }
+
+    /// Row count for snapshot construction: visible (scan)
+    /// snapshots enforce the F3 checksum verdict via
+    /// [`Self::live_row_count`]; physical snapshots (replication
+    /// replay internals — overlap verification, F4 heal) use pure
+    /// metadata counts so torn tails stay observable to the
+    /// caller that can repair them.
+    pub(crate) fn scan_row_count(&self, physical_only: bool) -> Result<usize> {
+        if physical_only {
+            self.row_count()
+        } else {
+            self.live_row_count()
+        }
     }
 
     /// Physical rows present in the column files, torn-append-safe:
@@ -8679,6 +9272,42 @@ mod tests {
         assert!(dir.path().join(DELETED_POINTER_FILE).exists());
     }
 
+    /// F7 recovery deferral: a live tombstone pointer whose
+    /// `snapshot_end` exceeds the recovered physical rows (crash
+    /// mid-DROP `remove_dir_all` can leave `.deleted` after the
+    /// column files are gone) hard-refuses boot in a WAL-less
+    /// standalone dir, but defers to WAL replay when `<root>/wal`
+    /// exists — replay re-applies the resolving DROP/DELETE record
+    /// before the pointer is validated again.
+    #[test]
+    fn recover_deleted_pointers_defers_snapshot_overrun_to_wal_replay() {
+        // No WAL: hard error (standalone behaviour unchanged).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("2026.12.11").join("t");
+        fs::create_dir_all(&part).expect("part dir");
+        write_partition_rows(&part, 3);
+        write_tombstone(&part, 77, 10, &[1]);
+        assert!(!deleted_pointer_deferred(&part, 3));
+        assert!(matches!(
+            recover_deleted_pointers(&part, &schema()),
+            Err(Error::CorruptColumnFile(_))
+        ));
+
+        // WAL present: deferred, pointer + bitmap kept byte-intact.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("2026.12.11").join("t");
+        fs::create_dir_all(&part).expect("part dir");
+        fs::create_dir_all(dir.path().join("wal")).expect("wal dir");
+        write_partition_rows(&part, 3);
+        write_tombstone(&part, 77, 10, &[1]);
+        assert!(deleted_pointer_deferred(&part, 3));
+        // Healthy bounds never defer.
+        assert!(!deleted_pointer_deferred(&part, 10));
+        recover_deleted_pointers(&part, &schema()).expect("deferred to replay");
+        assert!(part.join(DELETED_POINTER_FILE).exists());
+        assert!(part.join(deleted_bitmap_file_name(77)).exists());
+    }
+
     fn write_delete_journal(
         root: &std::path::Path,
         txid: u64,
@@ -9330,5 +9959,206 @@ mod tests {
             schema,
         );
         assert_eq!(part.row_count().expect("rows after refused merge"), rows);
+    }
+
+    // -----------------------------------------------------------------
+    // F3 (durability audit): `.checksums` sidecar.
+    // -----------------------------------------------------------------
+
+    /// Minimal raw partition dir (ts/sym/px × 2 rows) written by hand.
+    fn write_raw_partition(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(
+            dir.join("ts"),
+            [1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
+        )
+        .expect("ts file");
+        std::fs::write(
+            dir.join("sym"),
+            [0u32.to_le_bytes(), 1u32.to_le_bytes()].concat(),
+        )
+        .expect("sym file");
+        std::fs::write(
+            dir.join("px"),
+            [1.5f64.to_le_bytes(), 2.5f64.to_le_bytes()].concat(),
+        )
+        .expect("px file");
+        dir.to_path_buf()
+    }
+
+    fn flip_file_byte(path: &Path, offset: u64) {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("open");
+        f.seek(SeekFrom::Start(offset)).expect("seek");
+        let mut byte = [0u8; 1];
+        f.read_exact(&mut byte).expect("read byte");
+        f.seek(SeekFrom::Start(offset)).expect("seek back");
+        f.write_all(&[byte[0] ^ 0xFF]).expect("flip byte");
+    }
+
+    fn column_status<'a>(
+        report: &'a PartitionChecksumReport,
+        name: &str,
+    ) -> &'a ColumnChecksumStatus {
+        &report
+            .columns
+            .iter()
+            .find(|(n, _)| n == name)
+            .expect("column in report")
+            .1
+    }
+
+    /// F3: a flipped byte in a checkpointed raw column file is
+    /// detected by the sidecar — in the report, at the recovery
+    /// gate, and through `recover_partition_dir`, which must
+    /// refuse BEFORE truncating anything. Pre-F3 dirs (no sidecar)
+    /// stay unverified and open exactly as before.
+    #[test]
+    fn checksums_sidecar_detects_checkpointed_bit_rot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+        let schema = schema();
+
+        // No sidecar yet: unverified, gate passes (pre-F3 directory).
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert_eq!(report.sidecar, ChecksumsSidecarState::Absent);
+        assert!(
+            report
+                .columns
+                .iter()
+                .all(|(_, s)| *s == ColumnChecksumStatus::Unverified),
+            "{report:?}"
+        );
+        verify_partition_checksums(&part, &schema).expect("absent sidecar verifies clean");
+
+        // Checkpoint: sidecar written, everything Ok.
+        write_partition_checksums(&part, &schema).expect("write sidecar");
+        assert!(part.join(CHECKSUMS_FILE).exists());
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert_eq!(report.sidecar, ChecksumsSidecarState::Present);
+        assert!(
+            report
+                .columns
+                .iter()
+                .all(|(_, s)| *s == ColumnChecksumStatus::Ok),
+            "{report:?}"
+        );
+
+        // Bit rot in checkpointed px.
+        flip_file_byte(&part.join("px"), 0);
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert!(!report.is_clean(), "{report:?}");
+        assert!(matches!(
+            column_status(&report, "px"),
+            ColumnChecksumStatus::Mismatch { .. }
+        ));
+        let err = verify_partition_checksums(&part, &schema).expect_err("bit rot must refuse");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+            "{err:?}"
+        );
+
+        // Recovery refuses too, with px left byte-for-byte intact
+        // (verify runs before any truncation).
+        let err = recover_partition_dir(&part, &schema).expect_err("recovery must refuse");
+        assert!(matches!(&err, Error::CorruptColumnFile(_)), "{err:?}");
+        assert_eq!(
+            std::fs::metadata(part.join("px")).expect("px meta").len(),
+            16,
+            "verify must precede truncation"
+        );
+    }
+
+    /// F3 edges: appends past the recorded length verify by prefix
+    /// CRC; a file shortened after the sidecar (truncate) is
+    /// skipped; a malformed sidecar is hard corruption.
+    #[test]
+    fn checksums_sidecar_prefix_shorter_and_corrupt_cases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+        let schema = schema();
+        write_partition_checksums(&part, &schema).expect("write sidecar");
+
+        // Uncheckpointed tail: third px row appended after the
+        // checkpoint. Recorded prefix still matches.
+        OpenOptions::new()
+            .append(true)
+            .open(part.join("px"))
+            .expect("px open")
+            .write_all(&3.5f64.to_le_bytes())
+            .expect("append px row");
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert!(
+            matches!(
+                column_status(&report, "px"),
+                ColumnChecksumStatus::OkPrefix {
+                    recorded_len: 16,
+                    extra_bytes: 8
+                }
+            ),
+            "{report:?}"
+        );
+        verify_partition_checksums(&part, &schema).expect("prefix-verified passes");
+
+        // Truncate below the recorded length (rollback / F4 heal /
+        // reconciliation): stale sidecar, skipped until the next
+        // checkpoint rewrites it.
+        let f = OpenOptions::new()
+            .write(true)
+            .open(part.join("px"))
+            .expect("px open");
+        f.set_len(8).expect("truncate px");
+        drop(f);
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert!(
+            matches!(
+                column_status(&report, "px"),
+                ColumnChecksumStatus::ShorterThanRecorded {
+                    recorded_len: 16,
+                    actual_len: 8
+                }
+            ),
+            "{report:?}"
+        );
+        verify_partition_checksums(&part, &schema).expect("shorter-than-recorded skipped");
+
+        // Malformed sidecar: hard corruption, loud refusal.
+        std::fs::write(part.join(CHECKSUMS_FILE), b"garbage\n").expect("corrupt sidecar");
+        let err =
+            verify_partition_checksums(&part, &schema).expect_err("corrupt sidecar must refuse");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("sidecar corrupt")),
+            "{err:?}"
+        );
+    }
+
+    /// F3: `verify_data_dir` (admin verify-data) walks a data root,
+    /// reports the rotten partition, and modifies nothing.
+    #[test]
+    fn verify_data_dir_reports_bit_rot_without_modifying() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let part = write_raw_partition(&root.join("2026.12.11").join("t"));
+        crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema file");
+        write_partition_checksums(&part, &schema()).expect("write sidecar");
+        flip_file_byte(&part.join("ts"), 0);
+
+        let reports = verify_data_dir(&root).expect("walk");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].0, part);
+        assert!(!reports[0].1.is_clean(), "{:?}", reports[0].1);
+        assert!(matches!(
+            column_status(&reports[0].1, "ts"),
+            ColumnChecksumStatus::Mismatch { .. }
+        ));
+        assert_eq!(
+            std::fs::metadata(part.join("ts")).expect("ts meta").len(),
+            16,
+            "verify-data is read-only"
+        );
     }
 }

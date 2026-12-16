@@ -42,6 +42,17 @@ a new directory is refused; an old follower joining a new leader, a new
 follower joining an old leader, and an old node joining a new Raft cluster
 are all refused with no data copied and no divergence.
 
+One purely additive on-disk change rides along and needs no migration:
+raw partition generations gain a `.checksums` sidecar (per-column-file
+length + CRC32C, trailer-CRC'd) used to detect silent bit rot in
+checkpointed data (`docs/OPERATIONS.md` §6.3). An older directory has
+no sidecars and opens unverified; sidecars appear at the next
+checkpoint, generation publish, or deferred sync. There is **no**
+disk-format-version bump for this: the sidecar is a new sibling file,
+never referenced by `.schema`, and the format marker above still
+governs downgrade refusal. (Compressed partitions are covered by
+their container CRCs and carry no sidecar verdict.)
+
 ## Standalone (single node, no replication)
 
 1. Stop the old server cleanly and wait for the PID to exit. Do not leave a
