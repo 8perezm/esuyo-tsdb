@@ -140,20 +140,33 @@ tests assert zero after completion).
   one shared cluster-wide bucket (a shared bucket would let anyone
   block every legitimate replica). This is what review-wirefuzz6 asked
   for ("replication source-IP key").
-- **Early-disconnect oracle (inherent trade-off, NOT fixed)**:
-  because correct logins must succeed immediately (<10 ms) while wrong
-  logins are parked, an attacker who sends a guess and disconnects
-  before the delayed failure answer learns "correct" from the immediate
-  `AuthenticationOk` and "wrong" from its absence. That lets a
-  high-concurrency, throw-away-connection attacker mark guesses faster
-  than the answer rate (the reviewer's `wf6.py` counts these
-  `timeout_delayed` attempts as verified guesses: ~160/s with 64
-  workers at a 0.35 s client timeout). The server still bounds accepted
-  sockets (`max_connections + 3*parked_total + 1024`), parked permits,
-  memory and fds; what is *not* bounded is an attacker's ability to
-  infer wrongness from missing immediate success. Eliminating this
-  oracle would require delaying successful logins too, which conflicts
-  with the correct-login latency requirement.
+- **Early-disconnect oracle (inherent trade-off, accepted by the owner
+  2026-12-16)**: correct logins must succeed immediately while wrong
+  logins are parked, so an attacker who sends a guess and disconnects
+  at once learns "correct" from an immediate `AuthenticationOk` and
+  "wrong" from its absence. **The 20 answers/s limit is therefore a
+  bound on failure *answers*, not on password *guesses*.** Measured by
+  the independent review (docs/review-wirefuzz7.md, default settings,
+  loopback, one username): PG cleartext 385 guesses/s with 8
+  connections, 2,900 to 3,000/s with 64 and up to 3,700/s with 512; SCRAM
+  300 to 965/s; gateway SCRAM 548 to 1,400/s; replication 2,500 to
+  7,900/s; the number of source addresses (1 to 1,000) made no material
+  difference; about 447/s sustained once the accepted-socket ceiling
+  (`max_connections + 3*parked_total + 1024` = 13,412) fills; adding
+  1, 10 or 50 ms of round trip time gives 2,243, 1,836 and 890/s. An
+  earlier figure of about 160/s was a client time-out artefact. What
+  that means for a password at about 3,000 guesses/s: a random
+  12-character alphanumeric password cannot be found (order of 10^10
+  years); 8 lowercase letters take about 806 days to exhaust; a
+  dictionary of 10 million common passwords takes about an hour. The
+  defence is therefore the password itself: roles must have at least 12
+  characters with letters, at least one digit and at least one symbol
+  (enforced when a role is created or its password changed, see
+  docs/SECURITY.md). Removing the oracle would require delaying
+  successful logins too, or counting every attempt before verification
+  (which lets anyone slow a victim's logins from a new address); the
+  owner chose to accept the oracle instead (decision recorded in
+  docs/ROADMAP-V1.md).
 - **Wrong guesses against many different usernames** are bounded per
   IP/pair and per-name (each username has its own counter and rate);
   there is no single global username-independent failure pool (it would
