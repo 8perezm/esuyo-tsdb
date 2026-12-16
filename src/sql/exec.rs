@@ -30,8 +30,9 @@ use crate::decimal::{Decimal, FixedCoeff, MAX_COEFF_DIGITS, MAX_DIGITS_BEFORE_PO
 use crate::error::{Error, Result};
 use crate::types::{
     checked_int, checked_long, checked_short, numeric_precision, numeric_scale, ColumnData,
-    ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL,
-    NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL, UUID_NULL,
+    ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, FLOAT_NULL, FLOAT_NULL_BITS, INT_NULL,
+    LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+    UUID_NULL,
 };
 
 use super::cancel::{check_token, CancelToken};
@@ -245,7 +246,7 @@ impl FusedPred<'_> {
     fn test(&self, i: usize) -> bool {
         match self {
             FusedPred::CmpF64(s, c, op) => match (s.get(i), c) {
-                (Some(&v), Some(c)) if !v.is_nan() => match op {
+                (Some(&v), Some(c)) if !rel_float_is_null(v) => match op {
                     BinaryOp::Eq => v == *c,
                     BinaryOp::NotEq => v != *c,
                     BinaryOp::Lt => v < *c,
@@ -654,7 +655,7 @@ fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
                     pack(
                         &mut bytes,
                         s.iter().take(len).map(move |&v| {
-                            !v.is_nan()
+                            !rel_float_is_null(v)
                                 && c.is_some_and(|c| match op {
                                     BinaryOp::Eq => v == c,
                                     BinaryOp::NotEq => v != c,
@@ -15700,10 +15701,16 @@ enum AggKind {
         n: u64,
         /// Running mean.
         mean: f64,
-        /// Sum of squared deviations from the mean.
+        /// Sum of squared deviations from the mean (Welford M2).
         m2: f64,
-        /// First sample; `mean` is relative to this shift.
-        shift: f64,
+        /// Running sum of inputs; `mean` is maintained as
+        /// `sum_x / n` (PostgreSQL's transition form), and a sum
+        /// overflow is PostgreSQL's 22003.
+        sum_x: f64,
+        /// Any non-finite input seen (result is NaN, PostgreSQL).
+        nonfinite: bool,
+        /// Finite inputs overflowed the recurrence (result 22003).
+        overflow: bool,
         /// `true` = sample (n-1), `false` = population (n).
         sample: bool,
         /// `true` = stddev (sqrt), `false` = variance.
@@ -15734,24 +15741,91 @@ enum AggKind {
 /// Shifting keeps the running mean small, so values clustered around
 /// a large offset (e.g. 1e9) keep full precision — unshifted Welford
 /// still loses ~ulp(offset) per step in the mean.
-fn welford_push(n: &mut u64, mean: &mut f64, m2: &mut f64, shift: &mut f64, x: f64) {
-    if *n == 0 {
-        *shift = x;
+/// One PostgreSQL float8 variance transition (fitted against PG
+/// 18.7; see `pgfit` notes in the round-3 report): the running sum
+/// `sum_x` carries the mean (`mean = sum_x / n`, recomputed per
+/// step), and the M2 term is `((delta * delta) * (n - 1)) / n`
+/// evaluated left-to-right — so the *intermediate* overflow of
+/// that product is a 22003 even when the final variance would be
+/// finite (e.g. `{0, 0, 1e154}`, `{1e154, -1e154}`), a sum overflow
+/// is a 22003 (`{1e308, 1e308}`), and whichever of {overflow,
+/// non-finite input} happens first in sequence decides the result
+/// (overflow errors immediately; a non-finite input poisons to
+/// NaN and suppresses later overflow).
+#[allow(clippy::too_many_arguments)]
+fn welford_push(
+    n: &mut u64,
+    mean: &mut f64,
+    m2: &mut f64,
+    sum_x: &mut f64,
+    nonfinite: &mut bool,
+    overflow: &mut bool,
+    x: f64,
+) {
+    if *overflow {
+        *n += 1;
+        return;
+    }
+    *n += 1;
+    if *nonfinite {
+        return;
     }
     if !x.is_finite() {
-        // PG: variance over any non-finite input is NaN (H3), even a
-        // single Infinity where the shifted recurrence would see a
-        // zero deviation.
-        *n += 1;
+        // PG: variance over any non-finite input is NaN (H3/F2),
+        // even a computed NaN input (the previous NaN-as-NULL
+        // sentinel swallowed those before this point — fixed by
+        // the escaped computed-NaN payload in relation columns).
+        *nonfinite = true;
         *mean = f64::NAN;
         *m2 = f64::NAN;
         return;
     }
-    let y = x - *shift;
-    *n += 1;
-    let delta = y - *mean;
-    *mean += delta / *n as f64;
-    *m2 += delta * (y - *mean);
+    let sum_old = *sum_x;
+    *sum_x += x;
+    if sum_x.is_infinite() {
+        *overflow = true;
+        *mean = f64::NAN;
+        *m2 = f64::NAN;
+        return;
+    }
+    if *n == 1 {
+        *mean = x;
+        return;
+    }
+    let mean_old = sum_old / (*n - 1) as f64;
+    let delta = x - mean_old;
+    *mean = *sum_x / *n as f64;
+    // Left-to-right evaluation is load-bearing (PG par: the
+    // product `delta*delta*(n-1)` overflowing is the 22003, even
+    // though dividing by `n` afterwards could have recovered).
+    let term = (delta * delta * (*n - 1) as f64) / *n as f64;
+    *m2 += term;
+    if m2.is_infinite() {
+        *overflow = true;
+        *mean = f64::NAN;
+        *m2 = f64::NAN;
+    }
+}
+
+/// Final variance/stddev value from Welford state: `22003` when
+/// the recurrence overflowed (F3), NaN when any non-finite input
+/// was seen first (PostgreSQL), else the value. The caller handles
+/// the too-few-inputs NULL case.
+fn welford_finalize(
+    m2: f64,
+    denom: u64,
+    nonfinite: bool,
+    overflow: bool,
+    sqrt: bool,
+) -> Result<Value> {
+    if overflow {
+        return Err(Error::Overflow("value out of range: overflow".into()));
+    }
+    if nonfinite {
+        return Ok(float_value(f64::NAN));
+    }
+    let var = clamp_var(m2 / denom as f64);
+    Ok(float_value(if sqrt { var.sqrt() } else { var }))
 }
 
 /// Variance clamp: negative round-off becomes 0, but a NaN variance
@@ -15765,18 +15839,24 @@ fn clamp_var(var: f64) -> f64 {
     }
 }
 
-/// Chan et al. parallel merge of Welford state `b` into `a`; the two
-/// states may use different shifts (`mean` is relative to `shift`).
+/// Chan et al. parallel merge of Welford state `b` into `a`.
+/// Precedence follows the sequential transition: an overflow or
+/// a non-finite input in `a` decides before `b` is examined;
+/// within `b`, overflow likewise precedes non-finite.
 #[allow(clippy::too_many_arguments)]
 fn welford_merge(
     an: &mut u64,
     amean: &mut f64,
     am2: &mut f64,
-    ashift: &mut f64,
+    asum_x: &mut f64,
+    anonfinite: &mut bool,
+    aoverflow: &mut bool,
     bn: u64,
     bmean: f64,
     bm2: f64,
-    bshift: f64,
+    bsum_x: f64,
+    bnonfinite: bool,
+    boverflow: bool,
 ) {
     if bn == 0 {
         return;
@@ -15785,14 +15865,58 @@ fn welford_merge(
         *an = bn;
         *amean = bmean;
         *am2 = bm2;
-        *ashift = bshift;
+        *asum_x = bsum_x;
+        *anonfinite = bnonfinite;
+        *aoverflow = boverflow;
         return;
     }
-    let delta = (bshift + bmean) - (*ashift + *amean);
     let total = *an + bn;
-    let actual = (*ashift + *amean) + delta * bn as f64 / total as f64;
-    *am2 += bm2 + delta * delta * (*an as f64 * bn as f64 / total as f64);
-    *amean = actual - *ashift;
+    if *aoverflow || *anonfinite {
+        *an = total;
+        return;
+    }
+    if boverflow {
+        *aoverflow = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    if bnonfinite {
+        *anonfinite = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    let sum_x = *asum_x + bsum_x;
+    if sum_x.is_infinite() {
+        *aoverflow = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    let delta = bmean - *amean;
+    if !delta.is_finite() {
+        *aoverflow = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    let term = (delta * delta * (*an as f64 * bn as f64)) / total as f64;
+    let merged = *am2 + bm2 + term;
+    if merged.is_infinite() {
+        *aoverflow = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    *am2 = merged;
+    *asum_x = sum_x;
+    *amean = sum_x / total as f64;
     *an = total;
 }
 
@@ -15843,7 +15967,9 @@ fn plain_accum_kind(def: &AggregateDef) -> AggKind {
                 n: 0,
                 mean: 0.0,
                 m2: 0.0,
-                shift: 0.0,
+                sum_x: 0.0,
+                nonfinite: false,
+                overflow: false,
                 sample: matches!(def.func, AggFunc::StddevSamp | AggFunc::VarSamp),
                 sqrt: matches!(def.func, AggFunc::StddevSamp | AggFunc::StddevPop),
             }
@@ -16049,12 +16175,18 @@ fn update_agg(
                 }
                 (
                     AggKind::Welford {
-                        n, mean, m2, shift, ..
+                        n,
+                        mean,
+                        m2,
+                        sum_x,
+                        nonfinite,
+                        overflow,
+                        ..
                     },
                     AggFunc::StddevSamp | AggFunc::StddevPop | AggFunc::VarSamp | AggFunc::VarPop,
                 ) => {
                     let x = value_as_f64(value)?;
-                    welford_push(n, mean, m2, shift, x);
+                    welford_push(n, mean, m2, sum_x, nonfinite, overflow, x);
                 }
                 (AggKind::Median(values), AggFunc::Median) => {
                     values.push(value.clone());
@@ -16187,17 +16319,28 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
         }
         (
             AggKind::Welford {
-                n, mean, m2, shift, ..
+                n,
+                mean,
+                m2,
+                sum_x,
+                nonfinite,
+                overflow,
+                ..
             },
             AggKind::Welford {
                 n: bn,
                 mean: bmean,
                 m2: bm2,
-                shift: bshift,
+                sum_x: bsum_x,
+                nonfinite: bnonfinite,
+                overflow: boverflow,
                 ..
             },
         ) => {
-            welford_merge(n, mean, m2, shift, bn, bmean, bm2, bshift);
+            welford_merge(
+                n, mean, m2, sum_x, nonfinite, overflow, bn, bmean, bm2, bsum_x, bnonfinite,
+                boverflow,
+            );
         }
         (AggKind::Median(dst), AggKind::Median(mut src)) => {
             dst.append(&mut src);
@@ -16352,6 +16495,9 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             n,
             mean: _,
             m2,
+            sum_x: _,
+            nonfinite,
+            overflow,
             sample,
             sqrt,
             ..
@@ -16360,8 +16506,7 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             if *n == 0 || denom == 0 {
                 Value::Null
             } else {
-                let var = clamp_var(*m2 / denom as f64);
-                float_value(if *sqrt { var.sqrt() } else { var })
+                welford_finalize(*m2, denom, *nonfinite, *overflow, *sqrt)?
             }
         }
         AggKind::DistinctValues(values) => {
@@ -16985,10 +17130,14 @@ enum Acc {
         n: u64,
         /// Running mean.
         mean: f64,
-        /// Sum of squared deviations.
+        /// Sum of squared deviations from the mean (Welford M2).
         m2: f64,
-        /// First sample; `mean` is relative to this shift.
-        shift: f64,
+        /// Running sum of inputs (`mean` = `sum_x / n`).
+        sum_x: f64,
+        /// Any non-finite input seen (result NaN, PostgreSQL).
+        nonfinite: bool,
+        /// Finite inputs overflowed (result 22003).
+        overflow: bool,
         /// `true` = sample (n-1), `false` = population (n).
         sample: bool,
         /// `true` = stddev (sqrt), `false` = variance.
@@ -17539,7 +17688,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 n: 0,
                 mean: 0.0,
                 m2: 0.0,
-                shift: 0.0,
+                sum_x: 0.0,
+                nonfinite: false,
+                overflow: false,
                 sample: matches!(def.func, AggFunc::StddevSamp | AggFunc::VarSamp),
                 sqrt: matches!(def.func, AggFunc::StddevSamp | AggFunc::StddevPop),
             }
@@ -17693,6 +17844,9 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
         Acc::Welford {
             n,
             m2,
+            sum_x: _,
+            nonfinite,
+            overflow,
             sample,
             sqrt,
             ..
@@ -17701,8 +17855,7 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
             if *n == 0 || denom == 0 {
                 Value::Null
             } else {
-                let var = clamp_var(*m2 / denom as f64);
-                float_value(if *sqrt { var.sqrt() } else { var })
+                welford_finalize(*m2, denom, *nonfinite, *overflow, *sqrt)?
             }
         }
     })
@@ -17789,17 +17942,28 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
         }
         (
             Acc::Welford {
-                n, mean, m2, shift, ..
+                n,
+                mean,
+                m2,
+                sum_x,
+                nonfinite,
+                overflow,
+                ..
             },
             Acc::Welford {
                 n: bn,
                 mean: bmean,
                 m2: bm2,
-                shift: bshift,
+                sum_x: bsum_x,
+                nonfinite: bnonfinite,
+                overflow: boverflow,
                 ..
             },
         ) => {
-            welford_merge(n, mean, m2, shift, bn, bmean, bm2, bshift);
+            welford_merge(
+                n, mean, m2, sum_x, nonfinite, overflow, bn, bmean, bm2, bsum_x, bnonfinite,
+                boverflow,
+            );
         }
         (
             Acc::WFloat { swv, sw, n, .. },
@@ -17982,20 +18146,24 @@ fn fused_pred_subslice<'a>(pred: &FusedPred<'a>, start: usize, len: usize) -> Fu
 fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
     match mask {
         MaskPred::Pred(FusedPred::CmpF64(keys, Some(c), op)) => match op {
-            BinaryOp::Eq => {
-                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v == *c)
-            }
-            BinaryOp::NotEq => {
-                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v != *c)
-            }
-            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v < *c),
-            BinaryOp::LtEq => {
-                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v <= *c)
-            }
-            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v > *c),
-            BinaryOp::GtEq => {
-                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v >= *c)
-            }
+            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                !rel_float_is_null(v) && v == *c
+            }),
+            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                !rel_float_is_null(v) && v != *c
+            }),
+            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                !rel_float_is_null(v) && v < *c
+            }),
+            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                !rel_float_is_null(v) && v <= *c
+            }),
+            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                !rel_float_is_null(v) && v > *c
+            }),
+            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                !rel_float_is_null(v) && v >= *c
+            }),
             _ => 0,
         },
         MaskPred::Pred(FusedPred::CmpI64(keys, Some(c), op)) => match op {
@@ -18521,25 +18689,25 @@ fn kern_sum_float_slice(
         let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
         let (chunks, remainder) = slice.as_chunks::<4>();
         for &[a, b, c, d] in chunks {
-            if !a.is_nan() {
+            if !rel_float_is_null(a) {
                 s0.push(a);
                 n0 += 1;
             }
-            if !b.is_nan() {
+            if !rel_float_is_null(b) {
                 s1.push(b);
                 n1 += 1;
             }
-            if !c.is_nan() {
+            if !rel_float_is_null(c) {
                 s2.push(c);
                 n2 += 1;
             }
-            if !d.is_nan() {
+            if !rel_float_is_null(d) {
                 s3.push(d);
                 n3 += 1;
             }
         }
         for &v in remainder {
-            if !v.is_nan() {
+            if !rel_float_is_null(v) {
                 s0.push(v);
                 n0 += 1;
             }
@@ -18587,25 +18755,25 @@ fn kern_sum_float_slice(
                 if word == 0 {
                     let (chunks, remainder) = s[i..i + blen].as_chunks::<4>();
                     for &[a, b, c, d] in chunks {
-                        if !a.is_nan() {
+                        if !rel_float_is_null(a) {
                             s0.push(a);
                             n0 += 1;
                         }
-                        if !b.is_nan() {
+                        if !rel_float_is_null(b) {
                             s1.push(b);
                             n1 += 1;
                         }
-                        if !c.is_nan() {
+                        if !rel_float_is_null(c) {
                             s2.push(c);
                             n2 += 1;
                         }
-                        if !d.is_nan() {
+                        if !rel_float_is_null(d) {
                             s3.push(d);
                             n3 += 1;
                         }
                     }
                     for &v in remainder {
-                        if !v.is_nan() {
+                        if !rel_float_is_null(v) {
                             s0.push(v);
                             n0 += 1;
                         }
@@ -18675,7 +18843,7 @@ fn kern_sum_float_slice(
                     // every row in the block is tombstoned: skip
                 } else if word == 0 {
                     for (off, &v) in slice[i..i + blen].iter().enumerate() {
-                        let valid = pred.test(i + off) && !v.is_nan();
+                        let valid = pred.test(i + off) && !rel_float_is_null(v);
                         sum.push(if valid { v } else { 0.0 });
                         count += u64::from(valid);
                     }
@@ -18683,7 +18851,8 @@ fn kern_sum_float_slice(
                     for j in 0..blen {
                         let idx = i + j;
                         let v = slice[idx];
-                        let valid = ((word >> j) & 1) == 0 && pred.test(idx) && !v.is_nan();
+                        let valid =
+                            ((word >> j) & 1) == 0 && pred.test(idx) && !rel_float_is_null(v);
                         sum.push(if valid { v } else { 0.0 });
                         count += u64::from(valid);
                     }
@@ -18710,7 +18879,7 @@ fn kern_sum_float_slice(
         let mut count: u64 = 0;
         for i in 0..len {
             let v = slice.get(i).copied().unwrap_or(f64::NAN);
-            let valid = mask.test(i) && !v.is_nan();
+            let valid = mask.test(i) && !rel_float_is_null(v);
             sum.push(if valid { v } else { 0.0 });
             count += u64::from(valid);
         }
@@ -18728,7 +18897,7 @@ fn kern_sum_float_slice(
             continue;
         }
         let v = match slice.get(i) {
-            Some(&v) if !v.is_nan() => v,
+            Some(&v) if !rel_float_is_null(v) => v,
             _ => continue,
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
@@ -18970,12 +19139,24 @@ fn sum_long_fused_window(pred: &FusedPred<'_>, vals: &[i64], start: usize) -> Op
         FusedPred::CmpF64(px, Some(c), op) => {
             let keys = &px[start.min(px.len())..];
             Some(match op {
-                BinaryOp::Eq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v == *c),
-                BinaryOp::NotEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v != *c),
-                BinaryOp::Lt => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v < *c),
-                BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v <= *c),
-                BinaryOp::Gt => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v > *c),
-                BinaryOp::GtEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v >= *c),
+                BinaryOp::Eq => {
+                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v == *c)
+                }
+                BinaryOp::NotEq => {
+                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v != *c)
+                }
+                BinaryOp::Lt => {
+                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v < *c)
+                }
+                BinaryOp::LtEq => {
+                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v <= *c)
+                }
+                BinaryOp::Gt => {
+                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v > *c)
+                }
+                BinaryOp::GtEq => {
+                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v >= *c)
+                }
                 _ => return None,
             })
         }
@@ -19195,18 +19376,24 @@ fn kern_sum_long_slice(
         // (len is a chunk length).
         let specialised: Option<(i128, u64)> = match mask {
             MaskPred::Pred(FusedPred::CmpF64(px, Some(c), op)) => match op {
-                BinaryOp::Eq => Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v == *c)),
-                BinaryOp::NotEq => {
-                    Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v != *c))
-                }
-                BinaryOp::Lt => Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v < *c)),
-                BinaryOp::LtEq => {
-                    Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v <= *c))
-                }
-                BinaryOp::Gt => Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v > *c)),
-                BinaryOp::GtEq => {
-                    Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v >= *c))
-                }
+                BinaryOp::Eq => Some(sum_long_f64_filtered(slice, px, |v| {
+                    !rel_float_is_null(v) && v == *c
+                })),
+                BinaryOp::NotEq => Some(sum_long_f64_filtered(slice, px, |v| {
+                    !rel_float_is_null(v) && v != *c
+                })),
+                BinaryOp::Lt => Some(sum_long_f64_filtered(slice, px, |v| {
+                    !rel_float_is_null(v) && v < *c
+                })),
+                BinaryOp::LtEq => Some(sum_long_f64_filtered(slice, px, |v| {
+                    !rel_float_is_null(v) && v <= *c
+                })),
+                BinaryOp::Gt => Some(sum_long_f64_filtered(slice, px, |v| {
+                    !rel_float_is_null(v) && v > *c
+                })),
+                BinaryOp::GtEq => Some(sum_long_f64_filtered(slice, px, |v| {
+                    !rel_float_is_null(v) && v >= *c
+                })),
                 _ => None,
             },
             MaskPred::Pred(FusedPred::CmpI64(px, Some(c), op)) => match op {
@@ -20096,8 +20283,14 @@ fn kern_welford<F: Fn(usize) -> Option<f64>>(
         let acc = acc_at(accs, slot)?;
         match acc {
             Acc::Welford {
-                n, mean, m2, shift, ..
-            } => welford_push(n, mean, m2, shift, x),
+                n,
+                mean,
+                m2,
+                sum_x,
+                nonfinite,
+                overflow,
+                ..
+            } => welford_push(n, mean, m2, sum_x, nonfinite, overflow, x),
             _ => return Err(internal_err("stddev/variance accumulator mismatch")),
         }
     }
@@ -20479,7 +20672,7 @@ fn apply_kernel(
             Some(Acc::MinMaxF(..)) => match arg {
                 Some(ArgCol::F(F64Col::Slice(s))) => kern_minmax_f_values(
                     s,
-                    |v: f64| (!v.is_nan()).then_some(v),
+                    |v: f64| (!rel_float_is_null(v)).then_some(v),
                     accs,
                     di,
                     stride,
@@ -20561,7 +20754,7 @@ fn apply_kernel(
                 ),
                 Some(ArgCol::F(F64Col::Slice(s))) => kern_minmax_i_values(
                     s,
-                    |v: f64| (!v.is_nan()).then_some(v as i64),
+                    |v: f64| (!rel_float_is_null(v)).then_some(v as i64),
                     accs,
                     di,
                     stride,
@@ -20877,8 +21070,8 @@ fn compute_gids(
             KeyCol::F(F64Col::Slice(s)) => {
                 gid_pass_single_words(
                     s.iter().map(|&v| {
-                        if !v.is_nan() {
-                            (f64_key_word(v), false)
+                        if !rel_float_is_null(v) {
+                            (f64_key_word(rel_float_read(v)), false)
                         } else {
                             (0, true)
                         }
@@ -21449,55 +21642,55 @@ fn kern_fused_float_slice(
     let mut best_max: Option<f64> = None;
     let (chunks, remainder) = slice.as_chunks::<4>();
     for &[a, b, c, d] in chunks {
-        if !a.is_nan() {
+        if !rel_float_is_null(a) {
             s0.push(a);
             n0 += 1;
-            if best_min.is_none_or(|cur| a < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || a < cur) {
                 best_min = Some(a);
             }
-            if best_max.is_none_or(|cur| a > cur) {
+            if best_max.is_none_or(|cur| a.is_nan() || a > cur) {
                 best_max = Some(a);
             }
         }
-        if !b.is_nan() {
+        if !rel_float_is_null(b) {
             s1.push(b);
             n1 += 1;
-            if best_min.is_none_or(|cur| b < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || b < cur) {
                 best_min = Some(b);
             }
-            if best_max.is_none_or(|cur| b > cur) {
+            if best_max.is_none_or(|cur| b.is_nan() || b > cur) {
                 best_max = Some(b);
             }
         }
-        if !c.is_nan() {
+        if !rel_float_is_null(c) {
             s2.push(c);
             n2 += 1;
-            if best_min.is_none_or(|cur| c < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || c < cur) {
                 best_min = Some(c);
             }
-            if best_max.is_none_or(|cur| c > cur) {
+            if best_max.is_none_or(|cur| c.is_nan() || c > cur) {
                 best_max = Some(c);
             }
         }
-        if !d.is_nan() {
+        if !rel_float_is_null(d) {
             s3.push(d);
             n3 += 1;
-            if best_min.is_none_or(|cur| d < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || d < cur) {
                 best_min = Some(d);
             }
-            if best_max.is_none_or(|cur| d > cur) {
+            if best_max.is_none_or(|cur| d.is_nan() || d > cur) {
                 best_max = Some(d);
             }
         }
     }
     for &v in remainder {
-        if !v.is_nan() {
+        if !rel_float_is_null(v) {
             s0.push(v);
             n0 += 1;
-            if best_min.is_none_or(|cur| v < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || v < cur) {
                 best_min = Some(v);
             }
-            if best_max.is_none_or(|cur| v > cur) {
+            if best_max.is_none_or(|cur| v.is_nan() || v > cur) {
                 best_max = Some(v);
             }
         }
@@ -21639,13 +21832,13 @@ fn f64_slice_stats(s: &[f64]) -> (CompensatedSum, u64, Option<f64>, Option<f64>)
     let mut mx: Option<f64> = None;
     macro_rules! take {
         ($v:expr, $s:ident, $n:ident) => {
-            if !$v.is_nan() {
+            if !rel_float_is_null($v) {
                 $s.push($v);
                 $n += 1;
-                if mn.is_none_or(|c| $v < c) {
+                if mn.is_none_or(|c| c.is_nan() || $v < c) {
                     mn = Some($v);
                 }
-                if mx.is_none_or(|c| $v > c) {
+                if mx.is_none_or(|c| $v.is_nan() || $v > c) {
                     mx = Some($v);
                 }
             }
@@ -21781,7 +21974,7 @@ fn kern_grouped_runs(
                 let n = match &cnt {
                     Cnt::F(s) => s
                         .get(range.clone())
-                        .map_or(0, |v| v.iter().filter(|x| !x.is_nan()).count())
+                        .map_or(0, |v| v.iter().filter(|x| !rel_float_is_null(**x)).count())
                         as u64,
                     Cnt::I(s) => s
                         .get(range.clone())
@@ -22132,7 +22325,7 @@ fn kern_grouped_runs(
                 for &(gid, ref range) in runs {
                     let mut cand: Option<i64> = None;
                     for &v in s.get(range.clone()).unwrap_or(&[]) {
-                        if !v.is_nan() {
+                        if !rel_float_is_null(v) {
                             let c = v as i64;
                             let replace = match cand {
                                 None => true,
@@ -26249,11 +26442,13 @@ fn relcol_to_result_column(
                 })?)
             }
             (RelCol::Float(v), SqlType::Float) => {
+                // Canonical NaN bits = NULL; an escaped computed
+                // NaN is a genuine value.
                 ResultColumn::Float(convert_slice_checked(v, n, cancel, |&x| {
-                    if x.is_nan() {
+                    if rel_float_is_null(x) {
                         None
                     } else {
-                        Some(x)
+                        Some(rel_float_read(x))
                     }
                 })?)
             }
@@ -26310,10 +26505,10 @@ fn relcol_to_result_column(
             }
             (RelCol::Float(v), SqlType::Real) => {
                 ResultColumn::Real(convert_slice_checked(v, n, cancel, |&x| {
-                    if x.is_nan() {
+                    if rel_float_is_null(x) {
                         None
                     } else {
-                        Some(x as f32)
+                        Some(rel_float_read(x) as f32)
                     }
                 })?)
             }
@@ -26402,10 +26597,23 @@ fn relcol_key_cmp(
             (va.is_none(), vb.is_none(), va.cmp(&vb))
         }
         RelCol::Float(v) => {
-            let va = v.get(a).copied().filter(|x| !x.is_nan());
-            let vb = v.get(b).copied().filter(|x| !x.is_nan());
+            let va = v.get(a).copied().filter(|x| !rel_float_is_null(*x));
+            let vb = v.get(b).copied().filter(|x| !rel_float_is_null(*x));
+            // PostgreSQL ordering: NaN is greater than every
+            // non-NaN value and equal to itself (a computed NaN in
+            // the column is a value, not a NULL).
             let ord = match (va, vb) {
-                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                (Some(x), Some(y)) => {
+                    if x.is_nan() && y.is_nan() {
+                        Ordering::Equal
+                    } else if x.is_nan() {
+                        Ordering::Greater
+                    } else if y.is_nan() {
+                        Ordering::Less
+                    } else {
+                        x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+                    }
+                }
                 _ => Ordering::Equal,
             };
             (va.is_none(), vb.is_none(), ord)
@@ -26536,8 +26744,8 @@ fn rel_slice_ordered_f64(
             check_token(cancel)?;
         }
         let (a, b) = (w[0], w[1]);
-        let a_null = a.is_nan();
-        let b_null = b.is_nan();
+        let a_null = rel_float_is_null(a);
+        let b_null = rel_float_is_null(b);
         match (a_null, b_null) {
             (true, true) => {}
             (true, false) => {
@@ -26551,11 +26759,26 @@ fn rel_slice_ordered_f64(
                 }
             }
             (false, false) => {
-                if item.desc {
-                    if b > a {
-                        return Ok(false);
+                // NaN is the greatest value (PostgreSQL ordering).
+                let bad = if a.is_nan() || b.is_nan() {
+                    let ord = if a.is_nan() && b.is_nan() {
+                        std::cmp::Ordering::Equal
+                    } else if a.is_nan() {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Less
+                    };
+                    if item.desc {
+                        ord == std::cmp::Ordering::Less
+                    } else {
+                        ord == std::cmp::Ordering::Greater
                     }
-                } else if b < a {
+                } else if item.desc {
+                    b > a
+                } else {
+                    b < a
+                };
+                if bad {
                     return Ok(false);
                 }
             }
@@ -26992,9 +27215,9 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
         SqlType::Real => RelCol::Float(
             vals.iter()
                 .map(|v| match v {
-                    Value::Float(f) => f64::from(*f as f32),
+                    Value::Float(f) => rel_float_store(f64::from(*f as f32)),
                     Value::Long(x) => f64::from(*x as f32),
-                    Value::Numeric(d) => f64::from(d.to_f64() as f32),
+                    Value::Numeric(d) => rel_float_store(f64::from(d.to_f64() as f32)),
                     _ => f64::NAN,
                 })
                 .collect(),
@@ -27002,9 +27225,9 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
         SqlType::Float => RelCol::Float(
             vals.iter()
                 .map(|v| match v {
-                    Value::Float(f) => *f,
+                    Value::Float(f) => rel_float_store(*f),
                     Value::Long(x) => *x as f64,
-                    Value::Numeric(d) => d.to_f64(),
+                    Value::Numeric(d) => rel_float_store(d.to_f64()),
                     _ => f64::NAN,
                 })
                 .collect(),
@@ -27150,7 +27373,7 @@ fn win_set(out: &mut RelCol, row: usize, v: WVal) {
         RelCol::Float(o) => {
             if let Some(slot) = o.get_mut(row) {
                 *slot = match v {
-                    WVal::F(x) => x,
+                    WVal::F(x) => rel_float_store(x),
                     WVal::I(x) | WVal::T(x) => x as f64,
                     _ => f64::NAN,
                 };
@@ -27231,7 +27454,7 @@ impl WinCol<'_> {
 
     fn is_null(&self, row: usize) -> bool {
         match self {
-            WinCol::F(v) => v.get(row).is_none_or(|x| x.is_nan()),
+            WinCol::F(v) => v.get(row).is_none_or(|x| rel_float_is_null(*x)),
             WinCol::I(v) => v.get(row).is_none_or(|&x| x == LONG_NULL),
             WinCol::T(v) => v.get(row).is_none_or(|&x| x == i64::MIN),
             WinCol::S(v) => v.get(row).is_none_or(|&x| x == SYMBOL_NULL),
@@ -27243,10 +27466,12 @@ impl WinCol<'_> {
     fn packed(&self, row: usize) -> Option<u64> {
         match self {
             WinCol::F(v) => v.get(row).and_then(|x| {
-                if x.is_nan() {
+                if rel_float_is_null(*x) {
                     None
                 } else {
-                    Some(float_ordered_bits(*x))
+                    // Genuine NaN canonicalised so every NaN payload
+                    // packs to the same (greatest) key.
+                    Some(float_ordered_bits(rel_float_read(*x)))
                 }
             }),
             WinCol::I(v) => v
@@ -27269,7 +27494,7 @@ impl WinCol<'_> {
     fn scalar(&self, row: usize) -> WVal {
         match self {
             WinCol::F(v) => match v.get(row) {
-                Some(&x) if !x.is_nan() => WVal::F(x),
+                Some(&x) if !rel_float_is_null(x) => WVal::F(rel_float_read(x)),
                 _ => WVal::Null,
             },
             WinCol::I(v) => match v.get(row) {
@@ -27294,7 +27519,7 @@ impl WinCol<'_> {
     fn num_f64(&self, row: usize) -> (f64, u64) {
         match self {
             WinCol::F(v) => match v.get(row) {
-                Some(&x) if !x.is_nan() => (x, 1),
+                Some(&x) if !rel_float_is_null(x) => (rel_float_read(x), 1),
                 _ => (0.0, 0),
             },
             WinCol::I(v) => match v.get(row) {
@@ -27312,7 +27537,7 @@ impl WinCol<'_> {
     fn num_i128(&self, row: usize) -> (i128, u64) {
         match self {
             WinCol::F(v) => match v.get(row) {
-                Some(&x) if !x.is_nan() => (x as i128, 1),
+                Some(&x) if !rel_float_is_null(x) => (rel_float_read(x) as i128, 1),
                 _ => (0, 0),
             },
             WinCol::I(v) => match v.get(row) {
@@ -27494,8 +27719,8 @@ fn identity_ordered_f64(
                 return None;
             }
             let (a, b) = (w[0], w[1]);
-            let a_null = a.is_nan();
-            let b_null = b.is_nan();
+            let a_null = rel_float_is_null(a);
+            let b_null = rel_float_is_null(b);
             match (a_null, b_null) {
                 (true, true) => {}
                 (true, false) => {
@@ -27509,11 +27734,26 @@ fn identity_ordered_f64(
                     }
                 }
                 (false, false) => {
-                    if desc {
-                        if b > a {
-                            return Some(false);
+                    // NaN is the greatest value (PostgreSQL ordering).
+                    let bad = if a.is_nan() || b.is_nan() {
+                        let ord = if a.is_nan() && b.is_nan() {
+                            std::cmp::Ordering::Equal
+                        } else if a.is_nan() {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        };
+                        if desc {
+                            ord == std::cmp::Ordering::Less
+                        } else {
+                            ord == std::cmp::Ordering::Greater
                         }
-                    } else if b < a {
+                    } else if desc {
+                        b > a
+                    } else {
+                        b < a
+                    };
+                    if bad {
                         return Some(false);
                     }
                 }
@@ -27564,6 +27804,133 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                     // lossy when large prefixes cancel (e.g. a +/-1e300
                     // pair in the frame), so add the entering row and
                     // compensated-subtract the leaving row instead.
+                    //
+                    // Fast lane (round-3 SPEED): when the argument is a
+                    // plain float slice and every row so far was finite
+                    // with no rescaling, keep the three compensated
+                    // tiers in locals and cache entering values in a
+                    // small ring for the leaving read. The arithmetic
+                    // is operation-for-operation the `push_finite`
+                    // exp==0 path (bit-identical results); the first
+                    // non-finite or overflowing row re-enters the
+                    // general `CompensatedSum` loop below.
+                    let mut fast_slice: Option<&[f64]> = None;
+                    if win <= 65536 {
+                        if let WinCol::F(s) = arg {
+                            fast_slice = Some(*s);
+                        }
+                    }
+                    if let Some(s) = fast_slice {
+                        let ring_len = win + 1;
+                        let mut ring = vec![(0.0f64, 0u64); ring_len];
+                        let mut enter_slot = 0usize;
+                        let mut leave_slot = 0usize;
+                        let (mut sum, mut corr, mut corr2) = (0.0f64, 0.0f64, 0.0f64);
+                        let mut c: u64 = 0;
+                        let mut pos = 0usize;
+                        while pos < m {
+                            if checked(gs + pos) {
+                                return None;
+                            }
+                            let raw = s[sorted[pos] as usize];
+                            let (v, vc) = if rel_float_is_null(raw) {
+                                (0.0, 0u64)
+                            } else {
+                                (raw, 1u64)
+                            };
+                            let (ov, oc) = if pos >= win {
+                                let t = ring[leave_slot];
+                                leave_slot += 1;
+                                if leave_slot == ring_len {
+                                    leave_slot = 0;
+                                }
+                                t
+                            } else {
+                                (0.0, 0u64)
+                            };
+                            ring[enter_slot] = (v, vc);
+                            enter_slot += 1;
+                            if enter_slot == ring_len {
+                                enter_slot = 0;
+                            }
+                            // Stage both updates; discard on fallback.
+                            let (mut s1, mut c1, mut c2) = (sum, corr, corr2);
+                            let mut fallback = false;
+                            if vc > 0 {
+                                if v.to_bits() & 0x7ff0_0000_0000_0000 != 0x7ff0_0000_0000_0000 {
+                                    let (t, e) = CompensatedSum::two_sum(s1, v);
+                                    if t.is_finite() {
+                                        let (u, f) = CompensatedSum::two_sum(c1, e);
+                                        s1 = t;
+                                        c1 = u;
+                                        c2 += f;
+                                    } else {
+                                        fallback = true;
+                                    }
+                                } else {
+                                    fallback = true;
+                                }
+                            }
+                            if !fallback && oc > 0 {
+                                if ov.to_bits() & 0x7ff0_0000_0000_0000 != 0x7ff0_0000_0000_0000 {
+                                    let (t, e) = CompensatedSum::two_sum(s1, -ov);
+                                    if t.is_finite() {
+                                        let (u, f) = CompensatedSum::two_sum(c1, e);
+                                        s1 = t;
+                                        c1 = u;
+                                        c2 += f;
+                                    } else {
+                                        fallback = true;
+                                    }
+                                } else {
+                                    fallback = true;
+                                }
+                            }
+                            if fallback {
+                                let mut acc =
+                                    CompensatedSum::from_parts(sum, corr, corr2, 0, 0, 0, 0);
+                                for pos2 in pos..m {
+                                    if checked(gs + pos2) {
+                                        return None;
+                                    }
+                                    let (v, vc) = arg.num_f64(sorted[pos2] as usize);
+                                    if vc > 0 {
+                                        acc.push(v);
+                                        c += vc;
+                                    }
+                                    if pos2 >= win {
+                                        let (ov, oc) = arg.num_f64(sorted[pos2 - win] as usize);
+                                        if oc > 0 {
+                                            acc.remove(ov);
+                                            c -= oc;
+                                        }
+                                    }
+                                    let v = if c == 0 {
+                                        WVal::Null
+                                    } else {
+                                        let s = acc.total();
+                                        WVal::F(if is_avg { s / c as f64 } else { s })
+                                    };
+                                    emit(pos2, v);
+                                }
+                                return Some(());
+                            }
+                            sum = s1;
+                            corr = c1;
+                            corr2 = c2;
+                            c += vc;
+                            c -= oc;
+                            let v = if c == 0 {
+                                WVal::Null
+                            } else {
+                                let t = (sum + corr) + corr2;
+                                WVal::F(if is_avg { t / c as f64 } else { t })
+                            };
+                            emit(pos, v);
+                            pos += 1;
+                        }
+                        return Some(());
+                    }
                     let mut acc = CompensatedSum::default();
                     let mut c: u64 = 0;
                     for pos in 0..m {
@@ -27795,6 +28162,80 @@ fn as_f64_wval(v: WVal) -> f64 {
         WVal::I(x) | WVal::T(x) => x as f64,
         _ => f64::NAN,
     }
+}
+
+/// Sliding compensated sum/avg over a ROWS frame (round-3 SPEED):
+/// frame bounds from `frame_range` are monotone in the row
+/// position, so each row is pushed once (entering at the right
+/// edge) and removed once (leaving at the left edge) instead of
+/// the prefix-vector + per-row `CompensatedSum::diff`. Any
+/// inconsistency (a left edge moving backwards, cancellation)
+/// declines with `None` and the caller falls back to the generic
+/// path, so results stay definitionally the compensated ones.
+#[allow(clippy::too_many_arguments)]
+fn window_sliding_rows_sum<F: FnMut(usize, WVal)>(
+    arg: &WinCol<'_>,
+    sorted: &[u32],
+    frame_range: &dyn Fn(usize) -> Option<(usize, usize)>,
+    cancelled_at: &dyn Fn(usize) -> bool,
+    is_avg: bool,
+    emit: &mut F,
+) -> Option<()> {
+    let m = sorted.len();
+    let mut acc = CompensatedSum::default();
+    let mut c: u64 = 0;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for pos in 0..m {
+        if cancelled_at(pos) {
+            return None;
+        }
+        match frame_range(pos) {
+            Some((l, r)) => {
+                if l < removed {
+                    return None;
+                }
+                while added <= r {
+                    let (v, vc) = arg.num_f64(sorted[added] as usize);
+                    if vc > 0 {
+                        acc.push(v);
+                        c += vc;
+                    }
+                    added += 1;
+                }
+                while removed < l {
+                    let (v, vc) = arg.num_f64(sorted[removed] as usize);
+                    if vc > 0 {
+                        acc.remove(v);
+                        c -= vc;
+                    }
+                    removed += 1;
+                }
+                let v = if c == 0 {
+                    WVal::Null
+                } else {
+                    let s = acc.total();
+                    WVal::F(if is_avg { s / c as f64 } else { s })
+                };
+                emit(pos, v);
+            }
+            None => {
+                // Empty frame: drain the accumulator so the next
+                // non-empty frame starts from a clean state. A
+                // later left edge before `removed` declines above.
+                while removed < added {
+                    let (v, vc) = arg.num_f64(sorted[removed] as usize);
+                    if vc > 0 {
+                        acc.remove(v);
+                        c -= vc;
+                    }
+                    removed += 1;
+                }
+                emit(pos, WVal::Null);
+            }
+        }
+    }
+    Some(())
 }
 
 /// Typed fast path for one window definition. `None` = shape not
@@ -28036,7 +28477,7 @@ fn compute_window_column_fast(
                                 let src_start = gs + ci * CHUNK_ROWS;
                                 let src = &vals[src_start..src_start + dst_chunk.len()];
                                 for (d, &s) in dst_chunk.iter_mut().zip(src.iter()) {
-                                    *d = if s.is_nan() { f64::NAN } else { s };
+                                    *d = s;
                                 }
                             }
                         } else {
@@ -28051,7 +28492,7 @@ fn compute_window_column_fast(
                                     let src_start = gs + ci * CHUNK_ROWS;
                                     let src = &vals[src_start..src_start + dst_chunk.len()];
                                     for (d, &s) in dst_chunk.iter_mut().zip(src.iter()) {
-                                        *d = if s.is_nan() { f64::NAN } else { s };
+                                        *d = s;
                                     }
                                 }
                             } else {
@@ -28064,7 +28505,7 @@ fn compute_window_column_fast(
                                     let src_start = gs + offu + ci * CHUNK_ROWS;
                                     let src = &vals[src_start..src_start + dst_chunk.len()];
                                     for (d, &s) in dst_chunk.iter_mut().zip(src.iter()) {
-                                        *d = if s.is_nan() { f64::NAN } else { s };
+                                        *d = s;
                                     }
                                 }
                             }
@@ -28120,13 +28561,17 @@ fn compute_window_column_fast(
                                     if cancelled_at(gs + i) {
                                         return None;
                                     }
-                                    if !x.is_nan() {
+                                    if !rel_float_is_null(x) {
                                         acc.push(x);
                                         cnt += 1;
                                     }
                                     if cnt > 0 {
                                         let s = acc.total();
-                                        outv[gs + i] = if is_avg { s / cnt as f64 } else { s };
+                                        outv[gs + i] = rel_float_store(if is_avg {
+                                            s / cnt as f64
+                                        } else {
+                                            s
+                                        });
                                     }
                                 }
                             }
@@ -28141,20 +28586,24 @@ fn compute_window_column_fast(
                                     if cancelled_at(gs + i) {
                                         return None;
                                     }
-                                    if !x.is_nan() {
+                                    if !rel_float_is_null(x) {
                                         acc.push(x);
                                         cnt += 1;
                                     }
                                     if i > k {
                                         let old = vals[gs + i - k - 1];
-                                        if !old.is_nan() {
+                                        if !rel_float_is_null(old) {
                                             acc.remove(old);
                                             cnt -= 1;
                                         }
                                     }
                                     if cnt > 0 {
                                         let s = acc.total();
-                                        outv[gs + i] = if is_avg { s / cnt as f64 } else { s };
+                                        outv[gs + i] = rel_float_store(if is_avg {
+                                            s / cnt as f64
+                                        } else {
+                                            s
+                                        });
                                     }
                                 }
                             }
@@ -28170,7 +28619,7 @@ fn compute_window_column_fast(
                                     let x = vals[gs + i];
                                     pref[i + 1] = pref[i];
                                     cnt[i + 1] = cnt[i];
-                                    if !x.is_nan() {
+                                    if !rel_float_is_null(x) {
                                         pref[i + 1].push(x);
                                         cnt[i + 1] += 1;
                                     }
@@ -28206,7 +28655,11 @@ fn compute_window_column_fast(
                                         let c = cnt[r + 1] - cnt[l];
                                         if c > 0 {
                                             let s = CompensatedSum::diff(pref[r + 1], pref[l]);
-                                            outv[gs + i] = if is_avg { s / c as f64 } else { s };
+                                            outv[gs + i] = rel_float_store(if is_avg {
+                                                s / c as f64
+                                            } else {
+                                                s
+                                            });
                                         }
                                     }
                                 }
@@ -28453,7 +28906,7 @@ fn compute_window_column_fast(
                     f64::NAN,
                     |slot: &mut f64, v| {
                         *slot = match v {
-                            WVal::F(x) => x,
+                            WVal::F(x) => rel_float_store(x),
                             WVal::I(x) | WVal::T(x) => x as f64,
                             _ => f64::NAN,
                         };
@@ -29005,30 +29458,42 @@ fn compute_window_column_fast(
                     let Some(arg) = &arg_col else {
                         return None;
                     };
-                    let mut pref = vec![CompensatedSum::default(); m + 1];
-                    let mut cnt = vec![0u64; m + 1];
-                    for (i, &row) in sorted.iter().enumerate() {
-                        if cancelled_at(i) {
-                            return None;
-                        }
-                        let (v, c) = arg.num_f64(row as usize);
-                        pref[i + 1] = pref[i];
-                        cnt[i + 1] = cnt[i] + c;
-                        if c > 0 {
-                            pref[i + 1].push(v);
-                        }
-                    }
-                    for pos in 0..m {
-                        if cancelled_at(pos) {
-                            return None;
-                        }
-                        let v = match frame_range(pos) {
-                            Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]))
+                    let rows_frame = matches!(&def.frame, Some(fr) if fr.rows && fr.exclude == WindowExclude::None);
+                    if rows_frame {
+                        window_sliding_rows_sum(
+                            arg,
+                            sorted,
+                            &frame_range,
+                            &cancelled_at,
+                            false,
+                            emit,
+                        )?;
+                    } else {
+                        let mut pref = vec![CompensatedSum::default(); m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for (i, &row) in sorted.iter().enumerate() {
+                            if cancelled_at(i) {
+                                return None;
                             }
-                            _ => WVal::Null,
-                        };
-                        emit(pos, v);
+                            let (v, c) = arg.num_f64(row as usize);
+                            pref[i + 1] = pref[i];
+                            cnt[i + 1] = cnt[i] + c;
+                            if c > 0 {
+                                pref[i + 1].push(v);
+                            }
+                        }
+                        for pos in 0..m {
+                            if cancelled_at(pos) {
+                                return None;
+                            }
+                            let v = match frame_range(pos) {
+                                Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
+                                    WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]))
+                                }
+                                _ => WVal::Null,
+                            };
+                            emit(pos, v);
+                        }
                     }
                 }
                 AggFunc::Sum => {
@@ -29112,6 +29577,18 @@ fn compute_window_column_fast(
                             };
                             emit(pos, v);
                         }
+                    } else if matches!(&def.frame, Some(fr) if fr.rows && fr.exclude == WindowExclude::None)
+                    {
+                        // ROWS frame: sliding compensated add/remove
+                        // (see `window_sliding_rows_sum`).
+                        window_sliding_rows_sum(
+                            arg,
+                            sorted,
+                            &frame_range,
+                            &cancelled_at,
+                            true,
+                            emit,
+                        )?;
                     } else {
                         // avg(float) / avg(int) with a float result keep
                         // the compensated f64 prefix path unchanged.
@@ -30496,6 +30973,12 @@ fn compute_window_columns_generic(
                             let mut s2 = vec![0f64; m + 1];
                             let mut cnt = vec![0u64; m + 1];
                             let mut nfin = vec![0u64; m + 1];
+                            // Frames containing a huge finite input take
+                            // the exact Welford recompute below: prefix
+                            // sums stay finite there while PostgreSQL's
+                            // transition overflows (22003) on the
+                            // intermediate product / running sum (F3).
+                            let mut huge = vec![0u64; m + 1];
                             for (i, &row) in sorted.iter().enumerate() {
                                 if i & (CHUNK_ROWS - 1) == 0 {
                                     check_token(cancel)?;
@@ -30505,7 +30988,12 @@ fn compute_window_columns_generic(
                                     if x.is_finite() {
                                         (x - shift, 1)
                                     } else {
-                                        (0.0, 0)
+                                        // Non-finite values still count
+                                        // (the `nfin` branch turns any
+                                        // frame containing one into NaN;
+                                        // a lone-NaN population frame
+                                        // is NaN, not NULL — F2).
+                                        (0.0, 1)
                                     }
                                 });
                                 s1[i + 1] = s1[i] + v;
@@ -30513,6 +31001,10 @@ fn compute_window_columns_generic(
                                 cnt[i + 1] = cnt[i] + u64::from(raw.is_some());
                                 nfin[i + 1] =
                                     nfin[i] + u64::from(raw.is_some_and(|x| !x.is_finite()));
+                                huge[i + 1] = huge[i]
+                                    + u64::from(
+                                        raw.is_some_and(|x| x.is_finite() && x.abs() > 1e150),
+                                    );
                             }
                             for (pos, &row) in sorted.iter().enumerate() {
                                 if pos & (CHUNK_ROWS - 1) == 0 {
@@ -30530,7 +31022,41 @@ fn compute_window_columns_generic(
                                             let b = s2[r + 1] - s2[l];
                                             let denom = if sample { c - 1 } else { c } as f64;
                                             let var = clamp_var((b - a * a / c as f64) / denom);
-                                            Value::Float(if is_stddev { var.sqrt() } else { var })
+                                            if var.is_finite() && huge[r + 1] == huge[l] {
+                                                Value::Float(if is_stddev {
+                                                    var.sqrt()
+                                                } else {
+                                                    var
+                                                })
+                                            } else {
+                                                // Prefix sums overflowed on finite
+                                                // inputs, the true variance is
+                                                // out of range, or the frame holds
+                                                // huge inputs whose PostgreSQL
+                                                // transition intermediates
+                                                // overflow: recompute this frame
+                                                // with the sequential Welford,
+                                                // which decides finite vs
+                                                // PostgreSQL's 22003 exactly.
+                                                let (mut wn, mut wmean, mut wm2, mut wsumx) =
+                                                    (0u64, 0.0f64, 0.0f64, 0.0f64);
+                                                let (mut wnf, mut wov) = (false, false);
+                                                for p in l..=r {
+                                                    if let Some(x) = num_at(&arg_vals[sorted[p]]) {
+                                                        welford_push(
+                                                            &mut wn, &mut wmean, &mut wm2,
+                                                            &mut wsumx, &mut wnf, &mut wov, x,
+                                                        );
+                                                    }
+                                                }
+                                                welford_finalize(
+                                                    wm2,
+                                                    denom as u64,
+                                                    wnf,
+                                                    wov,
+                                                    is_stddev,
+                                                )?
+                                            }
                                         }
                                     }
                                     None => Value::Null,
@@ -31125,10 +31651,19 @@ fn sample_synthetic_parts(
         .get(sample.ts_idx)
         .map(|c| c.name.clone())
         .unwrap_or_else(|| "ts".to_string());
+    // F4: the bucket column keeps the designated column's type —
+    // a TIMESTAMPTZ source yields a timestamptz bucket (OID 1184,
+    // rendered in the session zone), not a naive timestamp.
+    let bucket_ty = plan
+        .columns
+        .get(sample.ts_idx)
+        .map(|c| c.ty)
+        .filter(|t| matches!(t, SqlType::Timestamp | SqlType::TimestampTz))
+        .unwrap_or(SqlType::Timestamp);
     let bucket_expr = Expr::Column {
         idx: bucket_idx,
         name: ts_name.clone(),
-        ty: SqlType::Timestamp,
+        ty: bucket_ty,
     };
     let replace_ts = |e: &Expr| -> Expr {
         rewrite_expr_nodes(e, &|node| match node {
@@ -31153,7 +31688,7 @@ fn sample_synthetic_parts(
         qualifier: String::new(),
         underlying: None,
         name: ts_name.clone(),
-        ty: SqlType::Timestamp,
+        ty: bucket_ty,
     });
     for item in &mut out_plan.projection {
         let e = item.expr.clone();
@@ -31251,7 +31786,9 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
-                Some(Value::Timestamp(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                Some(Value::Timestamp(x)) | Some(Value::TimestampTz(x)) => {
+                    Some(if *x == i64::MIN { None } else { Some(*x) })
+                }
                 _ => None,
             })
             .collect::<Option<Vec<Option<i64>>>>()
@@ -31278,7 +31815,11 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
-                Some(Value::TimestampTz(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                // SAMPLE BY bucket rows carry the instant as
+                // Value::Timestamp regardless of the bucket type.
+                Some(Value::TimestampTz(x)) | Some(Value::Timestamp(x)) => {
+                    Some(if *x == i64::MIN { None } else { Some(*x) })
+                }
                 _ => None,
             })
             .collect::<Option<Vec<Option<i64>>>>()
@@ -32300,7 +32841,7 @@ fn parted_direct_mul_sum(
                     continue;
                 }
                 let v = a * (b as f64);
-                if !v.is_nan() {
+                if !rel_float_is_null(v) {
                     acc.push(v);
                     n += 1;
                 }
@@ -32315,7 +32856,7 @@ fn parted_direct_mul_sum(
                     continue;
                 }
                 let v = (b as f64) * a;
-                if !v.is_nan() {
+                if !rel_float_is_null(v) {
                     acc.push(v);
                     n += 1;
                 }
@@ -32330,7 +32871,7 @@ fn parted_direct_mul_sum(
                     continue;
                 }
                 let v = a * b;
-                if !v.is_nan() {
+                if !rel_float_is_null(v) {
                     acc.push(v);
                     n += 1;
                 }
@@ -35407,6 +35948,62 @@ enum RelCol {
     Uuid(Vec<Option<crate::uuid::Uuid>>),
 }
 
+/// Escaped payload for a *computed* NaN held in a `RelCol::Float`
+/// (executor-only sentinel scheme, round-3 fix): relation NULLs
+/// use the canonical quiet-NaN bits ([`FLOAT_NULL_BITS`], i.e.
+/// plain `f64::NAN`, so every existing NULL-fill site stays
+/// correct), while a genuine computed NaN is stored with this
+/// payload so readers can tell it from NULL. Storage slices never
+/// carry this payload into a relation: load sites normalise any
+/// stored NaN to the canonical pattern ([`storage_float_to_rel`]),
+/// preserving the accepted parity choice that a *stored* NaN
+/// reads as NULL. See `docs/design/FLOAT-NULL-VS-NAN.md`.
+const REL_FLOAT_NAN_BITS: u64 = 0x7ff8_0000_0000_0001;
+
+/// A `RelCol::Float` cell is NULL iff it holds the canonical
+/// quiet-NaN bits exactly.
+#[inline(always)]
+fn rel_float_is_null(x: f64) -> bool {
+    x.to_bits() == FLOAT_NULL_BITS
+}
+
+/// Escape a computed value for storage in a `RelCol::Float`:
+/// canonical NaN (what arithmetic produces) becomes the escaped
+/// payload; everything else (including other NaN payloads, which
+/// can only arrive from genuine computed values) passes through.
+#[inline(always)]
+fn rel_float_store(x: f64) -> f64 {
+    if x.to_bits() == FLOAT_NULL_BITS {
+        f64::from_bits(REL_FLOAT_NAN_BITS)
+    } else {
+        x
+    }
+}
+
+/// Read a `RelCol::Float` cell as a scalar value: NULL cells are
+/// filtered by the caller; a genuine NaN (any payload) reads as
+/// canonical `f64::NAN`.
+#[inline(always)]
+fn rel_float_read(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    }
+}
+
+/// Normalise a value loaded from a *storage* slice into a
+/// `RelCol::Float`: any NaN payload becomes the canonical NULL
+/// pattern (stored NaN reads as NULL — accepted parity).
+#[inline(always)]
+fn storage_float_to_rel(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    }
+}
+
 impl RelCol {
     /// Empty column (for building up by appends).
     fn empty_like(ty: SqlType) -> RelCol {
@@ -35525,7 +36122,7 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 (RelCol::Long(v), Value::Long(x)) => v.push(x),
                 (RelCol::Long(v), Value::Float(f)) => v.push(f.round_ties_even() as i64),
                 (RelCol::Long(v), _) => v.push(LONG_NULL),
-                (RelCol::Float(v), Value::Float(f)) => v.push(f),
+                (RelCol::Float(v), Value::Float(f)) => v.push(rel_float_store(f)),
                 (RelCol::Float(v), Value::Long(x)) => v.push(x as f64),
                 (RelCol::Float(v), _) => v.push(f64::NAN),
                 (RelCol::Symbol(v), Value::Text(_)) => {
@@ -35783,13 +36380,22 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
             }
         }
         (RelCol::Float(out), ColumnSlice::Float(v)) => {
+            // Storage load: normalise any NaN payload to the
+            // canonical NULL pattern (stored NaN = NULL parity).
+            // The no-NaN fast path keeps the bulk copy a memcpy
+            // (round-3 SPEED: a per-element branch on the whole
+            // column measurably slowed float scans).
             if keep_all {
-                out.extend_from_slice(v);
+                if v.iter().any(|x| x.is_nan()) {
+                    out.extend(v.iter().map(|&x| storage_float_to_rel(x)));
+                } else {
+                    out.extend_from_slice(v);
+                }
             } else {
                 let m = mask.unwrap_or(&[]);
                 for (i, &x) in v.iter().enumerate() {
                     if m.get(i).copied().unwrap_or(false) {
-                        out.push(x);
+                        out.push(storage_float_to_rel(x));
                     }
                 }
             }
@@ -35817,7 +36423,7 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
             let m = mask.unwrap_or(&[]);
             for (i, &x) in v.iter().enumerate() {
                 if keep_all || m.get(i).copied().unwrap_or(false) {
-                    out.push(x as f64);
+                    out.push(storage_float_to_rel(x as f64));
                 }
             }
         }
@@ -36297,12 +36903,16 @@ fn result_column_to_relcol(col: &ResultColumn, ty: SqlType) -> Option<RelCol> {
         // Numeric columns under a Long-typed declaration decline:
         // the row-wise path maps them to LONG_NULL, not a rounded
         // conversion, so only the fallback reproduces it exactly.
-        (SqlType::Real | SqlType::Float, RC::Float(v)) => {
-            RelCol::Float(v.iter().map(|o| o.unwrap_or(f64::NAN)).collect())
-        }
-        (SqlType::Real | SqlType::Float, RC::Real(v)) => {
-            RelCol::Float(v.iter().map(|o| o.map_or(f64::NAN, f64::from)).collect())
-        }
+        (SqlType::Real | SqlType::Float, RC::Float(v)) => RelCol::Float(
+            v.iter()
+                .map(|o| o.map_or(f64::NAN, rel_float_store))
+                .collect(),
+        ),
+        (SqlType::Real | SqlType::Float, RC::Real(v)) => RelCol::Float(
+            v.iter()
+                .map(|o| o.map_or(f64::NAN, |f| rel_float_store(f64::from(f))))
+                .collect(),
+        ),
         (SqlType::Real | SqlType::Float, RC::Long(v)) => {
             RelCol::Float(v.iter().map(|o| o.map_or(f64::NAN, |x| x as f64)).collect())
         }
@@ -36872,7 +37482,10 @@ fn extract_col_keys(
                 ),
                 (RelCol::Float(v), KeyMode::F64) => Some(
                     v.iter()
-                        .map(|&x| (!x.is_nan()).then_some(JoinKey::F(f64_key_word(x))))
+                        .map(|&x| {
+                            (!rel_float_is_null(x))
+                                .then_some(JoinKey::F(f64_key_word(rel_float_read(x))))
+                        })
                         .collect(),
                 ),
                 (RelCol::Bool(v), KeyMode::BoolK) => {
@@ -37605,10 +38218,10 @@ fn rel_key_word(col: &RelCol, row: usize, mode: KeyMode, dict: &SymSnapshot) -> 
         }
         (RelCol::Float(v), KeyMode::F64) => {
             let x = *v.get(row)?;
-            if x.is_nan() {
+            if rel_float_is_null(x) {
                 return None;
             }
-            f64_key_word(x)
+            f64_key_word(rel_float_read(x))
         }
         (RelCol::Bool(v), KeyMode::BoolK) => u64::from(v.get(row).copied().flatten()?),
         (RelCol::Uuid(v), KeyMode::Uuid) => {
@@ -37895,13 +38508,21 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
         ColumnSlice::Real(v) => GatheredCol::Float(
             positions
                 .iter()
-                .map(|&i| v.get(i as usize).map(|&x| x as f64).unwrap_or(f64::NAN))
+                .map(|&i| {
+                    v.get(i as usize)
+                        .map(|&x| storage_float_to_rel(x as f64))
+                        .unwrap_or(f64::NAN)
+                })
                 .collect(),
         ),
         ColumnSlice::Float(v) => GatheredCol::Float(
             positions
                 .iter()
-                .map(|&i| v.get(i as usize).copied().unwrap_or(f64::NAN))
+                .map(|&i| {
+                    v.get(i as usize)
+                        .map(|&x| storage_float_to_rel(x))
+                        .unwrap_or(f64::NAN)
+                })
                 .collect(),
         ),
         ColumnSlice::Symbol(v) => GatheredCol::Symbol(
@@ -38022,10 +38643,18 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
         ColumnSlice::Int(v) => {
             GatheredCol::Long(v[..n.min(v.len())].iter().map(|&x| widen_int(x)).collect())
         }
-        ColumnSlice::Real(v) => {
-            GatheredCol::Float(v[..n.min(v.len())].iter().map(|&x| x as f64).collect())
-        }
-        ColumnSlice::Float(v) => GatheredCol::Float(v[..n.min(v.len())].to_vec()),
+        ColumnSlice::Real(v) => GatheredCol::Float(
+            v[..n.min(v.len())]
+                .iter()
+                .map(|&x| storage_float_to_rel(x as f64))
+                .collect(),
+        ),
+        ColumnSlice::Float(v) => GatheredCol::Float(
+            v[..n.min(v.len())]
+                .iter()
+                .map(|&x| storage_float_to_rel(x))
+                .collect(),
+        ),
         ColumnSlice::Symbol(v) => GatheredCol::Symbol(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Timestamp(v) => GatheredCol::Timestamp(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Numeric8 { coeff, scale } => GatheredCol::Numeric(
@@ -38641,7 +39270,10 @@ fn relcol_get_value(col: &RelCol, i: usize, dict: &SymSnapshot) -> Value {
             _ => Value::Null,
         },
         RelCol::Float(v) => match v.get(i).copied() {
-            Some(f) if !f.is_nan() => Value::Float(f),
+            // Canonical bits = NULL; an escaped computed NaN is a
+            // genuine value (stored columns are normalised to the
+            // canonical pattern on load, so stored NaN stays NULL).
+            Some(f) if !rel_float_is_null(f) => Value::Float(rel_float_read(f)),
             _ => Value::Null,
         },
         RelCol::Symbol(v) => match v.get(i).copied() {
@@ -38691,12 +39323,16 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
         (RelCol::Long(out), ColumnSlice::Int(v)) => {
             out.push(v.get(pos).map(|&x| widen_int(x)).unwrap_or(LONG_NULL))
         }
-        (RelCol::Float(out), ColumnSlice::Float(v)) => {
-            out.push(v.get(pos).copied().unwrap_or(f64::NAN))
-        }
-        (RelCol::Float(out), ColumnSlice::Real(v)) => {
-            out.push(v.get(pos).map(|&x| x as f64).unwrap_or(f64::NAN))
-        }
+        (RelCol::Float(out), ColumnSlice::Float(v)) => out.push(
+            v.get(pos)
+                .map(|&x| storage_float_to_rel(x))
+                .unwrap_or(f64::NAN),
+        ),
+        (RelCol::Float(out), ColumnSlice::Real(v)) => out.push(
+            v.get(pos)
+                .map(|&x| storage_float_to_rel(x as f64))
+                .unwrap_or(f64::NAN),
+        ),
         (RelCol::Symbol(out), ColumnSlice::Symbol(v)) => {
             out.push(v.get(pos).copied().unwrap_or(SYMBOL_NULL))
         }
@@ -40972,7 +41608,7 @@ impl WjSlice {
         match self.kind {
             WjKind::Float => {
                 let v = self.as_f64s()[pos];
-                (!v.is_nan()).then_some(v)
+                (!rel_float_is_null(v)).then_some(v)
             }
             WjKind::Real => {
                 let v = self.as_f32s()[pos];

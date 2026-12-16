@@ -1761,7 +1761,8 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::TypeError(msg)
             if msg.starts_with("frame starting from following row")
                 || msg.starts_with("frame starting from current row")
-                || msg.starts_with("frame ending at preceding row") =>
+                || msg.starts_with("frame ending at preceding row")
+                || msg.starts_with("cannot copy window") =>
         {
             "42P20"
         }

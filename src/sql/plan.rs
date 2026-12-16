@@ -10680,6 +10680,25 @@ fn window_exclude_wrapper(name: &str) -> Option<WindowExclude> {
     })
 }
 
+/// Decode a named-window definition name rewritten by the
+/// pre-parse EXCLUDE pass (`w__esuyo_exclude_ties`): returns the
+/// base (normalised) name and the exclusion it encodes. Names
+/// without the suffix decode to [`WindowExclude::None`].
+fn window_name_exclude_suffix(norm_name: &str) -> (String, WindowExclude) {
+    for (suffix, mode) in [
+        ("__esuyo_exclude_current_row", WindowExclude::CurrentRow),
+        ("__esuyo_exclude_group", WindowExclude::Group),
+        ("__esuyo_exclude_ties", WindowExclude::Ties),
+    ] {
+        if let Some(base) = norm_name.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return (base.to_string(), mode);
+            }
+        }
+    }
+    (norm_name.to_string(), WindowExclude::None)
+}
+
 fn is_timestampish(ty: SqlType) -> bool {
     matches!(
         ty,
@@ -10910,6 +10929,19 @@ fn is_numeric_constant(expr: &Expr) -> bool {
 /// Evaluate a numeric constant expression as a float8 expression. Only
 /// called on nodes accepted by [`is_numeric_constant`].
 fn fold_numeric_constant_to_float(expr: Expr) -> Expr {
+    // F5: a numeric constant expression that evaluates to zero has
+    // no sign (PostgreSQL numeric zero is unsigned), so folding it
+    // through float arithmetic must not manufacture -0.0 — e.g.
+    // `0.1::float8 * -0.0` is `0` in PG, not `-0`. Genuine float8
+    // -0 (parsed text, unary minus on a float8 operand) is
+    // unaffected: it never reaches this numeric fold.
+    if matches!(expr, Expr::Unary { .. } | Expr::Binary { .. }) {
+        if let Some(d) = const_decimal(&expr) {
+            if d.is_zero() {
+                return Expr::Literal(Value::Float(0.0));
+            }
+        }
+    }
     match expr {
         Expr::Literal(Value::Numeric(d)) => Expr::Literal(Value::Float(d.to_f64())),
         Expr::Unary { op, expr, .. } => Expr::Unary {
@@ -13622,17 +13654,22 @@ impl<'a> ExprPlanner<'a> {
     /// does not already specify that clause (overriding one is an
     /// error, never a silent replacement). Circular definitions and
     /// unknown names are errors.
-    fn resolve_window_spec(&self, spec: &sast::WindowSpec) -> Result<sast::WindowSpec> {
-        self.resolve_window_spec_inner(spec, &mut Vec::new())
+    fn resolve_window_spec(
+        &self,
+        spec: &sast::WindowSpec,
+        is_copy: bool,
+    ) -> Result<(sast::WindowSpec, WindowExclude)> {
+        self.resolve_window_spec_inner(spec, &mut Vec::new(), is_copy)
     }
 
     fn resolve_window_spec_inner(
         &self,
         spec: &sast::WindowSpec,
         seen: &mut Vec<String>,
-    ) -> Result<sast::WindowSpec> {
+        is_copy: bool,
+    ) -> Result<(sast::WindowSpec, WindowExclude)> {
         let Some(name_ident) = &spec.window_name else {
-            return Ok(spec.clone());
+            return Ok((spec.clone(), WindowExclude::None));
         };
         let name = norm_ident(name_ident);
         if seen.contains(&name) {
@@ -13649,6 +13686,10 @@ impl<'a> ExprPlanner<'a> {
                     "window {name:?} does not exist (no WINDOW definition with that name)"
                 ))
             })?;
+        // The definition's (pre-parse rewritten) name may encode an
+        // EXCLUDE clause (`w__esuyo_exclude_ties`); it propagates
+        // through chained definitions exactly like the frame does.
+        let (_, def_exclude) = window_name_exclude_suffix(&norm_ident(&def.0));
         seen.push(name.clone());
         let base_raw = match &def.1 {
             sast::NamedWindowExpr::NamedWindow(id) => sast::WindowSpec {
@@ -13659,7 +13700,25 @@ impl<'a> ExprPlanner<'a> {
             },
             sast::NamedWindowExpr::WindowSpec(s) => s.clone(),
         };
-        let base = self.resolve_window_spec_inner(&base_raw, seen)?;
+        let (base, base_exclude) = self.resolve_window_spec_inner(&base_raw, seen, true)?;
+        // PostgreSQL refuses to *copy* a window definition that
+        // carries a frame clause (`OVER (w)`, `w2 AS (w ...)`):
+        // `cannot copy window "w" because it has a frame clause`
+        // (42P20). A bare `OVER w` reference is not a copy and
+        // keeps the frame (including its EXCLUDE).
+        if is_copy && base.window_frame.is_some() {
+            // Strip any encoded EXCLUDE suffix so the message
+            // names the window as the user wrote it.
+            let (disp_name, _) = window_name_exclude_suffix(&name);
+            return type_error(format!(
+                "cannot copy window {disp_name:?} because it has a frame clause"
+            ));
+        }
+        let exclude = if def_exclude != WindowExclude::None {
+            def_exclude
+        } else {
+            base_exclude
+        };
         let partition_by = if !spec.partition_by.is_empty() {
             if !base.partition_by.is_empty() {
                 return type_error(format!(
@@ -13690,12 +13749,15 @@ impl<'a> ExprPlanner<'a> {
         } else {
             base.window_frame
         };
-        Ok(sast::WindowSpec {
-            window_name: None,
-            partition_by,
-            order_by,
-            window_frame,
-        })
+        Ok((
+            sast::WindowSpec {
+                window_name: None,
+                partition_by,
+                order_by,
+                window_frame,
+            },
+            exclude,
+        ))
     }
 
     fn plan_window(
@@ -13723,7 +13785,21 @@ impl<'a> ExprPlanner<'a> {
         if exclude != WindowExclude::None && raw_spec.window_frame.is_none() {
             return type_error("EXCLUDE requires an explicit window frame");
         }
-        let spec = self.resolve_window_spec(&raw_spec)?;
+        // `OVER (w ...)` copies the named window; bare `OVER w`
+        // merely references it (see `resolve_window_spec_inner`).
+        let is_copy = matches!(over, sast::WindowType::WindowSpec(_));
+        let (spec, named_exclude) = self.resolve_window_spec(&raw_spec, is_copy)?;
+        // An exclusion encoded in a named definition applies when
+        // the inline form carries none (inline wins; both present
+        // with separate frames already errored in resolution).
+        let exclude = if exclude != WindowExclude::None {
+            exclude
+        } else {
+            named_exclude
+        };
+        if exclude != WindowExclude::None && spec.window_frame.is_none() {
+            return type_error("EXCLUDE requires an explicit window frame");
+        }
         // Arguments, partition/order keys and defaults may not contain
         // aggregates or nested windows.
         let saved_allow_window = self.allow_window;

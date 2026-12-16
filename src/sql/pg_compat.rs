@@ -2293,14 +2293,21 @@ fn sql_word_lower(bytes: &[u8], w: (usize, usize)) -> String {
     String::from_utf8_lossy(&bytes[w.0..w.1]).to_ascii_lowercase()
 }
 
+/// Paren stack for the EXCLUDE scan: `(open_pos, over_word_start,
+/// def_name_range)` per nesting level.
+type ExcludeParenStack = Vec<(usize, Option<usize>, Option<(usize, usize)>)>;
+
 fn rewrite_one_window_exclude(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
     // Paren stack: (open_pos, Some(over_word_start) if the '(' follows
-    // OVER). Matching pairs recorded as (close_pos, open_pos) as they
-    // close (only pairs closed before the EXCLUDE are needed).
-    let mut stack: Vec<(usize, Option<usize>)> = Vec::new();
+    // OVER, Some(name_range) if the '(' follows `name AS` — a named
+    // window / CTE definition paren). Matching pairs recorded as
+    // (close_pos, open_pos) as they close (only pairs closed before
+    // the EXCLUDE are needed).
+    let mut stack: ExcludeParenStack = Vec::new();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     let mut last_word: Option<(usize, usize)> = None;
+    let mut prev_word: Option<(usize, usize)> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -2347,15 +2354,27 @@ fn rewrite_one_window_exclude(sql: &str) -> Option<String> {
                 let over = last_word
                     .filter(|w| sql_word_lower(bytes, *w) == "over")
                     .map(|w| w.0);
-                stack.push((i, over));
+                // `name AS (...)`: a named-window (or CTE) definition
+                // paren — remembered so an EXCLUDE directly inside it
+                // can be encoded into the definition name (see
+                // `try_named_window_exclude_rewrite`).
+                let def_name = match (prev_word, last_word) {
+                    (Some(p), Some(l)) if over.is_none() && sql_word_lower(bytes, l) == "as" => {
+                        Some(p)
+                    }
+                    _ => None,
+                };
+                stack.push((i, over, def_name));
                 last_word = None;
+                prev_word = None;
                 i += 1;
             }
             b')' => {
-                if let Some((open, _)) = stack.pop() {
+                if let Some((open, _, _)) = stack.pop() {
                     pairs.push((i, open));
                 }
                 last_word = None;
+                prev_word = None;
                 i += 1;
             }
             _ if is_sql_word_byte(b) && !b.is_ascii_digit() => {
@@ -2369,11 +2388,13 @@ fn rewrite_one_window_exclude(sql: &str) -> Option<String> {
                         return Some(next);
                     }
                 }
+                prev_word = last_word;
                 last_word = Some(w);
             }
             _ => {
                 if !b.is_ascii_whitespace() {
                     last_word = None;
+                    prev_word = None;
                 }
                 i += 1;
             }
@@ -2386,12 +2407,22 @@ fn try_window_exclude_rewrite(
     sql: &str,
     bytes: &[u8],
     exclude_word: (usize, usize),
-    stack: &[(usize, Option<usize>)],
+    stack: &ExcludeParenStack,
     pairs: &[(usize, usize)],
 ) -> Option<String> {
     let (mode_suffix, mode_end) = {
         let w1 = read_sql_word(bytes, exclude_word.1)?;
         match sql_word_lower(bytes, w1).as_str() {
+            // `EXCLUDE NO OTHERS` is the default (no exclusion):
+            // simply delete the clause — no wrapper needed, in
+            // inline frames and named definitions alike (F1).
+            "no" => {
+                let w2 = read_sql_word(bytes, w1.1)?;
+                if sql_word_lower(bytes, w2) != "others" {
+                    return None;
+                }
+                return Some(format!("{}{}", &sql[..exclude_word.0], &sql[w2.1..]));
+            }
             "group" => ("_group", w1.1),
             "ties" => ("_ties", w1.1),
             "current" => {
@@ -2404,8 +2435,28 @@ fn try_window_exclude_rewrite(
             _ => return None,
         }
     };
+    // Named-window definition (`WINDOW w AS (... EXCLUDE ...)`):
+    // the innermost `name AS (` paren is above any OVER paren (or
+    // there is none). Encode the exclusion into the definition
+    // name and rename references; the planner decodes the suffix
+    // back into the frame (F1, round 3).
+    let def_idx = stack.iter().rposition(|(_, _, d)| d.is_some());
+    let over_idx = stack.iter().rposition(|(_, o, _)| o.is_some());
+    if let Some(di) = def_idx {
+        if over_idx.is_none_or(|oi| di > oi) {
+            let name_range = stack[di].2?;
+            return try_named_window_exclude_rewrite(
+                sql,
+                bytes,
+                exclude_word,
+                mode_suffix,
+                mode_end,
+                name_range,
+            );
+        }
+    }
     // Innermost unmatched OVER (...) spec paren.
-    let over_start = stack.iter().rev().find_map(|(_, over)| *over)?;
+    let over_start = stack.iter().rev().find_map(|(_, over, _)| *over)?;
     // The token right before OVER must be the call's closing paren.
     let mut j = over_start;
     while j > 0 && bytes[j - 1].is_ascii_whitespace() {
@@ -2467,6 +2518,187 @@ fn try_window_exclude_rewrite(
     out.push_str(&sql[close_pos + 1..exclude_word.0]);
     out.push_str(&sql[mode_end..]);
     Some(out)
+}
+
+/// Named-window `EXCLUDE` rewrite (F1): `WINDOW w AS (spec EXCLUDE
+/// TIES)` becomes `WINDOW w__esuyo_exclude_ties AS (spec)` with
+/// every window reference to `w` renamed to the encoded name; the
+/// planner strips the suffix back into `WindowExclude` when the
+/// definition is resolved ([`super::plan`] decoding in
+/// `resolve_window_spec`). Only unquoted identifiers are renamed;
+/// a quoted window name keeps the old `42601` behaviour.
+fn try_named_window_exclude_rewrite(
+    sql: &str,
+    bytes: &[u8],
+    exclude_word: (usize, usize),
+    mode_suffix: &str,
+    mode_end: usize,
+    name_range: (usize, usize),
+) -> Option<String> {
+    let name_text = &sql[name_range.0..name_range.1];
+    if !name_text.bytes().all(|b| is_sql_word_byte(b) && b != b'"') || name_text.is_empty() {
+        return None;
+    }
+    let name_lower = name_text.to_ascii_lowercase();
+    let new_name = format!("{name_text}__esuyo_exclude{mode_suffix}");
+    let mut edits: Vec<(usize, usize, String)> = vec![
+        (name_range.0, name_range.1, new_name.clone()),
+        (exclude_word.0, mode_end, String::new()),
+    ];
+    for r in named_window_ref_ranges(sql, bytes, &name_lower, name_range) {
+        edits.push((r.0, r.1, new_name.clone()));
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut cur = 0usize;
+    for (s, e, rep) in edits {
+        if s < cur {
+            return None;
+        }
+        out.push_str(&sql[cur..s]);
+        out.push_str(&rep);
+        cur = e;
+    }
+    out.push_str(&sql[cur..]);
+    Some(out)
+}
+
+/// Word ranges of window *references* to `name_lower` in `sql`:
+/// `OVER name`, the first word inside an `OVER (...)` spec or a
+/// `name AS (...)` definition paren (chained named windows), and a
+/// bare `AS name` inside a `WINDOW` clause. The definition name
+/// itself (`def_name_range`) is excluded. Strings, quoted
+/// identifiers and comments are skipped.
+fn named_window_ref_ranges(
+    _sql: &str,
+    bytes: &[u8],
+    name_lower: &str,
+    def_name_range: (usize, usize),
+) -> Vec<(usize, usize)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum ParenKind {
+        Over,
+        Def,
+        Other,
+    }
+    let lower = |w: (usize, usize)| sql_word_lower(bytes, w);
+    let mut refs = Vec::new();
+    let mut stack: Vec<ParenKind> = Vec::new();
+    let mut window_stack: Vec<bool> = Vec::new();
+    let mut in_window = false;
+    let mut last_word: Option<(usize, usize)> = None;
+    let mut prev_word: Option<(usize, usize)> = None;
+    let mut first_pending = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+                prev_word = None;
+                first_pending = false;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+                prev_word = None;
+                first_pending = false;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_ws_comments(bytes, i);
+            }
+            b'(' => {
+                let kind = if last_word.is_some_and(|w| lower(w) == "over") {
+                    ParenKind::Over
+                } else if last_word.is_some_and(|w| lower(w) == "as") && prev_word.is_some() {
+                    ParenKind::Def
+                } else {
+                    ParenKind::Other
+                };
+                stack.push(kind);
+                window_stack.push(in_window);
+                in_window = false;
+                first_pending = true;
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            b')' => {
+                stack.pop();
+                in_window = window_stack.pop().unwrap_or(false);
+                first_pending = false;
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            _ if is_sql_word_byte(b) && !b.is_ascii_digit() => {
+                let start = i;
+                while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+                    i += 1;
+                }
+                let w = (start, i);
+                let lw = lower(w);
+                if lw == name_lower && w != def_name_range {
+                    // `OVER name` / `AS name`: the word immediately
+                    // before the reference is `last_word`.
+                    let last_lw = last_word.map(lower);
+                    let is_ref = last_lw.as_deref() == Some("over")
+                        || (first_pending
+                            && matches!(stack.last(), Some(ParenKind::Over | ParenKind::Def)))
+                        || (in_window && last_lw.as_deref() == Some("as"));
+                    if is_ref {
+                        refs.push(w);
+                    }
+                }
+                match lw.as_str() {
+                    "window" => in_window = true,
+                    "order" | "group" | "limit" | "offset" | "having" | "fetch" | "union"
+                    | "intersect" | "except" => in_window = false,
+                    _ => {}
+                }
+                prev_word = last_word;
+                last_word = Some(w);
+                first_pending = false;
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    last_word = None;
+                    prev_word = None;
+                    first_pending = false;
+                }
+                i += 1;
+            }
+        }
+    }
+    refs
 }
 
 fn utf8_len(b: u8) -> usize {

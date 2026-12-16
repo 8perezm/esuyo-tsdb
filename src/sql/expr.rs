@@ -4814,7 +4814,10 @@ impl<'a> Vector<'a> {
                 _ => ScalarRef::Null,
             },
             Vector::FloatSlice(v) => match v.get(i) {
-                Some(x) if !x.is_nan() => ScalarRef::Float(*x),
+                // Canonical bits = storage NULL; an escaped payload
+                // is a computed NaN in a relation chunk (see
+                // `F64Col::get`).
+                Some(x) if x.to_bits() != crate::types::FLOAT_NULL_BITS => ScalarRef::Float(*x),
                 _ => ScalarRef::Null,
             },
             Vector::FloatVec(v) => match v.get(i) {
@@ -5338,7 +5341,15 @@ impl F64Col<'_> {
         match self {
             F64Col::Slice(s) => {
                 let v = s[i];
-                (!v.is_nan()).then_some(v)
+                // Only the canonical quiet-NaN pattern is the NULL
+                // sentinel. Storage slices carry nothing else (any
+                // stored NaN is written canonical), and executor
+                // relation chunks mark a *computed* NaN with an
+                // escaped payload (see FLOAT_NULL_BITS), which must
+                // read here as a genuine value — this is what lets
+                // `stddev`/`avg` over a VALUES/derived column see a
+                // computed NaN instead of skipping it as NULL.
+                (v.to_bits() != crate::types::FLOAT_NULL_BITS).then_some(v)
             }
             F64Col::Real(s) => {
                 let v = s[i];
@@ -5471,7 +5482,7 @@ pub(crate) fn vector_decimal_at(v: &Vector<'_>, i: usize) -> Option<Decimal> {
         Vector::LongVec(s) => s.get(i).copied().flatten().map(Decimal::from_i64),
         Vector::FloatSlice(s) => s
             .get(i)
-            .filter(|x| !x.is_nan())
+            .filter(|x| x.to_bits() != crate::types::FLOAT_NULL_BITS)
             .map(|x| Decimal::from_f64(*x)),
         Vector::RealSlice(s) => s
             .get(i)
@@ -6532,7 +6543,10 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
             s.iter().map(|o| hit(o.is_none())).collect()
         }
         Vector::RealSlice(s) => s.iter().map(|&x| hit(x.is_nan())).collect(),
-        Vector::FloatSlice(s) => s.iter().map(|&x| hit(x.is_nan())).collect(),
+        Vector::FloatSlice(s) => s
+            .iter()
+            .map(|&x| hit(x.to_bits() == crate::types::FLOAT_NULL_BITS))
+            .collect(),
         Vector::FloatVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::SymbolSlice(s) => s.iter().map(|&x| hit(x == SYMBOL_NULL)).collect(),
         Vector::TextVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),

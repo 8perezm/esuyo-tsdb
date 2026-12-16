@@ -550,11 +550,13 @@ fn window_stddev_nonfinite_frame() {
         "SELECT stddev(f) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY ts",
     );
     assert_eq!(rows[0][0], Value::Null, "single-row sample frame: {rows:?}");
-    // Known residual: materialised window relations encode NULL as a
-    // NaN f64 in `RelCol::Float`, so a NaN window result currently
-    // surfaces as NULL (documented in docs/fuzz-sql.md). The finite
-    // recovery below is the H4 behaviour under test.
-    assert_eq!(rows[1][0], Value::Null, "frame with Inf: {rows:?}");
+    // Frame containing Inf: PostgreSQL returns NaN (round-3 F2; the
+    // escaped-NaN relation sentinel keeps it from collapsing to
+    // NULL), and the finite recovery below is the H4 behaviour.
+    assert!(
+        matches!(rows[1][0], Value::Float(x) if x.is_nan()),
+        "frame with Inf must be NaN: {rows:?}"
+    );
     let expect = 1.0f64.sqrt() / 2.0f64.sqrt();
     assert!(
         matches!(rows[2][0], Value::Float(x) if (x - expect).abs() < 1e-12),
@@ -1106,4 +1108,334 @@ fn parallel_chunk_error_precedence() {
             }
         }
     }
+}
+
+/// Round-3 F2: variance aggregates over a NaN input return NaN
+/// (aggregate and window forms, from VALUES/subquery inputs, NULLs
+/// ignored); a sliding frame recovers a finite result once the NaN
+/// row leaves. PostgreSQL 18.7.
+#[test]
+fn f2_variance_over_nan_values_and_window() {
+    let engine = Engine::in_memory();
+    for agg in [
+        "stddev_samp(x)",
+        "stddev_pop(x)",
+        "var_samp(x)",
+        "var_pop(x)",
+        "variance(x)",
+    ] {
+        let v = one_value(
+            &engine,
+            &format!(
+                "SELECT {agg} FROM (VALUES ('NaN'::float8), (1.0::float8), (2.0::float8), (NULL::float8)) v(x)"
+            ),
+        );
+        assert!(
+            matches!(v, Value::Float(f) if f.is_nan()),
+            "{agg} over NaN must be NaN, got {v:?}"
+        );
+    }
+    // Inf likewise (never a clamped finite value).
+    let v = one_value(
+        &engine,
+        "SELECT var_samp(x) FROM (VALUES ('Infinity'::float8), (1.0::float8)) v(x)",
+    );
+    assert!(matches!(v, Value::Float(f) if f.is_nan()), "got {v:?}");
+    // Window: NaN in frame -> NaN; finite again after it leaves.
+    let rows = value_rows(
+        &engine,
+        "SELECT n, stddev_pop(x) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+         FROM (VALUES (1, 'NaN'::float8), (2, 1.0::float8), (3, 2.0::float8), (4, 3.0::float8)) v(n, x) \
+         ORDER BY n",
+    );
+    assert!(
+        matches!(rows[0][1], Value::Float(f) if f.is_nan()),
+        "{:?}",
+        rows[0]
+    );
+    assert!(
+        matches!(rows[1][1], Value::Float(f) if f.is_nan()),
+        "{:?}",
+        rows[1]
+    );
+    assert_eq!(rows[2][1], Value::Float(0.5), "{:?}", rows[2]);
+    assert_eq!(rows[3][1], Value::Float(0.5), "{:?}", rows[3]);
+    // Edge: all-NULL input stays NULL, not NaN.
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT stddev_samp(x) FROM (VALUES (NULL::float8), (NULL::float8)) v(x)"
+        ),
+        Value::Null
+    );
+}
+
+/// Round-3 F3: variance that overflows float8 errors 22003 (not a
+/// NaN result); scaled-but-finite variance succeeds.
+#[test]
+fn f3_variance_overflow_is_22003() {
+    let engine = Engine::in_memory();
+    for agg in ["stddev_samp(x)", "var_samp(x)", "var_pop(x)"] {
+        let sql = format!(
+            "SELECT {agg} FROM (VALUES (1e308::float8), (-1e308::float8), (0.1::float8)) v(x)"
+        );
+        assert!(
+            matches!(engine.execute(&sql), Err(Error::Overflow(_))),
+            "{sql} must error Overflow, got {:?}",
+            engine.execute(&sql)
+        );
+    }
+    // Window form overflows the same way.
+    let sql = "SELECT stddev_pop(x) OVER () FROM (VALUES (1e308::float8), (-1e308::float8), (0.1::float8)) v(x)";
+    assert!(
+        matches!(engine.execute(sql), Err(Error::Overflow(_))),
+        "window overflow must error, got {:?}",
+        engine.execute(sql)
+    );
+    // PostgreSQL's transition overflows on intermediates even when
+    // the final variance is finite (fitted against PG 18.7):
+    // {1e154, -1e154} errors although var_pop would be 1e308.
+    assert!(matches!(
+        engine.execute("SELECT var_pop(x) FROM (VALUES (1e154::float8), (-1e154::float8)) v(x)"),
+        Err(Error::Overflow(_))
+    ));
+    // Finite huge case PG accepts: {1e154, 0, 0} var_samp = 1e308/3.
+    let var = one_value(
+        &engine,
+        "SELECT var_samp(x) FROM (VALUES (1e154::float8), (0.0::float8), (0.0::float8)) v(x)",
+    );
+    assert!(
+        matches!(var, Value::Float(f) if f.is_finite() && (f / (1e308 / 3.0) - 1.0).abs() < 1e-12),
+        "var_samp ~1e308/3, got {var:?}"
+    );
+    // Edge: identical huge values have zero variance when the
+    // running sum stays finite ({5e307, 5e307} -> 0 in PG), but
+    // {1e308, 1e308} errors on the sum overflow in PG too.
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT stddev_samp(x) FROM (VALUES (5e307::float8), (5e307::float8)) v(x)"
+        ),
+        Value::Float(0.0)
+    );
+    assert!(matches!(
+        engine.execute("SELECT stddev_samp(x) FROM (VALUES (1e308::float8), (1e308::float8)) v(x)"),
+        Err(Error::Overflow(_))
+    ));
+}
+
+/// Round-3 F1: every EXCLUDE form parses and matches PG — inline
+/// `EXCLUDE NO OTHERS` (ROWS/RANGE/GROUPS) and exclusions carried
+/// by named windows (all modes, bare `OVER w`, chained, inline
+/// additions over a named base).
+#[test]
+fn f1_exclude_no_others_and_named_windows() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE w (id INT, k INT, v INT, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO w VALUES (1,10,100,1.5),(2,10,200,2.5),(3,20,300,3.5),(4,20,400,4.5),(5,30,500,5.5)",
+    );
+    let second = |sql: &str| -> Vec<Option<String>> {
+        text_rows(&engine, sql)
+            .iter()
+            .map(|r| r[1].clone())
+            .collect()
+    };
+    // Inline NO OTHERS = no exclusion, for every frame unit.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS) FROM w ORDER BY id"),
+        vec![some("300"), some("600"), some("900"), some("1200"), some("900")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS) FROM w ORDER BY id"),
+        vec![some("300"), some("300"), some("1000"), some("1000"), some("1500")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS) FROM w ORDER BY id"),
+        vec![some("300"), some("300"), some("1000"), some("1000"), some("1200")]
+    );
+    // Named-window exclusions: bare OVER w, parenthesised, chained.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER w FROM w WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) ORDER BY id"),
+        vec![some("100"), some("200"), some("600"), some("700"), some("1200")]
+    );
+    // PostgreSQL refuses to copy a framed named window: both the
+    // parenthesised reference and a chained definition over it are
+    // 42P20 (`cannot copy window "w" ...`), while bare `OVER w`
+    // above keeps the frame and its exclusion.
+    for sql in [
+        "SELECT id, sum(v) OVER (w) FROM w WINDOW w AS (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP) ORDER BY id",
+        "SELECT id, sum(v) OVER w2 FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), w2 AS (w) ORDER BY id",
+    ] {
+        match engine.execute(sql) {
+            Err(Error::TypeError(msg)) if msg.contains("cannot copy window") => {}
+            other => panic!("expected cannot-copy-window error for {sql}, got {other:?}"),
+        }
+    }
+    // Copying an unframed named window and adding the frame (with
+    // its exclusion) in the copy is fine.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER w2 FROM w WINDOW w AS (ORDER BY id), w2 AS (w ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) ORDER BY id"),
+        vec![some("200"), some("400"), some("600"), some("800"), some("400")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER w FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS) ORDER BY id"),
+        vec![some("300"), some("600"), some("900"), some("1200"), some("900")]
+    );
+    // Inline frame clauses added over a named base keep working.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (w) FROM w WINDOW w AS (ORDER BY k) ORDER BY id"),
+        vec![
+            some("300"),
+            some("300"),
+            some("1000"),
+            some("1000"),
+            some("1500")
+        ]
+    );
+    // Edge: EXCLUDE in a named definition still requires a frame.
+    assert!(engine
+        .execute(
+            "SELECT id, sum(v) OVER w FROM w WINDOW w AS (ORDER BY k EXCLUDE GROUP) ORDER BY id"
+        )
+        .is_err());
+}
+
+/// Round-3 F4: SAMPLE BY over a timestamptz column keeps the
+/// timestamptz type (OID 1184) and renders the bucket in the
+/// session zone; a plain timestamp column stays naive.
+#[test]
+fn f4_sample_by_timestamptz_keeps_type_and_zone() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE dst (ts TIMESTAMPTZ, v INT)");
+    ok(
+        &engine,
+        "INSERT INTO dst VALUES ('2024-03-10 00:30:00-05'::timestamptz, 1), ('2024-03-10 12:00:00-04'::timestamptz, 2), ('2024-03-11 01:00:00-04'::timestamptz, 3)",
+    );
+    ok(&engine, "SET timezone = 'America/New_York'");
+    let rs = match ok(
+        &engine,
+        "SELECT ts, sum(v) FROM dst SAMPLE BY 1d ORDER BY ts",
+    ) {
+        QueryResult::Rows(rs) => rs,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(
+        rs.column_types[0],
+        SqlType::TimestampTz,
+        "bucket must be timestamptz"
+    );
+    let rows = rs.to_text_rows();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    // Buckets are UTC-day aligned instants rendered in the session
+    // zone: the Mar-10 UTC bucket starts 2024-03-09 19:00 EST.
+    assert!(
+        rows[0][0]
+            .as_deref()
+            .is_some_and(|t| t.starts_with("2024-03-09 19:00")),
+        "{rows:?}"
+    );
+    assert!(
+        rows[0][0].as_deref().is_some_and(|t| t.contains("-05")),
+        "EST offset expected: {rows:?}"
+    );
+    assert_eq!(rows[0][1], some("3"));
+    assert_eq!(rows[1][1], some("3"));
+    // Edge: naive timestamp SAMPLE BY stays timestamp (1114).
+    ok(&engine, "CREATE TABLE nts (ts TIMESTAMP, v INT)");
+    ok(&engine, "INSERT INTO nts VALUES ('2024-01-01 10:00:00', 1)");
+    let rs = match ok(&engine, "SELECT ts, sum(v) FROM nts SAMPLE BY 1d") {
+        QueryResult::Rows(rs) => rs,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(rs.column_types[0], SqlType::Timestamp);
+}
+
+/// Round-3 residual 1: computed NaN survives window/subquery
+/// materialisation (mavg over ±Inf, avg over a VALUES-computed NaN,
+/// GROUP BY on a computed-NaN key); stored NaN still reads NULL.
+#[test]
+fn computed_nan_survives_window_and_subquery() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE m (ts TIMESTAMP, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO m VALUES \
+         ('2024-01-01 00:00:00', 'Infinity'::double precision), \
+         ('2024-01-01 00:01:00', '-Infinity'::double precision), \
+         ('2024-01-01 00:02:00', 1.0), \
+         ('2024-01-01 00:03:00', 3.0)",
+    );
+    let rows = text_rows(
+        &engine,
+        "SELECT mavg(f, 2) OVER (ORDER BY ts) FROM m ORDER BY ts",
+    );
+    assert_eq!(
+        rows[1],
+        vec![some("NaN")],
+        "Inf + -Inf average must be NaN: {rows:?}"
+    );
+    assert_eq!(
+        rows[2],
+        vec![some("-Infinity")],
+        "avg(-Inf, 1) is -Inf: {rows:?}"
+    );
+    assert_eq!(rows[3], vec![some("2")], "{rows:?}");
+    // Window avg over a VALUES-computed NaN.
+    assert!(matches!(
+        one_value(
+            &engine,
+            "SELECT avg(x) OVER () FROM (VALUES ('Infinity'::float8 * 0.0::float8)) v(x)"
+        ),
+        Value::Float(f) if f.is_nan()
+    ));
+    // Aggregate over a subquery-computed NaN.
+    assert!(matches!(
+        one_value(
+            &engine,
+            "SELECT avg(x) FROM (VALUES ('Infinity'::float8 * 0.0::float8), (1.0::float8)) v(x)"
+        ),
+        Value::Float(f) if f.is_nan()
+    ));
+    // GROUP BY treats computed NaNs as one group (PG: NaN = NaN here).
+    let rows = text_rows(
+        &engine,
+        "SELECT x::text, count(*) FROM (VALUES ('Infinity'::float8 * 0.0::float8), ('Infinity'::float8 * 0.0::float8), (1.0::float8)) v(x) GROUP BY x ORDER BY count(*) DESC, x::text",
+    );
+    assert_eq!(rows[0], vec![some("NaN"), some("2")], "{rows:?}");
+    // Edge: stored NaN remains the NULL sentinel (skipped by avg).
+    ok(&engine, "CREATE TABLE s (ts TIMESTAMP, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO s VALUES \
+         ('2024-01-01 00:00:00', 1.0), \
+         ('2024-01-01 00:01:00', 'NaN'::double precision), \
+         ('2024-01-01 00:02:00', 2.0)",
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT avg(f) FROM s"),
+        Value::Float(1.5)
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT f FROM s ORDER BY ts")[1],
+        vec![None]
+    );
+}
+
+/// Round-3 F5: signed-zero text follows PostgreSQL — a negated
+/// numeric zero converts to +0 float8, while genuine float8 -0
+/// (parsed text, unary minus on float8) prints `-0`.
+#[test]
+fn f5_signed_zero_text() {
+    let engine = Engine::in_memory();
+    assert_eq!(one_text(&engine, "SELECT 0.1::float8 * -0.0"), some("0"));
+    assert_eq!(
+        one_text(&engine, "SELECT 0.1::float8 * '-0'::float8"),
+        some("-0")
+    );
+    assert_eq!(one_text(&engine, "SELECT '-0'::float8"), some("-0"));
+    assert_eq!(one_text(&engine, "SELECT -0.0::float8"), some("-0"));
+    assert_eq!(one_text(&engine, "SELECT 0.0::float8 * -1.0"), some("-0"));
+    assert_eq!(one_text(&engine, "SELECT 0.0::float8"), some("0"));
 }
