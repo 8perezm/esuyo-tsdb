@@ -1758,6 +1758,271 @@ pub(crate) fn rewrite_lock_clause_strengths(sql: &str) -> String {
     out
 }
 
+/// Make a FROM-less locking clause (`SELECT 1 FOR UPDATE`, which
+/// PostgreSQL accepts) parseable by sqlparser: without a FROM
+/// clause sqlparser consumes the `FOR` as a bare column alias
+/// and then chokes on `UPDATE`. For every `SELECT` scope that has
+/// a top-level locking clause and no top-level `FROM` (including
+/// scalar subqueries), insert a dummy one-row FROM source before
+/// the first clause keyword (`SELECT 1 FROM (SELECT 1 AS ...) AS
+/// ... FOR UPDATE`). The dummy source contributes no locked table
+/// (lock acquisition resolves real tables only) and cannot be
+/// referenced by the FROM-less projection. Set operations are left
+/// unchanged (locking clauses on them are rejected at plan time).
+pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
+    #[derive(PartialEq)]
+    enum St {
+        Normal,
+        Single,
+        Double,
+        LineComment,
+        BlockComment(usize),
+        Dollar(Vec<u8>),
+    }
+    fn dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start) == Some(&b'$') {
+            if !matches!(bytes.get(start + 1), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+                && bytes.get(start + 1) != Some(&b'$')
+            {
+                return None;
+            }
+            let mut i = start + 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'$') {
+                Some(i + 1 - start)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum TokKind {
+        Word,
+        LParen,
+        RParen,
+        Semi,
+    }
+    struct Tok {
+        start: usize,
+        kind: TokKind,
+        /// Paren nesting *inside* which this token sits (a closing
+        /// paren is recorded at the outer level).
+        depth: i32,
+        /// Lowercase unquoted word (empty for punctuation).
+        word: String,
+    }
+    let bytes = sql.as_bytes();
+    let mut tokens: Vec<Tok> = Vec::new();
+    let mut state = St::Normal;
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match &state {
+            St::Normal => {
+                let b = bytes[i];
+                if b == b'\'' {
+                    state = St::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    state = St::Double;
+                    i += 1;
+                } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    state = St::LineComment;
+                    i += 2;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(1);
+                    i += 2;
+                } else if b == b'$' {
+                    match dollar_tag(bytes, i) {
+                        Some(tag_len) => {
+                            state = St::Dollar(bytes[i..i + tag_len].to_vec());
+                            i += tag_len;
+                        }
+                        None => i += 1,
+                    }
+                } else if b == b'(' {
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::LParen,
+                        depth,
+                        word: String::new(),
+                    });
+                    depth += 1;
+                    i += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::RParen,
+                        depth,
+                        word: String::new(),
+                    });
+                    i += 1;
+                } else if b == b';' {
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::Semi,
+                        depth,
+                        word: String::new(),
+                    });
+                    i += 1;
+                } else if b.is_ascii_alphabetic() || b == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    tokens.push(Tok {
+                        start,
+                        kind: TokKind::Word,
+                        depth,
+                        word: sql[start..i].to_ascii_lowercase(),
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+            St::Single => {
+                if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\'' {
+                        state = St::Normal;
+                    }
+                    i += 1;
+                }
+            }
+            St::Double => {
+                if bytes[i] == b'"' && bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                } else {
+                    if bytes[i] == b'"' {
+                        state = St::Normal;
+                    }
+                    i += 1;
+                }
+            }
+            St::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = St::Normal;
+                }
+                i += 1;
+            }
+            St::BlockComment(d) => {
+                let d = *d;
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(d + 1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state = if d <= 1 {
+                        St::Normal
+                    } else {
+                        St::BlockComment(d - 1)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            St::Dollar(tag) => {
+                if bytes[i..].starts_with(tag.as_slice()) {
+                    i += tag.len();
+                    state = St::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    let mut inserts: Vec<usize> = Vec::new();
+    for sel_idx in 0..tokens.len() {
+        if tokens[sel_idx].kind != TokKind::Word || tokens[sel_idx].word != "select" {
+            continue;
+        }
+        let base = tokens[sel_idx].depth;
+        // Scope ends at the enclosing `)` or at a top-level `;`.
+        let end = ((sel_idx + 1)..tokens.len())
+            .find(|&j| {
+                tokens[j].depth < base
+                    || (tokens[j].kind == TokKind::Semi && tokens[j].depth == base)
+            })
+            .unwrap_or(tokens.len());
+        let direct: Vec<usize> = (sel_idx..end)
+            .filter(|&k| tokens[k].depth == base)
+            .collect();
+        if direct
+            .iter()
+            .any(|&k| tokens[k].kind == TokKind::Word && tokens[k].word == "from")
+        {
+            continue;
+        }
+        if direct.iter().any(|&k| {
+            tokens[k].kind == TokKind::Word
+                && matches!(tokens[k].word.as_str(), "union" | "intersect" | "except")
+        }) {
+            continue;
+        }
+        let mut has_lock = false;
+        for &k in &direct {
+            if tokens[k].kind == TokKind::Word && tokens[k].word == "for" {
+                if let Some(next) = tokens.get(k + 1) {
+                    if next.kind == TokKind::Word
+                        && next.depth == base
+                        && (next.word == "update" || next.word == "share")
+                    {
+                        has_lock = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !has_lock {
+            continue;
+        }
+        const CLAUSE_WORDS: &[&str] = &[
+            "from",
+            "where",
+            "group",
+            "having",
+            "window",
+            "order",
+            "limit",
+            "offset",
+            "fetch",
+            "for",
+            "union",
+            "intersect",
+            "except",
+        ];
+        let Some(first_clause) = direct.iter().copied().find(|&k| {
+            tokens[k].kind == TokKind::Word && CLAUSE_WORDS.contains(&tokens[k].word.as_str())
+        }) else {
+            continue;
+        };
+        let pos = tokens[first_clause].start;
+        if !inserts.contains(&pos) {
+            inserts.push(pos);
+        }
+    }
+    if inserts.is_empty() {
+        return sql.to_string();
+    }
+    inserts.sort_unstable();
+    let mut out = String::with_capacity(sql.len() + inserts.len() * 64);
+    let mut cursor = 0usize;
+    for pos in inserts {
+        out.push_str(&sql[cursor..pos]);
+        out.push_str(" FROM (SELECT 1 AS _esuyo_lock_one) AS _esuyo_lock_src ");
+        cursor = pos;
+    }
+    out.push_str(&sql[cursor..]);
+    out
+}
+
 /// Rewrite `FROM pg_listening_channels()` table factors to a
 /// derived table over the calling session's current channels
 /// (the function is session state, so the rows must be baked at
@@ -7183,16 +7448,15 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // --- pg_locks: live table-granularity row locks ---
     // One row per held lock (granted) plus one per blocked waiter
     // (not granted). `relation`/`objid` carry the table's catalog
-    // oid (0 for tables without one); tuple/page are NULL because
-    // locks are table-granular in this engine (see sql::locks).
+    // oid — the same stable oid `pg_class` reports via
+    // `table_oid` (review N6: never 0 for an existing table).
+    // tuple/page are NULL because locks are table-granular in
+    // this engine (see sql::locks).
     let lock_rows: Vec<Vec<Value>> = engine
         .lock_rows()
         .into_iter()
         .map(|r| {
-            let oid = users
-                .iter()
-                .find(|u| u.name.eq_ignore_ascii_case(&r.table))
-                .map_or(0, |u| u.oid);
+            let oid = table_oid(engine, &r.table);
             vec![
                 txt("tuple"),
                 lng(0),
@@ -9620,6 +9884,84 @@ mod tests {
             .prepare("SELECT x FROM t LIMIT $1")
             .expect("limit prepare");
         assert_eq!(p2.param_count, 1);
+    }
+
+    #[test]
+    fn fromless_locking_clause_rewrite() {
+        // `SELECT 1 FOR UPDATE` is accepted by PostgreSQL but
+        // sqlparser eats FOR as a bare alias without a FROM:
+        // the rewrite inserts a dummy FROM source.
+        let rewritten = rewrite_fromless_locking_clause("SELECT 1 FOR UPDATE");
+        assert!(
+            rewritten.contains("FROM (SELECT 1 AS _esuyo_lock_one)"),
+            "rewritten: {rewritten}"
+        );
+        assert!(rewritten.trim_end().ends_with("FOR UPDATE"), "{rewritten}");
+        // Variants: NOWAIT / SKIP LOCKED / OF / multiple clauses.
+        for sql in [
+            "SELECT 1 FOR UPDATE NOWAIT",
+            "select 1 for share skip locked",
+            "SELECT 1 FOR UPDATE OF t",
+            "SELECT 1 FOR UPDATE OF \"x\"",
+            "SELECT 42 FOR UPDATE; -- trailing comment",
+            "SELECT 1 FOR UPDATE LIMIT 1",
+            "SELECT 1 LIMIT 1 FOR UPDATE",
+            "SELECT (SELECT 1 FOR UPDATE)",
+        ] {
+            let out = rewrite_fromless_locking_clause(sql);
+            assert!(out.contains("_esuyo_lock_src"), "{sql} -> {out}");
+        }
+        // LIMIT before the locking clause: the dummy FROM goes before
+        // LIMIT, not before FOR (review round 2).
+        let lim = rewrite_fromless_locking_clause("SELECT 1 LIMIT 1 FOR UPDATE");
+        assert!(
+            lim.contains("_esuyo_lock_src LIMIT 1 FOR UPDATE"),
+            "LIMIT-before-FOR rewrite: {lim}"
+        );
+        // Multi-clause: only the first FOR gets the dummy FROM.
+        let multi = rewrite_fromless_locking_clause("SELECT 1 FOR UPDATE FOR SHARE");
+        assert_eq!(multi.matches("_esuyo_lock_src").count(), 1, "{multi}");
+
+        // Unchanged shapes: with FROM, no locking clause, string
+        // literals, and non-SELECT statements.
+        for sql in [
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT 1",
+            "SELECT 'for update'",
+            "SELECT 'x' FOR UPDATE FROM t",
+            "UPDATE t SET x = 1 FOR UPDATE",
+        ] {
+            assert_eq!(rewrite_fromless_locking_clause(sql), sql, "{sql}");
+        }
+        // Nested FROM-less scalar/derived subqueries are rewritten in
+        // place (review round 2: `SELECT (SELECT 1 FOR UPDATE)`).
+        let nested = rewrite_fromless_locking_clause("SELECT * FROM (SELECT 1 FOR UPDATE) AS s");
+        assert_eq!(nested.matches("_esuyo_lock_src").count(), 1, "{nested}");
+
+        // End to end: the rewritten FROM-less form executes and
+        // the plain FROM form still locks (covered on the wire
+        // in tests/notify_lock_wire.rs).
+        let e = crate::Engine::in_memory();
+        for sql in [
+            "SELECT 1 FOR UPDATE",
+            "SELECT 1 FOR SHARE NOWAIT",
+            "SELECT 1 FOR UPDATE LIMIT 1",
+            "SELECT 1 LIMIT 1 FOR UPDATE",
+            "SELECT (SELECT 1 FOR UPDATE)",
+        ] {
+            match e.execute(sql).expect("executes") {
+                QueryResult::Rows(rs) => assert_eq!(rs.row_count(), 1, "{sql}"),
+                other => panic!("{sql}: expected rows, got {other:?}"),
+            }
+        }
+        // Unknown `OF` relation is PostgreSQL's 42P01 (review round
+        // 2: was 42804).
+        for sql in ["SELECT 1 FOR UPDATE OF x", "SELECT 1 FOR UPDATE OF \"x\""] {
+            match e.execute(sql) {
+                Err(crate::Error::TableNotFound(name)) => assert_eq!(name, "x", "{sql}"),
+                other => panic!("{sql}: expected TableNotFound(x), got {other:?}"),
+            }
+        }
     }
 
     #[test]

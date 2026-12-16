@@ -130,12 +130,16 @@ pub struct CompressSpec {
 }
 
 /// One extracted whole-statement `VACUUM` (DELETE design §9):
-/// `VACUUM [ANALYZE|(ANALYZE|VERBOSE)] [TABLE] t[, ...] [FOR DATE '…']`.
-/// Empty `tables` = every table. Parsed only at statement start.
+/// `VACUUM [FULL] [ANALYZE|(ANALYZE|VERBOSE|FULL)] [TABLE] t[, ...]
+/// [FOR DATE '…']`. Empty `tables` = every table. Parsed only at
+/// statement start. `full` selects PostgreSQL's `VACUUM FULL`
+/// shape (ACCESS EXCLUSIVE relation lock, review N6); plain
+/// `VACUUM` takes no such lock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VacuumSpec {
     pub tables: Vec<String>,
     pub date: Option<crate::types::Date>,
+    pub full: bool,
 }
 
 /// One extracted whole-statement `BACKUP TO '<dir>'` (online backup):
@@ -2458,17 +2462,36 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                 // ---- VACUUM … (DELETE design §9; statement-start only) ----
                 if upper == "VACUUM" && depth == 0 && i == 0 && extras.vacuum.is_none() {
                     let mut j = i + 1;
-                    // Optional parenthesised options: (ANALYZE|VERBOSE [, ...])
+                    let mut full = false;
+                    // Optional parenthesised options:
+                    // (ANALYZE|VERBOSE|FULL [, ...]) — scan the
+                    // group for FULL (PostgreSQL 16+ option form).
                     if is_sym(toks.get(j), b'(') {
                         let group_end = skip_balanced(&toks, j);
                         if group_end > toks.len() {
                             return Err(Error::Parse("unterminated VACUUM options".to_string()));
                         }
+                        if toks[j + 1..group_end.saturating_sub(1)]
+                            .iter()
+                            .any(|t| is_word(sql, Some(t), "FULL"))
+                        {
+                            full = true;
+                        }
                         j = group_end;
-                    } else if is_word(sql, toks.get(j), "ANALYZE")
-                        || is_word(sql, toks.get(j), "VERBOSE")
-                    {
-                        j += 1;
+                    }
+                    // Bare option words: VACUUM [FULL] [ANALYZE|VERBOSE]
+                    // in any order (legacy PostgreSQL shapes).
+                    loop {
+                        if is_word(sql, toks.get(j), "FULL") {
+                            full = true;
+                            j += 1;
+                        } else if is_word(sql, toks.get(j), "ANALYZE")
+                            || is_word(sql, toks.get(j), "VERBOSE")
+                        {
+                            j += 1;
+                        } else {
+                            break;
+                        }
                     }
                     if is_word(sql, toks.get(j), "TABLE") {
                         j += 1;
@@ -2539,7 +2562,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                         .get(j.saturating_sub(1))
                         .map(|t| t.end)
                         .unwrap_or(tok.end);
-                    extras.vacuum = Some(VacuumSpec { tables, date });
+                    extras.vacuum = Some(VacuumSpec { tables, date, full });
                     edits.push(Edit {
                         start: tok.start,
                         end,
