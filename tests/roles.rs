@@ -2672,3 +2672,111 @@ fn r5_concurrent_role_ddl_disk_engine_no_lost_updates() {
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------
+// Round-6 review regressions (R6-1 .. R6-4)
+// ---------------------------------------------------------------------
+
+/// R6-1 (HIGH): a FROM-clause column-alias list must not disguise an
+/// ungranted physical column as a granted one. `t AS tt(b, a, c)`
+/// renames physical `b` to output `a`; a SELECT(a)-only role must
+/// still be denied (42501), on tables, views and in join conditions.
+#[test]
+fn r6_column_alias_rename_cannot_hide_ungranted_column() {
+    let e = seeded();
+    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT SELECT (a) ON t TO cbr").unwrap();
+    e.execute("CREATE TABLE u6 (a LONG)").unwrap();
+    e.execute("INSERT INTO u6 VALUES (1), (2)").unwrap();
+    e.execute("GRANT SELECT ON u6 TO cbr").unwrap();
+    // Controls: renamed *granted* column stays readable.
+    for sql in [
+        "SELECT tt.x FROM t AS tt(x, y, z)",
+        "SELECT tt.a FROM t AS tt(a, b, c)",
+    ] {
+        e.execute_as_user(sql, 13001, "cbr")
+            .unwrap_or_else(|err| panic!("control {sql}: {err}"));
+    }
+    // Physical b (TEXT) renamed to granted `a`: denied everywhere.
+    for sql in [
+        "SELECT tt.a FROM t AS tt(b, a, c)",
+        "SELECT tt.a FROM t AS tt(b, a, c) WHERE tt.a = 'x'",
+        "SELECT tt.y FROM t AS tt(x, y, z)",
+        // Physical c (DOUBLE) renamed to `a`, read via a join condition.
+        "SELECT tt.a FROM t AS tt(x, y, a) JOIN u6 ON tt.a = u6.a",
+        "SELECT t1.a FROM t t1 JOIN t AS tt(b, a, c) ON t1.a = tt.a",
+    ] {
+        let err = e.execute_as_user(sql, 13001, "cbr").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "alias leak {sql}: {err}");
+    }
+    // View path: same rename over a view whose ACL grants only (a).
+    e.execute("CREATE VIEW v6 AS SELECT a, b, c FROM t")
+        .unwrap();
+    e.execute("CREATE ROLE vwr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT SELECT (a) ON v6 TO vwr").unwrap();
+    e.execute_as_user("SELECT vv.a FROM v6 AS vv(a, b, c)", 13002, "vwr")
+        .unwrap();
+    let err = e
+        .execute_as_user("SELECT vv.a FROM v6 AS vv(b, a, c)", 13002, "vwr")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "view alias leak: {err}");
+}
+
+/// R6-2: `ARRAY(SELECT …)` over user tables must not be erased to
+/// NULL by the pg_compat rewrite before the privilege check; a role
+/// without SELECT gets an error (42501 or unsupported), never rows.
+#[test]
+fn r6_array_subquery_over_user_tables_not_erased() {
+    let e = seeded();
+    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT SELECT (a) ON t TO cbr").unwrap();
+    for sql in [
+        "SELECT ARRAY(SELECT b FROM t)",
+        "SELECT unnest(ARRAY(SELECT b FROM t))",
+        "SELECT a FROM t WHERE a = ANY (ARRAY(SELECT a FROM t WHERE b = 'x'))",
+    ] {
+        let err = e.execute_as_user(sql, 13101, "cbr").unwrap_err();
+        assert!(
+            matches!(sqlstate(&err), "42501" | "0A000"),
+            "ARRAY subquery must not execute unchecked {sql}: {err}"
+        );
+    }
+    // Catalog-only ARRAY subqueries keep the psql-describe degrade.
+    e.execute("SELECT array_to_string(ARRAY(SELECT relname FROM pg_class), ',')")
+        .unwrap();
+}
+
+/// R6-3: pg_stat_statements (cross-user statement statistics) is
+/// superuser-only, like pg_authid/pg_shadow.
+#[test]
+fn r6_pg_stat_statements_superuser_only() {
+    let e = seeded();
+    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'pw'").unwrap();
+    let err = e
+        .execute_as_user("SELECT * FROM pg_stat_statements", 13201, "cbr")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute("SELECT * FROM pg_stat_statements").unwrap();
+}
+
+/// R6-4: ALTER ROLE … SET/RESET (a no-op here) still requires
+/// self/superuser/role-admin — not any login role.
+#[test]
+fn r6_alter_role_set_requires_self_or_admin() {
+    let e = seeded();
+    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE other LOGIN PASSWORD 'pw'").unwrap();
+    let err = e
+        .execute_as_user(
+            "ALTER ROLE cbr SET statement_timeout = '1s'",
+            13301,
+            "other",
+        )
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Self and superuser forms stay accepted.
+    e.execute_as_user("ALTER ROLE cbr SET statement_timeout = '1s'", 13302, "cbr")
+        .unwrap();
+    e.execute("ALTER ROLE cbr SET statement_timeout = '2s'")
+        .unwrap();
+}

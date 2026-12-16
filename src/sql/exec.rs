@@ -30456,6 +30456,7 @@ fn execute_with_windows(
                 qualifier: String::new(),
                 underlying: None,
                 name: format!("__window_{id}"),
+                physical_name: format!("__window_{id}"),
                 ty: def.ty,
             }),
     );
@@ -30997,6 +30998,7 @@ fn sample_synthetic_parts(
         qualifier: String::new(),
         underlying: None,
         name: ts_name.clone(),
+        physical_name: ts_name.clone(),
         ty: SqlType::Timestamp,
     });
     for item in &mut out_plan.projection {
@@ -35521,6 +35523,7 @@ fn source_output_columns(
                     qualifier: qualifier.clone(),
                     underlying: underlying.clone(),
                     name: c.name.clone(),
+                    physical_name: c.name.clone(),
                     ty: SqlType::from_column_def(c),
                 })
                 .collect();

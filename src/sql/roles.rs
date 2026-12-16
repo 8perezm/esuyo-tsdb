@@ -4229,12 +4229,19 @@ impl crate::Engine {
             );
         }
         // SET / RESET configuration forms: accepted as no-ops
-        // (documented; role config storage is out of scope).
-        if cur.peek_word() == Some("set") {
-            cur.pos += 1;
-            return command("ALTER ROLE");
-        }
-        if cur.peek_word() == Some("reset") {
+        // (documented; role config storage is out of scope), but
+        // only for oneself / superuser / role admins (R6-4 — these
+        // previously acked for any login role before any check).
+        if matches!(cur.peek_word(), Some("set") | Some("reset")) {
+            if self.enforcement_active(ident)
+                && !ident.superuser
+                && ident.current_user != name
+                && !self.can_admin_role(ident, &name)
+            {
+                return Err(permission_denied(
+                    "must be superuser (or the role itself) to alter a role",
+                ));
+            }
             cur.pos += 1;
             return command("ALTER ROLE");
         }
@@ -5986,7 +5993,10 @@ fn priv_attribute_select(
             None => c.quals.get(&col.qualifier).cloned(),
         };
         if let Some(t) = table {
-            c.add_col(&t, &col.name);
+            // R6-1: attribute by the *physical* column name in the
+            // underlying relation, never the FROM-alias output name
+            // (a rename can disguise physical `b` as granted `a`).
+            c.add_col(&t, &col.physical_name);
         }
     }
 }
@@ -6030,22 +6040,28 @@ fn priv_walk_select(
     }
 }
 
-/// Output columns of a FROM source as `(underlying table, name)`
-/// pairs, for join-ON attribution. Derived/CTE sides attribute to
-/// `None` (their inner walk covers the base tables); view sides to
-/// the view name; table sides through the engine schema.
+/// Output columns of a FROM source as `(underlying table, physical
+/// name, output name)` triples, for join-ON attribution. Derived/CTE
+/// sides attribute to `None` (their inner walk covers the base
+/// tables); view sides to the view name; table sides through the
+/// engine schema. R6-1: attribution uses the *physical* name (the
+/// relation's own column, before FROM-alias renames); the output
+/// name is kept only for `USING` matching.
 fn priv_source_output(
     eng: Option<&crate::Engine>,
     source: &SourcePlan,
-) -> Vec<(Option<String>, String)> {
+) -> Vec<(Option<String>, String, String)> {
     fn renamed(
-        mut cols: Vec<(Option<String>, String)>,
+        mut cols: Vec<(Option<String>, String, String)>,
         aliases: &[String],
-    ) -> Vec<(Option<String>, String)> {
+    ) -> Vec<(Option<String>, String, String)> {
         for (col, alias) in cols.iter_mut().zip(aliases.iter()) {
-            col.1 = alias.clone();
+            col.2 = alias.clone();
         }
         cols
+    }
+    fn triple(table: Option<String>, physical: String) -> (Option<String>, String, String) {
+        (table, physical.clone(), physical)
     }
     match source {
         SourcePlan::Table {
@@ -6064,7 +6080,7 @@ fn priv_source_output(
                 .map(|h| {
                     h.schema()
                         .iter()
-                        .map(|cd| (Some(name.clone()), cd.name.clone()))
+                        .map(|cd| triple(Some(name.clone()), cd.name.clone()))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -6076,10 +6092,18 @@ fn priv_source_output(
             view,
             ..
         } => {
-            let cols: Vec<(Option<String>, String)> = query
+            let view_cols: Vec<String> = match (eng, view) {
+                (Some(engine), Some(v)) => engine.view_columns(v),
+                _ => Vec::new(),
+            };
+            let cols: Vec<(Option<String>, String, String)> = query
                 .output_names()
                 .into_iter()
-                .map(|n| (view.clone(), n))
+                .enumerate()
+                .map(|(i, n)| {
+                    let physical = view_cols.get(i).cloned().unwrap_or(n);
+                    triple(view.clone(), physical)
+                })
                 .collect();
             renamed(cols, column_aliases)
         }
@@ -6089,12 +6113,15 @@ fn priv_source_output(
             cte_column_aliases,
             ..
         } => {
-            let cols: Vec<(Option<String>, String)> = query
+            let cols: Vec<(Option<String>, String, String)> = query
                 .output_names()
                 .into_iter()
-                .map(|n| (None, n))
+                .enumerate()
+                .map(|(i, n)| {
+                    let physical = cte_column_aliases.get(i).cloned().unwrap_or(n);
+                    triple(None, physical)
+                })
                 .collect();
-            let cols = renamed(cols, cte_column_aliases);
             renamed(cols, column_aliases)
         }
         SourcePlan::Join { output, .. } => output
@@ -6107,20 +6134,20 @@ fn priv_source_output(
                         None
                     }
                 });
-                (table, col.name.clone())
+                (table, col.physical_name.clone(), col.name.clone())
             })
             .collect(),
     }
 }
 
 fn priv_attribute_against(
-    cols: &[(Option<String>, String)],
+    cols: &[(Option<String>, String, String)],
     idxs: &std::collections::BTreeSet<usize>,
     c: &mut PrivCollector,
 ) {
     for &idx in idxs {
-        if let Some((Some(table), name)) = cols.get(idx) {
-            c.add_col(table, name);
+        if let Some((Some(table), physical, _)) = cols.get(idx) {
+            c.add_col(table, physical);
         }
     }
 }
@@ -6185,7 +6212,7 @@ fn priv_walk_source(
             // need SELECT coverage on their underlying tables.
             let left_cols = priv_source_output(eng, left);
             let right_cols = priv_source_output(eng, right);
-            let mut combined: Vec<(Option<String>, String)> = Vec::new();
+            let mut combined: Vec<(Option<String>, String, String)> = Vec::new();
             combined.extend(left_cols.iter().cloned());
             combined.extend(right_cols.iter().cloned());
             if let Some(on_expr) = on {
@@ -6195,10 +6222,12 @@ fn priv_walk_source(
                 priv_walk_expr(eng, on_expr, c, depth + 1);
             }
             for u in using {
-                for (table, name) in &combined {
-                    if name == u {
+                for (table, physical, output) in &combined {
+                    // USING matches on the output name; the grant
+                    // check needs the physical column (R6-1).
+                    if output == u {
                         if let Some(t) = table {
-                            c.add_col(t, name);
+                            c.add_col(t, physical);
                         }
                     }
                 }
@@ -6474,6 +6503,10 @@ impl crate::Engine {
                     self.require_superuser(ident, "select from pg_authid")?;
                 } else if t.eq_ignore_ascii_case("pg_shadow") {
                     self.require_superuser(ident, "select from pg_shadow")?;
+                } else if t.eq_ignore_ascii_case("pg_stat_statements") {
+                    // R6-3: cross-user statement statistics are
+                    // superuser-only (PostgreSQL pg_read_all_stats).
+                    self.require_superuser(ident, "select from pg_stat_statements")?;
                 }
                 continue;
             }
@@ -6636,6 +6669,8 @@ impl crate::Engine {
                     self.require_superuser(ident, "select from pg_authid")?;
                 } else if t.eq_ignore_ascii_case("pg_shadow") {
                     self.require_superuser(ident, "select from pg_shadow")?;
+                } else if t.eq_ignore_ascii_case("pg_stat_statements") {
+                    self.require_superuser(ident, "select from pg_stat_statements")?;
                 }
                 continue;
             }

@@ -3591,8 +3591,25 @@ fn rewrite_expr(
         if func_last_name(f).eq_ignore_ascii_case("array")
             && matches!(f.args, sast::FunctionArguments::Subquery(_))
         {
-            *expr = sast::Expr::Value(sast::Value::Null.into());
-            return;
+            // R6-2: only degrade catalog-only subqueries. A subquery
+            // over user tables must reach the planner (which either
+            // privilege-checks it or refuses it) — erasing it to NULL
+            // here silently bypassed the column-privilege collector.
+            let catalog_only = match &f.args {
+                sast::FunctionArguments::Subquery(q) => {
+                    super::roles::extract_from_tables(&q.to_string())
+                        .iter()
+                        .all(|t| {
+                            is_virtual_name(t)
+                                || (!engine.table_exists(t) && !engine.view_exists(t))
+                        })
+                }
+                _ => false,
+            };
+            if catalog_only {
+                *expr = sast::Expr::Value(sast::Value::Null.into());
+                return;
+            }
         }
     }
     // pgjdbc getTypeInfo shape:

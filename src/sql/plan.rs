@@ -525,6 +525,7 @@ impl QueryPlan {
             .map(|(name, ty)| CombinedColumn {
                 qualifier: String::new(),
                 underlying: None,
+                physical_name: name.clone(),
                 name,
                 ty,
             })
@@ -546,6 +547,15 @@ pub struct CombinedColumn {
     pub underlying: Option<String>,
     /// Column name.
     pub name: String,
+    /// Physical column name in the underlying relation (`underlying`
+    /// table/view), before FROM-clause alias renames
+    /// (`apply_column_aliases` never touches this; only
+    /// relation-defining renames — a view's own column list, a CTE
+    /// definition's column list — update it). The privilege collector
+    /// attributes column grants by this name, so renaming an
+    /// ungranted column to a granted alias cannot smuggle it past
+    /// the check (review R6-1).
+    pub physical_name: String,
     /// Column type.
     pub ty: SqlType,
 }
@@ -1090,6 +1100,7 @@ fn columns_from_schema(
             qualifier: qualifier.to_string(),
             underlying: underlying.clone(),
             name: c.name.clone(),
+            physical_name: c.name.clone(),
             ty: SqlType::from_column_def(c),
         })
         .collect()
@@ -2797,6 +2808,10 @@ fn udf_param_columns(params: &[super::udf::UdfParam]) -> Vec<CombinedColumn> {
             qualifier: String::new(),
             underlying: None,
             name: p
+                .name
+                .clone()
+                .unwrap_or_else(|| super::udf::synthetic_param_name(i)),
+            physical_name: p
                 .name
                 .clone()
                 .unwrap_or_else(|| super::udf::synthetic_param_name(i)),
@@ -5043,6 +5058,7 @@ fn plan_insert(
                     qualifier: qualifier.clone(),
                     underlying: underlying.clone(),
                     name: def.name.clone(),
+                    physical_name: def.name.clone(),
                     ty: SqlType::from_column_def(def),
                 })
                 .collect();
@@ -5149,6 +5165,7 @@ fn plan_on_conflict(
         qualifier: "excluded".to_string(),
         underlying: None,
         name: def.name.clone(),
+        physical_name: def.name.clone(),
         ty: SqlType::from_column_def(def),
     }));
     let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
@@ -6774,6 +6791,7 @@ fn apply_outer_order_limit(
                     .map(|(name, ty)| CombinedColumn {
                         qualifier: String::new(),
                         underlying: None,
+                        physical_name: name.clone(),
                         name,
                         ty,
                     })
@@ -6836,6 +6854,7 @@ fn apply_outer_order_limit(
                     .map(|(name, ty)| CombinedColumn {
                         qualifier: String::new(),
                         underlying: None,
+                        physical_name: name.clone(),
                         name,
                         ty,
                     })
@@ -7571,7 +7590,10 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
     Ok(QueryPlan::Select(Box::new(outer)))
 }
 
-/// Apply `alias(c1, c2, ...)` column renames positionally.
+/// Apply `alias(c1, c2, ...)` column renames positionally. These are
+/// FROM-clause renames: they change the output `name` only, never
+/// `physical_name` (the privilege collector needs the physical name
+/// — review R6-1).
 fn apply_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Result<()> {
     if aliases.len() > cols.len() {
         return type_error(format!(
@@ -7582,6 +7604,18 @@ fn apply_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Resu
     }
     for (col, alias) in cols.iter_mut().zip(aliases.iter()) {
         col.name = alias.clone();
+    }
+    Ok(())
+}
+
+/// Relation-defining renames (a view's own column list
+/// `CREATE VIEW v(x, y) AS …`, a CTE definition's column list):
+/// these names *are* the relation's columns for privilege purposes,
+/// so they update `physical_name` as well as `name` (review R6-1).
+fn apply_relation_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Result<()> {
+    apply_column_aliases(cols, aliases)?;
+    for (col, alias) in cols.iter_mut().zip(aliases.iter()) {
+        col.physical_name = alias.clone();
     }
     Ok(())
 }
@@ -8020,7 +8054,7 @@ fn plan_table_factor(
             if let Some((body, cte_cols)) = ctx.lookup_cte(&table) {
                 let mut cols = body.output_columns();
                 if !cte_cols.is_empty() {
-                    apply_column_aliases(&mut cols, cte_cols)?;
+                    apply_relation_column_aliases(&mut cols, cte_cols)?;
                 }
                 let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
                 for col in &mut cols {
@@ -8095,7 +8129,7 @@ fn plan_table_factor(
                 // use-site `AS alias(c1, ...)` renames on top of it.
                 let view_cols = engine.view_columns(&table);
                 if !view_cols.is_empty() {
-                    apply_column_aliases(&mut cols, &view_cols)?;
+                    apply_relation_column_aliases(&mut cols, &view_cols)?;
                 }
                 apply_column_aliases(&mut cols, &col_aliases)?;
                 return Ok((
@@ -9716,6 +9750,7 @@ fn plan_select_inner(
             .map(|(name, ty)| CombinedColumn {
                 qualifier: String::new(),
                 underlying: None,
+                physical_name: name.clone(),
                 name,
                 ty,
             })
