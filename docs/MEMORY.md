@@ -97,6 +97,28 @@ separate, older guard: they still reject a *finished* result over the
 given size and are off by default. They are not a substitute for the
 budgets described here.
 
+## What the defaults do on a 16 GiB host (round-5 note)
+
+The defaults above are `min(RAM/8, 4 GiB)` per query and
+`min(RAM/4, 4 GiB)` in total. On a 16 GiB host those evaluate to
+**2 GiB per query** and 4 GiB total. The pre-parse VALUES estimate
+for a 1,000,000-row single-column list is
+`rows*512 + atoms*3072 + atom bytes` = **3,585,000,000 bytes**
+(measured cost model, `pg_compat::check_values_row_cap`), which
+exceeds the 2 GiB per-query default, so on a 16 GiB host a
+1M-row VALUES query is now **refused with `53200` before the AST
+is built** (fast, no large allocation), where on a large host
+(≥32 GiB, where the per-query default reaches the 4 GiB cap) the
+same query is allowed and does allocate its ~3.3 GB. Roughly
+half a million narrow rows (~1.8 GB estimate) still fits the
+16 GiB default. This is a deliberate, documented behaviour
+change of the lower defaults: operators who legitimately need
+1M-row VALUES lists on a 16 GiB host raise
+`--query-memory-limit-bytes` / `ESUYO_QUERY_MEMORY_LIMIT_BYTES`
+(and the total, if several such queries run concurrently)
+accordingly; the estimate is conservative, so a refused query
+may in reality have fitted.
+
 ## Trade-offs and limitations
 
 - The guard counts retained bytes at allocation checkpoints, not real

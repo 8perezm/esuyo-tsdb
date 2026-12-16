@@ -1,9 +1,12 @@
-# Authentication throttling (round-4 redesign)
+# Authentication throttling (round-4 redesign, round-5 global layer)
 
 Status: implemented in `src/auth_throttle.rs`, wired into the
 PostgreSQL-wire door (`src/pg/mod.rs`), the gateway
 (`src/gateway/session.rs`) and the replication handshake
 (`src/repl/net.rs`). Supersedes the round-3 `reserve_for` design.
+Round 5 (review-wirefuzz5 F1/F2/F3) adds the global per-username
+layer described in the round-5 section below; the round-4
+"verify first, only failures pay" rule is unchanged throughout.
 
 ## The round-3/4 bug
 
@@ -62,11 +65,11 @@ Properties by construction:
   component is keyed by `(IP, username)`, not globally by
   username: the pair wait can never exceed `user_max_delay`, and
   an attacker on another address cannot delay a victim's attempts
-  (correct or wrong) from the victim's own address at all. The
-  cost of dropping the old global soft key is that credential
-  stuffing spread over many IPs is bounded per-IP (each address
-  gets its own threshold/backoff) rather than per-account; that is
-  the accepted trade for removing the account-lockout vector.
+  (correct or wrong) from the victim's own address at all. (As
+  originally shipped in round 4 this also meant credential
+  stuffing spread over many IPs was bounded only per-IP; round 5
+  closes that - see below - with a global per-username layer
+  that is still failure-only.)
 - **(c) Parallelism buys nothing.** The claim is atomic: in a
   burst, failures claim successive backoff steps (1 s, 2 s, 4 s,
   ...) in claim order instead of sharing one short slot, so at
@@ -79,9 +82,15 @@ Properties by construction:
   without checking it. What the cap bounds is held tasks and
   queued delay, which is what made the old design exhaust
   connections and lock out legitimate users.)
-- **(d) Success resets.** `record_success` clears the IP/pair
-  failure counters at once; in-flight delayed failures keep only
-  their (already-claimed) outstanding slot until answered.
+- **(d) Success resets (round 5: partially).** `record_success`
+  removes the `(IP, username)` pair counter at once, but only
+  *halves* the per-IP counter (F3: a valid low-privilege account
+  on the same IP must not zero the backoff against another
+  account - 30 s halving to a ~2 s-class component instead of
+  restarting) and halves the global per-username counter and its
+  rate debt (F1 trade-off below). In-flight delayed failures
+  keep only their (already-claimed) outstanding slot until
+  answered.
 - **(e) Uniform doors.** PG wire (multi-round SCRAM/MD5/cleartext:
   the claim happens on the final, failing round, before the error
   response is returned to pgwire), gateway (claim inside
@@ -99,8 +108,94 @@ is preserved.
 Configuration: `ESUYO_AUTH_THROTTLE=off`,
 `ESUYO_AUTH_THROTTLE_THRESHOLD`, `ESUYO_AUTH_THROTTLE_BASE_MS`,
 `ESUYO_AUTH_THROTTLE_MAX_MS`, `ESUYO_AUTH_THROTTLE_USER_MAX_MS`,
-`ESUYO_AUTH_THROTTLE_MAX_OUTSTANDING` (see `ThrottleConfig`).
+`ESUYO_AUTH_THROTTLE_MAX_OUTSTANDING`,
+`ESUYO_AUTH_THROTTLE_GLOBAL_THRESHOLD`,
+`ESUYO_AUTH_THROTTLE_GLOBAL_WINDOW_SECS`,
+`ESUYO_AUTH_THROTTLE_GLOBAL_RATE_PER_SEC`,
+`ESUYO_AUTH_THROTTLE_GLOBAL_MAX_OUTSTANDING` and
+`ESUYO_AUTH_THROTTLE_MAX_TRACKED` (see `ThrottleConfig`).
 With throttling off, `claim_failure` always returns a zero delay.
+
+## Round 5: global per-username layer (F1), hard caps (F2), success halving (F3)
+
+Review-wirefuzz5 measured the round-4 trade directly: with the
+global per-username key gone, 120 wrong guesses against one user
+ran at ~120/s from one address but ~4,377/s from 100 addresses
+(accelerated knobs), versus ~18/s even from 100 addresses for the
+previous round-3 design. Per-IP throttling alone gives a
+distributed attacker a fresh free threshold per address. The fix
+keeps the round-4 invariant - **a correct password is never
+delayed, by anything, ever** - and re-adds global resistance
+entirely on the failure side:
+
+1. **Global exponential backoff.** One counter per *presented*
+   username (all source IPs together). After
+   `global_threshold` (default **10**) failures, a failure pays
+   base (1 s) doubling per failure, capped at `user_max_delay`
+   (**2 s**, the owner's documented soft cap). The counter
+   resets after `global_window` (default **600 s**) with no
+   failure for that username (idle decay, applied on the next
+   failure and virtually in `delay_for`).
+2. **Global failure-response rate (GCRA).** At most
+   `global_rate_per_sec` (default **20**) failure responses per
+   second per username across all addresses, with a burst
+   allowance of `global_threshold`. A failure beyond the burst
+   is assigned the next slot `1/rate` after the previous slot
+   (theoretical-arrival-time accounting), so 100 addresses
+   cannot complete more than ~20 guesses/s against one username
+   no matter how parallel they are - the exponential cap alone
+   would still allow `concurrency / cap` guesses/s. At most
+   `global_max_outstanding` (default **64**) delayed failures
+   per username may sleep at once across all addresses; beyond
+   that the failure is refused immediately with `53300`
+   (counting neither a slot nor a failure, exactly like the
+   per-IP cap). With the defaults the worst added wait is the
+   queue horizon `64 x 50 ms + 2 s`, bounded and charged only to
+   wrong attempts.
+3. **`record_success` halves, never zeroes, the shared
+   counters.** The pair counter is removed. The per-IP counter
+   is halved (F3). The global counter and its GCRA debt are
+   halved toward now. Rationale for not zeroing the global
+   counter on a victim success: zeroing would hand anyone who
+   can trigger one legitimate login a completely fresh guess
+   allowance, so a deep attack (40 failures) would drop to zero
+   instead of merely to 20 (still in backoff) - and an attacker
+   who actually knows the password needs no guesses regardless.
+   Halving is the documented trade: repeated legitimate logins
+   do drain a counter, but each success only halves it.
+4. **Hard memory caps (F2).** Each map - by-IP, by-(IP,user),
+   by-user - is capped at `max_tracked` (default **50,000**
+   entries). Inserting a new key at the cap evicts a batch of
+   the oldest *idle* entries (nothing sleeping) down to 90% of
+   the cap, one scan per batch. The 1 h TTL prune remains, but
+   the maps are now hard-bounded even with nothing expired:
+   100,000 distinct usernames cannot grow them past ~50,000
+   entries each. Documented cost: an attacker flooding 50k
+   distinct usernames can evict a victim's global counter
+   (oldest idle first); that only degrades guessing resistance
+   while the flood runs, and correct logins are unaffected.
+5. **No enumeration oracle.** The global key is the presented
+   username string. A nonexistent user and a real user with the
+   same failure history get byte-identical counters, slots,
+   delays and error text - existence is never consulted. (The
+   presented string is the only input; an attacker probing two
+   different names sees two independent, identically-shaped
+   counters.) Re-probed in round 6: unknown vs known timing and
+   text remain identical.
+
+Threat model, honestly: a distributed attacker against one
+username is now limited to ~20 verified guesses/s (plus the
+2 s-class backoff for low-concurrency sequential attackers,
+~0.5/s) at default knobs, from any number of addresses; a
+single-address attacker is limited further by the per-IP
+backoff/caps as before. What this does *not* do: password
+guessing against *many different usernames* is still bounded
+only per-IP/per-pair (each name has its own global counter,
+by design - a single global pool would let an attacker exhaust
+it and delay failures for unrelated users, and the memory caps
+bound the per-name state instead). Correct logins remain
+immune to all of it, including a full global queue: they never
+claim a slot.
 
 ## Companion change: VALUES AST charging (round 4, B2)
 
