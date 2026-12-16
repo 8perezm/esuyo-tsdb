@@ -868,13 +868,22 @@ async fn serve_listener(
     conn_registry: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 ) {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_REPL_CONNECTIONS));
-    // M-4: failed handshake proofs are throttled per source IP (the
-    // username key is the presented node id, which is unauthenticated
-    // and therefore only a soft signal - see `AuthThrottle`).
+    // M-4: failed handshake proofs are throttled by source address;
+    // the unauthenticated node id is only an additional pair dimension.
     let auth_throttle = Arc::new(crate::auth_throttle::AuthThrottle::from_env());
+    let total_cap = MAX_REPL_CONNECTIONS.saturating_add(
+        (auth_throttle.parked_total_limit() as usize)
+            .saturating_mul(3)
+            .saturating_add(1024),
+    );
+    let total_sem = Arc::new(tokio::sync::Semaphore::new(total_cap));
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let total_permit = match Arc::clone(&total_sem).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
                 // Bound concurrent connection tasks (including
                 // long-lived Subscribe sessions) before spawning.
                 let permit = match Arc::clone(&semaphore).try_acquire_owned() {
@@ -889,8 +898,8 @@ async fn serve_listener(
                 let sec = secret.clone();
                 let throttle = Arc::clone(&auth_throttle);
                 let handle = tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = handle_conn(stream, peer, eng, st, sec, throttle).await;
+                    let _total_permit = total_permit;
+                    let _ = handle_conn(stream, peer, eng, st, sec, throttle, permit).await;
                 });
                 // Tracked so NodeHandle::shutdown drops the socket
                 // (see NodeHandle::conns); finished handles pruned.
@@ -927,6 +936,7 @@ fn log_version_refusal(message: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn do_handshake_server(
     read: &mut tokio::net::tcp::OwnedReadHalf,
     write: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -935,6 +945,7 @@ async fn do_handshake_server(
     peer_is_loopback: bool,
     auth_throttle: &crate::auth_throttle::AuthThrottle,
     peer_ip: std::net::IpAddr,
+    permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<HelloInfo> {
     let nonce_server = random_nonce()?;
     let term_server = state.term();
@@ -984,40 +995,35 @@ async fn do_handshake_server(
         &node_server,
         &node_id,
     );
-    // M-4 / B3 (round 4): verify FIRST, throttle only failures.
-    // A legitimate peer presenting the correct shared secret must
-    // never wait behind wrong attempts from other addresses (or
-    // its own): the HMAC check below runs immediately, a match
-    // resets the failure state, and only a mismatch claims a
-    // delayed slot (capped per IP; beyond the cap the peer is
-    // refused immediately with the too-many-attempts error and no
-    // task is held sleeping). The presented node id is
-    // unauthenticated, so it only ever scopes the soft
-    // per-(IP, node) component; the hard key is the IP.
+    // Round 6: the global throttle key is the SOURCE ADDRESS, never
+    // the unauthenticated attacker-chosen node id (rotating the id
+    // cannot buy a fresh global counter). The node id remains only
+    // an additional soft pair dimension. Verify first; only a
+    // verified mismatch parks (or, with the parked budget full, is
+    // held until the horizon and closed with no answer).
     match secret {
         Some(sec) => {
             let expected = hmac256(sec, &[CLIENT_PROOF_LABEL, &transcript]);
             if !crate::rng::constant_time_eq(&expected, &proof) {
+                let global_key = format!("repl-src:{peer_ip}");
                 if auth_throttle.enabled() {
-                    match auth_throttle.claim_failure(peer_ip, &node_id) {
-                        crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
+                    match auth_throttle.claim_failure_scoped(peer_ip, &node_id, &global_key) {
+                        crate::auth_throttle::FailureDecision::Delayed(wait, failure) => {
                             if !wait.is_zero() {
+                                let _ = permit.take();
                                 tokio::time::sleep(wait).await;
                             }
-                            drop(permit);
+                            drop(failure);
                             let msg = "authentication failed: client proof mismatch \
                                        (wrong cluster secret or unauthenticated/old-format peer refused)";
                             let _ =
                                 write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg))
                                     .await;
                         }
-                        crate::auth_throttle::FailureDecision::TooMany => {
-                            let _ = write_plain_frame_timeout(
-                                write,
-                                MSG_ERROR,
-                                &handshake_error(crate::auth_throttle::TOO_MANY_ATTEMPTS_MESSAGE),
-                            )
-                            .await;
+                        crate::auth_throttle::FailureDecision::DropAfter(wait) => {
+                            let _ = permit.take();
+                            tokio::time::sleep(wait).await;
+                            // No answer after the horizon hold.
                         }
                     }
                 } else {
@@ -1028,7 +1034,7 @@ async fn do_handshake_server(
                 }
                 return Err(Error::Repl("replication authentication failed".into()));
             }
-            auth_throttle.record_success(peer_ip, &node_id);
+            auth_throttle.record_success_scoped(peer_ip, &node_id, &format!("repl-src:{peer_ip}"));
         }
         None => {
             if !peer_is_loopback {
@@ -1077,7 +1083,9 @@ async fn handle_conn(
     state: Arc<ReplState>,
     secret: Option<Vec<u8>>,
     auth_throttle: Arc<crate::auth_throttle::AuthThrottle>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
+    let mut permit = Some(permit);
     let (mut read, mut write) = stream.into_split();
     let hello = do_handshake_server(
         &mut read,
@@ -1087,6 +1095,7 @@ async fn handle_conn(
         peer.ip().is_loopback(),
         &auth_throttle,
         peer.ip(),
+        &mut permit,
     )
     .await?;
     let HelloInfo {

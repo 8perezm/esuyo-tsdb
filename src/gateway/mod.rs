@@ -612,6 +612,14 @@ pub async fn start(config: GatewayConfig) -> std::io::Result<GatewayHandle> {
     let cancel_registry: CancelRegistry = Arc::new(Mutex::new(HashMap::new()));
     let pid_alloc = Arc::new(PidAllocator::new());
     let semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
+    // Total accepted-socket ceiling: normal pre-auth + authenticated
+    // sessions plus parked/overflow-held failures.
+    let total_cap = config.max_connections.max(1).saturating_add(
+        (cluster.auth_throttle.parked_total_limit() as usize)
+            .saturating_mul(3)
+            .saturating_add(1024),
+    );
+    let total_sem = Arc::new(Semaphore::new(total_cap));
     let cfg = Arc::new(config);
     let cluster_task = Arc::clone(&cluster);
     let task = tokio::spawn(async move {
@@ -621,6 +629,10 @@ pub async fn start(config: GatewayConfig) -> std::io::Result<GatewayHandle> {
                 accepted = listener.accept() => {
                     let (stream, peer) = match accepted {
                         Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    let total_permit = match Arc::clone(&total_sem).try_acquire_owned() {
+                        Ok(p) => p,
                         Err(_) => continue,
                     };
                     let permit = match Arc::clone(&semaphore).try_acquire_owned() {
@@ -640,11 +652,11 @@ pub async fn start(config: GatewayConfig) -> std::io::Result<GatewayHandle> {
                     let alloc = Arc::clone(&pid_alloc);
                     let conn_guard = cluster_task.metrics_registry().connection_guard();
                     tokio::spawn(async move {
-                        let _permit = permit;
+                        let _total_permit = total_permit;
                         let _conn_guard = conn_guard;
                         // CancelRequests arrive on their own connections.
                         let _ = session::handle_connection(
-                            stream, peer, cluster2, cfg2, reg, alloc,
+                            stream, peer, cluster2, cfg2, reg, alloc, Some(permit),
                         )
                         .await;
                     });

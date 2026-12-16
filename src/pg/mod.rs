@@ -958,6 +958,28 @@ impl StartupHandler for TrustStartupHandler {
 /// `AuthThrottle::claim_failure`).
 struct AuthAttemptUser(String);
 
+/// Round 6: the connection's `max_connections` permit, stored in the
+/// client extensions so the startup handler can release it before
+/// parking a verified failure (a parked failure holds no permit).
+struct PermitSlot(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+impl PermitSlot {
+    fn new(permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
+        PermitSlot(Arc::new(std::sync::Mutex::new(permit)))
+    }
+
+    fn release(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            let _ = g.take();
+        }
+    }
+}
+
+/// Marker set when a budget-full verified failure has finished its
+/// horizon hold: handle_connection closes the socket without writing
+/// any PostgreSQL error frame.
+struct SilentAuthDrop;
+
 /// Dispatches startup handling to the concrete handler for the
 /// configured auth mode.
 struct EnumStartupHandler {
@@ -1038,23 +1060,32 @@ impl StartupHandler for EnumStartupHandler {
                     }
                 }
                 Err(_) => {
-                    // The attempt actually failed: claim its delay
-                    // slot atomically (parallel bursts stagger
-                    // instead of sharing one slot; beyond the
-                    // per-IP outstanding cap the failure is refused
-                    // immediately with the too-many-attempts error
-                    // and no task is held sleeping).
+                    // The attempt actually failed: park its answer
+                    // until the GCRA/backoff slot. The max_connections
+                    // permit is released first so parked failures can
+                    // never exhaust the connection pool, and the parked
+                    // budget is tracked separately by the throttle.
                     match throttle.claim_failure(ip, &presented_user) {
                         crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
                             if !wait.is_zero() {
+                                if let Some(slot) = client.session_extensions().get::<PermitSlot>()
+                                {
+                                    slot.release();
+                                }
                                 tokio::time::sleep(wait).await;
                             }
                             drop(permit);
                         }
-                        crate::auth_throttle::FailureDecision::TooMany => {
-                            return Err(PgWireError::UserError(Box::new(err_info(
-                                "53300",
-                                crate::auth_throttle::TOO_MANY_ATTEMPTS_MESSAGE.to_string(),
+                        crate::auth_throttle::FailureDecision::DropAfter(wait) => {
+                            if let Some(slot) = client.session_extensions().get::<PermitSlot>() {
+                                slot.release();
+                            }
+                            tokio::time::sleep(wait).await;
+                            client
+                                .session_extensions()
+                                .insert::<SilentAuthDrop>(SilentAuthDrop);
+                            return Err(PgWireError::ApiError(Box::new(std::io::Error::other(
+                                "parked authentication drop",
                             ))));
                         }
                     }
@@ -8168,55 +8199,72 @@ async fn accept_loop(
     semaphore: Arc<Semaphore>,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
+    // Total accepted-socket ceiling: normal pre-auth + authenticated
+    // sessions (`max_connections`) plus parked/overflow-held sockets.
+    // Parked failures release their `max_connections` permit, so this
+    // is what bounds file descriptors. Beyond the ceiling a new TCP
+    // connection is closed immediately (never an auth answer).
+    let total_cap = inner.config.max_connections.max(1).saturating_add(
+        (inner.auth_throttle.parked_total_limit() as usize)
+            .saturating_mul(3)
+            .saturating_add(1024),
+    );
+    let total_sem = Arc::new(Semaphore::new(total_cap));
     loop {
         let accepted = tokio::select! {
             _ = &mut shutdown_rx => break,
             res = listener.accept() => res,
         };
         match accepted {
-            Ok((stream, _addr)) => match semaphore.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    if inner.config.log_queries {
-                        eprintln!(
-                            "[esuyo-pg] connection acquired ({} permits left)",
-                            semaphore.available_permits()
-                        );
+            Ok((stream, _addr)) => {
+                let total_permit = match total_sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        if inner.config.log_queries {
+                            eprintln!(
+                                "[esuyo-pg] connection acquired ({} permits left)",
+                                semaphore.available_permits()
+                            );
+                        }
+                        let inner_clone = inner.clone();
+                        let conn_guard = inner.engine.metrics_registry().connection_guard();
+                        tokio::spawn(async move {
+                            let _total_permit = total_permit;
+                            let _conn_guard = conn_guard;
+                            handle_connection(stream, inner_clone, Some(permit)).await;
+                        });
                     }
-                    let inner_clone = inner.clone();
-                    let conn_guard = inner.engine.metrics_registry().connection_guard();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _conn_guard = conn_guard;
-                        handle_connection(stream, inner_clone).await;
-                    });
-                }
-                Err(_) => {
-                    if inner.config.log_queries {
-                        eprintln!("[esuyo-pg] connection limit reached; rejecting");
-                    }
-                    tokio::spawn(async move {
-                        let mut stream = stream;
-                        let frame = too_many_connections_frame();
-                        let _ = stream.write_all(&frame).await;
-                        let _ = stream.shutdown().await;
-                        // Drain whatever the client already sent (usually
-                        // its startup packet) before dropping the socket:
-                        // closing with unread receive data triggers a TCP
-                        // RST that can discard the 53300 frame above before
-                        // the client reads it.
-                        let mut buf = [0u8; 1024];
-                        let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                            loop {
-                                match stream.read(&mut buf).await {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
+                    Err(_) => {
+                        if inner.config.log_queries {
+                            eprintln!("[esuyo-pg] connection limit reached; rejecting");
+                        }
+                        tokio::spawn(async move {
+                            let mut stream = stream;
+                            let frame = too_many_connections_frame();
+                            let _ = stream.write_all(&frame).await;
+                            let _ = stream.shutdown().await;
+                            // Drain whatever the client already sent (usually
+                            // its startup packet) before dropping the socket:
+                            // closing with unread receive data triggers a TCP
+                            // RST that can discard the 53300 frame above before
+                            // the client reads it.
+                            let mut buf = [0u8; 1024];
+                            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                                loop {
+                                    match stream.read(&mut buf).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {}
+                                    }
                                 }
-                            }
-                        })
-                        .await;
-                    });
+                            })
+                            .await;
+                        });
+                    }
                 }
-            },
+            }
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -8751,7 +8799,11 @@ async fn pump_pending_notifications(
     true
 }
 
-async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
+async fn handle_connection(
+    tcp: TcpStream,
+    inner: Arc<ServerInner>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
     let _ = tcp.set_nodelay(true);
     let peer_addr = match tcp.peer_addr() {
         Ok(addr) => addr,
@@ -8770,6 +8822,11 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         limited,
         PgWireMessageServerCodec::new(DefaultClient::new(peer_addr, false)),
     );
+    socket
+        .codec()
+        .client_info
+        .session_extensions()
+        .insert::<PermitSlot>(PermitSlot::new(permit));
     // Push the write backpressure boundary out from tokio-util's
     // 8 KiB default (see WRITE_BACKPRESSURE_BYTES): large results
     // would otherwise flush the socket every ~85 rows. The buffer
@@ -8933,6 +8990,17 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         )
         .await;
         if let Err(e) = result {
+            if socket
+                .codec()
+                .client_info
+                .session_extensions()
+                .get::<SilentAuthDrop>()
+                .is_some()
+            {
+                // Parked-budget-full verified failure: close with no
+                // answer after the horizon hold.
+                break;
+            }
             let fatal = e.is_fatal();
             if process_error(&mut socket, e, is_extended).await.is_err() {
                 break;

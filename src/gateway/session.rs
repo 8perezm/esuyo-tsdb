@@ -663,6 +663,8 @@ struct StartupParams {
     options: String,
 }
 
+pub type PermitSlot = std::sync::Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
 pub async fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -670,7 +672,12 @@ pub async fn handle_connection(
     cfg: std::sync::Arc<GatewayConfig>,
     registry: CancelRegistry,
     pid_alloc: std::sync::Arc<PidAllocator>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> GwResult<()> {
+    // Round 6: the max_connections permit is released before a
+    // verified failure is parked (parked failures have their own
+    // budget in AuthThrottle and must never exhaust the pool).
+    let permit_slot: PermitSlot = std::sync::Arc::new(std::sync::Mutex::new(permit));
     // One fixed deadline covers negotiation and every auth read below,
     // so repeated SSL/GSS requests or trickled bytes cannot extend it.
     let auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
@@ -832,6 +839,7 @@ pub async fn handle_connection(
                             "password authentication failed for user \"{}\"",
                             params.user
                         ),
+                        &permit_slot,
                     )
                     .await;
                     return Ok(());
@@ -876,6 +884,7 @@ pub async fn handle_connection(
                             "password authentication failed for user \"{}\"",
                             params.user
                         ),
+                        &permit_slot,
                     )
                     .await;
                     return Ok(());
@@ -995,6 +1004,7 @@ pub async fn handle_connection(
                             "password authentication failed for user \"{}\"",
                             params.user
                         ),
+                        &permit_slot,
                     )
                     .await;
                     return Ok(());
@@ -1104,6 +1114,7 @@ pub async fn handle_connection(
 /// When the per-IP queue of delayed failures is full, the failure
 /// is refused immediately with the standard too-many-attempts error
 /// (`53300`) and no task is held sleeping.
+#[allow(clippy::too_many_arguments)]
 async fn write_auth_failure<W>(
     stream: &mut W,
     throttle: &crate::auth_throttle::AuthThrottle,
@@ -1112,6 +1123,7 @@ async fn write_auth_failure<W>(
     user: &str,
     code: &str,
     message: &str,
+    permit_slot: &PermitSlot,
 ) where
     W: tokio::io::AsyncWrite + Unpin,
 {
@@ -1119,20 +1131,18 @@ async fn write_auth_failure<W>(
         match throttle.claim_failure(peer_ip, user) {
             crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
                 if !wait.is_zero() {
+                    if let Ok(mut g) = permit_slot.lock() {
+                        let _ = g.take();
+                    }
                     tokio::time::sleep(wait).await;
                 }
                 drop(permit);
             }
-            crate::auth_throttle::FailureDecision::TooMany => {
-                let _ = proto::write_raw(
-                    stream,
-                    &proto::msg_error_response(
-                        "53300",
-                        "FATAL",
-                        crate::auth_throttle::TOO_MANY_ATTEMPTS_MESSAGE,
-                    ),
-                )
-                .await;
+            crate::auth_throttle::FailureDecision::DropAfter(wait) => {
+                if let Ok(mut g) = permit_slot.lock() {
+                    let _ = g.take();
+                }
+                tokio::time::sleep(wait).await;
                 return;
             }
         }
