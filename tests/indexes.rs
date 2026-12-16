@@ -2329,7 +2329,6 @@ mod server_tests {
             Arc::clone(&leader),
             Arc::clone(&lstate),
             NodeConfig {
-                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: None,
@@ -2346,7 +2345,6 @@ mod server_tests {
             Arc::clone(&follower),
             Arc::clone(&fstate),
             NodeConfig {
-                allow_insecure_loopback: false,
                 secret: Some(secret),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: Some(laddr),
