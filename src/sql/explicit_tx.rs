@@ -42,6 +42,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::sql::catalog::{Backend, MemColumn, MemSymbols, TableHandle};
 use crate::sql::exec::{commit_copy_txs, extend_column_data, truncate_column, CopyTxState};
+use crate::sql::locks::LockMode;
 use crate::sql::mem_budget;
 use crate::types::{ColumnData, Date, SYMBOL_NULL};
 use crate::CancelToken;
@@ -64,6 +65,13 @@ pub(crate) struct StagedTable {
     /// `SchemaChanged` (40001) instead of landing rows shaped for
     /// the wrong schema (review D1).
     schema_version: u64,
+    /// Target table identity + layout generation captured when rows
+    /// were staged (review round 2 N2): DROP+CREATE / CREATE OR
+    /// REPLACE / ALTER swap the catalog handle and TRUNCATE bumps the
+    /// layout generation, so COMMIT rejects the stale buffer with
+    /// retryable `SchemaChanged` (40001) instead of silently losing it.
+    handle: Option<Arc<TableHandle>>,
+    layout_generation: u64,
 }
 
 /// One savepoint's snapshot of the staging buffer: per-(table,
@@ -80,9 +88,12 @@ struct SavepointSnapshot {
     notify_len: usize,
     /// Staged LISTEN/UNLISTEN op count at capture time.
     listen_len: usize,
-    /// Row-lock count at capture time: ROLLBACK TO releases locks
-    /// taken after the savepoint.
-    lock_count: usize,
+    /// Full row-lock snapshot (`(table, mode)` per held lock) at
+    /// capture time: ROLLBACK TO — and the immediate subtransaction
+    /// abort on a statement error — restores exactly this set and
+    /// these strengths (review N3). A bare entry count cannot
+    /// express a mode upgraded after the savepoint.
+    locks: Vec<(String, LockMode)>,
 }
 
 /// Staged state of one session's open explicit transaction.
@@ -104,6 +115,11 @@ pub(crate) struct ExplicitTxState {
     /// A statement failed inside this block: PostgreSQL then reports
     /// `idle in transaction (aborted)` until COMMIT/ROLLBACK (N12).
     aborted: bool,
+    /// Tables touched by immediate statements (UPDATE/DELETE/keyed
+    /// INSERT) in this block, with the table handle identity and
+    /// layout generation captured at statement start. COMMIT validates
+    /// they still match the catalog (review round 2 N2).
+    touched: Vec<(String, Arc<TableHandle>, u64)>,
 }
 
 /// Normalise a savepoint name the way PostgreSQL folds identifiers:
@@ -218,16 +234,46 @@ impl crate::Engine {
         self.explicit_txs_lock().contains_key(&session_id)
     }
 
-    /// Mark the session's block aborted after a statement error. The
-    /// wire layer reports `idle in transaction (aborted)` until the
-    /// block ends (N12).
+    /// Mark the session's block aborted after a statement error
+    /// (review N1). The wire layer reports `idle in transaction
+    /// (aborted)` until the block ends (N12), and — as in
+    /// PostgreSQL — the failed statement's subtransaction ends
+    /// *now*, not at ROLLBACK: locks taken after the innermost
+    /// savepoint are released (modes restored to the savepoint
+    /// snapshot) and notifications staged after it are discarded,
+    /// immediately. Locks/notifications from before the savepoint
+    /// survive untouched. With no savepoint, everything is
+    /// released/discarded at once. This covers every error path
+    /// the wire layer funnels through here: statement/constraint
+    /// errors, cancel/timeout (57014), and the deadlock victim
+    /// (40P01, marked by the lock layer before the error is
+    /// returned so the sessions it blocked wake immediately).
+    /// Idempotent: statements rejected with 25P02 while aborted
+    /// re-mark without further effect.
     pub(crate) fn explicit_tx_mark_aborted(&self, session_id: u64) {
         if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(tx) = self.explicit_txs_lock().get_mut(&session_id) {
+        let (notify_len, listen_len, keep) = {
+            let mut map = self.explicit_txs_lock();
+            let Some(tx) = map.get_mut(&session_id) else {
+                return;
+            };
             tx.aborted = true;
-        }
+            match tx.savepoints.last() {
+                Some(sp) => (sp.notify_len, sp.listen_len, sp.locks.clone()),
+                None => (0, 0, Vec::new()),
+            }
+        };
+        // A snapshot entry whose table was dropped meanwhile must
+        // not resurrect as an orphan `pg_locks` row.
+        let keep: Vec<(String, LockMode)> = keep
+            .into_iter()
+            .filter(|(t, _)| self.lookup_table(t).is_ok())
+            .collect();
+        self.notify_hub
+            .tx_truncate(session_id, notify_len, listen_len);
+        self.row_locks.restore_snapshot(session_id, &keep);
     }
 
     /// Whether the session's block is in PostgreSQL's aborted state.
@@ -407,12 +453,17 @@ impl crate::Engine {
         partitions: Vec<(Date, Vec<ColumnData>)>,
         limit_override: Option<u64>,
     ) -> Result<u64> {
-        // The table's schema version right now, resolved before
-        // taking the buffer lock (0 when the table no longer
-        // resolves — commit then fails the lookup itself).
-        let current_version = self
-            .lookup_table(table)
+        // The table's current handle, schema version and layout
+        // generation, resolved before taking the buffer lock (commit
+        // then rejects a stale identity/generation with 40001).
+        let current_handle = self.lookup_table(table).ok();
+        let current_version = current_handle
+            .as_ref()
             .map(|h| h.schema_version())
+            .unwrap_or(0);
+        let current_layout = current_handle
+            .as_ref()
+            .map(|h| h.layout_generation())
             .unwrap_or(0);
         let added_rows: u64 = partitions
             .iter()
@@ -452,24 +503,43 @@ impl crate::Engine {
             // merge-zip against new-shape columns — rebase cleanly.
             entry.partitions.clear();
             entry.schema_version = current_version;
-        } else if current_version != 0
-            && entry.schema_version != 0
-            && entry.schema_version != current_version
-        {
-            // Rows already staged were built against another schema
-            // version (a CONCURRENT ALTER; this session's own ALTER
-            // publish-firsts the buffer before bumping). Merging
-            // would misalign columns — fail this statement loud;
-            // the block enters the failed state and COMMIT/ROLLBACK
-            // discards everything staged.
-            return Err(Error::SchemaChanged(format!(
-                "table {table:?} changed schema since rows were staged in \
-                 this transaction (version {} -> {}); retry the statement \
-                 after COMMIT or ROLLBACK",
-                entry.schema_version, current_version
-            )));
-        } else if entry.schema_version == 0 {
-            entry.schema_version = current_version;
+            entry.handle = current_handle.clone();
+            entry.layout_generation = current_layout;
+        } else {
+            let same_table = match (&entry.handle, &current_handle) {
+                (Some(a), Some(b)) => {
+                    Arc::ptr_eq(a, b)
+                        && !b.is_retired()
+                        && entry.layout_generation == current_layout
+                }
+                _ => false,
+            };
+            if !same_table {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} was replaced or truncated since rows were \
+                     staged in this transaction; whole transaction discarded — \
+                     retry after re-staging"
+                )));
+            }
+            if current_version != 0
+                && entry.schema_version != 0
+                && entry.schema_version != current_version
+            {
+                // Rows already staged were built against another schema
+                // version (a CONCURRENT ALTER; this session's own ALTER
+                // publish-firsts the buffer before bumping). Merging
+                // would misalign columns — fail this statement loud;
+                // the block enters the failed state and COMMIT/ROLLBACK
+                // discards everything staged.
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} changed schema since rows were staged in \
+                     this transaction (version {} -> {}); retry the statement \
+                     after COMMIT or ROLLBACK",
+                    entry.schema_version, current_version
+                )));
+            } else if entry.schema_version == 0 {
+                entry.schema_version = current_version;
+            }
         }
         merge_partitions(&mut entry.partitions, partitions);
         entry.rows += added_rows;
@@ -497,7 +567,7 @@ impl crate::Engine {
         }
         let notify_len = self.notify_hub.tx_len(session_id);
         let listen_len = self.notify_hub.tx_listen_len(session_id);
-        let lock_count = self.row_locks.lock_count(session_id);
+        let locks = self.row_locks.locks_snapshot(session_id);
         st.savepoints.push(SavepointSnapshot {
             name,
             lens,
@@ -505,7 +575,7 @@ impl crate::Engine {
             bytes: st.bytes,
             notify_len,
             listen_len,
-            lock_count,
+            locks,
         });
         Ok(())
     }
@@ -581,19 +651,28 @@ impl crate::Engine {
         }
         st.rows = snap_rows;
         st.bytes = snap_bytes;
+        // Rolling back to a savepoint clears the aborted state
+        // (PostgreSQL semantics) — the wire layer mirrors this on
+        // its transaction status.
+        st.aborted = false;
         // Notifications staged and locks taken after the savepoint
-        // are discarded/released (PostgreSQL semantics).
-        let (notify_len, listen_len, lock_count) = {
+        // are discarded/released, and modes upgraded after it are
+        // restored to the snapshot (PostgreSQL semantics, N3).
+        let (notify_len, listen_len, keep) = {
             let sp = &st.savepoints[pos];
-            (sp.notify_len, sp.listen_len, sp.lock_count)
+            (sp.notify_len, sp.listen_len, sp.locks.clone())
         };
         // Savepoints established after the target are destroyed;
         // the target itself survives (PostgreSQL semantics).
         st.savepoints.truncate(pos + 1);
         drop(map);
+        let keep: Vec<(String, LockMode)> = keep
+            .into_iter()
+            .filter(|(t, _)| self.lookup_table(t).is_ok())
+            .collect();
         self.notify_hub
             .tx_truncate(session_id, notify_len, listen_len);
-        self.row_locks.release_after(session_id, lock_count);
+        self.row_locks.restore_snapshot(session_id, &keep);
         Ok(())
     }
 
@@ -620,6 +699,63 @@ impl crate::Engine {
         removed.map_or_else(Vec::new, |st| st.non_tx_effects)
     }
 
+    /// Record that an immediate statement in this block touched
+    /// `table` against `handle` at `layout_generation` (review round
+    /// 2 N2). COMMIT checks the catalog still holds that exact handle
+    /// at that generation (and it is not retired).
+    pub(crate) fn explicit_tx_record_touched(
+        &self,
+        session_id: u64,
+        table: &str,
+        handle: Arc<TableHandle>,
+        layout_generation: u64,
+    ) {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut map = self.explicit_txs_lock();
+        if let Some(st) = map.get_mut(&session_id) {
+            if !st.touched.iter().any(|(t, _, _)| t == table) {
+                st.touched
+                    .push((table.to_string(), handle, layout_generation));
+            }
+        }
+    }
+
+    /// Validate the tables touched by immediate statements in the
+    /// block: a DROP+CREATE / CREATE OR REPLACE / ALTER / RENAME /
+    /// TRUNCATE since the statement ran makes the COMMIT fail with
+    /// retryable `SchemaChanged` (40001) instead of silently
+    /// succeeding after losing that statement's effect (N2).
+    fn explicit_tx_validate_touched(
+        &self,
+        touched: &[(String, Arc<TableHandle>, u64)],
+    ) -> Result<()> {
+        for (name, handle, layout_generation) in touched {
+            let current = match self.lookup_table(name) {
+                Ok(h) => h,
+                Err(_) => {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {name:?} was dropped or renamed since it was \
+                         modified in this transaction; whole transaction \
+                         discarded — retry after re-staging"
+                    )))
+                }
+            };
+            if !Arc::ptr_eq(&current, handle)
+                || current.is_retired()
+                || current.layout_generation() != *layout_generation
+            {
+                return Err(Error::SchemaChanged(format!(
+                    "table {name:?} was replaced or truncated since it was \
+                     modified in this transaction; whole transaction discarded \
+                     — retry after re-staging"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Publish every staged table all-or-nothing through the
     /// atomic-COPY substrate (`commit_copy_txs`): land failures
     /// abort every transaction (nothing published), a single
@@ -642,7 +778,28 @@ impl crate::Engine {
             if staged.rows == 0 {
                 continue;
             }
-            let handle = self.lookup_table(&name)?;
+            let handle = match self.lookup_table(&name) {
+                Ok(h) => h,
+                Err(_) => {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {name:?} was dropped or renamed since rows were \
+                         staged in this transaction; whole transaction discarded \
+                         — retry after re-staging"
+                    )))
+                }
+            };
+            if let Some(expected) = &staged.handle {
+                if !Arc::ptr_eq(&handle, expected)
+                    || handle.is_retired()
+                    || handle.layout_generation() != staged.layout_generation
+                {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {name:?} was replaced or truncated since rows were \
+                         staged in this transaction; whole transaction discarded \
+                         — retry after re-staging"
+                    )));
+                }
+            }
             // A concurrent ALTER since staging changed the schema
             // the rows were built against: fail the whole COMMIT
             // with 40001 before landing anything (nothing was
@@ -728,10 +885,10 @@ impl crate::Engine {
         // staged NOTIFYs publish only on success (below), and row
         // locks are released unconditionally.
         let (notifications, listen_ops) = self.notify_hub.tx_take(session_id);
-        let result = if st.rows == 0 {
-            Ok(0)
-        } else {
-            self.explicit_tx_commit_tables(st.tables, cancel)
+        let result = match self.explicit_tx_validate_touched(&st.touched) {
+            Err(e) => Err(e),
+            Ok(()) if st.rows == 0 => Ok(0),
+            Ok(()) => self.explicit_tx_commit_tables(st.tables, cancel),
         };
         self.row_locks.release_all(session_id);
         match result {
@@ -797,11 +954,11 @@ impl crate::Engine {
                 // un-stage them, only discard what came after.
                 let notify_len = self.notify_hub.tx_len(session_id);
                 let listen_len = self.notify_hub.tx_listen_len(session_id);
-                let lock_count = self.row_locks.lock_count(session_id);
+                let locks = self.row_locks.locks_snapshot(session_id);
                 for sp in st.savepoints.iter_mut() {
                     sp.notify_len = notify_len;
                     sp.listen_len = listen_len;
-                    sp.lock_count = lock_count;
+                    sp.locks.clone_from(&locks);
                 }
                 let mut map = self.explicit_txs_lock();
                 map.insert(session_id, st);
@@ -1085,6 +1242,58 @@ mod tests {
         assert!(!engine.explicit_tx_buffer_nonempty(sid));
         engine.explicit_tx_rollback(sid);
         let _ = ColumnType::Long;
+    }
+
+    #[test]
+    fn mark_aborted_releases_only_post_savepoint_locks() {
+        // Review N1/N3 (engine level): a statement error inside a
+        // savepoint immediately releases locks taken after it and
+        // restores pre-savepoint strengths; without a savepoint
+        // everything goes at once. ROLLBACK TO then clears the
+        // aborted flag and keeps the pre-savepoint lock.
+        use crate::sql::locks::{LockMode, LockWait};
+        let engine = test_engine();
+        let sid = 91;
+        engine.explicit_tx_begin(sid);
+        engine
+            .row_locks
+            .acquire(sid, 91, "t", LockMode::Share, LockWait::Wait, None)
+            .expect("pre-savepoint share");
+        engine.explicit_tx_savepoint(sid, "s1").expect("savepoint");
+        engine
+            .row_locks
+            .acquire(sid, 91, "t", LockMode::Update, LockWait::Wait, None)
+            .expect("post-savepoint upgrade");
+        engine
+            .row_locks
+            .acquire(sid, 91, "u", LockMode::Update, LockWait::Wait, None)
+            .expect("post-savepoint u");
+        engine.explicit_tx_mark_aborted(sid);
+        assert!(engine.explicit_tx_is_aborted(sid));
+        assert_eq!(
+            engine.row_locks.locks_snapshot(sid),
+            vec![("t".to_string(), LockMode::Share)],
+            "only the pre-savepoint lock at its original strength survives"
+        );
+        engine
+            .explicit_tx_rollback_to_savepoint(sid, "s1")
+            .expect("rollback to");
+        assert!(!engine.explicit_tx_is_aborted(sid), "aborted clears");
+        assert_eq!(engine.row_locks.locks_snapshot(sid).len(), 1);
+        engine.explicit_tx_rollback(sid);
+
+        // No savepoint: everything released at the error.
+        engine.explicit_tx_begin(sid);
+        engine
+            .row_locks
+            .acquire(sid, 91, "t", LockMode::Update, LockWait::Wait, None)
+            .expect("lock");
+        engine.explicit_tx_mark_aborted(sid);
+        assert!(
+            engine.row_locks.locks_snapshot(sid).is_empty(),
+            "no-savepoint abort releases all locks immediately"
+        );
+        engine.explicit_tx_rollback(sid);
     }
 
     #[test]
