@@ -1,0 +1,22 @@
+race10.py (10 attempts of round-4 race: 60 concurrent CREATE ROLE + 120 REVOKE races)
+Server: miguel@192.168.5.40, trust server 19953, load average ~10-20.
+
+0 81.5s missing 0 lost 0
+1 9.6s  missing 0 lost 0
+2 8.9s  missing 0 lost 0
+3 10.8s missing 0 lost 0
+4 9.1s  missing 0 lost 0
+5 TIMEOUT (>90s)
+6 TIMEOUT (>90s)
+7 62.0s missing 0 lost 0
+8 11.1s missing 0 lost 0
+9 24.1s missing 0 lost 0
+
+AGG {"rounds": 8, "missing": 0, "errors": 0, "lost": 0, "timeouts": 2,
+     "elapsed": [81.5, 9.6, 8.9, 10.8, 9.1, 62.0, 11.1, 24.1]}
+
+Clean single round (race_clean.out): 60/60 roles created, 0 errors, 0 missing,
+0 lost REVOKEs in 120 rounds, 14.0s total.
+Interpretation: no lost-update/correctness failure (R4-3 fix holds), but 2/10
+rounds exceeded 90s -> R5-4 liveness problem. A detached 100-round aggregation
+did not produce results within the review window.
