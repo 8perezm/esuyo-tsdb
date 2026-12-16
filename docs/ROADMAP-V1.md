@@ -74,6 +74,8 @@ A feature is merged only after all of these:
 6. New WAL record kinds are registered in `WAL-KINDS.md` and do not clash with
    another branch.
 
+The full rulebook for the leader and the workers (limits, reviews, gates, machines, batches, lessons) is `docs/AGENT-ORCHESTRATION.md`.
+
 ## 3. On `main` now
 
 Storage and ingest

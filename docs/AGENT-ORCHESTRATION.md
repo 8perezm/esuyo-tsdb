@@ -1,0 +1,173 @@
+# How the work is orchestrated
+
+The rules the leader (Claude, in the owner's session) follows when it plans work,
+hands it to worker models, checks it and puts it on `main`. The owner can read
+this to know what to expect, and change any rule by saying so. The record of what
+is happening right now is `ROADMAP-V1.md`; this file is the rulebook.
+
+Private material (prices, benchmark numbers, usage figures, credentials) is kept
+outside the repository and is not repeated here.
+
+## 1. Roles
+
+- **Owner**: decides scope, trade-offs and anything that changes behaviour a user
+  can see (for example error versus NULL, a dependency, a security trade-off).
+- **Leader**: plans, writes the briefs, launches and watches workers, reads and
+  checks what they report without trusting it, merges, runs the final gates and
+  pushes `main`. The leader does not do the hands-on build work if a worker can.
+- **Workers**: separate model sessions (OpenCode, agent `builder`), each in its
+  own git worktree and branch. They write code, tests and reports. They cannot
+  commit, merge, delete or push; the leader does.
+- **Reviewers**: workers whose job is to disprove a branch. A reviewer is never
+  the same model as the author.
+
+## 2. Limits
+
+- **At most 4 workers at once.** More would only compete for the two machines.
+- **Models**: only `muse-ember-1.1` (builds and fixes), `hy4-flash` (reviews,
+  volume work, documentation, gates) and `deepseek-v4.1-flash` (the hardest
+  concurrency and crash problems, and adversarial security reviews). The paid
+  ids, never the `-free` ones. Banned by the owner: Muse Spark, Subq Savant,
+  MiMo, other DeepSeek ids.
+- **DeepSeek hours (owner, 2026-12-16)**: on weekdays do not start or resume a
+  DeepSeek worker between 22:30 and 10:00 UTC; use it again from 10:00. Weekends
+  have no peak hours and it may start at any time. A DeepSeek worker already
+  running may finish, and its brief must end before 01:00 UTC on a weekday night.
+- **No automatic fallback** to another model. If a session is cut off by the
+  provider, the leader resumes the same session later, or says so and uses
+  another allowed model.
+- **Resume instead of restart**: a resumed session keeps its context and cache.
+- Every worker gets a **time limit** (usually 2 to 3 hours) and a deadline for
+  starting new runs, so that a report always exists.
+
+## 3. Life of a change
+
+1. **Brief.** One tight task, the files to read first, the proof required, the
+   time limit, the ports and directories it may use, and a list of what is
+   forbidden. The brief ends with: report plainly what was not done.
+2. **Branch.** A new worktree and branch from the right base (a review branches
+   from the branch it reviews, never from an integration branch).
+3. **Build.** The author works, runs targeted tests, then fmt, clippy and the full
+   suite, and writes a report with exact rerun commands.
+4. **Collect.** The leader reads the whole report, commits the worker's tree,
+   merges the current `main` into the branch, and runs a compile check of **all
+   targets, tests included**, even when the merge was clean.
+5. **Independent review.** A different model reproduces the claims, attacks the
+   change, measures speed against `main`, and returns **GO or NO-GO** with the
+   deciding evidence, severities, and what it did not do.
+6. **Fix rounds** until the review says GO. A NO-GO is normal; every round is
+   scored.
+7. **Gates on the integration tree.** The reviewed branches are merged into one
+   tree and tested together: fmt, clippy with warnings as errors, the full suite,
+   chaos seeds (standalone and Raft), and real client programs (standalone and
+   Raft).
+8. **Merge and push.** The tested commit is merged into `main`; the leader checks
+   that the code on `main` is byte-for-byte the code that was tested, then pushes.
+   Pushing `main` after passing gates is authorised; force pushes are not, and
+   nothing else is pushed.
+9. **Record.** `ROADMAP-V1.md` is updated at every event, and the worker is scored.
+
+## 4. Reviews
+
+- A reviewer **reproduces, not reads**: it reruns the author's claims on its own
+  build, then tries to break the change with its own harness.
+- It compares **release with release**, against `main`, with several alternations
+  under a quiet-machine wrapper; anything over 3% against `main` is a finding.
+- It must say **what it did not do**. Honest gaps are scored higher than a
+  confident report with holes.
+- Findings are classed: blocks the merge regardless; needs an owner decision;
+  fix later. Owner decisions are written with the measured numbers so the owner
+  can decide without guessing.
+- Security reviews measure the real attack (rates, lockouts, bypasses), not the
+  design on paper.
+
+## 5. Gates
+
+Nothing reaches `main` without all of these on the final merged tree:
+
+1. `cargo fmt --check` and `cargo clippy --all-features --all-targets -- -D warnings`.
+2. The full test suite, with the number of tests passed recorded. A flaky test is
+   named, rerun, and logged in the roadmap; it is never ignored silently.
+3. Chaos runs (kill and power-cut style) for a single node and for a Raft cluster.
+4. Real client programs against a single node and a cluster.
+5. For performance-sensitive changes, a speed table against `main`.
+
+## 6. Machines and resources
+
+- Two Linux machines are approved: the **benchmark server** (shared with other
+  work; everything lives under one directory; **the free disk floor is exactly
+  20 GB and is never lowered**; the leader alerts at 27 GB) and the **benchmark
+  laptop** (a RAM disk for builds; its SSD is spared: no run data there).
+- Build and test discipline for workers: the standard build environment (no
+  debug info, no incremental builds), one target directory per worker, a lock so
+  only one cargo build runs at a time, **at most two full suites at once** on the
+  server and **never a full suite on the laptop**, delete test executables after
+  every run, wait with one long blocking command instead of polling.
+- Never touch other people's files or the system's services; never stop the
+  shared OpenCode service; never write the owner's data directory.
+- **Before stopping a process, check which working directory it belongs to.** Stop
+  only processes the leader's workers started, by process id, never by pattern.
+- Timing numbers are only taken under the quiet wrapper, on the laptop.
+
+## 7. Watching
+
+- **Hourly check, every hour a worker runs** (owner's standing order): for each
+  worker, hours running, idle minutes, last words and command; load, locks and
+  disk on both machines. The leader judges each worker (progressing, stuck,
+  looping, past its limit) and acts: unblock, redirect, give a deadline, stop or
+  leave.
+- Monitors for: a worker leaving the active list, server disk below 27 GB,
+  laptop RAM disk above 90%.
+- A worker that ends its turn with a run still pending is resumed with a short
+  continue brief.
+- **Scorecard**: every finished worker is scored out of 10 for result and for
+  effort, with what it delivered and what it did not, to decide which model gets
+  which kind of task.
+
+## 8. Merging
+
+- Keep each file's existing **line endings**; a whole-file change makes every later
+  merge conflict on every line.
+- Resolve conflicts by understanding both sides (additive hunks keep both). A
+  conflict in code that decides results (for example arithmetic) goes back to the
+  author with a verification plan, not to a quick pick.
+- Branches that depend on one another are merged in a stated order; a disk
+  format version number claimed by two branches is coordinated before either
+  merges.
+- Decisions the owner has made bind every brief (licence, COPY semantics, what
+  version 1 is, password rules, login throttle trade-off, merge feature branches
+  before splitting large files). They are recorded in the roadmap and in the
+  leader's notes.
+
+## 9. Bugs in batches
+
+Open bugs are grouped by type and area (see `ROADMAP-V1.md` section 7a). One worker
+session takes several in one branch, because the review and the gate, not the
+fixing, dominate the time. Each bug still gets its own commit and a test that
+fails on `main` and passes on the branch; a high-severity bug leads its batch and
+is not squeezed; a batch closes only when every item is fixed or moved to an
+owner decision with the reason.
+
+## 10. Confidentiality and safety
+
+- Competitor benchmark numbers and licence-bound files stay in the private
+  folder, which is never committed. Repository documents carry no competitor
+  numbers.
+- Workers never receive secrets; credentials are never printed or copied.
+- No attribution lines in commit messages.
+- Questions that belong to the owner are asked with the decision named, and the
+  work continues on what does not depend on the answer.
+
+## 11. Lessons that became rules
+
+| Date | What happened | Rule |
+|---|---|---|
+| 2026-12-16 | A guard patch from a bisect was wrong; only an adversarial stress review found duplicate keys and a wedge | Concurrency changes need a stress review by a second model, not just green tests |
+| 2026-12-16 | A reported speed loss was a debug build compared with a release build | Compare release with release |
+| 2026-12-16 | Two workers deleting each other's test executables corrupted runs; the server disk filled five times | One target directory per worker, suite slots, delete own executables only |
+| 2026-12-16 | A clean-looking merge of `main` did not compile the tests (a new struct field) | Compile all targets after every merge |
+| 2026-12-16 | A whole-file line-ending change made a branch conflict on every line | Keep each file's line endings |
+| 2026-12-16 | The leader stopped a process by guess and hit another worker's run | Check the working directory before stopping anything |
+| 2026-12-16 | A worker's full suite without the standard environment grew its target to 43 GB | Every brief carries the full environment line; disk monitor at 27 GB |
+| 2026-12-16 | A login throttle that refused over-limit guesses immediately leaked the result of every guess | Security claims are tested by measuring the real attack |
+| 2026-12-16 | Reviews found real regressions the authors and the leader missed (guarded division, signed zero, missing column in backups) | Authors are never trusted to review themselves |
