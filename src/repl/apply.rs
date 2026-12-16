@@ -219,6 +219,45 @@ fn epoch_marker_fault_armed() -> bool {
     }
 }
 
+/// Test-only pause injected in the detached periodic checkpoint
+/// between sampling `applied_seq` and certifying that prefix, so a
+/// test can apply more records while the sync is (notionally)
+/// running and prove the watermark certifies only the sample.
+/// Keyed by data root: parallel tests use disjoint roots and can
+/// never consume each other's hook. Consumed (taken) by the first
+/// matching worker; 0 calls in normal builds.
+#[cfg(any(test, feature = "fault-inject"))]
+type CheckpointPauseHook = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fault-inject"))]
+static CHECKPOINT_PAUSE_HOOK: std::sync::Mutex<Option<CheckpointPauseHook>> =
+    std::sync::Mutex::new(None);
+
+/// Install the checkpoint pause hook for `root` (test /
+/// fault-injection only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_checkpoint_pause_hook(root: std::path::PathBuf, hook: Box<dyn FnOnce() + Send>) {
+    *CHECKPOINT_PAUSE_HOOK
+        .lock()
+        .expect("checkpoint pause hook lock") = Some((root, hook));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_checkpoint_pause_hook(root: &std::path::Path) {
+    let hook = {
+        let mut slot = CHECKPOINT_PAUSE_HOOK
+            .lock()
+            .expect("checkpoint pause hook lock");
+        match slot.as_ref() {
+            Some((r, _)) if r.as_path() == root => slot.take().map(|(_, h)| h),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Whether sealing `date` could VACUUM live tombstones out of it
 /// (shrinking its physical row count): a clustered disk partition,
 /// not already carrying a sealed body (a seal round skips those),
@@ -908,6 +947,10 @@ impl crate::Engine {
     /// writer for ~700 ms after a large COPY dirtied the page
     /// cache. A periodic checkpoint is only a replay-tail bound
     /// (the WAL owns durability), so it must never gate INSERTs.
+    /// The worker samples `applied_seq` BEFORE any sync work and
+    /// certifies only that prefix via `mark_synced_to` (the same
+    /// discipline as `bg_seal::checkpoint_after_vacuum`); a failed
+    /// step drops the checkpoint and the next claim retries.
     /// Apply-time durability checkpoints ([`Self::checkpoint_applied`]
     /// for schema epochs / delete+update commits / drops) stay
     /// synchronous under the caller's locks.
@@ -923,7 +966,8 @@ impl crate::Engine {
 
     /// [`Self::maybe_checkpoint_applied_locked`] for callers holding
     /// no locks (pipeline finishers): claim first, then spawn the
-    /// asynchronous checkpoint proper (no write lock taken).
+    /// asynchronous checkpoint proper (no write lock taken, no
+    /// checkpoint-in-flight post left claimed by a failed spawn).
     pub(crate) fn maybe_checkpoint_applied(&self) {
         let Some(state) = self.replication() else {
             return;
@@ -963,6 +1007,13 @@ impl crate::Engine {
                     // lagging (see `checkpoint_applied`).
                     return;
                 }
+                // Test-only pause between sampling and certifying
+                // (see `set_checkpoint_pause_hook`): records applied
+                // while paused must NOT be certified by this worker.
+                // Placed after the epoch gate so a parked test worker
+                // is immune to the process-global fault flag.
+                #[cfg(any(test, feature = "fault-inject"))]
+                run_checkpoint_pause_hook(&root);
                 if sync_filesystem(&root).is_ok() {
                     let _ = _clear.0.mark_synced_to(upto);
                 }
@@ -5347,6 +5398,182 @@ mod tests {
         assert!(
             sync_filesystem(&root.join(".repl_state")).is_err(),
             "non-directory root must error"
+        );
+    }
+
+    /// Merge safety (integ/safety1): the detached periodic
+    /// checkpoint must certify ONLY the `applied_seq` it sampled
+    /// before its sync work. A root-keyed pause hook parks the
+    /// worker after the sample; more records are applied while it
+    /// is parked (rows arriving during the sync); after release the
+    /// persisted `synced_seq` must equal the sample, never the
+    /// later applied seq — so a power cut cannot make `synced` run
+    /// ahead of the data this sync covered.
+    #[test]
+    fn checkpoint_worker_certifies_only_sampled_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-sampled-prefix".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let wal = state.wal().expect("wal open");
+        // Push applied progress past the claim floor (1024 seqs).
+        let mut last_seq = 0;
+        for _ in 0..1030 {
+            let r = wal
+                .append_no_wait(RecordKind::Noop, 1)
+                .expect("append noop");
+            engine.apply_log_record(&r).expect("apply noop");
+            last_seq = r.seq;
+        }
+        // Park the detached worker between sampling and certifying.
+        let (sampled_tx, sampled_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        set_checkpoint_pause_hook(
+            root.clone(),
+            Box::new(move || {
+                let _ = sampled_tx.send(());
+                let _ = release_rx.recv();
+            }),
+        );
+        engine.maybe_checkpoint_applied();
+        sampled_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("checkpoint worker must sample then park at the hook");
+        // More rows arrive while the sync is notionally running.
+        let mut later_seq = last_seq;
+        for _ in 0..5 {
+            let r = wal
+                .append_no_wait(RecordKind::Noop, 1)
+                .expect("append noop during sync");
+            engine.apply_log_record(&r).expect("apply noop during sync");
+            later_seq = r.seq;
+        }
+        assert!(
+            state.applied_seq_now() >= later_seq && later_seq > last_seq,
+            "applied must have advanced past the sample: {} > {last_seq}",
+            state.applied_seq_now()
+        );
+        release_tx.send(()).expect("release checkpoint worker");
+        // The worker may now only certify the sampled prefix.
+        let synced = |state: &ReplState| -> u64 {
+            let txt = std::fs::read_to_string(state.state_path()).unwrap_or_default();
+            txt.lines()
+                .find_map(|l| l.strip_prefix("synced_seq="))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut marked = synced(&state);
+        while marked != last_seq && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            marked = synced(&state);
+        }
+        assert_eq!(
+            marked, last_seq,
+            "worker must certify only its sampled prefix ({last_seq}), \
+             not records applied during the sync (applied {later_seq})"
+        );
+        // No second claim was made: the watermark must not creep.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            synced(&state),
+            last_seq,
+            "synced must stay at the sampled prefix without a new checkpoint"
+        );
+    }
+
+    /// W3/syncfs regression (finance1, kept through the merge): a
+    /// claimed periodic checkpoint must not run the filesystem sync
+    /// on the writer thread. The merged worker runs detached,
+    /// refreshes sidecars best-effort, honours the epoch-marker
+    /// fault gate, and certifies exactly the prefix it sampled.
+    /// While the epoch-marker fault is armed the watermark must
+    /// not advance (the gate mirrors the synchronous checkpoint).
+    #[test]
+    fn periodic_checkpoint_marks_sampled_prefix_off_writer_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(
+            dir.path().to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-async-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                dir.path(),
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let synced = |state: &ReplState| -> u64 {
+            let txt = std::fs::read_to_string(state.state_path()).unwrap_or_default();
+            txt.lines()
+                .find_map(|l| l.strip_prefix("synced_seq="))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        // Enough applied progress for a claim (1024 seqs), then arm
+        // the fault: the claimed checkpoint runs on its thread but
+        // must mark nothing.
+        state.set_applied_for_test(2048).expect("set applied");
+        set_epoch_marker_fault(true);
+        engine.maybe_checkpoint_applied();
+        // Wait for the gated worker to exit (its in-flight post is
+        // claimed synchronously by the spawn path) instead of
+        // sleeping with the process-global fault armed — parallel
+        // tests' checkpoints must not observe a long armed window.
+        let armed_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while state.checkpoint_in_flight_for_test() && std::time::Instant::now() < armed_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !state.checkpoint_in_flight_for_test(),
+            "gated checkpoint worker must exit promptly"
+        );
+        let synced_while_armed = synced(&state);
+        set_epoch_marker_fault(false);
+        assert_eq!(synced_while_armed, 0, "armed fault must suppress marking");
+        // A fresh claim (more progress + interval elapsed) marks
+        // the sampled prefix from the detached thread.
+        state.set_applied_for_test(3072).expect("set applied");
+        std::thread::sleep(Duration::from_millis(2_100));
+        engine.maybe_checkpoint_applied();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut marked = synced(&state);
+        while marked == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            marked = synced(&state);
+        }
+        assert_eq!(
+            marked, 3072,
+            "detached checkpoint must certify the sampled prefix"
         );
     }
 }

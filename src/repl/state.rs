@@ -1750,6 +1750,15 @@ impl ReplState {
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Test-only view of the detached-checkpoint in-flight post
+    /// (lets tests wait for a gated worker to exit instead of
+    /// sleeping with a process-global fault armed).
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn checkpoint_in_flight_for_test(&self) -> bool {
+        self.checkpoint_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn claim_checkpoint_due(&self) -> bool {
         const INTERVAL_MS: u64 = 2_000;
         const MIN_PROGRESS: u64 = 1_024;

@@ -1,0 +1,812 @@
+{
+ "phase": "timing",
+ "scale": "1M",
+ "entries": [
+  {
+   "id": "B-1s",
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 1s",
+   "times": {
+    "cold": 2.402,
+    "warm": 2.181
+   },
+   "rows": 956791,
+   "error": null,
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 1s ORDER BY ts, sym",
+   "rss_mb": 1191.46484375
+  },
+  {
+   "id": "B-1m",
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 1m",
+   "times": {
+    "cold": 1.056,
+    "warm": 1.033
+   },
+   "rows": 443406,
+   "error": null,
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 1m ORDER BY ts, sym",
+   "rss_mb": 1191.53125
+  },
+  {
+   "id": "B-fill-null-15m",
+   "cat": "bars_sample_by",
+   "desc": "FILL(NULL): empty 15m bars day 1",
+   "times": {
+    "cold": 0.02,
+    "warm": 0.018
+   },
+   "rows": 2600,
+   "error": null,
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 15m FILL(NULL) ORDER BY ts, sym",
+   "rss_mb": 1191.53125
+  },
+  {
+   "id": "B-fill-prev-15m",
+   "cat": "bars_sample_by",
+   "desc": "FILL(PREV): carry last bar avg px",
+   "times": {
+    "cold": 0.012,
+    "warm": 0.012
+   },
+   "rows": 2600,
+   "error": null,
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 15m FILL(PREV) ORDER BY ts, sym",
+   "rss_mb": 1191.53125
+  },
+  {
+   "id": "B-fill-linear-15m",
+   "cat": "bars_sample_by",
+   "desc": "FILL(LINEAR): interpolated avg px",
+   "times": {
+    "cold": 0.011,
+    "warm": 0.011
+   },
+   "rows": 2600,
+   "error": null,
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 15m FILL(LINEAR) ORDER BY ts, sym",
+   "rss_mb": 1191.53125
+  },
+  {
+   "id": "B-fill-const-15m",
+   "cat": "bars_sample_by",
+   "desc": "FILL(0): zero-filled avg px",
+   "times": {
+    "cold": 0.011,
+    "warm": 0.012
+   },
+   "rows": 2600,
+   "error": null,
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 15m FILL(0) ORDER BY ts, sym",
+   "rss_mb": 1191.53125
+  },
+  {
+   "id": "B-align-first-5m",
+   "cat": "bars_sample_by",
+   "desc": "ALIGN TO FIRST OBSERVATION 5m bars",
+   "times": {
+    "cold": 0.78,
+    "warm": 0.772
+   },
+   "rows": 146771,
+   "error": null,
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades SAMPLE BY 5m ALIGN TO FIRST OBSERVATION ORDER BY ts, sym",
+   "rss_mb": 1191.53125
+  },
+  {
+   "id": "B-day1-30m",
+   "cat": "bars_sample_by",
+   "desc": "30m bars for day 1 only",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.006
+   },
+   "rows": 1300,
+   "error": null,
+   "sql": "SELECT ts, sym, avg(px), count(*), sum(qty) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 30m ORDER BY ts, sym",
+   "rss_mb": 1191.53125
+  },
+  {
+   "id": "C04",
+   "cat": "latest_on",
+   "desc": "LATEST ON repeated with fewer columns (px DOUBLE path)",
+   "times": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "rows": 100,
+   "error": null,
+   "sql": "SELECT sym, ts, px FROM trades LATEST ON ts PARTITION BY sym ORDER BY sym",
+   "rss_mb": 1191.53125
+  },
+  {
+   "id": "D01",
+   "cat": "asof_join",
+   "desc": "prevailing bid/ask/mid at each trade (ASOF JOIN)",
+   "times": {
+    "cold": 1.76,
+    "warm": 1.57
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, t.px, q.bid, q.ask FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) ORDER BY t.ts, t.sym",
+   "rss_mb": 1254.421875
+  },
+  {
+   "id": "D02",
+   "cat": "asof_join",
+   "desc": "trade spread at arrival (ask-bid of prevailing quote)",
+   "times": {
+    "cold": 1.525,
+    "warm": 1.373
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, q.ask - q.bid FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) ORDER BY t.ts, t.sym",
+   "rss_mb": 1275.48828125
+  },
+  {
+   "id": "D03",
+   "cat": "asof_join",
+   "desc": "ASOF with TOLERANCE 1m (stale quotes dropped)",
+   "times": {
+    "cold": 1.631,
+    "warm": 1.547
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, t.px, q.bid FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) TOLERANCE 1m ORDER BY t.ts, t.sym",
+   "rss_mb": 1275.578125
+  },
+  {
+   "id": "D04",
+   "cat": "asof_join",
+   "desc": "LT JOIN: strictly-before quote",
+   "times": {
+    "cold": 1.583,
+    "warm": 1.489
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, t.px, q.bid FROM trades t LT JOIN quotes q ON (t.sym = q.sym) ORDER BY t.ts, t.sym",
+   "rss_mb": 1265.78125
+  },
+  {
+   "id": "D05",
+   "cat": "asof_join",
+   "desc": "fills joined to prevailing quote (arrival spread)",
+   "times": {
+    "cold": 0.049,
+    "warm": 0.06
+   },
+   "rows": 15532,
+   "error": null,
+   "sql": "SELECT f.sym, f.ts, f.px, q.bid, q.ask FROM fills f ASOF JOIN quotes q ON (f.sym = q.sym) ORDER BY f.ts, f.sym",
+   "rss_mb": 1265.78125
+  },
+  {
+   "id": "E01",
+   "cat": "window_join",
+   "desc": "quote count in +-1m around each trade",
+   "times": {
+    "cold": 1.357,
+    "warm": 1.345
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, count(q.bid) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING ORDER BY t.ts, t.sym",
+   "rss_mb": 1276.63671875
+  },
+  {
+   "id": "E02",
+   "cat": "window_join",
+   "desc": "average mid quote in the preceding 1m",
+   "times": {
+    "cold": 2.24,
+    "warm": 2.081
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, avg((q.bid + q.ask) / 2) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND CURRENT ROW ORDER BY t.ts, t.sym",
+   "rss_mb": 1276.63671875
+  },
+  {
+   "id": "E03",
+   "cat": "window_join",
+   "desc": "WJ1: window-only (no prevailing row) avg mid",
+   "times": {
+    "cold": 2.184,
+    "warm": 2.137
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, avg((q.bid + q.ask) / 2) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ1 ORDER BY t.ts, t.sym",
+   "rss_mb": 1276.87890625
+  },
+  {
+   "id": "E04",
+   "cat": "window_join",
+   "desc": "size-weighted mid in +-100ms window (count probe)",
+   "times": {
+    "cold": 1.381,
+    "warm": 1.386
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, count(q.bid) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 100ms PRECEDING AND 100ms FOLLOWING ORDER BY t.ts, t.sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F01",
+   "cat": "moving_windows",
+   "desc": "20-trade moving average price",
+   "times": {
+    "cold": 0.014,
+    "warm": 0.007
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, mavg(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F02",
+   "cat": "moving_windows",
+   "desc": "20-trade moving sum of qty",
+   "times": {
+    "cold": 0.007,
+    "warm": 0.008
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, msum(qty, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F03",
+   "cat": "moving_windows",
+   "desc": "moving count(20)",
+   "times": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, mcount(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F04",
+   "cat": "moving_windows",
+   "desc": "moving min price(20)",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, mmin(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F05",
+   "cat": "moving_windows",
+   "desc": "moving max price(20)",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, mmax(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F06",
+   "cat": "moving_windows",
+   "desc": "moving stddev(20) of price",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, mdev(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F07",
+   "cat": "moving_windows",
+   "desc": "EMA(20) of price",
+   "times": {
+    "cold": 0.006,
+    "warm": 0.007
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, ema(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F08",
+   "cat": "moving_windows",
+   "desc": "deltas: price change vs previous trade",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, deltas(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F09",
+   "cat": "moving_windows",
+   "desc": "ratios: price / previous price",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.005
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, ratios(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F10",
+   "cat": "moving_windows",
+   "desc": "fills: forward-filled price (no NULLs in px)",
+   "times": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, fills(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F11",
+   "cat": "moving_windows",
+   "desc": "lag/lead: previous and next trade price",
+   "times": {
+    "cold": 0.007,
+    "warm": 0.004
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, lag(px) OVER (PARTITION BY sym ORDER BY ts), lead(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F12",
+   "cat": "moving_windows",
+   "desc": "running (cumulative) volume per symbol",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.012
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, sum(qty) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F13",
+   "cat": "moving_windows",
+   "desc": "running average price per symbol",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.005
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, avg(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F14",
+   "cat": "moving_windows",
+   "desc": "ROWS frame: 10-trade rolling sum via window frame",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, sum(qty) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F15",
+   "cat": "moving_windows",
+   "desc": "row_number within symbol (trade sequence)",
+   "times": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, row_number() OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "F16",
+   "cat": "moving_windows",
+   "desc": "cross-sectional rank of 1m-bar close per bucket",
+   "times": {
+    "cold": 0.519,
+    "warm": 0.51
+   },
+   "rows": 443406,
+   "error": null,
+   "sql": "SELECT ts, sym, close, rank() OVER (PARTITION BY ts ORDER BY close DESC) FROM bars_1m ORDER BY ts, close DESC, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "G02",
+   "cat": "returns_vol",
+   "desc": "realized vol (1m bars, one symbol, one day)",
+   "times": {
+    "cold": null,
+    "warm": null
+   },
+   "rows": null,
+   "error": "FeatureNotSupported: unsupported SQL: window functions over GROUP BY / aggregates are not supported (compute windows in an outer SELECT over a derived table)",
+   "sql": "SELECT stddev_samp(ln(close / lag(close) OVER (ORDER BY ts))) FROM bars_1m WHERE sym = 'AAPL' AND ts >= '2026-03-02' AND ts < '2026-03-03'",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "G04",
+   "cat": "returns_vol",
+   "desc": "rolling stddev of log returns (derived table)",
+   "times": {
+    "cold": 0.008,
+    "warm": 0.013
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, stddev_samp(lr) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) FROM (SELECT sym, ts, ln(px) - lag(ln(px)) OVER (PARTITION BY sym ORDER BY ts) AS lr FROM trades WHERE sym = 'AAPL') s ORDER BY ts, sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "K02",
+   "cat": "calendar_corp_tz",
+   "desc": "trades per calendar day incl. weekends (0 rows)",
+   "times": {
+    "cold": 1.488,
+    "warm": 1.429
+   },
+   "rows": 28,
+   "error": null,
+   "sql": "SELECT c.ts, count(t.sym) FROM calendar c LEFT JOIN trades t ON t.ts >= c.ts AND t.ts < c.ts + INTERVAL '1 day' GROUP BY c.ts ORDER BY c.ts",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "M06",
+   "cat": "cte_subquery",
+   "desc": "EXISTS: symbols with a split",
+   "times": {
+    "cold": 0.005,
+    "warm": 0.001
+   },
+   "rows": 19,
+   "error": null,
+   "sql": "SELECT sym FROM symbols s WHERE EXISTS (SELECT 1 FROM corp_actions a WHERE a.sym = s.sym AND a.kind = 'SPLIT') ORDER BY sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "M07",
+   "cat": "cte_subquery",
+   "desc": "self-join pairs: trades within same minute, one sym",
+   "times": {
+    "cold": 0.048,
+    "warm": 0.041
+   },
+   "rows": 1,
+   "error": null,
+   "sql": "SELECT count(*) FROM trades a JOIN trades b ON a.sym = b.sym AND b.ts >= a.ts AND b.ts < a.ts + INTERVAL '1 minute' WHERE a.sym = 'AAPL' AND a.ts >= '2026-03-02' AND a.ts < '2026-03-03'",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "N01",
+   "cat": "unsupported",
+   "desc": "RIGHT JOIN (docs say unsupported; works)",
+   "times": {
+    "cold": 0.126,
+    "warm": 0.124
+   },
+   "rows": 1,
+   "error": null,
+   "sql": "SELECT count(*) FROM symbols s RIGHT JOIN trades t ON t.sym = s.sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "N02",
+   "cat": "unsupported",
+   "desc": "FULL JOIN (docs say unsupported; works)",
+   "times": {
+    "cold": 0.125,
+    "warm": 0.137
+   },
+   "rows": 1,
+   "error": null,
+   "sql": "SELECT count(*) FROM symbols s FULL JOIN trades t ON t.sym = s.sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "N04",
+   "cat": "unsupported",
+   "desc": "correlated scalar subquery (docs say unsupported; works)",
+   "times": {
+    "cold": 0.008,
+    "warm": 0.009
+   },
+   "rows": 1,
+   "error": null,
+   "sql": "SELECT sym, (SELECT max(px) FROM trades t2 WHERE t2.sym = t.sym) FROM (SELECT DISTINCT sym FROM trades) t ORDER BY sym LIMIT 1",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "N07",
+   "cat": "unsupported",
+   "desc": "INTERSECT (works; undocumented)",
+   "times": {
+    "cold": 0.735,
+    "warm": 0.729
+   },
+   "rows": 100,
+   "error": null,
+   "sql": "SELECT sym FROM trades INTERSECT SELECT sym FROM quotes ORDER BY sym",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "N08",
+   "cat": "unsupported",
+   "desc": "RANGE frame with interval offset (works)",
+   "times": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "rows": 5,
+   "error": null,
+   "sql": "SELECT ts, sum(qty) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 minute' PRECEDING AND CURRENT ROW) FROM trades WHERE sym = 'AAPL' ORDER BY ts LIMIT 5",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "N11",
+   "cat": "unsupported",
+   "desc": "PIVOT operator (works; undocumented)",
+   "times": {
+    "cold": 0.012,
+    "warm": 0.009
+   },
+   "rows": 5,
+   "error": null,
+   "sql": "SELECT * FROM (SELECT venue, side, count(*) AS n FROM trades GROUP BY venue, side) PIVOT (sum(n) FOR side IN ('BUY', 'SELL')) ORDER BY venue",
+   "rss_mb": 1277.46484375
+  },
+  {
+   "id": "N12",
+   "cat": "unsupported",
+   "desc": "month interval arithmetic (calendar months work)",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "rows": 2,
+   "error": null,
+   "sql": "SELECT ts + INTERVAL '1 month' FROM trades ORDER BY ts LIMIT 2",
+   "rss_mb": 1249.109375
+  },
+  {
+   "id": "N13",
+   "cat": "unsupported",
+   "desc": "LATERAL join (works; undocumented)",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "rows": 100,
+   "error": null,
+   "sql": "SELECT sym, m FROM symbols s, LATERAL (SELECT max(px) AS m FROM trades t WHERE t.sym = s.sym) x ORDER BY sym",
+   "rss_mb": 1249.109375
+  },
+  {
+   "id": "P-vwapb-1s",
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 1s bar",
+   "times": {
+    "cold": 4.106,
+    "warm": 4.039
+   },
+   "rows": 956791,
+   "error": null,
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 1s ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-vwapb-1m",
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 1m bar",
+   "times": {
+    "cold": 1.806,
+    "warm": 1.796
+   },
+   "rows": 443406,
+   "error": null,
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 1m ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-vwapb-5m",
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 5m bar",
+   "times": {
+    "cold": 0.609,
+    "warm": 0.583
+   },
+   "rows": 146102,
+   "error": null,
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 5m ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-bars-mavg",
+   "cat": "moving_windows",
+   "desc": "20-bar moving avg close on bars_1m",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.003
+   },
+   "rows": 3323,
+   "error": null,
+   "sql": "SELECT ts, sym, mavg(close, 20) OVER (PARTITION BY sym ORDER BY ts) FROM bars_1m WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-bars-ema",
+   "cat": "moving_windows",
+   "desc": "EMA(10) close on 1m bars, one symbol",
+   "times": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "rows": 3323,
+   "error": null,
+   "sql": "SELECT ts, sym, ema(close, 10) OVER (PARTITION BY sym ORDER BY ts) FROM bars_1m WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-bars-deltas",
+   "cat": "moving_windows",
+   "desc": "bar-to-bar close deltas, one symbol",
+   "times": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "rows": 3323,
+   "error": null,
+   "sql": "SELECT ts, sym, deltas(close) OVER (PARTITION BY sym ORDER BY ts) FROM bars_1m WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-runmax",
+   "cat": "moving_windows",
+   "desc": "running maximum price per symbol",
+   "times": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, max(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-share",
+   "cat": "moving_windows",
+   "desc": "each trade qty as share of symbol total volume",
+   "times": {
+    "cold": 0.021,
+    "warm": 0.021
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, qty * 1.0 / sum(qty) OVER (PARTITION BY sym) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-rank-day",
+   "cat": "moving_windows",
+   "desc": "rank of trade price within its day (one sym)",
+   "times": {
+    "cold": 0.006,
+    "warm": 0.005
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, px, rank() OVER (PARTITION BY sym, date_trunc('day', ts) ORDER BY px DESC) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-firstval",
+   "cat": "moving_windows",
+   "desc": "first_value: first price of the day per trade",
+   "times": {
+    "cold": 0.005,
+    "warm": 0.005
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, first_value(px) OVER (PARTITION BY sym, date_trunc('day', ts) ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1286.39453125
+  },
+  {
+   "id": "P-wj-5m-count",
+   "cat": "window_join",
+   "desc": "quote count in preceding 5m",
+   "times": {
+    "cold": 1.342,
+    "warm": 1.32
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, count(q.bid) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 5m PRECEDING AND CURRENT ROW ORDER BY t.ts, t.sym",
+   "rss_mb": 1286.515625
+  },
+  {
+   "id": "P-wj-first",
+   "cat": "window_join",
+   "desc": "FIRST quote bid in +-1m window",
+   "times": {
+    "cold": 1.411,
+    "warm": 1.376
+   },
+   "rows": 985482,
+   "error": null,
+   "sql": "SELECT t.sym, t.ts, first(q.bid) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING ORDER BY t.ts, t.sym",
+   "rss_mb": 1286.515625
+  },
+  {
+   "id": "P-sample-having",
+   "cat": "bars_sample_by",
+   "desc": "SAMPLE BY 1d with HAVING count>0 probe",
+   "times": {
+    "cold": 0.023,
+    "warm": 0.027
+   },
+   "rows": 1958,
+   "error": null,
+   "sql": "SELECT ts, sym, count(*) FROM trades SAMPLE BY 1d HAVING count(*) > 50 ORDER BY ts, sym",
+   "rss_mb": 1286.515625
+  },
+  {
+   "id": "P-fill-1h",
+   "cat": "bars_sample_by",
+   "desc": "FILL(NULL) 1h bars over two days",
+   "times": {
+    "cold": 0.012,
+    "warm": 0.021
+   },
+   "rows": 3076,
+   "error": null,
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-04' SAMPLE BY 1h FILL(NULL) ORDER BY ts, sym",
+   "rss_mb": 1286.515625
+  },
+  {
+   "id": "P-notional-run",
+   "cat": "moving_windows",
+   "desc": "running notional sum(px*qty) one sym",
+   "times": {
+    "cold": 0.005,
+    "warm": 0.005
+   },
+   "rows": 4677,
+   "error": null,
+   "sql": "SELECT ts, sym, sum(px * qty) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAPL' ORDER BY ts, sym",
+   "rss_mb": 1286.515625
+  }
+ ]
+}
