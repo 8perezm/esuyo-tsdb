@@ -105,6 +105,7 @@ stated.
 | Real-client catalog fixes | `fix/catalog-review`, `fix/catalog4` | Round 4 fixed R0 to R8; `main` merged in with conflicts being resolved; the rest of the findings are being done (8.1). |
 | Performance round 3 (`UNIQUE` write path, slow read queries) | `perf/round3`, `fix/perf4` | Independent review found a high `COPY` uniqueness race (8.2); fix running. `COPY` with a `UNIQUE` index reached 1.48M rows/s against the 1.5M target. |
 | Online backup, incremental backup, point-in-time restore | `feat/online-backup`, `review/backup` | Implemented and merged with `main`; independent review running (the proofs the author did not run). New optional runtime dependency `tokio-postgres`. |
+| Transactional `UPDATE`, `DELETE`, `TRUNCATE` | `feat/txdml` | Phase 1 done and proven by its author (section 8.2); `main` being merged in, then independent review. |
 | Rolling upgrades (cluster feature level negotiated in the log) | `feat/version-gate` | Implemented; rolling proof passed (5,278 acknowledged rows, none lost); final gate running; then independent review. |
 | Follower wedge fix | `fix/raft-wedge` | Root-cause hunt and fix running (8.1). |
 | Durability fixes | `fix/durability` | Fix running (8.1). |
@@ -211,7 +212,7 @@ in the named document on its branch.
 | M | constraints | `INSERT` without a column list fails on a table with a generated column; retyping a column used by a generated column is allowed (PostgreSQL gives 0A000); `DROP COLUMN ... CASCADE` that empties a table fails; `NULL` into a timestamp column gives 42804; `pg_dump` blocked by `set_config`. Catalog gaps (L): named not-null constraints, `getPrimaryKeys`, system columns. |
 | M | matviews | Round 1 had ten high findings, all claimed fixed; the full run showed two failures to classify (`clustered_delete_probe`, `fuzz_garbage_connections`). Re-review running. |
 | ? | online backup | The author did not run the proofs: kill during backup, disk full, insert latency during a backup, 100-round consistency under load, a 3-node restore. Review running. |
-| ? | transactional DML | Phase 1 and 2 not finished; independent review and the 2,000-scenario PostgreSQL comparison still to come. |
+| M | transactional DML | Phase 1 (`UPDATE`, `DELETE`, `TRUNCATE` in explicit transactions, WAL kind 38) is implemented: 2,000 of 2,000 generated scenarios match PostgreSQL 18.7, 200 kill -9 rounds and a 3-node Raft proof pass. Still open: phase 2 (`CREATE`, `DROP`, `ALTER` in a transaction run immediately), `COPY` into keyed tables inside a transaction (0A000), `ON CONFLICT` on keyed disk tables inside a transaction is rejected, the in-memory shadow commit is not replicated through kind 38, and `main` needs merging in (conflicts in three files). Independent review not started. |
 | ? | version gate | Needs independent review. |
 
 ### 8.3 Decisions waiting for the owner
@@ -233,6 +234,7 @@ in the named document on its branch.
 - `drop_recreate_generation_guard`
 - `tests/clustered_delete_probe.rs::clustered_mutation_differential_subset`
 - `indexes::drop_table_removes_its_indexes` ("Directory not empty" under load)
+- `tests/indexes.rs::server_tests::snapshot_carries_index_definitions` ("create snapshot: NotFound"; 22 passes in 26 runs alone)
 
 Each passes alone and fails occasionally under heavy load. Decide for each
 whether it is a real race before release.
