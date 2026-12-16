@@ -305,6 +305,11 @@ fn query_node(engine: &crate::Engine, qp: &QueryPlan, index: &ExplainIndex) -> N
                 .push(query_node(engine, &u.right, &ExplainIndex::None));
             n
         }
+        QueryPlan::Values(v) => Node {
+            node_type: "Values".to_string(),
+            plan_rows: Some(v.rows.len()),
+            ..Node::default()
+        },
         QueryPlan::SetOp(s) => {
             let mut n = Node {
                 node_type: format!("{} (set op)", s.op.as_str()),

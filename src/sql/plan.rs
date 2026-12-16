@@ -427,6 +427,38 @@ pub enum QueryPlan {
     /// `left INTERSECT [ALL] right` / `left EXCEPT [ALL] right` with
     /// ordering/limit over the whole result.
     SetOp(Box<SetOpPlan>),
+    /// A query-shape `VALUES (...)` list: one flat node holding every
+    /// row (H2-1). Folding rows into a left-deep `Union` chain made
+    /// planning, evaluation and `Box` drop recurse once per row, so
+    /// ~30k rows overflowed a worker stack and aborted the server.
+    Values(Box<ValuesPlan>),
+}
+
+/// Maximum rows in one query-shape `VALUES` list (H2-1). The flat
+/// [`ValuesPlan`] node makes planning/evaluation/drop iterative, so
+/// this is a defensive bound against unbounded statement memory,
+/// not a stack-depth limit: 1,000,000 rows are accepted (PostgreSQL
+/// imposes no small limit here). Larger lists fail with SQLSTATE
+/// `54001` via [`Error::StackDepthExceeded`].
+pub const MAX_VALUES_ROWS: usize = 1_000_000;
+
+/// A planned query-shape `VALUES`: every row's planned expressions
+/// in one flat vector — no per-row plan nodes, no recursion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValuesPlan {
+    /// One planned expression per cell, row-major in input order.
+    pub rows: Vec<Vec<Expr>>,
+    /// Unified output types (one per column).
+    pub output_types: Vec<SqlType>,
+    /// Output column names (`column1`, `column2`, ... unless renamed
+    /// by a table-function fixup).
+    pub output_names: Vec<String>,
+    /// `ORDER BY` over the whole list (columns index the output).
+    pub order_by: Vec<OrderItem>,
+    /// `LIMIT` (`None` = unlimited).
+    pub limit: Option<usize>,
+    /// `OFFSET` rows.
+    pub offset: usize,
 }
 
 /// Which set operation a [`SetOpPlan`] applies.
@@ -496,6 +528,7 @@ impl QueryPlan {
             QueryPlan::Select(sel) => sel.output_names(),
             QueryPlan::Union(u) => u.left.output_names(),
             QueryPlan::SetOp(s) => s.left.output_names(),
+            QueryPlan::Values(v) => v.output_names.clone(),
         }
     }
 
@@ -505,6 +538,7 @@ impl QueryPlan {
             QueryPlan::Select(sel) => sel.output_types(),
             QueryPlan::Union(u) => u.output_types.clone(),
             QueryPlan::SetOp(s) => s.output_types.clone(),
+            QueryPlan::Values(v) => v.output_types.clone(),
         }
     }
 
@@ -3599,6 +3633,10 @@ fn fixup_table_function_outputs(
         match plan {
             QueryPlan::Union(u) => fixup_table_function_outputs(&mut u.left, declared, signature),
             QueryPlan::SetOp(s) => fixup_table_function_outputs(&mut s.left, declared, signature),
+            QueryPlan::Values(v) => {
+                v.output_names = declared.iter().map(|(n, _)| n.clone()).collect();
+                Ok(())
+            }
             QueryPlan::Select(_) => unreachable!(),
         }?;
         return Ok(());
@@ -6456,7 +6494,7 @@ fn attach_lock_specs(qp: &mut QueryPlan, specs: Vec<super::locks::LockSpec>) -> 
             sel.locks = specs;
             Ok(())
         }
-        QueryPlan::Union(_) | QueryPlan::SetOp(_) => {
+        QueryPlan::Union(_) | QueryPlan::SetOp(_) | QueryPlan::Values(_) => {
             // PostgreSQL's exact refusal (verified on PG 18):
             // "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT".
             let clause = match specs.first().map(|s| s.mode) {
@@ -6558,10 +6596,14 @@ fn plan_query_body(
 
 /// Plan a `VALUES` query body (standalone, parenthesized, or as a
 /// set-operation operand — psql's describe queries use
-/// `... UNION ALL VALUES (<oid>)`). Each row becomes a FROM-less
-/// select projecting its planned constant expressions; multiple
-/// rows fold into `UNION ALL` with per-column type unification,
-/// mirroring the set-operation rules.
+/// `... UNION ALL VALUES (<oid>)`) into ONE flat [`ValuesPlan`]
+/// holding every row's planned constant expressions (H2-1). The
+/// previous left-deep `UNION` fold recursed once per row in
+/// planning, evaluation and `Box` drop, so ~30k rows overflowed a
+/// worker stack and aborted the whole server; the H-1 token scanner
+/// counts UNION keywords, of which a VALUES list has none. Per-column
+/// types are unified across rows exactly as the set-operation rules
+/// did. Lists over [`MAX_VALUES_ROWS`] fail with `54001`.
 fn plan_values_query(
     engine: &crate::Engine,
     values: &sast::Values,
@@ -6570,25 +6612,28 @@ fn plan_values_query(
     if values.rows.is_empty() {
         return type_error("VALUES list is empty");
     }
+    if values.rows.len() > MAX_VALUES_ROWS {
+        return Err(Error::StackDepthExceeded(format!(
+            "VALUES list has {} rows, exceeding the maximum of {} rows",
+            values.rows.len(),
+            MAX_VALUES_ROWS
+        )));
+    }
     let width = values.rows[0].len();
     if width == 0 {
         return type_error("VALUES row is empty");
     }
     let mut out_types: Option<Vec<SqlType>> = None;
-    let mut folded: Option<QueryPlan> = None;
+    let mut planned_rows: Vec<Vec<Expr>> = Vec::with_capacity(values.rows.len());
     for row in &values.rows {
         if row.len() != width {
             return type_error("VALUES lists must all be the same length");
         }
-        let mut projection: Vec<ProjectionItem> = Vec::with_capacity(width);
-        for (i, e) in row.iter().enumerate() {
-            let planned = plan_value_expr(engine, e, ctx)?;
-            projection.push(ProjectionItem {
-                expr: planned,
-                name: format!("column{}", i + 1),
-            });
+        let mut planned: Vec<Expr> = Vec::with_capacity(width);
+        for e in row.iter() {
+            planned.push(plan_value_expr(engine, e, ctx)?);
         }
-        let row_types: Vec<SqlType> = projection.iter().map(|p| p.expr.ty()).collect();
+        let row_types: Vec<SqlType> = planned.iter().map(|p| p.ty()).collect();
         out_types = Some(match out_types {
             None => row_types,
             Some(prev) => {
@@ -6599,44 +6644,16 @@ fn plan_values_query(
                 unified
             }
         });
-        let select = SelectPlan {
-            table: None,
-            schema: Vec::new(),
-            source: None,
-            columns: Vec::new(),
-            projection,
-            where_expr: None,
-            group_by: Vec::new(),
-            grouping_sets: Vec::new(),
-            having: None,
-            aggregates: Vec::new(),
-            distinct: false,
-            distinct_on: Vec::new(),
-            order_by: Vec::new(),
-            limit: None,
-            offset: 0,
-            referenced_columns: std::collections::BTreeSet::new(),
-            is_aggregate: false,
-            sample_by: None,
-            latest_on: None,
-            windows: Vec::new(),
-            locks: Vec::new(),
-        };
-        let qp = QueryPlan::Select(Box::new(select));
-        folded = Some(match folded {
-            None => qp,
-            Some(left) => QueryPlan::Union(Box::new(UnionPlan {
-                left: Box::new(left),
-                right: Box::new(qp),
-                all: true,
-                output_types: out_types.clone().unwrap_or_default(),
-                order_by: Vec::new(),
-                limit: None,
-                offset: 0,
-            })),
-        });
+        planned_rows.push(planned);
     }
-    Ok(folded.expect("VALUES rows verified non-empty"))
+    Ok(QueryPlan::Values(Box::new(ValuesPlan {
+        rows: planned_rows,
+        output_types: out_types.expect("VALUES rows verified non-empty"),
+        output_names: (1..=width).map(|i| format!("column{i}")).collect(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+    })))
 }
 
 fn plan_set_operand(
@@ -6844,6 +6861,68 @@ fn apply_outer_order_limit(
                 setop.offset = offset;
             }
             Ok(QueryPlan::SetOp(setop))
+        }
+        QueryPlan::Values(mut values) => {
+            if let Some(order_by) = order_by {
+                let names = values.output_names.clone();
+                let tys = values.output_types.clone();
+                let columns: Vec<CombinedColumn> = names
+                    .iter()
+                    .cloned()
+                    .zip(tys.iter().copied())
+                    .map(|(name, ty)| CombinedColumn {
+                        qualifier: String::new(),
+                        underlying: None,
+                        name,
+                        ty,
+                    })
+                    .collect();
+                let mut aliases: HashMap<String, Expr> = HashMap::new();
+                for (idx, col) in columns.iter().enumerate() {
+                    aliases
+                        .entry(col.name.clone())
+                        .or_insert_with(|| Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        });
+                }
+                let projection: Vec<ProjectionItem> = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, col)| ProjectionItem {
+                        expr: Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        },
+                        name: col.name.clone(),
+                    })
+                    .collect();
+                let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
+                let mut dummy_windows: Vec<WindowDef> = Vec::new();
+                values.order_by = plan_order_by_with(
+                    engine,
+                    ctx,
+                    &columns,
+                    &projection,
+                    &aliases,
+                    &mut dummy_aggs,
+                    &mut dummy_windows,
+                    false,
+                    order_by,
+                    &[],
+                )?;
+                if !dummy_aggs.is_empty() || !dummy_windows.is_empty() {
+                    return unsupported("aggregate/window functions in VALUES ORDER BY");
+                }
+            }
+            if let Some(limit_clause) = limit_clause {
+                let (limit, offset) = parse_limit_clause(limit_clause)?;
+                values.limit = limit;
+                values.offset = offset;
+            }
+            Ok(QueryPlan::Values(values))
         }
     }
 }

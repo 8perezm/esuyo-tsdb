@@ -144,6 +144,66 @@ impl AuthThrottle {
         wait
     }
 
+    /// Reserve this attempt at check time (M2-3): atomically claim
+    /// the next slot for `ip` (and `user`, when non-empty), bump the
+    /// failure counters for the reservation, and return how long
+    /// the caller must sleep before processing the attempt.
+    ///
+    /// Reserving — rather than reading with [`Self::delay_for`] and
+    /// counting only when the finished attempt fails — closes the
+    /// parallel-burst race: N concurrent attempts that all check
+    /// before any of them fails no longer share one short delay;
+    /// each reservation pushes `next_allowed` out by the current
+    /// backoff, so the N waits are staggered instead of overlapping.
+    /// Callers must NOT also `record_failure` for a reserved attempt
+    /// (it is already counted); `record_success` still resets.
+    /// Sequential waits keep the doubling shape: attempt k+1 sleeps
+    /// `backoff(k)`, exactly what the check-then-record flow
+    /// produced after failure k landed.
+    pub fn reserve_for(&self, ip: IpAddr, user: &str) -> Duration {
+        if !self.cfg.enabled {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        self.prune(now);
+        let mut wait = Duration::ZERO;
+        if let Ok(mut map) = self.by_ip.lock() {
+            let st = map.entry(ip).or_insert(FailState {
+                fails: 0,
+                next_allowed: now,
+            });
+            let slot = st.next_allowed.max(now);
+            wait = wait.max(slot.saturating_duration_since(now));
+            st.fails = st.fails.saturating_add(1);
+            let d = Self::backoff(
+                st.fails,
+                self.cfg.threshold,
+                self.cfg.base_delay,
+                self.cfg.max_delay,
+            );
+            st.next_allowed = slot + d;
+        }
+        if !user.is_empty() {
+            if let Ok(mut map) = self.by_user.lock() {
+                let st = map.entry(user.to_string()).or_insert(FailState {
+                    fails: 0,
+                    next_allowed: now,
+                });
+                let slot = st.next_allowed.max(now);
+                wait = wait.max(slot.saturating_duration_since(now));
+                st.fails = st.fails.saturating_add(1);
+                let d = Self::backoff(
+                    st.fails,
+                    self.cfg.threshold,
+                    self.cfg.base_delay,
+                    self.cfg.user_max_delay,
+                );
+                st.next_allowed = slot + d;
+            }
+        }
+        wait
+    }
+
     /// Record a failed attempt from `ip` as `user`.
     pub fn record_failure(&self, ip: IpAddr, user: &str) {
         if !self.cfg.enabled {
@@ -163,7 +223,8 @@ impl AuthThrottle {
                 self.cfg.base_delay,
                 self.cfg.max_delay,
             );
-            st.next_allowed = now + d;
+            // Never shorten a slot a concurrent reservation claimed.
+            st.next_allowed = st.next_allowed.max(now + d);
         }
         if !user.is_empty() {
             if let Ok(mut map) = self.by_user.lock() {
@@ -178,7 +239,7 @@ impl AuthThrottle {
                     self.cfg.base_delay,
                     self.cfg.user_max_delay,
                 );
-                st.next_allowed = now + d;
+                st.next_allowed = st.next_allowed.max(now + d);
             }
         }
     }
@@ -280,6 +341,38 @@ mod tests {
         assert!(t.delay_for(ip, "bob") > Duration::ZERO);
         t.record_success(ip, "bob");
         assert_eq!(t.delay_for(ip, "bob"), Duration::ZERO);
+    }
+
+    #[test]
+    fn reserve_staggers_parallel_burst_and_counts_empty_user_ip() {
+        // M2-3: parallel attempts checked before any failure lands
+        // must not all see the same short delay. Each reservation
+        // claims the next slot, so waits strictly increase.
+        let t = AuthThrottle::new(test_cfg());
+        let ip: IpAddr = "198.51.100.20".parse().unwrap();
+        // Cross the threshold the reserved way (5 reservations).
+        for _ in 0..5 {
+            assert_eq!(t.reserve_for(ip, "alice"), Duration::ZERO);
+        }
+        let w1 = t.reserve_for(ip, "alice");
+        let w2 = t.reserve_for(ip, "alice");
+        let w3 = t.reserve_for(ip, "alice");
+        assert!(w1 > Duration::ZERO, "first post-threshold wait: {w1:?}");
+        assert!(w2 > w1, "waits must stagger: {w1:?} < {w2:?}");
+        assert!(w3 > w2, "waits must stagger: {w2:?} < {w3:?}");
+        // Empty-username attempts still get the per-IP delay.
+        let ip2: IpAddr = "198.51.100.21".parse().unwrap();
+        for _ in 0..6 {
+            t.record_failure(ip2, "");
+        }
+        assert!(
+            t.delay_for(ip2, "") > Duration::ZERO,
+            "empty user must still be IP-delayed"
+        );
+        assert!(
+            t.reserve_for(ip2, "") > Duration::ZERO,
+            "empty user must still reserve an IP slot"
+        );
     }
 
     #[test]

@@ -77,8 +77,8 @@ pub(crate) fn note_bars_fastpath_hit() {
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
     LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan,
-    SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, WindowDef, WindowFrame, WindowFunc,
-    WindowJoinPlan,
+    SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, ValuesPlan, WindowDef, WindowFrame,
+    WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -26127,6 +26127,7 @@ pub fn execute_query(
         }
         QueryPlan::Union(union) => execute_union(engine, union, dict, now_ns, stats),
         QueryPlan::SetOp(setop) => execute_setop(engine, setop, dict, now_ns, stats),
+        QueryPlan::Values(values) => execute_values(engine, values, dict, now_ns, stats),
     }
 }
 
@@ -44344,6 +44345,90 @@ fn execute_select_complex(
 
 /// Execute `left UNION [ALL] right` with whole-result
 /// `ORDER BY`/`LIMIT` (planned over the unified output columns).
+/// Execute a flat query-shape `VALUES` list (H2-1): rows are
+/// evaluated one at a time in a plain loop — no recursion over the
+/// row count anywhere (planning, evaluation, or drop of the plan,
+/// whose rows live in one `Vec`). Each cell is a constant
+/// expression (no columns): literals short-circuit, everything else
+/// goes through the same subquery rewrite + chunk evaluation a
+/// FROM-less `SELECT` uses, over a single empty row.
+fn execute_values(
+    engine: &crate::Engine,
+    values: &ValuesPlan,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<ResultSet> {
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    let names = values.output_names.clone();
+    let types = values.output_types.clone();
+    let empty = Relation {
+        cols: Vec::new(),
+        len: 1,
+    };
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(values.rows.len());
+    for (ri, row) in values.rows.iter().enumerate() {
+        if ri & 0x3FFF == 0 {
+            stats.check_cancel()?;
+        }
+        let mut out_row: Vec<Value> = Vec::with_capacity(row.len());
+        for expr in row {
+            let value = match expr {
+                Expr::Literal(v) => v.clone(),
+                _ => {
+                    let rewritten = rewrite_expr(engine, expr, dict, now_ns, stats)?;
+                    if let Expr::Literal(v) = &rewritten {
+                        v.clone()
+                    } else {
+                        let chunk = relation_chunk(&empty, 0..1, dict_ref, now_ns);
+                        eval_expr(&rewritten, &chunk)?.get_value(0, dict_ref)
+                    }
+                }
+            };
+            out_row.push(value);
+        }
+        rows.push(out_row);
+    }
+
+    // ORDER BY keys over the unified output (same tail as UNION).
+    let keys_per_row: Vec<Vec<Value>> = if values.order_by.is_empty() {
+        vec![Vec::new(); rows.len()]
+    } else {
+        let rel = relation_from_rows(&rows, &types);
+        let mut all: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+        let mut start = 0;
+        while start < rel.len {
+            stats.check_cancel()?;
+            let end = (start + CHUNK_ROWS).min(rel.len);
+            let chunk = relation_chunk(&rel, start..end, dict_ref, now_ns);
+            let mut vecs: Vec<Vector<'_>> = Vec::with_capacity(values.order_by.len());
+            for item in &values.order_by {
+                vecs.push(eval_expr(&item.expr, &chunk)?);
+            }
+            for i in 0..chunk.len {
+                all.push(vecs.iter().map(|v| v.get_value(i, dict_ref)).collect());
+            }
+            start = end;
+        }
+        all
+    };
+
+    let mut entries: Vec<Entry> = rows
+        .into_iter()
+        .zip(keys_per_row)
+        .map(|(vals, keys)| Entry { values: vals, keys })
+        .collect();
+    sort_entries(
+        &mut entries,
+        &values.order_by,
+        dict_ref,
+        stats.cancel_token(),
+    )?;
+    let entries = apply_offset_limit(entries, values.offset, values.limit);
+    let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
+    ResultSet::from_rows(names, &types, out_rows)
+}
+
 fn execute_union(
     engine: &crate::Engine,
     union: &UnionPlan,

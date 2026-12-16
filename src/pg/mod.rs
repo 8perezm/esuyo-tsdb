@@ -370,10 +370,14 @@ impl ServerInner {
             listen_port: config.listen.port(),
             replication: replication_state,
         };
+        let scram_salt_secret = random_bytes(32).map_err(|e| {
+            std::io::Error::other(format!("scram salt secret generation failed: {e}"))
+        })?;
         let source = EsuyoAuthSource {
             user: config.user.clone(),
             password: config.password.clone(),
             mode: config.auth,
+            scram_salt_secret,
         };
         let startup = match config.auth {
             AuthMode::Scram => {
@@ -737,6 +741,14 @@ struct EsuyoAuthSource {
     user: String,
     password: Option<String>,
     mode: AuthMode,
+    /// Per-server secret (generated once at startup) keying the
+    /// stable per-user SCRAM salts (M2-1): known and unknown users
+    /// alike get the same salt on every connection for the life of
+    /// this server process, so salt equality across connections
+    /// cannot distinguish them. It is not derived from the password,
+    /// so a disclosed salt enables no faster offline password check
+    /// than an ordinary SCRAM transcript already does.
+    scram_salt_secret: Vec<u8>,
 }
 
 impl Debug for EsuyoAuthSource {
@@ -779,6 +791,27 @@ fn mock_scram_credentials(server_secret: &str, user: &str) -> (Vec<u8>, Vec<u8>)
     (salt, fake_password.into_bytes())
 }
 
+/// Stable per-user SCRAM salt (M2-1): HMAC of the username under
+/// the per-server `secret`, domain-separated by `domain`, truncated
+/// to 16 bytes. The same user gets the same salt on every
+/// connection for the life of the server — for the configured user
+/// (previously re-randomised per connection, which made it
+/// distinguishable from the deterministic mock salt of an unknown
+/// user) and for unknown users (PostgreSQL's mock-salt approach).
+/// The secret is generated at startup and independent of any
+/// password, so the salt itself is no password oracle.
+fn stable_scram_salt(secret: &[u8], domain: &[u8], user: &str) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(secret).expect("hmac accepts any key length");
+    mac.update(domain);
+    mac.update(user.as_bytes());
+    let mut salt = mac.finalize().into_bytes().to_vec();
+    salt.truncate(16);
+    salt
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -804,7 +837,16 @@ impl AuthSource for EsuyoAuthSource {
                     } else {
                         password.clone()
                     };
-                    let (salt, fake) = mock_scram_credentials(&secret, &presented_user);
+                    let (_, fake) = mock_scram_credentials(&secret, &presented_user);
+                    // M2-1: mock salt stable per presented user under
+                    // the same per-server secret as the known user's
+                    // salt, so neither equality nor inequality across
+                    // connections distinguishes known from unknown.
+                    let salt = stable_scram_salt(
+                        &self.scram_salt_secret,
+                        b"esuyo-scram-mock-salt:v1:",
+                        &presented_user,
+                    );
                     Password::new(
                         Some(salt.clone()),
                         gen_salted_password(
@@ -834,7 +876,14 @@ impl AuthSource for EsuyoAuthSource {
         }
         Ok(match self.mode {
             AuthMode::Scram => {
-                let salt = random_bytes(16)?;
+                // M2-1: stable per-user salt (see
+                // `stable_scram_salt`), not re-randomised per
+                // connection.
+                let salt = stable_scram_salt(
+                    &self.scram_salt_secret,
+                    b"esuyo-scram-known-salt:v1:",
+                    &self.user,
+                );
                 Password::new(
                     Some(salt.clone()),
                     gen_salted_password(&password, &salt, SCRAM_ITERATIONS),
@@ -892,6 +941,11 @@ impl StartupHandler for TrustStartupHandler {
 /// across pgwire's per-message startup rounds (M-4).
 struct AuthAttemptUser(String);
 
+/// Whether this connection's attempt was already counted by
+/// `AuthThrottle::reserve_for` at Startup time (M2-3), so the
+/// failure path does not count it twice.
+struct AuthAttemptReserved;
+
 /// Dispatches startup handling to the concrete handler for the
 /// configured auth mode.
 struct EnumStartupHandler {
@@ -942,11 +996,19 @@ impl StartupHandler for EnumStartupHandler {
                 .map(|u| u.0.clone())
                 .unwrap_or_default()
         };
-        if throttled && is_startup && !presented_user.is_empty() {
+        // M2-3: reserve (count + claim the next slot) at check time
+        // so a parallel burst cannot share one short delay, and do
+        // it even for an empty presented username — the per-IP slot
+        // applies regardless (the per-user map simply has no entry
+        // for "").
+        if throttled && is_startup {
             client
                 .session_extensions()
                 .insert::<AuthAttemptUser>(AuthAttemptUser(presented_user.clone()));
-            let wait = throttle.delay_for(ip, &presented_user);
+            let wait = throttle.reserve_for(ip, &presented_user);
+            client
+                .session_extensions()
+                .insert::<AuthAttemptReserved>(AuthAttemptReserved);
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
@@ -968,7 +1030,17 @@ impl StartupHandler for EnumStartupHandler {
                         throttle.record_success(ip, &presented_user);
                     }
                 }
-                Err(_) => throttle.record_failure(ip, &presented_user),
+                // A reserved attempt was already counted at Startup
+                // (M2-3); only count unreserved failures here.
+                Err(_) => {
+                    if client
+                        .session_extensions()
+                        .get::<AuthAttemptReserved>()
+                        .is_none()
+                    {
+                        throttle.record_failure(ip, &presented_user);
+                    }
+                }
             }
         }
         result?;
@@ -8743,6 +8815,28 @@ mod tests {
         assert!(!select_preflight(|| Err(crate::Error::ReadOnlyReplica(
             "apply state poisoned".into()
         ))));
+    }
+
+    #[test]
+    fn stable_scram_salt_is_per_user_stable_and_domain_separated() {
+        // M2-1: known and unknown users must both be stable per user
+        // under one per-server secret (salt equality across
+        // connections reveals nothing), while different users,
+        // domains, or secrets give different salts.
+        let secret = [7u8; 32];
+        let a1 = stable_scram_salt(&secret, b"esuyo-scram-known-salt:v1:", "esuyo");
+        let a2 = stable_scram_salt(&secret, b"esuyo-scram-known-salt:v1:", "esuyo");
+        assert_eq!(a1, a2, "known-user salt must be stable across connections");
+        assert_eq!(a1.len(), 16);
+        let u1 = stable_scram_salt(&secret, b"esuyo-scram-mock-salt:v1:", "ghost");
+        let u2 = stable_scram_salt(&secret, b"esuyo-scram-mock-salt:v1:", "ghost");
+        assert_eq!(u1, u2, "unknown-user mock salt must be stable per user");
+        let other_user = stable_scram_salt(&secret, b"esuyo-scram-known-salt:v1:", "ghost");
+        assert_ne!(a1, other_user, "salt must depend on the user");
+        let other_domain = stable_scram_salt(&secret, b"esuyo-scram-mock-salt:v1:", "esuyo");
+        assert_ne!(a1, other_domain, "known/mock domains must differ");
+        let other_secret = stable_scram_salt(&[9u8; 32], b"esuyo-scram-known-salt:v1:", "esuyo");
+        assert_ne!(a1, other_secret, "salt must depend on the server secret");
     }
 
     #[test]

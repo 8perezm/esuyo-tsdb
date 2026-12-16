@@ -185,6 +185,15 @@ fn query_lines(qp: &QueryPlan, out: &mut Vec<String>, indent: usize) {
                 out.push(format!("{pad}Limit: {l}"));
             }
         }
+        QueryPlan::Values(v) => {
+            out.push(format!("{pad}Values ({} rows)", v.rows.len()));
+            if !v.order_by.is_empty() {
+                out.push(format!("{pad}Sort (values tail)"));
+            }
+            if let Some(l) = v.limit {
+                out.push(format!("{pad}Limit: {l}"));
+            }
+        }
         QueryPlan::SetOp(s) => {
             out.push(format!(
                 "{pad}{} (set operation{})",

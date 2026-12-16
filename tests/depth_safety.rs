@@ -203,6 +203,121 @@ fn run_all() {
         Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
         other => panic!("20k IN list must work: {other:?}"),
     }
+
+    // H2-1: query-shape VALUES with ~30k+ rows used to fold into a
+    // left-deep UNION chain and overflow the stack (SIGABRT) at
+    // ~30k rows. It is now one flat node: 100k rows must answer
+    // correctly on this 2 MiB stack, in every query position.
+    let values_list = |n: usize| -> String {
+        let mut s = String::with_capacity(n * 8);
+        for i in 0..n {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!("({i})"));
+        }
+        s
+    };
+    let derived100k = format!("SELECT * FROM (VALUES {}) AS v(a)", values_list(100_000));
+    match e.execute(&derived100k) {
+        Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 100_000, "100k-row VALUES"),
+        other => panic!("100k-row VALUES must work on a 2 MiB stack: {other:?}"),
+    }
+    let cte100k = format!(
+        "WITH v(a) AS (VALUES {}) SELECT count(*) FROM v",
+        values_list(100_000)
+    );
+    match e.execute(&cte100k) {
+        Ok(QueryResult::Rows(rs)) => {
+            let rows = rs.to_text_rows();
+            assert_eq!(
+                rows,
+                vec![vec![Some("100000".to_string())]],
+                "CTE VALUES count"
+            );
+        }
+        other => panic!("100k-row CTE VALUES must work: {other:?}"),
+    }
+    // Standalone VALUES and VALUES as a UNION operand.
+    match e.execute(&format!("VALUES {}", values_list(50_000))) {
+        Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 50_000, "standalone VALUES"),
+        other => panic!("50k standalone VALUES must work: {other:?}"),
+    }
+    match e.execute("SELECT 1 UNION ALL VALUES (2), (3)") {
+        Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 3, "UNION-operand VALUES"),
+        other => panic!("VALUES as UNION operand must work: {other:?}"),
+    }
+    // INSERT ... SELECT FROM (VALUES ...) at 50k rows.
+    e.execute("CREATE TABLE vi (x LONG)").expect("create vi");
+    let ins50k = format!(
+        "INSERT INTO vi SELECT a FROM (VALUES {}) AS v(a)",
+        values_list(50_000)
+    );
+    e.execute(&ins50k).expect("INSERT..SELECT 50k VALUES");
+    match e.execute("SELECT count(*) FROM vi") {
+        Ok(QueryResult::Rows(rs)) => {
+            assert_eq!(rs.to_text_rows(), vec![vec![Some("50000".to_string())]]);
+        }
+        other => panic!("inserted VALUES rows missing: {other:?}"),
+    }
+    // Type unification across rows and outer ORDER BY/LIMIT.
+    match e.execute("VALUES (1), (1.5), (2)") {
+        Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 3),
+        other => panic!("mixed numeric VALUES must work: {other:?}"),
+    }
+    match e.execute("SELECT a FROM (VALUES (3), (1), (2)) AS v(a) ORDER BY a LIMIT 2") {
+        Ok(QueryResult::Rows(rs)) => {
+            let rows = rs.to_text_rows();
+            assert_eq!(
+                rows,
+                vec![vec![Some("1".to_string())], vec![Some("2".to_string())]],
+                "VALUES ORDER BY/LIMIT"
+            );
+        }
+        other => panic!("VALUES ORDER BY/LIMIT must work: {other:?}"),
+    }
+    // Engine still alive and correct after all of the above.
+    match e.execute("SELECT x FROM t WHERE x = 1") {
+        Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 1),
+        other => panic!("engine not alive after VALUES cases: {other:?}"),
+    }
+}
+
+/// H2-1 defensive cap: more than `MAX_VALUES_ROWS` (1,000,000) rows
+/// in one VALUES list is a clean error (SQLSTATE 54001 at the wire),
+/// never a crash — and the engine keeps answering afterwards.
+#[test]
+fn values_row_cap_errors_cleanly() {
+    let e = Engine::in_memory();
+    let mut sql = String::with_capacity(8_000_008);
+    sql.push_str("VALUES ");
+    for i in 0..=1_000_000usize {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str(&format!("({i})"));
+    }
+    let res = e.execute(&sql);
+    assert!(
+        res.is_err(),
+        "1,000,001-row VALUES must be refused by the row cap, got {res:?}"
+    );
+    // Exactly at the cap is allowed (flat node, no depth growth) —
+    // checked with LIMIT so the result stays small; planning still
+    // walks every row.
+    let mut at_cap = String::with_capacity(8_000_000);
+    at_cap.push_str("SELECT * FROM (VALUES ");
+    for i in 0..1_000_000usize {
+        if i > 0 {
+            at_cap.push(',');
+        }
+        at_cap.push_str(&format!("({i})"));
+    }
+    at_cap.push_str(") AS v(a) LIMIT 3");
+    match e.execute(&at_cap) {
+        Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 3, "at-cap VALUES with LIMIT 3"),
+        other => panic!("1,000,000-row VALUES must be accepted: {other:?}"),
+    }
 }
 
 #[test]
