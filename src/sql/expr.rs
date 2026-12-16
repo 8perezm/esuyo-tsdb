@@ -7521,10 +7521,38 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                     }
                 }
             }
-            let mut arg_vecs = Vec::with_capacity(args.len());
-            for a in args {
-                arg_vecs.push(eval_expr(a, chunk)?);
-            }
+            let arg_result: Result<Vec<Vector<'a>>> =
+                args.iter().map(|a| eval_expr(a, chunk)).collect();
+            let arg_vecs = match arg_result {
+                Ok(v) => v,
+                Err(e)
+                    if is_division_by_zero(&e)
+                        && matches!(name.as_str(), "coalesce" | "ifnull") =>
+                {
+                    // PostgreSQL evaluates COALESCE arguments lazily, in
+                    // order, and stops at the first non-NULL result: a
+                    // division by zero in a later argument must not error
+                    // for a row an earlier argument already satisfies
+                    // (and a division by zero in the argument that *is*
+                    // evaluated still errors, via the per-row eval).
+                    let mut values = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        let row = row_chunk(chunk, i);
+                        let mut chosen = Value::Null;
+                        for a in args {
+                            let v = eval_expr(a, &row)?;
+                            let s = v.get_scalar(0, row.dict);
+                            if !s.is_null() {
+                                chosen = s.to_value(row.dict);
+                                break;
+                            }
+                        }
+                        values.push(cast_scalar(value_scalar(&chosen), *ty, chunk.dict)?);
+                    }
+                    return build_typed_vector(values, *ty);
+                }
+                Err(e) => return Err(e),
+            };
             let mut values = Vec::with_capacity(chunk.len);
             for i in 0..chunk.len {
                 let mut scalars: Vec<ScalarRef<'_>> = Vec::with_capacity(arg_vecs.len());
@@ -7777,6 +7805,154 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
         | Expr::Exists { .. } => Err(Error::Unsupported(
             "subquery was not rewritten before evaluation (internal)".into(),
         )),
+    }
+}
+
+/// Whether `e` is the deferrable division-by-zero error (`22012`).
+/// PostgreSQL raises it only when the division actually executes for
+/// a row that reaches the result; the vectorised kernels evaluate a
+/// whole chunk before the executor applies its WHERE mask, so the
+/// mask-aware entry points below re-evaluate per surviving row instead
+/// of propagating the chunk-wide error (review F-5-1).
+pub(crate) fn is_division_by_zero(e: &Error) -> bool {
+    matches!(e, Error::DivisionByZero)
+}
+
+/// Evaluate `expr` over `chunk`, but only *commit* rows for which
+/// `keep(i)` holds: when the vectorised evaluation fails with division
+/// by zero, fall back to per-row evaluation of the surviving rows
+/// (exactly PostgreSQL's row-at-a-time semantics for the rows that
+/// reach the result) and leave the other lanes NULL. Used by the
+/// executor choke points that compute a WHERE mask before evaluating
+/// projections, group keys, aggregate arguments and ORDER BY keys, so
+/// `SELECT a/b FROM p WHERE b <> 0` no longer errors on a discarded
+/// row. The fast path is untouched when no division by zero occurs.
+pub fn eval_expr_for_rows<'a>(
+    expr: &Expr,
+    chunk: &ChunkView<'a>,
+    keep: &dyn Fn(usize) -> bool,
+) -> Result<Vector<'a>> {
+    match eval_expr(expr, chunk) {
+        Ok(v) => Ok(v),
+        Err(e) if is_division_by_zero(&e) => {
+            let mut values = vec![Value::Null; chunk.len];
+            for (i, slot) in values.iter_mut().enumerate() {
+                if !keep(i) {
+                    continue;
+                }
+                let row = row_chunk(chunk, i);
+                let v = eval_expr(expr, &row)?;
+                *slot = v.get_scalar(0, row.dict).to_value(row.dict);
+            }
+            build_typed_vector(values, expr.ty())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// One-row tri-state evaluation with PostgreSQL AND/OR short-circuit:
+/// the right operand of `AND` is not evaluated for a row the left
+/// operand already rejects (and symmetrically for `OR`), so a guarded
+/// division (`b <> 0 AND a/b > 1`) only errors on rows that reach it.
+/// Only used as the division-by-zero fallback of [`eval_tri_for_rows`].
+fn tri_eval_row(expr: &Expr, row: &ChunkView<'_>) -> Result<i8> {
+    match expr {
+        Expr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+            ..
+        } => {
+            let l = tri_eval_row(left, row)?;
+            if l == 0 {
+                return Ok(0);
+            }
+            let r = tri_eval_row(right, row)?;
+            Ok(match and3(tri_bool(l), tri_bool(r)) {
+                Some(true) => 1,
+                Some(false) => 0,
+                None => -1,
+            })
+        }
+        Expr::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            let l = tri_eval_row(left, row)?;
+            if l == 1 {
+                return Ok(1);
+            }
+            let r = tri_eval_row(right, row)?;
+            Ok(match (l, r) {
+                (1, _) | (_, 1) => 1,
+                (0, 0) => 0,
+                _ => -1,
+            })
+        }
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => Ok(-tri_eval_row(expr, row)?),
+        Expr::Binary {
+            op, left, right, ..
+        } if matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+        ) =>
+        {
+            let lv = eval_expr(left, row)?;
+            let rv = eval_expr(right, row)?;
+            let t = generic_cmp_tri(*op, &lv, &rv, left.ty(), right.ty(), row)?;
+            Ok(t.first().copied().unwrap_or(-1))
+        }
+        _ => {
+            let t = eval_tri(expr, row)?;
+            Ok(t.first().copied().unwrap_or(-1))
+        }
+    }
+}
+
+fn tri_bool(t: i8) -> Option<bool> {
+    match t {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+/// [`eval_tri`] with the division-by-zero deferral of
+/// [`eval_expr_for_rows`]: rows `keep(i)` rejects are never evaluated
+/// (their lanes read NULL, which the WHERE mask treats as dropped),
+/// and AND/OR short-circuit per evaluated row. Used for WHERE masks,
+/// where the predicate itself executes for every scanned row that is
+/// not tombstoned.
+pub fn eval_tri_for_rows(
+    expr: &Expr,
+    chunk: &ChunkView<'_>,
+    keep: &dyn Fn(usize) -> bool,
+) -> Result<Vec<i8>> {
+    match eval_tri(expr, chunk) {
+        Ok(t) => Ok(t),
+        Err(e) if is_division_by_zero(&e) => {
+            let mut out = vec![-1i8; chunk.len];
+            for (i, slot) in out.iter_mut().enumerate() {
+                if !keep(i) {
+                    continue;
+                }
+                let row = row_chunk(chunk, i);
+                *slot = tri_eval_row(expr, &row)?;
+            }
+            Ok(out)
+        }
+        Err(e) => Err(e),
     }
 }
 

@@ -1772,3 +1772,342 @@ fn f4_window_plain_lane_large_segment_exactness() {
         "{rows:?}"
     );
 }
+
+/// Round-6 F-5-1: float division by zero (22012) is raised only when
+/// the division actually executes for a row that reaches the result.
+/// Expected values are hardcoded from PostgreSQL 18.7 (C locale)
+/// (`scripts/divzero6.py`, 59 shapes; the same list is run against PG
+/// and both binaries there). One documented deviation: row 3's stored
+/// `'NaN'::float8` reads back as NULL (the accepted storage-sentinel
+/// parity), so `a/b` for `id = 3` is NULL where PG computes NaN.
+#[test]
+fn float_division_by_zero_only_on_executed_rows() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE p(id int, a float8, b float8)");
+    ok(
+        &engine,
+        "INSERT INTO p VALUES (1,10.0,2.0),(2,9.0,0.0),(3,'NaN'::float8,0.0),
+         (4,NULL,0.0),(5,'Infinity'::float8,3.0),(6,-8.0,0.0),(7,4.0,-2.0)",
+    );
+    ok(&engine, "CREATE TABLE q(id int, x float8)");
+    ok(&engine, "INSERT INTO q VALUES (1,2.0),(2,0.0),(5,1.0)");
+    ok(&engine, "CREATE TABLE nn(id int, a numeric, b numeric)");
+    ok(&engine, "INSERT INTO nn VALUES (1,10,2),(2,9,0),(3,NULL,0)");
+    ok(&engine, "CREATE TABLE sb(ts timestamp, a float8, b float8)");
+    ok(
+        &engine,
+        "INSERT INTO sb VALUES ('2026-01-01 00:00',10.0,2.0),
+         ('2026-01-01 01:00',9.0,0.0),('2026-01-01 02:00',8.0,2.0)",
+    );
+    ok(&engine, "CREATE TABLE dst(id int, v float8)");
+    let err = |sql: &str| {
+        assert!(
+            matches!(engine.execute(sql), Err(Error::DivisionByZero)),
+            "{sql} must error DivisionByZero, got {:?}",
+            engine.execute(sql)
+        );
+    };
+    // Direct executions error, exactly as PG (scalar spellings).
+    for sql in [
+        "SELECT 1.0::float8 / 0.0::float8",
+        "SELECT 0.0::float8 / 0.0::float8",
+        "SELECT 'Infinity'::float8 / 0.0::float8",
+        "SELECT 1.0::float8 / -0.0::float8",
+        "SELECT 1.0 / 0.0",
+        "SELECT 1 / 0",
+        "SELECT a/b FROM p WHERE id = 6",
+        "SELECT id, a/b FROM p ORDER BY id",
+        "SELECT count(*) FROM p WHERE a/b > 1",
+        "SELECT sum(a/b) FROM p",
+        "SELECT a/b AS k, count(*) FROM p GROUP BY k",
+        "SELECT id FROM p ORDER BY a/b",
+        "SELECT coalesce(a/b, -99.0::float8) FROM p ORDER BY id",
+        "SELECT sum(a/b) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM p",
+        "SELECT k FROM (SELECT a/b AS k FROM p) q",
+        "SELECT count(*) FROM p JOIN q ON p.id = q.id AND p.a/p.b > 1",
+        "SELECT id, a/b FROM nn ORDER BY id",
+        "SELECT ts, sum(a/b) FROM sb SAMPLE BY 1h ORDER BY ts",
+    ] {
+        err(sql);
+    }
+    // PG exceptions that stay values.
+    assert!(matches!(
+        one_value(&engine, "SELECT 'NaN'::float8 / 0.0::float8"),
+        Value::Float(x) if x.is_nan()
+    ));
+    assert_eq!(
+        one_value(&engine, "SELECT NULL::float8 / 0.0::float8"),
+        Value::Null
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT 'NaN'::numeric / 0::numeric"),
+        some("NaN")
+    );
+    // Filtered-out divisions never execute.
+    assert_eq!(
+        text_rows(&engine, "SELECT a/b FROM p WHERE id = 1"),
+        vec![vec![some("5")]]
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT id, a/b FROM p WHERE b <> 0 ORDER BY id"),
+        vec![
+            vec![some("1"), some("5")],
+            vec![some("5"), some("Infinity")],
+            vec![some("7"), some("-2")],
+        ]
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT a/b FROM p WHERE id = 4"),
+        vec![vec![None]]
+    );
+    // Stored NaN reads as NULL (accepted parity deviation, see above).
+    assert_eq!(
+        text_rows(&engine, "SELECT a/b FROM p WHERE id = 3"),
+        vec![vec![None]]
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT count(*) FROM p WHERE b <> 0 AND a/b > 1"),
+        some("2")
+    );
+    // CASE / NULLIF / COALESCE guards.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, CASE WHEN b <> 0 THEN a/b ELSE -1.0::float8 END FROM p ORDER BY id"
+        ),
+        vec![
+            vec![some("1"), some("5")],
+            vec![some("2"), some("-1")],
+            vec![some("3"), some("-1")],
+            vec![some("4"), some("-1")],
+            vec![some("5"), some("Infinity")],
+            vec![some("6"), some("-1")],
+            vec![some("7"), some("-2")],
+        ]
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT CASE WHEN id = 1 THEN a/b ELSE 0.0::float8 END FROM p WHERE id = 2"
+        ),
+        some("0")
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, a/NULLIF(b, 0.0::float8) FROM p WHERE id IN (1, 2) ORDER BY id"
+        ),
+        vec![vec![some("1"), some("5")], vec![some("2"), None]]
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT coalesce(a, a/b) FROM p WHERE id = 2"),
+        some("9")
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT coalesce(a, a/b) FROM p WHERE id = 4"),
+        None
+    );
+    // Aggregates, FILTER, GROUP BY / HAVING, ORDER BY, DISTINCT, window.
+    assert_eq!(
+        one_text(&engine, "SELECT sum(a/b) FROM p WHERE b <> 0"),
+        some("Infinity")
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT sum(a/b) FILTER (WHERE id = 1) FROM p"),
+        some("5")
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT count(a/b) FROM p WHERE id = 1"),
+        some("1")
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT a/b AS k, count(*) FROM p WHERE b <> 0 GROUP BY k ORDER BY k"
+        ),
+        vec![
+            vec![some("-2"), some("1")],
+            vec![some("5"), some("1")],
+            vec![some("Infinity"), some("1")],
+        ]
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT count(*) FROM (SELECT 1 AS x FROM p WHERE b <> 0 GROUP BY b HAVING sum(a/b) > 0) g"
+        ),
+        some("2")
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT id FROM p WHERE b <> 0 ORDER BY a/b DESC LIMIT 1"
+        ),
+        some("5")
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT DISTINCT a/b AS k FROM p WHERE b <> 0 ORDER BY k"
+        ),
+        vec![vec![some("-2")], vec![some("5")], vec![some("Infinity")]]
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, sum(a/b) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+             FROM p WHERE b <> 0 ORDER BY id"
+        ),
+        vec![
+            vec![some("1"), some("5")],
+            vec![some("5"), some("Infinity")],
+            vec![some("7"), some("Infinity")],
+        ]
+    );
+    let sb_rows = value_rows(
+        &engine,
+        "SELECT ts, sum(a/b) FROM sb WHERE b <> 0 SAMPLE BY 1h ORDER BY ts",
+    );
+    assert_eq!(sb_rows.len(), 2, "{sb_rows:?}");
+    assert_eq!(sb_rows[0][1], Value::Float(5.0), "{sb_rows:?}");
+    assert_eq!(sb_rows[1][1], Value::Float(4.0), "{sb_rows:?}");
+    // Subquery, CTE, JOIN ON (errors unless the ON clause is guarded
+    // by the same filter that removed the zero divisors).
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT k FROM (SELECT a/b AS k FROM p WHERE id = 1) q"
+        ),
+        vec![vec![some("5")]]
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "WITH t AS (SELECT a/b AS k FROM p WHERE b <> 0) SELECT count(*), sum(k) FROM t"
+        ),
+        vec![vec![some("3"), some("Infinity")]]
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT count(*) FROM (SELECT * FROM p WHERE b <> 0) p \
+             JOIN q ON p.id = q.id AND p.a/p.b > 1"
+        ),
+        some("2")
+    );
+    // Exact numeric division defers identically.
+    assert_eq!(
+        one_text(&engine, "SELECT a/b FROM nn WHERE id = 1"),
+        some("5.0000000000000000")
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT id, a/b FROM nn WHERE b <> 0 ORDER BY id"),
+        vec![vec![some("1"), some("5.0000000000000000")]]
+    );
+    // INSERT..SELECT: filtered inserts land, unfiltered errors atomically.
+    ok(
+        &engine,
+        "INSERT INTO dst SELECT id, a/b FROM p WHERE id = 1",
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT id, v FROM dst ORDER BY id"),
+        vec![vec![some("1"), some("5")]]
+    );
+    err("INSERT INTO dst SELECT id, a/b FROM p");
+    assert_eq!(
+        text_rows(&engine, "SELECT count(*) FROM dst"),
+        vec![vec![some("1")]]
+    );
+}
+
+/// Round-6 signed zero: a bare numeric `-0.0` literal stores as
+/// unsigned `+0.0` in a float column (PostgreSQL's numeric-to-float8
+/// cast), while a string-cast `'-0'::float8` keeps its sign; grouping
+/// folds the two zeros into one group whose output is the first-seen
+/// value. Expected values hardcoded from PostgreSQL 18.7.
+#[test]
+fn signed_zero_literal_and_grouping() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE z(id int, x float8)");
+    ok(&engine, "INSERT INTO z VALUES (1,-0.0),(2,0.0),(3,1.0)");
+    ok(&engine, "CREATE TABLE z2(id int, x float8)");
+    ok(
+        &engine,
+        "INSERT INTO z2 VALUES (1,'-0'::float8),(2,'0'::float8),(3,1.0)",
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT id, x::text FROM z ORDER BY id"),
+        vec![
+            vec![some("1"), some("0")],
+            vec![some("2"), some("0")],
+            vec![some("3"), some("1")],
+        ]
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT id, x::text FROM z2 ORDER BY id"),
+        vec![
+            vec![some("1"), some("-0")],
+            vec![some("2"), some("0")],
+            vec![some("3"), some("1")],
+        ]
+    );
+    // One zero group; output is the first-seen value in each table.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT x::text, count(*) FROM z GROUP BY x ORDER BY x"
+        ),
+        vec![vec![some("0"), some("2")], vec![some("1"), some("1")]]
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT x::text, count(*) FROM z2 GROUP BY x ORDER BY x"
+        ),
+        vec![vec![some("-0"), some("2")], vec![some("1"), some("1")]]
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT x::text FROM z2 GROUP BY x ORDER BY x"),
+        vec![vec![some("-0")], vec![some("1")]]
+    );
+    // Computed -0.0 (float8 arithmetic) groups with +0.0, first-seen out.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT x::text, count(*) FROM (VALUES (-1.0::float8 * 0.0::float8), (0.0::float8)) v(x) GROUP BY x"
+        ),
+        vec![vec![some("-0"), some("2")]]
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT x::text FROM (VALUES (0.0::float8), (-1.0::float8 * 0.0::float8)) v(x) GROUP BY x"
+        ),
+        vec![vec![some("0")]]
+    );
+    // UNION dedups the zeros the same way, first branch first-seen.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT x::text FROM (SELECT x FROM z UNION SELECT x FROM z2) u ORDER BY 1"
+        ),
+        vec![vec![some("0")], vec![some("1")]]
+    );
+    // Window peers: -0.0 and 0.0 share a rank (stored -0 in z2).
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, rank() OVER (ORDER BY x) FROM z2 ORDER BY id"
+        ),
+        vec![
+            vec![some("1"), some("1")],
+            vec![some("2"), some("1")],
+            vec![some("3"), some("3")],
+        ]
+    );
+    // Hash-join keys fold the zeros together.
+    assert_eq!(
+        one_text(&engine, "SELECT count(*) FROM z a JOIN z2 b ON a.x = b.x"),
+        some("5")
+    );
+}

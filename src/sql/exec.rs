@@ -60,9 +60,9 @@ use super::cancel::{check_token, CancelToken};
 use super::catalog::{MemUpdateChanges, PartitionSource, SymSnapshot, TableHandle};
 use super::compensated::CompensatedSum;
 use super::expr::{
-    bool_col, compare_values, eval_expr, eval_group_expr, eval_tri, f64_col, i64_col, sub_slice,
-    AggFunc, BinaryOp, BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp,
-    Vector,
+    bool_col, compare_values, eval_expr, eval_expr_for_rows, eval_group_expr, eval_tri,
+    eval_tri_for_rows, f64_col, i64_col, is_division_by_zero, sub_slice, AggFunc, BinaryOp,
+    BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp, Vector,
 };
 use super::ext_agg::{ExtAggFunc, ExtAggState};
 use super::financial::{compute_window_generic, FinAggState};
@@ -199,7 +199,10 @@ fn merge_sort_cancellable<T: Copy>(
 fn where_mask(expr: Option<&Expr>, chunk: &ChunkView<'_>) -> Result<Vec<bool>> {
     let mut mask = match expr {
         None => vec![true; chunk.len],
-        Some(expr) => eval_tri(expr, chunk)?.into_iter().map(|t| t == 1).collect(),
+        Some(expr) => eval_tri_for_rows(expr, chunk, &|i| !chunk.deleted_at(i))?
+            .into_iter()
+            .map(|t| t == 1)
+            .collect(),
     };
     // Tombstones AND into every mask (§10.2 generic path): a deleted
     // row is invisible even when the WHERE clause keeps it. No state
@@ -575,7 +578,15 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
                 op, left, right, ..
             } = expr
             {
-                if let Some(pred) = fused_cmp_pred(*op, left, right, chunk)? {
+                // A division by zero while probing for a fused form
+                // declines the fusion (the tri path below re-evaluates
+                // per surviving row and raises there, as PostgreSQL).
+                let fused = match fused_cmp_pred(*op, left, right, chunk) {
+                    Ok(p) => p,
+                    Err(e) if is_division_by_zero(&e) => None,
+                    Err(e) => return Err(e),
+                };
+                if let Some(pred) = fused {
                     return Ok(MaskPred::PredDeleted(
                         pred,
                         std::sync::Arc::clone(state),
@@ -586,7 +597,7 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
         }
         let mut tri = match expr {
             None => vec![1i8; chunk.len],
-            Some(expr) => eval_tri(expr, chunk)?,
+            Some(expr) => eval_tri_for_rows(expr, chunk, &|i| !chunk.deleted_at(i))?,
         };
         for (i, t) in tri.iter_mut().enumerate() {
             if chunk.deleted_at(i) {
@@ -602,11 +613,18 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
         op, left, right, ..
     } = expr
     {
-        if let Some(pred) = fused_cmp_pred(*op, left, right, chunk)? {
+        let fused = match fused_cmp_pred(*op, left, right, chunk) {
+            Ok(p) => p,
+            Err(e) if is_division_by_zero(&e) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(pred) = fused {
             return Ok(MaskPred::Pred(pred));
         }
     }
-    Ok(MaskPred::Tri(eval_tri(expr, chunk)?))
+    Ok(MaskPred::Tri(eval_tri_for_rows(expr, chunk, &|i| {
+        !chunk.deleted_at(i)
+    })?))
 }
 
 /// Predicate hits for one DELETE chunk as raw bitmap bytes (row
@@ -5118,7 +5136,7 @@ fn execute_delete_mem(
             };
             let tri = match where_expr {
                 None => vec![1; end - start],
-                Some(expr) => eval_tri(expr, &chunk)?,
+                Some(expr) => eval_tri_for_rows(expr, &chunk, &|_| true)?,
             };
             for (i, t) in tri.iter().enumerate() {
                 if *t == 1 {
@@ -6650,7 +6668,7 @@ fn scan_update_partition(
             |chunk, phys| {
                 let tri = match where_expr {
                     None => vec![1i8; chunk.len],
-                    Some(expr) => eval_tri(expr, chunk)?,
+                    Some(expr) => eval_tri_for_rows(expr, chunk, &|_| true)?,
                 };
                 let matched_local: Vec<usize> = tri
                     .iter()
@@ -7425,7 +7443,7 @@ fn execute_update_mem(
             };
             let tri = match where_expr {
                 None => vec![1i8; end - start],
-                Some(expr) => eval_tri(expr, &chunk)?,
+                Some(expr) => eval_tri_for_rows(expr, &chunk, &|_| true)?,
             };
             let matched_local: Vec<usize> = tri
                 .iter()
@@ -14179,9 +14197,9 @@ pub(crate) enum FastValue {
     Default,
     Bool(bool),
     Long(i64),
-    /// IEEE-754 target value. `Decimal` canonicalises zero to unsigned,
-    /// so `-0.0` is kept here (parsed straight from the literal) to store
-    /// the correct sign bits.
+    /// IEEE-754 target value (bare numeric literals canonicalise a
+    /// zero's sign to unsigned, as PostgreSQL's numeric-to-float8 cast
+    /// does; see `float_number`).
     Float(f64),
     /// N5 (D4): a decimal/exponent literal is `numeric`, not float8.
     Numeric(Decimal),
@@ -14537,12 +14555,43 @@ impl<'a> FastCursor<'a> {
     /// DOUBLE/REAL. `Decimal::to_f64` is bit-identical to `str::parse`
     /// for every literal that passes [`Self::numeric_literal_is_valid`]
     /// (asserted by `decimal::tests::to_f64_is_bit_identical_to_str_parse`),
-    /// so this skips the `Decimal` allocation without changing a bit.
+    /// so this skips the `Decimal` allocation without changing a bit —
+    /// with one deliberate exception: a bare numeric zero is unsigned
+    /// (`-0.0` stores as `+0.0`, exactly as PostgreSQL's numeric-to-
+    /// float8 assignment cast canonicalises negative zero, while a
+    /// *string* `'-0'` cast goes through the text parse and keeps its
+    /// sign). Only a literal whose mantissa digits are all zero is a
+    /// numeric zero; a nonzero literal that underflows to zero keeps
+    /// the sign `str::parse` produced (PostgreSQL errors 22003 there;
+    /// esuyo's leniency is pre-existing). Mirrors `Decimal::to_f64`'s
+    /// zero arm (zero coefficient converts to `+0.0`).
     fn float_number(raw: &str) -> Option<f64> {
         if !Self::numeric_literal_is_valid(raw) {
             return None;
         }
-        raw.parse::<f64>().ok()
+        let f = raw.parse::<f64>().ok()?;
+        if f == 0.0 && Self::mantissa_all_zero(raw) {
+            Some(0.0)
+        } else {
+            Some(f)
+        }
+    }
+
+    /// True when the literal's mantissa (the part before any exponent)
+    /// contains only `0` digits (and sign/dot/underscore decoration),
+    /// i.e. the literal denotes numeric zero.
+    fn mantissa_all_zero(raw: &str) -> bool {
+        let mantissa = raw
+            .split(['e', 'E'])
+            .next()
+            .unwrap_or(raw)
+            .trim_start_matches(['+', '-']);
+        // `numeric_literal_is_valid` has already screened the shape,
+        // so a digit must be present.
+        mantissa
+            .bytes()
+            .all(|b| b == b'0' || b == b'.' || b == b'_')
+            && mantissa.bytes().any(|b| b.is_ascii_digit())
     }
 
     fn number(&mut self) -> Option<FastValue> {
@@ -15190,33 +15239,22 @@ fn eval_fast_value<'a>(
 fn resolve_fast_value(value: &mut FastValue, ty: Option<ColumnType>) -> Result<()> {
     match value {
         FastValue::Number(raw) => {
-            // N5 canonicalises -0 to +0 in `Decimal`; the literal path
-            // carries the sign explicitly so a DOUBLE stores IEEE -0.0
-            // and a NUMERIC column renders exactly as before. A negative
-            // literal whose digits are all zero is -0 regardless of the
-            // exponent; `number()` already validated the whole literal.
-            let mantissa = raw.split(['e', 'E']).next().unwrap_or(raw);
-            let negative_zero = raw.starts_with('-')
-                && mantissa
-                    .bytes()
-                    .skip(1)
-                    .filter(u8::is_ascii_digit)
-                    .all(|c| c == b'0');
-            let resolved = if negative_zero {
-                FastValue::Float(-0.0)
-            } else {
-                match ty {
-                    Some(ColumnType::Float) | Some(ColumnType::Real) => {
-                        match FastCursor::float_number(raw) {
-                            Some(f) => FastValue::Float(f),
-                            // Exotic literal the numeric path would
-                            // reject: let `Decimal::parse` give the same
-                            // error.
-                            None => FastValue::Numeric(Decimal::parse(raw)?),
-                        }
+            // A bare numeric literal is `numeric` in PostgreSQL, so a
+            // negative zero is unsigned by the time it reaches a DOUBLE
+            // column (`INSERT ... VALUES (-0.0)` stores +0.0; verified
+            // against PG 18.7). `float_number`/`Decimal::parse` both
+            // canonicalise the zero sign, matching that cast.
+            let resolved = match ty {
+                Some(ColumnType::Float) | Some(ColumnType::Real) => {
+                    match FastCursor::float_number(raw) {
+                        Some(f) => FastValue::Float(f),
+                        // Exotic literal the numeric path would
+                        // reject: let `Decimal::parse` give the same
+                        // error.
+                        None => FastValue::Numeric(Decimal::parse(raw)?),
                     }
-                    _ => FastValue::Numeric(Decimal::parse(raw)?),
                 }
+                _ => FastValue::Numeric(Decimal::parse(raw)?),
             };
             *value = resolved;
         }
@@ -18313,11 +18351,30 @@ impl SingleTable {
 /// matching `KeyVal::of`).
 #[inline]
 fn f64_key_word(f: f64) -> u64 {
-    if f == 0.0 {
-        0.0f64.to_bits()
+    f64_key_word_bits(f.to_bits())
+}
+
+/// Bit-level form of [`f64_key_word`] for the hot gid loop: every NaN
+/// payload/sign folds to the canonical NaN bits (PostgreSQL groups all
+/// NaNs together) and `-0.0` folds to `+0.0`. Pure integer ops — the
+/// previous form paid a float zero compare plus (at the `RelCol`
+/// boundary) a separate `is_nan` canonicalisation per element.
+#[inline(always)]
+fn f64_key_word_bits(bits: u64) -> u64 {
+    if is_nan_bits(bits) {
+        crate::types::FLOAT_NULL_BITS
+    } else if bits == 0x8000_0000_0000_0000 {
+        0
     } else {
-        f.to_bits()
+        bits
     }
+}
+
+/// Any-payload NaN test on raw bits (exponent all ones *and* a
+/// non-zero mantissa — infinities have a zero mantissa).
+#[inline(always)]
+fn is_nan_bits(bits: u64) -> bool {
+    bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && bits & 0x000f_ffff_ffff_ffff != 0
 }
 
 /// Symbol dictionary indexes that are NULL or outside the query's
@@ -22224,6 +22281,10 @@ impl KeyCol<'_> {
             // groups. Everything else keeps the Debug rendering.
             KeyCol::Any(v) => match v.get_value(i, dict) {
                 Value::Numeric(d) => format!("d:{}", d.canonical_key()),
+                // Float keys fold -0.0 into 0.0 and every NaN payload
+                // into the canonical bits, as the packed paths do;
+                // the `Debug` form would split both.
+                Value::Float(f) => format!("f:{}", f64_key_word(f)),
                 value => format!("v:{value:?}"),
             },
         }
@@ -22426,8 +22487,9 @@ fn compute_gids(
             KeyCol::F(F64Col::Slice(s)) => {
                 gid_pass_single_words(
                     s.iter().map(|&v| {
-                        if !rel_float_is_null(v) {
-                            (f64_key_word(rel_float_read(v)), false)
+                        let bits = v.to_bits();
+                        if bits != FLOAT_NULL_BITS {
+                            (f64_key_word_bits(bits), false)
                         } else {
                             (0, true)
                         }
@@ -23815,7 +23877,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
 
     let mut group_vecs = Vec::with_capacity(plan.group_by.len());
     for expr in &plan.group_by {
-        group_vecs.push(eval_expr(expr, chunk)?);
+        group_vecs.push(eval_expr_for_rows(expr, chunk, &|i| kept(mask_ref, i))?);
     }
     let mut arg_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(stride);
     // Fused `sum(col * col)` / `avg(col * col)` over float slices (see
@@ -23879,7 +23941,9 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
                     arg_vecs.push(None);
                 } else {
                     match &def.arg {
-                        Some(arg) => arg_vecs.push(Some(eval_expr(arg, chunk)?)),
+                        Some(arg) => arg_vecs.push(Some(eval_expr_for_rows(arg, chunk, &|i| {
+                            kept(mask_ref, i)
+                        })?)),
                         None => arg_vecs.push(None),
                     }
                 }
@@ -23892,7 +23956,9 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     let mut extra_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(stride);
     for def in &plan.aggregates {
         match def.extra_args.first() {
-            Some(extra) => extra_vecs.push(Some(eval_expr(extra, chunk)?)),
+            Some(extra) => extra_vecs.push(Some(eval_expr_for_rows(extra, chunk, &|i| {
+                kept(mask_ref, i)
+            })?)),
             None => extra_vecs.push(None),
         }
     }
@@ -24330,11 +24396,15 @@ fn run_row_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Vec<Entry>>
     let mask = where_mask(plan.where_expr.as_ref(), chunk)?;
     let mut proj_vectors = Vec::with_capacity(plan.projection.len());
     for item in &plan.projection {
-        proj_vectors.push(eval_expr(&item.expr, chunk)?);
+        proj_vectors.push(eval_expr_for_rows(&item.expr, chunk, &|i| {
+            mask.get(i).copied().unwrap_or(false)
+        })?);
     }
     let mut order_vectors = Vec::with_capacity(plan.order_by.len());
     for item in &plan.order_by {
-        order_vectors.push(eval_expr(&item.expr, chunk)?);
+        order_vectors.push(eval_expr_for_rows(&item.expr, chunk, &|i| {
+            mask.get(i).copied().unwrap_or(false)
+        })?);
     }
     let mut proj_slots: Vec<Option<(u32, Value)>> = vec![None; proj_vectors.len()];
     let mut order_slots: Vec<Option<(u32, Value)>> = vec![None; order_vectors.len()];
@@ -24715,7 +24785,9 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
     let t1 = prof.then(std::time::Instant::now);
     let mut cols: Vec<ResultColumn> = Vec::with_capacity(plan.projection.len());
     for item in &plan.projection {
-        let v = eval_expr(&item.expr, chunk)?;
+        let v = eval_expr_for_rows(&item.expr, chunk, &|i| {
+            mask.get(i).copied().unwrap_or(false)
+        })?;
         let mut col = vector_to_result_column(&v, item.expr.ty(), chunk.len, chunk.dict);
         if !all_keep {
             compact_result_column(&mut col, &mask, kept);
@@ -24727,7 +24799,9 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
     if !plan.order_by.is_empty() {
         let mut order_vectors = Vec::with_capacity(plan.order_by.len());
         for item in &plan.order_by {
-            order_vectors.push(eval_expr(&item.expr, chunk)?);
+            order_vectors.push(eval_expr_for_rows(&item.expr, chunk, &|i| {
+                mask.get(i).copied().unwrap_or(false)
+            })?);
         }
         keys.reserve(kept * order_vectors.len());
         let mut order_slots: Vec<Option<(u32, Value)>> = vec![None; order_vectors.len()];
@@ -25481,20 +25555,21 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
     let dict = chunk.dict;
     let mask = where_mask(plan.where_expr.as_ref(), chunk)?;
 
+    let keep_mask = |i: usize| mask.get(i).copied().unwrap_or(false);
     let mut group_vectors = Vec::with_capacity(plan.group_by.len());
     for expr in &plan.group_by {
-        group_vectors.push(eval_expr(expr, chunk)?);
+        group_vectors.push(eval_expr_for_rows(expr, chunk, &keep_mask)?);
     }
     let mut arg_vectors: Vec<Vec<Option<super::expr::Vector<'_>>>> =
         Vec::with_capacity(plan.aggregates.len());
     for def in &plan.aggregates {
         let mut vectors = Vec::with_capacity(1 + def.extra_args.len());
         match &def.arg {
-            Some(arg) => vectors.push(Some(eval_expr(arg, chunk)?)),
+            Some(arg) => vectors.push(Some(eval_expr_for_rows(arg, chunk, &keep_mask)?)),
             None => vectors.push(None),
         }
         for extra in &def.extra_args {
-            vectors.push(Some(eval_expr(extra, chunk)?));
+            vectors.push(Some(eval_expr_for_rows(extra, chunk, &keep_mask)?));
         }
         arg_vectors.push(vectors);
     }
@@ -25504,7 +25579,7 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
     for def in &plan.aggregates {
         let mut vecs = Vec::with_capacity(def.order_by.len());
         for o in &def.order_by {
-            vecs.push(eval_expr(&o.expr, chunk)?);
+            vecs.push(eval_expr_for_rows(&o.expr, chunk, &keep_mask)?);
         }
         order_vectors.push(vecs);
     }
@@ -28908,7 +28983,8 @@ impl WinCol<'_> {
                     None
                 } else {
                     // Genuine NaN canonicalised so every NaN payload
-                    // packs to the same (greatest) key.
+                    // packs to the same (greatest) key; -0.0/+0.0 are
+                    // peers via `float_ordered_bits`.
                     Some(float_ordered_bits(rel_float_read(*x)))
                 }
             }),
@@ -35442,7 +35518,10 @@ fn try_sample_by_parted(
                     Vec::with_capacity(plan.aggregates.len());
                 for def in &plan.aggregates {
                     match &def.arg {
-                        Some(a) => arg_vecs.push(Some(eval_expr(a, &chunk)?)),
+                        Some(a) => arg_vecs.push(Some(eval_expr_for_rows(a, &chunk, &|i| {
+                            mask.as_ref()
+                                .is_none_or(|m| m.get(i).copied().unwrap_or(false))
+                        })?)),
                         None => arg_vecs.push(None),
                     }
                 }
@@ -35975,11 +36054,15 @@ fn try_sample_by_streaming(
                 for def in defs.iter() {
                     let mut vectors = Vec::with_capacity(1 + def.extra_args.len());
                     match &def.arg {
-                        Some(a) => vectors.push(Some(eval_expr(a, &chunk)?)),
+                        Some(a) => vectors.push(Some(eval_expr_for_rows(a, &chunk, &|i| {
+                            mask.get(i).copied().unwrap_or(false)
+                        })?)),
                         None => vectors.push(None),
                     }
                     for extra in &def.extra_args {
-                        vectors.push(Some(eval_expr(extra, &chunk)?));
+                        vectors.push(Some(eval_expr_for_rows(extra, &chunk, &|i| {
+                            mask.get(i).copied().unwrap_or(false)
+                        })?));
                     }
                     arg_vecs.push(vectors);
                 }
@@ -40916,16 +40999,31 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 })
                 .collect(),
         ),
-        ColumnSlice::Float(v) => GatheredCol::Float(
-            positions
-                .iter()
-                .map(|&i| {
-                    v.get(i as usize)
-                        .map(|&x| storage_float_to_rel(x))
-                        .unwrap_or(f64::NAN)
-                })
-                .collect(),
-        ),
+        ColumnSlice::Float(v) => {
+            // Whole-slice gathers (sort perms) take a no-NaN fast path
+            // that skips the per-element canonicalisation branch; the
+            // one validation scan is vectorisable. Small gathers keep
+            // the per-element form.
+            if positions.len() * 2 >= v.len() && !v.iter().any(|x| x.is_nan()) {
+                GatheredCol::Float(
+                    positions
+                        .iter()
+                        .map(|&i| v.get(i as usize).copied().unwrap_or(f64::NAN))
+                        .collect(),
+                )
+            } else {
+                GatheredCol::Float(
+                    positions
+                        .iter()
+                        .map(|&i| {
+                            v.get(i as usize)
+                                .map(|&x| storage_float_to_rel(x))
+                                .unwrap_or(f64::NAN)
+                        })
+                        .collect(),
+                )
+            }
+        }
         ColumnSlice::Symbol(v) => GatheredCol::Symbol(
             positions
                 .iter()
@@ -41050,12 +41148,16 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
                 .map(|&x| storage_float_to_rel(x as f64))
                 .collect(),
         ),
-        ColumnSlice::Float(v) => GatheredCol::Float(
-            v[..n.min(v.len())]
-                .iter()
-                .map(|&x| storage_float_to_rel(x))
-                .collect(),
-        ),
+        ColumnSlice::Float(v) => {
+            let p = &v[..n.min(v.len())];
+            // No-NaN fast path: bulk copy is a memcpy (same pattern as
+            // the chunk materialisation above).
+            if p.iter().any(|x| x.is_nan()) {
+                GatheredCol::Float(p.iter().map(|&x| storage_float_to_rel(x)).collect())
+            } else {
+                GatheredCol::Float(p.to_vec())
+            }
+        }
         ColumnSlice::Symbol(v) => GatheredCol::Symbol(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Timestamp(v) => GatheredCol::Timestamp(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Numeric8 { coeff, scale } => GatheredCol::Numeric(
@@ -48552,7 +48654,8 @@ mod tests {
 
     /// The N5 regression fix: decimal literals aimed at DOUBLE/REAL are
     /// resolved straight to `Float` (no `Decimal` built); every other
-    /// target keeps the exact `Numeric` template. `-0.0` keeps its sign.
+    /// target keeps the exact `Numeric` template. A bare `-0.0` is a
+    /// numeric literal, so it canonicalises to unsigned `+0.0` (PG).
     #[test]
     fn fast_insert_decimal_resolves_to_float_only_for_float_targets() {
         let mut parsed =
@@ -48573,7 +48676,7 @@ mod tests {
             row[1]
         );
         assert!(
-            matches!(row[2], FastValue::Float(f) if f.to_bits() == (-0.0f64).to_bits()),
+            matches!(row[2], FastValue::Float(f) if f.to_bits() == 0.0f64.to_bits()),
             "{:?}",
             row[2]
         );

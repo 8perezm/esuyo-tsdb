@@ -70,3 +70,43 @@ decision, read back as NULL.
   escaped payload as NaN (greatest, equal to itself) rather than
   by raw bit order; any future raw-bit ordering of `RelCol::Float`
   must canonicalise first (the window `packed` path does).
+
+## Round 6 addendum: deferred division-by-zero, signed zero
+
+Status: implemented (round-6 fix of review F-5-1/F-5-5).
+
+**Deferred `22012`.** The float kernels raise division-by-zero for a
+whole chunk before the executor applies its WHERE mask, which errored
+guarded divisions (`SELECT a/b FROM p WHERE b <> 0`) that PostgreSQL
+answers normally. The preferred carrier design — a per-lane poison
+bitmap on `Vector::FloatVec` — was rejected for this round: `Vector`
+has no side channel (every consumer matches the enum, and a new
+variant forks dozens of fast paths), and a poison *payload* cannot
+survive the relation boundary, where `rel_float_read` canonicalises
+every NaN payload to `f64::NAN`. Instead the mask-aware choke points
+(`run_row_chunk`, `run_row_chunk_direct`, both aggregate chunk
+runners, the SAMPLE BY runners, and the WHERE mask builders) call
+`eval_expr_for_rows` / `eval_tri_for_rows`: the vectorised evaluation
+runs unchanged, and only on a `22012` error is the expression
+re-evaluated per surviving row (with AND/OR short-circuit in the
+tri-state fallback, CASE's existing per-row fallback, and a lazy
+COALESCE argument walk). The compiled aggregate-argument kernels
+(`agg_expr`) already checked the mask per row and now simply never
+evaluate rejected rows. Observable semantics match PostgreSQL on the
+59-shape differential (`scripts/divzero6.py`); the fast path pays
+nothing when no division by zero occurs. Remaining eager paths are
+documented there by construction: overflow (`22003`) on filtered
+rows still errors outside `agg_expr`, and a boolean AND/OR chain in
+a *projection* (not WHERE) evaluates both sides before the mask.
+
+**Signed zero.** PostgreSQL treats a bare numeric `-0.0` literal as
+unsigned zero (numeric has no negative zero), so
+`INSERT ... VALUES (-0.0)` into a float8 column stores `+0.0`, while
+`'-0'::float8` and float8 arithmetic keep the sign. The fast-insert
+literal resolver now canonicalises the zero sign for bare numeric
+literals (matching `Decimal::to_f64`), so GROUP BY / DISTINCT /
+UNION output the first-seen zero exactly as PostgreSQL does.
+Grouping keys already folded `-0.0` into `0.0` and all NaN payloads
+into one group (`KeyVal::of`, `f64_key_word`); the multi-key text
+fallback now folds the same way instead of splitting on the `Debug`
+spelling.

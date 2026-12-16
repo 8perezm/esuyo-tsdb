@@ -733,11 +733,9 @@ fn count_loop(
 /// mismatch against the identity-CAST differential tests, so this must stay
 /// in lockstep with that kernel.
 ///
-/// Every row is evaluated (even when the mask rejects it) because the
-/// generic path materialises the whole expression vector before the kernel
-/// applies the mask: a checked sub-expression (integer overflow, division
-/// by zero) on a filtered-out row still fails on the generic path, so the
-/// fast path must fail too.
+/// Rows the mask rejects are not evaluated: a checked sub-expression
+/// (integer overflow, division by zero) on a filtered-out row must not
+/// fail the query (review F-5-1; the generic path defers identically).
 #[allow(clippy::too_many_arguments)]
 fn sum_float_expr(
     compiled: &Compiled<'_>,
@@ -810,25 +808,33 @@ fn sum_float_expr(
 
     if gids.is_none() && !mask.is_all() {
         // Filtered ungrouped: local accumulator, +0.0 for rejected rows,
-        // exactly like the generic filtered slice/opt kernels.
+        // exactly like the generic filtered slice/opt kernels. Rejected
+        // rows are not evaluated at all, so a division by zero (or
+        // overflow) in a filtered-out row does not fail the query —
+        // PostgreSQL only evaluates rows that reach the aggregate
+        // (review F-5-1).
         let mut sum = CompensatedSum::default();
         let mut count: u64 = 0;
         for i in 0..len {
+            if !mask.test(i) {
+                sum.push(0.0);
+                continue;
+            }
             let v = val(i)?;
-            let valid = mask.test(i) && v.is_some();
+            let valid = v.is_some();
             sum.push(if valid { v.unwrap_or(0.0) } else { 0.0 });
             count += u64::from(valid);
         }
         return store(accs, di, sum, count);
     }
 
-    // Grouped: row order into the group's accumulator. Evaluate first so
-    // filtered-out rows still propagate expression errors.
+    // Grouped: row order into the group's accumulator. Only rows the
+    // mask keeps are evaluated (see above).
     for i in 0..len {
-        let v = val(i)?;
         if !kept(mask, i) {
             continue;
         }
+        let v = val(i)?;
         if let Some(v) = v {
             let mut one = CompensatedSum::default();
             one.push(v);
@@ -1415,16 +1421,10 @@ pub(crate) fn apply(
     mask: &MaskPred<'_>,
     len: usize,
 ) -> Result<()> {
-    // The generic path materialises the expression vector over the whole
-    // chunk before the kernel applies the mask, so an error (overflow,
-    // division by zero) on a filtered-out row still fails there. Pre-evaluate
-    // rejected rows for error-capable expressions to match that behaviour;
-    // infallible float pair shapes skip this pass entirely.
-    if !mask.is_all() && compiled.can_error() {
-        for i in 0..len {
-            let _ = compiled.eval(i)?;
-        }
-    }
+    // Errors (division by zero, overflow) are raised only for rows the
+    // mask keeps: every kernel below checks the mask before evaluating
+    // a row, matching PostgreSQL (review F-5-1). The generic path now
+    // defers identically via `eval_expr_for_rows`.
 
     // Fast path: one binary arithmetic op over two typed leaves, float sum.
     if matches!(def.func, AggFunc::Sum | AggFunc::Avg)
