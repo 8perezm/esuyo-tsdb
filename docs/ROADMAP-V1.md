@@ -112,7 +112,7 @@ stated.
 | Network security fixes | `fix/wirefuzz`, `review/wirefuzz2` | Fixes done for the stack overflow, no-secret replication, frame allocations, login oracles and throttling; independent review (with coverage-guided fuzzing) running (8.1). |
 | SQL wrong-answer fixes found by differential fuzzing | `feat/fuzz-sql`, `fix/fuzz-sql` | 40,942 queries compared with PostgreSQL 18.7; fix running (8.1). |
 | Cluster-mode speed | `perf/cluster` | Three safe changes done (concurrent leader reads, raw WAL frame streaming, tunable append-entries bounds); baselines in `docs/cluster-performance.md`. Needs independent review, `raft_chaos` and a quiet A/B before it merges, after the wedge and durability fixes. Best effort. |
-| Trading-workload acceptance suite | `feat/finance-accept` | Running: 160 queries, correctness against independent oracles, timings at 1M, 20M and 100M rows. |
+| Trading-workload acceptance suite | `feat/finance-accept`, `fix/finance1` | Done: 168 queries with independent pandas oracles, 129 plus 30 probes pass, 1 wrong, 7 unsupported; timings at 1M, 20M, 100M rows; 30 verified finance examples. Fix round running (8.1). |
 
 ## 5. In progress: transactional `UPDATE`, `DELETE` and DDL
 
@@ -195,7 +195,13 @@ in the named document on its branch.
 | M | An autocommit `INSERT ... SELECT` racing a DDL statement can fail with 42804 or 42P01, and a retry after a `DROP` and `CREATE` of the same shape inserts into the replacement table. Accepted for now. | none yet | `review-notify3.md` |
 | L | `TRUNCATE` bumps the layout generation early, so a timed-out `TRUNCATE` can give a spurious 40001. Accepted for now. | none yet | `review-notify3.md` |
 | ? | The soak has not yet produced a verdict on exact-once and byte-identical contents across nodes: it ran 40 minutes, not 2.5 hours, and the wedge blocked the checkpoints. | rerun after the wedge fix | `docs/soak3.md` |
-| ? | The acceptance suite found one wrong answer in 160 queries (details when it reports) and the missing named cursors. | `feat/finance-accept` | `docs/finance-acceptance.md` |
+| H | Single-row `INSERT` rate collapses under read load: with 8 heavy readers and a batch feed running, a one-row-at-a-time inserter managed about 31 rows/s (32 ms each) against 11,300 rows/s for batches. Breaks the rule that inserts keep flowing. | `fix/finance1` running | `finance-acceptance.md` W3 |
+| M | Integer times a decimal literal (`price * 1.0`) is about 106 times slower than float (1.27 s against 0.012 s at 1M rows; one query takes 186 s at 100M). Scalar extraction and grouping keys (`extract`, `date_trunc`, `xbar`, `upper`) are 10 to 20 times slower than they could be. `count(DISTINCT)` takes 30 s at 100M. 19 of the 100 aggregate queries take over 5 s at 100M rows. | `fix/finance1` | `finance-acceptance.md` section 6 |
+| M | An internal error ("weighted aggregate argument shape changed") appeared once for a reader during a concurrent `COPY`; not reproduced alone. | `fix/finance1` | W2 |
+| L | `FILL(LINEAR)` rounds interpolated `count(*)` values to integers (1.5 becomes 2 or 1). | `fix/finance1` | W1 |
+| M | Unsupported and worked around: a window function inside an aggregate (the returns and volatility idiom), `last() OVER`, `corr() OVER`, `TABLESAMPLE`, `WITH RECURSIVE`, named cursors. Cursors and `WITH RECURSIVE` are on `fix/catalog4`. | `fix/finance1` | U1 to U7 |
+| L | Documentation says `RIGHT`/`FULL JOIN`, `INTERSECT`/`EXCEPT`, `QUALIFY`, `PIVOT`, `LATERAL`, correlated subqueries and `RANGE` interval frames are missing; they all work. Real feeds stamp nanoseconds, but PostgreSQL clients see microseconds. | `fix/finance1` | sections 4 and 10 |
+| L | `repl_apply::replay_end_checkpoint_does_not_synced_past_queued_seal_record` failed once under full-suite load (passes alone in 30 s). | `fix/finance1` | gate run |
 
 ### 8.2 On unmerged branches (open while their fix rounds run)
 
