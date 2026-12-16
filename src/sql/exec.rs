@@ -267,19 +267,11 @@ impl FusedPred<'_> {
     fn test(&self, i: usize) -> bool {
         match self {
             FusedPred::CmpF64(s, c, op) => match (s.get(i), c) {
+                // PostgreSQL float ordering, branch-free form (see
+                // `cmp_f64_const_hit`): identical to round-4
+                // `cmp_f64_pg` semantics for every v/c pair.
                 (Some(&v), Some(c)) if !rel_float_is_null(v) => {
-                    // PostgreSQL float ordering: NaN equals NaN and
-                    // is greater than every non-NaN value (±Inf too).
-                    let ord = super::expr::cmp_f64_pg(v, *c);
-                    match op {
-                        BinaryOp::Eq => ord == std::cmp::Ordering::Equal,
-                        BinaryOp::NotEq => ord != std::cmp::Ordering::Equal,
-                        BinaryOp::Lt => ord == std::cmp::Ordering::Less,
-                        BinaryOp::LtEq => ord != std::cmp::Ordering::Greater,
-                        BinaryOp::Gt => ord == std::cmp::Ordering::Greater,
-                        BinaryOp::GtEq => ord != std::cmp::Ordering::Less,
-                        _ => false,
-                    }
+                    super::expr::cmp_f64_const_hit(v, *c, *op)
                 }
                 _ => false,
             },
@@ -681,21 +673,10 @@ fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
                     pack(
                         &mut bytes,
                         s.iter().take(len).map(move |&v| {
-                            // PostgreSQL float ordering (NaN = NaN,
-                            // NaN greatest), mirroring `FusedPred::test`.
+                            // PostgreSQL float ordering, branch-free
+                            // form, mirroring `FusedPred::test`.
                             !rel_float_is_null(v)
-                                && c.is_some_and(|c| {
-                                    let ord = super::expr::cmp_f64_pg(v, c);
-                                    match op {
-                                        BinaryOp::Eq => ord == std::cmp::Ordering::Equal,
-                                        BinaryOp::NotEq => ord != std::cmp::Ordering::Equal,
-                                        BinaryOp::Lt => ord == std::cmp::Ordering::Less,
-                                        BinaryOp::LtEq => ord != std::cmp::Ordering::Greater,
-                                        BinaryOp::Gt => ord == std::cmp::Ordering::Greater,
-                                        BinaryOp::GtEq => ord != std::cmp::Ordering::Less,
-                                        _ => false,
-                                    }
-                                })
+                                && c.is_some_and(|c| super::expr::cmp_f64_const_hit(v, c, op))
                         }),
                     );
                 }
@@ -18682,33 +18663,45 @@ fn fused_pred_subslice<'a>(pred: &FusedPred<'a>, start: usize, len: usize) -> Fu
 }
 
 /// Ungrouped `count(*)` under a fused single-comparison filter.
+#[allow(clippy::eq_op)] // `v != v` is the NaN test the `>`/`>=` arms need
 fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
     match mask {
-        MaskPred::Pred(FusedPred::CmpF64(keys, Some(c), op)) => match op {
+        MaskPred::Pred(FusedPred::CmpF64(keys, Some(c), op)) => {
             // PostgreSQL float ordering (NaN = NaN, NaN greatest),
-            // mirroring `FusedPred::test`.
-            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Equal
-            }),
-            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Equal
-            }),
-            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Less
-            }),
-            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v)
-                    && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Greater
-            }),
-            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v)
-                    && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Greater
-            }),
-            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Less
-            }),
-            _ => 0,
-        },
+            // mirroring `FusedPred::test`. A NaN constant is
+            // dispatched once here; the hot arms use plain IEEE
+            // compares (plus `v != v` for `>`/`>=`) mirroring
+            // `cmp_f64_const_hit`, so the count loop vectorises.
+            let keys = &keys[..len.min(keys.len())];
+            if c.is_nan() {
+                return match op {
+                    BinaryOp::Eq | BinaryOp::GtEq => {
+                        count_filtered(keys, |v| !rel_float_is_null(v) && v.is_nan())
+                    }
+                    BinaryOp::NotEq | BinaryOp::Lt => {
+                        count_filtered(keys, |v| !rel_float_is_null(v) && !v.is_nan())
+                    }
+                    BinaryOp::LtEq => count_filtered(keys, |v| !rel_float_is_null(v)),
+                    _ => 0,
+                };
+            }
+            // (A clean-chunk prescan fast path was measured and
+            // rejected: on whole-segment slices the extra pass
+            // costs more RAM traffic than it saves.)
+            match op {
+                BinaryOp::Eq => count_filtered(keys, |v| !rel_float_is_null(v) & (v == *c)),
+                BinaryOp::NotEq => count_filtered(keys, |v| !rel_float_is_null(v) & (v != *c)),
+                BinaryOp::Lt => count_filtered(keys, |v| !rel_float_is_null(v) & (v < *c)),
+                BinaryOp::LtEq => count_filtered(keys, |v| !rel_float_is_null(v) & (v <= *c)),
+                BinaryOp::Gt => {
+                    count_filtered(keys, |v| !rel_float_is_null(v) & ((v > *c) | (v != v)))
+                }
+                BinaryOp::GtEq => {
+                    count_filtered(keys, |v| !rel_float_is_null(v) & ((v >= *c) | (v != v)))
+                }
+                _ => 0,
+            }
+        }
         MaskPred::Pred(FusedPred::CmpI64(keys, Some(c), op)) => match op {
             BinaryOp::Eq => {
                 count_filtered(&keys[..len.min(keys.len())], |v| v != LONG_NULL && v == *c)
@@ -19649,6 +19642,46 @@ fn kern_sum_float_mul_slice(
 /// Branchless masked i64 sum over zipped key/value slices (fused
 /// single-comparison filter; the operator is matched once by the
 /// caller, which passes the comparison as `keep`).
+/// Fused-filter long sum over a float key slice vs a constant:
+/// `None` for non-comparison operators (mirrors the match sites).
+/// PostgreSQL ordering in branch-free form (a NaN constant is
+/// dispatched once; see `count_star_pred`), identical to round-4
+/// `cmp_f64_pg` semantics.
+#[allow(clippy::eq_op)] // `v != v` is the NaN test the `>`/`>=` arms need
+fn sum_long_f64_const_filtered(
+    vals: &[i64],
+    keys: &[f64],
+    c: f64,
+    op: BinaryOp,
+) -> Option<(i128, u64)> {
+    if c.is_nan() {
+        return Some(match op {
+            BinaryOp::Eq | BinaryOp::GtEq => {
+                sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v.is_nan())
+            }
+            BinaryOp::NotEq | BinaryOp::Lt => {
+                sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && !v.is_nan())
+            }
+            BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v)),
+            BinaryOp::Gt => (0, 0),
+            _ => return None,
+        });
+    }
+    Some(match op {
+        BinaryOp::Eq => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & (v == c)),
+        BinaryOp::NotEq => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & (v != c)),
+        BinaryOp::Lt => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & (v < c)),
+        BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & (v <= c)),
+        BinaryOp::Gt => {
+            sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & ((v > c) | (v != v)))
+        }
+        BinaryOp::GtEq => sum_long_f64_filtered(vals, keys, |v| {
+            !rel_float_is_null(v) & ((v >= c) | (v != v))
+        }),
+        _ => return None,
+    })
+}
+
 fn sum_long_f64_filtered<F: Fn(f64) -> bool>(vals: &[i64], keys: &[f64], keep: F) -> (i128, u64) {
     let mut sum: i128 = 0;
     let mut count: u64 = 0;
@@ -19681,34 +19714,7 @@ fn sum_long_fused_window(pred: &FusedPred<'_>, vals: &[i64], start: usize) -> Op
     match pred {
         FusedPred::CmpF64(px, Some(c), op) => {
             let keys = &px[start.min(px.len())..];
-            Some(match op {
-                // PostgreSQL float ordering (NaN = NaN, NaN greatest).
-                BinaryOp::Eq => sum_long_f64_filtered(vals, keys, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Equal
-                }),
-                BinaryOp::NotEq => sum_long_f64_filtered(vals, keys, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Equal
-                }),
-                BinaryOp::Lt => sum_long_f64_filtered(vals, keys, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Less
-                }),
-                BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Greater
-                }),
-                BinaryOp::Gt => sum_long_f64_filtered(vals, keys, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Greater
-                }),
-                BinaryOp::GtEq => sum_long_f64_filtered(vals, keys, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Less
-                }),
-                _ => return None,
-            })
+            sum_long_f64_const_filtered(vals, keys, *c, *op)
         }
         FusedPred::CmpI64(px, Some(c), op) => {
             let keys = &px[start.min(px.len())..];
@@ -19925,34 +19931,9 @@ fn kern_sum_long_slice(
         // adds cannot overflow here: at most `len` i64-magnitude terms
         // (len is a chunk length).
         let specialised: Option<(i128, u64)> = match mask {
-            MaskPred::Pred(FusedPred::CmpF64(px, Some(c), op)) => match op {
-                // PostgreSQL float ordering (NaN = NaN, NaN greatest).
-                BinaryOp::Eq => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Equal
-                })),
-                BinaryOp::NotEq => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Equal
-                })),
-                BinaryOp::Lt => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Less
-                })),
-                BinaryOp::LtEq => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Greater
-                })),
-                BinaryOp::Gt => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Greater
-                })),
-                BinaryOp::GtEq => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v)
-                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Less
-                })),
-                _ => None,
-            },
+            MaskPred::Pred(FusedPred::CmpF64(px, Some(c), op)) => {
+                sum_long_f64_const_filtered(slice, px, *c, *op)
+            }
             MaskPred::Pred(FusedPred::CmpI64(px, Some(c), op)) => match op {
                 BinaryOp::Eq => Some(sum_long_i64_filtered(slice, px, |v| {
                     v != LONG_NULL && v == *c
@@ -29249,13 +29230,16 @@ fn compute_window_column_fast(
                                 if plain_ok {
                                     let mut s = 0.0f64;
                                     let mut peak = 0.0f64;
+                                    let mut risk_limit = 0.0f64;
                                     let mut cnt = 0u64;
                                     for (i, &x) in vals[gs..ge].iter().enumerate() {
                                         if i & 1023 == 0 && cancelled_at(gs + i) {
                                             return None;
                                         }
-                                        if !rel_float_is_null(x) {
-                                            if window_plain_nonfinite(x) {
+                                        let bits = x.to_bits();
+                                        if bits != FLOAT_NULL_BITS {
+                                            if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
+                                            {
                                                 plain_ok = false;
                                                 break;
                                             }
@@ -29264,6 +29248,7 @@ fn compute_window_column_fast(
                                             let a = x.abs();
                                             if a > peak {
                                                 peak = a;
+                                                risk_limit = peak * WINDOW_RISK_RATIO;
                                             }
                                             if !s.is_finite() {
                                                 plain_ok = false;
@@ -29271,7 +29256,7 @@ fn compute_window_column_fast(
                                             }
                                         }
                                         if cnt > 0 {
-                                            if window_plain_risky(s, peak) {
+                                            if peak > 0.0 && s.abs() <= risk_limit {
                                                 plain_ok = false;
                                                 break;
                                             }
@@ -29317,13 +29302,24 @@ fn compute_window_column_fast(
                                 if plain_ok {
                                     let mut s = 0.0f64;
                                     let mut peak = 0.0f64;
+                                    // Cached `peak * WINDOW_RISK_RATIO`,
+                                    // recomputed only when `peak`
+                                    // grows: bit-identical to the
+                                    // per-row `window_plain_risky`
+                                    // product, so the fallback trigger
+                                    // is unchanged, just cheaper.
+                                    let mut risk_limit = 0.0f64;
                                     let mut cnt = 0u64;
                                     for (i, &x) in vals[gs..ge].iter().enumerate() {
                                         if i & 1023 == 0 && cancelled_at(gs + i) {
                                             return None;
                                         }
-                                        if !rel_float_is_null(x) {
-                                            if window_plain_nonfinite(x) {
+                                        // One bit test classifies NULL
+                                        // and non-finite together.
+                                        let bits = x.to_bits();
+                                        if bits != FLOAT_NULL_BITS {
+                                            if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
+                                            {
                                                 plain_ok = false;
                                                 break;
                                             }
@@ -29332,6 +29328,7 @@ fn compute_window_column_fast(
                                             let a = x.abs();
                                             if a > peak {
                                                 peak = a;
+                                                risk_limit = peak * WINDOW_RISK_RATIO;
                                             }
                                         }
                                         if i > k {
@@ -29342,7 +29339,9 @@ fn compute_window_column_fast(
                                             }
                                         }
                                         if cnt > 0 {
-                                            if !s.is_finite() || window_plain_risky(s, peak) {
+                                            if !s.is_finite()
+                                                || (peak > 0.0 && s.abs() <= risk_limit)
+                                            {
                                                 plain_ok = false;
                                                 break;
                                             }

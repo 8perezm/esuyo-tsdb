@@ -16,7 +16,7 @@
 //! unchanged generic path on the same data.
 
 use super::super::compensated::CompensatedSum;
-use super::super::expr::{cmp_f64_pg, AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
+use super::super::expr::{cmp_f64_const_hit, AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
 use super::super::plan::AggregateDef;
 use super::super::value::{date_add_days, date_diff_days, SqlType, Value};
 use super::{
@@ -1336,16 +1336,9 @@ impl ArithPred<'_> {
         let (Ok(Some(Val::Float(f))), Some(rhs)) = (self.expr.eval(self.base + i), self.rhs) else {
             return false;
         };
-        // PostgreSQL float ordering: NaN equals NaN and is greatest.
-        match self.op {
-            BinaryOp::Eq => cmp_f64_pg(f, rhs) == std::cmp::Ordering::Equal,
-            BinaryOp::NotEq => cmp_f64_pg(f, rhs) != std::cmp::Ordering::Equal,
-            BinaryOp::Lt => cmp_f64_pg(f, rhs) == std::cmp::Ordering::Less,
-            BinaryOp::LtEq => cmp_f64_pg(f, rhs) != std::cmp::Ordering::Greater,
-            BinaryOp::Gt => cmp_f64_pg(f, rhs) == std::cmp::Ordering::Greater,
-            BinaryOp::GtEq => cmp_f64_pg(f, rhs) != std::cmp::Ordering::Less,
-            _ => false,
-        }
+        // PostgreSQL float ordering, branch-free form: identical to
+        // `cmp_f64_pg` semantics for every f/rhs pair.
+        cmp_f64_const_hit(f, rhs, self.op)
     }
 
     /// Rebase row indices by `start` so `rebase(start).test(j)` equals

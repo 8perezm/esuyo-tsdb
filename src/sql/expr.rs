@@ -971,6 +971,42 @@ pub(crate) fn cmp_f64_pg(a: f64, b: f64) -> Ordering {
     }
 }
 
+/// PostgreSQL hit test for `v <op> c` where `c` is a constant,
+/// written branch-free (for a non-NaN `c`) so slice kernels classify
+/// with plain IEEE compares the compiler can vectorise — the
+/// [`cmp_f64_pg`] match + `partial_cmp` per element defeats
+/// vectorisation (round-4 filter regression). For non-NaN `c` a NaN
+/// `v` is greatest, so `>`/`>=` gain `v != v` and the other
+/// operators are plain IEEE (`v < c`/`v <= c` are already false for
+/// NaN, `v == c` false, `v != c` true). For NaN `c` every non-NaN
+/// `v` is Less and a NaN `v` is Equal. Callers exclude the
+/// canonical-NULL-bits `v` themselves (slice kernels map it to
+/// NULL); this helper agrees with `cmp_hit(op, cmp_f64_pg(v, c))`
+/// for every `v`/`c` pair, NULL bits included.
+#[inline(always)]
+#[allow(clippy::eq_op)] // `v != v` is the NaN test these arms need
+pub(crate) fn cmp_f64_const_hit(v: f64, c: f64, op: BinaryOp) -> bool {
+    if c.is_nan() {
+        let v_nan = v.is_nan();
+        match op {
+            BinaryOp::Eq | BinaryOp::GtEq => v_nan,
+            BinaryOp::NotEq | BinaryOp::Lt => !v_nan,
+            BinaryOp::LtEq => true,
+            _ => false,
+        }
+    } else {
+        match op {
+            BinaryOp::Eq => v == c,
+            BinaryOp::NotEq => v != c,
+            BinaryOp::Lt => v < c,
+            BinaryOp::LtEq => v <= c,
+            BinaryOp::Gt => (v > c) | (v != v),
+            BinaryOp::GtEq => (v >= c) | (v != v),
+            _ => false,
+        }
+    }
+}
+
 fn compare_long_float(long: i64, f: f64) -> Option<Ordering> {
     if f.is_nan() {
         // PG: NaN is the largest float value.
@@ -5634,51 +5670,54 @@ pub(crate) fn const_i64_of(v: &Value) -> Option<Option<i64>> {
 /// once, outside the row loop. Only the canonical quiet-NaN bits are
 /// NULL (storage sentinel); a genuine NaN (escaped payload in a
 /// relation chunk, or any payload in a computed slice) compares under
-/// PostgreSQL ordering via [`cmp_f64_pg`]: NaN equals NaN and is
-/// greater than every non-NaN value, including ±Inf.
+/// PostgreSQL ordering: NaN equals NaN and is greater than every
+/// non-NaN value, including ±Inf. The per-element form is the
+/// branch-free equivalent of `cmp_hit(op, cmp_f64_pg(v, c))` (see
+/// [`cmp_f64_const_hit`]); a NaN constant is dispatched once above.
 #[inline]
+#[allow(clippy::eq_op)] // `v != v` is the NaN test the `>`/`>=` arms need
 fn cmp_f64_slice_const(s: &[f64], c: f64, op: BinaryOp) -> Vec<i8> {
     let is_null = |v: f64| v.to_bits() == crate::types::FLOAT_NULL_BITS;
+    // A NaN constant is dispatched once, outside the loop: every
+    // non-NaN `v` is Less than it and a genuine NaN `v` is Equal
+    // (see `cmp_f64_const_hit`). The hot non-NaN-`c` arms below use
+    // plain IEEE compares (plus `v != v` for `>`/`>=`, where a NaN
+    // `v` wins under PG ordering) so the loop vectorises exactly
+    // like the pre-round-4 kernel; semantics are unchanged.
+    if c.is_nan() {
+        return match op {
+            BinaryOp::Eq | BinaryOp::GtEq => s
+                .iter()
+                .map(|&v| if is_null(v) { -1 } else { tri_hit(v.is_nan()) })
+                .collect(),
+            BinaryOp::NotEq | BinaryOp::Lt => s
+                .iter()
+                .map(|&v| if is_null(v) { -1 } else { tri_hit(!v.is_nan()) })
+                .collect(),
+            BinaryOp::LtEq => s.iter().map(|&v| if is_null(v) { -1 } else { 1 }).collect(),
+            BinaryOp::Gt => s.iter().map(|&v| if is_null(v) { -1 } else { 0 }).collect(),
+            _ => s
+                .iter()
+                .map(|&v| if !is_null(v) { 0 } else { -1 })
+                .collect(),
+        };
+    }
     match op {
         BinaryOp::Eq => s
             .iter()
-            .map(|&v| {
-                if is_null(v) {
-                    -1
-                } else {
-                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
-                }
-            })
+            .map(|&v| if is_null(v) { -1 } else { tri_hit(v == c) })
             .collect(),
         BinaryOp::NotEq => s
             .iter()
-            .map(|&v| {
-                if is_null(v) {
-                    -1
-                } else {
-                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
-                }
-            })
+            .map(|&v| if is_null(v) { -1 } else { tri_hit(v != c) })
             .collect(),
         BinaryOp::Lt => s
             .iter()
-            .map(|&v| {
-                if is_null(v) {
-                    -1
-                } else {
-                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
-                }
-            })
+            .map(|&v| if is_null(v) { -1 } else { tri_hit(v < c) })
             .collect(),
         BinaryOp::LtEq => s
             .iter()
-            .map(|&v| {
-                if is_null(v) {
-                    -1
-                } else {
-                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
-                }
-            })
+            .map(|&v| if is_null(v) { -1 } else { tri_hit(v <= c) })
             .collect(),
         BinaryOp::Gt => s
             .iter()
@@ -5686,7 +5725,7 @@ fn cmp_f64_slice_const(s: &[f64], c: f64, op: BinaryOp) -> Vec<i8> {
                 if is_null(v) {
                     -1
                 } else {
-                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                    tri_hit((v > c) | (v != v))
                 }
             })
             .collect(),
@@ -5696,7 +5735,7 @@ fn cmp_f64_slice_const(s: &[f64], c: f64, op: BinaryOp) -> Vec<i8> {
                 if is_null(v) {
                     -1
                 } else {
-                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                    tri_hit((v >= c) | (v != v))
                 }
             })
             .collect(),
@@ -8297,6 +8336,95 @@ mod tests {
         assert!(like_match("AbC", "a_c", true));
         assert!(like_match("aab", "%ab", false));
         assert!(!like_match("aab", "%ac", false));
+    }
+
+    /// Round-5 speed fix: the branch-free constant-comparison forms
+    /// must agree with `cmp_hit(op, cmp_f64_pg(v, c))` for every
+    /// operator and every (value, constant) pair over finite, ±Inf,
+    /// NaN (several payloads, incl. the canonical NULL bits and the
+    /// escaped relation payload), ±0.0 and denormals; the slice
+    /// kernel must additionally map only the canonical bits to NULL.
+    #[test]
+    fn cmp_f64_const_hit_matches_pg_ordering() {
+        let vals: Vec<f64> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            500.0,
+            -500.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001), // escaped genuine NaN
+            f64::from_bits(0xfff8_0000_0000_0000), // negative quiet NaN
+            f64::from_bits(0x7ff0_0000_0000_0001), // signalling payload
+            f64::from_bits(1),                     // denormal
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ];
+        let consts: Vec<f64> = vals.clone();
+        let ops = [
+            BinaryOp::Eq,
+            BinaryOp::NotEq,
+            BinaryOp::Lt,
+            BinaryOp::LtEq,
+            BinaryOp::Gt,
+            BinaryOp::GtEq,
+        ];
+        for &v in &vals {
+            for &c in &consts {
+                for op in ops {
+                    assert_eq!(
+                        cmp_f64_const_hit(v, c, op),
+                        cmp_hit(op, cmp_f64_pg(v, c)),
+                        "v={v:?} ({:#x}) c={c:?} ({:#x}) op={op:?}",
+                        v.to_bits(),
+                        c.to_bits()
+                    );
+                }
+            }
+        }
+        // Slice kernel: canonical NULL bits -> -1, everything else
+        // follows PG ordering (round-4 semantics, unchanged).
+        let slice: Vec<f64> = vals
+            .iter()
+            .copied()
+            .chain(std::iter::once(f64::from_bits(
+                crate::types::FLOAT_NULL_BITS,
+            )))
+            .collect();
+        for &c in &consts {
+            for op in ops {
+                let expect: Vec<i8> = slice
+                    .iter()
+                    .map(|&v| {
+                        if v.to_bits() == crate::types::FLOAT_NULL_BITS {
+                            -1
+                        } else {
+                            tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    cmp_f64_slice_const(&slice, c, op),
+                    expect,
+                    "c={c:?} op={op:?}"
+                );
+            }
+        }
+        // Non-comparison operators keep the round-4 default arm.
+        for &c in &consts {
+            let out = cmp_f64_slice_const(&slice, c, BinaryOp::Plus);
+            for (i, &v) in slice.iter().enumerate() {
+                let want = if v.to_bits() == crate::types::FLOAT_NULL_BITS {
+                    -1
+                } else {
+                    0
+                };
+                assert_eq!(out[i], want, "c={c:?} i={i}");
+            }
+        }
     }
 
     #[test]
