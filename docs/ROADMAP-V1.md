@@ -104,7 +104,7 @@ stated.
 | Keyed and clustered tables, numeric paths | `fix/own-data-bugs`, `fix/owndata2` | Review found a duplicate-key race (8.2); fix running. |
 | Real-client catalog fixes | `fix/catalog-review`, `fix/catalog4` | Round 4 fixed R0 to R8; `main` merged in with conflicts being resolved; the rest of the findings are being done (8.1). |
 | Performance round 3 (`UNIQUE` write path, slow read queries) | `perf/round3`, `fix/perf4` | Independent review found a high `COPY` uniqueness race (8.2); fix running. `COPY` with a `UNIQUE` index reached 1.48M rows/s against the 1.5M target. |
-| Online backup, incremental backup, point-in-time restore | `feat/online-backup`, `review/backup` | Implemented and merged with `main`; independent review running (the proofs the author did not run). New optional runtime dependency `tokio-postgres`. |
+| Online backup, incremental backup, point-in-time restore | `feat/online-backup`, `review/backup`, `fix/backup2` | Independent review found seven high problems (8.2); fix round 2 running. New optional runtime dependency `tokio-postgres`. |
 | Transactional `UPDATE`, `DELETE`, `TRUNCATE` | `feat/txdml` | Phase 1 done and proven by its author (section 8.2); `main` being merged in, then independent review. |
 | Rolling upgrades (cluster feature level negotiated in the log) | `feat/version-gate` | Implemented; rolling proof passed (5,278 acknowledged rows, none lost); final gate running; then independent review. |
 | Follower wedge fix | `fix/raft-wedge` | Root-cause hunt and fix running (8.1). |
@@ -212,7 +212,15 @@ in the named document on its branch.
 | M | constraints | `INSERT` without a column list fails on a table with a generated column; retyping a column used by a generated column is allowed (PostgreSQL gives 0A000); `DROP COLUMN ... CASCADE` that empties a table fails; `NULL` into a timestamp column gives 42804; `pg_dump` blocked by `set_config`. Catalog gaps (L): named not-null constraints, `getPrimaryKeys`, system columns. |
 | H | matviews | Regression in fix round 2: after a refresh, every `SELECT` on the view fails forever with 40001 (stale handle): the publish swaps the staging handle in and then retires that same handle (`src/sql/catalog.rs` near 4731). 9 tests in `matviews` and 1 in `matview_crash` fail. Fix round 3 running. |
 | M | matviews | An old binary opening a data directory that contains a matview says "table not found" instead of refusing to start. Round 1's ten high findings are otherwise verified fixed (1,450 PostgreSQL scenarios, 300 kill points clean). |
-| ? | online backup | The author did not run the proofs: kill during backup, disk full, insert latency during a backup, 100-round consistency under load, a 3-node restore. Review running. |
+| H | online backup | `BACKUP` fails in 69% of first attempts under mixed load (47% after one retry): manifest entries for published segment files are missing from staging. Loud failure, never a bad backup. |
+| H | online backup | After `ALTER ... ADD COLUMN` on a `CLUSTER BY` table every `BACKUP` fails until restart. |
+| H | online backup | An incremental backup resurrects files deleted between links (130 rows restored against 30 live after a `DROP` and `CREATE`); only deep verify notices. |
+| H | online backup | `BACKUP` inside an explicit transaction ships staged rows that restore as committed even after `ROLLBACK`. |
+| H | online backup | The WAL archiver freezes the active segment at its first copy (394 valid bytes of 64 MiB), so point-in-time restore beyond about sequence 152 always refuses. |
+| H | online backup | Point-in-time restore replays a foreign timeline's WAL without any lineage check. |
+| H | online backup | A new Raft cluster bootstrapped from a backup never converges: the restored node leads and acknowledges writes the followers never receive. Restoring into a live cluster slot does converge. |
+| M | online backup | Concurrent backups to one destination can delete a successful one; plain verify trusts CRC32C alone (a collision passes); restored backups report `applied_seq=0` against the runbook. Low: client kill does not cancel the backup, `kill -9` leaks staging trees, file modes follow the umask. |
+| ? | online backup | Clippy, the targeted backup tests and the full suite were not run by the reviewer (cargo slots starved); fix round 2 runs them. Verified good: 53 backups under load all coherent, `kill -9` matrix never gave a silently bad backup, non-admin refused everywhere, disk-full and I/O errors loud and clean. |
 | M | transactional DML | Phase 1 (`UPDATE`, `DELETE`, `TRUNCATE` in explicit transactions, WAL kind 38) is implemented: 2,000 of 2,000 generated scenarios match PostgreSQL 18.7, 200 kill -9 rounds and a 3-node Raft proof pass. Still open: phase 2 (`CREATE`, `DROP`, `ALTER` in a transaction run immediately), `COPY` into keyed tables inside a transaction (0A000), `ON CONFLICT` on keyed disk tables inside a transaction is rejected, the in-memory shadow commit is not replicated through kind 38, and `main` needs merging in (conflicts in three files). Independent review not started. |
 | ? | version gate | Needs independent review. |
 
