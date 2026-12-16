@@ -12130,13 +12130,23 @@ impl CopyTxState {
                 schema_version: self.schema_version,
                 partitions: self.commit_parts(handle)?,
             }])?;
-            let idx = rt.await_pipeline_reply(rx)?;
-            // Log-assigned: release every lock BEFORE waiting for
-            // SM apply (see above), then wait off-lock.
-            drop(_barrier);
-            drop(_gate);
+            // The leader's SM apply of TxCommit
+            // (`apply_tx_commit_inner`) takes this table's commit
+            // guard to produce the bridge's write confirmation.
+            // Release the table guards immediately AFTER the log
+            // submit but BEFORE awaiting the reply — the previous
+            // code dropped them after the reply, so the apply could
+            // never acquire the guard and every Raft COPY commit
+            // timed out after 10s (E40001 outcome unknown).
+            // Log order is the serialization point; gate + barrier
+            // still hold off new writers until the apply wait ends.
             drop(_commit);
             drop(_delete);
+            let idx = rt.await_pipeline_reply(rx)?;
+            // Release gate+barrier BEFORE waiting for SM apply,
+            // then wait off-lock.
+            drop(_barrier);
+            drop(_gate);
             if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
                 return Err(Error::OutcomeUnknown(format!(
                     "raft entry {idx} committed but not yet applied on this leader; \
@@ -12650,11 +12660,15 @@ fn commit_txs_group_raft(
             });
         }
         let rx = rt.pipeline_submit(entries)?;
+        // Same guard-order fix as `commit_raft`: the SM apply of the
+        // batched TxCommits needs these commit guards to produce the
+        // bridge reply, so drop them right after log submit and
+        // before awaiting confirmation.
+        drop(_commit_guards);
+        drop(_delete_guards);
         let idx = rt.await_pipeline_reply(rx)?;
         drop(_barrier);
         drop(_gate);
-        drop(_commit_guards);
-        drop(_delete_guards);
         if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
             return Err(Error::OutcomeUnknown(format!(
                 "raft entry {idx} committed but not yet applied on this leader; \
