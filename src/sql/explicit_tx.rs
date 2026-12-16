@@ -831,7 +831,7 @@ impl crate::Engine {
         }
         let mut txs: Vec<(CopyTxState, Arc<TableHandle>)> = Vec::with_capacity(per_table.len());
         for (_name, handle, _parts) in &per_table {
-            txs.push((CopyTxState::new(self, handle)?, Arc::clone(handle)));
+            txs.push((CopyTxState::new(self, handle, None)?, Arc::clone(handle)));
         }
         // Land every table invisibly first; any land failure aborts
         // all of them and publishes nothing.
