@@ -48,6 +48,20 @@ pub(crate) fn rewrite(
     Ok(visitor.touched)
 }
 
+/// `CAST(<value> AS BIGINT)`: sequence functions return bigint in
+/// PostgreSQL, and the cast pins that type — a bare small integer
+/// literal would otherwise be typed `integer`.
+fn seq_value_expr(value: i64) -> sast::Expr {
+    sast::Expr::Cast {
+        kind: sast::CastKind::DoubleColon,
+        expr: Box::new(sast::Expr::Value(
+            sast::Value::Number(value.to_string(), false).into(),
+        )),
+        data_type: sast::DataType::BigInt(None),
+        format: None,
+    }
+}
+
 /// Plan-only (`Engine::prepare_typed`, issued by pgwire Describe) must not
 /// allocate: replace sequence calls with a Long literal of the right type
 /// so the statement plans, leaving `currval` and the allocator untouched.
@@ -68,7 +82,7 @@ pub(crate) fn rewrite_plan_only(stmt: &mut sast::Statement) -> Result<()> {
                 )
             });
         if is_sequence {
-            *expr = sast::Expr::Value(sast::Value::Number("1".to_string(), false).into());
+            *expr = seq_value_expr(1);
         }
         Ok(())
     })
@@ -179,7 +193,7 @@ impl Visitor<'_> {
             }
             _ => unreachable!(),
         };
-        *expr = sast::Expr::Value(sast::Value::Number(value.to_string(), false).into());
+        *expr = seq_value_expr(value);
         Ok(())
     }
 

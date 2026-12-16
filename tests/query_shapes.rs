@@ -175,8 +175,8 @@ fn filter_window_and_sample_by() {
                 "SELECT ts, sum(qty) FILTER (WHERE up) AS s FROM trades SAMPLE BY 1d ORDER BY ts"
             ),
             vec![
-                row(&[some("2026-12-11 00:00:00.000000"), some("300")]),
-                row(&[some("2026-12-12 00:00:00.000000"), some("25")]),
+                row(&[some("2026-12-11 00:00:00"), some("300")]),
+                row(&[some("2026-12-12 00:00:00"), some("25")]),
             ]
         );
     });
@@ -227,9 +227,9 @@ fn distinct_on_picks_first_per_group_in_order() {
                  ORDER BY sym, px DESC NULLS LAST"
             ),
             vec![
-                row(&[some("AAPL"), some("20"), some("2026-12-11 10:01:00.000000")]),
-                row(&[some("GOOG"), some("50"), some("2026-12-12 09:02:00.000000")]),
-                row(&[some("MSFT"), some("40"), some("2026-12-12 09:00:00.000000")]),
+                row(&[some("AAPL"), some("20"), some("2026-12-11 10:01:00")]),
+                row(&[some("GOOG"), some("50"), some("2026-12-12 09:02:00")]),
+                row(&[some("MSFT"), some("40"), some("2026-12-12 09:00:00")]),
             ]
         );
         // LIMIT applies after the distinct-on pick.
