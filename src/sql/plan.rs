@@ -2917,6 +2917,7 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "lpad",
     "ltrim",
     "make_date",
+    "make_time",
     "make_timestamp",
     "make_timestamptz",
     "mavg",
@@ -3162,6 +3163,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "lpad"
             | "ltrim"
             | "make_date"
+            | "make_time"
             | "make_timestamp"
             | "make_timestamptz"
             | "mavg"
@@ -11666,6 +11668,11 @@ impl<'a> ExprPlanner<'a> {
                 let _ = kind; // CAST and TRY_CAST share semantics here.
                 let target = sql_type_from_data_type(data_type)?;
                 let inner = self.plan(expr, allow_agg)?;
+                // Temporal casts must follow pg_cast exactly (F4):
+                // time->date/timestamp(/tz), date->time/interval,
+                // interval->date/timestamp(/tz), timestamp(/tz)->interval
+                // are all refused with 42846.
+                super::value::validate_temporal_cast(inner.ty(), target)?;
                 Ok(Expr::Cast {
                     expr: Box::new(inner),
                     target,
@@ -11730,43 +11737,19 @@ impl<'a> ExprPlanner<'a> {
             }
             AstExpr::Extract { field, expr, .. } => {
                 let inner = self.plan(expr, allow_agg)?;
-                if inner.ty() == SqlType::Interval {
-                    // Interval fields are validated at evaluation.
-                    return Ok(Expr::Extract {
-                        field: field.to_string().to_ascii_lowercase(),
-                        expr: Box::new(inner),
-                    });
-                }
-                if !is_timestampish(inner.ty()) {
+                if !is_timestampish(inner.ty()) && inner.ty() != SqlType::Interval {
                     return type_error(format!(
                         "EXTRACT requires a timestamp argument, got {}",
                         inner.ty()
                     ));
                 }
-                if inner.ty() == SqlType::Time {
-                    let f = field.to_string().to_ascii_lowercase();
-                    let ok = matches!(
-                        f.trim(),
-                        "hour"
-                            | "hours"
-                            | "minute"
-                            | "minutes"
-                            | "second"
-                            | "seconds"
-                            | "epoch"
-                            | "millisecond"
-                            | "milliseconds"
-                            | "microsecond"
-                            | "microseconds"
-                    );
-                    if !ok {
-                        return type_error(format!(
-                            "EXTRACT field {f:?} is not supported for time"
-                        ));
-                    }
-                }
+                // PostgreSQL's full field×type matrix (review-tz6 F3):
+                // an unsupported unit is 0A000, not a silently computed
+                // value and not a generic 42804 type error.
+                let f = field.to_string().to_ascii_lowercase();
+                super::value::validate_extract_unit(&f, inner.ty(), false)?;
                 Ok(Expr::Extract {
-                    field: field.to_string().to_ascii_lowercase(),
+                    field: f,
                     expr: Box::new(inner),
                 })
             }
@@ -14415,9 +14398,15 @@ impl<'a> ExprPlanner<'a> {
                         let idx = PARAMS
                             .iter()
                             .position(|p| p.eq_ignore_ascii_case(&pname.value))
+                            // Report a client-safe message: the raw
+                            // sqlparser `Ident` debug leaked a `Span`
+                            // (review-tz6 F6). PostgreSQL reports an
+                            // unknown named argument as undefined
+                            // function (42883).
                             .ok_or_else(|| {
-                                Error::TypeError(format!(
-                                    "function {name} has no parameter {pname:?}"
+                                Error::UndefinedFunction(format!(
+                                    "function {name} has no parameter named {:?}",
+                                    pname.value
                                 ))
                             })?;
                         if slots[idx].is_some() {
@@ -15325,6 +15314,18 @@ impl<'a> ExprPlanner<'a> {
                 }
                 SqlType::Date
             }
+            "make_time" => {
+                arity((3, 3))?;
+                for ty in &arg_tys[..2] {
+                    if !ty.is_integer() && *ty != SqlType::Null {
+                        return type_error("make_time requires integer hour and minute");
+                    }
+                }
+                if !arg_tys[2].is_numeric() && arg_tys[2] != SqlType::Null {
+                    return type_error("make_time requires a numeric second");
+                }
+                SqlType::Time
+            }
             "make_timestamp" => {
                 arity((6, 6))?;
                 for ty in &arg_tys[..5] {
@@ -15365,6 +15366,14 @@ impl<'a> ExprPlanner<'a> {
                 SqlType::Interval
             }
             "age" => {
+                // PostgreSQL has `age(timestamp, timestamp)` and
+                // `age(timestamp)`; `age(interval)` does not exist and
+                // is reported as 42883, not an arity type error (F7).
+                if arg_tys.len() == 1 && arg_tys[0] == SqlType::Interval {
+                    return Err(Error::UndefinedFunction(
+                        "function age(interval) does not exist".into(),
+                    ));
+                }
                 arity((2, 2))?;
                 let ok_pair = (is_timestampish(arg_tys[0]) && is_timestampish(arg_tys[1]))
                     || (arg_tys[0] == SqlType::Interval
@@ -15412,6 +15421,7 @@ impl<'a> ExprPlanner<'a> {
         {
             if let Expr::Literal(Value::Text(field)) = &args[0] {
                 let field = field.to_ascii_lowercase();
+                super::value::validate_extract_unit(&field, arg_tys[1], name == "date_part")?;
                 let inner = args.into_iter().nth(1).expect("two args");
                 let ex = Expr::Extract {
                     field,

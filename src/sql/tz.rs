@@ -2374,11 +2374,23 @@ fn add_field(acc: &mut IntervalAcc, sign: i64, num_text: &str, unit: &str) -> Op
 /// which then cancels the month inside `justify_interval`).
 pub fn justify_days(iv: PgInterval) -> PgInterval {
     let adj = iv.days / 30;
-    PgInterval {
+    let mut out = PgInterval {
         months: iv.months.saturating_add(adj),
         days: iv.days - adj * 30,
         ns: iv.ns,
+    };
+    // PostgreSQL also borrows a whole month when the day field and
+    // the month field have opposite signs (oracle 18.7): a month
+    // lends 30 days so the two share one sign.
+    while out.days < 0 && out.months > 0 {
+        out.months -= 1;
+        out.days += 30;
     }
+    while out.days > 0 && out.months < 0 {
+        out.months += 1;
+        out.days -= 30;
+    }
+    out
 }
 
 /// PostgreSQL `justify_hours`: fold whole 24-hour groups from the
@@ -2386,11 +2398,22 @@ pub fn justify_days(iv: PgInterval) -> PgInterval {
 pub fn justify_hours(iv: PgInterval) -> PgInterval {
     let day_ns = 86_400 * 1_000_000_000i64;
     let adj = iv.ns / day_ns;
-    PgInterval {
+    let mut out = PgInterval {
         months: iv.months,
         days: iv.days.saturating_add(adj),
         ns: iv.ns - adj * day_ns,
+    };
+    // PostgreSQL borrows a day when the day and time fields have
+    // opposite signs (oracle 18.7): a day lends 24 hours.
+    while out.days < 0 && out.ns > 0 {
+        out.days += 1;
+        out.ns -= day_ns;
     }
+    while out.days > 0 && out.ns < 0 {
+        out.days -= 1;
+        out.ns += day_ns;
+    }
+    out
 }
 
 /// PostgreSQL `justify_minutes`: the time field is a single
@@ -2937,6 +2960,9 @@ pub fn extract_interval_int(field: &str, iv: PgInterval) -> Option<i64> {
             let r = iv.months % 12;
             r / 3 + if r >= 0 { 1 } else { 0 }
         }
+        // PostgreSQL defines `week` from an interval as 0: an interval
+        // has no ISO week (oracle 18.7 / review-tz6 F3).
+        "week" | "weeks" => 0,
         _ => return None,
     })
 }
@@ -3135,7 +3161,20 @@ pub fn extract_interval_float(field: &str, iv: PgInterval) -> Option<f64> {
         within_min
     };
     Some(match f.as_str() {
-        "epoch" => iv.total_ns_pg() as f64 / NS_PER_DAY as f64 * 86_400.0,
+        // PostgreSQL 18 counts a *year* in an interval as 365.25 days
+        // (31_557_600 s) and a remaining month as 30 days, while an
+        // interval's ordering comparison still uses 30 days/month.
+        // Keep `total_ns_pg` (360-day) for comparisons and use the
+        // calendar-accurate year length only for `extract(epoch)`:
+        // 1 year = 31557600 s, 1 mon = 2592000 s (oracle-18.7 verified).
+        "epoch" => {
+            let years = iv.months / 12;
+            let mons = iv.months % 12;
+            years as f64 * 31_557_600.0
+                + mons as f64 * 2_592_000.0
+                + iv.days as f64 * 86_400.0
+                + iv.ns as f64 / 1_000_000_000.0
+        }
         "second" | "seconds" => signed_within as f64 / 1_000_000_000.0,
         "millisecond" | "milliseconds" => signed_within as f64 / 1_000_000.0,
         "microsecond" | "microseconds" => signed_within as f64 / 1_000.0,

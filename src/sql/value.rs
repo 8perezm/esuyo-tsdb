@@ -2617,6 +2617,172 @@ pub(crate) fn extract_part_ns(part: &str, ns: i64) -> Result<i64> {
     Ok(part.apply(ns))
 }
 
+/// Reject temporal casts PostgreSQL does not define (`pg_cast`, oracle
+/// 18.7). Casts to `text` (I/O) and everything not involving a temporal
+/// source are outside this matrix and stay permitted. An illegal cast
+/// is `cannot_coerce` (42846) in PostgreSQL.
+pub(crate) fn validate_temporal_cast(from: SqlType, to: SqlType) -> Result<()> {
+    let temporal = |t: SqlType| {
+        matches!(
+            t,
+            SqlType::Date
+                | SqlType::Time
+                | SqlType::Timestamp
+                | SqlType::TimestampTz
+                | SqlType::Interval
+        )
+    };
+    if !temporal(from) || to == SqlType::Text || to == SqlType::Null || from == SqlType::Null {
+        return Ok(());
+    }
+    let allowed = match from {
+        SqlType::Date => matches!(
+            to,
+            SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+        ),
+        SqlType::Time => matches!(to, SqlType::Interval | SqlType::Time),
+        SqlType::Timestamp => matches!(
+            to,
+            SqlType::Date | SqlType::Time | SqlType::TimestampTz | SqlType::Timestamp
+        ),
+        SqlType::TimestampTz => matches!(
+            to,
+            SqlType::Date | SqlType::Time | SqlType::Timestamp | SqlType::TimestampTz
+        ),
+        SqlType::Interval => matches!(to, SqlType::Time | SqlType::Interval),
+        _ => true,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(Error::TypeError(format!(
+            "cannot cast type {} to {}",
+            pg_temporal_type_name(from),
+            pg_temporal_type_name(to)
+        )))
+    }
+}
+
+/// The PostgreSQL display name of the source type in an `extract`
+/// "unit not supported for type" error (oracle 18.7).
+pub(crate) fn pg_temporal_type_name(ty: SqlType) -> &'static str {
+    match ty {
+        SqlType::Timestamp => "timestamp without time zone",
+        SqlType::TimestampTz => "timestamp with time zone",
+        SqlType::Date => "date",
+        SqlType::Time => "time without time zone",
+        SqlType::Interval => "interval",
+        _ => "unknown",
+    }
+}
+
+/// Validate an `extract`/`date_part` field against its source type using
+/// PostgreSQL 18's full field×type matrix (oracle-verified on PG 18.7).
+///
+/// * timestamp / timestamptz: every calendar and time field; `timezone*`
+///   only on timestamptz.
+/// * date: calendar fields + `epoch` + `julian`, never clock fields or
+///   `timezone*`.
+/// * time: only clock fields (`hour`…`microsecond`) + `epoch`.
+/// * interval: symbolic date/time fields + `epoch` + `week` (which PG
+///   defines as 0), but no `doy`/`dow`/`isodow`/`isoyear`/`julian`/`timezone*`.
+///
+/// An unsupported combination is a `feature_not_supported` (0A000) in
+/// PostgreSQL; the engine's `Error::Unsupported` maps to that SQLSTATE.
+pub(crate) fn validate_extract_unit(field: &str, ty: SqlType, date_part: bool) -> Result<()> {
+    let f = field.trim().to_ascii_lowercase();
+    let time_field = matches!(
+        f.as_str(),
+        "hour"
+            | "hours"
+            | "minute"
+            | "minutes"
+            | "second"
+            | "seconds"
+            | "millisecond"
+            | "milliseconds"
+            | "microsecond"
+            | "microseconds"
+    );
+    let tz_field = matches!(
+        f.as_str(),
+        "timezone" | "timezone_hour" | "timezone_hours" | "timezone_minute" | "timezone_minutes"
+    );
+    let calendar_field = matches!(
+        f.as_str(),
+        "year"
+            | "years"
+            | "month"
+            | "months"
+            | "day"
+            | "days"
+            | "quarter"
+            | "quarters"
+            | "week"
+            | "weeks"
+            | "doy"
+            | "dow"
+            | "isodow"
+            | "isoyear"
+            | "decade"
+            | "decades"
+            | "century"
+            | "centuries"
+            | "millennium"
+            | "millennia"
+    );
+    // Only validate *recognised* PostgreSQL temporal fields. A completely
+    // unknown field (e.g. "fortnight") is rejected downstream by the
+    // existing `extract part` path, whose error text existing tests rely
+    // on; F3 is about fields PG recognises but disallows for a type.
+    let known = time_field || tz_field || calendar_field || f == "julian" || f == "epoch";
+    if !known {
+        return Ok(());
+    }
+    let ok = match ty {
+        SqlType::TimestampTz => {
+            time_field || tz_field || calendar_field || f == "julian" || f == "epoch"
+        }
+        SqlType::Timestamp => time_field || calendar_field || f == "julian" || f == "epoch",
+        // `date_part(text, date)` is more permissive than
+        // `extract(field FROM date)`: PG returns 0 for clock fields on a
+        // DATE through the function form (oracle 18.7), while EXTRACT
+        // rejects them with 0A000.
+        SqlType::Date => {
+            calendar_field || f == "julian" || f == "epoch" || (date_part && time_field)
+        }
+        SqlType::Time => time_field || f == "epoch",
+        SqlType::Interval => time_field || calendar_field || f == "epoch",
+        _ => false,
+    };
+    // Interval rejects the purely-calendar day-of-year/weekday fields and
+    // `julian`/`timezone*` even though it accepts year/month/day/quarter.
+    let ok = ok
+        && !(ty == SqlType::Interval
+            && matches!(
+                f.as_str(),
+                "doy"
+                    | "dow"
+                    | "isodow"
+                    | "isoyear"
+                    | "julian"
+                    | "timezone"
+                    | "timezone_hour"
+                    | "timezone_hours"
+                    | "timezone_minute"
+                    | "timezone_minutes"
+            ));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(format!(
+            "unit {:?} not supported for type {}",
+            field.trim(),
+            pg_temporal_type_name(ty)
+        )))
+    }
+}
+
 /// Current time as ns since the Unix epoch.
 pub(crate) fn now_ns() -> i64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {

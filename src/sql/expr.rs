@@ -1454,6 +1454,9 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
         SqlType::Time => match s {
             ScalarRef::Null => Ok(Value::Null),
             ScalarRef::Timestamp(ns) => Ok(Value::Time(ns.rem_euclid(NS_PER_DAY))),
+            // pg_cast: interval -> time is an assignment cast; the
+            // time field of the interval becomes the clock reading.
+            ScalarRef::Interval(iv) => Ok(Value::Time(iv.ns.rem_euclid(NS_PER_DAY))),
             ScalarRef::Text(t) => Ok(Value::Time(parse_time_ns(t)?)),
             _ => Err(Error::TypeError(format!(
                 "cannot cast {} to time",
@@ -1488,8 +1491,8 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 ns,
             })),
             _ => Err(Error::TypeError(format!(
-                "cannot cast {} to interval",
-                scalar_kind(s)
+                "cannot cast type {} to interval",
+                super::value::pg_temporal_type_name(target)
             ))),
         },
         // A cast to `json`/`jsonb` validates the text and keeps its
@@ -1758,6 +1761,27 @@ fn cast_expr_scalar(
                 _ => cast_scalar(s, target, dict),
             };
         }
+    }
+    // pg_cast allows time -> interval (implicit) and interval -> time
+    // (assignment). TIME travels as a Timestamp scalar, so the source
+    // type is the only place that distinction survives (F4).
+    if source == SqlType::Time && target == SqlType::Interval {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::Interval(PgInterval {
+                months: 0,
+                days: 0,
+                ns,
+            })),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    if source == SqlType::Interval && target == SqlType::Time {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Interval(iv) => Ok(Value::Time(iv.ns.rem_euclid(NS_PER_DAY))),
+            _ => cast_scalar(s, target, dict),
+        };
     }
     if source == SqlType::TimestampTz && target == SqlType::Timestamp {
         return match s {
@@ -3121,6 +3145,12 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
+            // Reject field×type combinations PostgreSQL rejects (F3).
+            super::value::validate_extract_unit(
+                &field_text,
+                arg_tys.get(1).copied().unwrap_or(SqlType::Null),
+                false,
+            )?;
             // EXTRACT returns `numeric` in PostgreSQL 14+ (the
             // planned type is Numeric; values must match it).
             if let ScalarRef::Interval(iv) = ts {
@@ -3190,6 +3220,11 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
+            super::value::validate_extract_unit(
+                &field_text,
+                arg_tys.get(1).copied().unwrap_or(SqlType::Null),
+                true,
+            )?;
             if let ScalarRef::Interval(iv) = ts {
                 if let Some(f) = tz::extract_interval_float(&field_text, iv) {
                     return Ok(float_value(f));

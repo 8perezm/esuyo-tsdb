@@ -835,7 +835,12 @@ impl StartupHandler for EnumStartupHandler {
             StartupKind::Cleartext(h) => h.on_startup(client, message).await,
             StartupKind::Trust(h) => h.on_startup(client, message).await,
         }?;
-        register_pg_session(client);
+        // Do NOT register here: with SCRAM the wire pid is assigned
+        // only after the SASL exchange completes, so at startup
+        // `pid_and_secret_key()` is still 0. registering here gave
+        // pg_stat_activity a pid-0 row that pg_backend_pid() (and
+        // pg_cancel_backend) never see. Registration happens on the
+        // first statement in `handle_sql`, where the pid is final.
         Ok(())
     }
 }
@@ -1715,8 +1720,21 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
             "22008"
         }
         EngineError::Overflow(_) => "22003",
+        // PostgreSQL reports an invalid `date_trunc` unit as
+        // `invalid_parameter_value` (22023), not feature-not-supported.
+        EngineError::Unsupported(msg) if msg.starts_with("date_trunc unit") => "22023",
         EngineError::Unsupported(_) => "0A000",
         EngineError::UndefinedFunction(_) => "42883",
+        // A rejected temporal cast from pg_cast is `cannot_coerce`
+        // (42846), not a generic datatype mismatch (42804).
+        EngineError::TypeError(msg)
+            if msg.starts_with("cannot cast type ")
+                || (msg.starts_with("cannot cast ")
+                    && (msg.contains(" to interval")
+                        || msg.starts_with("cannot cast interval to"))) =>
+        {
+            "42846"
+        }
         // PostgreSQL raises these impossible-frame-ordering errors as
         // `windowing_error` (42P20), not a generic datatype mismatch.
         EngineError::TypeError(msg)
@@ -4491,6 +4509,13 @@ where
 {
     let started = std::time::Instant::now();
     let backend_pid = client.pid_and_secret_key().0;
+    // Single source of truth for backend identity: the BackendKeyData
+    // pid from `pid_and_secret_key()` is also what `pg_backend_pid()`
+    // reports, what CancelRequest uses, and what we register here for
+    // pg_stat_activity / pg_cancel_backend / pg_terminate_backend.
+    // (SCRAM assigns the pid after startup, so registration must be
+    // lazy — see review-tz6 F10.)
+    register_pg_session(client);
     let sessions = crate::sql::sessions::registry();
     if sessions.is_terminated(backend_pid) {
         return Response::Error(Box::new(err_info(

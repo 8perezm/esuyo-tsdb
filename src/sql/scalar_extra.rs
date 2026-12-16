@@ -1789,6 +1789,27 @@ pub(crate) fn apply_extra(
                 as_date_value(make_timestamp_value(y, m, d, 0, 0, 0.0)?)
             }
         }
+        "make_time" => {
+            if args.iter().any(|a| a.is_null()) {
+                Value::Null
+            } else {
+                let h = int_arg(arg(args, 0), "make_time hour")?;
+                let m = int_arg(arg(args, 1), "make_time min")?;
+                let s = num(arg(args, 2))?;
+                if !(0..=23).contains(&h)
+                    || !(0..=59).contains(&m)
+                    || !s.is_finite()
+                    || !(0.0..60.0).contains(&s)
+                {
+                    return Err(Error::TypeError(format!(
+                        "time field value out of range: {h}:{m:02}:{s}"
+                    )));
+                }
+                // PG stores TIME at microsecond resolution (rounded).
+                let total_us = ((h as i128 * 3600 + m as i128 * 60) as f64 + s) * 1_000_000.0;
+                Value::Time((total_us.round() as i64) * 1000)
+            }
+        }
         "make_timestamp" => {
             if args.iter().any(|a| a.is_null()) {
                 Value::Null

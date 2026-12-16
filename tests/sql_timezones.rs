@@ -1462,20 +1462,23 @@ fn n18_interval_functions() {
     );
 }
 
-/// N19: TIME casts anchor at 2000-01-01.
+/// N19: temporal casts follow PostgreSQL's `pg_cast` (review-tz6 F4).
+/// PG refuses `time -> date/timestamp(/tz)` (42846); the old
+/// "anchor at 2000-01-01" behaviour was non-PG and was removed. The two
+/// casts PG does allow (time -> interval, interval -> time) still work.
 #[test]
-fn n19_time_casts_anchor_2000() {
+fn n19_time_casts_follow_pg_cast() {
     let e = Engine::in_memory();
-    assert_eq!(
-        one(&e, "SELECT (TIME '12:30:00')::timestamp"),
-        "2000-01-01 12:30:00"
-    );
-    assert_eq!(one(&e, "SELECT (TIME '12:30:00')::date"), "2000-01-01");
+    for sql in [
+        "SELECT (TIME '12:30:00')::timestamp",
+        "SELECT (TIME '12:30:00')::date",
+        "SELECT (TIME '12:30:00')::timestamptz",
+    ] {
+        assert!(e.execute(sql).is_err(), "pg_cast forbids: {sql}");
+    }
     ok(&e, "SET TIME ZONE 'America/New_York'");
-    assert_eq!(
-        one(&e, "SELECT (TIME '12:30:00')::timestamptz::text"),
-        "2000-01-01 12:30:00-05"
-    );
+    assert!(one(&e, "SELECT (TIME '12:30:00')::interval::text").contains("12:30:00"));
+    assert_eq!(one(&e, "SELECT (interval '1 day')::time::text"), "00:00:00");
     ok(&e, "RESET TIME ZONE");
 }
 
