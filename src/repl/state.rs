@@ -340,6 +340,10 @@ pub struct ReplState {
     /// Last wall-clock ms a throttled checkpoint was claimed (see
     /// `claim_checkpoint_due`).
     last_checkpoint_ms: std::sync::atomic::AtomicU64,
+    /// A detached throttled checkpoint is currently running for
+    /// this state (see `Engine::spawn_throttled_checkpoint`); a
+    /// claim while set lapses instead of stacking syncs.
+    checkpoint_in_flight: std::sync::atomic::AtomicBool,
     /// `applied_seq` at the last claimed checkpoint; a new claim
     /// also requires enough progress since then, so a trickle
     /// workload does not syncfs every interval for a handful of
@@ -457,6 +461,7 @@ impl ReplState {
             applied_mirror: Default::default(),
             poison_mirror: Default::default(),
             last_checkpoint_ms: Default::default(),
+            checkpoint_in_flight: Default::default(),
             last_checkpoint_seq: Default::default(),
             pipeline_submit_lock: parking_lot::Mutex::new(()),
             snapshot_gate: RwLock::new(()),
@@ -1723,13 +1728,28 @@ impl ReplState {
     }
 
     /// Claim the next throttled-checkpoint slot: at most one claim
-    /// per interval process-wide on this state. The caller runs the
-    /// checkpoint (filesystem sync + `mark_synced`) under the repl
-    /// write lock, mirroring the apply-time checkpoint invariant
-    /// that `applied_seq` is stable while the sync runs. Without a
+    /// per interval process-wide on this state. The caller spawns
+    /// the checkpoint on a detached thread (sample
+    /// `applied_seq_now`, sync, `mark_synced_to(sampled)`) — never
+    /// on the writer path; the sampled-seq certification replaces
+    /// the old stable-under-lock invariant. Without a
     /// periodic claim, a plain-INSERT workload never checkpoints
     /// (`mark_synced` fires only at schema/seal/delete boundaries),
     /// so a restart replays the whole WAL from a stale watermark.
+    /// Mark a detached throttled checkpoint as running; `false`
+    /// when one is already in flight for this state.
+    pub(crate) fn try_claim_checkpoint_in_flight(&self) -> bool {
+        !self
+            .checkpoint_in_flight
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Clear the detached-checkpoint in-flight mark (worker exit).
+    pub(crate) fn clear_checkpoint_in_flight(&self) {
+        self.checkpoint_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) fn claim_checkpoint_due(&self) -> bool {
         const INTERVAL_MS: u64 = 2_000;
         const MIN_PROGRESS: u64 = 1_024;

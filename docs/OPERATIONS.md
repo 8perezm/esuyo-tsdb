@@ -618,6 +618,21 @@ crash loses a just-created catalog object (view/index definition)
 while its data survives — recreate the object; table data is not
 affected.
 
+Checkpoint syncs (round 2): the checkpoint that advances the
+`synced_seq` watermark syncs **exactly the data tree** (every
+regular file under the data root, then directories deepest-first)
+instead of `syncfs`-ing the whole filesystem — a whole-filesystem
+sync flushes unrelated processes' dirty pages on a shared host
+and was measured stalling a writer for ~700 ms after a large
+COPY. The throttled *periodic* checkpoint (the replay-tail bound
+on the leader write path) runs on a detached thread and certifies
+at most the `applied_seq` sampled when it started, so INSERTs
+never wait on it; apply-time durability checkpoints (schema
+epochs, DELETE/UPDATE commits, drops) remain synchronous. See
+`docs/durability-perf.md` for the measurements, including the
+inherent one-follower-fsync-per-row cost of
+`--ack-mode replicas=1` for synchronous clients.
+
 ### 6.3 Bit-rot detection in checkpointed column files
 
 Torn writes are reconciled by length/CRC framing, but silent

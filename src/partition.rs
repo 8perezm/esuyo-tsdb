@@ -3458,7 +3458,16 @@ fn crc32c_of_prefix(path: &Path, len: u64) -> Result<u32> {
         let want = remaining.min(buf.len() as u64) as usize;
         let n = f.read(&mut buf[..want])?;
         if n == 0 {
-            break;
+            // Short read: the file shrank underfoot. Returning a
+            // CRC over fewer bytes than `len` would silently
+            // certify a length the CRC does not cover.
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "file {} shrank below recorded length {len} during checksum",
+                    path.display()
+                ),
+            )));
         }
         hasher.update(&buf[..n]);
         remaining -= n as u64;
@@ -3654,6 +3663,27 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
             continue;
         };
         let crc = crc32c_of_prefix(&path, meta.len())?;
+        // Append-only growth past the recorded length is fine (the
+        // CRC covers the recorded prefix), but a SHRINK means a
+        // rollback/truncate rewrote the bytes under the CRC read:
+        // refuse rather than publish a sidecar whose CRC matches
+        // neither the old nor the new content. The detached
+        // periodic checkpoint treats this as skip-partition; the
+        // synchronous checkpoint (write lock held, no concurrent
+        // append) never observes it.
+        if let Ok(after) = fs::metadata(&path) {
+            if after.len() < meta.len() {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "column file {} shrank during checksum ({} -> {} bytes)",
+                        path.display(),
+                        meta.len(),
+                        after.len()
+                    ),
+                )));
+            }
+        }
         content.push_str(&format!("{name} {} {crc:08x}\n", meta.len()));
     }
     let trailer = crc32c_fast(content.as_bytes());
@@ -3707,6 +3737,53 @@ pub(crate) fn write_all_partition_checksums(root: &Path) -> Result<usize> {
         }
     }
     Ok(written)
+}
+
+/// Best-effort form of [`write_all_partition_checksums`] for the
+/// DETACHED periodic checkpoint: partitions that vanish mid-walk
+/// or change under the CRC read (concurrent rollback/seal publish)
+/// are skipped this round instead of failing the checkpoint — the
+/// watermark simply does not advance past them this claim (the
+/// caller certifies at most its sampled seq after a successful
+/// tree sync; a skipped partition's recorded prefix still
+/// verifies at recovery and its newer tail is WAL-reconciled).
+/// Genuine walk failures (root unreadable) still return Ok(0):
+/// the periodic checkpoint is a replay-tail bound, never a gate.
+pub(crate) fn write_all_partition_checksums_best_effort(root: &Path) -> usize {
+    let mut written = 0usize;
+    let Ok(date_dirs) = fs::read_dir(root) else {
+        return 0;
+    };
+    for date_entry in date_dirs.flatten() {
+        let date_path = date_entry.path();
+        if !date_path.is_dir() {
+            continue;
+        }
+        let Ok(table_dirs) = fs::read_dir(&date_path) else {
+            continue;
+        };
+        for table_entry in table_dirs.flatten() {
+            let part_root = table_entry.path();
+            if !part_root.is_dir() {
+                continue;
+            }
+            let schema_path = part_root.join(".schema");
+            if !schema_path.is_file() {
+                continue;
+            }
+            let Ok(schema) = crate::types::read_schema_file(&schema_path) else {
+                continue;
+            };
+            let storage = resolve_storage_dir(&part_root);
+            if !storage.is_dir() {
+                continue;
+            }
+            if write_partition_checksums(&storage, &schema).is_ok() {
+                written += 1;
+            }
+        }
+    }
+    written
 }
 
 /// Offline verification walk (`admin verify-data`): verify every
@@ -10133,6 +10210,24 @@ mod tests {
         assert!(
             matches!(&err, Error::CorruptColumnFile(m) if m.contains("sidecar corrupt")),
             "{err:?}"
+        );
+    }
+
+    /// Perf-fix guard: CRC-ing a recorded prefix longer than the
+    /// file (shrank underfoot — rollback racing the DETACHED
+    /// checkpoint's sidecar sweep) must error, never return a CRC
+    /// over fewer bytes than the recorded length claims.
+    #[test]
+    fn crc32c_of_prefix_errors_on_short_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("px");
+        std::fs::write(&path, b"12345678").expect("col");
+        let crc = crc32c_of_prefix(&path, 8).expect("exact length");
+        assert_eq!(crc, crc32c_fast(b"12345678"));
+        let err = crc32c_of_prefix(&path, 16).expect_err("short file must error");
+        assert!(
+            err.to_string().contains("shrank"),
+            "expected shrink error, got {err}"
         );
     }
 

@@ -894,15 +894,23 @@ impl crate::Engine {
     /// Throttled form of [`Self::checkpoint_applied`] for the leader
     /// write paths: at most one claim per interval (and only after
     /// enough applied progress — see
-    /// `ReplState::claim_checkpoint_due`), run under the repl write
-    /// lock so `applied_seq` is stable across the filesystem sync,
-    /// exactly like the apply-time checkpoints. Without it a
+    /// `ReplState::claim_checkpoint_due`). Without it a
     /// plain-INSERT workload never checkpoints at all and a restart
     /// replays the entire WAL from a stale watermark; with it the
     /// replay tail is bounded to roughly one interval of writes.
-    /// Best-effort: a failed sync is dropped here (the next claim
-    /// retries) because the statement has already applied durably
-    /// through the WAL.
+    ///
+    /// The checkpoint proper runs on a DETACHED thread
+    /// ([`Self::spawn_throttled_checkpoint`]), never on the writer's
+    /// thread and never under the repl write lock: its cost is
+    /// O(tree) — a sidecar CRC sweep over every partition plus a
+    /// sync of every file under the data root — and on a busy host
+    /// a single whole-filesystem `syncfs` was measured stalling a
+    /// writer for ~700 ms after a large COPY dirtied the page
+    /// cache. A periodic checkpoint is only a replay-tail bound
+    /// (the WAL owns durability), so it must never gate INSERTs.
+    /// Apply-time durability checkpoints ([`Self::checkpoint_applied`]
+    /// for schema epochs / delete+update commits / drops) stay
+    /// synchronous under the caller's locks.
     pub(crate) fn maybe_checkpoint_applied_locked(&self) {
         let Some(state) = self.replication() else {
             return;
@@ -910,12 +918,12 @@ impl crate::Engine {
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
-        let _ = self.checkpoint_applied();
+        self.spawn_throttled_checkpoint(state);
     }
 
     /// [`Self::maybe_checkpoint_applied_locked`] for callers holding
-    /// no locks (pipeline finishers): claim first, then take the
-    /// write lock for the checkpoint proper.
+    /// no locks (pipeline finishers): claim first, then spawn the
+    /// asynchronous checkpoint proper (no write lock taken).
     pub(crate) fn maybe_checkpoint_applied(&self) {
         let Some(state) = self.replication() else {
             return;
@@ -923,8 +931,50 @@ impl crate::Engine {
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
-        let _lock = self.repl_write_lock().lock();
-        let _ = self.checkpoint_applied();
+        self.spawn_throttled_checkpoint(state);
+    }
+
+    /// Detached periodic-checkpoint worker: sample `applied_seq`,
+    /// refresh `.checksums` sidecars (best-effort per partition),
+    /// sync the data tree, then certify AT MOST the sampled seq.
+    /// Records applied after the sample are not certified by this
+    /// sync (their bytes reach disk before the next checkpoint);
+    /// records at/below the sample had their column buffers flushed
+    /// to the OS by apply before `applied_seq` advanced (each append
+    /// flushes its own partition), so the sync that follows covers
+    /// them. A failed step simply leaves the watermark lagging —
+    /// the next claim retries and the WAL still owns durability.
+    fn spawn_throttled_checkpoint(&self, state: Arc<crate::repl::ReplState>) {
+        if !state.try_claim_checkpoint_in_flight() {
+            return; // a checkpoint is already running; this claim lapses
+        }
+        let Some(root) = self.root().map(std::path::Path::to_path_buf) else {
+            state.clear_checkpoint_in_flight();
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("esuyo-checkpoint".to_string())
+            .spawn(move || {
+                let _clear = CheckpointInFlightGuard(state);
+                let upto = _clear.0.applied_seq_now();
+                let _ = crate::partition::write_all_partition_checksums_best_effort(&root);
+                if epoch_marker_fault_armed() {
+                    // Test fault: a crash here must leave the marker
+                    // lagging (see `checkpoint_applied`).
+                    return;
+                }
+                if sync_filesystem(&root).is_ok() {
+                    let _ = _clear.0.mark_synced_to(upto);
+                }
+            });
+        if spawned.is_err() {
+            // The guard never constructed: clear via a fresh claim
+            // on the state captured above is impossible (moved), so
+            // clear through the engine's own state handle.
+            if let Some(s) = self.replication() {
+                s.clear_checkpoint_in_flight();
+            }
+        }
     }
 
     /// Work out, before anything is replayed or re-applied, which
@@ -4232,19 +4282,97 @@ pub(crate) fn removed_table_name(kind: &RecordKind) -> Option<&str> {
     }
 }
 
-/// Write out every dirty page of the filesystem holding `root`.
+/// RAII clear of a state's detached-checkpoint in-flight mark at
+/// worker exit (see [`Engine::spawn_throttled_checkpoint`]).
+struct CheckpointInFlightGuard(Arc<crate::repl::ReplState>);
+
+impl Drop for CheckpointInFlightGuard {
+    fn drop(&mut self) {
+        self.0.clear_checkpoint_in_flight();
+    }
+}
+
+/// Make durable exactly the files under the data root `root` (then
+/// every directory, deepest first, so each directory entry is
+/// persisted after the file it names).
+///
+/// This replaces a whole-filesystem `syncfs(root)`: `syncfs`
+/// flushes EVERY dirty page on the filesystem holding the data
+/// dir — including unrelated processes' pages on a busy shared
+/// host — and a single call was measured stalling a writer for
+/// ~700 ms after a large COPY dirtied hundreds of MB of cache.
+/// Everything a checkpoint certifies lives under `root` (column
+/// files, generation dirs, `.repl_state`, the WAL tree — WAL
+/// durability itself is owned by `Wal`'s own fsyncs before ack),
+/// so syncing the tree covers it without the unrelated flush.
+/// Files/dirs that vanish mid-walk (concurrent GC/seal publish)
+/// are skipped; a missing `root` is an error, as `syncfs`'s open
+/// was. Non-regular entries (symlinks, fifos, sockets) are skipped.
 /// v1 targets Linux; elsewhere this does nothing.
 pub(crate) fn sync_filesystem(root: &std::path::Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-        let dir = std::fs::File::open(root)?;
-        // SAFETY: `dir` is an open descriptor for the whole call.
-        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+        use std::io::ErrorKind;
+
+        // A missing root is a genuine error (callers treat the
+        // checkpoint as failed); children vanishing mid-walk race
+        // with GC/seal publishes and are skipped below.
+        let root_meta = std::fs::symlink_metadata(root)?;
+        if !root_meta.is_dir() {
+            return Err(Error::Io(std::io::Error::new(
+                ErrorKind::NotADirectory,
+                format!("sync root {} is not a directory", root.display()),
+            )));
+        }
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut stack: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            dirs.push(dir.clone());
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let ty = match entry.file_type() {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if ty.is_dir() {
+                    stack.push(entry.path());
+                } else if ty.is_file() {
+                    files.push(entry.path());
+                }
+            }
+        }
+        // Files first (fdatasync via a read-only fd flushes data +
+        // the metadata needed to retrieve it), directories after,
+        // deepest first, so a persisted dentry never precedes the
+        // synced file it names within this call.
+        for path in &files {
+            match std::fs::OpenOptions::new().read(true).open(path) {
+                Ok(f) => f.sync_all()?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for path in &dirs {
+            match std::fs::File::open(path) {
+                Ok(f) => f.sync_all()?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let _ = root;
     Ok(())
 }
@@ -5069,5 +5197,156 @@ mod tests {
             }
             other => panic!("select must return rows, got {other:?}"),
         }
+    }
+
+    /// Perf fix (durability round 2): the throttled periodic
+    /// checkpoint must run OFF the writer path. Claiming it returns
+    /// immediately, and a detached worker then (a) refreshes the
+    /// `.checksums` sidecar and (b) advances the persisted
+    /// `synced_seq` watermark to at most the seq sampled at spawn.
+    /// Before the fix the claiming INSERT thread itself ran the
+    /// O(tree) checksum sweep + whole-filesystem `syncfs` under
+    /// the repl write lock.
+    #[test]
+    fn throttled_checkpoint_runs_detached_and_advances_watermark() {
+        use crate::{ColumnData, ColumnDef, ColumnType};
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "async-ckpt".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let wal = state.wal().expect("wal open");
+        let create = wal
+            .append_no_wait(
+                RecordKind::CreateTable {
+                    name: "trades".to_string(),
+                    schema: schema.clone(),
+                    cluster_by: None,
+                    primary_key: Vec::new(),
+                },
+                1,
+            )
+            .expect("append create");
+        engine.apply_log_record(&create).expect("apply create");
+        let append = wal
+            .append_no_wait(
+                RecordKind::Append {
+                    table: "trades".to_string(),
+                    date,
+                    start_row: 0,
+                    columns: vec![
+                        ColumnData::Timestamp(vec![1_765_440_000_000_000_000]),
+                        ColumnData::SymbolStr(vec![Some("AAPL".to_string())]),
+                        ColumnData::Float(vec![1.5]),
+                    ],
+                },
+                1,
+            )
+            .expect("append rows");
+        engine.apply_log_record(&append).expect("apply append");
+        // Push applied progress past the claim floor (1024) so the
+        // throttled checkpoint is due on the next writer call.
+        let mut last_seq = append.seq;
+        for _ in 0..1030 {
+            let r = wal
+                .append_no_wait(RecordKind::Noop, 1)
+                .expect("append noop");
+            engine.apply_log_record(&r).expect("apply noop");
+            last_seq = r.seq;
+        }
+        let sidecar: &Path = &root.join("2026.12.11").join("trades").join(".checksums");
+        assert!(!sidecar.exists(), "no checkpoint yet: no sidecar");
+
+        // The claim itself must not block on the checkpoint proper.
+        let t0 = std::time::Instant::now();
+        engine.maybe_checkpoint_applied_locked();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "throttled checkpoint claim blocked the writer: {:?}",
+            t0.elapsed()
+        );
+
+        // The detached worker refreshes the sidecar and certifies
+        // the sampled seq; poll briefly for both effects.
+        let state_path = root.join(".repl_state");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut synced_ok = false;
+        while std::time::Instant::now() < deadline {
+            if sidecar.exists() {
+                if let Ok(text) = std::fs::read_to_string(&state_path) {
+                    if text.contains(&format!("synced_seq={last_seq}")) {
+                        synced_ok = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            sidecar.exists(),
+            "detached checkpoint must write the sidecar"
+        );
+        assert!(
+            synced_ok,
+            "detached checkpoint must advance synced_seq to {last_seq}; state file: {}",
+            std::fs::read_to_string(&state_path).unwrap_or_default()
+        );
+    }
+
+    /// Bounded checkpoint sync (perf fix): `sync_filesystem` syncs
+    /// exactly the data tree (nested files + directories) instead
+    /// of `syncfs`-ing the whole filesystem, errors on a missing
+    /// or non-directory root, and skips non-regular entries.
+    #[test]
+    fn sync_filesystem_syncs_bounded_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(root.join("2026.12.11").join("t").join("gen-000001"))
+            .expect("dirs");
+        std::fs::write(root.join("2026.12.11/t/gen-000001/px"), b"12345678").expect("file");
+        std::fs::write(root.join(".repl_state"), b"mode=manual\n").expect("state");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.join("2026.12.11/t/gen-000001/px"),
+                root.join("2026.12.11/t/link"),
+            )
+            .expect("symlink");
+        }
+        sync_filesystem(&root).expect("bounded tree sync");
+        assert!(
+            sync_filesystem(&root.join("missing")).is_err(),
+            "missing root must error (as syncfs's open did)"
+        );
+        assert!(
+            sync_filesystem(&root.join(".repl_state")).is_err(),
+            "non-directory root must error"
+        );
     }
 }
