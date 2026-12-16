@@ -111,7 +111,7 @@ stated.
 | Durability fixes | `fix/durability` | Fix running (8.1). |
 | Network security fixes | `fix/wirefuzz` | Fix running (8.1). |
 | SQL wrong-answer fixes found by differential fuzzing | `feat/fuzz-sql`, `fix/fuzz-sql` | 40,942 queries compared with PostgreSQL 18.7; fix running (8.1). |
-| Cluster-mode speed | `perf/cluster` | Measuring and tuning, best effort; touches Raft code, so it merges after the wedge and durability fixes. |
+| Cluster-mode speed | `perf/cluster` | Three safe changes done (concurrent leader reads, raw WAL frame streaming, tunable append-entries bounds); baselines in `docs/cluster-performance.md`. Needs independent review, `raft_chaos` and a quiet A/B before it merges, after the wedge and durability fixes. Best effort. |
 | Trading-workload acceptance suite | `feat/finance-accept` | Running: 160 queries, correctness against independent oracles, timings at 1M, 20M and 100M rows. |
 
 ## 5. In progress: transactional `UPDATE`, `DELETE` and DDL
