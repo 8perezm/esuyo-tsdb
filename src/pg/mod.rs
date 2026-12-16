@@ -5755,6 +5755,10 @@ fn start_copy_in(
         cancel_token,
         stage_session,
         stage_limit,
+        // Resolved on the session thread like `stage_limit`: the
+        // COPY data path has no statement guard, so the retained
+        // UNIQUE key set is bounded by this value (MED-1).
+        Some(resolve_query_memory_limit(inner, session)),
     ) {
         Ok(s) => s,
         Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
@@ -5865,6 +5869,7 @@ where
         token.clone(),
         None,
         None,
+        Some(resolve_query_memory_limit(inner, session)),
     ) {
         Ok(s) => s,
         Err(e) => {

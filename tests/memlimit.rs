@@ -396,3 +396,61 @@ mod wire {
         );
     }
 }
+
+/// MED-1 (review-perf3): the dense SAMPLE BY kernel's slot arrays
+/// must be charged to the query-memory budget. A 25ms bucket over
+/// one day sizes `3.456M buckets x 5 accumulators` of slot arrays
+/// (~138 MB) and must fail with 53200 under a 32 MB per-query
+/// limit, while a 1s bucket (~3.5 MB of slots) still fits. The
+/// dense kernel serves disk tables only, hence the disk engine.
+#[test]
+fn dense_sample_by_slot_arrays_are_charged_to_query_memory_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Engine::open_with_options(
+        dir.path(),
+        EngineOptions {
+            query_memory_limit_bytes: 32 * 1024 * 1024,
+            total_memory_limit_bytes: 0,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("open disk engine");
+    engine
+        .execute("CREATE TABLE s (ts TIMESTAMP, px DOUBLE)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO s VALUES \
+             ('2024-03-01 00:00:00.001', 1.0), \
+             ('2024-03-01 00:00:00.002', 2.0), \
+             ('2024-03-01 12:34:56.789', 3.0)",
+        )
+        .expect("insert");
+
+    // Coarse buckets fit the budget and answer correctly.
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT ts, first(px), last(px), min(px), max(px), count(*) FROM s SAMPLE BY 1s"
+        ),
+        2
+    );
+
+    // Dense buckets blow the budget while being built: 53200,
+    // same shape as every other over-limit materialisation.
+    let err = engine
+        .execute(
+            "SELECT ts, first(px), last(px), min(px), max(px), count(*) \
+             FROM s SAMPLE BY 25ms",
+        )
+        .expect_err("dense SAMPLE BY slot arrays must be charged to the limit");
+    match &err {
+        Error::ResultTooLarge(msg) => {
+            assert!(msg.contains("per-query limit"), "unexpected message: {msg}");
+        }
+        other => panic!("expected ResultTooLarge, got {other:?}"),
+    }
+
+    // The engine keeps serving afterwards (charges released).
+    assert_eq!(scalar(&engine, "SELECT count(*) FROM s"), 3);
+}
