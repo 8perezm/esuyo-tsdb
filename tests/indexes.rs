@@ -2333,6 +2333,7 @@ mod server_tests {
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: None,
+                allow_insecure_loopback: false,
             },
         )
         .await
@@ -2349,6 +2350,7 @@ mod server_tests {
                 secret: Some(secret),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: Some(laddr),
+                allow_insecure_loopback: false,
             },
         )
         .await
@@ -2629,6 +2631,7 @@ mod server_tests {
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: None,
+                allow_insecure_loopback: false,
             },
         )
         .await
@@ -2642,6 +2645,7 @@ mod server_tests {
                 secret: Some(secret),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: Some(laddr),
+                allow_insecure_loopback: false,
             },
         )
         .await
