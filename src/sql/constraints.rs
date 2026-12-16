@@ -126,7 +126,7 @@ pub(crate) fn distinct_column_exprs(expr: &Expr) -> Vec<Expr> {
             | Expr::ScalarSubquery { .. }
             | Expr::Exists { .. } => {}
             Expr::Function { args, .. } => stack.extend(args.iter()),
-            Expr::InSubquery { expr, .. } => stack.push(expr),
+            Expr::InSubquery { expr, .. } | Expr::AnyAllSubquery { expr, .. } => stack.push(expr),
             Expr::Unary { expr, .. }
             | Expr::IsNull { expr, .. }
             | Expr::Cast { expr, .. }

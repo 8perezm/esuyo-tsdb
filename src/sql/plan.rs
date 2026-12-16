@@ -5343,7 +5343,10 @@ fn planned_has_volatile(expr: &Expr) -> bool {
             }
             Expr::Literal(_) | Expr::Default | Expr::Column { .. } => {}
             Expr::Aggregate { .. } | Expr::Window { .. } => {}
-            Expr::ScalarSubquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => {}
+            Expr::ScalarSubquery { .. }
+            | Expr::InSubquery { .. }
+            | Expr::AnyAllSubquery { .. }
+            | Expr::Exists { .. } => {}
             Expr::Unary { expr, .. }
             | Expr::IsNull { expr, .. }
             | Expr::Cast { expr, .. }
