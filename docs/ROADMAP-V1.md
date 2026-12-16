@@ -107,7 +107,7 @@ stated.
 | Online backup, incremental backup, point-in-time restore | `feat/online-backup`, `review/backup`, `fix/backup2` | Independent review found seven high problems (8.2); fix round 2 running. New optional runtime dependency `tokio-postgres`. |
 | Transactional `UPDATE`, `DELETE`, `TRUNCATE` | `feat/txdml` | Phase 1 done and proven by its author (section 8.2); `main` being merged in, then independent review. |
 | Rolling upgrades (cluster feature level negotiated in the log) | `feat/version-gate` | Implemented; rolling proof passed (5,278 acknowledged rows, none lost); final gate running; then independent review. |
-| Follower wedge fix | `fix/raft-wedge` | Root-cause hunt and fix running (8.1). |
+| Raft node wedge fix | `fix/raft-wedge`, `review/wedge` | Fix done (lock released across the Raft wait) plus a liveness watchdog; independent review and 2.5-hour soak running (8.1). |
 | Durability fixes | `fix/durability` | Fix running (8.1). |
 | Network security fixes | `fix/wirefuzz` | Fix running (8.1). |
 | SQL wrong-answer fixes found by differential fuzzing | `feat/fuzz-sql`, `fix/fuzz-sql` | 40,942 queries compared with PostgreSQL 18.7; fix running (8.1). |
@@ -172,7 +172,8 @@ in the named document on its branch.
 
 | Sev | Problem | Fix | Evidence |
 |---|---|---|---|
-| H | A Raft follower stops answering under sustained mixed load: alive, no log error, connections accepted but never answered, restart cures it. Reproduced on two nodes. | `fix/raft-wedge` running | `docs/soak3.md` finding 1 |
+| H | A Raft node stops answering under sustained mixed load: alive, no log error, connections accepted but never answered, restart cures it. Reproduced on two nodes. Probable cause (from code, no live thread dump): a keyed `INSERT` holds the table commit lock across the Raft wait while applying a seal needs the same lock. Fix written and tested by a fault-injection test; independent review plus a 2.5-hour soak running. | `fix/raft-wedge` | `docs/soak3.md` finding 1 |
+| M | Other paths still hold the table commit lock across a Raft proposal (`CREATE INDEX`, some `ALTER` and `DROP` paths): the same kind of lock cycle may be possible. The review audits them. | `review/wedge` | wedge fix report |
 | H | A 1,000-term `UNION ALL` overflows the stack and aborts the whole server process. | `fix/wirefuzz` running | `docs/review-wirefuzz.md` H-1 |
 | H | A replica acknowledges a write under `--wal-sync batch` before syncing it, and keeps acknowledging after a log sync error, so `--ack-mode replicas=N` rests on page-cache copies. | `fix/durability` running | `docs/review-durability.md` F1 |
 | H | Seven wrong answers found by comparing 40,942 queries with PostgreSQL 18.7: `LIKE '%_'` against `'%'`; `age()` gives `-1 day` across a month end; `stddev`/`variance` over infinite floats; window and moving aggregates return NULL after an infinite value; `ARRAY || ARRAY` returns text; binary-format `array_agg` cannot be decoded by psycopg; a computed `NaN` becomes NULL. | `fix/fuzz-sql` running | `docs/fuzz-sql.md` H1 to H7 |
