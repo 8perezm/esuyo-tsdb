@@ -4918,7 +4918,12 @@ impl<'a> Vector<'a> {
             Vector::LongSlice(v) => v.len() < n || v[..n].contains(&LONG_NULL),
             Vector::LongVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
             Vector::RealSlice(v) => v.len() < n || v[..n].iter().any(|x| x.is_nan()),
-            Vector::FloatSlice(v) => v.len() < n || v[..n].iter().any(|x| x.is_nan()),
+            Vector::FloatSlice(v) => {
+                v.len() < n
+                    || v[..n]
+                        .iter()
+                        .any(|x| x.to_bits() == crate::types::FLOAT_NULL_BITS)
+            }
             Vector::FloatVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
             Vector::TimestampSlice(v) => v.len() < n || v[..n].contains(&TIMESTAMP_NULL),
             Vector::TimestampVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
@@ -5608,7 +5613,9 @@ pub(crate) fn const_i64_of(v: &Value) -> Option<Option<i64>> {
         Value::Long(x) | Value::Timestamp(x) => Some(Some(*x)),
         Value::Float(f) => {
             if f.is_nan() {
-                Some(None)
+                // A NaN constant is a genuine value (PG ordering), not
+                // NULL: decline so the caller uses the generic path.
+                None
             } else if *f == f.trunc()
                 && *f >= -9_223_372_036_854_775_808.0
                 && *f < 9_223_372_036_854_775_808.0
@@ -5624,37 +5631,78 @@ pub(crate) fn const_i64_of(v: &Value) -> Option<Option<i64>> {
 }
 
 /// Float slice vs constant comparison kernel: the operator is matched
-/// once, outside the row loop. NaN is NULL.
+/// once, outside the row loop. Only the canonical quiet-NaN bits are
+/// NULL (storage sentinel); a genuine NaN (escaped payload in a
+/// relation chunk, or any payload in a computed slice) compares under
+/// PostgreSQL ordering via [`cmp_f64_pg`]: NaN equals NaN and is
+/// greater than every non-NaN value, including ±Inf.
 #[inline]
 fn cmp_f64_slice_const(s: &[f64], c: f64, op: BinaryOp) -> Vec<i8> {
+    let is_null = |v: f64| v.to_bits() == crate::types::FLOAT_NULL_BITS;
     match op {
         BinaryOp::Eq => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v == c) } else { -1 })
+            .map(|&v| {
+                if is_null(v) {
+                    -1
+                } else {
+                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                }
+            })
             .collect(),
         BinaryOp::NotEq => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v != c) } else { -1 })
+            .map(|&v| {
+                if is_null(v) {
+                    -1
+                } else {
+                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                }
+            })
             .collect(),
         BinaryOp::Lt => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v < c) } else { -1 })
+            .map(|&v| {
+                if is_null(v) {
+                    -1
+                } else {
+                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                }
+            })
             .collect(),
         BinaryOp::LtEq => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v <= c) } else { -1 })
+            .map(|&v| {
+                if is_null(v) {
+                    -1
+                } else {
+                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                }
+            })
             .collect(),
         BinaryOp::Gt => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v > c) } else { -1 })
+            .map(|&v| {
+                if is_null(v) {
+                    -1
+                } else {
+                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                }
+            })
             .collect(),
         BinaryOp::GtEq => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v >= c) } else { -1 })
+            .map(|&v| {
+                if is_null(v) {
+                    -1
+                } else {
+                    tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                }
+            })
             .collect(),
         _ => s
             .iter()
-            .map(|&v| if !v.is_nan() { 0 } else { -1 })
+            .map(|&v| if !is_null(v) { 0 } else { -1 })
             .collect(),
     }
 }
@@ -6097,11 +6145,16 @@ fn typed_arith(
                 let n = x.len().min(y.len()).min(len);
                 let mut out: Vec<Option<f64>> = Vec::with_capacity(len);
                 for (&p, &q) in x[..n].iter().zip(y[..n].iter()) {
-                    if p.is_nan() || q.is_nan() {
+                    // Only the canonical quiet-NaN bits are the storage
+                    // NULL sentinel; a genuine NaN (escaped payload)
+                    // propagates through the arithmetic like PG.
+                    if p.to_bits() == crate::types::FLOAT_NULL_BITS
+                        || q.to_bits() == crate::types::FLOAT_NULL_BITS
+                    {
                         out.push(None);
                         continue;
                     }
-                    if is_div_op && q == 0.0 {
+                    if is_div_op && q == 0.0 && !p.is_nan() {
                         return Err(Error::DivisionByZero);
                     }
                     let v = f(p, q);
@@ -6723,12 +6776,16 @@ fn typed_in_tri(
     if let Some(col) = f64_col(lv) {
         let mut set: Vec<f64> = Vec::with_capacity(elems.len());
         let mut saw_null_elem = false;
+        // A NaN element is a genuine value under PG ordering (NaN =
+        // NaN), never a NULL element: track it separately because
+        // `f64` equality in `set.contains` can never match it.
+        let mut saw_nan_elem = false;
         for e in elems {
             match e {
                 Vector::Const(Value::Null) => saw_null_elem = true,
                 Vector::Const(Value::Float(f)) => {
                     if f.is_nan() {
-                        saw_null_elem = true;
+                        saw_nan_elem = true;
                     } else {
                         set.push(*f);
                     }
@@ -6741,7 +6798,11 @@ fn typed_in_tri(
         for i in 0..len {
             out.push(match col.get(i) {
                 None => finish(false, saw_null_elem, true),
-                Some(x) => finish(set.contains(&x), saw_null_elem, false),
+                Some(x) => finish(
+                    set.contains(&x) || (saw_nan_elem && x.is_nan()),
+                    saw_null_elem,
+                    false,
+                ),
             });
         }
         return Some(out);

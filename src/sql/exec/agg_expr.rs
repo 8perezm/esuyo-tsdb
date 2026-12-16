@@ -16,7 +16,7 @@
 //! unchanged generic path on the same data.
 
 use super::super::compensated::CompensatedSum;
-use super::super::expr::{AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
+use super::super::expr::{cmp_f64_pg, AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
 use super::super::plan::AggregateDef;
 use super::super::value::{date_add_days, date_diff_days, SqlType, Value};
 use super::{
@@ -60,7 +60,9 @@ enum Leaf<'a> {
 fn leaf_at(leaf: Leaf<'_>, i: usize) -> Option<Val> {
     match leaf {
         Leaf::F64(s) => match s.get(i) {
-            Some(v) if !v.is_nan() => Some(Val::Float(*v)),
+            // Only the canonical quiet-NaN bits are the NULL sentinel;
+            // an escaped-payload NaN is a genuine computed value.
+            Some(v) if v.to_bits() != crate::types::FLOAT_NULL_BITS => Some(Val::Float(*v)),
             _ => None,
         },
         Leaf::Real(s) => match s.get(i) {
@@ -854,7 +856,7 @@ enum FGet<'a> {
 fn fget_at(g: FGet<'_>, i: usize) -> Option<f64> {
     match g {
         FGet::F64(s) => match s.get(i) {
-            Some(v) if !v.is_nan() => Some(*v),
+            Some(v) if v.to_bits() != crate::types::FLOAT_NULL_BITS => Some(*v),
             _ => None,
         },
         FGet::Real(s) => match s.get(i) {
@@ -1017,7 +1019,7 @@ fn sum_f64_long_mul_slice(
 ) -> Result<()> {
     #[inline(always)]
     fn prod(p: f64, q: i64) -> Result<Option<f64>> {
-        if p.is_nan() || q == LONG_NULL {
+        if p.to_bits() == crate::types::FLOAT_NULL_BITS || q == LONG_NULL {
             return Ok(None);
         }
         let v = crate::sql::expr::check_float_overflow(p * (q as f64), p, q as f64)?;
@@ -1334,13 +1336,14 @@ impl ArithPred<'_> {
         let (Ok(Some(Val::Float(f))), Some(rhs)) = (self.expr.eval(self.base + i), self.rhs) else {
             return false;
         };
+        // PostgreSQL float ordering: NaN equals NaN and is greatest.
         match self.op {
-            BinaryOp::Eq => f == rhs,
-            BinaryOp::NotEq => f != rhs,
-            BinaryOp::Lt => f < rhs,
-            BinaryOp::LtEq => f <= rhs,
-            BinaryOp::Gt => f > rhs,
-            BinaryOp::GtEq => f >= rhs,
+            BinaryOp::Eq => cmp_f64_pg(f, rhs) == std::cmp::Ordering::Equal,
+            BinaryOp::NotEq => cmp_f64_pg(f, rhs) != std::cmp::Ordering::Equal,
+            BinaryOp::Lt => cmp_f64_pg(f, rhs) == std::cmp::Ordering::Less,
+            BinaryOp::LtEq => cmp_f64_pg(f, rhs) != std::cmp::Ordering::Greater,
+            BinaryOp::Gt => cmp_f64_pg(f, rhs) == std::cmp::Ordering::Greater,
+            BinaryOp::GtEq => cmp_f64_pg(f, rhs) != std::cmp::Ordering::Less,
             _ => false,
         }
     }

@@ -1439,3 +1439,336 @@ fn f5_signed_zero_text() {
     assert_eq!(one_text(&engine, "SELECT 0.0::float8 * -1.0"), some("-0"));
     assert_eq!(one_text(&engine, "SELECT 0.0::float8"), some("0"));
 }
+
+/// Round-4 F2: PostgreSQL float ordering (NaN = NaN, NaN greatest)
+/// in the vector/relation comparison kernels — `CASE`, `WHERE`,
+/// `IN`, fused aggregate predicates, and long-vs-NaN constants.
+/// Stored NaN is still the NULL sentinel (accepted parity), so the
+/// NaN values here are *computed* (window avg of +Inf and -Inf).
+#[test]
+fn f4_pg_nan_comparisons_in_vector_paths() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE t (id INT, f DOUBLE PRECISION)");
+    ok(
+        &engine,
+        "INSERT INTO t VALUES \
+         (1, 'Infinity'::double precision), \
+         (2, '-Infinity'::double precision), \
+         (3, 1.0), (4, 2.0), (5, NULL)",
+    );
+    // Storage-slice vs NaN constant: every non-NULL float is < NaN,
+    // none is > NaN or = NaN, and the NULL row stays NULL (excluded).
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT count(*) FROM t WHERE f < 'NaN'::double precision"
+        ),
+        Value::Long(4)
+    );
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT count(*) FROM t WHERE f > 'NaN'::double precision"
+        ),
+        Value::Long(0)
+    );
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT count(*) FROM t WHERE f = 'NaN'::double precision"
+        ),
+        Value::Long(0)
+    );
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT count(*) FROM t WHERE f IN ('NaN'::double precision)"
+        ),
+        Value::Long(0)
+    );
+    // Integer column vs a NaN float constant (PG: NaN is greatest).
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT count(*) FROM t WHERE id < 'NaN'::double precision"
+        ),
+        Value::Long(5)
+    );
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT count(*) FROM t WHERE id >= 'NaN'::double precision"
+        ),
+        Value::Long(0)
+    );
+
+    // Computed NaN column from a window aggregate over (+Inf, -Inf).
+    ok(
+        &engine,
+        "CREATE TABLE w (id INT, ts TIMESTAMP, f8 DOUBLE PRECISION)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO w VALUES \
+         (1, '2024-01-01 00:00:00', 'Infinity'::double precision), \
+         (2, '2024-01-02 00:00:00', '-Infinity'::double precision), \
+         (3, '2024-01-03 00:00:00', 1.0), \
+         (4, '2024-01-04 00:00:00', 2.0)",
+    );
+    let subq = "SELECT id, avg(f8) OVER (ORDER BY ts, id ROWS BETWEEN CURRENT ROW \
+                AND UNBOUNDED FOLLOWING) AS a FROM w";
+    // CASE over the relation chunk (cmp_f64_slice_const path).
+    let rows = text_rows(
+        &engine,
+        &format!(
+            "SELECT id, CASE WHEN a IS NULL THEN 'null' WHEN a > 0 THEN 'pos' \
+             WHEN a = 0 THEN 'zero' ELSE 'other' END FROM ({subq}) q ORDER BY id"
+        ),
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![some("1"), some("pos")],
+            vec![some("2"), some("other")],
+            vec![some("3"), some("pos")],
+            vec![some("4"), some("pos")],
+        ],
+        "{rows:?}"
+    );
+    // WHERE over the subquery: NaN > 0 and NaN = NaN keep row 1;
+    // NaN >= +Inf keeps it too (NaN is greatest), NaN < +Inf drops it.
+    let keep = |cond: &str| -> Vec<Option<String>> {
+        text_rows(
+            &engine,
+            &format!("SELECT id::text FROM ({subq}) q WHERE {cond} ORDER BY id"),
+        )
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect()
+    };
+    assert_eq!(keep("a > 0"), vec![some("1"), some("3"), some("4")]);
+    assert_eq!(keep("a = 'NaN'::double precision"), vec![some("1")]);
+    assert_eq!(
+        keep("a <> 'NaN'::double precision"),
+        vec![some("2"), some("3"), some("4")]
+    );
+    assert_eq!(keep("a >= 'Infinity'::double precision"), vec![some("1")]);
+    assert!(keep("a < 'Infinity'::double precision").contains(&some("2")));
+    assert!(!keep("a < 'Infinity'::double precision").contains(&some("1")));
+    // IN with a NaN element matches the NaN row; IN without it does
+    // not produce NULL for that row (CASE IS NULL stays false).
+    assert_eq!(keep("a IN ('NaN'::double precision)"), vec![some("1")]);
+    let rows = text_rows(
+        &engine,
+        &format!(
+            "SELECT id, CASE WHEN a IN (1.5, 2.0) IS NULL THEN 'null' ELSE 'notnull' END \
+             FROM ({subq}) q ORDER BY id"
+        ),
+    );
+    assert_eq!(rows[0], vec![some("1"), some("notnull")], "{rows:?}");
+    // Fused aggregate predicates (FusedPred + compiled ArithPred).
+    assert_eq!(
+        one_value(
+            &engine,
+            &format!("SELECT count(*) FROM ({subq}) q WHERE a > 0")
+        ),
+        Value::Long(3)
+    );
+    assert_eq!(
+        one_value(
+            &engine,
+            &format!("SELECT count(*) FROM ({subq}) q WHERE a + 0.0 > 0")
+        ),
+        Value::Long(3)
+    );
+    assert_eq!(
+        one_value(
+            &engine,
+            &format!("SELECT count(*) FROM ({subq}) q WHERE a * 1.0 = 'NaN'::double precision")
+        ),
+        Value::Long(1)
+    );
+}
+
+/// Round-4 F1: a computed NaN window result stays NaN (never NULL)
+/// on the direct chunk path — any outer sort, frame mode, EXCLUDE,
+/// or PARTITION BY. NULL frame results stay NULL.
+#[test]
+fn f4_window_computed_nan_survives_sorts_frames_partition() {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE w (id INT, b INT, ts TIMESTAMP, f8 DOUBLE PRECISION)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO w VALUES \
+         (4, 1, '2024-01-04 00:00:00', 2.0), \
+         (3, 1, '2024-01-03 00:00:00', 1.0), \
+         (2, 1, '2024-01-02 00:00:00', '-Infinity'::double precision), \
+         (1, 1, '2024-01-01 00:00:00', 'Infinity'::double precision)",
+    );
+    enum Cell {
+        Nan,
+        Null,
+        Num(f64),
+    }
+    let check = |sql: &str, want: &[(i64, Cell)], label: &str| {
+        let rows = value_rows(&engine, sql);
+        assert_eq!(rows.len(), want.len(), "{label}: {rows:?}");
+        for (row, (wid, wcell)) in rows.iter().zip(want.iter()) {
+            assert_eq!(row[0], Value::Long(*wid), "{label}: {rows:?}");
+            match wcell {
+                Cell::Nan => assert!(
+                    matches!(row[1], Value::Float(x) if x.is_nan()),
+                    "{label} id={wid}: want NaN, got {:?}",
+                    row[1]
+                ),
+                Cell::Null => assert_eq!(
+                    row[1],
+                    Value::Null,
+                    "{label} id={wid}: want NULL, got {:?}",
+                    row[1]
+                ),
+                Cell::Num(v) => assert_eq!(
+                    row[1],
+                    Value::Float(*v),
+                    "{label} id={wid}: want {v}, got {:?}",
+                    row[1]
+                ),
+            }
+        }
+    };
+    let part = "PARTITION BY b";
+    // CURRENT ROW .. UNBOUNDED FOLLOWING, DESC outer (direct path).
+    check(
+        &format!(
+            "SELECT id, avg(f8) OVER ({part} ORDER BY ts, id ROWS BETWEEN CURRENT ROW \
+             AND UNBOUNDED FOLLOWING) FROM w ORDER BY id DESC"
+        ),
+        &[
+            (4, Cell::Num(2.0)),
+            (3, Cell::Num(1.5)),
+            (2, Cell::Num(f64::NEG_INFINITY)),
+            (1, Cell::Nan),
+        ],
+        "current..unbounded-following desc",
+    );
+    // UNBOUNDED PRECEDING .. CURRENT ROW: NaN from row 2 on.
+    check(
+        "SELECT id, avg(f8) OVER (ORDER BY ts, id ROWS BETWEEN UNBOUNDED PRECEDING \
+         AND CURRENT ROW) FROM w ORDER BY id DESC",
+        &[
+            (4, Cell::Nan),
+            (3, Cell::Nan),
+            (2, Cell::Nan),
+            (1, Cell::Num(f64::INFINITY)),
+        ],
+        "unbounded-preceding..current desc",
+    );
+    // ORDER BY the computed NaN column itself: NaN sorts last ASC.
+    let rows = value_rows(
+        &engine,
+        "SELECT id, avg(f8) OVER (ORDER BY ts, id ROWS BETWEEN CURRENT ROW \
+         AND UNBOUNDED FOLLOWING) AS a FROM w ORDER BY a, id",
+    );
+    assert_eq!(rows[0][0], Value::Long(2), "{rows:?}");
+    assert_eq!(rows[3][0], Value::Long(1), "{rows:?}");
+    assert!(
+        matches!(rows[3][1], Value::Float(x) if x.is_nan()),
+        "ORDER BY a NaN row must be NaN not NULL: {:?}",
+        rows[3]
+    );
+    // Moving frame 1 PRECEDING .. 1 FOLLOWING.
+    check(
+        "SELECT id, avg(f8) OVER (ORDER BY ts, id ROWS BETWEEN 1 PRECEDING \
+         AND 1 FOLLOWING) FROM w ORDER BY id DESC",
+        &[
+            (4, Cell::Num(1.5)),
+            (3, Cell::Num(f64::NEG_INFINITY)),
+            (2, Cell::Nan),
+            (1, Cell::Nan),
+        ],
+        "1 preceding..1 following desc",
+    );
+    // EXCLUDE CURRENT ROW: row 4's frame is empty (NULL, not NaN);
+    // row 3 frame becomes just row 4 (2.0).
+    check(
+        "SELECT id, avg(f8) OVER (ORDER BY ts, id ROWS BETWEEN CURRENT ROW \
+         AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM w ORDER BY id DESC",
+        &[
+            (4, Cell::Null),
+            (3, Cell::Num(2.0)),
+            (2, Cell::Num(1.5)),
+            (1, Cell::Num(f64::NEG_INFINITY)),
+        ],
+        "exclude current row desc",
+    );
+    // Multi-key ORDER BY inside the window still yields NaN.
+    check(
+        "SELECT id, sum(f8) OVER (ORDER BY b, ts, id ROWS BETWEEN CURRENT ROW \
+         AND UNBOUNDED FOLLOWING) FROM w ORDER BY id",
+        &[
+            (1, Cell::Nan),
+            (2, Cell::Num(f64::NEG_INFINITY)),
+            (3, Cell::Num(3.0)),
+            (4, Cell::Num(2.0)),
+        ],
+        "multi-key order by",
+    );
+}
+
+/// Round-4 SPEED lane: large sliding-window segments run the
+/// plain-f64 lane, but a cancellation-risk row (1, 1e300, -1e300, 3)
+/// must still produce the exact compensated total (4.0), and benign
+/// large trailing frames stay exact.
+#[test]
+fn f4_window_plain_lane_large_segment_exactness() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE big (id INT, v DOUBLE PRECISION)");
+    ok(
+        &engine,
+        "INSERT INTO big VALUES (1, 1.0), (2, 1e300), (3, -1e300), (4, 3.0)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO big SELECT g, g::double precision * 1.5 \
+         FROM generate_series(5, 10000) g",
+    );
+    let rows = value_rows(
+        &engine,
+        "SELECT id, sum(v) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM big ORDER BY id",
+    );
+    assert_eq!(
+        rows[3],
+        vec![Value::Long(4), Value::Float(4.0)],
+        "{:?}",
+        rows[3]
+    );
+    let mut tail = 4.0f64;
+    for g in 5..=10000i64 {
+        tail += g as f64 * 1.5;
+    }
+    assert_eq!(
+        rows[9999],
+        vec![Value::Long(10000), Value::Float(tail)],
+        "{:?}",
+        rows[9999]
+    );
+    // Benign trailing frame on the plain lane (no risk fallback):
+    // last 11 values are (9990..=10000)*1.5, all exactly representable.
+    let mut frame = 0.0f64;
+    for g in 9990..=10000i64 {
+        frame += g as f64 * 1.5;
+    }
+    let rows = value_rows(
+        &engine,
+        "SELECT id, avg(v) OVER (ORDER BY id ROWS BETWEEN 10 PRECEDING AND CURRENT ROW) \
+         FROM big ORDER BY id DESC LIMIT 1",
+    );
+    assert_eq!(
+        rows[0],
+        vec![Value::Long(10000), Value::Float(frame / 11.0)],
+        "{rows:?}"
+    );
+}

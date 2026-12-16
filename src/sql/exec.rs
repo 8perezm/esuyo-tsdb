@@ -267,15 +267,20 @@ impl FusedPred<'_> {
     fn test(&self, i: usize) -> bool {
         match self {
             FusedPred::CmpF64(s, c, op) => match (s.get(i), c) {
-                (Some(&v), Some(c)) if !rel_float_is_null(v) => match op {
-                    BinaryOp::Eq => v == *c,
-                    BinaryOp::NotEq => v != *c,
-                    BinaryOp::Lt => v < *c,
-                    BinaryOp::LtEq => v <= *c,
-                    BinaryOp::Gt => v > *c,
-                    BinaryOp::GtEq => v >= *c,
-                    _ => false,
-                },
+                (Some(&v), Some(c)) if !rel_float_is_null(v) => {
+                    // PostgreSQL float ordering: NaN equals NaN and
+                    // is greater than every non-NaN value (±Inf too).
+                    let ord = super::expr::cmp_f64_pg(v, *c);
+                    match op {
+                        BinaryOp::Eq => ord == std::cmp::Ordering::Equal,
+                        BinaryOp::NotEq => ord != std::cmp::Ordering::Equal,
+                        BinaryOp::Lt => ord == std::cmp::Ordering::Less,
+                        BinaryOp::LtEq => ord != std::cmp::Ordering::Greater,
+                        BinaryOp::Gt => ord == std::cmp::Ordering::Greater,
+                        BinaryOp::GtEq => ord != std::cmp::Ordering::Less,
+                        _ => false,
+                    }
+                }
                 _ => false,
             },
             FusedPred::CmpI64(s, c, op) => match (s.get(i), c) {
@@ -676,15 +681,20 @@ fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
                     pack(
                         &mut bytes,
                         s.iter().take(len).map(move |&v| {
+                            // PostgreSQL float ordering (NaN = NaN,
+                            // NaN greatest), mirroring `FusedPred::test`.
                             !rel_float_is_null(v)
-                                && c.is_some_and(|c| match op {
-                                    BinaryOp::Eq => v == c,
-                                    BinaryOp::NotEq => v != c,
-                                    BinaryOp::Lt => v < c,
-                                    BinaryOp::LtEq => v <= c,
-                                    BinaryOp::Gt => v > c,
-                                    BinaryOp::GtEq => v >= c,
-                                    _ => false,
+                                && c.is_some_and(|c| {
+                                    let ord = super::expr::cmp_f64_pg(v, c);
+                                    match op {
+                                        BinaryOp::Eq => ord == std::cmp::Ordering::Equal,
+                                        BinaryOp::NotEq => ord != std::cmp::Ordering::Equal,
+                                        BinaryOp::Lt => ord == std::cmp::Ordering::Less,
+                                        BinaryOp::LtEq => ord != std::cmp::Ordering::Greater,
+                                        BinaryOp::Gt => ord == std::cmp::Ordering::Greater,
+                                        BinaryOp::GtEq => ord != std::cmp::Ordering::Less,
+                                        _ => false,
+                                    }
                                 })
                         }),
                     );
@@ -18675,23 +18685,27 @@ fn fused_pred_subslice<'a>(pred: &FusedPred<'a>, start: usize, len: usize) -> Fu
 fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
     match mask {
         MaskPred::Pred(FusedPred::CmpF64(keys, Some(c), op)) => match op {
+            // PostgreSQL float ordering (NaN = NaN, NaN greatest),
+            // mirroring `FusedPred::test`.
             BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && v == *c
+                !rel_float_is_null(v) && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Equal
             }),
             BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && v != *c
+                !rel_float_is_null(v) && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Equal
             }),
             BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && v < *c
+                !rel_float_is_null(v) && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Less
             }),
             BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && v <= *c
+                !rel_float_is_null(v)
+                    && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Greater
             }),
             BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && v > *c
+                !rel_float_is_null(v)
+                    && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Greater
             }),
             BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
-                !rel_float_is_null(v) && v >= *c
+                !rel_float_is_null(v) && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Less
             }),
             _ => 0,
         },
@@ -19314,10 +19328,10 @@ fn kern_sum_float_slice(
                     let mut j = i;
                     let end = i + blen;
                     while j + 4 <= end {
-                        let va = (w & 1) == 0 && !s[j].is_nan();
-                        let vb = ((w >> 1) & 1) == 0 && !s[j + 1].is_nan();
-                        let vc = ((w >> 2) & 1) == 0 && !s[j + 2].is_nan();
-                        let vd = ((w >> 3) & 1) == 0 && !s[j + 3].is_nan();
+                        let va = (w & 1) == 0 && !rel_float_is_null(s[j]);
+                        let vb = ((w >> 1) & 1) == 0 && !rel_float_is_null(s[j + 1]);
+                        let vc = ((w >> 2) & 1) == 0 && !rel_float_is_null(s[j + 2]);
+                        let vd = ((w >> 3) & 1) == 0 && !rel_float_is_null(s[j + 3]);
                         s0.push(if va { s[j] } else { 0.0 });
                         s1.push(if vb { s[j + 1] } else { 0.0 });
                         s2.push(if vc { s[j + 2] } else { 0.0 });
@@ -19330,7 +19344,7 @@ fn kern_sum_float_slice(
                         j += 4;
                     }
                     while j < end {
-                        let ok = (w & 1) == 0 && !s[j].is_nan();
+                        let ok = (w & 1) == 0 && !rel_float_is_null(s[j]);
                         s0.push(if ok { s[j] } else { 0.0 });
                         n0 += u64::from(ok);
                         w >>= 1;
@@ -19668,24 +19682,31 @@ fn sum_long_fused_window(pred: &FusedPred<'_>, vals: &[i64], start: usize) -> Op
         FusedPred::CmpF64(px, Some(c), op) => {
             let keys = &px[start.min(px.len())..];
             Some(match op {
-                BinaryOp::Eq => {
-                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v == *c)
-                }
-                BinaryOp::NotEq => {
-                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v != *c)
-                }
-                BinaryOp::Lt => {
-                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v < *c)
-                }
-                BinaryOp::LtEq => {
-                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v <= *c)
-                }
-                BinaryOp::Gt => {
-                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v > *c)
-                }
-                BinaryOp::GtEq => {
-                    sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v >= *c)
-                }
+                // PostgreSQL float ordering (NaN = NaN, NaN greatest).
+                BinaryOp::Eq => sum_long_f64_filtered(vals, keys, |v| {
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Equal
+                }),
+                BinaryOp::NotEq => sum_long_f64_filtered(vals, keys, |v| {
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Equal
+                }),
+                BinaryOp::Lt => sum_long_f64_filtered(vals, keys, |v| {
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Less
+                }),
+                BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| {
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Greater
+                }),
+                BinaryOp::Gt => sum_long_f64_filtered(vals, keys, |v| {
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Greater
+                }),
+                BinaryOp::GtEq => sum_long_f64_filtered(vals, keys, |v| {
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Less
+                }),
                 _ => return None,
             })
         }
@@ -19905,23 +19926,30 @@ fn kern_sum_long_slice(
         // (len is a chunk length).
         let specialised: Option<(i128, u64)> = match mask {
             MaskPred::Pred(FusedPred::CmpF64(px, Some(c), op)) => match op {
+                // PostgreSQL float ordering (NaN = NaN, NaN greatest).
                 BinaryOp::Eq => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v) && v == *c
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Equal
                 })),
                 BinaryOp::NotEq => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v) && v != *c
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Equal
                 })),
                 BinaryOp::Lt => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v) && v < *c
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Less
                 })),
                 BinaryOp::LtEq => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v) && v <= *c
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Greater
                 })),
                 BinaryOp::Gt => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v) && v > *c
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) == std::cmp::Ordering::Greater
                 })),
                 BinaryOp::GtEq => Some(sum_long_f64_filtered(slice, px, |v| {
-                    !rel_float_is_null(v) && v >= *c
+                    !rel_float_is_null(v)
+                        && super::expr::cmp_f64_pg(v, *c) != std::cmp::Ordering::Less
                 })),
                 _ => None,
             },
@@ -23591,7 +23619,13 @@ fn vector_to_result_column(
         ),
         Vector::FloatSlice(s) => ResultColumn::Float(
             s.iter()
-                .map(|&x| if x.is_nan() { None } else { Some(x) })
+                .map(|&x| {
+                    if rel_float_is_null(x) {
+                        None
+                    } else {
+                        Some(rel_float_read(x))
+                    }
+                })
                 .collect(),
         ),
         Vector::FloatVec(s) => ResultColumn::Float(s.clone()),
@@ -28350,6 +28384,14 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                         }
                     }
                     if let Some(s) = fast_slice {
+                        // Large segments take the plain-f64 lane (see
+                        // `WINDOW_PLAIN_MIN_SEGMENT`): `corr`/`corr2`
+                        // stay zero and `sum` is the plain running
+                        // total; non-finite input, overflow, or
+                        // cancellation risk falls back to the
+                        // compensated replay below.
+                        let plain = m >= WINDOW_PLAIN_MIN_SEGMENT;
+                        let mut peak = 0.0f64;
                         let ring_len = win + 1;
                         let mut ring = vec![(0.0f64, 0u64); ring_len];
                         let mut enter_slot = 0usize;
@@ -28385,7 +28427,30 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                             // Stage both updates; discard on fallback.
                             let (mut s1, mut c1, mut c2) = (sum, corr, corr2);
                             let mut fallback = false;
-                            if vc > 0 {
+                            if plain {
+                                if vc > 0 {
+                                    if window_plain_nonfinite(v) {
+                                        fallback = true;
+                                    } else {
+                                        s1 += v;
+                                        let a = v.abs();
+                                        if a > peak {
+                                            peak = a;
+                                        }
+                                    }
+                                }
+                                if !fallback && oc > 0 {
+                                    s1 -= ov;
+                                }
+                                if !fallback {
+                                    let new_c = c + vc - oc;
+                                    if !s1.is_finite()
+                                        || (new_c > 0 && window_plain_risky(s1, peak))
+                                    {
+                                        fallback = true;
+                                    }
+                                }
+                            } else if vc > 0 {
                                 if v.to_bits() & 0x7ff0_0000_0000_0000 != 0x7ff0_0000_0000_0000 {
                                     let (t, e) = CompensatedSum::two_sum(s1, v);
                                     if t.is_finite() {
@@ -28400,7 +28465,7 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                                     fallback = true;
                                 }
                             }
-                            if !fallback && oc > 0 {
+                            if !plain && !fallback && oc > 0 {
                                 if ov.to_bits() & 0x7ff0_0000_0000_0000 != 0x7ff0_0000_0000_0000 {
                                     let (t, e) = CompensatedSum::two_sum(s1, -ov);
                                     if t.is_finite() {
@@ -28693,6 +28758,28 @@ fn as_f64_wval(v: WVal) -> f64 {
     }
 }
 
+/// Minimum segment length for the plain-f64 sliding-window lane
+/// (round-4 SPEED): below this the compensated accumulator is kept
+/// bit-for-bit (the small-segment exactness tests pin it); at or
+/// above it the sliding kernels run a plain running sum — the same
+/// accumulate/inverse-transition arithmetic PostgreSQL's float8
+/// window aggregates use — and decline to the compensated replay on
+/// any non-finite input, overflow, or cancellation risk (running
+/// total at most 1e-9 of the largest magnitude seen, where plain
+/// subtraction may have discarded the small part).
+const WINDOW_PLAIN_MIN_SEGMENT: usize = 8192;
+const WINDOW_RISK_RATIO: f64 = 1e-9;
+
+#[inline(always)]
+fn window_plain_nonfinite(x: f64) -> bool {
+    x.to_bits() & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
+}
+
+#[inline(always)]
+fn window_plain_risky(s: f64, peak: f64) -> bool {
+    peak > 0.0 && s.abs() <= peak * WINDOW_RISK_RATIO
+}
+
 /// Sliding compensated sum/avg over a ROWS frame (round-3 SPEED):
 /// frame bounds from `frame_range` are monotone in the row
 /// position, so each row is pushed once (entering at the right
@@ -28711,6 +28798,76 @@ fn window_sliding_rows_sum<F: FnMut(usize, WVal)>(
     emit: &mut F,
 ) -> Option<()> {
     let m = sorted.len();
+    if m >= WINDOW_PLAIN_MIN_SEGMENT {
+        // Plain-f64 lane (see `WINDOW_PLAIN_MIN_SEGMENT`): any
+        // non-finite input, overflow, or cancellation risk declines
+        // with `None` and the caller recomputes compensated.
+        let mut s = 0.0f64;
+        let mut peak = 0.0f64;
+        let mut c: u64 = 0;
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for pos in 0..m {
+            // Cancellation is batched in the plain lanes (the
+            // `dyn Fn` check per row cost more than the arithmetic
+            // it guards); detection latency is bounded and a hit
+            // still declines to the compensated recompute.
+            if pos & 1023 == 0 && cancelled_at(pos) {
+                return None;
+            }
+            match frame_range(pos) {
+                Some((l, r)) => {
+                    if l < removed {
+                        return None;
+                    }
+                    while added <= r {
+                        let (v, vc) = arg.num_f64(sorted[added] as usize);
+                        if vc > 0 {
+                            if window_plain_nonfinite(v) {
+                                return None;
+                            }
+                            s += v;
+                            c += vc;
+                            let a = v.abs();
+                            if a > peak {
+                                peak = a;
+                            }
+                        }
+                        added += 1;
+                    }
+                    while removed < l {
+                        let (v, vc) = arg.num_f64(sorted[removed] as usize);
+                        if vc > 0 {
+                            s -= v;
+                            c -= vc;
+                        }
+                        removed += 1;
+                    }
+                    let v = if c == 0 {
+                        WVal::Null
+                    } else {
+                        if !s.is_finite() || window_plain_risky(s, peak) {
+                            return None;
+                        }
+                        WVal::F(if is_avg { s / c as f64 } else { s })
+                    };
+                    emit(pos, v);
+                }
+                None => {
+                    while removed < added {
+                        let (v, vc) = arg.num_f64(sorted[removed] as usize);
+                        if vc > 0 {
+                            s -= v;
+                            c -= vc;
+                        }
+                        removed += 1;
+                    }
+                    emit(pos, WVal::Null);
+                }
+            }
+        }
+        return Some(());
+    }
     let mut acc = CompensatedSum::default();
     let mut c: u64 = 0;
     let mut added = 0usize;
@@ -29084,23 +29241,67 @@ fn compute_window_column_fast(
                         };
                         match mode {
                             Trail::Unbounded => {
-                                let mut acc = CompensatedSum::default();
-                                let mut cnt = 0u64;
-                                for (i, &x) in vals[gs..ge].iter().enumerate() {
-                                    if cancelled_at(gs + i) {
-                                        return None;
+                                // Plain-f64 lane for large segments
+                                // (see `WINDOW_PLAIN_MIN_SEGMENT`);
+                                // any risk declines to the compensated
+                                // loop below over the whole segment.
+                                let mut plain_ok = m >= WINDOW_PLAIN_MIN_SEGMENT;
+                                if plain_ok {
+                                    let mut s = 0.0f64;
+                                    let mut peak = 0.0f64;
+                                    let mut cnt = 0u64;
+                                    for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                        if i & 1023 == 0 && cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        if !rel_float_is_null(x) {
+                                            if window_plain_nonfinite(x) {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            s += x;
+                                            cnt += 1;
+                                            let a = x.abs();
+                                            if a > peak {
+                                                peak = a;
+                                            }
+                                            if !s.is_finite() {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if cnt > 0 {
+                                            if window_plain_risky(s, peak) {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            outv[gs + i] = rel_float_store(if is_avg {
+                                                s / cnt as f64
+                                            } else {
+                                                s
+                                            });
+                                        }
                                     }
-                                    if !rel_float_is_null(x) {
-                                        acc.push(x);
-                                        cnt += 1;
-                                    }
-                                    if cnt > 0 {
-                                        let s = acc.total();
-                                        outv[gs + i] = rel_float_store(if is_avg {
-                                            s / cnt as f64
-                                        } else {
-                                            s
-                                        });
+                                }
+                                if !plain_ok {
+                                    let mut acc = CompensatedSum::default();
+                                    let mut cnt = 0u64;
+                                    for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                        if cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        if !rel_float_is_null(x) {
+                                            acc.push(x);
+                                            cnt += 1;
+                                        }
+                                        if cnt > 0 {
+                                            let s = acc.total();
+                                            outv[gs + i] = rel_float_store(if is_avg {
+                                                s / cnt as f64
+                                            } else {
+                                                s
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -29108,87 +29309,212 @@ fn compute_window_column_fast(
                                 // `ROWS BETWEEN k PRECEDING AND CURRENT ROW`:
                                 // a compensated sliding sum of the frame.
                                 // Adding/removing avoids the lossy difference
-                                // of two corrupted f64 prefixes.
-                                let mut acc = CompensatedSum::default();
-                                let mut cnt = 0u64;
-                                for (i, &x) in vals[gs..ge].iter().enumerate() {
-                                    if cancelled_at(gs + i) {
-                                        return None;
-                                    }
-                                    if !rel_float_is_null(x) {
-                                        acc.push(x);
-                                        cnt += 1;
-                                    }
-                                    if i > k {
-                                        let old = vals[gs + i - k - 1];
-                                        if !rel_float_is_null(old) {
-                                            acc.remove(old);
-                                            cnt -= 1;
+                                // of two corrupted f64 prefixes. Large
+                                // segments run the plain-f64 lane first
+                                // (see `WINDOW_PLAIN_MIN_SEGMENT`) and
+                                // decline to this compensated loop.
+                                let mut plain_ok = m >= WINDOW_PLAIN_MIN_SEGMENT;
+                                if plain_ok {
+                                    let mut s = 0.0f64;
+                                    let mut peak = 0.0f64;
+                                    let mut cnt = 0u64;
+                                    for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                        if i & 1023 == 0 && cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        if !rel_float_is_null(x) {
+                                            if window_plain_nonfinite(x) {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            s += x;
+                                            cnt += 1;
+                                            let a = x.abs();
+                                            if a > peak {
+                                                peak = a;
+                                            }
+                                        }
+                                        if i > k {
+                                            let old = vals[gs + i - k - 1];
+                                            if !rel_float_is_null(old) {
+                                                s -= old;
+                                                cnt -= 1;
+                                            }
+                                        }
+                                        if cnt > 0 {
+                                            if !s.is_finite() || window_plain_risky(s, peak) {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            outv[gs + i] = rel_float_store(if is_avg {
+                                                s / cnt as f64
+                                            } else {
+                                                s
+                                            });
                                         }
                                     }
-                                    if cnt > 0 {
-                                        let s = acc.total();
-                                        outv[gs + i] = rel_float_store(if is_avg {
-                                            s / cnt as f64
-                                        } else {
-                                            s
-                                        });
+                                }
+                                if !plain_ok {
+                                    let mut acc = CompensatedSum::default();
+                                    let mut cnt = 0u64;
+                                    for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                        if cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        if !rel_float_is_null(x) {
+                                            acc.push(x);
+                                            cnt += 1;
+                                        }
+                                        if i > k {
+                                            let old = vals[gs + i - k - 1];
+                                            if !rel_float_is_null(old) {
+                                                acc.remove(old);
+                                                cnt -= 1;
+                                            }
+                                        }
+                                        if cnt > 0 {
+                                            let s = acc.total();
+                                            outv[gs + i] = rel_float_store(if is_avg {
+                                                s / cnt as f64
+                                            } else {
+                                                s
+                                            });
+                                        }
                                     }
                                 }
                             }
                             Trail::Prefix => {
-                                // Compensated prefix accumulators; the frame
-                                // is subtracted with a compensated diff.
-                                let mut pref = vec![CompensatedSum::default(); m + 1];
-                                let mut cnt = vec![0u64; m + 1];
-                                for i in 0..m {
-                                    if cancelled_at(gs + i) {
-                                        return None;
+                                // Large segments run a plain-f64 prefix
+                                // lane first (see
+                                // `WINDOW_PLAIN_MIN_SEGMENT`): a frame sum
+                                // at most 1e-9 of the larger prefix it was
+                                // differenced from is a cancellation risk
+                                // and declines to the compensated prefix
+                                // loop below over the whole segment.
+                                let mut plain_ok = m >= WINDOW_PLAIN_MIN_SEGMENT;
+                                let mi = m as i64;
+                                if plain_ok {
+                                    let mut pref = vec![0.0f64; m + 1];
+                                    let mut cnt = vec![0u64; m + 1];
+                                    for i in 0..m {
+                                        if i & 1023 == 0 && cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        let x = vals[gs + i];
+                                        pref[i + 1] = pref[i];
+                                        cnt[i + 1] = cnt[i];
+                                        if !rel_float_is_null(x) {
+                                            if window_plain_nonfinite(x) {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            pref[i + 1] += x;
+                                            cnt[i + 1] += 1;
+                                            if !pref[i + 1].is_finite() {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                        }
                                     }
-                                    let x = vals[gs + i];
-                                    pref[i + 1] = pref[i];
-                                    cnt[i + 1] = cnt[i];
-                                    if !rel_float_is_null(x) {
-                                        pref[i + 1].push(x);
-                                        cnt[i + 1] += 1;
+                                    if plain_ok {
+                                        for i in 0..m {
+                                            if i & 1023 == 0 && cancelled_at(gs + i) {
+                                                return None;
+                                            }
+                                            let ii = i as i64;
+                                            let l_raw = match &fr.start {
+                                                FrameBound::UnboundedPreceding => 0,
+                                                FrameBound::Preceding(k) => ii - *k as i64,
+                                                FrameBound::CurrentRow => ii,
+                                                FrameBound::Following(k) => ii + *k as i64,
+                                                FrameBound::UnboundedFollowing => mi,
+                                                // RANGE-offset frames decline above.
+                                                FrameBound::RangePreceding(_)
+                                                | FrameBound::RangeFollowing(_) => 0,
+                                            };
+                                            let r_raw = match &fr.end {
+                                                FrameBound::UnboundedPreceding => -1,
+                                                FrameBound::Preceding(k) => ii - *k as i64,
+                                                FrameBound::CurrentRow => ii,
+                                                FrameBound::Following(k) => ii + *k as i64,
+                                                FrameBound::UnboundedFollowing => mi - 1,
+                                                FrameBound::RangePreceding(_)
+                                                | FrameBound::RangeFollowing(_) => -1,
+                                            };
+                                            if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
+                                                let l = l_raw.max(0) as usize;
+                                                let r = r_raw.min(mi - 1) as usize;
+                                                let c = cnt[r + 1] - cnt[l];
+                                                if c > 0 {
+                                                    let s = pref[r + 1] - pref[l];
+                                                    let peak = pref[r + 1].abs().max(pref[l].abs());
+                                                    if window_plain_risky(s, peak) {
+                                                        plain_ok = false;
+                                                        break;
+                                                    }
+                                                    outv[gs + i] = rel_float_store(if is_avg {
+                                                        s / c as f64
+                                                    } else {
+                                                        s
+                                                    });
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                                let mi = m as i64;
-                                for i in 0..m {
-                                    if cancelled_at(gs + i) {
-                                        return None;
+                                if !plain_ok {
+                                    // Compensated prefix accumulators; the frame
+                                    // is subtracted with a compensated diff.
+                                    let mut pref = vec![CompensatedSum::default(); m + 1];
+                                    let mut cnt = vec![0u64; m + 1];
+                                    for i in 0..m {
+                                        if cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        let x = vals[gs + i];
+                                        pref[i + 1] = pref[i];
+                                        cnt[i + 1] = cnt[i];
+                                        if !rel_float_is_null(x) {
+                                            pref[i + 1].push(x);
+                                            cnt[i + 1] += 1;
+                                        }
                                     }
-                                    let ii = i as i64;
-                                    let l_raw = match &fr.start {
-                                        FrameBound::UnboundedPreceding => 0,
-                                        FrameBound::Preceding(k) => ii - *k as i64,
-                                        FrameBound::CurrentRow => ii,
-                                        FrameBound::Following(k) => ii + *k as i64,
-                                        FrameBound::UnboundedFollowing => mi,
-                                        // RANGE-offset frames decline above.
-                                        FrameBound::RangePreceding(_)
-                                        | FrameBound::RangeFollowing(_) => 0,
-                                    };
-                                    let r_raw = match &fr.end {
-                                        FrameBound::UnboundedPreceding => -1,
-                                        FrameBound::Preceding(k) => ii - *k as i64,
-                                        FrameBound::CurrentRow => ii,
-                                        FrameBound::Following(k) => ii + *k as i64,
-                                        FrameBound::UnboundedFollowing => mi - 1,
-                                        FrameBound::RangePreceding(_)
-                                        | FrameBound::RangeFollowing(_) => -1,
-                                    };
-                                    if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
-                                        let l = l_raw.max(0) as usize;
-                                        let r = r_raw.min(mi - 1) as usize;
-                                        let c = cnt[r + 1] - cnt[l];
-                                        if c > 0 {
-                                            let s = CompensatedSum::diff(pref[r + 1], pref[l]);
-                                            outv[gs + i] = rel_float_store(if is_avg {
-                                                s / c as f64
-                                            } else {
-                                                s
-                                            });
+                                    for i in 0..m {
+                                        if cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        let ii = i as i64;
+                                        let l_raw = match &fr.start {
+                                            FrameBound::UnboundedPreceding => 0,
+                                            FrameBound::Preceding(k) => ii - *k as i64,
+                                            FrameBound::CurrentRow => ii,
+                                            FrameBound::Following(k) => ii + *k as i64,
+                                            FrameBound::UnboundedFollowing => mi,
+                                            // RANGE-offset frames decline above.
+                                            FrameBound::RangePreceding(_)
+                                            | FrameBound::RangeFollowing(_) => 0,
+                                        };
+                                        let r_raw = match &fr.end {
+                                            FrameBound::UnboundedPreceding => -1,
+                                            FrameBound::Preceding(k) => ii - *k as i64,
+                                            FrameBound::CurrentRow => ii,
+                                            FrameBound::Following(k) => ii + *k as i64,
+                                            FrameBound::UnboundedFollowing => mi - 1,
+                                            FrameBound::RangePreceding(_)
+                                            | FrameBound::RangeFollowing(_) => -1,
+                                        };
+                                        if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
+                                            let l = l_raw.max(0) as usize;
+                                            let r = r_raw.min(mi - 1) as usize;
+                                            let c = cnt[r + 1] - cnt[l];
+                                            if c > 0 {
+                                                let s = CompensatedSum::diff(pref[r + 1], pref[l]);
+                                                outv[gs + i] = rel_float_store(if is_avg {
+                                                    s / c as f64
+                                                } else {
+                                                    s
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -32238,8 +32564,9 @@ fn sample_synthetic_parts(
 
 /// Build one output column directly from sorted SAMPLE BY rows at
 /// `pos` (perf-queries Q9all finish): exact-type arms mirror
-/// `column_append` (sentinel/NaN → NULL, `Long` widening into
-/// numeric columns); any other value kind returns `None` so the
+/// `column_append` (computed NaN preserved as a value, `Long`
+/// widening into numeric columns); any other value kind returns
+/// `None` so the
 /// caller falls back to the generic Entry path, which then handles
 /// (or errors on) the conversion exactly as before.
 fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<ResultColumn> {
@@ -32284,7 +32611,7 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
-                Some(Value::Float(f)) => Some(if f.is_nan() { None } else { Some(*f as f32) }),
+                Some(Value::Float(f)) => Some(Some(*f as f32)),
                 Some(Value::Long(x)) => Some(Some(*x as f32)),
                 _ => None,
             })
@@ -32294,7 +32621,7 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
-                Some(Value::Float(f)) => Some(if f.is_nan() { None } else { Some(*f) }),
+                Some(Value::Float(f)) => Some(Some(*f)),
                 Some(Value::Long(x)) => Some(Some(*x as f64)),
                 _ => None,
             })
