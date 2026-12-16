@@ -86,3 +86,5 @@ These are the gaps most likely to be noticed by a financial user.
 
 The q language and q's network protocol. The interface stays PostgreSQL SQL
 and the PostgreSQL wire protocol unless the owner decides otherwise.
+
+Things beyond version 2 are proposed in `ROADMAP-V3.md`.

@@ -817,7 +817,19 @@ INSERT INTO accounts VALUES (1, 50.00);
 **Upsert.** `INSERT … ON CONFLICT` infers the PRIMARY KEY (a column
 list naming exactly the key columns, `ON CONSTRAINT {table}_pkey`,
 or no target for `DO NOTHING`). A target that does not match the
-key is `42P10`; `DO UPDATE` without a target is refused.
+key is `42P10`; `DO UPDATE` without a target is refused. The column
+list may instead name exactly the columns of any `CREATE UNIQUE
+INDEX` — that index becomes the arbiter (`DO UPDATE` then updates
+the row matched by the index, the proposed PRIMARY KEY is not
+inserted), on keyed and unkeyed tables alike; `ON CONSTRAINT`
+still accepts only the PRIMARY KEY's `{table}_pkey` name. With no
+target, `DO NOTHING` catches conflicts on the PRIMARY KEY *and* on
+every secondary UNIQUE index (rows matching any unique index are
+skipped). With a target, an arbiter-index hit decides the row
+(skip, or update that row) without consulting the other unique
+indexes — matching PostgreSQL precedence — while a row that would
+insert but collides with a non-arbiter unique index still fails
+with `23505`.
 
 ```sql
 INSERT INTO accounts VALUES (1, 25.00)
@@ -1129,8 +1141,19 @@ component is exempt), key swaps within one `UPDATE` statement
 are legal, and creating the index over data that already
 contains duplicates fails with `23505` without registering
 anything. A unique index is *not* a constraint: no
-`pg_constraint` row appears, and `ON CONFLICT` does not target
-it.
+`pg_constraint` row appears, but `ON CONFLICT` may target it as
+arbiter (a column list naming exactly its columns), and targetless
+`ON CONFLICT DO NOTHING` catches conflicts on it like any other
+unique index (see the Upsert paragraph under "Keyed tables").
+
+Two documented divergences from PostgreSQL hide in the NULL
+exemption: a `FLOAT`/`DOUBLE` `NaN` is this engine's storage NULL
+sentinel, so `NaN` keys are exempt exactly like NULLs — two `NaN`
+inserts into a unique float column both succeed (PostgreSQL keeps
+`NaN` as a value and raises `23505` on the second). And the
+all-zero UUID is rejected at ingest ("uuid all-zero value is
+reserved for NULL"), so the nil UUID can never be stored, let
+alone deduplicated (PostgreSQL accepts the first nil UUID).
 
 `ALTER TABLE` keeps definitions consistent everywhere (catalog,
 persisted files, replication): `DROP COLUMN` drops dependent
@@ -1577,6 +1600,20 @@ column; an explicit `GROUP BY` with `SAMPLE BY` is unsupported; the
 timestamp may only appear bare or inside aggregates; the usual
 aggregates (`avg`, `count`, `sum`, `min`, `max`, …) go in the select
 list.
+
+**`first()`/`last()` visit order.** Within a bucket, `first(x)` and
+`last(x)` return the first/last value in *scan (storage) visit
+order*, not timestamp order — so when storage order differs from
+timestamp order, `first(ts)` is not necessarily the bucket's
+earliest timestamp. The plain `SAMPLE BY` shape is internally
+consistent (it has always answered this way, and every execution
+kernel for the plain shape preserves it bit-for-bit), but an
+equivalently-shaped query forced onto a different kernel — say by
+adding a tautological `WHERE`, or an extra aggregate — may visit
+rows in a different order and answer `first`/`last` from the other
+end. If you need timestamp-ordered first/last, aggregate with
+`min`/`max` over the timestamp, or sort before aggregating,
+instead of relying on `first`/`last` here.
 
 ### FILL — emitting empty buckets
 
@@ -3398,6 +3435,8 @@ one place.
 | 14 | `upper`/`lower` apply Unicode case mapping regardless of database locale | Under a C-locale PostgreSQL, non-ASCII letters stay unchanged (`'café'` → `'CAFé'`); here they fold (`'CAFÉ'`) |
 | 15 | `date ± interval` is a `timestamp` bounded by the nanosecond timestamp range (1678–2262) | Intervals pushing a date outside that range error instead of producing a wider-range timestamp |
 | 16 | Textual `'NaN'`/`'Infinity'` float input: `Infinity` is preserved, `NaN` becomes NULL on storage | Same kdb+ NULL-sentinel semantics as #2; cast results computed in-flight still render as `NaN` |
+| 17 | `NaN` is exempt from UNIQUE enforcement on float columns | `NaN` is the storage NULL sentinel (#2), and NULLs are exempt (NULLS DISTINCT); two `NaN` inserts both succeed where PostgreSQL raises `23505` on the second |
+| 18 | The all-zero (nil) UUID is rejected at ingest | "uuid all-zero value is reserved for NULL"; PostgreSQL accepts the first nil UUID and rejects only the duplicate, so that exemption path is unreachable here |
 
 The fixed-tier scan path (§9.3) compares and sums same-scale
 `NUMERIC(p,s)` coefficients directly (`examples/n8_bench.rs` measures this
