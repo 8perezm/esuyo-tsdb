@@ -1936,8 +1936,6 @@ impl Engine {
                 Some("COMPRESS")
             } else if extras.vacuum.is_some() {
                 Some("VACUUM")
-            } else if extras.backup.is_some() {
-                Some("BACKUP")
             } else if extras.alter.is_some() {
                 Some("ALTER TABLE")
             } else {
@@ -1946,6 +1944,16 @@ impl Engine {
             if let Some(what) = extras_what {
                 let sid = sequences::current_session_id();
                 self.explicit_tx_non_tx_statement(sid, what, token.as_deref())?;
+            }
+            // HIGH-4: BACKUP inside an explicit transaction block
+            // is refused (SQLSTATE 25001, like PostgreSQL's BACKUP/
+            // VACUUM-class non-transactional commands) BEFORE any
+            // publish-first staging flush: a backup must never ship
+            // staged rows a later ROLLBACK would erase.
+            if extras.backup.is_some() {
+                return Err(crate::Error::InExplicitTransaction(
+                    "BACKUP cannot run inside a transaction block".to_string(),
+                ));
             }
         }
         // Phase 7a: SEAL TABLE was rewritten to a dummy SELECT by the
@@ -2041,6 +2049,13 @@ impl Engine {
                         }
                     };
                     return Ok((result, stats));
+                }
+                plan::LogicalPlan::Backup { .. } => {
+                    // HIGH-4 (planned-form defence in depth; the
+                    // extras path above is the live route).
+                    return Err(crate::Error::InExplicitTransaction(
+                        "BACKUP cannot run inside a transaction block".to_string(),
+                    ));
                 }
                 other => {
                     let what = match other {

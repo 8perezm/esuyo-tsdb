@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use esuyo_tsdb::ops::{
-    archive_wal_segments, backup_online, restore_backup, restore_backup_until, verify_backup,
+    archive_wal_segments, archive_wal_segments_with_lineage, backup_online,
+    cleanup_orphan_backup_staging, crc32c, restore_backup, restore_backup_until, verify_backup,
     verify_backup_deep, OnlineBackupOptions, BACKUP_DATA_DIR, BACKUP_MANIFEST_NAME,
 };
 use esuyo_tsdb::{Engine, EngineOptions, QueryResult, ReplConfig, ReplMode, ReplState, Role};
@@ -620,4 +621,674 @@ async fn backup_to_over_wire_extended_protocol() {
     assert!(wal_seq >= 0);
     drop(client);
     verify_backup(&dest).expect("verify wire backup");
+}
+
+fn dest_sql(dest: &Path) -> String {
+    dest.to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', "''")
+}
+
+fn insert_rows(engine: &Engine, qty_start: i64, count: usize) {
+    let mut rows = String::new();
+    for i in 0..count {
+        if !rows.is_empty() {
+            rows.push_str(", ");
+        }
+        let q = qty_start + i as i64;
+        rows.push_str(&format!(
+            "('2026-12-11 10:{:02}:00', 'S{}', {}.0, {q})",
+            i % 60,
+            i % 3,
+            q as f64
+        ));
+    }
+    ok(
+        engine,
+        &format!("INSERT INTO t (ts, sym, px, qty) VALUES {rows}"),
+    );
+}
+
+/// HIGH-2: backup after ALTER TABLE on a clustered table always
+/// failed ("snapshot file .../gen-000001/.layout missing from
+/// staging tree") until server restart.
+#[test]
+fn high2_backup_after_clustered_alter_succeeds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 1);
+    ok(&leader, "ALTER TABLE t ADD COLUMN extra LONG DEFAULT 77");
+    let backup = tmp.path().join("backup");
+    backup_online(&leader, &backup, &opts_default())
+        .expect("backup after clustered ALTER must succeed");
+    assert!(verify_backup(&backup).is_ok());
+    let restored = tmp.path().join("restored");
+    restore_backup(&backup, &restored).expect("restore");
+    let engine = Engine::open(&restored).expect("open restored");
+    let got = text_rows(&engine, "SELECT qty, extra FROM t ORDER BY id");
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0][1].as_deref(),
+        Some("77"),
+        "altered column lost: {got:?}"
+    );
+}
+
+/// HIGH-3: incremental restore resurrected files deleted between
+/// parent and child (DROP+CREATE) — the union overlay copied the
+/// parent's CURRENT/gen-* files over the child's flat layout.
+#[test]
+fn high3_incremental_drop_create_no_resurrection() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 5);
+    ok(&leader, "SEAL TABLE t");
+    let parent = tmp.path().join("parent");
+    backup_online(&leader, &parent, &opts_default()).expect("parent backup");
+
+    ok(&leader, "DROP TABLE t");
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 100, 2);
+    let child = tmp.path().join("child");
+    let child_opts = OnlineBackupOptions {
+        incremental_from: Some(parent.clone()),
+        ..Default::default()
+    };
+    backup_online(&leader, &child, &child_opts).expect("child incremental backup");
+    verify_backup(&child).expect("verify child");
+    verify_backup_deep(&child).expect("deep verify child");
+
+    let restored = tmp.path().join("restored-child");
+    restore_backup(&child, &restored).expect("restore child");
+    let engine = Engine::open(&restored).expect("open restored");
+    let got = t_rows(&engine);
+    assert_eq!(got.len(), 2, "dropped rows resurrected: {got:?}");
+    assert_eq!(got, t_rows(&leader));
+}
+
+/// HIGH-4: BACKUP inside an explicit transaction shipped staged,
+/// later-aborted rows. It must be refused (SQLSTATE 25001 over
+/// pgwire) in both commit and rollback variants, leaving no
+/// destination. Explicit transactions are a pgwire-session
+/// concept, so this drives a real client connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn high4_backup_inside_explicit_tx_refused() {
+    use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 1);
+
+    let pg = pg_start(
+        Arc::clone(&leader),
+        PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            auth: AuthMode::Trust,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("pg start");
+    let addr = pg.local_addr();
+    let mut cfg = tokio_postgres::Config::new();
+    cfg.host("127.0.0.1")
+        .port(addr.port())
+        .user("esuyo")
+        .dbname("esuyo");
+    let (client, connection) = cfg.connect(tokio_postgres::NoTls).await.expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    // Rollback variant.
+    client.simple_query("BEGIN").await.expect("begin");
+    client
+        .simple_query(
+            "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 11:00:00', 'X', 990.0, 990)",
+        )
+        .await
+        .expect("staged insert");
+    let dest = tmp.path().join("tx-backup-rollback");
+    let err = client
+        .simple_query(&format!("BACKUP TO '{}'", dest_sql(&dest)))
+        .await
+        .expect_err("BACKUP inside BEGIN must be refused");
+    let code = err
+        .as_db_error()
+        .map(|e| e.code().code().to_string())
+        .unwrap_or_default();
+    assert_eq!(code, "25001", "expected SQLSTATE 25001, got error: {err}");
+    let db_msg = err
+        .as_db_error()
+        .map(|e| e.message().to_string())
+        .unwrap_or_default();
+    assert!(
+        db_msg.contains("transaction block"),
+        "unexpected refusal message: {db_msg} (full error: {err})"
+    );
+    assert!(!dest.exists(), "refused backup left a destination");
+    client.simple_query("ROLLBACK").await.expect("rollback");
+
+    // Commit variant: still refused inside the block; allowed after.
+    client.simple_query("BEGIN").await.expect("begin 2");
+    client
+        .simple_query(
+            "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 12:00:00', 'Y', 991.0, 991)",
+        )
+        .await
+        .expect("staged insert 2");
+    let dest2 = tmp.path().join("tx-backup-commit");
+    let err = client
+        .simple_query(&format!("BACKUP TO '{}'", dest_sql(&dest2)))
+        .await
+        .expect_err("BACKUP inside BEGIN must be refused (commit variant)");
+    assert_eq!(
+        err.as_db_error().map(|e| e.code().code()),
+        Some("25001"),
+        "expected SQLSTATE 25001, got: {err}"
+    );
+    assert!(!dest2.exists());
+    // The refusal error aborts the block (25P02 semantics), so a
+    // COMMIT here would discard the staged row — exactly as in
+    // PostgreSQL. Roll back, then stage and commit cleanly.
+    client.simple_query("ROLLBACK").await.expect("rollback 2");
+    client.simple_query("BEGIN").await.expect("begin 3");
+    client
+        .simple_query(
+            "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 12:00:00', 'Y', 991.0, 991)",
+        )
+        .await
+        .expect("staged insert 3");
+    client.simple_query("COMMIT").await.expect("commit");
+    drop(client);
+
+    // COMMIT publishes staged segments asynchronously; wait until
+    // the row is visible on the leader before taking the backup.
+    let committed_visible = (0..100).any(|_| {
+        if t_rows(&leader)
+            .iter()
+            .any(|r| r[4].as_deref() == Some("991"))
+        {
+            true
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            false
+        }
+    });
+    assert!(
+        committed_visible,
+        "committed row never became visible on leader: {:?}",
+        t_rows(&leader)
+    );
+
+    backup_online(&leader, &dest2, &opts_default()).expect("backup after COMMIT");
+    let restored = tmp.path().join("restored-commit");
+    restore_backup(&dest2, &restored).expect("restore");
+    let engine = Engine::open(&restored).expect("open restored");
+    let got = t_rows(&engine);
+    assert!(
+        got.iter().any(|r| r[4].as_deref() == Some("991")),
+        "committed row missing after COMMIT backup: {got:?}"
+    );
+    assert!(
+        !got.iter().any(|r| r[4].as_deref() == Some("990")),
+        "rolled-back staged row leaked into a backup: {got:?}"
+    );
+}
+
+/// HIGH-1: repeated backups under mixed load (autocommit writers +
+/// explicit transactions) must not fail with "snapshot file ...
+/// missing from staging tree".
+#[test]
+fn high1_mixed_load_backup_loop_succeeds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 3);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for tid in 0..3u64 {
+        let engine = Arc::clone(&leader);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let qty = 10_000 + tid * 100_000 + i;
+                let _ = engine.execute(&format!(
+                    "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 10:{:02}:{:02}', 'W{tid}', {qty}.0, {qty})",
+                    (i / 60) % 60,
+                    i % 60,
+                ));
+                i += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+    // Explicit-transaction churn held open briefly.
+    {
+        let engine = Arc::clone(&leader);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let qty = 500_000 + i;
+                let _ = engine.execute("BEGIN");
+                let _ = engine.execute(&format!(
+                    "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 11:00:00', 'TX', {qty}.0, {qty})"
+                ));
+                std::thread::sleep(Duration::from_millis(2));
+                if i.is_multiple_of(2) {
+                    let _ = engine.execute("COMMIT");
+                } else {
+                    let _ = engine.execute("ROLLBACK");
+                }
+                i += 1;
+            }
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    for round in 0..12 {
+        let dest = tmp.path().join(format!("mixed-backup-{round}"));
+        backup_online(&leader, &dest, &opts_default())
+            .unwrap_or_else(|e| panic!("mixed-load backup round {round} failed: {e}"));
+        verify_backup(&dest).expect("verify mixed-load backup");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().expect("writer");
+    }
+}
+
+/// HIGH-5: the archiver froze the active (preallocated) segment at
+/// its first snapshot because skipping was length-based. The
+/// archived valid prefix must grow between cycles, and PITR must
+/// reach every seq through the final one.
+#[test]
+fn high5_archiver_active_prefix_grows_and_pitr_reaches_final() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 2);
+    let backup = tmp.path().join("backup");
+    let report = backup_online(&leader, &backup, &opts_default()).expect("base backup");
+    let base_seq = report.wal_seq.expect("base seq");
+
+    let archive = tmp.path().join("archive");
+    let wal_dir = data.join("wal");
+    let r1 = archive_wal_segments(&wal_dir, &archive).expect("archive cycle 1");
+    assert!(r1.copied > 0);
+    let archived_bytes = |dir: &Path| -> u64 {
+        let mut total = 0u64;
+        for e in fs::read_dir(dir).expect("archive dir") {
+            let p = e.expect("entry").path();
+            if p.extension().map(|x| x == "seg").unwrap_or(false) {
+                total += fs::metadata(&p).expect("seg meta").len();
+            }
+        }
+        total
+    };
+    let size1 = archived_bytes(&archive);
+
+    insert_rows(&leader, 50, 3);
+    ok(&leader, "UPDATE t SET px = 3.5 WHERE qty = 1");
+    let final_seq = state.applied_seq();
+    assert!(final_seq > base_seq);
+    let r2 = archive_wal_segments(&wal_dir, &archive).expect("archive cycle 2");
+    let size2 = archived_bytes(&archive);
+    assert!(
+        r2.copied >= 1 && size2 > size1,
+        "archiver froze the active segment: cycle2={r2:?} size {size1} -> {size2}"
+    );
+
+    // PITR at every seq from base to final matches the WAL oracle.
+    for until in base_seq..=final_seq {
+        let pitr = tmp.path().join(format!("pitr-{until}"));
+        restore_backup_until(&backup, &pitr, &archive, until)
+            .unwrap_or_else(|e| panic!("PITR to {until} failed: {e}"));
+        let engine = Engine::open(&pitr).expect("open pitr");
+        let oracle_dir = tmp.path().join(format!("oracle-{until}"));
+        let oracle = wal_prefix_engine(&state, until, &oracle_dir);
+        assert_eq!(
+            t_rows(&engine),
+            t_rows(&oracle),
+            "PITR state at seq {until} != WAL prefix"
+        );
+    }
+}
+
+/// HIGH-6: PITR must refuse a foreign timeline's WAL archive
+/// (lineage mismatch), leaving no partial tree.
+#[test]
+fn high6_pitr_refuses_foreign_timeline_archive() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_a = tmp.path().join("data-a");
+    let (leader_a, _state_a) = repl_leader(&data_a);
+    ok(&leader_a, CREATE_T);
+    insert_rows(&leader_a, 1, 2);
+    let backup_a = tmp.path().join("backup-a");
+    let report = backup_online(&leader_a, &backup_a, &opts_default()).expect("backup A");
+    let base_seq = report.wal_seq.expect("base seq A");
+    insert_rows(&leader_a, 50, 2);
+
+    // A completely separate cluster B with matching schema.
+    let data_b = tmp.path().join("data-b");
+    let (leader_b, state_b) = repl_leader(&data_b);
+    ok(&leader_b, CREATE_T);
+    insert_rows(&leader_b, 777, 3);
+    let archive_b = tmp.path().join("archive-b");
+    archive_wal_segments_with_lineage(&data_b.join("wal"), &archive_b, Some(&state_b.lineage_id()))
+        .expect("archive B");
+
+    let target = tmp.path().join("pitr-foreign");
+    let err = restore_backup_until(&backup_a, &target, &archive_b, base_seq + 1)
+        .expect_err("foreign timeline archive must be refused");
+    assert!(
+        err.to_string().contains("foreign timeline"),
+        "unexpected refusal: {err}"
+    );
+    assert!(!target.exists(), "refused PITR left a partial tree");
+}
+
+/// MED-1: concurrent backups to the same destination are
+/// serialised; exactly one succeeds and the destination is a valid
+/// backup (a failing sibling must not delete a completed backup).
+#[test]
+fn med1_concurrent_same_dest_backups_serialised() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 5);
+    ok(&leader, "SEAL TABLE t");
+
+    let dest = tmp.path().join("shared-dest");
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let engine = Arc::clone(&leader);
+        let dest = dest.clone();
+        handles.push(std::thread::spawn(move || {
+            backup_online(&engine, &dest, &opts_default()).map(|_| ())
+        }));
+    }
+    let mut successes = 0usize;
+    for h in handles {
+        if h.join().expect("backup thread").is_ok() {
+            successes += 1;
+        }
+    }
+    assert_eq!(successes, 1, "exactly one same-dest backup may succeed");
+    verify_backup(&dest).expect("surviving destination must be a valid backup");
+    verify_backup_deep(&dest).expect("surviving destination must deep-verify");
+}
+
+/// MED-2: a same-size, same-CRC32C, same-mtime content patch (the
+/// reviewer's probe11 attack) must be caught by plain verify via
+/// the v3 SHA-256 recorded per file.
+#[test]
+fn med2_crc_collision_tamper_caught_by_plain_verify() {
+    fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(dir).expect("read_dir") {
+            let p = e.expect("entry").path();
+            if p.is_dir() {
+                collect_files(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    fn crc_patch_last4(data: &mut [u8], target: u32) {
+        let n = data.len();
+        assert!(n >= 8);
+        let mut base = data.to_vec();
+        for b in &mut base[n - 4..] {
+            *b = 0;
+        }
+        let base_crc = crc32c(&base);
+        // Column i = CRC delta from flipping bit i of the last 4 bytes.
+        let mut cols = [0u32; 32];
+        for i in 0..32usize {
+            let mut d = base.clone();
+            d[n - 4 + i / 8] ^= 1u8 << (i % 8);
+            cols[i] = crc32c(&d) ^ base_crc;
+        }
+        let rhs = target ^ base_crc;
+        // Solve cols * x = rhs over GF(2): one equation per output bit.
+        let mut masks = [0u64; 32];
+        let mut rhsv = [false; 32];
+        for j in 0..32usize {
+            let mut m = 0u64;
+            for (i, &c) in cols.iter().enumerate() {
+                if (c >> j) & 1 == 1 {
+                    m |= 1u64 << i;
+                }
+            }
+            masks[j] = m;
+            rhsv[j] = (rhs >> j) & 1 == 1;
+        }
+        let mut where_col = [usize::MAX; 32];
+        let mut row = 0usize;
+        for (col, slot) in where_col.iter_mut().enumerate() {
+            let Some(piv) = (row..32).find(|&r| (masks[r] >> col) & 1 == 1) else {
+                continue;
+            };
+            masks.swap(row, piv);
+            rhsv.swap(row, piv);
+            *slot = row;
+            for r in 0..32usize {
+                if r != row && (masks[r] >> col) & 1 == 1 {
+                    masks[r] ^= masks[row];
+                    rhsv[r] ^= rhsv[row];
+                }
+            }
+            row += 1;
+        }
+        // The solved pattern is the absolute last-4-bytes value
+        // (the basis was computed against a zeroed tail), so zero
+        // the tail first, then apply the solution bits.
+        for b in &mut data[n - 4..] {
+            *b = 0;
+        }
+        for i in 0..32usize {
+            if where_col[i] != usize::MAX && rhsv[where_col[i]] {
+                data[n - 4 + i / 8] ^= 1u8 << (i % 8);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 4);
+    ok(&leader, "SEAL TABLE t");
+    let backup = tmp.path().join("backup");
+    backup_online(&leader, &backup, &opts_default()).expect("backup");
+    verify_backup(&backup).expect("clean backup verifies");
+
+    let data_root = backup.join(BACKUP_DATA_DIR);
+    let mut files = Vec::new();
+    collect_files(&data_root, &mut files);
+    files.retain(|p| fs::metadata(p).map(|m| m.len() >= 64).unwrap_or(false));
+    files.sort_by_key(|p| std::cmp::Reverse(fs::metadata(p).map(|m| m.len()).unwrap_or(0)));
+    let victim = files.into_iter().next().expect("a data file >= 64 bytes");
+    let rel = victim
+        .strip_prefix(&data_root)
+        .expect("victim under data")
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+
+    let mut bytes = fs::read(&victim).expect("victim bytes");
+    let orig_crc = crc32c(&bytes);
+    bytes[0] ^= 0xFF;
+    crc_patch_last4(&mut bytes, orig_crc);
+    assert_eq!(crc32c(&bytes), orig_crc, "patch must restore the CRC");
+    fs::write(&victim, &bytes).expect("write tampered victim");
+
+    // Keep the recorded mtime honest too (probe11 preserved it): the
+    // manifest is attacker-writable alongside the data, so update
+    // its mtime field and end-line CRC.
+    let new_mtime_ms = fs::metadata(&victim)
+        .expect("victim meta")
+        .modified()
+        .expect("victim mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("mtime after epoch")
+        .as_millis() as u64;
+    let manifest_path = backup.join(BACKUP_MANIFEST_NAME);
+    let text = fs::read_to_string(&manifest_path).expect("manifest");
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let mut end_idx = usize::MAX;
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if line.starts_with("end\t") {
+            end_idx = idx;
+        } else if line.starts_with("file\t") && line.ends_with(&format!("\t{rel}")) {
+            let mut fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 6, "v3 manifest file line: {line}");
+            fields[3] = Box::leak(new_mtime_ms.to_string().into_boxed_str());
+            *line = fields.join("\t");
+        }
+    }
+    assert!(end_idx != usize::MAX, "manifest end line present");
+    let body: String = lines[..end_idx].iter().map(|l| format!("{l}\n")).collect();
+    let new_crc = crc32c(body.as_bytes());
+    let end_fields: Vec<String> = lines[end_idx].split('\t').map(|s| s.to_string()).collect();
+    lines[end_idx] = format!("end\t{}\t{}\t{new_crc:08x}", end_fields[1], end_fields[2]);
+    fs::write(&manifest_path, lines.join("\n") + "\n").expect("rewrite manifest");
+
+    let err = verify_backup(&backup)
+        .expect_err("CRC-collision tamper must be caught by plain verify (SHA-256)");
+    assert!(
+        err.to_string().contains("SHA-256"),
+        "expected SHA-256 refusal, got: {err}"
+    );
+    let target = tmp.path().join("restored-tampered");
+    assert!(restore_backup(&backup, &target).is_err());
+    assert!(!target.exists());
+}
+
+/// MED-3: a plain restore of a v3 online backup carries a seeded
+/// `.repl_state` whose applied/synced seq is the backup `wal_seq`
+/// (not 0), with the source lineage.
+#[test]
+fn med3_restored_backup_seeded_applied_seq() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 3);
+    let backup = tmp.path().join("backup");
+    let report = backup_online(&leader, &backup, &opts_default()).expect("backup");
+    let base_seq = report.wal_seq.expect("base seq");
+
+    let restored = tmp.path().join("restored");
+    restore_backup(&backup, &restored).expect("restore");
+    let text = fs::read_to_string(restored.join(".repl_state")).expect("seeded .repl_state");
+    let get = |key: &str| -> Option<String> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(|v| v.trim().to_string())
+    };
+    assert_eq!(
+        get("applied_seq").as_deref(),
+        Some(base_seq.to_string().as_str()),
+        "seeded applied_seq wrong; .repl_state:\n{text}"
+    );
+    assert_eq!(get("synced_seq").as_deref(), get("applied_seq").as_deref());
+    assert_eq!(
+        get("last_write_seq").as_deref(),
+        get("applied_seq").as_deref()
+    );
+    assert_eq!(
+        get("snap_base_seq").as_deref(),
+        Some(base_seq.to_string().as_str())
+    );
+    assert_eq!(
+        get("lineage_id").as_deref(),
+        Some(state.lineage_id().as_str()),
+        "seeded lineage must match the source timeline"
+    );
+    // A manual-mode seed must not pin copied mode/node lines.
+    assert!(get("mode").is_none(), "seed must not carry mode: {text}");
+    assert!(
+        get("node_id").is_none(),
+        "seed must not carry node_id: {text}"
+    );
+}
+
+/// LOW-2: orphan staging trees from a dead pid are swept; a live
+/// pid's staging is untouched.
+#[cfg(unix)]
+#[test]
+fn low2_orphan_staging_sweep_removes_dead_keeps_live() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let parent = tmp.path().to_path_buf();
+    let dead = parent.join(".bk.staging-999999999-1712345678");
+    fs::create_dir_all(&dead).expect("dead staging");
+    fs::write(dead.join("junk"), b"x").expect("junk");
+    let live = parent.join(format!(".bk.staging-{}-1712345678", std::process::id()));
+    fs::create_dir_all(&live).expect("live staging");
+    fs::write(live.join("junk"), b"x").expect("junk");
+
+    cleanup_orphan_backup_staging(&parent);
+
+    assert!(!dead.exists(), "dead-pid staging must be swept");
+    assert!(live.exists(), "live-pid staging must be untouched");
+}
+
+/// LOW-3: backup trees are tightened to 0700 dirs / 0600 files
+/// regardless of process umask.
+#[cfg(unix)]
+#[test]
+fn low3_backup_tree_modes_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 2);
+    let backup = tmp.path().join("backup");
+    backup_online(&leader, &backup, &opts_default()).expect("backup");
+
+    let dir_mode = fs::metadata(&backup)
+        .expect("backup meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "backup dir mode must be 0700");
+    let manifest_mode = fs::metadata(backup.join(BACKUP_MANIFEST_NAME))
+        .expect("manifest meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(manifest_mode, 0o600, "manifest mode must be 0600");
+    // At least one data file must be 0600.
+    fn any_file_mode(dir: &Path) -> Option<u32> {
+        for e in fs::read_dir(dir).ok()? {
+            let p = e.ok()?.path();
+            if p.is_dir() {
+                if let Some(m) = any_file_mode(&p) {
+                    return Some(m);
+                }
+            } else {
+                return Some(fs::metadata(&p).ok()?.permissions().mode() & 0o777);
+            }
+        }
+        None
+    }
+    assert_eq!(
+        any_file_mode(&backup.join(BACKUP_DATA_DIR)),
+        Some(0o600),
+        "data files must be 0600"
+    );
 }

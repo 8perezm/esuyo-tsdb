@@ -1552,6 +1552,338 @@ pub fn crc32c(data: &[u8]) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// SHA-256 (MED-2): backup integrity against a writer to the backup
+// store. CRC32C is linear and trivially collidable (a 4-byte patch
+// restores any recorded CRC), so v3 manifests also record a SHA-256
+// per file and plain verify/restore check it when present.
+// Implemented here directly: `sha2` is an existing dependency but is
+// gated behind the `server` feature, and `ops` is compiled in every
+// feature combination — a small self-contained implementation keeps
+// `--no-default-features` builds covered with no new dependency.
+// ---------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Streaming SHA-256 hasher (see the MED-2 note above).
+#[derive(Debug, Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Sha256 {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+        );
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            Self::compress(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finish(&self) -> [u8; 32] {
+        let mut h = self.clone();
+        let bit_len = h.total_len.wrapping_mul(8);
+        h.update(&[0x80]);
+        while h.buf_len != 56 {
+            h.update(&[0]);
+        }
+        h.update(&bit_len.to_be_bytes());
+        let mut out = [0u8; 32];
+        for (i, word) in h.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    /// Lowercase hex digest.
+    pub fn finish_hex(&self) -> String {
+        h_to_hex(&self.finish())
+    }
+}
+
+fn h_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// One-shot SHA-256 hex digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finish_hex()
+}
+
+// ---------------------------------------------------------------------------
+// Backup destination locking (MED-1), staging sweep (LOW-2), file
+// modes (LOW-3)
+// ---------------------------------------------------------------------------
+
+/// Scoped per-destination lock (MED-1): concurrent backups to the
+/// same destination serialise (keyed by resolved-lexical path in a
+/// process-global map whose entries live forever), so a failing
+/// sibling's cleanup can never delete a completed backup.
+#[allow(dead_code)] // guard held for its Drop side effect (unlock)
+struct DestLock<'a>(std::sync::MutexGuard<'a, ()>);
+
+fn lock_backup_dest(dest: &Path) -> DestLock<'static> {
+    // SAFETY of the 'static transmute: the per-destination
+    // `Arc<Mutex<()>>` is stored in the global map forever (entries
+    // are never removed), so the lock it points to outlives every
+    // guard. The map mutex is only held long enough to clone the
+    // Arc.
+    static DEST_LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = DEST_LOCKS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let key = resolved_lexical(dest);
+    let arc = {
+        let mut g = map.lock().unwrap_or_else(|p| p.into_inner());
+        g.entry(key)
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+            .clone()
+    };
+    let guard = arc.lock().unwrap_or_else(|p| p.into_inner());
+    let guard: std::sync::MutexGuard<'static, ()> = unsafe {
+        std::mem::transmute::<std::sync::MutexGuard<'_, ()>, std::sync::MutexGuard<'static, ()>>(
+            guard,
+        )
+    };
+    DestLock(guard)
+}
+
+/// Unique suffix for temp names (manifest tmp, archive tmp): pid +
+/// wall-clock nanos + a process counter, so concurrent backups in
+/// one server never share a temp path (MED-1).
+fn unique_tmp_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{}-{nanos:x}-{n}", std::process::id())
+}
+
+/// Whether `pid` is a live process (unix `kill(pid, 0)`); on
+/// non-unix targets conservatively reports "alive" so orphan
+/// staging is never swept speculatively there.
+fn pid_alive(pid: u64) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u64 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        // EPERM means the process exists but is owned by someone else.
+        err.raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Sweep orphan backup staging trees in `parent` (LOW-2): entries
+/// named `.<name>.staging-<pid>-<ts>` (written by `backup_online`)
+/// whose embedded pid is dead are leftovers of a killed backup —
+/// remove them. Live-pid (or unparseable) entries are untouched, so
+/// a concurrent process's in-flight backup is never disturbed.
+/// Best-effort: sweep failures never fail the caller's operation.
+pub fn cleanup_orphan_backup_staging(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix('.') else {
+            continue;
+        };
+        let Some(idx) = rest.find(".staging-") else {
+            continue;
+        };
+        let pid_s = &rest[idx + ".staging-".len()..];
+        let pid_digits: String = pid_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if pid_digits.is_empty() {
+            continue;
+        }
+        let Ok(pid) = pid_digits.parse::<u64>() else {
+            continue;
+        };
+        if pid_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Tighten a file's mode to `0600` (unix; no-op elsewhere). Backup
+/// trees hold full data copies, so they must not follow a permissive
+/// process umask into world-readability (LOW-3).
+fn set_file_mode_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Tighten a directory's mode to `0700` (unix; no-op elsewhere).
+fn set_dir_mode_0700(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// `create_dir_all` with `0700` on every directory it creates
+/// (pre-existing directories keep their mode — only the tree this
+/// backup creates is tightened recursively by
+/// [`tighten_tree_modes`] where a whole tree is produced at once).
+fn create_dir_0700(path: &Path) -> OpsResult<()> {
+    fs::create_dir_all(path)?;
+    set_dir_mode_0700(path);
+    Ok(())
+}
+
+/// Recursively set `0700` on directories and `0600` on files under
+/// `root` (inclusive). Used on freshly produced backup/restore
+/// trees so shipped modes never depend on the server umask (LOW-3).
+fn tighten_tree_modes(root: &Path) {
+    fn visit(dir: &Path) {
+        set_dir_mode_0700(dir);
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                visit(&p);
+            } else if p.is_file() {
+                set_file_mode_0600(&p);
+            }
+        }
+    }
+    if root.is_dir() {
+        visit(root);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Backup / restore (stopped data directory)
 // ---------------------------------------------------------------------------
 
@@ -1609,6 +1941,9 @@ struct ManifestEntry {
     crc: u32,
     /// Source mtime (unix ms) recorded at backup time (0 = unknown).
     mtime_ms: u64,
+    /// SHA-256 hex of the file bytes (v3 manifests; empty in v1/v2
+    /// backups, which verify on CRC32C only — see MED-2).
+    sha256: String,
     /// Incremental reference: bytes live in the parent backup, not
     /// in this backup's `data/` tree.
     referenced: bool,
@@ -1620,6 +1955,17 @@ struct Manifest {
     kind: String,
     wal_seq: Option<u64>,
     term: Option<u64>,
+    /// WAL lineage identity of the source timeline (v3; HIGH-6).
+    /// PITR refuses an archive whose lineage id differs.
+    lineage_id: String,
+    /// CRC32C of the encoded WAL record at `wal_seq` (v3; HIGH-6
+    /// anchor): PITR compares it against the archive's record at
+    /// the same seq when the archive carries no lineage file.
+    base_crc: Option<u32>,
+    /// Source replication mode (`"raft"`/`"manual"`, v3).
+    mode: String,
+    /// Source node id (v3, informational).
+    node_id: String,
     tables: Vec<TableStat>,
     incr_from: Option<String>,
     incr_from_crc: Option<u32>,
@@ -1891,13 +2237,19 @@ fn unescape_rel(s: &str) -> OpsResult<String> {
     Ok(out)
 }
 
-/// Copy `src` to `dst` streaming, computing CRC32C. Returns
-/// `(bytes_written, crc)`. The destination file is fsynced.
-fn copy_file_crc(src: &Path, dst: &Path) -> OpsResult<(u64, u32)> {
+/// `(size, crc32c, sha256hex)` of a streamed copy/read.
+type FileHash = (u64, u32, String);
+
+/// Copy `src` to `dst` streaming, computing CRC32C + SHA-256. Returns
+/// `(bytes_written, crc, sha256)`. The destination file is fsynced
+/// and tightened to `0600`.
+fn copy_file_crc(src: &Path, dst: &Path) -> OpsResult<FileHash> {
     use std::io::{Read, Write};
     let mut input = fs::File::open(src)?;
     let mut output = fs::File::create(dst)?;
+    set_file_mode_0600(dst);
     let mut hasher = Crc32c::new();
+    let mut sha = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -1907,18 +2259,20 @@ fn copy_file_crc(src: &Path, dst: &Path) -> OpsResult<(u64, u32)> {
         }
         output.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
+        sha.update(&buf[..n]);
         total += n as u64;
     }
     backup_sync_check()?;
     output.sync_all()?;
-    Ok((total, hasher.finish()))
+    Ok((total, hasher.finish(), sha.finish_hex()))
 }
 
-/// CRC32C + size of an existing file, streamed.
-fn file_crc(path: &Path) -> OpsResult<(u64, u32)> {
+/// `(size, crc32c, sha256hex)` of an existing file, streamed.
+fn file_crc(path: &Path) -> OpsResult<FileHash> {
     use std::io::Read;
     let mut input = fs::File::open(path)?;
     let mut hasher = Crc32c::new();
+    let mut sha = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -1927,9 +2281,10 @@ fn file_crc(path: &Path) -> OpsResult<(u64, u32)> {
             break;
         }
         hasher.update(&buf[..n]);
+        sha.update(&buf[..n]);
         total += n as u64;
     }
-    Ok((total, hasher.finish()))
+    Ok((total, hasher.finish(), sha.finish_hex()))
 }
 
 fn create_parent_dirs(path: &Path) -> OpsResult<()> {
@@ -1969,6 +2324,11 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
         )));
     }
     check_no_overlap(src, dest, "backup source", "backup destination")?;
+    // MED-1: serialise concurrent backups to this destination.
+    let _dest_lock = lock_backup_dest(dest);
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cleanup_orphan_backup_staging(parent);
+    }
     ensure_target_available(dest)?;
     // Hold the source lock for the whole run (refuses while a
     // server holds it); taken only after the cheap refusals above
@@ -1977,13 +2337,14 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
 
     let (dirs, files) = collect_tree(src)?;
     let data_root = dest.join(BACKUP_DATA_DIR);
-    fs::create_dir_all(&data_root)?;
+    create_dir_0700(&data_root)?;
+    set_dir_mode_0700(dest);
     for rel in &dirs {
-        fs::create_dir_all(data_root.join(rel_path_from_slash(rel)?))?;
+        create_dir_0700(&data_root.join(rel_path_from_slash(rel)?))?;
     }
 
     let mut manifest = Manifest {
-        version: 1,
+        version: 3,
         kind: "offline".to_string(),
         dirs,
         ..Manifest::default()
@@ -1994,18 +2355,20 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
         let to = data_root.join(&rel_path);
         create_parent_dirs(&to)?;
         let mtime_ms = mtime_ms_of(&from);
-        let (size, crc) = copy_file_crc(&from, &to)?;
+        let (size, crc, sha256) = copy_file_crc(&from, &to)?;
         manifest.total_bytes += size;
         manifest.files.push(ManifestEntry {
             rel: rel.clone(),
             size,
             crc,
             mtime_ms,
+            sha256,
             referenced: false,
         });
     }
 
     write_manifest(dest, &manifest)?;
+    tighten_tree_modes(dest);
     // Verify what we just wrote before reporting success.
     let verify = verify_backup(dest)?;
     Ok(BackupReport {
@@ -2029,8 +2392,18 @@ fn mtime_ms_of(path: &Path) -> u64 {
 fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
     use std::io::Write;
     let v2 = manifest.version >= 2;
+    let v3 = manifest.version >= 3;
     let mut body = String::new();
-    body.push_str(&format!("esuyo-backup\t{}\n", if v2 { 2 } else { 1 }));
+    body.push_str(&format!(
+        "esuyo-backup\t{}\n",
+        if v3 {
+            3
+        } else if v2 {
+            2
+        } else {
+            1
+        }
+    ));
     let created_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -2045,6 +2418,20 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
         }
         if let Some(term) = manifest.term {
             body.push_str(&format!("term\t{term}\n"));
+        }
+        if v3 {
+            if !manifest.lineage_id.is_empty() {
+                body.push_str(&format!("lineage\t{}\n", manifest.lineage_id));
+            }
+            if let Some(crc) = manifest.base_crc {
+                body.push_str(&format!("base_crc\t{crc:08x}\n"));
+            }
+            if !manifest.mode.is_empty() {
+                body.push_str(&format!("mode\t{}\n", manifest.mode));
+            }
+            if !manifest.node_id.is_empty() {
+                body.push_str(&format!("node\t{}\n", escape_rel(&manifest.node_id)));
+            }
         }
         for t in &manifest.tables {
             body.push_str(&format!(
@@ -2062,7 +2449,22 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
         body.push_str(&format!("dir\t{}\n", escape_rel(rel)));
     }
     for f in &manifest.files {
-        if v2 {
+        if v3 {
+            let kw = if f.referenced { "reffile" } else { "file" };
+            let sha = if f.sha256.is_empty() {
+                "-".to_string()
+            } else {
+                f.sha256.clone()
+            };
+            body.push_str(&format!(
+                "{kw}\t{:08x}\t{}\t{}\t{}\t{}\n",
+                f.crc,
+                f.size,
+                f.mtime_ms,
+                sha,
+                escape_rel(&f.rel)
+            ));
+        } else if v2 {
             let kw = if f.referenced { "reffile" } else { "file" };
             body.push_str(&format!(
                 "{kw}\t{:08x}\t{}\t{}\t{}\n",
@@ -2090,14 +2492,19 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
     // Write-then-rename: a backup killed mid-write has no manifest
     // at all and is recognised as incomplete by verify/restore.
     let path = backup_dir.join(BACKUP_MANIFEST_NAME);
-    let tmp = backup_dir.join(format!("{BACKUP_MANIFEST_NAME}.tmp-{}", std::process::id()));
+    let tmp = backup_dir.join(format!(
+        "{BACKUP_MANIFEST_NAME}.tmp-{}",
+        unique_tmp_suffix()
+    ));
     {
         let mut file = fs::File::create(&tmp)?;
+        set_file_mode_0600(&tmp);
         file.write_all(body.as_bytes())?;
         backup_sync_check()?;
         file.sync_all()?;
     }
     fs::rename(&tmp, &path)?;
+    set_file_mode_0600(&path);
     Ok(())
 }
 
@@ -2113,6 +2520,7 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
     let version: u32 = match header.strip_prefix("esuyo-backup\t") {
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") => 3,
         _ => return Err(corrupt(format!("bad manifest header {header:?}"))),
     };
     manifest.version = version;
@@ -2152,6 +2560,29 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
+            Some("lineage") if fields.len() == 2 && version >= 3 => {
+                manifest.lineage_id = fields[1].to_string();
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("base_crc") if fields.len() == 2 && version >= 3 => {
+                manifest.base_crc = Some(
+                    u32::from_str_radix(fields[1], 16)
+                        .map_err(|_| corrupt(format!("bad base_crc in manifest line {line:?}")))?,
+                );
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("mode") if fields.len() == 2 && version >= 3 => {
+                manifest.mode = fields[1].to_string();
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("node") if fields.len() == 2 && version >= 3 => {
+                manifest.node_id = unescape_rel(fields[1])?;
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
             Some("table") if fields.len() == 4 => {
                 let name = unescape_rel(fields[1])?;
                 let rows: u64 = fields[2]
@@ -2182,25 +2613,43 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
-            Some("file") | Some("reffile") if fields.len() == 4 || fields.len() == 5 => {
+            Some("file") | Some("reffile")
+                if fields.len() == 4 || fields.len() == 5 || fields.len() == 6 =>
+            {
                 let referenced = fields[0] == "reffile";
-                if referenced && fields.len() != 5 {
+                if referenced && fields.len() < 5 {
                     return Err(corrupt(format!("bad reffile line {line:?}")));
+                }
+                if fields.len() == 6 && version < 3 {
+                    return Err(corrupt(format!("v3 file line in v{version} manifest")));
                 }
                 let crc = u32::from_str_radix(fields[1], 16)
                     .map_err(|_| corrupt(format!("bad crc in manifest line {line:?}")))?;
                 let size: u64 = fields[2]
                     .parse()
                     .map_err(|_| corrupt(format!("bad size in manifest line {line:?}")))?;
-                let (mtime_ms, rel_s) = if fields.len() == 5 {
+                let (mtime_ms, sha256, rel_s) = if fields.len() == 6 {
                     (
                         fields[3]
                             .parse()
                             .map_err(|_| corrupt(format!("bad mtime in line {line:?}")))?,
+                        if fields[4] == "-" {
+                            String::new()
+                        } else {
+                            fields[4].to_string()
+                        },
+                        fields[5],
+                    )
+                } else if fields.len() == 5 {
+                    (
+                        fields[3]
+                            .parse()
+                            .map_err(|_| corrupt(format!("bad mtime in line {line:?}")))?,
+                        String::new(),
                         fields[4],
                     )
                 } else {
-                    (0, fields[3])
+                    (0, String::new(), fields[3])
                 };
                 let rel = unescape_rel(rel_s)?;
                 rel_path_from_slash(&rel)?;
@@ -2218,6 +2667,7 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                     size,
                     crc,
                     mtime_ms,
+                    sha256,
                     referenced,
                 });
                 crc_hasher.update(line.as_bytes());
@@ -2287,6 +2737,10 @@ impl ResolvedBackup {
             kind: self.leaf.kind.clone(),
             wal_seq: self.leaf.wal_seq,
             term: self.leaf.term,
+            lineage_id: self.leaf.lineage_id.clone(),
+            base_crc: self.leaf.base_crc,
+            mode: self.leaf.mode.clone(),
+            node_id: self.leaf.node_id.clone(),
             tables: self.leaf.tables.clone(),
             incr_from: self.leaf.incr_from.clone(),
             incr_from_crc: self.leaf.incr_from_crc,
@@ -2361,32 +2815,22 @@ fn resolve_chain(backup_dir: &Path) -> OpsResult<ResolvedBackup> {
         }
         cur = parent;
     }
-    // Overlay root -> leaf.
-    let mut by_rel: BTreeMap<String, EffectiveEntry> = BTreeMap::new();
-    let mut dirs_set: BTreeSet<String> = BTreeSet::new();
+    // HIGH-3: the effective file set is EXACTLY the leaf manifest's
+    // file list (each incremental records its own full live set).
+    // Ancestor-only files — deleted between parent and child (DROP
+    // TABLE, DELETE compaction, superseded generations) — must NOT
+    // be materialised, or a restore resurrects them over the child's
+    // live tree. `reffile` entries resolve to the holding ancestor:
+    // the nearest link (root->leaf) whose manifest physically holds
+    // the file with the recorded size/CRC/SHA-256. Directories are
+    // likewise the leaf's own list.
+    let leaf_manifest = manifests.first().cloned().unwrap_or_default();
+    // Physical holders, root -> leaf (nearer links override).
+    let mut holders: BTreeMap<String, EffectiveEntry> = BTreeMap::new();
     for (manifest, link_dir) in manifests.iter().rev().zip(chain_dirs.iter().rev()) {
-        let link_dir = link_dir.clone();
-        for d in &manifest.dirs {
-            dirs_set.insert(d.clone());
-        }
         for f in &manifest.files {
-            if f.referenced {
-                match by_rel.get(&f.rel) {
-                    Some(existing)
-                        if existing.entry.size == f.size && existing.entry.crc == f.crc =>
-                    {
-                        // Reference to the ancestor's copy: keep it.
-                    }
-                    _ => {
-                        return Err(corrupt(format!(
-                            "broken incremental chain: referenced file {:?} is not held \
-                             by the parent chain with the recorded size/CRC",
-                            f.rel
-                        )));
-                    }
-                }
-            } else {
-                by_rel.insert(
+            if !f.referenced {
+                holders.insert(
                     f.rel.clone(),
                     EffectiveEntry {
                         entry: f.clone(),
@@ -2396,19 +2840,45 @@ fn resolve_chain(backup_dir: &Path) -> OpsResult<ResolvedBackup> {
             }
         }
     }
-    let mut files = Vec::with_capacity(by_rel.len());
-    let mut sources = Vec::with_capacity(by_rel.len());
+    let leaf_dir = chain_dirs.first().cloned().unwrap_or_default();
+    let mut files = Vec::with_capacity(leaf_manifest.files.len());
+    let mut sources = Vec::with_capacity(leaf_manifest.files.len());
     let mut total_bytes = 0u64;
-    for (_, eff) in by_rel {
-        total_bytes += eff.entry.size;
-        files.push(eff.entry);
-        sources.push(eff.source_backup);
+    for f in &leaf_manifest.files {
+        total_bytes += f.size;
+        if f.referenced {
+            match holders.get(&f.rel) {
+                Some(existing)
+                    if existing.entry.size == f.size
+                        && existing.entry.crc == f.crc
+                        && (f.sha256.is_empty()
+                            || existing.entry.sha256.is_empty()
+                            || existing.entry.sha256 == f.sha256) =>
+                {
+                    files.push(f.clone());
+                    sources.push(existing.source_backup.clone());
+                }
+                _ => {
+                    return Err(corrupt(format!(
+                        "broken incremental chain: referenced file {:?} is not held \
+                         by the parent chain with the recorded size/CRC",
+                        f.rel
+                    )));
+                }
+            }
+        } else {
+            files.push(f.clone());
+            sources.push(leaf_dir.clone());
+        }
     }
     Ok(ResolvedBackup {
-        leaf: manifests.into_iter().next().unwrap_or_default(),
+        leaf: leaf_manifest,
         files,
         sources,
-        dirs: dirs_set.into_iter().collect(),
+        dirs: {
+            let leaf = manifests.first().cloned().unwrap_or_default();
+            leaf.dirs
+        },
         total_bytes,
         chain: chain_dirs,
     })
@@ -2448,10 +2918,17 @@ fn verify_resolved(resolved: &ResolvedBackup) -> OpsResult<()> {
                     data_root.display()
                 )));
             }
-            let (size, crc) = file_crc(&p)?;
+            let (size, crc, sha) = file_crc(&p)?;
             if size != f.size || crc != f.crc {
                 return Err(corrupt(format!(
                     "CRC mismatch for {:?} in {} (broken chain)",
+                    f.rel,
+                    data_root.display()
+                )));
+            }
+            if !f.sha256.is_empty() && sha != f.sha256 {
+                return Err(corrupt(format!(
+                    "SHA-256 mismatch for {:?} in {} (broken chain)",
                     f.rel,
                     data_root.display()
                 )));
@@ -2508,11 +2985,17 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
                 meta.len()
             )));
         }
-        let (size, crc) = file_crc(&p)?;
+        let (size, crc, sha) = file_crc(&p)?;
         if size != f.size || crc != f.crc {
             return Err(corrupt(format!(
                 "CRC mismatch for {:?}: manifest {:08x} ({} bytes), computed {:08x} ({} bytes)",
                 f.rel, f.crc, f.size, crc, size
+            )));
+        }
+        if !f.sha256.is_empty() && sha != f.sha256 {
+            return Err(corrupt(format!(
+                "SHA-256 mismatch for {:?}: content does not match the manifest hash",
+                f.rel
             )));
         }
     }
@@ -2632,8 +3115,8 @@ fn restore_backup_inner(
                 .join(rel_path_from_slash(&f.rel)?);
             let to = dest.join(rel_path_from_slash(&f.rel)?);
             create_parent_dirs(&to)?;
-            let (size, crc) = copy_file_crc(&from, &to)?;
-            if size != f.size || crc != f.crc {
+            let (size, crc, sha) = copy_file_crc(&from, &to)?;
+            if size != f.size || crc != f.crc || (!f.sha256.is_empty() && sha != f.sha256) {
                 return Err(corrupt(format!(
                     "copy of {:?} did not match the manifest",
                     f.rel
@@ -2660,11 +3143,65 @@ fn restore_backup_inner(
         }
         return Err(e);
     }
+    // MED-3/HIGH-7: an online/incremental backup carries a WAL cut
+    // position the restored tree must report as its applied seq
+    // (snapshot-equivalent log base). Seed `.repl_state` AFTER the
+    // tree verifies (the seeded file is not backup data): applied /
+    // synced / seal / last-write all sit at `wal_seq`, and the
+    // snapshot-base identity (`snap_base_*`) lets a Raft node
+    // bootstrapped from this tree seed its log base at the same
+    // point (see `seed_backup_log_base` in `repl/raft.rs`). Mode
+    // and node-id lines are deliberately omitted: the opening
+    // configuration supplies them, so the same restored tree can
+    // boot in manual mode, as a Raft member with fresh ids, or
+    // standalone. Offline backups (no `wal_seq`) seed nothing.
+    if let Some(wal_seq) = manifest.wal_seq {
+        write_seeded_repl_state(
+            dest,
+            wal_seq,
+            manifest.term.unwrap_or(1),
+            manifest.base_crc,
+            &manifest.lineage_id,
+        )?;
+        tighten_tree_modes(dest);
+    }
     Ok(RestoreReport {
         dest: dest.to_path_buf(),
         files: manifest.files.len(),
         bytes: manifest.total_bytes,
     })
+}
+
+/// Write a seeded `.repl_state` (MED-3/HIGH-7) describing a tree
+/// whose data is complete through `applied_seq`: no WAL is written
+/// (the log base is the snapshot base; the next record appended by
+/// any mode starts at `applied_seq + 1` via the seeding paths).
+/// `base_crc`/`lineage_id` may be empty (legacy v2 backups).
+pub(crate) fn write_seeded_repl_state(
+    dest: &Path,
+    applied_seq: u64,
+    term: u64,
+    base_crc: Option<u32>,
+    lineage_id: &str,
+) -> OpsResult<()> {
+    let mut body = format!(
+        "role=standalone\nterm={term}\napplied_seq={applied_seq}\nsynced_seq={applied_seq}\nseal_synced_seq={applied_seq}\nlast_write_seq={applied_seq}\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\n"
+    );
+    if applied_seq > 0 {
+        body.push_str(&format!(
+            "snap_base_seq={applied_seq}\nsnap_base_term={term}\n"
+        ));
+        if let Some(crc) = base_crc {
+            body.push_str(&format!("snap_base_crc={crc:08x}\n"));
+        }
+    }
+    if !lineage_id.is_empty() {
+        body.push_str(&format!("lineage_id={lineage_id}\n"));
+    }
+    let path = dest.join(".repl_state");
+    fs::write(&path, body)?;
+    set_file_mode_0600(&path);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2785,6 +3322,12 @@ pub fn backup_online(
         )
     })?;
     check_no_overlap(&root, dest, "online backup source", "backup destination")?;
+    // MED-1: serialise concurrent backups to this destination, so a
+    // failing sibling's cleanup cannot delete a completed backup.
+    let _dest_lock = lock_backup_dest(dest);
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cleanup_orphan_backup_staging(parent);
+    }
     ensure_target_available(dest)?;
     let dest_existed = dest.exists();
 
@@ -2838,6 +3381,9 @@ pub fn backup_online(
             rate_limit_bytes_per_sec: opts.rate_limit_mb_s.saturating_mul(1024 * 1024),
             progress: opts.progress.clone(),
             cancel: opts.cancel.clone(),
+            // HIGH-1/HIGH-4: a backup ships committed state only —
+            // no open-transaction staging (see snapshot.rs).
+            exclude_open_tx_staging: true,
         };
         let snap =
             crate::repl::snapshot::create_snapshot_opts(engine, &state, &staging, &snap_opts)
@@ -2846,6 +3392,7 @@ pub fn backup_online(
                     other => invalid(format!("online backup snapshot failed: {other}")),
                 })?;
         sync_tree_files(&staging)?;
+        tighten_tree_modes(&staging);
 
         // Per-table logical stats from the static staging tree.
         let table_names: Vec<String> = snap.tables.iter().map(|t| t.name.clone()).collect();
@@ -2864,12 +3411,13 @@ pub fn backup_online(
         // referenced ones by manifest entry only. Sizes/CRCs are
         // recomputed from the staging bytes actually shipped.
         let data_root = dest.join(BACKUP_DATA_DIR);
-        fs::create_dir_all(&data_root)?;
+        create_dir_0700(&data_root)?;
+        set_dir_mode_0700(dest);
         for rel in &dirs {
-            fs::create_dir_all(data_root.join(rel_path_from_slash(rel)?))?;
+            create_dir_0700(&data_root.join(rel_path_from_slash(rel)?))?;
         }
         let mut manifest = Manifest {
-            version: 2,
+            version: 3,
             kind: if opts.incremental_from.is_some() {
                 "incremental".to_string()
             } else {
@@ -2877,6 +3425,14 @@ pub fn backup_online(
             },
             wal_seq: Some(snap.seq),
             term: Some(snap.term),
+            lineage_id: state.lineage_id(),
+            base_crc: snap.base_record_crc,
+            mode: if state.is_raft_mode() {
+                "raft".to_string()
+            } else {
+                "manual".to_string()
+            },
+            node_id: state.node_id(),
             tables,
             incr_from: opts.incremental_from.as_ref().map(|p| {
                 fs::canonicalize(p)
@@ -2899,7 +3455,7 @@ pub fn backup_online(
                     "snapshot file {rel:?} missing from staging tree"
                 )));
             }
-            let (size, crc) = file_crc(&staging_path)?;
+            let (size, crc, sha256) = file_crc(&staging_path)?;
             let source_mtime = {
                 let sp = root.join(rel_path_from_slash(&rel)?);
                 let m = mtime_ms_of(&sp);
@@ -2910,17 +3466,24 @@ pub fn backup_online(
                 }
             };
             let referenced = match parent_map.get(&rel) {
-                Some(p) => p.size == size && p.crc == crc && p.mtime_ms == source_mtime,
+                Some(p) => {
+                    p.size == size
+                        && p.crc == crc
+                        && p.mtime_ms == source_mtime
+                        && (p.sha256.is_empty() || p.sha256 == sha256)
+                }
                 None => false,
             };
             if !referenced {
                 let to = data_root.join(rel_path_from_slash(&rel)?);
                 create_parent_dirs(&to)?;
                 match fs::rename(&staging_path, &to) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        set_file_mode_0600(&to);
+                    }
                     Err(_) => {
-                        let (s2, c2) = copy_file_crc(&staging_path, &to)?;
-                        if s2 != size || c2 != crc {
+                        let (s2, c2, sha2) = copy_file_crc(&staging_path, &to)?;
+                        if s2 != size || c2 != crc || sha2 != sha256 {
                             return Err(corrupt(format!(
                                 "copy of {rel:?} did not match snapshot bytes"
                             )));
@@ -2934,11 +3497,13 @@ pub fn backup_online(
                 size,
                 crc,
                 mtime_ms: source_mtime,
+                sha256,
                 referenced,
             });
         }
         manifest.files.sort_by(|a, b| a.rel.cmp(&b.rel));
         write_manifest(dest, &manifest)?;
+        tighten_tree_modes(dest);
         let verify = verify_backup(dest)?;
         Ok(BackupReport {
             dest: dest.to_path_buf(),
@@ -3021,14 +3586,165 @@ pub struct ArchiveReport {
     pub bytes: u64,
 }
 
+/// File name of the WAL lineage marker inside an archive directory
+/// (HIGH-6): one `lineage_id` token per line, written by the
+/// archiver. PITR compares it with the base backup's lineage.
+pub const WAL_LINEAGE_FILE: &str = ".esuyo-wal-lineage";
+
+/// First seq encoded in a segment file name (`<first_seq:020>.seg`).
+fn segment_first_seq(path: &Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    stem.parse::<u64>().ok()
+}
+
+/// Valid frame prefix of a WAL segment file (HIGH-5): frames are
+/// `[len u32 LE][crc32c u32 LE][term u64][seq u64][kind u8][payload]`
+/// with `len` counting everything after the length field and the CRC
+/// covering `term..payload`. Returns `(valid_len, crc32c_of_prefix)`
+/// for the longest prefix of complete, CRC-valid, seq-contiguous
+/// frames starting at the segment's first seq. The active segment is
+/// preallocated to its full configured size, so its physical length
+/// never changes while it grows — the valid prefix is the only
+/// length that tells the truth, and stopping at the first invalid
+/// frame also drops any torn tail the writer has not finished.
+fn wal_valid_prefix(path: &Path) -> OpsResult<(u64, u32)> {
+    use std::io::Read;
+    let Some(mut expect_seq) = segment_first_seq(path) else {
+        return Ok((0, 0));
+    };
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Crc32c::new();
+    let mut valid_len = 0u64;
+    loop {
+        let mut header = [0u8; 8];
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(_) => break,
+        }
+        let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let crc_stored = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        // body = frame minus len+crc fields: len-4 bytes must exist.
+        if !(21..=(1usize << 31)).contains(&len) {
+            break;
+        }
+        let body_len = len - 4;
+        let mut body = vec![0u8; body_len];
+        if file.read_exact(&mut body).is_err() {
+            break;
+        }
+        if crc32c(&body) != crc_stored {
+            break;
+        }
+        let seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0u8; 8]));
+        if seq != expect_seq {
+            break;
+        }
+        hasher.update(&header);
+        hasher.update(&body);
+        valid_len += 8 + body_len as u64;
+        expect_seq = expect_seq.saturating_add(1);
+    }
+    Ok((valid_len, hasher.finish()))
+}
+
+/// Copy the valid prefix (see [`wal_valid_prefix`]) of `src` to
+/// `dst` via tmp+rename, verifying length + CRC of the copy.
+/// Returns `(valid_len, crc)` of the prefix.
+fn copy_valid_prefix(src: &Path, dst: &Path, valid_len: u64, expect_crc: u32) -> OpsResult<()> {
+    use std::io::{Read, Write};
+    let mut input = fs::File::open(src)?;
+    let tmp = dst.with_extension(format!("tmp-{}", unique_tmp_suffix()));
+    let mut output = fs::File::create(&tmp)?;
+    set_file_mode_0600(&tmp);
+    let mut hasher = Crc32c::new();
+    let mut remaining = valid_len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining.min(buf.len() as u64)) as usize;
+        let n = input.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    output.sync_all()?;
+    drop(output);
+    if remaining != 0 || hasher.finish() != expect_crc {
+        let _ = fs::remove_file(&tmp);
+        return Err(corrupt(format!(
+            "archived WAL copy of {} failed its CRC/length check",
+            src.display()
+        )));
+    }
+    fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+/// Read the lineage id recorded by `archive_wal_segments_with_lineage`
+/// in `archive_dir`, if any (HIGH-6).
+fn read_archive_lineage(archive_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(archive_dir.join(WAL_LINEAGE_FILE)).ok()?;
+    let id = text.trim().lines().next()?.trim().to_string();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// Lineage id of the WAL in `wal_dir`, read from the sibling
+/// `.repl_state` the data root carries (`<root>/wal` layout), if
+/// present. Used by [`archive_wal_segments`] when the caller does
+/// not pass one explicitly.
+fn lineage_of_wal_dir(wal_dir: &Path) -> Option<String> {
+    for cand in [
+        wal_dir.parent().map(|p| p.join(".repl_state")),
+        Some(wal_dir.join(".repl_state")),
+    ] {
+        let Some(path) = cand else { continue };
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("lineage_id=") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Copy WAL segments from `wal_dir` into `archive_dir` (sealed
-/// segments are immutable; the active segment is copied over each
-/// time it grew, via tmp + rename). Already-archived segments of
-/// the same size are skipped. This is the continuous-archiving half
-/// of point-in-time recovery: run it periodically (the server's
-/// `--archive-wal` does), then retain/prune the source WAL freely.
+/// segments are immutable; the active segment's *valid prefix* is
+/// re-copied on every cycle as it grows — HIGH-5: the active
+/// segment file is preallocated, so its physical length is
+/// constant and a length-based skip froze the archive at whatever
+/// prefix existed when it was first copied). Each copy is length-
+/// and CRC-checked against the parsed valid prefix and published
+/// tmp+rename. Already-archived segments whose archived length
+/// already equals the current valid prefix are skipped. This is
+/// the continuous-archiving half of point-in-time recovery: run it
+/// periodically (the server's `--archive-wal` does), then
+/// retain/prune the source WAL freely.
 pub fn archive_wal_segments(wal_dir: &Path, archive_dir: &Path) -> OpsResult<ArchiveReport> {
-    fs::create_dir_all(archive_dir)?;
+    archive_wal_segments_with_lineage(wal_dir, archive_dir, lineage_of_wal_dir(wal_dir).as_deref())
+}
+
+/// [`archive_wal_segments`] with the source timeline's lineage id
+/// recorded in the archive (HIGH-6). The server's archiver passes
+/// the live repl state's id; the plain form reads it from the
+/// sibling `.repl_state` when available.
+pub fn archive_wal_segments_with_lineage(
+    wal_dir: &Path,
+    archive_dir: &Path,
+    lineage_id: Option<&str>,
+) -> OpsResult<ArchiveReport> {
+    create_dir_0700(archive_dir)?;
     let mut segs: Vec<PathBuf> = Vec::new();
     if wal_dir.is_dir() {
         for entry in fs::read_dir(wal_dir)? {
@@ -3045,23 +3761,94 @@ pub fn archive_wal_segments(wal_dir: &Path, archive_dir: &Path) -> OpsResult<Arc
         bytes: 0,
     };
     for src in segs {
-        let name = src.file_name().unwrap_or_default().to_string_lossy();
-        let dst = archive_dir.join(&*name);
-        let src_len = fs::metadata(&src)?.len();
+        let name = src
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let dst = archive_dir.join(&name);
+        let (valid_len, prefix_crc) = wal_valid_prefix(&src)?;
+        if valid_len == 0 {
+            report.skipped += 1;
+            continue;
+        }
         if let Ok(m) = fs::metadata(&dst) {
-            if m.len() == src_len {
+            if m.len() == valid_len {
+                // Length matches the current valid prefix: nothing
+                // new to archive. (Content equality for a same-
+                // length rewrite is covered at PITR time by the
+                // per-record CRCs and the lineage/anchor checks.)
                 report.skipped += 1;
                 continue;
             }
         }
-        let tmp = archive_dir.join(format!(".{name}.tmp-{}", std::process::id()));
-        let (size, _crc) = copy_file_crc(&src, &tmp)?;
-        let _ = size;
-        fs::rename(&tmp, &dst)?;
+        copy_valid_prefix(&src, &dst, valid_len, prefix_crc)?;
         report.copied += 1;
-        report.bytes += src_len;
+        report.bytes += valid_len;
+    }
+    if let Some(id) = lineage_id.filter(|s| !s.is_empty()) {
+        let path = archive_dir.join(WAL_LINEAGE_FILE);
+        let want = format!("{id}\n");
+        let current = fs::read_to_string(&path).unwrap_or_default();
+        if current != want {
+            let tmp = archive_dir.join(format!(".{WAL_LINEAGE_FILE}.tmp-{}", unique_tmp_suffix()));
+            fs::write(&tmp, &want)?;
+            set_file_mode_0600(&tmp);
+            fs::rename(&tmp, &path)?;
+        }
     }
     Ok(report)
+}
+
+/// Anchor identity of archived WAL record `seq` (HIGH-6): scans
+/// segment files' valid frame prefixes for the record and returns
+/// `(term, crc32c(payload))` — the payload CRC is the same value a
+/// snapshot manifest records as `base_crc` for that seq. `None`
+/// when the archive does not hold the record.
+fn archive_record_anchor(archive_dir: &Path, seq: u64) -> Option<(u64, u32)> {
+    use std::io::Read;
+    let mut segs: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(archive_dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.extension().map(|e| e == "seg").unwrap_or(false) && p.is_file() {
+            segs.push(p);
+        }
+    }
+    segs.sort();
+    for path in segs {
+        let Some(mut _expect) = segment_first_seq(&path) else {
+            continue;
+        };
+        let Ok(mut file) = fs::File::open(&path) else {
+            continue;
+        };
+        loop {
+            let mut header = [0u8; 8];
+            if file.read_exact(&mut header).is_err() {
+                break;
+            }
+            let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+            let crc_stored = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+            if !(21..=(1usize << 31)).contains(&len) {
+                break;
+            }
+            let mut body = vec![0u8; len - 4];
+            if file.read_exact(&mut body).is_err() || crc32c(&body) != crc_stored {
+                break;
+            }
+            let rec_seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0u8; 8]));
+            if rec_seq == seq {
+                let term = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0u8; 8]));
+                // Payload = frame body after term+seq+kind.
+                return Some((term, crc32c(&body[17..])));
+            }
+            _expect = _expect.saturating_add(1);
+            if rec_seq > seq {
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// Point-in-time restore: restore the base backup `src_backup`
@@ -3089,6 +3876,47 @@ pub fn restore_backup_until(
         return Err(invalid(format!(
             "until seq {until_seq} is before the base backup wal_seq {base_seq}"
         )));
+    }
+    // HIGH-6: refuse a foreign timeline's archive before touching
+    // the target. Two independent checks, either of which is
+    // conclusive when present: (1) the lineage id the archiver
+    // recorded in the archive vs the base backup's lineage;
+    // (2) the anchor record at `base_seq` — the archive's record
+    // there must carry the payload CRC the backup recorded
+    // (`base_crc`). A manually copied archive has no lineage file
+    // and is judged by the anchor alone; a legacy v2 backup has
+    // neither and replays unchecked (documented limitation — new
+    // backups always carry both).
+    if until_seq > base_seq {
+        let leaf = &resolved.leaf;
+        if let Some(archive_lineage) = read_archive_lineage(archive_wal) {
+            if !leaf.lineage_id.is_empty() && archive_lineage != leaf.lineage_id {
+                return Err(corrupt(format!(
+                    "point-in-time recovery refused: WAL archive lineage {archive_lineage:?} \
+                     does not match base backup lineage {:?} (foreign timeline)",
+                    leaf.lineage_id
+                )));
+            }
+        }
+        if let Some(want_crc) = leaf.base_crc {
+            if base_seq > 0 {
+                match archive_record_anchor(archive_wal, base_seq) {
+                    Some((_term, payload_crc)) if payload_crc == want_crc => {}
+                    Some(_) => {
+                        return Err(corrupt(format!(
+                            "point-in-time recovery refused: archived WAL record {base_seq} \
+                             does not match the base backup's record (foreign timeline)"
+                        )));
+                    }
+                    None => {
+                        return Err(corrupt(format!(
+                            "point-in-time recovery: archived WAL record {base_seq} is missing \
+                             (archive does not cover the base seq); refusing to restore past it"
+                        )));
+                    }
+                }
+            }
+        }
     }
     let dest_existed = dest.exists();
     let report = restore_backup(src_backup, dest)?;
@@ -3127,6 +3955,8 @@ pub fn restore_backup_until(
         state
             .force_set_applied_persisted(base_seq)
             .map_err(|e| OpsError::Invalid(format!("pitr: cannot set base seq: {e}")))?;
+        let mut last_term = resolved.leaf.term.unwrap_or(1);
+        let mut last_crc = resolved.leaf.base_crc;
         for seq in (base_seq + 1)..=until_seq {
             let rec = wal
                 .read_at(seq)
@@ -3139,6 +3969,10 @@ pub fn restore_backup_until(
                          (archive gap); refusing to restore past it"
                     ))
                 })?;
+            last_term = rec.term;
+            last_crc = crate::repl::record::encode_payload(&rec.kind)
+                .ok()
+                .map(|p| crc32c(&p));
             engine.apply_log_record(&rec).map_err(|e| {
                 OpsError::Invalid(format!("pitr: archived WAL seq {seq} does not apply: {e}"))
             })?;
@@ -3146,12 +3980,20 @@ pub fn restore_backup_until(
         drop(engine);
         drop(state);
         // Leave a plain data tree (like an offline restore): the
-        // replay scaffolding WAL/repl-state are removed so the
-        // restored directory opens standalone without a phantom
-        // replica role.
+        // replay scaffolding WAL is removed, and the seeded
+        // `.repl_state` the plain restore wrote is replaced with
+        // one anchored at `until_seq` (MED-3) so the tree reports
+        // the recovered position instead of seq 0.
         let _ = fs::remove_dir_all(dest.join("wal"));
         let _ = fs::remove_file(dest.join(".repl_state"));
         let _ = fs::remove_file(dest.join(".repl_state.tmp"));
+        write_seeded_repl_state(
+            dest,
+            until_seq,
+            last_term,
+            last_crc,
+            &resolved.leaf.lineage_id,
+        )?;
         Ok(())
     })();
     if let Err(e) = replay {

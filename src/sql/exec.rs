@@ -2587,6 +2587,14 @@ fn execute_backup(
     rate_limit_mb_s: u64,
     cancel: Option<Arc<CancelToken>>,
 ) -> Result<QueryResult> {
+    // HIGH-4 defence in depth (the `sql/mod.rs` funnel refuses
+    // first, before any staging publish): never ship a backup from
+    // inside an explicit transaction block.
+    if engine.explicit_tx_is_active_current() {
+        return Err(Error::InExplicitTransaction(
+            "BACKUP cannot run inside a transaction block".to_string(),
+        ));
+    }
     let opts = crate::ops::OnlineBackupOptions {
         incremental_from: incremental_from.map(std::path::PathBuf::from),
         rate_limit_mb_s,

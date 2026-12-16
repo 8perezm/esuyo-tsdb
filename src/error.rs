@@ -282,6 +282,13 @@ pub enum Error {
     /// PostgreSQL as SQLSTATE `40P01` (deadlock_detected).
     #[error("deadlock detected: {0}")]
     DeadlockDetected(String),
+
+    /// A statement PostgreSQL forbids inside a transaction block
+    /// (currently `BACKUP TO`, HIGH-4) was issued inside an explicit
+    /// `BEGIN`. Surfaced over PostgreSQL as SQLSTATE `25001`
+    /// (`active_sql_transaction`), as in PostgreSQL.
+    #[error("{0}")]
+    InExplicitTransaction(String),
 }
 
 /// Convenience alias used throughout the crate.

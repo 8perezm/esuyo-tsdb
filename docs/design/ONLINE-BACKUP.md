@@ -29,19 +29,34 @@ consistency cut — there is no second copy path to drift:
 - Append-only column files are copied truncated to exactly their
   published visible row counts at the cut, so a tail appended
   after the fence can never leak in.
-- Open-transaction staging files follow the snapshot `open_tx`
-  rules; an uncommitted COPY publishes nothing.
+- For a *backup* (unlike a replication snapshot meant for replay),
+  open-transaction staging is excluded entirely
+  (`SnapshotCopyOptions::exclude_open_tx_staging`): the ship loop
+  takes committed state only. Replication snapshots keep the
+  `open_tx` rules; an uncommitted COPY publishes nothing either way.
+  Superseded layout generations (non-live `gen-*` dirs at the cut)
+  are likewise skipped by the backup ship loop instead of failing
+  it — the snapshot-entry-vs-staging-tree mismatch behind the
+  under-load and post-ALTER backup failures.
 - The phase-2 copy holds only the seal-publish guard + catalog
   read guard, so writers keep running. `SnapshotCopyOptions` adds
   rate pacing (MiB/s), a progress callback, and cooperative
   cancellation around the identical copy loop.
 
-The snapshot tree is then shipped as a **v2 backup manifest**
-(additive on v1; v1 offline backups still verify/restore):
-`wal_seq`, `term`, `kind`, per-table logical stats (row count +
+The snapshot tree is then shipped as a **v3 backup manifest**
+(additive on v2/v1; v1/v2 backups still verify/restore):
+`wal_seq`, `term`, `kind`, the WAL lineage id, `base_crc` (payload
+CRC32C of the record at `wal_seq`), source mode/node id, per-table
+logical stats (row count +
 CRC32C over sorted text rows, computed from a static open of the
-staging tree), and per-file size/CRC/source-mtime entries.
-Sizes/CRCs are recomputed from the shipped staging bytes. The
+staging tree), and per-file size/CRC/SHA-256/source-mtime entries.
+Sizes/CRCs/SHA-256s are recomputed from the shipped staging bytes,
+and plain verify/restore check the SHA-256 whenever recorded —
+CRC32C alone is linearly patchable, so CRC-only integrity was not
+enough on the default path. The tree is written `0700`/`0600`
+regardless of umask (a backup is a full data copy), and concurrent
+backups to one destination are serialised process-wide so a failing
+sibling cannot delete a completed backup. The
 manifest is written tmp+rename **last**: a killed backup has no
 manifest and is refused as incomplete; a failed backup removes
 everything it created.
@@ -63,6 +78,13 @@ gateway classifies `BACKUP` as leader-bound `Write`, so backing up
 follower's pg listener directly (documented in OPERATIONS.md);
 there is no backup-specific gateway routing.
 
+`BACKUP` inside an explicit transaction block is refused with
+SQLSTATE `25001` ("BACKUP cannot run inside a transaction block"),
+checked in the SQL funnel before any publish-first staging flush
+(and again in the executor as defence in depth) — a backup must
+never ship staged rows a later `ROLLBACK` would erase. The refusal
+error aborts the enclosing block, as any statement error does.
+
 `esuyo-server admin backup --online <dest>` is a thin client over
 that statement (`tokio-postgres`, now a server-feature runtime
 dependency). Progress callbacks exist in the library API but are
@@ -71,10 +93,17 @@ not streamed over the wire; the CLI prints the final result row.
 ### Incremental backups
 
 A child backup references (does not copy) every file that is
-unchanged since its parent: same size, same CRC, and same recorded
-source mtime. Everything else is copied. The child manifest stores
+unchanged since its parent: same size, same CRC, same SHA-256
+(where recorded), and same recorded source mtime. Everything else
+is copied. The effective file set of a chain is exactly the **leaf**
+manifest's files/dirs, with `reffile` entries resolved to the
+nearest ancestor that holds them (size/CRC/SHA checked): files
+that exist only in an ancestor — e.g. a dropped table's generation
+between parent and child — are not materialised on restore. (The
+previous root→leaf union overlay resurrected exactly those files.)
+The child manifest stores
 `incr_from <absolute parent path> <parent manifest CRC>`; restore
-and verify resolve the chain root→leaf, refusing loudly on a
+and verify resolve the chain, refusing loudly on a
 missing parent, parent CRC mismatch, a referenced file the chain
 does not hold with the recorded size/CRC, or a cycle. A
 sibling-relocation fallback (same directory name next to the child)
@@ -84,20 +113,36 @@ tolerates moving a whole backup set, still CRC-checked.
 
 `--archive-wal <dir>` runs a background archiver thread in
 `esuyo-server` copying WAL segments (tmp+rename; the active
-segment is re-copied as it grows). `restore --until <wal_seq>
+segment's *valid frame prefix* — complete, CRC-valid,
+seq-contiguous frames — is re-copied on every cycle as it grows:
+the active segment is preallocated, so length-based skipping
+froze the archive at its first snapshot). Each copy is length-
+and CRC-verified against the parsed prefix. The archiver records
+the source timeline's lineage id in the archive
+(`.esuyo-wal-lineage`). `restore --until <wal_seq>
 --wal-dir <archive>` restores an online base backup and replays
 records `base_seq+1 ..= until_seq` through the normal replication
 apply path (`Engine::apply_log_record`) on a temporary replica
-scaffolding, then removes the scaffolding so the result opens as a
-plain data directory. Replay stops exactly at the seq boundary;
+scaffolding, then removes the scaffolding WAL and leaves a plain
+data directory whose seeded `.repl_state` is anchored at
+`until_seq`. Replay stops exactly at the seq boundary;
 transaction atomicity is inherited from the apply path (a
 transaction whose commit record is past the cut is not published).
 An archive gap refuses loudly and removes the partial tree.
+PITR also refuses a **foreign timeline** before touching the
+target: archive lineage ≠ base-backup lineage, or the archived
+record at `base_seq` not matching the backup's `base_crc`, is a
+hard refusal (either check is conclusive when present; a legacy
+v2 base with neither replays unchecked — documented limitation).
 
 **Not delivered:** the timestamp form of `--until`. WAL records
 carry no wall-clock commit timestamp, so only numeric seq targets
 are accepted; the CLI says so instead of guessing. Also not
-delivered: backup encryption, and progress streaming over the wire.
+delivered: backup encryption, progress streaming over the wire,
+and client-disconnect cancellation — killing `admin backup
+--online` does not stop the server-side backup (no wire-level
+cancel sink exists in the pg layer for it); the backup completes
+and lands valid, which operators must not mistake for an abort.
 
 ### Tiered storage
 
@@ -113,13 +158,26 @@ See `docs/OPERATIONS.md` §2, "Restoring one cluster node from an
 online backup": take an online backup (preferably from a
 follower), stop only the broken node, restore into its directory,
 start it with its normal replication flags; its persisted applied
-seq is the backup's `wal_seq` and normal snapshot/WAL catch-up
-converges it. Never run the restored copy beside its still-live
-original (shared identity/lineage).
+seq is the backup's `wal_seq` (restore seeds `.repl_state` with
+applied/synced = `wal_seq`, the snapshot base at the same seq, and
+the source lineage — no copied mode/node lines) and normal
+snapshot/WAL catch-up converges it. Never run the restored copy
+beside its still-live original (shared identity/lineage).
+
+**New Raft cluster from a backup:** restore into the first node's
+directory and start the cluster (fresh or reused ids). Raft startup
+recognizes the restored shape (empty WAL, applied == snapshot base,
+no Raft meta coverage) and seeds the log base — WAL floor reset to
+`wal_seq`, base LogId recorded purged/snapshot/snapshot_installed/
+committed — before damaged-log reconciliation, so the restored
+prefix reports as applied history, the node can win election over
+empty peers, and followers behind the base converge by snapshot
+install. Any other shape (existing log history or meta coverage)
+is left to the normal startup paths.
 
 ## Verification status (honest)
 
-Covered by `tests/backup_online.rs` (10 tests: online backup vs
+Covered by `tests/backup_online.rs` (21 tests: online backup vs
 the WAL-prefix oracle under concurrent writers; quiesced prefix
 equality incl. DELETE/SEAL/UPDATE; incremental chain restore +
 broken-chain refusal; manifest-less (killed) backup refusal; deep
@@ -127,7 +185,15 @@ verify pass + tampered-data refusal; PITR to base/after seqs incl.
 UPDATE/DELETE replay and gap refusal; restored-backup +
 WAL-tail-replay convergence; SQL `BACKUP TO` happy path, syntax
 refusals, in-memory refusal, rate-limited backup, and BACKUP over
-the extended protocol). Gates run on Linux: `cargo fmt --check`
+the extended protocol; plus the review-fix regressions: clustered
+ALTER then backup, DROP+CREATE incremental non-resurrection,
+BEGIN…BACKUP refusal (25001, both variants), mixed-load backup
+loop, archiver active-prefix growth with PITR at every seq,
+foreign-timeline PITR refusal, concurrent same-destination
+backups, CRC-collision tamper caught by plain verify, seeded
+restored `applied_seq`, orphan-staging sweep, and tightened
+backup modes). Raft log-base seeding from a restored backup is
+covered by a unit test in `src/repl/raft.rs`. Gates run on Linux: `cargo fmt --check`
 clean; `cargo clippy --all-features --all-targets -- -D warnings`
 clean; full `cargo test --all-features --no-fail-fast` green
 (549 lib unit tests + all integration binaries, incl.

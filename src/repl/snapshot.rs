@@ -302,6 +302,16 @@ pub struct SnapshotCopyOptions {
     pub progress: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
     /// Cooperative cancellation checked between files/chunks.
     pub cancel: Option<std::sync::Arc<crate::sql::CancelToken>>,
+    /// Online-backup mode: exclude ALL open-transaction staging
+    /// (`.seg-<txid>--*`, `.copy-tmp-<txid>`) instead of copying the
+    /// staging of transactions listed in the `open_tx` section. A
+    /// backup must contain committed state only: staging copied into
+    /// a backup tree would be published as committed rows when the
+    /// restored tree is opened (HIGH-4), and races the publishing
+    /// transaction's rename during the copy (HIGH-1). Replication
+    /// snapshots keep the default (`false`): the follower replays
+    /// the log after install and redo-truncates staging.
+    pub exclude_open_tx_staging: bool,
 }
 
 pub fn create_snapshot(
@@ -495,7 +505,14 @@ pub fn create_snapshot_opts(
     // `seq + 1`). Captured under the same repl write lock, so the
     // list matches the files being copied.
     let open_tx_section = engine.snapshot_open_txs();
-    let open_txids: HashSet<u64> = open_tx_section.iter().map(|t| t.txid).collect();
+    // Backup mode (HIGH-1/HIGH-4): no transaction staging is copied
+    // at all, so the plan's skip set is empty regardless of which
+    // transactions are open at the cut.
+    let open_txids: HashSet<u64> = if copy_opts.exclude_open_tx_staging {
+        HashSet::new()
+    } else {
+        open_tx_section.iter().map(|t| t.txid).collect()
+    };
     visible_section.sort_by(|a, b| (&a.table, &a.date).cmp(&(&b.table, &b.date)));
     tables_section.sort_by(|a, b| a.name.cmp(&b.name));
     if let Some(wal) = state.wal() {
@@ -578,11 +595,64 @@ pub fn create_snapshot_opts(
         /// install a tree missing visible rows).
         vanish_ok: bool,
     }
+    // Live generation dirs at the capture instant (HIGH-1/HIGH-2):
+    // for every partition carrying a `CURRENT` pointer, resolve its
+    // storage dir under the same locks that freeze generation flips
+    // (seal-publish guard + catalog read guard), so the set is
+    // pinned atomically with respect to segment publish/roll and
+    // compaction. Files under any other `gen-*` dir belong to a
+    // superseded (or not-yet-published) generation: the deferred
+    // cleanup sweep unlinks them outside the seal-publish guard at
+    // any moment, and a snapshot/backup that listed them would
+    // either race that unlink or ship dead generations the
+    // restored engine must then clean up. Install resolves storage
+    // exclusively through `CURRENT`, so superseded generations are
+    // never needed in the copy.
+    let mut live_gen_dirs: HashSet<String> = HashSet::new();
+    for f in &files {
+        if f.file_name()
+            .is_some_and(|n| n == crate::partition::CURRENT_FILE)
+        {
+            if let Some(part_root) = f.parent() {
+                let storage = crate::partition::resolve_storage_dir(part_root);
+                if let Ok(rel) = storage.strip_prefix(&root) {
+                    let rel_s = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    live_gen_dirs.insert(rel_s);
+                }
+            }
+        }
+    }
     let mut plan: Vec<CopyItem> = Vec::new();
     for file in files {
         let rel = file.strip_prefix(&root).unwrap_or(&file).to_path_buf();
         if is_skipped_rel(&rel, &open_txids) {
             continue;
+        }
+        // Superseded / unpublished generation (see `live_gen_dirs`
+        // above): not referenced by the captured tree and subject
+        // to the outside-guard cleanup sweep — never list it.
+        {
+            let mut prefix = String::new();
+            let mut superseded = false;
+            for comp in rel.components() {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(&comp.as_os_str().to_string_lossy());
+                if comp.as_os_str().to_string_lossy().starts_with("gen-")
+                    && !live_gen_dirs.contains(&prefix)
+                {
+                    superseded = true;
+                    break;
+                }
+            }
+            if superseded {
+                continue;
+            }
         }
         let fname = file
             .file_name()

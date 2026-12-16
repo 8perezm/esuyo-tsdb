@@ -1842,6 +1842,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::PayloadTooLong => "54000",
         EngineError::LockNotAvailable(_) => "55P03",
         EngineError::DeadlockDetected(_) => "40P01",
+        EngineError::InExplicitTransaction(_) => "25001",
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",

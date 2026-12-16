@@ -145,7 +145,20 @@ replicated: it works on a follower too (point `--addr` at the
 follower's pg listener; `BACKUP` is leader-bound through the
 gateway, so a gateway address always lands on the leader). Over the
 wire it is authorized against the configured admin user (`42501`
-otherwise) on both the simple and extended protocols. In SQL directly:
+otherwise) on both the simple and extended protocols. `BACKUP` is
+refused inside an explicit transaction block
+(`BEGIN` … `BACKUP TO` → SQLSTATE `25001`, "BACKUP cannot run inside
+a transaction block", as in PostgreSQL): a backup ships committed
+state only and never staged rows a later `ROLLBACK` would erase;
+the refusal also aborts the enclosing block. Killing the
+`admin backup --online` client does **not** cancel the server-side
+backup — it runs to completion on the server; treat client kill as
+"backup may still appear", not as an abort. Backup trees are
+written with tightened permissions (`0700` directories, `0600`
+files) regardless of the server umask, because a backup is a full
+data copy. Concurrent backups to the *same* destination are
+serialised: exactly one succeeds and the destination stays valid.
+In SQL directly:
 
 ```sql
 BACKUP TO '/var/backups/esuyo-2026-12-13';
@@ -173,7 +186,11 @@ Library engines need replication state for the cut: every
 
 `--incremental-from <previous backup>` (or the SQL form) references
 files unchanged since the parent — same size, same source mtime,
-same CRC — instead of copying them: the child manifest carries
+same CRC and (v3 manifests) same SHA-256 — instead of copying them.
+The effective file set of a chain is exactly the **leaf** manifest's
+files, with `reffile` entries resolved to the holding ancestor;
+files that exist only in an ancestor (e.g. a dropped table's
+generation) are never copied on restore. The child manifest carries
 `reffile` entries and an `incr_from` pointer (absolute parent path +
 parent manifest CRC) and the bytes stay in the parent's `data/`.
 Keep the whole chain together; copy/move chains as a unit (a
@@ -186,8 +203,19 @@ before touching any target. Anything changed or new is copied.
 ### Point-in-time recovery (WAL archiving + `--until`)
 
 Run the server with `--archive-wal <dir>` to continuously archive
-WAL segments (sealed segments are immutable; the active segment is
-re-copied as it grows). Then:
+WAL segments (sealed segments are immutable; the active segment's
+*valid frame prefix* is re-copied on every cycle as it grows — the
+active segment file is preallocated, so its physical length never
+changes while it grows; each archived copy is length- and
+CRC-checked and published tmp+rename). The archiver records the
+source timeline's lineage id in the archive
+(`.esuyo-wal-lineage`). PITR **refuses a foreign timeline**: if the
+archive's lineage id differs from the base backup's, or the archived
+record at the base seq does not carry the payload CRC the backup
+recorded (`base_crc`), the restore is refused before touching the
+target. (Legacy v2 base backups carry neither lineage nor anchor
+and replay unchecked — a documented limitation; new backups always
+carry both.) Then:
 
 ```
 esuyo-server admin restore <online-backup> <new-data-dir> --until <wal_seq> --wal-dir <archive>
@@ -223,21 +251,31 @@ A backup is a directory containing:
 ```
 
 The manifest is tab-separated text. Offline backups write v1;
-online/incremental backups write the additive v2 (v1 backups still
-restore and verify in this build):
+online/incremental backups write the additive v3 (v1/v2 backups
+still restore and verify in this build; v2 file lines carry no
+SHA-256 and are judged by CRC+size+mtime only):
 
 ```
-esuyo-backup\t1|2
+esuyo-backup\t1|2|3
 created_unix_ms\t<milliseconds>
-kind\tonline|incremental|offline               (v2 only)
-wal_seq\t<n>   term\t<n>                        (v2 only, online/incr)
-table\t<name>\t<rows>\t<content crc32c>         (v2 only, per table)
+kind\tonline|incremental|offline                  (v2+ only)
+wal_seq\t<n>   term\t<n>                           (v2+ only, online/incr)
+lineage\t<wal lineage id>                          (v3 only, online/incr)
+base_crc\t<crc32c hex of payload of record wal_seq> (v3 only, online/incr)
+mode\t<manual|raft>   node\t<node id>              (v3 only, online/incr)
+table\t<name>\t<rows>\t<content crc32c>            (v2+ only, per table)
 incr_from\t<absolute parent path>\t<parent manifest crc32c>   (incremental only)
-dir\t<escaped relative path>            (one per directory)
+dir\t<escaped relative path>                       (one per directory)
 file\t<crc32c hex>\t<bytes>\t<escaped relative path>   (one per file, v1)
 file|reffile\t<crc32c hex>\t<bytes>\t<source mtime ms>\t<escaped path>   (v2)
+file|reffile\t<crc>\t<size>\t<mtime ms>\t<sha256>\t<path>     (v3)
 end\t<file count>\t<total bytes>\t<manifest crc32c>
 ```
+
+v3 plain `verify`/`restore` check the per-file **SHA-256** whenever
+recorded, so a same-size/same-CRC32C content patch (CRC32C is
+linearly patchable) is caught on the default path, not only by
+`--deep`.
 
 The trailing CRC covers every preceding line, so a tampered or
 truncated manifest is detected as well as tampered data files.
@@ -322,7 +360,7 @@ online path (or the equivalent replication snapshot), covered by
    the symbol dictionary and the WAL even when its own CRC passes.
 2. **Online backup (running server).** `admin backup --online`
    (SQL `BACKUP TO`) reuses the replication snapshot cut below and
-   ships it as a v2 backup at a recorded `wal_seq`: writers keep
+   ships it as a v3 backup at a recorded `wal_seq`: writers keep
    running, append-only files are copied only to their visible
    prefixes, and the restored tree equals exactly the WAL prefix
    state at that seq (see the limits below).
@@ -417,9 +455,16 @@ do not edit it in place.
 
 ### Raft / replication cautions
 
-The backup contains everything in the data dir except the `.lock`
-file, including `.repl_state`, the WAL directory and any Raft state
-files. Restoring
+An **offline** backup contains everything in the data dir except
+the `.lock` file, including `.repl_state`, the WAL directory and
+any Raft state files. An **online** backup ships the data tree
+only (committed state at `wal_seq`; no WAL), and restore seeds a
+fresh `.repl_state` with `applied_seq`/`synced_seq`/`last_write_seq`
+= the backup `wal_seq`, the snapshot base (`snap_base_*`) at the
+same seq, and the source WAL lineage — deliberately without copied
+`mode`/`node_id` lines, so the restored tree reports the recovered
+position instead of seq 0 and joins under its own configured
+identity. Restoring
 is therefore "rewind this node to the backed-up state", perfect for
 disaster recovery of a whole cluster taken while stopped. For
 re-joining a *live* cluster, prefer a fresh data dir and let
@@ -431,8 +476,11 @@ restore.
 
 ### Restoring one cluster node from an online backup
 
-The backup contains the node's `.repl_state`/WAL lineage files, so
-a restored tree is that node *as of* `wal_seq`. To rebuild one
+An online backup ships the data tree only; restore seeds a
+`.repl_state` anchored at the backup's `wal_seq` (applied seq =
+snapshot base, carrying the source lineage id but no copied
+mode/node identity), so a restored tree is that node's data *as of*
+`wal_seq` under its own configured identity. To rebuild one
 member without stopping the cluster:
 
 1. Take (or reuse) an online backup from any live node — prefer a
@@ -450,6 +498,19 @@ member without stopping the cluster:
 4. Verify convergence (`SHOW esuyo_status`, applied seq == leader,
    row counts) before returning the node to service.
 
+**Bootstrapping a brand-new Raft cluster from an online backup.**
+Restore the backup into the first node's data dir and start the
+cluster (fresh or reused node ids both work). Raft startup recognizes
+the restored-backup shape (empty WAL, `applied_seq` == the seeded
+snapshot base, no Raft meta coverage yet) and seeds the log base:
+the WAL floor is reset to `wal_seq` and the base log id is recorded
+as purged/snapshot/committed, so the restored node reports the
+backup prefix as already-applied history, wins election over empty
+peers, and followers that cannot match the base are healed by
+snapshot install. New entries append at `wal_seq + 1` on every node.
+This seeding runs only for that exact shape — a node that already
+has log history or Raft meta coverage is untouched.
+
 Do **not** start the restored copy *beside* its still-live original
 as an additional node: it shares node identity/lineage. Replace
 the original node with the restored copy, or give it a fresh
@@ -465,16 +526,25 @@ snapshot cut (`repl::snapshot::create_snapshot_opts`). A brief
 fence (snapshot gate + repl write lock) picks the blocked-durable
 WAL seq; sealed partitions are immutable and copied whole;
 append-only files are copied truncated to exactly their published
-visible row counts at that seq; open-transaction staging files
-follow the snapshot's `open_tx` rules. The copy phase then runs
+visible row counts at that seq. For a *backup* (unlike a replication
+snapshot meant for replay) open-transaction staging is excluded
+entirely: the ship loop takes only committed state, and superseded
+layout generations (`gen-*` dirs no longer pointed to by `CURRENT`
+at the cut) are skipped rather than treated as corruption — so
+backups under mixed load, and after `ALTER TABLE` on clustered
+tables, succeed instead of failing on transient files. The copy
+phase then runs
 with writers live (only the seal-publish guard + catalog read
 guard held), is paceable (`--rate-limit-mb-s`) and cancellable, and
-the shipped bytes are re-CRC'd into a v2 manifest recording
-`wal_seq`/`term` and per-table logical stats. The manifest is
+the shipped bytes are re-CRC'd (and SHA-256'd) into a v3 manifest
+recording `wal_seq`/`term`, the WAL lineage id and base record
+CRC, and per-table logical stats. The manifest is
 renamed in last, so an interrupted backup is detectably incomplete
-rather than silently wrong. The offline path is unchanged and
+rather than silently wrong. Orphan staging trees left by a killed
+backup (`<dest-parent>/.<name>.staging-<pid>-…`) are swept on the
+next backup when their pid is dead. The offline path is unchanged and
 still requires a stopped directory (data-dir lock enforced);
-restore/verify accept both v1 (offline) and v2
+restore/verify accept v1 (offline), v2 and v3
 (online/incremental) manifests. See `docs/design/ONLINE-BACKUP.md`.
 
 ## 4. Upgrades: data written by an earlier build

@@ -1559,8 +1559,15 @@ async fn run() -> ExitCode {
             None => PathBuf::from(&data_dir).join("wal"),
         };
         let archive_path = PathBuf::from(archive_dir);
+        // HIGH-6: record this timeline's lineage id in the archive
+        // so PITR can refuse a foreign timeline's WAL.
+        let archive_lineage = repl_state.as_ref().map(|s| s.lineage_id());
         std::thread::spawn(move || loop {
-            match esuyo_tsdb::ops::archive_wal_segments(&wal_path, &archive_path) {
+            match esuyo_tsdb::ops::archive_wal_segments_with_lineage(
+                &wal_path,
+                &archive_path,
+                archive_lineage.as_deref(),
+            ) {
                 Ok(r) => {
                     if r.copied > 0 {
                         eprintln!(
