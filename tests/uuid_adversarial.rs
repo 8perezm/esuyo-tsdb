@@ -129,17 +129,17 @@ fn window_over_uuid_key_and_value() {
             rows,
             vec![
                 vec![
-                    Some("2026-12-11 10:00:00.000000".into()),
+                    Some("2026-12-11 10:00:00".into()),
                     Some(A.into()),
                     Some("1".into())
                 ],
                 vec![
-                    Some("2026-12-11 10:01:00.000000".into()),
+                    Some("2026-12-11 10:01:00".into()),
                     Some(A.into()),
                     Some("2".into())
                 ],
                 vec![
-                    Some("2026-12-11 10:02:00.000000".into()),
+                    Some("2026-12-11 10:02:00".into()),
                     Some(B.into()),
                     Some("1".into())
                 ],

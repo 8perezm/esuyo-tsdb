@@ -1949,6 +1949,11 @@ impl Engine {
         // UPDATE/SHARE spellings sqlparser carries (the strength
         // distinction is documented as collapsed in USER-GUIDE).
         let lock_sql = pg_compat::rewrite_lock_clause_strengths(&preparsed.sql);
+        // FROM-less locking clauses (`SELECT 1 FOR UPDATE`) are
+        // accepted by PostgreSQL but misparsed by sqlparser
+        // (it eats FOR as a column alias): give them a dummy
+        // FROM source first (see the rewrite's docs).
+        let lock_sql = pg_compat::rewrite_fromless_locking_clause(&lock_sql);
         let statements = Parser::parse_sql(&GenericDialect {}, &lock_sql)
             .map_err(|e| Error::Parse(e.to_string()))?;
         if statements.len() != 1 {
@@ -1989,6 +1994,7 @@ impl Engine {
             return Ok(plan::LogicalPlan::Vacuum {
                 tables: vacuum.tables,
                 date: vacuum.date,
+                full: vacuum.full,
             });
         }
         if let Some(alter) = extras.alter.take() {
@@ -2108,6 +2114,7 @@ impl Engine {
             let plan = plan::LogicalPlan::Vacuum {
                 tables: vacuum.tables,
                 date: vacuum.date,
+                full: vacuum.full,
             };
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
@@ -2237,9 +2244,13 @@ impl Engine {
                         ResultSet::from_rows(names, &types, Vec::new())?
                     }
                     locks::SelectLockOutcome::Proceed(guard) => {
-                        let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
+                        // Release on BOTH paths (review N1): an
+                        // execution error (cancel/timeout, runtime
+                        // failure) must not leak this statement's
+                        // autocommit locks until block end.
+                        let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats);
                         self.release_select_locks(*guard);
-                        rs
+                        rs?
                     }
                 };
                 // Contract backstop for every SELECT family: never

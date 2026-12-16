@@ -902,11 +902,16 @@ pub fn execute_plan<'a>(
     }
     // Row-lock writer side (`SELECT ... FOR UPDATE/SHARE/...`,
     // see `super::locks`): UPDATE/DELETE take a table-granularity
-    // Update lock on their target, held to the end of the
+    // writer lock on their target, held to the end of the
     // explicit block when inside one, else to the end of the
     // statement. It blocks (bounded by the statement token)
     // against a conflicting FOR-lock holder instead of writing
-    // through — never a silent no-op.
+    // through — never a silent no-op. The mode is the internal
+    // `WriterUpdate`: it conflicts with every tuple lock like
+    // `FOR UPDATE` does, but ACCESS EXCLUSIVE DDL does not wait
+    // behind it — DDL racing a writer statement is reconciled
+    // by the storage layer's optimistic publish checks (schema
+    // generation), not by lock blocking (see `LockMode`).
     let writer_table: Option<&str> = match plan {
         LogicalPlan::Update { table, .. }
         | LogicalPlan::Delete { table, .. }
@@ -916,15 +921,78 @@ pub fn execute_plan<'a>(
     };
     let writer_sid = super::sequences::current_session_id();
     let writer_in_tx = writer_sid != 0 && engine.explicit_tx_is_active(writer_sid);
+    // Review round 2 N2: capture the writer's target handle identity
+    // and layout generation before execution. A racing ALTER/DROP/
+    // RENAME/TRUNCATE invalidates it; the statement fails with
+    // retryable SchemaChanged (40001) instead of returning a
+    // downstream schema/lookup error or "ok", and an explicit block
+    // records the touch so COMMIT re-validates it.
+    let touch_table: Option<&str> = writer_table.or(match plan {
+        LogicalPlan::Insert(ins) => Some(ins.table.as_str()),
+        _ => None,
+    });
+    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || writer_table.is_some() {
+        touch_table.and_then(|t| engine.lookup_table(t).ok())
+    } else {
+        None
+    };
+    let touched_layout_generation = touched_handle
+        .as_ref()
+        .map(|h| h.layout_generation())
+        .unwrap_or(0);
     let mut writer_new = false;
     if let Some(table) = writer_table {
         if let super::locks::AcquireOutcome::Granted { preexisting } = engine.acquire_current_lock(
             table,
-            super::locks::LockMode::Update,
+            super::locks::LockMode::WriterUpdate,
             super::locks::LockWait::Wait,
             stats.cancel_token(),
         )? {
             writer_new = !preexisting;
+        }
+    }
+    // DDL side (review N6): `DROP TABLE` / `TRUNCATE` / `ALTER
+    // TABLE` / `RENAME` / `VACUUM FULL` / `DROP INDEX` take an
+    // ACCESS EXCLUSIVE lock on each target table, exactly as
+    // PostgreSQL's relation locks do: they wait (bounded by the
+    // statement cancel token, deadlock-detected) behind another
+    // session's `FOR UPDATE`/`FOR SHARE` tuple locks instead of
+    // writing through. Acquired here — the single choke point
+    // every DDL plan (standalone, WAL-replicated, Raft) funnels
+    // through — targeting only tables that currently exist, so a
+    // missing-name error from the executor itself never leaves
+    // an orphan lock row. Autocommit releases at statement end
+    // (below); inside a block the lock is held to block end,
+    // except that a same-session DROP/RENAME clears the dropped
+    // name's rows at once (the table is gone; PostgreSQL keeps
+    // no lock row for it either).
+    let ddl_tables = ddl_lock_tables(engine, plan);
+    let mut ddl_new: Vec<String> = Vec::new();
+    for table in &ddl_tables {
+        match engine.acquire_current_lock(
+            table,
+            super::locks::LockMode::AccessExclusive,
+            super::locks::LockWait::Wait,
+            stats.cancel_token(),
+        ) {
+            Ok(super::locks::AcquireOutcome::Granted { preexisting }) => {
+                if !preexisting {
+                    ddl_new.push(table.clone());
+                }
+            }
+            Ok(super::locks::AcquireOutcome::Skipped) => {
+                unreachable!("LockWait::Wait never skips")
+            }
+            Err(e) => {
+                if !writer_in_tx {
+                    for t in &ddl_new {
+                        engine
+                            .lock_manager()
+                            .release(super::locks::current_lock_key(), t);
+                    }
+                }
+                return Err(e);
+            }
         }
     }
     let result = match plan {
@@ -1099,7 +1167,7 @@ pub fn execute_plan<'a>(
                 execute_compress(engine, table, *date)
             }
         }
-        LogicalPlan::Vacuum { tables, date } => {
+        LogicalPlan::Vacuum { tables, date, .. } => {
             let result = if repl_wal_ready(engine)? {
                 repl_vacuum(engine, tables, *date, stats.cancel_token())
             } else {
@@ -1197,17 +1265,25 @@ pub fn execute_plan<'a>(
             json,
         } => {
             let mut lines = super::query_shapes::explain_lines(inner);
-            // Text EXPLAIN names the registered index that can
-            // bound the query (FORMAT JSON unchanged — see
-            // USER-GUIDE "Indexes").
-            if !*json {
-                if let Some(line) = explain_index_line(engine, inner, dict, now_ns) {
-                    lines.push(line);
-                }
-            }
+            // The single-table SELECT whose access path EXPLAIN describes.
+            let table = match inner.as_ref() {
+                LogicalPlan::Select(qp) => match qp.as_ref() {
+                    crate::sql::plan::QueryPlan::Select(sel) => sel.table.clone(),
+                    _ => None,
+                },
+                _ => None,
+            };
             let mut actual_rows = 0usize;
             let mut elapsed_ms = 0.0f64;
-            if *analyze {
+            let mut partitions_scanned = 0usize;
+            let mut rows_scanned = 0u64;
+
+            // Decide the access path. Plain EXPLAIN probes the same cheap
+            // index cache the executor uses through the shared decision
+            // function; EXPLAIN ANALYZE reports the truth measured at run
+            // time (did any idx_scan counter actually move?).
+            let decision = if *analyze {
+                let before = idx_scan_snapshot(engine, table.as_deref());
                 let started = std::time::Instant::now();
                 let mut inner_stats = ExecStats {
                     cancel_token: stats.cancel_token.clone(),
@@ -1217,26 +1293,68 @@ pub fn execute_plan<'a>(
                     LogicalPlan::Select(qp) => {
                         let rs = execute_query(engine, qp, dict, now_ns, &mut inner_stats)?;
                         actual_rows = rs.rows().len();
-                        lines.push(format!("Rows returned: {actual_rows}"));
                     }
                     _ => {
                         let rs = execute_plan(engine, inner, dict, now_ns, &mut inner_stats)?;
                         if let QueryResult::Rows(rs) = rs {
                             actual_rows = rs.rows().len();
-                            lines.push(format!("Rows returned: {actual_rows}"));
                         }
                     }
                 }
-                lines.push(format!(
-                    "Partitions scanned: {}",
-                    inner_stats.partitions_scanned
-                ));
-                lines.push(format!("Rows scanned: {}", inner_stats.rows_scanned));
+                partitions_scanned = inner_stats.partitions_scanned;
+                rows_scanned = inner_stats.rows_scanned;
                 elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+                let after = idx_scan_snapshot(engine, table.as_deref());
+                let mut used: Option<String> = None;
+                for ((name, b), (_, a)) in before.iter().zip(after.iter()) {
+                    if a > b {
+                        used = Some(name.clone());
+                        break;
+                    }
+                }
+                used.map_or(
+                    super::indexes::ExplainIndex::None,
+                    super::indexes::ExplainIndex::Scan,
+                )
+            } else if let (Some(t), LogicalPlan::Select(qp)) = (table.as_deref(), inner.as_ref()) {
+                match qp.as_ref() {
+                    crate::sql::plan::QueryPlan::Select(sel) => {
+                        let conjuncts = where_conjuncts(sel);
+                        super::indexes::explain_index_decision(
+                            engine,
+                            t,
+                            &sel.schema,
+                            &conjuncts,
+                            dict,
+                            now_ns,
+                        )
+                    }
+                    _ => super::indexes::ExplainIndex::None,
+                }
+            } else {
+                super::indexes::ExplainIndex::None
+            };
+
+            if !*json {
+                if let Some(line) = explain_index_line(&decision, table.as_deref().unwrap_or("")) {
+                    lines.push(line);
+                }
+            }
+            if *analyze {
+                lines.push(format!("Rows returned: {actual_rows}"));
+                lines.push(format!("Partitions scanned: {partitions_scanned}"));
+                lines.push(format!("Rows scanned: {rows_scanned}"));
                 lines.push(format!("Execution time: {elapsed_ms:.3} ms"));
             }
             let text = if *json {
-                super::explain_json::build(engine, inner, *analyze, actual_rows, elapsed_ms)
+                super::explain_json::build(
+                    engine,
+                    inner,
+                    *analyze,
+                    actual_rows,
+                    elapsed_ms,
+                    &decision,
+                )
             } else {
                 lines.join("\n")
             };
@@ -1258,6 +1376,43 @@ pub fn execute_plan<'a>(
             "SELECT is dispatched by the engine entry point".into(),
         )),
     };
+    // Review round 2 N2: if DDL raced this writer statement, surface
+    // a retryable 40001 in every case — before the fix a DROP/RENAME
+    // produced 42P01, DROP COLUMN 42804, and ALTER/SEAL could return
+    // success after retrying internally. Cancellation keeps its own
+    // SQLSTATE so statement timeout still reports 57014.
+    let handle_invalidated = match (touch_table, &touched_handle) {
+        (Some(table), Some(handle)) => {
+            handle.is_retired()
+                || handle.layout_generation() != touched_layout_generation
+                || !engine
+                    .lookup_table(table)
+                    .is_ok_and(|cur| Arc::ptr_eq(&cur, handle))
+        }
+        _ => false,
+    };
+    let result = if handle_invalidated && !matches!(result, Err(Error::Cancelled(_))) {
+        match result {
+            Err(Error::SchemaChanged(msg)) => Err(Error::SchemaChanged(msg)),
+            _ => Err(Error::SchemaChanged(format!(
+                "table {:?} changed during the statement (ALTER/DROP/RENAME/TRUNCATE \
+                 raced it); retry the statement",
+                touch_table.unwrap_or("?")
+            ))),
+        }
+    } else {
+        result
+    };
+    if writer_in_tx && result.is_ok() {
+        if let (Some(table), Some(handle)) = (touch_table, &touched_handle) {
+            engine.explicit_tx_record_touched(
+                writer_sid,
+                table,
+                Arc::clone(handle),
+                touched_layout_generation,
+            );
+        }
+    }
     if writer_new && !writer_in_tx {
         if let Some(table) = writer_table {
             engine
@@ -1265,7 +1420,102 @@ pub fn execute_plan<'a>(
                 .release(super::locks::current_lock_key(), table);
         }
     }
+    // DDL locks (review N6): a same-session DROP TABLE / RENAME
+    // clears the target's lock rows outright once it succeeds —
+    // including a lock row this session held from before the
+    // statement — so `pg_locks` never shows orphans for a table
+    // that no longer exists under that name. Every other DDL
+    // lock taken here releases at statement end in autocommit
+    // and is held to block end inside an explicit block.
+    if result.is_ok()
+        && matches!(
+            plan,
+            LogicalPlan::Drop { .. } | LogicalPlan::RenameTable { .. }
+        )
+    {
+        for t in &ddl_tables {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), t);
+            ddl_new.retain(|x| x != t);
+        }
+    }
+    if !writer_in_tx {
+        for t in &ddl_new {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), t);
+        }
+    }
     result
+}
+
+/// Tables a DDL plan must ACCESS EXCLUSIVE-lock before executing
+/// (review N6), deduplicated, restricted to tables that exist
+/// right now (missing targets keep the executor's own error and
+/// never gain a lock row).
+fn ddl_lock_tables(engine: &crate::Engine, plan: &LogicalPlan) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push_existing = |name: &str, out: &mut Vec<String>| {
+        if engine.lookup_table(name).is_ok() && !out.iter().any(|t| t == name) {
+            out.push(name.to_string());
+        }
+    };
+    match plan {
+        LogicalPlan::Drop { names, .. } => {
+            for n in names {
+                push_existing(n, &mut out);
+            }
+        }
+        // Review round 2 N6: CREATE OR REPLACE replaces/drops an
+        // existing table (same effect as DROP TABLE) and SEAL /
+        // COMPRESS rewrite the table's partition layout; all take
+        // ACCESS EXCLUSIVE against explicit FOR UPDATE/SHARE holders.
+        LogicalPlan::Create {
+            name,
+            or_replace: true,
+            ..
+        }
+        | LogicalPlan::CreateTableAs {
+            name,
+            or_replace: true,
+            ..
+        } => push_existing(name, &mut out),
+        LogicalPlan::Seal { table, .. } | LogicalPlan::Compress { table, .. } => {
+            push_existing(table, &mut out)
+        }
+        LogicalPlan::Truncate { tables, .. } => {
+            for t in tables {
+                push_existing(t, &mut out);
+            }
+        }
+        LogicalPlan::Alter(ap) => push_existing(&ap.table, &mut out),
+        LogicalPlan::RenameTable { old, .. } => push_existing(old, &mut out),
+        LogicalPlan::Vacuum { tables, full, .. } if *full => {
+            if tables.is_empty() {
+                for t in super::pg_compat::user_table_names(engine) {
+                    push_existing(&t, &mut out);
+                }
+            } else {
+                for t in tables {
+                    push_existing(t, &mut out);
+                }
+            }
+        }
+        LogicalPlan::DropIndex { names, .. } => {
+            let targets: Vec<String> = engine
+                .all_indexes()
+                .iter()
+                .filter(|idx| names.iter().any(|n| n == &idx.def.name))
+                .map(|idx| idx.def.table.clone())
+                .collect();
+            for t in &targets {
+                push_existing(t, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Whether this engine logs writes to a WAL (repl configured + WAL open).
@@ -3795,6 +4045,7 @@ fn execute_delete(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
 
     // Pruning (§5.2): an unknown-symbol conjunct empties the
@@ -4158,6 +4409,7 @@ fn execute_delete(
             &staged,
             txid,
             schema_version,
+            layout_generation,
             now_ns,
             total_newly,
             cancel,
@@ -4202,6 +4454,11 @@ fn execute_delete(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during DELETE; retry the statement"
             )));
         }
         for s in &staged {
@@ -4353,6 +4610,7 @@ fn execute_delete_mem(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
 
     let schema = handle.schema();
@@ -4511,6 +4769,11 @@ fn execute_delete_mem(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during DELETE; retry the statement"
             )));
         }
         Ok(())
@@ -5094,6 +5357,7 @@ fn commit_delete_replicated(
     staged: &[StagedDelete],
     txid: u64,
     schema_version: u64,
+    layout_generation: u64,
     now_ns: i64,
     total_newly: u64,
     cancel: Option<&CancelToken>,
@@ -5110,6 +5374,7 @@ fn commit_delete_replicated(
                 .lookup_table(table)
                 .is_ok_and(|h| Arc::ptr_eq(&h, handle))
             || handle.schema_version() != schema_version
+            || handle.layout_generation() != layout_generation
         {
             return Err(Error::SchemaChanged(format!(
                 "table {table:?} changed during DELETE; retry the statement"
@@ -6156,6 +6421,7 @@ fn execute_update(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
     let capture_cols = returning_columns(returning);
     let assigned_cols: BTreeSet<usize> = assignments.iter().map(|(c, _)| *c).collect();
@@ -6393,6 +6659,7 @@ fn execute_update(
             &staged,
             txid,
             schema_version,
+            layout_generation,
             now_ns,
             total_matched,
             cancel,
@@ -6485,6 +6752,11 @@ fn execute_update(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during UPDATE; retry the statement"
             )));
         }
         for (i, s) in staged.iter().enumerate() {
@@ -6641,6 +6913,7 @@ fn execute_update_mem(
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
     let schema_version = handle.schema_version();
+    let layout_generation = handle.layout_generation();
     let designated = handle.designated_ts_index();
     let schema = handle.schema();
     let capture_cols = returning_columns(returning);
@@ -6838,6 +7111,11 @@ fn execute_update_mem(
                 "table {table:?} is at schema version {} (expected {schema_version}); \
                  retry the statement",
                 handle.schema_version()
+            )));
+        }
+        if handle.layout_generation() != layout_generation {
+            return Err(Error::SchemaChanged(format!(
+                "table {table:?} was truncated during UPDATE; retry the statement"
             )));
         }
         Ok(())
@@ -7063,6 +7341,7 @@ fn commit_update_replicated(
     staged: &[StagedUpdate],
     txid: u64,
     schema_version: u64,
+    layout_generation: u64,
     now_ns: i64,
     total_matched: u64,
     cancel: Option<&CancelToken>,
@@ -7077,6 +7356,7 @@ fn commit_update_replicated(
                 .lookup_table(table)
                 .is_ok_and(|h| Arc::ptr_eq(&h, handle))
             || handle.schema_version() != schema_version
+            || handle.layout_generation() != layout_generation
         {
             return Err(Error::SchemaChanged(format!(
                 "table {table:?} changed during UPDATE; retry the statement"
@@ -8022,6 +8302,10 @@ fn execute_truncate(
             Err(e) => return Err(e),
         };
         let schema = handle.schema().to_vec();
+        // Signal in-flight writers that the table contents are being
+        // replaced (review round 2 N2): their commit recheck observes
+        // the generation bump and aborts with retryable 40001.
+        handle.bump_layout_generation();
         let result = execute_delete(
             engine,
             name,
@@ -8039,6 +8323,10 @@ fn execute_truncate(
         // (Replicated applies rebuild it too; on the leader this
         // clear is exact because the delete just committed.)
         handle.pk_index().clear();
+        // In-place content replacement (review round 2 N2): an
+        // explicit block that wrote this table before the TRUNCATE
+        // must not COMMIT silently against the truncated state.
+        handle.bump_layout_generation();
         if restart_identity {
             for def in &schema {
                 if let Some(ColumnDefault::NextVal(seq_id)) = def.default {
@@ -9412,38 +9700,35 @@ fn execute_drop_function(
     })
 }
 
-/// EXPLAIN (text format): the `Index Scan using ...` line when a
-/// registered index can bound the query's WHERE conjuncts on its
-/// leading column. Legacy single-table plans only.
-fn explain_index_line(
-    engine: &crate::Engine,
-    inner: &LogicalPlan,
-    dict: &SymSnapshot,
-    now_ns: i64,
-) -> Option<String> {
-    let LogicalPlan::Select(qp) = inner else {
-        return None;
-    };
-    let crate::sql::plan::QueryPlan::Select(sel) = qp.as_ref() else {
-        return None;
-    };
-    let table = sel.table.as_deref()?;
-    let conjuncts = where_conjuncts(sel);
-    for index in engine.indexes_for_table(table) {
-        if super::indexes::def_usable_for_explain(&index.def, &sel.schema, &conjuncts, dict, now_ns)
-        {
-            // Readiness is part of the plan text: while a
-            // background build is running the planner scans, and
-            // the plan says so instead of claiming an index scan.
-            let ready = engine.lookup_table(table).is_ok_and(|h| index.is_ready(&h));
-            return Some(if ready {
-                format!("Index Scan using {} on {} (ready)", index.def.name, table)
-            } else {
-                format!("Seq Scan on {table} (index {} building)", index.def.name)
-            });
+/// EXPLAIN (text format): the access-path line for the index decision
+/// shared with the executor ([`super::indexes::explain_index_decision`]
+/// for a plain EXPLAIN, measured `idx_scan` movement for ANALYZE).
+/// Never claims an index the executor declined to seek.
+fn explain_index_line(decision: &super::indexes::ExplainIndex, table: &str) -> Option<String> {
+    match decision {
+        super::indexes::ExplainIndex::Scan(name) => {
+            Some(format!("Index Scan using {name} on {table} (ready)"))
         }
+        super::indexes::ExplainIndex::Building(name) => {
+            Some(format!("Seq Scan on {table} (index {name} building)"))
+        }
+        super::indexes::ExplainIndex::None => None,
     }
-    None
+}
+
+/// Snapshot `(index name, idx_scan)` for a table in registration order.
+/// Compared before/after an EXPLAIN ANALYZE statement, the first delta
+/// pins the index whose seek actually happened (there is no per-node
+/// instrumentation, so the counter is the truthful runtime signal).
+fn idx_scan_snapshot(engine: &crate::Engine, table: Option<&str>) -> Vec<(String, u64)> {
+    match table {
+        Some(t) => engine
+            .indexes_for_table(t)
+            .into_iter()
+            .map(|i| (i.def.name.clone(), i.stats().0))
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 /// CREATE INDEX execution: mirrors [`execute_create_view`]
@@ -16671,6 +16956,12 @@ enum AggKind {
         /// `true` = stddev (sqrt), `false` = variance.
         sqrt: bool,
     },
+    /// Collected deduplicated non-NULL values for `DISTINCT`
+    /// `Sum`/`Avg`/stddev/variance (generic path only). Per-chunk
+    /// partial sums cannot be merged across chunks — the same value
+    /// appearing in two chunks would be summed twice — so the fold
+    /// into the plain accumulator is deferred to finalize.
+    DistinctValues(Vec<Value>),
     /// Collected non-NULL values for `median` (generic path only).
     Median(Vec<Value>),
     /// Collected values (NULLs included) for `array_agg` (generic path).
@@ -16739,8 +17030,10 @@ struct AggState {
     seen: Option<HashSet<KeyVal>>,
 }
 
-fn fresh_agg_state(def: &AggregateDef) -> AggState {
-    let kind = match def.func {
+/// Accumulator kind for a non-distinct aggregate; also the fold
+/// target for [`AggKind::DistinctValues`] at finalize.
+fn plain_accum_kind(def: &AggregateDef) -> AggKind {
+    match def.func {
         AggFunc::Count => AggKind::Count(0),
         AggFunc::Sum => {
             // sum(real) accumulates in f64 and rounds to f32 at
@@ -16794,6 +17087,30 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
         | AggFunc::CovarPop
         | AggFunc::Corr => AggKind::Financial(FinAggState::new(def)),
         AggFunc::Ext(ext) => AggKind::Ext(ExtAggState::new(ext, def)),
+    }
+}
+
+fn fresh_agg_state(def: &AggregateDef) -> AggState {
+    // DISTINCT sum/avg/stddev/variance collect their deduplicated
+    // values instead of accumulating: per-chunk partial sums cannot
+    // be merged across chunks (a value present in two chunks would
+    // be summed twice), so `merge_agg` union-dedups the collections
+    // and `finalize_agg` folds them through the plain accumulator.
+    // (`COUNT(DISTINCT)` merges via the seen-set size and min/max
+    // are idempotent across chunks, so they keep their plain kinds.)
+    let kind = if def.distinct
+        && matches!(
+            def.func,
+            AggFunc::Sum
+                | AggFunc::Avg
+                | AggFunc::StddevSamp
+                | AggFunc::StddevPop
+                | AggFunc::VarSamp
+                | AggFunc::VarPop
+        ) {
+        AggKind::DistinctValues(Vec::new())
+    } else {
+        plain_accum_kind(def)
     };
     AggState {
         kind,
@@ -16971,6 +17288,11 @@ fn update_agg(
                 (AggKind::Median(values), AggFunc::Median) => {
                     values.push(value.clone());
                 }
+                (AggKind::DistinctValues(values), _) => {
+                    // Already deduplicated by the seen-set check
+                    // above; the fold happens at finalize.
+                    values.push(value.clone());
+                }
                 _ => {
                     return Err(Error::TypeError(
                         "aggregate state kind mismatch (internal)".into(),
@@ -17011,6 +17333,21 @@ fn float_value_to_i128(f: f64) -> Result<i128> {
 }
 
 fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()> {
+    // Collecting distinct aggregates (`DistinctValues`, and the
+    // `array_agg`/`string_agg` lists under DISTINCT) must drop src
+    // values already present in dst, so snapshot dst's seen set
+    // before the union below.
+    let dst_seen_before: Option<HashSet<KeyVal>> = if dst.seen.is_some()
+        && matches!(
+            (&dst.kind, &src.kind),
+            (AggKind::DistinctValues(_), AggKind::DistinctValues(_))
+                | (AggKind::List(_), AggKind::List(_))
+                | (AggKind::StrList(_, _), AggKind::StrList(_, _))
+        ) {
+        dst.seen.clone()
+    } else {
+        None
+    };
     if let (Some(dst_seen), Some(src_seen)) = (&mut dst.seen, &src.seen) {
         dst_seen.extend(src_seen.iter().cloned());
     }
@@ -17094,10 +17431,28 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
         (AggKind::Median(dst), AggKind::Median(mut src)) => {
             dst.append(&mut src);
         }
+        (AggKind::DistinctValues(dst_vals), AggKind::DistinctValues(src_vals)) => {
+            match &dst_seen_before {
+                Some(before) => {
+                    for v in src_vals {
+                        if !before.contains(&KeyVal::of(&v)) {
+                            dst_vals.push(v);
+                        }
+                    }
+                }
+                None => dst_vals.extend(src_vals),
+            }
+        }
         (AggKind::List(dst), AggKind::List(mut src)) => {
+            if let Some(before) = &dst_seen_before {
+                src.retain(|(v, _)| !before.contains(&KeyVal::of(v)));
+            }
             dst.append(&mut src);
         }
         (AggKind::StrList(dst, _), AggKind::StrList(mut src, _)) => {
+            if let Some(before) = &dst_seen_before {
+                src.retain(|(v, _)| !before.contains(&KeyVal::of(v)));
+            }
             dst.append(&mut src);
         }
         (AggKind::Financial(dst), AggKind::Financial(src)) => {
@@ -17237,6 +17592,20 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
                 let var = (*m2 / denom as f64).max(0.0);
                 float_value(if *sqrt { var.sqrt() } else { var })
             }
+        }
+        AggKind::DistinctValues(values) => {
+            // Fold the deduplicated values through the plain
+            // accumulator (`seen: None`: already deduplicated) so the
+            // result — typed sum domain, avg division scale, Welford
+            // state — matches the non-distinct aggregate exactly.
+            let mut tmp = AggState {
+                kind: plain_accum_kind(def),
+                seen: None,
+            };
+            for v in values {
+                update_agg(&mut tmp, def, &[Some(v)], &[], dict)?;
+            }
+            finalize_agg(&tmp, def, dict)?
         }
         AggKind::Median(values) => median_value(values, dict)?,
         AggKind::Financial(st) => st.finalize(dict)?,
@@ -25206,6 +25575,29 @@ enum TaskOutput {
     Typed(TypedChunk),
 }
 
+/// Approximate retained bytes of one value buffered by a collecting
+/// aggregate. `median` and the ordered-set percentiles keep one `Value`
+/// per non-NULL input row (rather than a fixed-size accumulator), so a
+/// single-group query over a large table must charge that collection to
+/// the statement's memory budget — otherwise it ignores
+/// `esuyo_query_memory_limit` and can exhaust the server (review F1).
+/// 48 bytes is conservative: `Value` is at most 32 bytes inline and
+/// `Vec` growth/heap overhead is not otherwise counted.
+const COLLECTED_VALUE_BYTES: u64 = 48;
+
+/// Retained bytes buffered by a collecting aggregate state. Only the
+/// value-buffering aggregates are counted here; fixed-size accumulators
+/// (sum/avg/count/welford) are already covered by the per-group charge.
+fn collected_state_bytes(state: &AggState) -> u64 {
+    match &state.kind {
+        AggKind::Median(vals) => (vals.len() as u64).saturating_mul(COLLECTED_VALUE_BYTES),
+        AggKind::Financial(super::financial::FinAggState::Percentile { values, .. }) => {
+            (values.len() as u64).saturating_mul(COLLECTED_VALUE_BYTES)
+        }
+        _ => 0,
+    }
+}
+
 /// Rough retained bytes of one column, for the memory guard. Fixed
 /// per-cell costs are used for text (no per-row string scan) — the
 /// guard is deliberately conservative, not an allocator trace.
@@ -25247,7 +25639,17 @@ impl TaskOutput {
             TaskOutput::Direct(c) => (c.keys.len() as u64)
                 .saturating_mul(16)
                 .saturating_add(c.cols.iter().map(estimated_column_bytes).sum()),
-            TaskOutput::Agg(c) => (c.groups.len() as u64).saturating_mul(512),
+            // A group is not a fixed 512 bytes when one of its
+            // aggregates collects every input value (median,
+            // percentile_*). Charge those buffers too, otherwise a
+            // one-group median over 20M rows bypasses the budget.
+            TaskOutput::Agg(c) => {
+                c.groups
+                    .values()
+                    .fold((c.groups.len() as u64).saturating_mul(512), |acc, g| {
+                        acc.saturating_add(g.states.iter().map(collected_state_bytes).sum::<u64>())
+                    })
+            }
             // A typed group carries key values plus one accumulator per
             // aggregate. Calibrated against the baseline measurements:
             // 256 per meta and per accumulator keeps a 1M-group result
@@ -25500,6 +25902,13 @@ struct OsCollector {
     gi: Vec<Vec<i64>>,
     present: Vec<bool>,
     order: Vec<u32>,
+    /// Number of values collected so far, and how many of those have
+    /// been charged to the statement budget. The direct order-statistic
+    /// path buffers one raw scalar per input row, so without these
+    /// charges a single-group median over a large table bypasses
+    /// `esuyo_query_memory_limit` (review F1).
+    collected: u64,
+    charged: u64,
 }
 
 impl OsCollector {
@@ -25512,6 +25921,8 @@ impl OsCollector {
             gi: Vec::new(),
             present: Vec::new(),
             order: Vec::new(),
+            collected: 0,
+            charged: 0,
         };
         if grouped {
             c.present = vec![false; nslots];
@@ -25530,7 +25941,20 @@ impl OsCollector {
         }
     }
 
+    /// Charge any values collected since the last call to the current
+    /// statement's budget. Called at chunk boundaries while scanning so
+    /// an oversized collection is rejected before it can grow unbounded.
+    fn charge_budget(&mut self) -> Result<()> {
+        let new = self.collected.saturating_sub(self.charged);
+        if new > 0 {
+            crate::sql::mem_budget::charge(new.saturating_mul(COLLECTED_VALUE_BYTES))?;
+            self.charged = self.collected;
+        }
+        Ok(())
+    }
+
     fn emit(&mut self, slot: Option<u32>, v: OsVal) {
+        self.collected += 1;
         match v {
             OsVal::F(x) => {
                 if self.grouped {
@@ -25824,6 +26248,7 @@ fn try_order_stats_direct<'a>(
                 for (n, &p) in positions.iter().enumerate() {
                     if n & (CHUNK_ROWS - 1) == 0 && n > 0 {
                         stats.check_cancel()?;
+                        col.charge_budget()?;
                     }
                     let pos = p as usize;
                     if deleted.is_some_and(|d| d.is_deleted(pos)) {
@@ -25859,6 +26284,7 @@ fn try_order_stats_direct<'a>(
                     let mut start = range.start;
                     while start < range.end {
                         stats.check_cancel()?;
+                        col.charge_budget()?;
                         let end = (start + CHUNK_ROWS).min(range.end);
                         let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
                         let arg_slice: ColumnSlice<'_> =
@@ -25909,6 +26335,8 @@ fn try_order_stats_direct<'a>(
             }
         }
     }
+    // Charge any tail values since the last chunk boundary.
+    col.charge_budget()?;
     let mut entries: Vec<Entry> = Vec::new();
     if grouped {
         for slot in std::mem::take(&mut col.order) {
@@ -27739,6 +28167,19 @@ fn rewrite_expr_nodes(expr: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
             plan: plan.clone(),
             negated: *negated,
         },
+        Expr::AnyAllSubquery {
+            expr,
+            op,
+            all,
+            plan,
+            elem_ty,
+        } => Expr::AnyAllSubquery {
+            expr: Box::new(rec(expr)),
+            op: *op,
+            all: *all,
+            plan: plan.clone(),
+            elem_ty: *elem_ty,
+        },
         Expr::StrictNull { args, body, ty } => Expr::StrictNull {
             args: args.iter().map(rec).collect(),
             body: Box::new(rec(body)),
@@ -27904,6 +28345,11 @@ enum WVal {
     B(bool),
     S(u32),
     T(i64),
+    /// Exact decimal result `(coefficient, display scale)` for numeric
+    /// window sums/averages over integer inputs. `Decimal` is not
+    /// `Copy`, so its two `i128`/`i16` parts ride in a `Copy` scalar
+    /// through the typed window kernels; the numeric sink rebuilds it.
+    D(i128, i16),
 }
 
 fn win_set(out: &mut RelCol, row: usize, v: WVal) {
@@ -27959,6 +28405,7 @@ fn win_set(out: &mut RelCol, row: usize, v: WVal) {
                 *slot = match v {
                     WVal::I(x) => Some(Decimal::from_i64(x)),
                     WVal::F(x) => Some(Decimal::from_f64(x)),
+                    WVal::D(m, s) => Some(Decimal::from_coeff16(m, i32::from(s))),
                     _ => None,
                 };
             }
@@ -28621,20 +29068,17 @@ fn compute_window_column_fast(
         None => None,
         Some(d) => Some(WinCol::from_rel(rel, win_plain_column(d)?)?),
     };
-    // Numeric-result windows (sum/avg over bigint arguments, task
-    // N3 §11.4) run the typed kernels only for the shapes whose
-    // generic arithmetic they reproduce exactly: `sum` over an
-    // integer argument uses the same checked-i128 prefix sums with
-    // i64-clamped finals as the generic Value kernel (whose clamped
-    // `Long` values convert to `Numeric` in `relcol_from_values`
-    // exactly as `win_set`'s Numeric arm converts the clamped
-    // `WVal::I`), and `avg` over an integer argument uses the same
-    // f64 prefix-sum/count finals (converted via
-    // `Decimal::from_f64` on both paths). Everything else with a
-    // numeric result — numeric arguments (already declined via
-    // `WinCol::from_rel`), float/timestamp arguments, and the
-    // financial `Moving` functions — keeps declining to the generic
-    // path, which finalizes those with exact `Decimal` arithmetic.
+    // Numeric-result windows (`sum(bigint)` / `avg(integer)`) run the
+    // typed kernels for plain integer arguments and finalize them to
+    // exact numerics: `sum` widens its accumulator to i128 and emits
+    // `Decimal::from_i128` (matching scalar `sum(bigint)`, never
+    // i64-clamped), and `avg` divides the exact i128 sum by the count
+    // with `Decimal::div` (matching scalar `avg(integer)`: scale 16,
+    // e.g. 1.5000000000000000). `WVal::D` carries the exact coefficient
+    // through the typed kernels, keeping them fast. Everything else
+    // with a numeric result — numeric arguments (declined via
+    // `WinCol::from_rel`), float/timestamp arguments, and the financial
+    // `Moving` functions — keeps declining to the generic path.
     if matches!(def.ty, SqlType::Numeric(_))
         && !matches!(
             (&def.func, &arg_col),
@@ -29313,6 +29757,7 @@ fn compute_window_column_fast(
                         *slot = match v {
                             WVal::I(x) => Some(Decimal::from_i64(x)),
                             WVal::F(x) => Some(Decimal::from_f64(x)),
+                            WVal::D(m, s) => Some(Decimal::from_coeff16(m, i32::from(s))),
                             _ => None,
                         };
                     },
@@ -29813,11 +30258,20 @@ fn compute_window_column_fast(
                         let v = match frame_range(pos) {
                             Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
                                 let s = pref[r + 1] - pref[l];
-                                WVal::I(i64::try_from(s).unwrap_or(if s > 0 {
-                                    i64::MAX
+                                if matches!(def.ty, SqlType::Numeric(_)) {
+                                    // sum(bigint) → exact numeric: the
+                                    // i128 prefix is the PostgreSQL result,
+                                    // never clamped to i64 (review item 3).
+                                    WVal::D(s, 0)
                                 } else {
-                                    i64::MIN
-                                }))
+                                    // sum(int)/sum(short) → bigint; the
+                                    // accumulator already fits in i64.
+                                    WVal::I(i64::try_from(s).unwrap_or(if s > 0 {
+                                        i64::MAX
+                                    } else {
+                                        i64::MIN
+                                    }))
+                                }
                             }
                             _ => WVal::Null,
                         };
@@ -29828,35 +30282,77 @@ fn compute_window_column_fast(
                     let Some(arg) = &arg_col else {
                         return None;
                     };
-                    let mut pref = vec![CompensatedSum::default(); m + 1];
-                    let mut cnt = vec![0u64; m + 1];
-                    for (i, &row) in sorted.iter().enumerate() {
-                        if cancelled_at(i) {
-                            return None;
-                        }
-                        let (v, c) = arg.num_f64(row as usize);
-                        pref[i + 1] = pref[i];
-                        cnt[i + 1] = cnt[i] + c;
-                        if c > 0 {
-                            pref[i + 1].push(v);
-                        }
-                    }
-                    for pos in 0..m {
-                        if cancelled_at(pos) {
-                            return None;
-                        }
-                        let v = match frame_range(pos) {
-                            Some((l, r)) => {
-                                let c = cnt[r + 1] - cnt[l];
-                                if c > 0 {
-                                    WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64)
-                                } else {
-                                    WVal::Null
-                                }
+                    if matches!(def.ty, SqlType::Numeric(_)) {
+                        // avg(integer) → exact numeric, matching the
+                        // scalar AVG kernel: i128 prefix sums divided
+                        // with Decimal::div (scale 16). `WVal::D` keeps
+                        // the typed kernel fast; a coefficient too wide
+                        // for i128 declines to the generic path.
+                        let mut pref = vec![0i128; m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for (i, &row) in sorted.iter().enumerate() {
+                            if cancelled_at(i) {
+                                return None;
                             }
-                            None => WVal::Null,
-                        };
-                        emit(pos, v);
+                            let (v, c) = arg.num_i128(row as usize);
+                            pref[i + 1] = pref[i] + v;
+                            cnt[i + 1] = cnt[i] + c;
+                        }
+                        for pos in 0..m {
+                            if cancelled_at(pos) {
+                                return None;
+                            }
+                            let v = match frame_range(pos) {
+                                Some((l, r)) => {
+                                    let c = cnt[r + 1] - cnt[l];
+                                    if c > 0 {
+                                        let d = Decimal::from_i128(pref[r + 1] - pref[l])
+                                            .div(&Decimal::from_u64(c))
+                                            .ok()?;
+                                        WVal::D(d.coeff_i128()?, d.scale() as i16)
+                                    } else {
+                                        WVal::Null
+                                    }
+                                }
+                                None => WVal::Null,
+                            };
+                            emit(pos, v);
+                        }
+                    } else {
+                        // avg(float) / avg(int) with a float result keep
+                        // the compensated f64 prefix path unchanged.
+                        let mut pref = vec![CompensatedSum::default(); m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for (i, &row) in sorted.iter().enumerate() {
+                            if cancelled_at(i) {
+                                return None;
+                            }
+                            let (v, c) = arg.num_f64(row as usize);
+                            pref[i + 1] = pref[i];
+                            cnt[i + 1] = cnt[i] + c;
+                            if c > 0 {
+                                pref[i + 1].push(v);
+                            }
+                        }
+                        for pos in 0..m {
+                            if cancelled_at(pos) {
+                                return None;
+                            }
+                            let v = match frame_range(pos) {
+                                Some((l, r)) => {
+                                    let c = cnt[r + 1] - cnt[l];
+                                    if c > 0 {
+                                        WVal::F(
+                                            CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64,
+                                        )
+                                    } else {
+                                        WVal::Null
+                                    }
+                                }
+                                None => WVal::Null,
+                            };
+                            emit(pos, v);
+                        }
                     }
                 }
                 AggFunc::Min | AggFunc::Max => {
@@ -30756,10 +31252,10 @@ fn compute_window_columns_generic(
                         }
                     }
                     AggFunc::Sum => {
-                        // Numeric-argument windows only: `def.ty` is
-                        // also Numeric for `sum(bigint)`, whose legacy
-                        // window path (and text rendering) is pinned by
-                        // `tests/q11_window.rs` and must not change here.
+                        // Exact-decimal numeric-argument windows; the
+                        // integer-argument branch below widens to i128
+                        // and finalizes to numeric for `sum(bigint)`
+                        // (matching scalar SUM, never i64-clamped).
                         if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
                             || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_)))
                         {
@@ -30788,11 +31284,15 @@ fn compute_window_columns_generic(
                                 result[row] = match frame_range(pos) {
                                     Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
                                         let s = pref[r + 1] - pref[l];
-                                        Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
-                                            i64::MAX
+                                        if matches!(def.ty, SqlType::Numeric(_)) {
+                                            Value::Numeric(Decimal::from_i128(s))
                                         } else {
-                                            i64::MIN
-                                        }))
+                                            Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
+                                                i64::MAX
+                                            } else {
+                                                i64::MIN
+                                            }))
+                                        }
                                     }
                                     _ => Value::Null,
                                 };
@@ -30808,6 +31308,43 @@ fn compute_window_columns_generic(
                         let frames: Vec<Option<(usize, usize)>> =
                             (0..m).map(&frame_range).collect();
                         window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, true)?;
+                    }
+                    AggFunc::Avg if matches!(def.ty, SqlType::Numeric(_)) => {
+                        // avg(integer) → exact numeric, matching scalar
+                        // AVG (Decimal division, scale 16).
+                        let mut pref = vec![0i128; m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for (i, &row) in sorted.iter().enumerate() {
+                            if i & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            let (v, c) = match &arg_vals[row] {
+                                Value::Long(x) => (i128::from(*x), 1u64),
+                                Value::Float(f) => (*f as i128, 1u64),
+                                _ => (0i128, 0u64),
+                            };
+                            pref[i + 1] = pref[i] + v;
+                            cnt[i + 1] = cnt[i] + c;
+                        }
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = match frame_range(pos) {
+                                Some((l, r)) => {
+                                    let c = cnt[r + 1] - cnt[l];
+                                    if c > 0 {
+                                        Value::Numeric(
+                                            Decimal::from_i128(pref[r + 1] - pref[l])
+                                                .div(&Decimal::from_u64(c))?,
+                                        )
+                                    } else {
+                                        Value::Null
+                                    }
+                                }
+                                None => Value::Null,
+                            };
+                        }
                     }
                     AggFunc::Avg => {
                         let mut pref = vec![CompensatedSum::default(); m + 1];
@@ -35397,7 +35934,17 @@ fn try_latest_on_fast(
 /// kind does not already match the planned type.
 fn literal_for_type(value: Value, ty: SqlType) -> Expr {
     if value.is_null() {
-        return Expr::Literal(Value::Null);
+        // Preserve the planned type: a bare NULL literal types as
+        // `unknown` (varchar on the wire), but `(SELECT int_col ...)`
+        // must report int4 even when the value is NULL.
+        return if ty == SqlType::Null {
+            Expr::Literal(Value::Null)
+        } else {
+            Expr::Cast {
+                expr: Box::new(Expr::Literal(Value::Null)),
+                target: ty,
+            }
+        };
     }
     let fits = matches!(
         (ty, &value),
@@ -35509,6 +36056,54 @@ fn rewrite_expr(
                 expr: Box::new(rewritten),
                 list,
                 negated: *negated,
+            }
+        }
+        Expr::AnyAllSubquery {
+            expr: inner,
+            op,
+            all,
+            plan,
+            elem_ty,
+        } => {
+            // Materialise the subquery once and fold comparisons:
+            // ANY -> OR chain, ALL -> AND chain. The executor's
+            // AND/OR three-valued logic gives PostgreSQL ANY/ALL
+            // NULL semantics; empty sets fold to the identity
+            // (ANY -> FALSE, ALL -> TRUE).
+            let rewritten = rewrite_expr(engine, inner, dict, now_ns, stats)?;
+            let rs = execute_query(engine, plan, dict, now_ns, stats)?;
+            let values: Vec<Value> = rs
+                .rows()
+                .into_iter()
+                .map(|r| r.into_iter().next().unwrap_or(Value::Null))
+                .collect();
+            if values.is_empty() {
+                Expr::Literal(Value::Bool(*all))
+            } else {
+                let joiner = if *all { BinaryOp::And } else { BinaryOp::Or };
+                let mut iter = values.into_iter();
+                let first = iter.next().expect("non-empty");
+                let mut acc = Expr::Binary {
+                    op: *op,
+                    left: Box::new(rewritten.clone()),
+                    right: Box::new(literal_for_type(first, *elem_ty)),
+                    ty: SqlType::Bool,
+                };
+                for v in iter {
+                    let cmp = Expr::Binary {
+                        op: *op,
+                        left: Box::new(rewritten.clone()),
+                        right: Box::new(literal_for_type(v, *elem_ty)),
+                        ty: SqlType::Bool,
+                    };
+                    acc = Expr::Binary {
+                        op: joiner,
+                        left: Box::new(acc),
+                        right: Box::new(cmp),
+                        ty: SqlType::Bool,
+                    };
+                }
+                acc
             }
         }
         Expr::Exists { plan, negated } => {
@@ -35672,6 +36267,7 @@ fn rewrite_source(
             output,
             tolerance_ns,
             strict,
+            allow_following_asof,
             window,
         } => SourcePlan::Join {
             left: Box::new(rewrite_source(engine, left, dict, now_ns, stats)?),
@@ -35685,6 +36281,7 @@ fn rewrite_source(
             output: output.clone(),
             tolerance_ns: *tolerance_ns,
             strict: *strict,
+            allow_following_asof: *allow_following_asof,
             window: match window {
                 Some(w) => Some(WindowJoinPlan {
                     lo_offset_ns: w.lo_offset_ns,
@@ -36985,6 +37582,7 @@ fn execute_source(
             output,
             tolerance_ns,
             strict,
+            allow_following_asof,
             window: _,
         } => {
             if *join_type == JoinType::Window {
@@ -37003,6 +37601,7 @@ fn execute_source(
                     on.as_ref(),
                     *tolerance_ns,
                     *strict,
+                    *allow_following_asof,
                     needed,
                     preds,
                     dict,
@@ -39145,8 +39744,13 @@ struct AsofDecomp {
     left_time: Expr,
     /// Right time expression.
     right_time: Expr,
-    /// The time comparison was strict (`right < left`).
+    /// The time comparison was strict (`right < left` preceding, or
+    /// `right > left` following).
     strict_op: bool,
+    /// Following lookup (`right_ts >= left_ts`, earliest row at or
+    /// after) instead of the default preceding (`right_ts <=
+    /// left_ts`, latest row at or before).
+    following: bool,
     /// Remaining conjuncts (must hold for a candidate right row).
     residuals: Vec<Expr>,
 }
@@ -39156,9 +39760,10 @@ fn decompose_asof(
     lwidth: usize,
     left_out: &[CombinedColumn],
     right_out: &[CombinedColumn],
+    allow_following: bool,
 ) -> Result<AsofDecomp> {
     let mut keys: Vec<(Expr, Expr)> = Vec::new();
-    let mut time: Option<(Expr, Expr, bool)> = None;
+    let mut time: Option<(Expr, Expr, bool, bool)> = None;
     let mut residuals: Vec<Expr> = Vec::new();
     let side_of = |e: &Expr| -> (bool, bool) {
         // (references only left columns, references only right columns)
@@ -39193,25 +39798,50 @@ fn decompose_asof(
                             }
                         }
                         BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                            // `(strict, left_is_a, following)`: every
+                            // side-separated comparison is either a
+                            // preceding lookup (`right_ts <= left_ts`,
+                            // latest at/before) or a following one
+                            // (`right_ts >= left_ts`, earliest at/after).
                             let candidate = if has_a && has_b && l_only_a && r_only_b {
-                                // left <op> right: need right <= left.
+                                // left <op> right.
                                 match op {
-                                    BinaryOp::Gt => Some((true, true)),
-                                    BinaryOp::GtEq => Some((false, true)),
+                                    BinaryOp::Gt => Some((true, true, false)),
+                                    BinaryOp::GtEq => Some((false, true, false)),
+                                    BinaryOp::Lt => Some((true, true, true)),
+                                    BinaryOp::LtEq => Some((false, true, true)),
                                     _ => None,
                                 }
                             } else if has_a && has_b && r_only_a && l_only_b {
-                                // right <op> left: need right <= left.
+                                // right <op> left.
                                 match op {
-                                    BinaryOp::Lt => Some((true, false)),
-                                    BinaryOp::LtEq => Some((false, false)),
+                                    BinaryOp::Lt => Some((true, false, false)),
+                                    BinaryOp::LtEq => Some((false, false, false)),
+                                    BinaryOp::Gt => Some((true, false, true)),
+                                    BinaryOp::GtEq => Some((false, false, true)),
                                     _ => None,
                                 }
                             } else {
                                 None
                             };
+                            // Following comparisons are only
+                            // decomposed for synthesized (decorrelated)
+                            // ASOF joins; hand-written ones keep the
+                            // pre-existing refusal.
+                            if let Some((_, _, true)) = candidate {
+                                if !allow_following {
+                                    return Err(Error::Unsupported(
+                                        "ASOF JOIN time comparison must be \
+                                         preceding (right timestamp <= left \
+                                         timestamp); a following comparison \
+                                         is only supported for decorrelated \
+                                         subqueries"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
                             match candidate {
-                                Some((strict, left_is_a)) => {
+                                Some((strict, left_is_a, following)) => {
                                     if time.is_some() {
                                         return Err(Error::Unsupported(
                                             "ASOF JOIN with multiple time comparisons is not supported"
@@ -39223,17 +39853,9 @@ fn decompose_asof(
                                     } else {
                                         ((**right).clone(), (**left).clone())
                                     };
-                                    time = Some((le, re, strict));
+                                    time = Some((le, re, strict, following));
                                 }
                                 None => {
-                                    if (has_a && has_b && l_only_a && r_only_b)
-                                        || (has_a && has_b && r_only_a && l_only_b)
-                                    {
-                                        return Err(Error::Unsupported(
-                                            "ASOF JOIN time comparison must be of the form right_ts <= left_ts (e.g. t.ts >= q.ts)"
-                                                .to_string(),
-                                        ));
-                                    }
                                     residuals.push(conj.clone());
                                 }
                             }
@@ -39259,11 +39881,12 @@ fn decompose_asof(
                 ))
             })
     };
-    let (left_time, right_time, strict_op) = match time {
-        Some((l, r, s)) => (l, r, s),
+    let (left_time, right_time, strict_op, following) = match time {
+        Some((l, r, s, f)) => (l, r, s, f),
         None => (
             designated(left_out, 0, "left")?,
             designated(right_out, lwidth, "right")?,
+            false,
             false,
         ),
     };
@@ -39286,6 +39909,7 @@ fn decompose_asof(
         left_time,
         right_time,
         strict_op,
+        following,
         residuals,
     })
 }
@@ -39298,6 +39922,7 @@ fn execute_asof_join(
     on: Option<&Expr>,
     tolerance_ns: Option<i64>,
     strict: bool,
+    allow_following: bool,
     needed: &std::collections::HashSet<usize>,
     preds: &[Expr],
     dict: &Arc<SymSnapshot>,
@@ -39309,7 +39934,7 @@ fn execute_asof_join(
     let right_out = source_output_columns(engine, right)?;
     let lwidth = left_out.len();
     let rwidth = right_out.len();
-    let decomp = decompose_asof(on, lwidth, &left_out, &right_out)?;
+    let decomp = decompose_asof(on, lwidth, &left_out, &right_out, allow_following)?;
     let effective_strict = strict || decomp.strict_op;
 
     // Needed positions per side (+ key/time/residual columns).
@@ -39359,8 +39984,9 @@ fn execute_asof_join(
 
     // Direct on-disk/in-memory path: binary search the right side's
     // grouped index (or whole sorted partition) without materialising
-    // the right table.
-    if decomp.residuals.is_empty() {
+    // the right table. (Following lookups always take the
+    // materialised path below.)
+    if decomp.residuals.is_empty() && !decomp.following {
         if let SourcePlan::Table { name, .. } = right {
             if let Some(result) = try_asof_direct(
                 engine,
@@ -39548,6 +40174,31 @@ fn execute_asof_join(
             };
             if !times.is_empty() {
                 examined += u64::from((times.len() as u64).ilog2()) + 1;
+            }
+            if decomp.following {
+                // Earliest right row at/after the left time (strict:
+                // strictly after), walking forward past residuals.
+                let lb = if effective_strict {
+                    times.partition_point(|&t| t <= lt)
+                } else {
+                    times.partition_point(|&t| t < lt)
+                };
+                let mut cand = lb;
+                while cand < times.len() {
+                    examined += 1;
+                    let t = times[cand];
+                    if let Some(tol) = tolerance_ns {
+                        if t - lt > tol {
+                            return Ok((None, examined));
+                        }
+                    }
+                    let rj = rows[cand];
+                    if check_residuals(i, rj)? {
+                        return Ok((Some(rj), examined));
+                    }
+                    cand += 1;
+                }
+                return Ok((None, examined));
             }
             let ub = if effective_strict {
                 times.partition_point(|&t| t < lt)
@@ -40244,6 +40895,7 @@ fn collect_bare_left_columns(plan: &SelectPlan, lwidth: usize) -> Result<Vec<Exp
             }
             Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
             Expr::InSubquery { expr, .. } => stack.push(expr),
+            Expr::AnyAllSubquery { expr, .. } => stack.push(expr),
             Expr::StrictNull { args, body, .. } => {
                 for a in args {
                     stack.push(a);
@@ -44240,6 +44892,7 @@ fn try_execute_asof_streaming_agg(
         output,
         tolerance_ns,
         strict,
+        allow_following_asof: _,
         window: _,
     } = source.as_ref()
     else {
@@ -44265,11 +44918,11 @@ fn try_execute_asof_streaming_agg(
     if output.len() != lwidth + rwidth || plan.columns.len() != lwidth + rwidth {
         return None;
     }
-    let decomp = match decompose_asof(on.as_ref(), lwidth, &left_out, &right_out) {
+    let decomp = match decompose_asof(on.as_ref(), lwidth, &left_out, &right_out, false) {
         Ok(d) => d,
         Err(_) => return None,
     };
-    if !decomp.residuals.is_empty() {
+    if !decomp.residuals.is_empty() || decomp.following {
         return None;
     }
     let effective_strict = *strict || decomp.strict_op;
@@ -46570,13 +47223,13 @@ mod tests {
             ),
             vec![
                 vec![
-                    tomb_some("2026-12-11 00:00:00.000000"),
+                    tomb_some("2026-12-11 00:00:00"),
                     tomb_some("AAA"),
                     tomb_some("2"),
                     tomb_some("30"),
                 ],
                 vec![
-                    tomb_some("2026-12-11 00:00:00.000000"),
+                    tomb_some("2026-12-11 00:00:00"),
                     tomb_some("BBB"),
                     tomb_some("2"),
                     tomb_some("90"),
@@ -47168,7 +47821,7 @@ mod tests {
         );
 
         // SAMPLE BY 1h bucket sums.
-        let bucket_of = |ts: &str| format!("{}:00:00.000000", &ts[..13]);
+        let bucket_of = |ts: &str| format!("{}:00:00", &ts[..13]);
         let mut sampled: std::collections::BTreeMap<(String, String), (usize, i64)> =
             std::collections::BTreeMap::new();
         for r in &live {

@@ -132,15 +132,15 @@ TSLA	1
 query TI
 SELECT CAST('2026-12-11' AS TIMESTAMP) AS d, COUNT(*) FROM t WHERE ts < '2026-12-12 00:00:00' GROUP BY d
 ----
-2026-12-11 00:00:00.000000	5
+2026-12-11 00:00:00	5
 
 # Grouping by a truncated timestamp expression over both days.
 
 query TI
 SELECT date_trunc('day', ts) AS d, COUNT(*) FROM t GROUP BY d ORDER BY d
 ----
-2026-12-11 00:00:00.000000	5
-2026-12-12 00:00:00.000000	1
+2026-12-11 00:00:00	5
+2026-12-12 00:00:00	1
 
 # Aggregates over an empty table: one row without GROUP BY, none with.
 

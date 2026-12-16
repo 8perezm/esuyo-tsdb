@@ -1751,6 +1751,271 @@ pub(crate) fn rewrite_lock_clause_strengths(sql: &str) -> String {
     out
 }
 
+/// Make a FROM-less locking clause (`SELECT 1 FOR UPDATE`, which
+/// PostgreSQL accepts) parseable by sqlparser: without a FROM
+/// clause sqlparser consumes the `FOR` as a bare column alias
+/// and then chokes on `UPDATE`. For every `SELECT` scope that has
+/// a top-level locking clause and no top-level `FROM` (including
+/// scalar subqueries), insert a dummy one-row FROM source before
+/// the first clause keyword (`SELECT 1 FROM (SELECT 1 AS ...) AS
+/// ... FOR UPDATE`). The dummy source contributes no locked table
+/// (lock acquisition resolves real tables only) and cannot be
+/// referenced by the FROM-less projection. Set operations are left
+/// unchanged (locking clauses on them are rejected at plan time).
+pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
+    #[derive(PartialEq)]
+    enum St {
+        Normal,
+        Single,
+        Double,
+        LineComment,
+        BlockComment(usize),
+        Dollar(Vec<u8>),
+    }
+    fn dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start) == Some(&b'$') {
+            if !matches!(bytes.get(start + 1), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+                && bytes.get(start + 1) != Some(&b'$')
+            {
+                return None;
+            }
+            let mut i = start + 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'$') {
+                Some(i + 1 - start)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum TokKind {
+        Word,
+        LParen,
+        RParen,
+        Semi,
+    }
+    struct Tok {
+        start: usize,
+        kind: TokKind,
+        /// Paren nesting *inside* which this token sits (a closing
+        /// paren is recorded at the outer level).
+        depth: i32,
+        /// Lowercase unquoted word (empty for punctuation).
+        word: String,
+    }
+    let bytes = sql.as_bytes();
+    let mut tokens: Vec<Tok> = Vec::new();
+    let mut state = St::Normal;
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match &state {
+            St::Normal => {
+                let b = bytes[i];
+                if b == b'\'' {
+                    state = St::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    state = St::Double;
+                    i += 1;
+                } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    state = St::LineComment;
+                    i += 2;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(1);
+                    i += 2;
+                } else if b == b'$' {
+                    match dollar_tag(bytes, i) {
+                        Some(tag_len) => {
+                            state = St::Dollar(bytes[i..i + tag_len].to_vec());
+                            i += tag_len;
+                        }
+                        None => i += 1,
+                    }
+                } else if b == b'(' {
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::LParen,
+                        depth,
+                        word: String::new(),
+                    });
+                    depth += 1;
+                    i += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::RParen,
+                        depth,
+                        word: String::new(),
+                    });
+                    i += 1;
+                } else if b == b';' {
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::Semi,
+                        depth,
+                        word: String::new(),
+                    });
+                    i += 1;
+                } else if b.is_ascii_alphabetic() || b == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    tokens.push(Tok {
+                        start,
+                        kind: TokKind::Word,
+                        depth,
+                        word: sql[start..i].to_ascii_lowercase(),
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+            St::Single => {
+                if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\'' {
+                        state = St::Normal;
+                    }
+                    i += 1;
+                }
+            }
+            St::Double => {
+                if bytes[i] == b'"' && bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                } else {
+                    if bytes[i] == b'"' {
+                        state = St::Normal;
+                    }
+                    i += 1;
+                }
+            }
+            St::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = St::Normal;
+                }
+                i += 1;
+            }
+            St::BlockComment(d) => {
+                let d = *d;
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(d + 1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state = if d <= 1 {
+                        St::Normal
+                    } else {
+                        St::BlockComment(d - 1)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            St::Dollar(tag) => {
+                if bytes[i..].starts_with(tag.as_slice()) {
+                    i += tag.len();
+                    state = St::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    let mut inserts: Vec<usize> = Vec::new();
+    for sel_idx in 0..tokens.len() {
+        if tokens[sel_idx].kind != TokKind::Word || tokens[sel_idx].word != "select" {
+            continue;
+        }
+        let base = tokens[sel_idx].depth;
+        // Scope ends at the enclosing `)` or at a top-level `;`.
+        let end = ((sel_idx + 1)..tokens.len())
+            .find(|&j| {
+                tokens[j].depth < base
+                    || (tokens[j].kind == TokKind::Semi && tokens[j].depth == base)
+            })
+            .unwrap_or(tokens.len());
+        let direct: Vec<usize> = (sel_idx..end)
+            .filter(|&k| tokens[k].depth == base)
+            .collect();
+        if direct
+            .iter()
+            .any(|&k| tokens[k].kind == TokKind::Word && tokens[k].word == "from")
+        {
+            continue;
+        }
+        if direct.iter().any(|&k| {
+            tokens[k].kind == TokKind::Word
+                && matches!(tokens[k].word.as_str(), "union" | "intersect" | "except")
+        }) {
+            continue;
+        }
+        let mut has_lock = false;
+        for &k in &direct {
+            if tokens[k].kind == TokKind::Word && tokens[k].word == "for" {
+                if let Some(next) = tokens.get(k + 1) {
+                    if next.kind == TokKind::Word
+                        && next.depth == base
+                        && (next.word == "update" || next.word == "share")
+                    {
+                        has_lock = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !has_lock {
+            continue;
+        }
+        const CLAUSE_WORDS: &[&str] = &[
+            "from",
+            "where",
+            "group",
+            "having",
+            "window",
+            "order",
+            "limit",
+            "offset",
+            "fetch",
+            "for",
+            "union",
+            "intersect",
+            "except",
+        ];
+        let Some(first_clause) = direct.iter().copied().find(|&k| {
+            tokens[k].kind == TokKind::Word && CLAUSE_WORDS.contains(&tokens[k].word.as_str())
+        }) else {
+            continue;
+        };
+        let pos = tokens[first_clause].start;
+        if !inserts.contains(&pos) {
+            inserts.push(pos);
+        }
+    }
+    if inserts.is_empty() {
+        return sql.to_string();
+    }
+    inserts.sort_unstable();
+    let mut out = String::with_capacity(sql.len() + inserts.len() * 64);
+    let mut cursor = 0usize;
+    for pos in inserts {
+        out.push_str(&sql[cursor..pos]);
+        out.push_str(" FROM (SELECT 1 AS _esuyo_lock_one) AS _esuyo_lock_src ");
+        cursor = pos;
+    }
+    out.push_str(&sql[cursor..]);
+    out
+}
+
 /// Rewrite `FROM pg_listening_channels()` table factors to a
 /// derived table over the calling session's current channels
 /// (the function is session state, so the rows must be baked at
@@ -3015,30 +3280,69 @@ fn long_literal_expr(v: i64) -> sast::Expr {
     sast::Expr::Value(sast::Value::Number(v.to_string(), false).into())
 }
 
+/// Format a nanosecond count as seconds with exactly six fractional
+/// digits (the PostgreSQL `extract` scale for epoch/second fields,
+/// which are microsecond-quantized), rounding half away from zero.
+fn format_seconds_scale6(ns: i128) -> String {
+    let us_abs = (ns.unsigned_abs() + 500) / 1_000;
+    let sign = if ns < 0 && us_abs > 0 { "-" } else { "" };
+    format!("{sign}{}.{:06}", us_abs / 1_000_000, us_abs % 1_000_000)
+}
+
+fn numeric_literal_expr(text: String) -> sast::Expr {
+    sast::Expr::Value(sast::Value::Number(text, false).into())
+}
+
+/// `CAST(<v> AS NUMERIC)` over a long literal (the `extract` result
+/// shape for whole-unit fields).
+fn numeric_long_expr(v: i64) -> sast::Expr {
+    sast::Expr::Cast {
+        kind: sast::CastKind::DoubleColon,
+        expr: Box::new(long_literal_expr(v)),
+        data_type: sast::DataType::Numeric(sast::ExactNumberInfo::None),
+        format: None,
+    }
+}
+
 /// `extract(field FROM interval …)` / `date_part(field, interval …)`
 /// rewritten over a known nanosecond length. Returns `None` for
-/// fields this does not cover (left to fail as before).
-fn interval_extract_expr(field: &str, ns: i64) -> Option<sast::Expr> {
+/// fields this does not cover (left to fail as before). `extract`
+/// yields numeric (epoch/second at scale 6); `date_part` yields
+/// double precision, as in PostgreSQL.
+fn interval_extract_expr(field: &str, ns: i64, numeric: bool) -> Option<sast::Expr> {
     const SEC: i128 = 1_000_000_000;
     let total = i128::from(ns);
     let day = 86_400 * SEC;
+    let whole = |v: i64| {
+        if numeric {
+            numeric_long_expr(v)
+        } else {
+            long_literal_expr(v)
+        }
+    };
     Some(match field.to_ascii_lowercase().trim() {
-        "epoch" => interval_seconds_expr(ns),
-        "day" | "days" => long_literal_expr((total / day) as i64),
-        "hour" | "hours" => long_literal_expr(((total % day) / (3_600 * SEC)) as i64),
-        "minute" | "minutes" => long_literal_expr(((total % (3_600 * SEC)) / (60 * SEC)) as i64),
+        "epoch" => {
+            if numeric {
+                numeric_literal_expr(format_seconds_scale6(total))
+            } else {
+                interval_seconds_expr(ns)
+            }
+        }
+        "day" | "days" => whole((total / day) as i64),
+        "hour" | "hours" => whole(((total % day) / (3_600 * SEC)) as i64),
+        "minute" | "minutes" => whole(((total % (3_600 * SEC)) / (60 * SEC)) as i64),
         "second" | "seconds" => {
-            let rem = (total % (60 * SEC)) as f64 / SEC as f64;
-            sast::Expr::Value(
-                sast::Value::Number(
+            if numeric {
+                numeric_literal_expr(format_seconds_scale6(total % (60 * SEC)))
+            } else {
+                let rem = (total % (60 * SEC)) as f64 / SEC as f64;
+                numeric_literal_expr(
                     format!("{rem:.9}")
                         .trim_end_matches('0')
                         .trim_end_matches('.')
                         .to_string(),
-                    false,
                 )
-                .into(),
-            )
+            }
         }
         _ => return None,
     })
@@ -3266,7 +3570,7 @@ fn rewrite_expr(
     } = expr
     {
         if let Some(ns) = interval_literal_ns(inner) {
-            if let Some(replacement) = interval_extract_expr(&field.to_string(), ns) {
+            if let Some(replacement) = interval_extract_expr(&field.to_string(), ns, true) {
                 *expr = replacement;
                 return;
             }
@@ -3420,7 +3724,7 @@ fn rewrite_expr(
                 if arg_exprs.len() == 2 {
                     if let Some(field) = literal_string(arg_exprs[0]) {
                         if let Some(ns) = interval_literal_ns(arg_exprs[1]) {
-                            if let Some(replacement) = interval_extract_expr(&field, ns) {
+                            if let Some(replacement) = interval_extract_expr(&field, ns, false) {
                                 *expr = replacement;
                                 return;
                             }
@@ -3514,6 +3818,9 @@ fn rewrite_expr(
         }
     }
     // `x = ANY(ARRAY[...])` / `x = ANY('{..}'::text[])` -> IN list.
+    // Other comparison operators fold to an OR chain, which carries
+    // PostgreSQL's three-valued ANY semantics (TRUE if any comparison
+    // is true, else NULL if any is NULL, else FALSE; empty -> FALSE).
     if let sast::Expr::AnyOp {
         left,
         compare_op,
@@ -3532,10 +3839,17 @@ fn rewrite_expr(
                 };
                 return;
             }
+        } else if let Some(elems) = any_array_elems(right) {
+            let taken_left = (**left).clone();
+            let cmp = compare_op.clone();
+            *expr = fold_any_all_literal(taken_left, cmp, elems, false);
+            return;
         }
     }
     // `x <> ALL(ARRAY[...])` / `x <> ALL('{..}'::text[])` -> NOT IN
     // (pgjdbc `getSQLKeywords` filters the keyword stub this way).
+    // Other operators fold to an AND chain (FALSE if any comparison
+    // is false, else NULL if any is NULL, else TRUE; empty -> TRUE).
     if let sast::Expr::AllOp {
         left,
         compare_op,
@@ -3553,6 +3867,11 @@ fn rewrite_expr(
                 };
                 return;
             }
+        } else if let Some(elems) = any_array_elems(right) {
+            let taken_left = (**left).clone();
+            let cmp = compare_op.clone();
+            *expr = fold_any_all_literal(taken_left, cmp, elems, true);
+            return;
         }
     }
     // current_user / session_user / user / current_schema keywords.
@@ -3651,6 +3970,45 @@ fn literal_array_elems(expr: &sast::Expr) -> Option<Vec<sast::Expr>> {
         }
         _ => None,
     }
+}
+
+/// Fold `left <op> ANY/ALL(literal elems)` into an OR/AND chain of the
+/// comparison (see the call sites for the 3VL identities; the planner
+/// and executor already implement SQL AND/OR three-valued logic).
+fn fold_any_all_literal(
+    left: sast::Expr,
+    compare_op: sast::BinaryOperator,
+    elems: Vec<sast::Expr>,
+    all: bool,
+) -> sast::Expr {
+    let joiner = if all {
+        sast::BinaryOperator::And
+    } else {
+        sast::BinaryOperator::Or
+    };
+    let mut iter = elems.into_iter();
+    let Some(first) = iter.next() else {
+        // Empty set identities: ANY -> FALSE, ALL -> TRUE.
+        return sast::Expr::Value(sast::Value::Boolean(all).into());
+    };
+    let mut acc = sast::Expr::BinaryOp {
+        left: Box::new(left.clone()),
+        op: compare_op.clone(),
+        right: Box::new(first),
+    };
+    for elem in iter {
+        let cmp = sast::Expr::BinaryOp {
+            left: Box::new(left.clone()),
+            op: compare_op.clone(),
+            right: Box::new(elem),
+        };
+        acc = sast::Expr::BinaryOp {
+            left: Box::new(acc),
+            op: joiner.clone(),
+            right: Box::new(cmp),
+        };
+    }
+    acc
 }
 
 fn any_array_elems(right: &sast::Expr) -> Option<Vec<sast::Expr>> {
@@ -7111,16 +7469,15 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // --- pg_locks: live table-granularity row locks ---
     // One row per held lock (granted) plus one per blocked waiter
     // (not granted). `relation`/`objid` carry the table's catalog
-    // oid (0 for tables without one); tuple/page are NULL because
-    // locks are table-granular in this engine (see sql::locks).
+    // oid — the same stable oid `pg_class` reports via
+    // `table_oid` (review N6: never 0 for an existing table).
+    // tuple/page are NULL because locks are table-granular in
+    // this engine (see sql::locks).
     let lock_rows: Vec<Vec<Value>> = engine
         .lock_rows()
         .into_iter()
         .map(|r| {
-            let oid = users
-                .iter()
-                .find(|u| u.name.eq_ignore_ascii_case(&r.table))
-                .map_or(0, |u| u.oid);
+            let oid = table_oid(engine, &r.table);
             vec![
                 txt("tuple"),
                 lng(0),
@@ -9711,6 +10068,84 @@ mod tests {
     }
 
     #[test]
+    fn fromless_locking_clause_rewrite() {
+        // `SELECT 1 FOR UPDATE` is accepted by PostgreSQL but
+        // sqlparser eats FOR as a bare alias without a FROM:
+        // the rewrite inserts a dummy FROM source.
+        let rewritten = rewrite_fromless_locking_clause("SELECT 1 FOR UPDATE");
+        assert!(
+            rewritten.contains("FROM (SELECT 1 AS _esuyo_lock_one)"),
+            "rewritten: {rewritten}"
+        );
+        assert!(rewritten.trim_end().ends_with("FOR UPDATE"), "{rewritten}");
+        // Variants: NOWAIT / SKIP LOCKED / OF / multiple clauses.
+        for sql in [
+            "SELECT 1 FOR UPDATE NOWAIT",
+            "select 1 for share skip locked",
+            "SELECT 1 FOR UPDATE OF t",
+            "SELECT 1 FOR UPDATE OF \"x\"",
+            "SELECT 42 FOR UPDATE; -- trailing comment",
+            "SELECT 1 FOR UPDATE LIMIT 1",
+            "SELECT 1 LIMIT 1 FOR UPDATE",
+            "SELECT (SELECT 1 FOR UPDATE)",
+        ] {
+            let out = rewrite_fromless_locking_clause(sql);
+            assert!(out.contains("_esuyo_lock_src"), "{sql} -> {out}");
+        }
+        // LIMIT before the locking clause: the dummy FROM goes before
+        // LIMIT, not before FOR (review round 2).
+        let lim = rewrite_fromless_locking_clause("SELECT 1 LIMIT 1 FOR UPDATE");
+        assert!(
+            lim.contains("_esuyo_lock_src LIMIT 1 FOR UPDATE"),
+            "LIMIT-before-FOR rewrite: {lim}"
+        );
+        // Multi-clause: only the first FOR gets the dummy FROM.
+        let multi = rewrite_fromless_locking_clause("SELECT 1 FOR UPDATE FOR SHARE");
+        assert_eq!(multi.matches("_esuyo_lock_src").count(), 1, "{multi}");
+
+        // Unchanged shapes: with FROM, no locking clause, string
+        // literals, and non-SELECT statements.
+        for sql in [
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT 1",
+            "SELECT 'for update'",
+            "SELECT 'x' FOR UPDATE FROM t",
+            "UPDATE t SET x = 1 FOR UPDATE",
+        ] {
+            assert_eq!(rewrite_fromless_locking_clause(sql), sql, "{sql}");
+        }
+        // Nested FROM-less scalar/derived subqueries are rewritten in
+        // place (review round 2: `SELECT (SELECT 1 FOR UPDATE)`).
+        let nested = rewrite_fromless_locking_clause("SELECT * FROM (SELECT 1 FOR UPDATE) AS s");
+        assert_eq!(nested.matches("_esuyo_lock_src").count(), 1, "{nested}");
+
+        // End to end: the rewritten FROM-less form executes and
+        // the plain FROM form still locks (covered on the wire
+        // in tests/notify_lock_wire.rs).
+        let e = crate::Engine::in_memory();
+        for sql in [
+            "SELECT 1 FOR UPDATE",
+            "SELECT 1 FOR SHARE NOWAIT",
+            "SELECT 1 FOR UPDATE LIMIT 1",
+            "SELECT 1 LIMIT 1 FOR UPDATE",
+            "SELECT (SELECT 1 FOR UPDATE)",
+        ] {
+            match e.execute(sql).expect("executes") {
+                QueryResult::Rows(rs) => assert_eq!(rs.row_count(), 1, "{sql}"),
+                other => panic!("{sql}: expected rows, got {other:?}"),
+            }
+        }
+        // Unknown `OF` relation is PostgreSQL's 42P01 (review round
+        // 2: was 42804).
+        for sql in ["SELECT 1 FOR UPDATE OF x", "SELECT 1 FOR UPDATE OF \"x\""] {
+            match e.execute(sql) {
+                Err(crate::Error::TableNotFound(name)) => assert_eq!(name, "x", "{sql}"),
+                other => panic!("{sql}: expected TableNotFound(x), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn delete_returning_describes_projected_columns() {
         // Describe (extended protocol) derives RowDescription from
         // `prepare_typed`'s result columns. A DELETE RETURNING must
@@ -10163,7 +10598,7 @@ mod tests {
                 assert_eq!(rs.column_types, vec![SqlType::TimestampTz]);
                 assert_eq!(
                     rs.to_text_rows(),
-                    vec![vec![Some("2024-01-15 06:30:00.000000+00".into())]]
+                    vec![vec![Some("2024-01-15 06:30:00+00".into())]]
                 );
             }
             other => panic!("expected rows, got {other:?}"),
@@ -10465,8 +10900,9 @@ mod tests {
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '60 seconds') FROM t"
-            )[0][0],
-            Value::Float(60.0)
+            )[0][0]
+                .to_text(),
+            Some("60.000000".to_string())
         );
         assert_eq!(
             rows_of(&e, "SELECT date_part('epoch', interval '1 hour') FROM t")[0][0],
@@ -10476,8 +10912,9 @@ mod tests {
             rows_of(
                 &e,
                 "SELECT extract(day from interval '2 days 3 hours') FROM t"
-            )[0][0],
-            Value::Long(2)
+            )[0][0]
+                .to_text(),
+            Some("2".to_string())
         );
         assert_eq!(
             rows_of(&e, "SELECT ts + interval '1 day' FROM t")[0][0],
@@ -10497,28 +10934,31 @@ mod tests {
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '-1 day 2 hours') FROM t"
-            )[0][0],
-            Value::Float(-79_200.0)
+            )[0][0]
+                .to_text(),
+            Some("-79200.000000".to_string())
         );
         assert_eq!(
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '-1 day -2 hours') FROM t"
-            )[0][0],
-            Value::Float(-93_600.0)
+            )[0][0]
+                .to_text(),
+            Some("-93600.000000".to_string())
         );
         assert_eq!(
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '1 day -2 hours') FROM t"
-            )[0][0],
-            Value::Float(79_200.0)
+            )[0][0]
+                .to_text(),
+            Some("79200.000000".to_string())
         );
         // Calendar units in `epoch` follow PostgreSQL's convention
         // (1 month = 30 days) via PgInterval::total_ns_pg.
         assert_eq!(
-            rows_of(&e, "SELECT extract(epoch from interval '1 month') FROM t")[0][0],
-            Value::Float(2_592_000.0)
+            rows_of(&e, "SELECT extract(epoch from interval '1 month') FROM t")[0][0].to_text(),
+            Some("2592000.000000".to_string())
         );
     }
 

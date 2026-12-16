@@ -256,6 +256,17 @@ write before an error stays visible after `ROLLBACK`; and
 read-only transaction may still apply on whichever backend received
 it. JSON/shaped caveats aside, psycopg/pgjdbc transaction flows pass.
 
+`LISTEN` pins the session to the leader backend that registered the
+subscription (until `UNLISTEN *`). The gateway polls node roles and
+invalidates the pin when its node stops being a healthy
+leader/standalone node (including a resumed former leader that is now
+a Raft follower), or when that backend fails/refuses as not leader.
+After the subscription is lost, every batch on that client connection
+returns SQLSTATE `08006` until the client issues `UNLISTEN` (any
+channel or `*`), which acknowledges the loss and lets the session
+continue; notifications are node-local and relayed at the next client
+sync point.
+
 ## Gateway-answered queries
 
 These never reach a backend (both simple and extended protocols):
