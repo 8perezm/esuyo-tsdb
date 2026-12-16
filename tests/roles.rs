@@ -24,6 +24,7 @@ fn sqlstate(e: &Error) -> &'static str {
         Error::InvalidParameterValue(_) => "22023",
         Error::Unsupported(_) => "0A000",
         Error::UndefinedFunction(_) => "42883",
+        Error::Parse(_) => "42601",
         _ => "other",
     }
 }
@@ -1849,4 +1850,315 @@ async fn round3_auth_failure_message_names_startup_user() {
         }
         drop(server);
     }
+}
+
+// ---------------------------------------------------------------------
+// Round-4 review regressions (R4-2 .. R4-8)
+// ---------------------------------------------------------------------
+
+/// R4-2: column lists are per privilege, not overwritten by the last
+/// column-list clause; REVOKE honours the column scope.
+#[test]
+fn round4_column_privilege_lists_are_per_privilege() {
+    let e = seeded();
+    e.execute("CREATE ROLE combo LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT SELECT (a), UPDATE (b) ON t TO combo")
+        .unwrap();
+    e.execute_as_user("SELECT a FROM t", 10401, "combo")
+        .unwrap();
+    let err = e
+        .execute_as_user("SELECT b FROM t", 10401, "combo")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "SELECT b leaked: {err}");
+    let err = e
+        .execute_as_user("SELECT a, b FROM t", 10401, "combo")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // UPDATE (b) works only on b; UPDATE (a) is not granted.
+    let err = e
+        .execute_as_user("UPDATE t SET a = 5 WHERE a = 1", 10401, "combo")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute_as_user("UPDATE t SET b = 'z' WHERE a = 1", 10401, "combo")
+        .unwrap();
+    // REVOKE SELECT (a) removes only the column grant.
+    e.execute("REVOKE SELECT (a) ON t FROM combo").unwrap();
+    let err = e
+        .execute_as_user("SELECT a FROM t", 10401, "combo")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Mixed form: table-level SELECT + column-scoped UPDATE.
+    e.execute("CREATE ROLE mix LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT SELECT, UPDATE (b) ON t TO mix").unwrap();
+    e.execute_as_user("SELECT a, c FROM t", 10402, "mix")
+        .unwrap();
+    let err = e
+        .execute_as_user("UPDATE t SET c = 9.5", 10402, "mix")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute_as_user("UPDATE t SET b = 'q'", 10402, "mix")
+        .unwrap();
+}
+
+/// R4-7: DELETE ... WHERE needs SELECT on the predicate columns;
+/// UPDATE ... WHERE needs SELECT on the read columns too.
+#[test]
+fn round4_delete_and_update_where_require_select() {
+    let e = seeded();
+    e.execute("CREATE ROLE delr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT DELETE ON t TO delr").unwrap();
+    let err = e
+        .execute_as_user("DELETE FROM t WHERE a = 1", 10501, "delr")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute_as_user("DELETE FROM t", 10501, "delr").unwrap();
+    // With SELECT on the predicate column the same DELETE is allowed.
+    let e2 = seeded();
+    e2.execute("CREATE ROLE delr2 LOGIN PASSWORD 'pw'").unwrap();
+    e2.execute("GRANT DELETE ON t TO delr2").unwrap();
+    e2.execute("GRANT SELECT (a) ON t TO delr2").unwrap();
+    e2.execute_as_user("DELETE FROM t WHERE a = 1", 10502, "delr2")
+        .unwrap();
+    // UPDATE with only UPDATE grant is denied when WHERE reads a column.
+    let e3 = seeded();
+    e3.execute("CREATE ROLE upd LOGIN PASSWORD 'pw'").unwrap();
+    e3.execute("GRANT UPDATE ON t TO upd").unwrap();
+    let err = e3
+        .execute_as_user("UPDATE t SET b = 'q' WHERE a = 1", 10503, "upd")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e3.execute("GRANT SELECT (a) ON t TO upd").unwrap();
+    e3.execute_as_user("UPDATE t SET b = 'q' WHERE a = 1", 10503, "upd")
+        .unwrap();
+}
+
+/// R4-5: SUPERUSER (and other role attributes) are not inherited
+/// through INHERIT membership, and RESET ROLE drops SET ROLE states.
+#[test]
+fn round4_superuser_not_inherited_and_reset_role() {
+    let e = seeded();
+    e.execute("CREATE ROLE su LOGIN SUPERUSER PASSWORD 'pw'")
+        .unwrap();
+    e.execute("CREATE ROLE member LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("GRANT su TO member").unwrap();
+    // Member inherits privileges of su, but not the superuser attribute.
+    let err = e
+        .execute_as_user("CREATE ROLE smuggled LOGIN", 10601, "member")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    let err = e
+        .execute_as_user("SELECT rolname FROM pg_authid", 10601, "member")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // SET ROLE su assumes the superuser attribute; RESET ROLE removes it.
+    e.execute_as_user("SET ROLE su", 10601, "member").unwrap();
+    e.execute_as_user("CREATE ROLE via_set_role LOGIN", 10601, "member")
+        .unwrap();
+    e.execute_as_user("RESET ROLE", 10601, "member").unwrap();
+    let err = e
+        .execute_as_user("CREATE ROLE after_reset LOGIN", 10601, "member")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    let err = e
+        .execute_as_user("SELECT rolname FROM pg_authid", 10601, "member")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+}
+
+/// R4-6: SELECT on a view requires the view ACL, and the defining
+/// query is evaluated with the view owner's rights.
+#[test]
+fn round4_view_acl_and_owner_rights() {
+    let e = Engine::in_memory();
+    e.execute("CREATE ROLE owner LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE reader LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE outsider LOGIN PASSWORD 'pw'")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE base (a LONG)", 10700, "owner")
+        .unwrap();
+    e.execute_as_user("INSERT INTO base VALUES (1), (2)", 10700, "owner")
+        .unwrap();
+    e.execute_as_user("CREATE VIEW v AS SELECT a FROM base", 10700, "owner")
+        .unwrap();
+    // Base-table SELECT alone no longer grants access to the view.
+    e.execute("GRANT SELECT ON base TO reader").unwrap();
+    let err = e
+        .execute_as_user("SELECT a FROM v", 10701, "reader")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // SELECT on the view works without a direct base-table grant:
+    // the owner (who owns base) supplies the defining-query rights.
+    e.execute("REVOKE SELECT ON base FROM reader").unwrap();
+    e.execute("GRANT SELECT ON v TO reader").unwrap();
+    e.execute_as_user("SELECT a FROM v", 10701, "reader")
+        .unwrap();
+    // Outsider still denied; revoking the view grant denies reader
+    // even if base-table SELECT is granted directly.
+    let err = e
+        .execute_as_user("SELECT a FROM v", 10702, "outsider")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute("GRANT SELECT ON base TO reader").unwrap();
+    e.execute("REVOKE SELECT ON v FROM reader").unwrap();
+    let err = e
+        .execute_as_user("SELECT a FROM v", 10701, "reader")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+}
+
+/// R4-8: the PUBLIC sentinel is not a valid role name; legacy
+/// `__esuyo_public__` grantee rows migrate to PUBLIC on parse.
+#[test]
+fn round4_public_sentinel_rejected_and_legacy_migrated() {
+    let e = seeded();
+    e.execute("CREATE ROLE zz_user LOGIN PASSWORD 'pw'")
+        .unwrap();
+    let err = e
+        .execute("CREATE ROLE \"__esuyo_public__\" LOGIN")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42601", "{err}");
+    assert!(e.role_def("__esuyo_public__").is_none());
+    // Quoting the legacy sentinel as a grantee must not become PUBLIC.
+    let err = e
+        .execute("GRANT SELECT ON t TO \"__esuyo_public__\"")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42704", "{err}");
+    let err = e
+        .execute_as_user("SELECT a FROM t", 10801, "zz_user")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+
+    let legacy = "ESUYO-ROLES-V1\n\
+NEXT\t13\nVERSION\t1\n\
+ROLE\t11\talice\t1\t0\t1\t0\t0\t-1\t-1\t-\t-\n\
+ROLE\t12\t__esuyo_public__\t1\t0\t1\t0\t0\t-1\t-1\t-\t-\n\
+GRANT\tt\t__esuyo_public__\tSELECT\t0\n";
+    let cat = esuyo_tsdb::sql::roles::RoleCatalog::parse(legacy).expect("legacy catalog parses");
+    assert!(cat.roles.contains_key("alice"));
+    assert!(
+        !cat.roles.contains_key("__esuyo_public__"),
+        "ambiguous legacy sentinel role must be dropped"
+    );
+    let key = (
+        "t".to_string(),
+        esuyo_tsdb::sql::roles::PUBLIC_GRANTEE.to_string(),
+    );
+    assert_eq!(
+        cat.table_grants.get(&key).copied(),
+        Some((1, false)),
+        "legacy PUBLIC grant migrated: {:?}",
+        cat.table_grants
+    );
+    assert!(
+        !cat.roles.contains_key("__esuyo_public__"),
+        "legacy sentinel role row must not survive"
+    );
+}
+
+/// R4-3: concurrent catalog mutations serialize; no CREATE ROLE or
+/// GRANT is lost, and a concurrent REVOKE is not resurrected.
+#[test]
+fn round4_concurrent_role_catalog_mutations_serialize() {
+    let e = Arc::new(seeded());
+    let n_threads = 8usize;
+    let per_thread = 6usize;
+    let mut handles = Vec::new();
+    for t in 0..n_threads {
+        let eng = Arc::clone(&e);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..per_thread {
+                let name = format!("cr_{t}_{i}");
+                eng.execute(&format!("CREATE ROLE {name} LOGIN PASSWORD 'pw'"))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                eng.execute(&format!("GRANT SELECT ON t TO {name}"))
+                    .unwrap_or_else(|e| panic!("{name} grant: {e}"));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    for t in 0..n_threads {
+        for i in 0..per_thread {
+            let name = format!("cr_{t}_{i}");
+            assert!(
+                e.role_def(&name).is_some(),
+                "role {name} lost in concurrent CREATE"
+            );
+            e.execute_as_user("SELECT a FROM t", 10900 + t as u64, &name)
+                .unwrap_or_else(|err| panic!("{name} lost GRANT: {err}"));
+        }
+    }
+    // Race REVOKE against an unrelated CREATE ROLE: the revoke must
+    // never be lost.
+    e.execute("CREATE ROLE race_r LOGIN PASSWORD 'pw'").unwrap();
+    for round in 0..25 {
+        e.execute("GRANT SELECT ON t TO race_r").unwrap();
+        let eng = Arc::clone(&e);
+        let creator = std::thread::spawn(move || {
+            eng.execute(&format!("CREATE ROLE side_{round} LOGIN"))
+                .unwrap();
+        });
+        let eng = Arc::clone(&e);
+        let revoker = std::thread::spawn(move || {
+            eng.execute("REVOKE SELECT ON t FROM race_r").unwrap();
+        });
+        creator.join().unwrap();
+        revoker.join().unwrap();
+        let err = e
+            .execute_as_user("SELECT a FROM t", 10950, "race_r")
+            .unwrap_err();
+        assert_eq!(
+            sqlstate(&err),
+            "42501",
+            "round {round}: REVOKE resurrected: {err}"
+        );
+    }
+}
+
+/// R4-4: role/privilege/owner DDL works over the extended protocol
+/// (Parse/Describe/Execute via tokio_postgres prepared statements).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round4_extended_protocol_role_ddl() {
+    let engine = Arc::new(seeded());
+    let server: ServerHandle = pg_start(engine.clone(), pg_config(AuthMode::Trust))
+        .await
+        .expect("pg start");
+    let addr = server.local_addr();
+    let client = connect_as(addr, "esuyo", "x").await.expect("connect");
+    for sql in [
+        "CREATE ROLE prep_r LOGIN PASSWORD 'pw'",
+        "CREATE ROLE prep_m LOGIN PASSWORD 'pw'",
+        "ALTER ROLE prep_r NOSUPERUSER",
+        "GRANT SELECT ON t TO prep_r",
+        "REVOKE SELECT ON t FROM prep_r",
+        "GRANT prep_r TO prep_m",
+        "REVOKE prep_r FROM prep_m",
+        "DROP ROLE prep_m",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE esuyo GRANT SELECT ON TABLES TO prep_r",
+        "CREATE SEQUENCE prep_seq",
+        "DROP SEQUENCE prep_seq",
+        "ALTER TABLE t OWNER TO prep_r",
+        "ALTER TABLE t OWNER TO esuyo",
+        "DROP ROLE prep_r",
+    ] {
+        let stmt = client
+            .prepare(sql)
+            .await
+            .unwrap_or_else(|e| panic!("prepare {sql}: {e}"));
+        client
+            .execute(&stmt, &[])
+            .await
+            .unwrap_or_else(|e| panic!("execute {sql}: {e}"));
+    }
+    assert!(engine.role_def("prep_r").is_none());
+    let sel = client
+        .prepare("SELECT count(*) FROM t")
+        .await
+        .expect("prepare select");
+    let row = client.query_one(&sel, &[]).await.expect("query");
+    let count: i64 = row.get(0);
+    assert_eq!(count, 2);
+    drop(client);
+    drop(server);
 }

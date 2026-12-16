@@ -35251,6 +35251,7 @@ fn source_output_columns(
             query,
             qualifier,
             column_aliases,
+            ..
         } => {
             let mut cols = query.output_columns();
             for col in &mut cols {

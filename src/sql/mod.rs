@@ -309,6 +309,14 @@ pub struct Engine {
     pub(crate) explicit_tx_any_active: std::sync::atomic::AtomicBool,
     /// Multi-user role catalog (`.roles`, WAL kind 33); see `roles`.
     pub(crate) roles: std::sync::RwLock<std::sync::Arc<roles::RoleCatalog>>,
+    /// Serializes role-catalog read-modify-write mutations (snapshot
+    /// -> closure -> commit/install). Held from snapshot through
+    /// commit so concurrent CREATE ROLE / GRANT / REVOKE / ALTER ROLE
+    /// cannot lose each other's updates (R4-3). Not taken inside
+    /// `install_role_catalog` so synchronous WAL apply does not
+    /// deadlock; callers on the apply path already hold it or apply
+    /// an ordered replicated snapshot.
+    pub(crate) roles_write_lock: parking_lot::Mutex<()>,
     /// Registered wire-session identities keyed by pgwire session id.
     pub(crate) role_sessions: std::sync::Mutex<std::collections::HashMap<u64, roles::SessionRole>>,
     /// Sessions terminated because their role was dropped.
@@ -358,6 +366,7 @@ impl Engine {
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
             roles: std::sync::RwLock::new(Arc::new(roles::RoleCatalog::default())),
+            roles_write_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
@@ -409,6 +418,7 @@ impl Engine {
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
             roles: std::sync::RwLock::new(Arc::new(roles::RoleCatalog::default())),
+            roles_write_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),

@@ -25,8 +25,9 @@ with this pass:
 - **Who is checked.** Every wire session is registered under its
   authenticated role; enforcement applies to those sessions once the
   catalog is non-empty, at plan level before execution (all statement
-  shapes, `COPY`, views/UDFs expanded invoker-rights) on leaders and
-  replicas alike. The bootstrap `--user` remains a virtual superuser,
+  shapes, `COPY`, views checked via their own ACL with the defining
+  query evaluated as the view owner, SQL UDFs invoked with caller
+  rights) on leaders and replicas alike. The bootstrap `--user` remains a virtual superuser,
   and unregistered embedded `Engine::execute` callers run as that
   superuser — library embedding is trusted code, not a boundary.
   Denials are `42501` with PostgreSQL wording; superusers bypass.
@@ -103,12 +104,17 @@ with this pass:
   privilege: any authenticated login role may create objects (and
   consume disk) as their owner. Authenticated users are trusted not
   to abuse storage; there are no quotas.
-- Views/functions are invoker-rights by design — a view does not
-  grant its owner's access, so do not rely on views to hide base
-  tables from callers who lack privileges on them (and vice versa).
+- Views run with the view owner's rights (PostgreSQL-style): the
+  caller needs `SELECT` on the view itself, while the defining query is
+  checked as the owner, so a privileged view owner can expose data to
+  roles granted the view; do not grant `SELECT` on a view unless the
+  owner's base-table access is intended. Nested views apply the rule
+  per level. Materialized views and `security_invoker` are not
+  supported (refused). SQL functions are invoked with caller rights.
 - Column-level grants are enforced best-effort from plan-referenced
-  columns; derived-table/CTE attribution can degrade. Use
-  table-level grants for hard guarantees.
+  columns, tracked per privilege, and DML predicates require `SELECT`
+  on the columns they read; derived-table/CTE attribution can degrade.
+  Use table-level grants for hard guarantees.
 - Replication admin operations remain shared-secret authorised
   (M3): SQL roles do not govern the replication/admin protocol, and
   the cluster secret — which can also read the role catalog via

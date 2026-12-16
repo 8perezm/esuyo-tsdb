@@ -3359,9 +3359,10 @@ impl QueryParser for PgQueryParser {
             .iter()
             .map(|t| t.as_ref().map(|ty| ty.oid()).filter(|o| *o != 0))
             .collect();
-        // Session-level statements are accepted without engine prepare;
-        // everything else must at least parse.
-        if classify(sql) == SessionCmd::Other {
+        // Session-level statements and engine-owned role/privilege DDL
+        // are accepted without the sqlparser prepare pass (the engine's
+        // role interceptor executes them); everything else must parse.
+        if classify(sql) == SessionCmd::Other && !crate::sql::roles::is_role_statement_sql(sql) {
             if let Err(e) = self.inner.engine.parse_one(sql) {
                 return Err(PgWireError::UserError(Box::new(map_engine_error(&e))));
             }
@@ -3449,6 +3450,12 @@ impl QueryParser for PgQueryParser {
                 format!("{word} is not supported by esuyo-tsdb"),
             )))),
             SessionCmd::Other => {
+                // Role/privilege/owner DDL is executed by the engine's
+                // role interceptor, not the planner: Describe reports
+                // NoData columns instead of failing in prepare_typed.
+                if crate::sql::roles::is_role_statement_sql(&stmt.sql) {
+                    return Ok(Vec::new());
+                }
                 let prepared = self
                     .inner
                     .engine

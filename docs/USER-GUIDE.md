@@ -920,11 +920,14 @@ wherever the view appears in `FROM`/joins; views over views work
 as WAL kinds 27/28 — **older binaries refuse them as
 `CorruptLog`**, same upgrade rule as keyed tables. Views are
 read-only (`INSERT`/`UPDATE`/`DELETE` naming a view fails),
-explicit view column lists and materialized views are refused,
-and there is no dependency protection: dropping a table under a
-view leaves the view defined but its queries failing until the
-table exists again. `DROP VIEW [IF EXISTS] name[, …]` removes
-definitions.
+explicit view column lists, materialized views and
+`security_invoker`/other view options are refused, and there is no
+dependency protection: dropping a table under a view leaves the view
+defined but its queries failing until the table exists again. Under
+multi-user roles, selecting a view requires `SELECT` on the view and
+the defining query is authorised with the view owner's privileges
+(see [Users, roles and privileges](#users-roles-and-privileges)).
+`DROP VIEW [IF EXISTS] name[, …]` removes definitions.
 
 **User-defined functions.** `CREATE [OR REPLACE] FUNCTION name(args)
 RETURNS type LANGUAGE sql [STRICT] AS $$ body $$` defines a
@@ -2579,6 +2582,10 @@ membership is checked transitively and ignoring `INHERIT` flags —
 a `NOINHERIT` role may still `SET ROLE` to any role it is a member
 of, directly or through intermediate memberships (matching
 PostgreSQL); the flag only suppresses automatic inheritance.
+Role attributes (`SUPERUSER`, `CREATEROLE`, `CREATEDB`) belong to
+the role itself and are never inherited through `INHERIT`
+membership: a member of a superuser role must `SET ROLE` to it
+explicitly, and `RESET ROLE` drops the assumed attributes.
 `SET SESSION AUTHORIZATION` to *another* role requires superuser,
 but setting it to your own name is allowed for any role (again as
 in PostgreSQL — a no-op for the identity, but accepted). The
@@ -2591,10 +2598,11 @@ AUTHORIZATION` statements.
 
 ```sql
 GRANT SELECT, INSERT ON t TO alice;
-GRANT SELECT (a, b), UPDATE (a) ON t TO alice;            -- column-level
+GRANT SELECT (a, b), UPDATE (a) ON t TO alice;            -- column-level (per privilege)
 GRANT ALL ON ALL TABLES IN SCHEMA public TO analyst;       -- currently-existing tables
 GRANT SELECT ON t TO PUBLIC;
 REVOKE INSERT ON t FROM alice;
+REVOKE SELECT (a) ON t FROM alice;
 ALTER DEFAULT PRIVILEGES FOR ROLE alice IN SCHEMA public
   GRANT SELECT ON TABLES TO analyst;                       -- tables alice creates later
 ALTER TABLE t OWNER TO bob;                                -- owner or superuser
@@ -2619,22 +2627,40 @@ transitively, and `REVOKE GRANT OPTION FOR ...` /
 A non-owner grantor revoking a grant removes only its own record —
 privileges granted by someone else survive; the object owner (or a
 superuser) revoking removes every grantor's record. Membership
-self-grants and cycles are refused with `0LP01`.
+self-grants and cycles are refused with `0LP01`. The `PUBLIC`
+pseudo-role is granted with the bare keyword only; its internal
+sentinel name and the legacy `__esuyo_public__` name cannot be
+created or targeted as role names (`42601`/`42704`), and older
+`.roles` files with `__esuyo_public__` grantee rows are migrated to
+`PUBLIC` on load. Role/privilege/ownership/sequence DDL also works
+over the extended protocol (prepared statements). `PUBLIC` is granted
+with the keyword; the internal sentinel and the legacy
+`__esuyo_public__` role name are reserved and rejected (old catalogs
+migrate their legacy public-grantee rows on load). Role, privilege,
+membership, owner and sequence DDL also works over the extended
+protocol (prepared statements), not only simple queries.
 
-Two deliberate deviations from stock PostgreSQL to know before you
-rely on them:
+Details and limitations to know before you rely on them:
 
-- **Views and functions are invoker-rights.** Views are expanded at
-  plan time and UDFs run in the caller's identity, so the *caller*
-  needs the privileges on the underlying tables. A view does **not**
-  leak its owner's access. (PostgreSQL views normally run with the
-  view owner's rights; esuyo deliberately does not, because a
-  definer-rights view would silently widen access whenever the
-  owner is more privileged than the caller.)
+- **Views run with their owner's rights; SQL functions run as the
+  caller.** Selecting from a view requires `SELECT` on the view
+  itself, and the expanded defining query is checked as the view
+  owner (as in PostgreSQL), so the caller does not need privileges
+  on the base tables — and revoking `SELECT` on the view blocks the
+  caller even if they still hold base-table grants. Keep the view
+  owner's own base-table privileges intact. Nested views apply the
+  same rule per level. Views are read-only, and there is no
+  `security_invoker` option or materialized-view support (both
+  refused); SQL UDF bodies are inlined and run with caller identity.
 - **Column grants are best-effort.** Enforcement uses the columns
   referenced by the plan; for derived tables/CTEs column attribution
   degrades to the base tables it can resolve. Use table-level grants
-  where you need a hard guarantee.
+  where you need a hard guarantee. `DELETE ... WHERE` and
+  `UPDATE ... WHERE`/`SET` require `SELECT` on the columns they read
+  (in addition to the write privilege), matching PostgreSQL. Column
+  lists in a multi-privilege `GRANT`/`REVOKE` apply only to that
+  privilege; mixed forms such as `GRANT SELECT, UPDATE (b)` grant
+  table-level `SELECT` and column-level `UPDATE`.
 - **`VACUUM` requires table ownership.** `VACUUM t` is limited to the
   table owner (or a superuser), and a bare `VACUUM` (all tables)
   requires superuser. PostgreSQL additionally lets a role with the
@@ -3388,15 +3414,16 @@ each verified against the code/tests on this branch:
 - **No TLS.** `SSLRequest`/`GSSENCRequest` are refused; the listener is
   plaintext. Terminate TLS in front of it or keep it on a trusted
   network.
-- **Roles are opt-in; views are invoker-rights.** The bootstrap
-  `--user` (default `esuyo`) stays a superuser and the behaviour with
-  an empty role catalog is unchanged; see
-  [Users, roles and privileges](#users-roles-and-privileges). Caller
-  needs privileges on a view's underlying tables (no definer-rights
-  views), column grants are best-effort for complex shapes, and any
-  login role may create objects it then owns (no schema `CREATE`
-  privilege). `--auth trust` is refused on non-loopback listen
-  addresses.
+- **Roles are opt-in; views run with their owner's rights.** The
+  bootstrap `--user` (default `esuyo`) stays a superuser and the
+  behaviour with an empty role catalog is unchanged; see
+  [Users, roles and privileges](#users-roles-and-privileges). A view
+  requires `SELECT` on the view itself and evaluates its defining
+  query as the view owner (no `security_invoker` option or
+  materialized views); SQL functions run as the caller. Column grants
+  are best-effort for complex shapes, and any login role may create
+  objects it then owns (no schema `CREATE` privilege). `--auth trust`
+  is refused on non-loopback listen addresses.
 - **Explicit transactions stage `INSERT`/`COPY FROM` (and
   `INSERT … SELECT`)** (see
   [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): rows are

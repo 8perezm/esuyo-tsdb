@@ -609,6 +609,11 @@ pub enum SourcePlan {
         qualifier: String,
         /// Optional column-alias renames from `alias(c1, c2, ...)`.
         column_aliases: Vec<String>,
+        /// Set when this derived source is a stored view expansion:
+        /// the view's normalized name. The privilege checker uses it
+        /// to require SELECT on the view itself and evaluate the
+        /// defining query with the view owner's rights (R4-6).
+        view: Option<String>,
     },
     /// A reference to an earlier CTE in the same `WITH` clause.
     CteRef {
@@ -7345,6 +7350,7 @@ fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
             query: Box::new(qp),
             qualifier: String::new(),
             column_aliases: Vec::new(),
+            view: None,
         })),
         columns: inner_columns,
         projection,
@@ -7494,6 +7500,7 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
             query: Box::new(folded),
             qualifier: String::new(),
             column_aliases: Vec::new(),
+            view: None,
         })),
         columns: inner_columns,
         projection,
@@ -7820,6 +7827,7 @@ fn plan_udf_table_factor(
             query: Box::new(planned),
             qualifier,
             column_aliases: col_aliases,
+            view: None,
         },
         cols,
     )))
@@ -7879,6 +7887,7 @@ fn plan_scalar_udf_factor(
             query: Box::new(planned),
             qualifier,
             column_aliases: col_aliases,
+            view: None,
         },
         cols,
     )))
@@ -8027,6 +8036,7 @@ fn plan_table_factor(
                         query: Box::new(query),
                         qualifier,
                         column_aliases: col_aliases,
+                        view: Some(table.clone()),
                     },
                     cols,
                 ));
@@ -8081,6 +8091,7 @@ fn plan_table_factor(
                     query: Box::new(query),
                     qualifier,
                     column_aliases: col_aliases,
+                    view: None,
                 },
                 cols,
             ))
@@ -8126,6 +8137,7 @@ fn plan_table_factor(
                     query: Box::new(qp),
                     qualifier,
                     column_aliases: col_aliases,
+                    view: None,
                 },
                 cols,
             ))
@@ -8167,6 +8179,7 @@ fn plan_table_factor(
                     query: Box::new(qp),
                     qualifier,
                     column_aliases: col_aliases,
+                    view: None,
                 },
                 cols,
             ))
@@ -9672,6 +9685,7 @@ fn plan_select_inner(
                 query: Box::new(QueryPlan::Select(Box::new(plan))),
                 qualifier: String::new(),
                 column_aliases: Vec::new(),
+                view: None,
             })),
             columns: inner_columns,
             projection,

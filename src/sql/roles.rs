@@ -46,9 +46,24 @@ pub const PRIV_REFERENCES: u8 = 32;
 pub const PRIV_TRIGGER: u8 = 64;
 pub const PRIV_ALL: u8 = 127;
 
-/// Grantee sentinel for `PUBLIC` grants (a role literally named
-/// `__esuyo_public__` would collide; accepted and documented).
-pub const PUBLIC_GRANTEE: &str = "__esuyo_public__";
+/// Grantee sentinel for `PUBLIC` pseudo-role grants. R4-8: this is
+/// not a valid role name (contains a control character rejected by
+/// `valid_role_name`), so no user-created role can alias PUBLIC.
+pub const PUBLIC_GRANTEE: &str = "\u{1}public";
+
+/// Legacy PUBLIC sentinel used by catalogs written before R4-8.
+/// Recognised only by the parser (`RoleCatalog::parse`) which rewrites
+/// those grantee fields to [`PUBLIC_GRANTEE`], and rejected by
+/// CREATE/ALTER ROLE.
+const LEGACY_PUBLIC_GRANTEE: &str = "__esuyo_public__";
+
+fn migrate_grantee(s: &str) -> String {
+    if s == LEGACY_PUBLIC_GRANTEE {
+        PUBLIC_GRANTEE.to_string()
+    } else {
+        s.to_string()
+    }
+}
 
 /// `(key…, (bits, grant_option))` snapshots used by rename walks.
 type GrantorRec3 = ((String, String, String), (u8, bool));
@@ -414,7 +429,14 @@ impl RoleCatalog {
                             Some(f[11].to_string())
                         },
                     };
-                    cat.roles.insert(role.name.clone(), role);
+                    // R4-8 migration: a legacy catalog could contain a
+                    // real role named `__esuyo_public__`, which was
+                    // indistinguishable from the PUBLIC sentinel.
+                    // Drop that ambiguous role row; every legacy
+                    // sentinel grantee is migrated to PUBLIC below.
+                    if role.name != LEGACY_PUBLIC_GRANTEE {
+                        cat.roles.insert(role.name.clone(), role);
+                    }
                 }
                 "MEMBER" => {
                     if f.len() != 4 {
@@ -430,7 +452,7 @@ impl RoleCatalog {
                         return None;
                     }
                     cat.table_grants.insert(
-                        (f[1].to_string(), f[2].to_string()),
+                        (f[1].to_string(), migrate_grantee(f[2])),
                         (parse_privs(f[3]), f[4] == "1"),
                     );
                 }
@@ -439,7 +461,7 @@ impl RoleCatalog {
                         return None;
                     }
                     cat.column_grants.insert(
-                        (f[1].to_string(), f[2].to_string(), f[3].to_string()),
+                        (f[1].to_string(), f[2].to_string(), migrate_grantee(f[3])),
                         (parse_privs(f[4]), f[5] == "1"),
                     );
                 }
@@ -454,14 +476,14 @@ impl RoleCatalog {
                         return None;
                     }
                     cat.default_privs
-                        .insert((f[1].to_string(), f[2].to_string()), parse_privs(f[3]));
+                        .insert((f[1].to_string(), migrate_grantee(f[2])), parse_privs(f[3]));
                 }
                 "TGRANTOR" => {
                     if f.len() != 6 {
                         return None;
                     }
                     cat.table_grant_grantors.insert(
-                        (f[1].to_string(), f[2].to_string(), f[3].to_string()),
+                        (f[1].to_string(), migrate_grantee(f[2]), f[3].to_string()),
                         (parse_privs(f[4]), f[5] == "1"),
                     );
                 }
@@ -473,7 +495,7 @@ impl RoleCatalog {
                         (
                             f[1].to_string(),
                             f[2].to_string(),
-                            f[3].to_string(),
+                            migrate_grantee(f[3]),
                             f[4].to_string(),
                         ),
                         (parse_privs(f[5]), f[6] == "1"),
@@ -505,7 +527,7 @@ impl RoleCatalog {
                         return None;
                     }
                     cat.sequence_grants.insert(
-                        (f[1].to_string(), f[2].to_string()),
+                        (f[1].to_string(), migrate_grantee(f[2])),
                         (parse_seq_privs(f[3]), f[4] == "1"),
                     );
                 }
@@ -514,7 +536,7 @@ impl RoleCatalog {
                         return None;
                     }
                     cat.sequence_grant_grantors.insert(
-                        (f[1].to_string(), f[2].to_string(), f[3].to_string()),
+                        (f[1].to_string(), migrate_grantee(f[2]), f[3].to_string()),
                         (parse_seq_privs(f[4]), f[5] == "1"),
                     );
                 }
@@ -529,7 +551,7 @@ impl RoleCatalog {
                         return None;
                     }
                     cat.function_grants
-                        .insert((f[1].to_string(), f[2].to_string()), f[3] == "1");
+                        .insert((f[1].to_string(), migrate_grantee(f[2])), f[3] == "1");
                 }
                 _ => return None,
             }
@@ -621,12 +643,16 @@ impl RoleCatalog {
     }
 
     /// Effective role set for `current` (transitive membership closure
-    /// honouring each member role's INHERIT flag), plus whether any
-    /// member is a superuser. Unknown names yield just themselves.
+    /// honouring each member role's INHERIT flag), plus whether the
+    /// role itself is a superuser. PostgreSQL role attributes
+    /// (SUPERUSER, CREATEROLE, CREATEDB, REPLICATION, BYPASSRLS) are
+    /// attributes of the role itself and are never inherited through
+    /// INHERIT membership (a member may still SET ROLE to assume a
+    /// superuser role). Unknown names yield just themselves.
     pub fn effective_set(&self, current: &str) -> (BTreeSet<String>, bool) {
         let mut set: BTreeSet<String> = BTreeSet::new();
         let mut stack = vec![current.to_string()];
-        let mut superuser = false;
+        let superuser = self.roles.get(current).is_some_and(|d| d.superuser);
         while let Some(r) = stack.pop() {
             if !set.insert(r.clone()) {
                 continue;
@@ -634,9 +660,6 @@ impl RoleCatalog {
             let Some(def) = self.roles.get(&r) else {
                 continue;
             };
-            if def.superuser {
-                superuser = true;
-            }
             if def.inherit {
                 if let Some(granted) = self.memberships.get(&r) {
                     for g in granted.keys() {
@@ -1947,8 +1970,51 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Shared statement classifier for role/privilege/owner statements
+/// handled by [`Engine::try_role_statement`] instead of the SQL
+/// parser. Also used by the pgwire extended-protocol parse/describe
+/// hooks so prepared role/grant DDL works (R4-4).
+pub(crate) fn is_role_statement_sql(sql: &str) -> bool {
+    let toks = lex(sql);
+    let first = match toks.first() {
+        Some(Tok::Word(w)) => w.as_str(),
+        _ => return false,
+    };
+    let second = match toks.get(1) {
+        Some(Tok::Word(w)) => w.as_str(),
+        Some(Tok::Ident(_)) => "",
+        _ => "",
+    };
+    if (first == "create" && (second == "role" || second == "user" || second == "sequence"))
+        || (first == "alter" && (second == "role" || second == "user"))
+        || (first == "drop" && (second == "role" || second == "user" || second == "sequence"))
+        || first == "grant"
+        || first == "revoke"
+        || (first == "set" && (second == "role" || second == "session"))
+        || (first == "reset" && second == "role")
+        || (first == "alter" && second == "default")
+    {
+        return true;
+    }
+    // ALTER TABLE [IF EXISTS] <table> OWNER TO <role>
+    if first == "alter" && second == "table" {
+        let mut cur = Cursor::new(&toks);
+        cur.eat_word("alter");
+        cur.eat_word("table");
+        if cur.eat_word("if") {
+            let _ = cur.eat_word("exists");
+        }
+        if cur.object_name().is_some() && cur.eat_word("owner") {
+            return true;
+        }
+    }
+    false
+}
+
 fn valid_role_name(name: &str) -> bool {
     !name.is_empty()
+        && name != PUBLIC_GRANTEE
+        && name != LEGACY_PUBLIC_GRANTEE
         && name.len() <= 63
         && name
             .chars()
@@ -2251,6 +2317,7 @@ impl crate::Engine {
     /// Standalone (non-replicated) counterpart of
     /// [`Self::object_created_record`]: mutate + persist locally.
     pub(crate) fn note_object_created(&self, key: &str) {
+        let _roles_guard = self.roles_write_lock.lock();
         let mut cat = self.roles_snapshot();
         if cat.roles.is_empty() {
             return;
@@ -2291,6 +2358,15 @@ impl crate::Engine {
     /// Local deterministic cleanup when a DROP TABLE/VIEW/FUNCTION
     /// record applies (every node derives the same catalog).
     pub(crate) fn catalog_object_dropped(&self, key: &str) {
+        let _roles_guard = self.roles_write_lock.lock();
+        self.catalog_object_dropped_applied(key);
+    }
+
+    /// Apply-path variant of [`Self::catalog_object_dropped`]: the
+    /// caller is already inside the ordered WAL/raft apply path and
+    /// must not re-acquire `roles_write_lock` (the committer may hold
+    /// it across proposal, and apply runs synchronously there).
+    pub(crate) fn catalog_object_dropped_applied(&self, key: &str) {
         let mut cat = self.roles_snapshot();
         if cat.roles.is_empty() && cat.owners.is_empty() {
             return;
@@ -2343,6 +2419,13 @@ impl crate::Engine {
     /// Local deterministic rename of owner/grant keys (RENAME TABLE
     /// apply on every node).
     pub(crate) fn catalog_object_renamed(&self, old: &str, new: &str) {
+        let _roles_guard = self.roles_write_lock.lock();
+        self.catalog_object_renamed_applied(old, new);
+    }
+
+    /// Apply-path variant of [`Self::catalog_object_renamed`] (see
+    /// [`Self::catalog_object_dropped_applied`]).
+    pub(crate) fn catalog_object_renamed_applied(&self, old: &str, new: &str) {
         let mut cat = self.roles_snapshot();
         if cat.roles.is_empty() && cat.owners.is_empty() {
             return;
@@ -2946,21 +3029,29 @@ fn parse_timestamp_literal(s: &str) -> Result<Option<i64>> {
 }
 
 impl crate::Engine {
-    fn mutate_catalog<F>(&self, f: F) -> Result<RoleCatalog>
+    fn mutate_catalog<'a, F>(
+        &'a self,
+        f: F,
+    ) -> Result<(RoleCatalog, parking_lot::MutexGuard<'a, ()>)>
     where
         F: FnOnce(&mut RoleCatalog, &Self) -> Result<()>,
     {
+        // Serialize the whole snapshot -> mutate -> commit sequence.
+        // The returned guard must be kept alive by the caller until
+        // the catalog is installed (commit_role_catalog), otherwise
+        // two concurrent role DDL statements can lose an update.
+        let guard = self.roles_write_lock.lock();
         let engine = self;
         let mut cat = self.roles_snapshot();
         // Give mutations based on the virtual bootstrap row a real row
-        // to edit only when the statement targets it explicitly — the
+        // to edit only when the statement targets it explicitly - the
         // closure handles that via `ensure_real_role`.
         f(&mut cat, engine)?;
         cat.next_oid = cat
             .next_oid
             .max(cat.roles.values().map(|r| r.oid + 1).max().unwrap_or(11));
         cat.version = cat.version.wrapping_add(1);
-        Ok(cat)
+        Ok((cat, guard))
     }
 
     fn ensure_real_role(&self, cat: &mut RoleCatalog, name: &str) -> Result<RoleDef> {
@@ -2992,6 +3083,7 @@ impl crate::Engine {
 
     /// Intercept role/grant/session-authorization statements.
     /// Returns `Some` when the statement was handled (or refused).
+    #[allow(dead_code)]
     pub(crate) fn try_role_statement(
         &self,
         sql: &str,
@@ -3132,6 +3224,7 @@ impl crate::Engine {
                 "must be able to SET ROLE \"{new_owner}\""
             ))));
         }
+        let _roles_guard = self.roles_write_lock.lock();
         let res: Result<RoleCatalog> = {
             let mut cat = self.roles_snapshot();
             cat.owners.insert(table.clone(), new_owner.clone());
@@ -3379,7 +3472,7 @@ impl crate::Engine {
             Some(Some(pw)) => make_verifiers(pw, &name)?,
             _ => (String::new(), String::new()),
         };
-        let cat = self.mutate_catalog(|cat, _eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
             for r in &opts.in_role {
                 if !cat.roles.contains_key(r) && r != &name {
                     return Err(Error::UndefinedRole(r.clone()));
@@ -3461,7 +3554,7 @@ impl crate::Engine {
             if self.role_def(&name).is_none() {
                 return Err(Error::UndefinedRole(name.clone()));
             }
-            let cat = self.mutate_catalog(|cat, eng| {
+            let (cat, _guard) = self.mutate_catalog(|cat, eng| {
                 let mut role = eng.ensure_real_role(cat, &name)?;
                 cat.roles.remove(&name);
                 role.name = new_name.clone();
@@ -3681,7 +3774,7 @@ impl crate::Engine {
             _ => (String::new(), String::new()),
         };
         let has_password_opt = opts.password.is_some();
-        let cat = self.mutate_catalog(|cat, eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, eng| {
             let mut role = eng.ensure_real_role(cat, &name)?;
             if let Some(v) = opts.login {
                 role.login = v;
@@ -3771,7 +3864,7 @@ impl crate::Engine {
         if drop_names.is_empty() {
             return command("DROP ROLE");
         }
-        let cat = self.mutate_catalog(|cat, eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, eng| {
             // Last-superuser guard across the whole drop set.
             let supers: Vec<String> = eng
                 .all_role_defs_in(cat)
@@ -3965,10 +4058,12 @@ impl crate::Engine {
 
     // -- GRANT / REVOKE ------------------------------------------------
 
-    fn parse_privilege_list(&self, cur: &mut Cursor) -> Result<(u8, Option<Vec<String>>)> {
-        // Returns (bits, column list if SELECT (cols)/UPDATE (cols) form).
-        let mut bits = 0u8;
-        let mut columns: Option<Vec<String>> = None;
+    fn parse_privilege_list(&self, cur: &mut Cursor) -> Result<Vec<(u8, Option<Vec<String>>)>> {
+        // Returns one entry per privilege: (bit, column list if the
+        // `PRIV (cols)` form was used for that privilege). Column
+        // lists are kept per-privilege: `GRANT SELECT (a), UPDATE (b)`
+        // must grant SELECT only on `a` and UPDATE only on `b`.
+        let mut specs: Vec<(u8, Option<Vec<String>>)> = Vec::new();
         loop {
             let w = match cur.peek_word().map(str::to_string) {
                 Some(w) => w,
@@ -3977,10 +4072,10 @@ impl crate::Engine {
             if w == "all" {
                 cur.pos += 1;
                 cur.eat_word("privileges");
-                bits |= PRIV_ALL;
+                specs.push((PRIV_ALL, None));
             } else if let Some(bit) = priv_bit(&w) {
                 cur.pos += 1;
-                bits |= bit;
+                let mut columns: Option<Vec<String>> = None;
                 if matches!(
                     bit,
                     PRIV_SELECT | PRIV_UPDATE | PRIV_INSERT | PRIV_REFERENCES
@@ -4003,6 +4098,7 @@ impl crate::Engine {
                     }
                     columns = Some(cols);
                 }
+                specs.push((bit, columns));
             } else {
                 return Err(parse_error(format!("unknown privilege {w:?}")));
             }
@@ -4017,7 +4113,7 @@ impl crate::Engine {
                 return Err(parse_error("unexpected ON in privilege list"));
             }
         }
-        Ok((bits, columns))
+        Ok(specs)
     }
 
     /// Parse an optional trailing `GRANTED BY <role>`. N2: PostgreSQL
@@ -4061,8 +4157,7 @@ impl crate::Engine {
         &self,
         ident: &IdentitySnapshot,
         table: &str,
-        bits: u8,
-        columns: &Option<Vec<String>>,
+        specs: &[(u8, Option<Vec<String>>)],
     ) -> bool {
         if !self.enforcement_active(ident) || ident.superuser {
             return true;
@@ -4080,29 +4175,33 @@ impl crate::Engine {
         // table-level grant option covers column grants; a
         // column-level grant option covers only its own columns
         // (PostgreSQL: GRANT SELECT (b) with only (a) grant option
-        // is refused 42501).
-        let table_go = ident.effective.iter().any(|g| {
-            ident
-                .catalog
-                .table_grants
-                .get(&(table.to_string(), g.clone()))
-                .is_some_and(|(have, go)| *go && (have & bits) == bits)
-        });
-        if table_go {
-            return true;
-        }
-        match columns {
-            Some(cols) => cols.iter().all(|c| {
-                ident.effective.iter().any(|g| {
-                    ident
-                        .catalog
-                        .column_grants
-                        .get(&(table.to_string(), c.clone(), g.clone()))
-                        .is_some_and(|(have, go)| *go && (have & bits) == bits)
-                })
-            }),
-            None => false,
-        }
+        // is refused 42501). Each privilege spec is checked with its
+        // own bit and column scope.
+        specs.iter().all(|(bits, columns)| {
+            let bits = *bits;
+            let table_go = ident.effective.iter().any(|g| {
+                ident
+                    .catalog
+                    .table_grants
+                    .get(&(table.to_string(), g.clone()))
+                    .is_some_and(|(have, go)| *go && (have & bits) == bits)
+            });
+            if table_go {
+                return true;
+            }
+            match columns {
+                Some(cols) => cols.iter().all(|c| {
+                    ident.effective.iter().any(|g| {
+                        ident
+                            .catalog
+                            .column_grants
+                            .get(&(table.to_string(), c.clone(), g.clone()))
+                            .is_some_and(|(have, go)| *go && (have & bits) == bits)
+                    })
+                }),
+                None => false,
+            }
+        })
     }
 
     fn stmt_grant(
@@ -4180,7 +4279,7 @@ impl crate::Engine {
         if is_sequence {
             return self.stmt_grant_sequence(cur, ident, cancel, revoke, grant_option_for);
         }
-        let (bits, columns) = self.parse_privilege_list(cur)?;
+        let specs = self.parse_privilege_list(cur)?;
         if !cur.eat_word("on") {
             return Err(parse_error("expected ON in GRANT/REVOKE"));
         }
@@ -4253,18 +4352,20 @@ impl crate::Engine {
             if !self.table_exists(t) && !self.view_exists(t) {
                 return Err(Error::TableNotFound(t.clone()));
             }
-            if let Some(cols) = &columns {
-                if let Ok(handle) = self.lookup_table(t) {
-                    let schema_cols: Vec<String> =
-                        handle.schema().iter().map(|c| c.name.clone()).collect();
-                    for c in cols {
-                        if !schema_cols.contains(c) {
-                            return Err(Error::UnknownColumn(c.clone()));
+            for (_bits, columns) in &specs {
+                if let Some(cols) = columns {
+                    if let Ok(handle) = self.lookup_table(t) {
+                        let schema_cols: Vec<String> =
+                            handle.schema().iter().map(|c| c.name.clone()).collect();
+                        for c in cols {
+                            if !schema_cols.contains(c) {
+                                return Err(Error::UnknownColumn(c.clone()));
+                            }
                         }
                     }
                 }
             }
-            if !self.grantor_may_grant(ident, t, bits, &columns) {
+            if !self.grantor_may_grant(ident, t, &specs) {
                 return Err(denied_table(t));
             }
         }
@@ -4275,7 +4376,7 @@ impl crate::Engine {
         }
         let executor = ident.current_user.clone();
         let bootstrap = ident.bootstrap_user.clone();
-        let cat = self.mutate_catalog(|cat, _eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
             for t in &tables {
                 let owner = cat
                     .owners
@@ -4284,12 +4385,25 @@ impl crate::Engine {
                     .unwrap_or_else(|| bootstrap.clone());
                 let executor_all = ident.superuser || ident.effective.contains(&owner);
                 for g in &grantees {
-                    if revoke {
-                        if let Some(cols) = &columns {
-                            for c in cols {
-                                cat.revoke_column_grant_cascade(
+                    for (bits, columns) in &specs {
+                        let bits = *bits;
+                        if revoke {
+                            if let Some(cols) = columns {
+                                for c in cols {
+                                    cat.revoke_column_grant_cascade(
+                                        t,
+                                        c,
+                                        g,
+                                        bits,
+                                        grant_option_for,
+                                        cascade,
+                                        executor_all,
+                                        &executor,
+                                    )?;
+                                }
+                            } else {
+                                cat.revoke_table_grant_cascade(
                                     t,
-                                    c,
                                     g,
                                     bits,
                                     grant_option_for,
@@ -4298,52 +4412,42 @@ impl crate::Engine {
                                     &executor,
                                 )?;
                             }
+                        } else if let Some(cols) = columns {
+                            for c in cols {
+                                let entry = cat
+                                    .column_grants
+                                    .entry((t.clone(), c.clone(), g.clone()))
+                                    .or_insert((0, false));
+                                entry.0 |= bits;
+                                if with_grant_option {
+                                    entry.1 = true;
+                                }
+                                let rec = cat
+                                    .column_grant_grantors
+                                    .entry((t.clone(), c.clone(), g.clone(), executor.clone()))
+                                    .or_insert((0, false));
+                                rec.0 |= bits;
+                                if with_grant_option {
+                                    rec.1 = true;
+                                }
+                            }
                         } else {
-                            cat.revoke_table_grant_cascade(
-                                t,
-                                g,
-                                bits,
-                                grant_option_for,
-                                cascade,
-                                executor_all,
-                                &executor,
-                            )?;
-                        }
-                    } else if let Some(cols) = &columns {
-                        for c in cols {
                             let entry = cat
-                                .column_grants
-                                .entry((t.clone(), c.clone(), g.clone()))
+                                .table_grants
+                                .entry((t.clone(), g.clone()))
                                 .or_insert((0, false));
                             entry.0 |= bits;
                             if with_grant_option {
                                 entry.1 = true;
                             }
                             let rec = cat
-                                .column_grant_grantors
-                                .entry((t.clone(), c.clone(), g.clone(), executor.clone()))
+                                .table_grant_grantors
+                                .entry((t.clone(), g.clone(), executor.clone()))
                                 .or_insert((0, false));
                             rec.0 |= bits;
                             if with_grant_option {
                                 rec.1 = true;
                             }
-                        }
-                    } else {
-                        let entry = cat
-                            .table_grants
-                            .entry((t.clone(), g.clone()))
-                            .or_insert((0, false));
-                        entry.0 |= bits;
-                        if with_grant_option {
-                            entry.1 = true;
-                        }
-                        let rec = cat
-                            .table_grant_grantors
-                            .entry((t.clone(), g.clone(), executor.clone()))
-                            .or_insert((0, false));
-                        rec.0 |= bits;
-                        if with_grant_option {
-                            rec.1 = true;
                         }
                     }
                 }
@@ -4439,7 +4543,7 @@ impl crate::Engine {
             }
         }
         let executor = ident.current_user.clone();
-        let cat = self.mutate_catalog(|cat, _eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
             for m in &members {
                 for r in &roles {
                     if revoke {
@@ -4619,7 +4723,7 @@ impl crate::Engine {
         }
         let executor = ident.current_user.clone();
         let bootstrap = ident.bootstrap_user.clone();
-        let cat = self.mutate_catalog(|cat, _eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
             for s in &seqs {
                 let owner = cat
                     .owners
@@ -4835,7 +4939,7 @@ impl crate::Engine {
             }
         }
         let _ = (cascade, grant_option_for);
-        let cat = self.mutate_catalog(|cat, _eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
             for f in &funcs {
                 let acl_key = format!("func:{}({})", f.name, f.signature_types());
                 cat.function_acl_managed.insert(acl_key.clone());
@@ -4997,7 +5101,7 @@ impl crate::Engine {
                 .sequences()
                 .set_value(id, start, false, crate::types::ColumnType::Long);
         }
-        let cat = self.mutate_catalog(|cat, _eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
             cat.sequences.insert(def.name.clone(), def);
             cat.owners.insert(name.clone(), owner.clone());
             Ok(())
@@ -5062,7 +5166,7 @@ impl crate::Engine {
             }
             self.require_owner(ident, n, n)?;
         }
-        let cat = self.mutate_catalog(|cat, _eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
             for n in &names {
                 cat.sequences.remove(n);
                 cat.owners.remove(n);
@@ -5114,7 +5218,8 @@ impl crate::Engine {
                 "expected GRANT or REVOKE in ALTER DEFAULT PRIVILEGES",
             ));
         }
-        let (bits, _cols) = self.parse_privilege_list(cur)?;
+        let specs = self.parse_privilege_list(cur)?;
+        let bits: u8 = specs.iter().fold(0u8, |acc, (b, _)| acc | *b);
         if !cur.eat_word("on") {
             return Err(parse_error("expected ON in ALTER DEFAULT PRIVILEGES"));
         }
@@ -5158,7 +5263,7 @@ impl crate::Engine {
                 return Err(Error::UndefinedRole(g.clone()));
             }
         }
-        let cat = self.mutate_catalog(|cat, _eng| {
+        let (cat, _guard) = self.mutate_catalog(|cat, _eng| {
             for g in &grantees {
                 let entry = cat
                     .default_privs
@@ -5199,9 +5304,21 @@ fn collect_source_tables(
             }
         }
         SourcePlan::Derived {
-            query, qualifier, ..
+            query,
+            qualifier,
+            view,
+            ..
         } => {
-            collect_query_tables(query, tables, qualifiers);
+            if let Some(v) = view {
+                // R4-6: a view is checked via its own ACL; the inner
+                // defining query is checked separately with the view
+                // owner's rights in `check_query_view_owners`.
+                if !tables.contains(v) {
+                    tables.push(v.clone());
+                }
+            } else {
+                collect_query_tables(query, tables, qualifiers);
+            }
             if !qualifier.is_empty() {
                 // Derived columns have no single underlying table;
                 // map the qualifier to nothing (column checks fall
@@ -5301,6 +5418,91 @@ fn collect_query_tables(
     }
 }
 
+/// Collect every expanded view (name, defining query) reachable from
+/// `query`, without descending into a view's defining query (the
+/// owner-rights check recurses on that query itself).
+fn collect_view_expansions(query: &QueryPlan, out: &mut Vec<(String, QueryPlan)>) {
+    fn from_source(s: &SourcePlan, out: &mut Vec<(String, QueryPlan)>) {
+        match s {
+            SourcePlan::Derived { view, query, .. } => {
+                if let Some(v) = view {
+                    out.push((v.clone(), (**query).clone()));
+                } else {
+                    collect_view_expansions(query, out);
+                }
+            }
+            SourcePlan::CteRef { query, .. } => collect_view_expansions(query, out),
+            SourcePlan::Join { left, right, .. } => {
+                from_source(left, out);
+                from_source(right, out);
+            }
+            SourcePlan::Table { .. } => {}
+        }
+    }
+    match query {
+        QueryPlan::Select(sel) => {
+            if let Some(src) = &sel.source {
+                from_source(src, out);
+            }
+            let mut subs: Vec<QueryPlan> = Vec::new();
+            let walk_expr = |e: &crate::sql::expr::Expr, subs: &mut Vec<QueryPlan>| {
+                collect_subqueries(e, subs);
+            };
+            for p in &sel.projection {
+                walk_expr(&p.expr, &mut subs);
+            }
+            if let Some(e) = &sel.where_expr {
+                walk_expr(e, &mut subs);
+            }
+            for e in &sel.group_by {
+                walk_expr(e, &mut subs);
+            }
+            if let Some(e) = &sel.having {
+                walk_expr(e, &mut subs);
+            }
+            for o in &sel.order_by {
+                walk_expr(&o.expr, &mut subs);
+            }
+            for a in &sel.aggregates {
+                if let Some(e) = &a.arg {
+                    walk_expr(e, &mut subs);
+                }
+                for e in &a.extra_args {
+                    walk_expr(e, &mut subs);
+                }
+                for o in &a.order_by {
+                    walk_expr(&o.expr, &mut subs);
+                }
+            }
+            for w in &sel.windows {
+                if let Some(e) = &w.arg {
+                    walk_expr(e, &mut subs);
+                }
+                if let Some(e) = &w.default {
+                    walk_expr(e, &mut subs);
+                }
+                for e in &w.partition_by {
+                    walk_expr(e, &mut subs);
+                }
+                for o in &w.order_by {
+                    walk_expr(&o.expr, &mut subs);
+                }
+            }
+            for sub in subs {
+                collect_view_expansions(&sub, out);
+            }
+        }
+        QueryPlan::Union(u) => {
+            collect_view_expansions(&u.left, out);
+            collect_view_expansions(&u.right, out);
+        }
+        QueryPlan::SetOp(s) => {
+            collect_view_expansions(&s.left, out);
+            collect_view_expansions(&s.right, out);
+        }
+    }
+}
+
 fn collect_subqueries(expr: &crate::sql::expr::Expr, out: &mut Vec<QueryPlan>) {
     use crate::sql::expr::Expr;
     let mut stack: Vec<&Expr> = vec![expr];
@@ -5309,6 +5511,10 @@ fn collect_subqueries(expr: &crate::sql::expr::Expr, out: &mut Vec<QueryPlan>) {
             Expr::ScalarSubquery { plan, .. } => out.push((**plan).clone()),
             Expr::Exists { plan, .. } => out.push((**plan).clone()),
             Expr::InSubquery { expr, plan, .. } => {
+                out.push((**plan).clone());
+                stack.push(expr);
+            }
+            Expr::AnyAllSubquery { expr, plan, .. } => {
                 out.push((**plan).clone());
                 stack.push(expr);
             }
@@ -5418,7 +5624,11 @@ fn referenced_columns_by_table(query: &QueryPlan) -> HashMap<String, Vec<String>
                 // Inner derived/cte queries contribute their own.
                 fn visit_source(s: &SourcePlan, out: &mut HashMap<String, Vec<String>>) {
                     match s {
-                        SourcePlan::Derived { query, .. } => visit(query, out),
+                        SourcePlan::Derived { query, view, .. } => {
+                            if view.is_none() {
+                                visit(query, out);
+                            }
+                        }
                         SourcePlan::CteRef { query, .. } => visit(query, out),
                         SourcePlan::Join { left, right, .. } => {
                             visit_source(left, out);
@@ -5520,9 +5730,45 @@ impl crate::Engine {
                 }
             }
         }
+        // R4-6: evaluating any expanded view's defining query uses the
+        // view owner's privileges (PostgreSQL view semantics).
+        self.check_query_view_owners(query)?;
         // N4: SELECT ... FOR UPDATE/SHARE takes row locks and needs
         // UPDATE on the locked table(s).
         self.check_query_locks(ident, query)
+    }
+
+    /// Identity snapshot for a view owner: the owner's own role
+    /// attributes plus memberships (bootstrap virtual superuser when
+    /// the owner is the bootstrap user and has no catalog row).
+    fn identity_for_owner(&self, owner: &str) -> IdentitySnapshot {
+        let cat = self.roles_snapshot_arc();
+        let bootstrap = self.bootstrap_user_name();
+        let (mut effective, mut superuser) = cat.effective_set(owner);
+        if owner == bootstrap && !cat.roles.contains_key(owner) {
+            effective.insert(owner.to_string());
+            superuser = true;
+        }
+        IdentitySnapshot {
+            session_user: owner.to_string(),
+            current_user: owner.to_string(),
+            effective,
+            superuser,
+            catalog: cat,
+            bootstrap_user: bootstrap,
+            registered: true,
+        }
+    }
+
+    fn check_query_view_owners(&self, query: &QueryPlan) -> Result<()> {
+        let mut views: Vec<(String, QueryPlan)> = Vec::new();
+        collect_view_expansions(query, &mut views);
+        for (view, inner) in views {
+            let owner = self.object_owner(&view);
+            let owner_ident = self.identity_for_owner(&owner);
+            self.check_query_select(&owner_ident, &inner)?;
+        }
+        Ok(())
     }
 
     fn check_source_locks(&self, ident: &IdentitySnapshot, source: &SourcePlan) -> Result<()> {
@@ -5764,10 +6010,40 @@ impl crate::Engine {
             LogicalPlan::UpdateFrom {
                 table,
                 source_table,
+                assignments,
+                where_expr,
                 returning,
-                ..
             } => {
-                self.require_table_priv(&ident, table, PRIV_UPDATE, None)?;
+                let schema = self
+                    .lookup_table(table)
+                    .map(|h| h.schema().to_vec())
+                    .unwrap_or_default();
+                let assigned: Vec<String> = assignments
+                    .iter()
+                    .filter_map(|(i, _)| schema.get(*i).map(|c| c.name.clone()))
+                    .collect();
+                if !Self::snapshot_has_table_priv(&ident, table, PRIV_UPDATE, Some(&assigned)) {
+                    return Err(denied_table(table));
+                }
+                // Combined-scope expressions: target columns are the
+                // leading `0..schema.len()` indexes.
+                let mut refs = std::collections::BTreeSet::new();
+                for (_, expr) in assignments {
+                    expr.collect_columns(&mut refs);
+                }
+                if let Some(e) = where_expr {
+                    e.collect_columns(&mut refs);
+                }
+                let read: Vec<String> = refs
+                    .into_iter()
+                    .filter(|&i| i < schema.len())
+                    .filter_map(|i| schema.get(i).map(|c| c.name.clone()))
+                    .collect();
+                if !read.is_empty()
+                    && !Self::snapshot_has_table_priv(&ident, table, PRIV_SELECT, Some(&read))
+                {
+                    return Err(denied_table(table));
+                }
                 if !self.is_system_table(source_table) {
                     self.require_table_priv(&ident, source_table, PRIV_SELECT, None)?;
                 }
@@ -5776,10 +6052,28 @@ impl crate::Engine {
             LogicalPlan::DeleteUsing {
                 table,
                 source_table,
+                where_expr,
                 returning,
-                ..
             } => {
                 self.require_table_priv(&ident, table, PRIV_DELETE, None)?;
+                if let Some(e) = where_expr {
+                    let schema = self
+                        .lookup_table(table)
+                        .map(|h| h.schema().to_vec())
+                        .unwrap_or_default();
+                    let mut refs = std::collections::BTreeSet::new();
+                    e.collect_columns(&mut refs);
+                    let read: Vec<String> = refs
+                        .into_iter()
+                        .filter(|&i| i < schema.len())
+                        .filter_map(|i| schema.get(i).map(|c| c.name.clone()))
+                        .collect();
+                    if !read.is_empty()
+                        && !Self::snapshot_has_table_priv(&ident, table, PRIV_SELECT, Some(&read))
+                    {
+                        return Err(denied_table(table));
+                    }
+                }
                 if !self.is_system_table(source_table) {
                     self.require_table_priv(&ident, source_table, PRIV_SELECT, None)?;
                 }
@@ -5829,9 +6123,30 @@ impl crate::Engine {
                 self.check_returning(&ident, &insert.table, &insert.returning)
             }
             LogicalPlan::Delete {
-                table, returning, ..
+                table,
+                referenced_cols,
+                returning,
+                ..
             } => {
                 self.require_table_priv(&ident, table, PRIV_DELETE, None)?;
+                // PostgreSQL: DELETE ... WHERE reads the predicate columns
+                // and therefore requires SELECT on them (a DELETE-only
+                // grant must not become a row predicate oracle).
+                if !referenced_cols.is_empty() {
+                    let schema = self
+                        .lookup_table(table)
+                        .map(|h| h.schema().to_vec())
+                        .unwrap_or_default();
+                    let read: Vec<String> = referenced_cols
+                        .iter()
+                        .filter_map(|&i| schema.get(i).map(|c| c.name.clone()))
+                        .collect();
+                    if !read.is_empty()
+                        && !Self::snapshot_has_table_priv(&ident, table, PRIV_SELECT, Some(&read))
+                    {
+                        return Err(denied_table(table));
+                    }
+                }
                 self.check_returning(&ident, table, returning)
             }
             LogicalPlan::Update {
@@ -5901,7 +6216,7 @@ fn collect_column_refs(
                 }
             }
             Expr::ScalarSubquery { .. } | Expr::Exists { .. } => {}
-            Expr::InSubquery { expr, .. } => stack.push(expr),
+            Expr::InSubquery { expr, .. } | Expr::AnyAllSubquery { expr, .. } => stack.push(expr),
             Expr::Unary { expr, .. } => stack.push(expr),
             Expr::Binary { left, right, .. } => {
                 stack.push(left);

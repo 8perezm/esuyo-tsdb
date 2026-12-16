@@ -1294,7 +1294,7 @@ impl crate::Engine {
                     }
                     self.remove_table(name);
                 }
-                self.catalog_object_dropped(name);
+                self.catalog_object_dropped_applied(name);
                 // Missing table: idempotent no-op.
             }
             RecordKind::CreateView { name, query } => {
@@ -1307,7 +1307,7 @@ impl crate::Engine {
             }
             RecordKind::DropView { name } => {
                 self.remove_view(name);
-                self.catalog_object_dropped(name);
+                self.catalog_object_dropped_applied(name);
             }
             RecordKind::RoleCatalog { text } => {
                 self.apply_role_catalog_text(text)?;
@@ -1351,7 +1351,7 @@ impl crate::Engine {
             }
             RecordKind::DropFunction { name, signature } => {
                 self.remove_user_function_by_signature_str(name, signature);
-                self.catalog_object_dropped(&format!("func:{name}"));
+                self.catalog_object_dropped_applied(&format!("func:{name}"));
             }
             RecordKind::CreateIndex { name, definition } => {
                 // Indexes replicate as definition text (kinds
@@ -1757,7 +1757,7 @@ impl crate::Engine {
                 crate::schema_alter::apply_rename_table_record(
                     self, *txid, *table_id, old_name, new_name, record_seq,
                 )?;
-                self.catalog_object_renamed(old_name, new_name);
+                self.catalog_object_renamed_applied(old_name, new_name);
             }
             RecordKind::RepairPartitions {
                 txid,
