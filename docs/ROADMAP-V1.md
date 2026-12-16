@@ -31,6 +31,7 @@ throttling, a short safe-use guide, and a soak of `main` with no errors.
 | 8 | Raft torn-WAL heal and a proven wedge fix (cluster mode) | queued, not needed for a single node |
 | 9 | Safe-use guide (`docs/SAFE-USE.md`) and a long soak of `main` | queued |
 | 10 | Materialized views, time zones, rolling upgrades, cluster speed, tiering | queued, nice to have for the first try |
+| 11 | Split every Rust file over 4,000 lines into modules (soft limit about 2,000 lines; start with `src/sql/exec.rs`, 49,149 lines); pure moves, proven by identical suite, PostgreSQL diff and speed; then a size check in the gates. Owner decided scope and limit 2026-12-16; timing is the orchestrator's. | NOT STARTED on purpose: starting would make every open branch touching `exec.rs` conflict. Start when the safe-to-use branches are merged and few remain open; tell the owner first |
 
 ## 1. What version 1 is
 
