@@ -841,13 +841,6 @@ impl PkIndex {
         }
     }
 
-    pub(crate) fn clear(&self) {
-        let mut inner = self.inner.lock();
-        inner.set.clear();
-        inner.bytes = 0;
-        inner.overflowed = false;
-    }
-
     /// Degrade to scan enforcement (empty set, overflow flag set) —
     /// used when a rebuild scan itself fails.
     pub(crate) fn mark_overflowed(&self) {
@@ -1233,7 +1226,7 @@ mod tests {
         idx.replace(over);
         assert!(idx.is_overflowed());
         assert_eq!(idx.len(), 0);
-        idx.clear();
+        idx.replace(Default::default());
         assert!(!idx.is_overflowed());
     }
 
