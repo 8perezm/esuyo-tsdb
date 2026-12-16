@@ -6647,14 +6647,23 @@ fn plan_values_query(
     // B2: charge the plan's row storage against the per-query memory
     // budget BEFORE allocating it, so a statement over
     // `esuyo_query_memory_limit` fails with the existing `53200`
-    // error instead of growing without bound. The estimate is the
-    // compact flat layout (`Value` + optional boxed expr per cell);
-    // heap text payloads and non-literal expr trees are charged
+    // error instead of growing without bound. Round 4: the charge
+    // now also covers the parser AST that coexists with this plan
+    // (~3.3 GB for 1M narrow rows - the dominant allocation, using
+    // the same measured cost model as the pre-parse refusal in
+    // `pg_compat::check_values_row_cap`, so both agree); heap text
+    // payloads and non-literal expr trees are charged
     // incrementally in the loop below. No guard installed (describe
     // planning) => `charge` is a no-op, as elsewhere.
     let cell_count = (values.rows.len() as u64).saturating_mul(width as u64);
-    let per_cell = (std::mem::size_of::<Value>() + std::mem::size_of::<Option<Box<Expr>>>()) as u64;
-    super::mem_budget::charge(cell_count.saturating_mul(per_cell))?;
+    let flat_per_cell =
+        (std::mem::size_of::<Value>() + std::mem::size_of::<Option<Box<Expr>>>()) as u64;
+    let ast_charge = cell_count
+        .saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ATOM)
+        .saturating_add(
+            (values.rows.len() as u64).saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ROW),
+        );
+    super::mem_budget::charge(ast_charge.saturating_add(cell_count.saturating_mul(flat_per_cell)))?;
     let mut out_types: Option<Vec<SqlType>> = None;
     let mut flat_values: Vec<Value> = Vec::with_capacity(values.rows.len() * width);
     let mut flat_exprs: Vec<Option<Box<Expr>>> = Vec::with_capacity(values.rows.len() * width);

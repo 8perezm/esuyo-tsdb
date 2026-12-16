@@ -349,6 +349,42 @@ async fn pg_auth_failures_are_throttled_after_threshold() {
 }
 
 #[tokio::test]
+async fn pg_correct_password_not_delayed_after_failures() {
+    // Round 4 (B3 regression): only failing attempts pay the
+    // throttle delay. After enough wrong attempts to be deep in
+    // backoff territory (the 6th wrong attempt itself waits ~1 s),
+    // a correct-password login from the same IP succeeds
+    // immediately - under the old reserve-before-auth queue it
+    // waited behind every reserved attacker slot.
+    let (_server, addr) = start_pg(AuthMode::Cleartext, Some("pw123")).await;
+    let wrong = |addr: std::net::SocketAddr| async move {
+        let dsn = format!(
+            "host=127.0.0.1 port={} user=esuyo password=wrong dbname=esuyo",
+            addr.port()
+        );
+        tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .is_err()
+    };
+    for i in 0..6 {
+        assert!(wrong(addr).await, "attempt {i} must fail auth");
+    }
+    let dsn = format!(
+        "host=127.0.0.1 port={} user=esuyo password=pw123 dbname=esuyo",
+        addr.port()
+    );
+    let t0 = Instant::now();
+    let (_client, _conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .expect("correct password must succeed right after failures");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "correct login must take the fast path, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn gateway_unknown_role_gets_wrong_password_error() {
     // Backend: a trust PG server (the gateway authenticates clients
     // itself and only then would talk to the backend).

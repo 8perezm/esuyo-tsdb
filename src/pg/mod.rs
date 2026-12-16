@@ -950,13 +950,13 @@ impl StartupHandler for TrustStartupHandler {
 }
 
 /// Presented username stashed for the auth-throttle bookkeeping
-/// across pgwire's per-message startup rounds (M-4).
+/// across pgwire's per-message startup rounds (M-4). Round 4: the
+/// username is only *remembered* at Startup - no slot is reserved
+/// and nothing sleeps before the credential check, so a correct
+/// password always takes the fast path. The delay is claimed only
+/// once the attempt has actually failed (see
+/// `AuthThrottle::claim_failure`).
 struct AuthAttemptUser(String);
-
-/// Whether this connection's attempt was already counted by
-/// `AuthThrottle::reserve_for` at Startup time (M2-3), so the
-/// failure path does not count it twice.
-struct AuthAttemptReserved;
 
 /// Dispatches startup handling to the concrete handler for the
 /// configured auth mode.
@@ -1008,22 +1008,17 @@ impl StartupHandler for EnumStartupHandler {
                 .map(|u| u.0.clone())
                 .unwrap_or_default()
         };
-        // M2-3: reserve (count + claim the next slot) at check time
-        // so a parallel burst cannot share one short delay, and do
-        // it even for an empty presented username — the per-IP slot
-        // applies regardless (the per-user map simply has no entry
-        // for "").
+        // Round 4: remember the presented username for the later
+        // (password) rounds, but do NOT reserve/sleep here - that
+        // pre-auth queue is what locked legitimate same-IP logins
+        // behind an attacker's burst (B3 regression). The
+        // credential check runs immediately; only a verified
+        // failure below claims a (capped, staggered) delay before
+        // its error is sent, and a correct password never waits.
         if throttled && is_startup {
             client
                 .session_extensions()
                 .insert::<AuthAttemptUser>(AuthAttemptUser(presented_user.clone()));
-            let wait = throttle.reserve_for(ip, &presented_user);
-            client
-                .session_extensions()
-                .insert::<AuthAttemptReserved>(AuthAttemptReserved);
-            if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
-            }
         }
         let result = match &self.inner.startup {
             StartupKind::Scram(h) => h.on_startup(client, message).await,
@@ -1042,15 +1037,26 @@ impl StartupHandler for EnumStartupHandler {
                         throttle.record_success(ip, &presented_user);
                     }
                 }
-                // A reserved attempt was already counted at Startup
-                // (M2-3); only count unreserved failures here.
                 Err(_) => {
-                    if client
-                        .session_extensions()
-                        .get::<AuthAttemptReserved>()
-                        .is_none()
-                    {
-                        throttle.record_failure(ip, &presented_user);
+                    // The attempt actually failed: claim its delay
+                    // slot atomically (parallel bursts stagger
+                    // instead of sharing one slot; beyond the
+                    // per-IP outstanding cap the failure is refused
+                    // immediately with the too-many-attempts error
+                    // and no task is held sleeping).
+                    match throttle.claim_failure(ip, &presented_user) {
+                        crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
+                            if !wait.is_zero() {
+                                tokio::time::sleep(wait).await;
+                            }
+                            drop(permit);
+                        }
+                        crate::auth_throttle::FailureDecision::TooMany => {
+                            return Err(PgWireError::UserError(Box::new(err_info(
+                                "53300",
+                                crate::auth_throttle::TOO_MANY_ATTEMPTS_MESSAGE.to_string(),
+                            ))));
+                        }
                     }
                 }
             }

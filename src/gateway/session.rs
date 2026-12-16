@@ -673,7 +673,7 @@ pub async fn handle_connection(
 ) -> GwResult<()> {
     // One fixed deadline covers negotiation and every auth read below,
     // so repeated SSL/GSS requests or trickled bytes cannot extend it.
-    let mut auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
+    let auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
     // ---- negotiation loop (TLS/GSS are refused with 'N') ----
     let params = loop {
         let mut len_buf = [0u8; 4];
@@ -785,22 +785,13 @@ pub async fn handle_connection(
         mock_gateway_password(cfg.password.as_deref().unwrap_or_default(), &params.user)
     };
 
-    // M-4 / B3: delay this attempt if this source IP (hard) or username
-    // (soft) has failed repeatedly. Reserve the attempt (count +
-    // claim the next slot) at check time, exactly as the PG port
-    // does (`reserve_for` in `src/pg/mod.rs`), so a parallel burst
-    // cannot share one short check-then-record delay; the auth
-    // paths below therefore must NOT also `record_failure` a
-    // reserved attempt. The auth deadline restarts after the wait
-    // so throttling does not eat the credential-exchange window.
-    // Trust mode has no password to guess.
-    if cfg.auth != AuthMode::Trust && cluster.auth_throttle.enabled() {
-        let wait = cluster.auth_throttle.reserve_for(peer.ip(), &params.user);
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
-        auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
-    }
+    // M-4 / B3 (round 4): no pre-auth reservation or sleep. The
+    // credential exchange below runs immediately, so a correct
+    // password succeeds at once no matter what wrong attempts from
+    // this IP are queued; only a verified failure claims a delay,
+    // via `write_auth_failure`, before its error is sent. Trust
+    // mode has no password to guess.
+    let throttled = cfg.auth != AuthMode::Trust && cluster.auth_throttle.enabled();
 
     // ---- auth termination ----
     match cfg.auth {
@@ -830,15 +821,16 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
-                    let _ = proto::write_raw(
+                    write_auth_failure(
                         &mut stream,
-                        &proto::msg_error_response(
-                            "28P01",
-                            "FATAL",
-                            &format!(
-                                "password authentication failed for user \"{}\"",
-                                params.user
-                            ),
+                        &cluster.auth_throttle,
+                        throttled,
+                        peer.ip(),
+                        &params.user,
+                        "28P01",
+                        &format!(
+                            "password authentication failed for user \"{}\"",
+                            params.user
                         ),
                     )
                     .await;
@@ -873,15 +865,16 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
-                    let _ = proto::write_raw(
+                    write_auth_failure(
                         &mut stream,
-                        &proto::msg_error_response(
-                            "28P01",
-                            "FATAL",
-                            &format!(
-                                "password authentication failed for user \"{}\"",
-                                params.user
-                            ),
+                        &cluster.auth_throttle,
+                        throttled,
+                        peer.ip(),
+                        &params.user,
+                        "28P01",
+                        &format!(
+                            "password authentication failed for user \"{}\"",
+                            params.user
                         ),
                     )
                     .await;
@@ -991,15 +984,16 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 None => {
-                    let _ = proto::write_raw(
+                    write_auth_failure(
                         &mut stream,
-                        &proto::msg_error_response(
-                            "28P01",
-                            "FATAL",
-                            &format!(
-                                "password authentication failed for user \"{}\"",
-                                params.user
-                            ),
+                        &cluster.auth_throttle,
+                        throttled,
+                        peer.ip(),
+                        &params.user,
+                        "28P01",
+                        &format!(
+                            "password authentication failed for user \"{}\"",
+                            params.user
                         ),
                     )
                     .await;
@@ -1102,6 +1096,48 @@ pub async fn handle_connection(
         conn.close().await;
     }
     result
+}
+
+/// Send an authentication-failure response, charging the throttle
+/// delay for the verified failure first (round-4 B3 design: only
+/// failing attempts pay; a correct password never reaches here).
+/// When the per-IP queue of delayed failures is full, the failure
+/// is refused immediately with the standard too-many-attempts error
+/// (`53300`) and no task is held sleeping.
+async fn write_auth_failure<W>(
+    stream: &mut W,
+    throttle: &crate::auth_throttle::AuthThrottle,
+    throttled: bool,
+    peer_ip: std::net::IpAddr,
+    user: &str,
+    code: &str,
+    message: &str,
+) where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if throttled {
+        match throttle.claim_failure(peer_ip, user) {
+            crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                drop(permit);
+            }
+            crate::auth_throttle::FailureDecision::TooMany => {
+                let _ = proto::write_raw(
+                    stream,
+                    &proto::msg_error_response(
+                        "53300",
+                        "FATAL",
+                        crate::auth_throttle::TOO_MANY_ATTEMPTS_MESSAGE,
+                    ),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+    let _ = proto::write_raw(stream, &proto::msg_error_response(code, "FATAL", message)).await;
 }
 
 async fn read_password<R>(

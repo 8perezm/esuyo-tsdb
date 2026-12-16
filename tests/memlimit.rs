@@ -168,6 +168,48 @@ fn large_values_list_is_charged_against_query_memory_limit() {
 }
 
 #[test]
+fn tiny_budget_refuses_values_before_ast_is_built() {
+    // Round 4 (B2): with a 1 MiB per-query budget, a 200k-row
+    // VALUES list (parser AST ~700 MB by the measured cost model)
+    // is refused with ResultTooLarge from the pre-parse token
+    // scan - the error names the VALUES-list estimate, proving
+    // the refusal happened before `Parser::parse_sql` built the
+    // AST (the old behaviour allocated the whole AST and failed
+    // only on the small flat-plan charge). A small VALUES list on
+    // the same engine still works afterwards.
+    let engine = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 1024 * 1024,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    let mut big = String::from("WITH v(a) AS (VALUES ");
+    for i in 0..200_000 {
+        if i > 0 {
+            big.push(',');
+        }
+        big.push_str("(1)");
+    }
+    big.push_str(") SELECT count(*) FROM v");
+    let err = engine
+        .execute(&big)
+        .expect_err("200k-row VALUES must exceed a 1 MiB query budget pre-parse");
+    match &err {
+        Error::ResultTooLarge(msg) => {
+            assert!(
+                msg.contains("VALUES lists"),
+                "refusal must come from the pre-parse estimate: {msg}"
+            );
+            assert!(msg.contains("per-query limit"), "{msg}");
+        }
+        other => panic!("expected ResultTooLarge, got {other:?}"),
+    }
+    assert_eq!(
+        scalar(&engine, "SELECT count(*) FROM (VALUES (1), (2)) AS v(a)"),
+        2
+    );
+}
+
+#[test]
 fn high_cardinality_group_by_is_rejected_but_small_group_by_is_not() {
     let engine = Engine::in_memory_with_options(EngineOptions {
         query_memory_limit_bytes: 200_000,

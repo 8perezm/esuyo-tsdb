@@ -44,8 +44,8 @@ Options:
   --copy-dir <dir>         Enable server-side COPY FROM/TO '<path>' under <dir> (Linux only). Paths are confined to this directory: symlinks, escapes, devices and FIFOs are refused. Must not be, contain, or be inside the data dir. Without this flag both statements are refused
   --copy-file-max-bytes <n>  Hard size limit for one server-side COPY file (default 1073741824)
   --result-memory-limit-bytes <n>  Per-query result-memory guard for shapes that must materialise: REJECTS an oversized result with SQLSTATE 53200 after building it (does not bound memory). Default 0 = off; overridable per session via SET esuyo_result_memory_limit
-  --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default half of physical memory). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit
-  --total-memory-limit-bytes <n>  Process-wide budget across all active statements (bytes, 0 = off, default three quarters of physical memory). Env ESUYO_TOTAL_MEMORY_LIMIT_BYTES
+  --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default min(1/8 of physical memory, 4 GiB)). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit
+  --total-memory-limit-bytes <n>  Process-wide budget across all active statements (bytes, 0 = off, default min(1/4 of physical memory, 4 GiB)). Env ESUYO_TOTAL_MEMORY_LIMIT_BYTES
   --log-queries            Log every query to stderr (useful for capturing real-client SQL, e.g. psql -E output)
   --role <leader|replica|standalone>  Node role (default standalone; persisted in <data-dir>/.repl_state)
   --repl-listen <addr|off> Replication listen address (default 127.0.0.1:5433 for leader/replica)

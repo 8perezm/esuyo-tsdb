@@ -5538,6 +5538,21 @@ fn shape_tokens(sql: &str) -> Vec<ShapeTok<'_>> {
     toks
 }
 
+/// Measured parser-AST cost model for query-shape `VALUES` lists
+/// (round 4, B2). A 1M-row single-column list peaks at ~3.3 GB RSS
+/// (review-wirefuzz4 matrix: 100k rows ~330 MB, 1M rows ~3.3 GB),
+/// i.e. ~3.3 kB per row/cell for narrow literal rows - the
+/// `Vec<Vec<Expr>>` sqlparser AST, which the old flat-plan charge
+/// (~40 B/cell) missed entirely. The estimate is
+/// `rows * VALUES_AST_BYTES_PER_ROW + atoms_in_rows *
+/// VALUES_AST_BYTES_PER_ATOM + atom_text_bytes`, deliberately a
+/// little conservative (a 1M x 1 list estimates ~3.6 GB against a
+/// measured ~3.3 GB peak). The same constants drive the real
+/// charge in `plan_values_query`, so the pre-parse refusal and the
+/// planning charge agree.
+pub(crate) const VALUES_AST_BYTES_PER_ROW: u64 = 512;
+pub(crate) const VALUES_AST_BYTES_PER_ATOM: u64 = 3_072;
+
 /// B2 (round 3): refuse an over-cap `VALUES` list from the token
 /// stream, BEFORE the parser allocates the row AST. One
 /// `VALUES` list may hold at most
@@ -5551,13 +5566,24 @@ fn shape_tokens(sql: &str) -> Vec<ShapeTok<'_>> {
 /// tokenisation pass; lists over the cap previously allocated
 /// ~1.4-3.4 GB of parser/planner rows before the planner refused
 /// them with the same `54001` error.
-fn check_values_row_cap(toks: &[ShapeTok]) -> Result<()> {
+///
+/// Round 4: also returns the estimated parser-AST bytes summed
+/// over every `VALUES` list in the statement (atoms counted only
+/// inside a list's own rows, matching the row-cap scope above), so
+/// `Engine::parse_one` can refuse a list whose AST alone would
+/// exceed the query memory limit *before* `Parser::parse_sql`
+/// builds it.
+fn check_values_row_cap(toks: &[ShapeTok]) -> Result<u64> {
     let max_rows = super::plan::MAX_VALUES_ROWS;
     let mut depth: i64 = 0;
     let mut active = false;
     let mut base: i64 = 0;
     let mut in_row = false;
     let mut rows: usize = 0;
+    // Round-4 AST estimate accumulators, summed over all lists.
+    let mut total_rows_all: u64 = 0;
+    let mut total_atoms: u64 = 0;
+    let mut total_atom_bytes: u64 = 0;
     for (idx, tok) in toks.iter().enumerate() {
         match tok.kind {
             ShapeTokKind::Word => {
@@ -5587,6 +5613,7 @@ fn check_values_row_cap(toks: &[ShapeTok]) -> Result<()> {
                     depth += 1;
                     if active && !in_row && depth == base + 1 {
                         rows += 1;
+                        total_rows_all += 1;
                         if rows > max_rows {
                             return Err(Error::StackDepthExceeded(format!(
                                 "VALUES list has more than {max_rows} rows (refused before parsing)"
@@ -5607,10 +5634,18 @@ fn check_values_row_cap(toks: &[ShapeTok]) -> Result<()> {
                 ";" => active = false,
                 _ => {}
             },
-            ShapeTokKind::Atom => {}
+            ShapeTokKind::Atom => {
+                if active && in_row {
+                    total_atoms += 1;
+                    total_atom_bytes += tok.text.len() as u64;
+                }
+            }
         }
     }
-    Ok(())
+    Ok(total_rows_all
+        .saturating_mul(VALUES_AST_BYTES_PER_ROW)
+        .saturating_add(total_atoms.saturating_mul(VALUES_AST_BYTES_PER_ATOM))
+        .saturating_add(total_atom_bytes))
 }
 
 /// Reject SQL text whose simulated AST depth would exceed
@@ -5618,8 +5653,18 @@ fn check_values_row_cap(toks: &[ShapeTok]) -> Result<()> {
 /// (review2, Finding 2). Runs on the raw text and again on the
 /// pre-parsed text in `Engine::parse_one`.
 pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
+    validate_sql_text_shape_estimate(sql)?;
+    Ok(())
+}
+
+/// [`validate_sql_text_shape`] plus the round-4 estimated
+/// parser-AST bytes for the statement's `VALUES` lists (0 when
+/// there are none). `Engine::parse_one` uses it to refuse, before
+/// building the AST, a statement whose AST alone would exceed the
+/// query memory limit.
+pub(crate) fn validate_sql_text_shape_estimate(sql: &str) -> Result<u64> {
     let toks = shape_tokens(sql);
-    check_values_row_cap(&toks)?;
+    let estimate = check_values_row_cap(&toks)?;
     let mut frames = vec![ShapeFrame::new(ShapeFrameKind::Root, None)];
     let mut pos = 0usize;
     while pos < toks.len() {
@@ -5644,7 +5689,7 @@ pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
     if frames.len() == 1 {
         shape_finish(&mut frames[0])?;
     }
-    Ok(())
+    Ok(estimate)
 }
 
 /// True when the statement mentions `esuyo_wait_for_seq` as a function
@@ -10248,6 +10293,40 @@ mod tests {
         let err = validate_sql_text_shape(&over).expect_err("over-cap VALUES must refuse");
         assert!(err.to_string().contains("more than"), "{err}");
         assert!(matches!(err, Error::StackDepthExceeded(_)), "{err:?}");
+    }
+
+    #[test]
+    fn values_ast_estimate_matches_measured_cost_model() {
+        // Round 4 (B2): the pre-parse estimate must be in the
+        // measured ballpark (~3.3 kB per narrow row; the model is
+        // rows*512 + atoms*3072 + atom bytes = 3585 B/row here) so
+        // a 1 MiB budget refuses a large list before the AST is
+        // built, while a default-sized budget allows 1M rows.
+        let mut sql = String::from("WITH v(a) AS (VALUES ");
+        for i in 0..10_000 {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str("(1)");
+        }
+        sql.push_str(") SELECT count(*) FROM v");
+        let est = validate_sql_text_shape_estimate(&sql).expect("valid shape");
+        assert!(
+            est > 10_000 * 3_000 && est < 10_000 * 4_000,
+            "estimate for 10k narrow rows: {est}"
+        );
+        // No VALUES list -> no AST estimate.
+        assert_eq!(
+            validate_sql_text_shape_estimate("SELECT 1").expect("valid shape"),
+            0
+        );
+        // Wider rows estimate more (per-cell atoms dominate).
+        let wide = "VALUES (1,2,3,4), (5,6,7,8)";
+        let est_wide = validate_sql_text_shape_estimate(wide).expect("valid shape");
+        assert!(
+            est_wide > 8 * 3_000 && est_wide < 8 * 4_000 + 2 * 512,
+            "wide estimate: {est_wide}"
+        );
     }
 
     #[test]

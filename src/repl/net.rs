@@ -983,27 +983,48 @@ async fn do_handshake_server(
         &node_server,
         &node_id,
     );
-    // M-4 / B3: throttle repeated bad proofs from this source IP. The
-    // presented node id is unauthenticated, so it is only the soft
-    // key; the hard key is the IP (see `AuthThrottle`). Reserve the
-    // attempt (count + claim the next slot) BEFORE verifying, exactly
-    // as the PG port does (`reserve_for` in `src/pg/mod.rs`): a
-    // parallel burst of wrong proofs can no longer share one short
-    // check-then-record delay. The reserved attempt is already
-    // counted, so the failure path below must NOT `record_failure`.
-    if secret.is_some() && auth_throttle.enabled() {
-        let wait = auth_throttle.reserve_for(peer_ip, &node_id);
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
-    }
+    // M-4 / B3 (round 4): verify FIRST, throttle only failures.
+    // A legitimate peer presenting the correct shared secret must
+    // never wait behind wrong attempts from other addresses (or
+    // its own): the HMAC check below runs immediately, a match
+    // resets the failure state, and only a mismatch claims a
+    // delayed slot (capped per IP; beyond the cap the peer is
+    // refused immediately with the too-many-attempts error and no
+    // task is held sleeping). The presented node id is
+    // unauthenticated, so it only ever scopes the soft
+    // per-(IP, node) component; the hard key is the IP.
     match secret {
         Some(sec) => {
             let expected = hmac256(sec, &[CLIENT_PROOF_LABEL, &transcript]);
             if !crate::rng::constant_time_eq(&expected, &proof) {
-                let msg = "authentication failed: client proof mismatch \
-                           (wrong cluster secret or unauthenticated/old-format peer refused)";
-                let _ = write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg)).await;
+                if auth_throttle.enabled() {
+                    match auth_throttle.claim_failure(peer_ip, &node_id) {
+                        crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
+                            if !wait.is_zero() {
+                                tokio::time::sleep(wait).await;
+                            }
+                            drop(permit);
+                            let msg = "authentication failed: client proof mismatch \
+                                       (wrong cluster secret or unauthenticated/old-format peer refused)";
+                            let _ =
+                                write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg))
+                                    .await;
+                        }
+                        crate::auth_throttle::FailureDecision::TooMany => {
+                            let _ = write_plain_frame_timeout(
+                                write,
+                                MSG_ERROR,
+                                &handshake_error(crate::auth_throttle::TOO_MANY_ATTEMPTS_MESSAGE),
+                            )
+                            .await;
+                        }
+                    }
+                } else {
+                    let msg = "authentication failed: client proof mismatch \
+                               (wrong cluster secret or unauthenticated/old-format peer refused)";
+                    let _ =
+                        write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg)).await;
+                }
                 return Err(Error::Repl("replication authentication failed".into()));
             }
             auth_throttle.record_success(peer_ip, &node_id);

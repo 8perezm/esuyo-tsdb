@@ -1789,9 +1789,29 @@ impl Engine {
         // (review2, Finding 2): a flat 100k-term AND chain would
         // otherwise be built into a deep AST whose recursive
         // drop/clone aborts the process before validation runs.
-        pg_compat::validate_sql_text_shape(sql)?;
+        let mut ast_estimate = pg_compat::validate_sql_text_shape_estimate(sql)?;
         let preparsed = ts_syntax::preparse(sql)?;
-        pg_compat::validate_sql_text_shape(&preparsed.sql)?;
+        ast_estimate =
+            ast_estimate.max(pg_compat::validate_sql_text_shape_estimate(&preparsed.sql)?);
+        // Round 4 (B2): refuse BEFORE building the parser AST when
+        // the estimated AST cost alone exceeds the effective
+        // per-query memory limit. A 1M-row VALUES list estimated
+        // ~3.6 GB at a 1 MiB budget previously allocated the full
+        // ~3.3 GB AST and only then failed the ~96 MB planning
+        // charge with 53200. The estimate is then reserved against
+        // the process-wide total for the rest of this parse, so a
+        // second concurrent oversized parse is refused before its
+        // AST is built instead of coexisting with the first (~6.6 GB
+        // for two 1M lists); planning re-charges the real cost
+        // against the per-query/total budgets under the statement
+        // guard. A limit of 0 disables both checks, as elsewhere.
+        let effective_limit = mem_budget::effective_limit(self.options.query_memory_limit_bytes);
+        if effective_limit > 0 && ast_estimate > effective_limit {
+            return Err(Error::ResultTooLarge(format!(
+                "query requires at least {ast_estimate} bytes of memory for its VALUES lists, exceeding the per-query limit of {effective_limit} bytes"
+            )));
+        }
+        let _ast_reservation = mem_budget::GlobalReservation::try_reserve(ast_estimate)?;
         // Widen `FOR NO KEY UPDATE` / `FOR KEY SHARE` to the
         // UPDATE/SHARE spellings sqlparser carries (the strength
         // distinction is documented as collapsed in USER-GUIDE).

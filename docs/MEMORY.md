@@ -80,8 +80,8 @@ latency is unchanged.
 
 | Knob | Default | Where |
 |---|---|---|
-| Per-statement budget | half of physical memory | `--query-memory-limit-bytes`, `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, `EngineOptions::query_memory_limit_bytes`, `SET esuyo_query_memory_limit` |
-| Process-wide total | three quarters of physical memory | `--total-memory-limit-bytes`, `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`, `EngineOptions::total_memory_limit_bytes` |
+| Per-statement budget | min(1/8 of physical memory, 4 GiB) | `--query-memory-limit-bytes`, `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, `EngineOptions::query_memory_limit_bytes`, `SET esuyo_query_memory_limit` |
+| Process-wide total | min(1/4 of physical memory, 4 GiB) | `--total-memory-limit-bytes`, `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`, `EngineOptions::total_memory_limit_bytes` |
 
 Values are bytes; `SET` and environment values also accept `kb`, `mb`
 and `gb` suffixes (e.g. `'256mb'`, `2gb`). `0` disables the respective
