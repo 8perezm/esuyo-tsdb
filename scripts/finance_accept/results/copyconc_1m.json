@@ -1,0 +1,19 @@
+{
+ "phase": "copyconc",
+ "copy_rows": 985482,
+ "copy_secs": 1.67,
+ "baseline": {
+  "n": 8,
+  "p50": 0.8474,
+  "p95": 1.4692
+ },
+ "during_copy": {
+  "n": 1,
+  "p50": 1.7198,
+  "p95": 1.7198
+ },
+ "errors": [
+  "type error: internal: weighted aggregate argument shape changed"
+ ],
+ "rss_mb": 910.0078125
+}

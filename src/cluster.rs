@@ -637,6 +637,10 @@ fn atomic_write_current(root: &Path, generation: &str) -> Result<()> {
         f.write_all(b"\n")?;
         f.sync_all()?;
     }
+    // F3: certify the generation's bytes in its checksum sidecar
+    // before the flip publishes it (best-effort; checkpoints
+    // rewrite every sidecar).
+    crate::partition::write_generation_checksums_best_effort(root, generation);
     std::fs::rename(&tmp, root.join(CURRENT_FILE))?;
     fsync_dir(root)?;
     Ok(())

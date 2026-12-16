@@ -5488,6 +5488,42 @@ pub(crate) fn num_col<'a>(v: &'a Vector<'a>) -> Option<NumCol<'a>> {
         .or_else(|| f64_col(v).map(NumCol::F))
 }
 
+/// `f64` operand source for the Float/Real typed kernels: the plain
+/// integer/float column views, or any exact-decimal vector read
+/// through `Decimal::to_f64` (the same conversion `scalar_as_f64`
+/// applies per row — fixed-tier coefficients and materialised
+/// decimals included). Without the decimal arm, a PG-float result
+/// over a numeric operand (`px * 1.0`, `bsz * 1.0 / (bsz + asz)`)
+/// declined the typed kernel and fell back to per-row scalar
+/// `Decimal` arithmetic.
+enum F64Src<'a> {
+    Num(NumCol<'a>),
+    Dec(&'a Vector<'a>),
+}
+
+impl F64Src<'_> {
+    #[inline]
+    fn get(&self, i: usize) -> Option<f64> {
+        match self {
+            F64Src::Num(c) => c.get_f64(i),
+            F64Src::Dec(v) => vector_decimal_at(v, i).and_then(|d| {
+                let f = d.to_f64();
+                (!f.is_nan()).then_some(f)
+            }),
+        }
+    }
+}
+
+fn f64_src<'a>(v: &'a Vector<'a>) -> Option<F64Src<'a>> {
+    if let Some(c) = num_col(v) {
+        Some(F64Src::Num(c))
+    } else if vector_decimal_capable(v) {
+        Some(F64Src::Dec(v))
+    } else {
+        None
+    }
+}
+
 /// Exact decimal at row `i` of a numeric-family vector (`None` for
 /// SQL NULL and for non-numeric vectors; callers gate on
 /// [`vector_decimal_capable`] when falling back matters).
@@ -6165,8 +6201,8 @@ fn typed_arith(
     }
     match result_ty {
         SqlType::Float => {
-            let a = num_col(lv)?;
-            let b = num_col(rv)?;
+            let a = f64_src(lv)?;
+            let b = f64_src(rv)?;
             // Slice×slice fast path (the common gathered/storage
             // shape): zip directly instead of per-row enum dispatch,
             // with the operator selected once outside the loop.
@@ -6203,7 +6239,11 @@ fn typed_arith(
                 out.resize(len, None);
                 Ok(out)
             }
-            if let (NumCol::F(F64Col::Slice(x)), NumCol::F(F64Col::Slice(y))) = (&a, &b) {
+            if let (
+                F64Src::Num(NumCol::F(F64Col::Slice(x))),
+                F64Src::Num(NumCol::F(F64Col::Slice(y))),
+            ) = (&a, &b)
+            {
                 let is_div_op = matches!(op, BinaryOp::Divide | BinaryOp::Modulo);
                 let out = match op {
                     BinaryOp::Plus => zip_arith(x, y, len, is_div_op, |p, q| p + q),
@@ -6218,7 +6258,7 @@ fn typed_arith(
             Some((|| {
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
-                    out.push(match (a.get_f64(i), b.get_f64(i)) {
+                    out.push(match (a.get(i), b.get(i)) {
                         (Some(x), Some(y)) => {
                             if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
                                 check_float_divisor(x, y)?;
@@ -6306,12 +6346,12 @@ fn typed_arith(
         SqlType::Real => {
             // Mirror `apply_binary_scalar`'s Real arm exactly: f64
             // compute, one f32 rounding of the result.
-            let a = num_col(lv)?;
-            let b = num_col(rv)?;
+            let a = f64_src(lv)?;
+            let b = f64_src(rv)?;
             Some((|| {
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
-                    out.push(match (a.get_f64(i), b.get_f64(i)) {
+                    out.push(match (a.get(i), b.get(i)) {
                         (Some(x), Some(y)) => {
                             if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
                                 check_float_divisor(x, y)?;
