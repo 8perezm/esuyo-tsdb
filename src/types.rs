@@ -1402,13 +1402,21 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// writes. v1 directories (written before the marker existed) carry no
 /// marker and are read as format 1. v2 adds WAL record kinds 20/21/22
 /// (compress, vacuum, update) and the per-partition state they publish.
+/// v3 adds the NULL boolean storage sentinel [`BOOL_NULL`] (`2`): a
+/// boolean byte may now be `2` (NULL) as well as `0`/`1`. A pre-v3 build
+/// reads byte `2` as truthy, so a data directory that can contain NULL
+/// booleans must be refused by an older binary. Bumping the marker makes
+/// every directory written by this build declare v3, which older builds
+/// (which understand at most v2) reject with an explicit, named-line
+/// error instead of silently misreading NULL booleans as `true`.
 ///
 /// The marker line is deliberately *not* a `#` comment: builds that do
 /// not understand it reject the `.schema` file with an error that names
 /// the line, rather than silently reading a generation whose update
-/// overlay / compression they cannot see. A build that understands the
-/// marker refuses any version greater than [`DISK_FORMAT_VERSION`].
-pub const DISK_FORMAT_VERSION: u32 = 2;
+/// overlay / compression / boolean NULLs they cannot see. A build that
+/// understands the marker refuses any version greater than
+/// [`DISK_FORMAT_VERSION`].
+pub const DISK_FORMAT_VERSION: u32 = 3;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -1417,7 +1425,7 @@ pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
 /// text makes the refusal message self-explaining on builds that do not
 /// recognise the marker at all.
 pub fn disk_format_marker_line() -> String {
-    format!("{DISK_FORMAT_MARKER_PREFIX}{DISK_FORMAT_VERSION}-REQUIRES-V2-OR-NEWER")
+    format!("{DISK_FORMAT_MARKER_PREFIX}{DISK_FORMAT_VERSION}-REQUIRES-V3-OR-NEWER")
 }
 
 /// Render a schema with a format marker, `#table`/`#version` header
@@ -1868,6 +1876,26 @@ impl<'a> ColumnSlice<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bool_storage_sentinel_is_backward_compatible() {
+        // Data written before NULL booleans existed contains only 0/1 bytes.
+        // Those must decode exactly as before; only the new byte 2 is NULL.
+        assert_eq!(bool_from_stored(0), Some(false));
+        assert_eq!(bool_from_stored(1), Some(true));
+        assert_eq!(bool_from_stored(BOOL_NULL), None);
+        assert_eq!(bool_from_stored(3), None, "out-of-range bytes are NULL");
+        assert_eq!(bool_to_stored(Some(false)), 0);
+        assert_eq!(bool_to_stored(Some(true)), 1);
+        assert_eq!(bool_to_stored(None), BOOL_NULL);
+        for v in [None, Some(false), Some(true)] {
+            assert_eq!(bool_from_stored(bool_to_stored(v)), v);
+        }
+        // The marker bump is what makes an older binary refuse a directory
+        // that can hold the new sentinel (old builds understand at most v2).
+        assert_eq!(DISK_FORMAT_VERSION, 3);
+        assert!(disk_format_marker_line().contains("FORMAT-3"));
+    }
 
     #[test]
     fn date_parse_and_format_round_trip() {

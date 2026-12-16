@@ -142,7 +142,9 @@ fn current_disk_format_marker_roundtrips() {
     assert_eq!(parsed.version, 7);
     assert_eq!(parsed.columns.len(), 2);
     assert_eq!(parsed.columns[1].ty, ColumnType::Float);
-    assert_eq!(DISK_FORMAT_VERSION, 2);
+    // v3 adds the NULL boolean sentinel (BOOL_NULL = 2); an older binary
+    // refuses a directory written by this build (see the marker tests below).
+    assert_eq!(DISK_FORMAT_VERSION, 3);
 }
 
 #[test]

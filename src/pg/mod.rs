@@ -886,8 +886,41 @@ where
 /// (design §10.6). Ids never repeat for the life of the server process.
 static NEXT_SEQUENCE_SESSION: AtomicU64 = AtomicU64::new(1);
 
+/// A named SQL cursor declared with `DECLARE ... CURSOR FOR <query>`.
+/// The query is retained verbatim; each FETCH re-executes it under a bounded
+/// LIMIT/OFFSET window so the full result is never materialised at once.
+#[derive(Clone)]
+struct CursorState {
+    query: String,
+    hold: bool,
+    /// Next row ordinal to fetch (0-based).
+    pos: usize,
+    /// Parameters bound by the DECLARE (extended protocol); FETCH reuses them.
+    params: Option<(Vec<Value>, Vec<Option<u32>>)>,
+}
+
+/// FETCH/MOVE direction and count. Scroll-back forms are rejected with
+/// SQLSTATE 0A000 (feature not supported) instead of being silently
+/// misinterpreted as forward motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchAmount {
+    Next,
+    Count(usize),
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchDir {
+    Forward,
+    /// PRIOR / FIRST / LAST / BACKWARD / RELATIVE / ABSOLUTE.
+    Scroll,
+}
+
 #[derive(Default)]
 struct SessionState {
+    /// Named cursors declared in this session. Non-HOLD cursors are dropped
+    /// at COMMIT/ROLLBACK; all are dropped when the session ends (Drop).
+    cursors: HashMap<String, CursorState>,
     /// Unique per-connection sequence session (0 is reserved for embedded
     /// callers that have no pgwire session). Also keys the engine's
     /// explicit-transaction staging buffer for this connection.
@@ -1096,6 +1129,26 @@ enum SessionCmd {
     RollbackToSavepoint(String),
     DiscardAll,
     Deallocate(Option<String>),
+    /// `DECLARE <name> [WITH HOLD] CURSOR [WITH HOLD] FOR <select>`.
+    Declare {
+        name: String,
+        query: String,
+        hold: bool,
+    },
+    /// `FETCH [direction] [count] [FROM|IN] <name>`.
+    Fetch {
+        name: String,
+        amount: FetchAmount,
+        dir: FetchDir,
+    },
+    /// `MOVE [direction] [count] [FROM|IN] <name>`.
+    Move {
+        name: String,
+        amount: FetchAmount,
+        dir: FetchDir,
+    },
+    /// `CLOSE <name>` / `CLOSE ALL` (empty name means all).
+    Close(String),
     /// `LISTEN <channel>`
     Listen(String),
     /// `UNLISTEN [<channel>]` (`None` = `UNLISTEN *`)
@@ -1367,6 +1420,97 @@ fn parse_set(rest: &str) -> Vec<(String, String)> {
     vec![(name.to_ascii_lowercase(), unquote_value(value_part))]
 }
 
+/// Parse `DECLARE <name> [WITH HOLD] CURSOR [WITH HOLD] FOR <select>`.
+fn parse_declare(rest: &str) -> Option<(String, String, bool)> {
+    let t = rest.trim();
+    let upper = t.to_ascii_uppercase();
+    let hold = upper.contains("WITH HOLD");
+    let for_pos = upper.find(" FOR ")?;
+    let head = t[..for_pos].trim();
+    let query = t[for_pos + 5..].trim().trim_end_matches(';').trim();
+    if query.is_empty() {
+        return None;
+    }
+    let head_up = head.to_ascii_uppercase();
+    let cursor_pos = head_up.find("CURSOR")?;
+    let mut name_part = head[..cursor_pos].trim();
+    // `DECLARE <name> WITH HOLD CURSOR ...` puts WITH HOLD between the name
+    // and CURSOR; strip it so the cursor is registered under its real name.
+    if let Some(pos) = name_part.to_ascii_uppercase().find("WITH HOLD") {
+        name_part = name_part[..pos].trim();
+    }
+    let name = if let Some(r) = name_part.strip_prefix('"') {
+        r.trim_end_matches('"').to_string()
+    } else {
+        name_part.to_string()
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, query.to_string(), hold))
+}
+
+/// Parse `FETCH`/`MOVE` tails: optional direction, optional count, optional
+/// FROM/IN, then the cursor name. Scroll forms are flagged for a 0A000 error.
+/// Cursor name token: a plain identifier or a double-quoted identifier
+/// (with doubled-quote escapes), matching how `parse_declare` stores it.
+fn cursor_name_token(s: &str) -> String {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.clone().next() == Some('"') {
+                    chars.next();
+                    out.push('"');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        let (name, _) = next_token(t);
+        name.trim_end_matches(';').to_string()
+    }
+}
+
+fn parse_fetch_move(rest: &str) -> (String, FetchAmount, FetchDir) {
+    let mut t = rest.trim().trim_end_matches(';').trim();
+    let mut dir = FetchDir::Forward;
+    let mut amount = FetchAmount::Next;
+    loop {
+        let (w, after) = next_token(t);
+        if w.is_empty() {
+            break;
+        }
+        match w.to_ascii_uppercase().as_str() {
+            "FORWARD" => dir = FetchDir::Forward,
+            "NEXT" => amount = FetchAmount::Next,
+            "ALL" => amount = FetchAmount::All,
+            "PRIOR" | "LAST" | "FIRST" | "BACKWARD" | "RELATIVE" | "ABSOLUTE" => {
+                dir = FetchDir::Scroll
+            }
+            "FROM" | "IN" => {
+                t = after;
+                break;
+            }
+            _ => {
+                if w.chars().all(|c| c.is_ascii_digit()) {
+                    amount = FetchAmount::Count(w.parse::<usize>().unwrap_or(1));
+                } else {
+                    break; // the cursor name
+                }
+            }
+        }
+        t = after.trim_start();
+    }
+    (cursor_name_token(t), amount, dir)
+}
+
 fn classify(sql: &str) -> SessionCmd {
     let s = strip_leading_comments(sql);
     let (word, rest) = first_word(s);
@@ -1562,6 +1706,22 @@ fn classify(sql: &str) -> SessionCmd {
             },
             Err(e) => SessionCmd::CopyBad(e.code, e.message),
         },
+        "DECLARE" => match parse_declare(rest) {
+            Some((name, query, hold)) => SessionCmd::Declare { name, query, hold },
+            None => SessionCmd::Unsupported("DECLARE".to_string()),
+        },
+        "FETCH" => {
+            let (name, amount, dir) = parse_fetch_move(rest);
+            SessionCmd::Fetch { name, amount, dir }
+        }
+        "MOVE" => {
+            let (name, amount, dir) = parse_fetch_move(rest);
+            SessionCmd::Move { name, amount, dir }
+        }
+        "CLOSE" => {
+            let (name, _) = next_token(rest);
+            SessionCmd::Close(name.trim_matches('"').to_string())
+        }
         _ => SessionCmd::Other,
     }
 }
@@ -3450,10 +3610,17 @@ impl QueryParser for PgQueryParser {
         // Infer effective parameter types once at Parse time so binary
         // parameter decoding (which has no access to the engine) uses the
         // same types as the ParameterDescription sent to the client.
+        // A DECLARE binds its parameters to the cursor query; infer their
+        // effective types from that SELECT so binary parameters decode with
+        // the same OIDs reported in ParameterDescription.
+        let effective = match classify(sql) {
+            SessionCmd::Declare { query, .. } => query,
+            _ => sql.to_string(),
+        };
         let param_types = self
             .inner
             .engine
-            .prepare_typed(sql, &param_oids)
+            .prepare_typed(&effective, &param_oids)
             .map(|p| p.param_types)
             .unwrap_or_else(|_| param_oids.clone());
         Ok(Some(PgStatement {
@@ -3469,10 +3636,19 @@ impl QueryParser for PgQueryParser {
         // that send no OID hints. Reporting from the raw hints instead would
         // label every parameter OID 705 (unknown), which makes asyncpg refuse
         // to bind temporal arguments.
-        let prepared = self.inner.engine.prepare_typed(&stmt.sql, &stmt.param_oids);
+        // A DECLARE binds parameters to the cursor query, not to the
+        // DECLARE wrapper: infer ParameterDescription from the inner SELECT.
+        let effective = match classify(&stmt.sql) {
+            SessionCmd::Declare { query, .. } => query,
+            _ => stmt.sql.clone(),
+        };
+        let prepared = self
+            .inner
+            .engine
+            .prepare_typed(&effective, &stmt.param_oids);
         let count = match &prepared {
             Ok(p) => p.param_count,
-            Err(_) => placeholder_scan_count(&stmt.sql).max(stmt.param_oids.len()),
+            Err(_) => placeholder_scan_count(&effective).max(stmt.param_oids.len()),
         };
         if count > crate::sql::pg_compat::MAX_PLACEHOLDER_PARAMS {
             return Err(PgWireError::UserError(Box::new(err_info(
@@ -3504,6 +3680,14 @@ impl QueryParser for PgQueryParser {
     ) -> PgWireResult<Vec<FieldInfo>> {
         let fmt0 = field_format(column_format, 0);
         match classify(&stmt.sql) {
+            // DECLARE/FETCH/MOVE/CLOSE have no statement-level row
+            // description (PostgreSQL sends NoData for DECLARE; the rows
+            // come back on the FETCH simple query). Returning fields here
+            // makes libpq see TUPLES_OK where psycopg expects COMMAND_OK.
+            SessionCmd::Declare { .. }
+            | SessionCmd::Fetch { .. }
+            | SessionCmd::Move { .. }
+            | SessionCmd::Close(_) => Ok(Vec::new()),
             SessionCmd::Show(name) => Ok(vec![FieldInfo::new(name, None, None, Type::TEXT, fmt0)]),
             SessionCmd::ShowAll => Ok(vec![
                 FieldInfo::new("name".to_string(), None, None, Type::TEXT, fmt0),
@@ -4824,6 +5008,10 @@ where
         }
         SessionCmd::DiscardAll
         | SessionCmd::Deallocate(_)
+        | SessionCmd::Declare { .. }
+        | SessionCmd::Fetch { .. }
+        | SessionCmd::Move { .. }
+        | SessionCmd::Close(_)
         | SessionCmd::Listen(_)
         | SessionCmd::Unlisten(_)
         | SessionCmd::Notify { .. }
@@ -4933,6 +5121,54 @@ impl Drop for StreamStatementRecorder {
 
 /// Execute one statement (simple or extended) and produce a single
 /// `Response`. Session statements are answered here.
+/// Build a bounded LIMIT/OFFSET window over a DECLARE'd query. One FETCH
+/// materialises at most `count` rows, so a named cursor never holds the
+/// whole result set in memory.
+fn cursor_window_sql(query: &str, pos: usize, amount: FetchAmount) -> String {
+    let inner = query.trim().trim_end_matches(';').trim();
+    let upper = inner.to_ascii_uppercase();
+    let has_window =
+        upper.contains(" LIMIT ") || upper.contains(" OFFSET ") || upper.contains("FETCH FIRST");
+    // Keep placeholders at the top level: parameter substitution inside a
+    // derived table can lose the bound Value's type. Append LIMIT/OFFSET to
+    // the original query whenever it has none of its own.
+    if !has_window {
+        let mut out = inner.to_string();
+        match amount {
+            FetchAmount::All => {}
+            FetchAmount::Next => out.push_str(" LIMIT 1"),
+            FetchAmount::Count(n) => out.push_str(&format!(" LIMIT {n}")),
+        }
+        if pos > 0 {
+            out.push_str(&format!(" OFFSET {pos}"));
+        }
+        return out;
+    }
+    let offset = if pos > 0 {
+        format!(" OFFSET {pos}")
+    } else {
+        String::new()
+    };
+    match amount {
+        FetchAmount::All => format!("SELECT * FROM ({inner}) AS esuyo_cursor{offset}"),
+        FetchAmount::Next => {
+            format!("SELECT * FROM ({inner}) AS esuyo_cursor LIMIT 1{offset}")
+        }
+        FetchAmount::Count(n) => {
+            format!("SELECT * FROM ({inner}) AS esuyo_cursor LIMIT {n}{offset}")
+        }
+    }
+}
+
+/// Non-HOLD cursors die at COMMIT; ROLLBACK closes even WITH HOLD cursors.
+fn drop_cursors_at_commit(session: &std::sync::Mutex<SessionState>) {
+    lock_session(session).cursors.retain(|_, c| c.hold);
+}
+
+fn drop_all_cursors(session: &std::sync::Mutex<SessionState>) {
+    lock_session(session).cursors.clear();
+}
+
 async fn handle_sql_inner<C>(
     inner: &Arc<ServerInner>,
     client: &mut C,
@@ -4968,6 +5204,7 @@ where
         )));
     }
     let cmd = classify(sql);
+    let is_cursor_move = matches!(&cmd, SessionCmd::Move { .. });
     let tx_status = client.transaction_status();
     let session = session_state(client, &inner.engine);
 
@@ -4990,6 +5227,105 @@ where
                 "0A000",
                 format!("{word} is not supported by esuyo-tsdb"),
             )));
+        }
+        SessionCmd::Declare { name, query, hold } => {
+            // PostgreSQL refuses DECLARE outside an explicit transaction:
+            // `NoActiveSqlTransaction` (25000).
+            if tx_status != TransactionStatus::Transaction {
+                return Response::Error(Box::new(err_info(
+                    "25000",
+                    "DECLARE CURSOR can only be used in transaction blocks".to_string(),
+                )));
+            }
+            if let Err(e) = inner.engine.parse_one(&query) {
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
+            lock_session(&session).cursors.insert(
+                name,
+                CursorState {
+                    query,
+                    hold,
+                    pos: 0,
+                    params: params.clone(),
+                },
+            );
+            return Response::Execution(Tag::new("DECLARE CURSOR"));
+        }
+        SessionCmd::Fetch { name, amount, dir } | SessionCmd::Move { name, amount, dir } => {
+            let is_move = is_cursor_move;
+            if matches!(dir, FetchDir::Scroll) {
+                return Response::Error(Box::new(err_info(
+                    "0A000",
+                    "scrollable cursors (PRIOR/FIRST/LAST/BACKWARD/RELATIVE/ABSOLUTE) \
+                     are not supported by esuyo-tsdb"
+                        .to_string(),
+                )));
+            }
+            let (window_sql, cparams) = {
+                let guard = lock_session(&session);
+                let Some(c) = guard.cursors.get(&name) else {
+                    return Response::Error(Box::new(err_info(
+                        "34000",
+                        format!("cursor \"{name}\" does not exist"),
+                    )));
+                };
+                (cursor_window_sql(&c.query, c.pos, amount), c.params.clone())
+            };
+            // Reuse the normal SELECT execution path (streaming, cancel,
+            // Describe/field formats) on a bounded LIMIT/OFFSET window.
+            let mut resp = Box::pin(handle_sql_inner(
+                inner,
+                client,
+                &window_sql,
+                cparams,
+                result_format,
+                started,
+            ))
+            .await;
+            if let Response::Query(q) = &mut resp {
+                if is_move {
+                    // MOVE discards the rows but advances by the number that
+                    // were actually available (not past the end).
+                    let mut rows =
+                        std::mem::replace(&mut q.data_rows, Box::pin(futures::stream::empty()));
+                    let mut moved = 0usize;
+                    while let Some(item) = rows.next().await {
+                        if item.is_ok() {
+                            moved += 1;
+                        }
+                    }
+                    if let Some(c) = lock_session(&session).cursors.get_mut(&name) {
+                        c.pos = c.pos.saturating_add(moved);
+                    }
+                    return Response::Execution(Tag::new("MOVE").with_rows(moved));
+                }
+                // FETCH advances the cursor lazily as the client consumes the
+                // bounded row stream, so position tracks rows actually sent.
+                let sess = session.clone();
+                let rows = std::mem::replace(&mut q.data_rows, Box::pin(futures::stream::empty()));
+                let counted = rows.map(move |item| {
+                    if item.is_ok() {
+                        if let Some(c) = lock_session(&sess).cursors.get_mut(&name) {
+                            c.pos = c.pos.saturating_add(1);
+                        }
+                    }
+                    item
+                });
+                q.data_rows = Box::pin(counted);
+                q.set_command_tag("FETCH");
+            }
+            return resp;
+        }
+        SessionCmd::Close(name) => {
+            if name.is_empty() || name.eq_ignore_ascii_case("ALL") {
+                drop_all_cursors(&session);
+            } else if lock_session(&session).cursors.remove(&name).is_none() {
+                return Response::Error(Box::new(err_info(
+                    "34000",
+                    format!("cursor \"{name}\" does not exist"),
+                )));
+            }
+            return Response::Execution(Tag::new("CLOSE CURSOR"));
         }
         SessionCmd::Set(mut pairs) => {
             // Validate the time zone eagerly (PostgreSQL rejects an
@@ -5197,6 +5533,7 @@ where
             return Response::TransactionStart(Tag::new("BEGIN"));
         }
         SessionCmd::Commit => {
+            drop_cursors_at_commit(&session);
             let sid = lock_session(&session).seq_session_id;
             // In a multi-statement simple Query the wire status is
             // still Idle when COMMIT is reached (pgwire applies the
@@ -5272,6 +5609,8 @@ where
             };
         }
         SessionCmd::Rollback => {
+            // A ROLLBACK closes all cursors, including WITH HOLD ones.
+            drop_all_cursors(&session);
             // Discard every staged row. Nothing staged was ever
             // landed, so this cannot fail and needs no log record;
             // statements that ran immediately inside the block stay
@@ -5390,6 +5729,7 @@ where
             return Response::Execution(Tag::new("LOCK TABLE"));
         }
         SessionCmd::DiscardAll => {
+            drop_all_cursors(&session);
             // DISCARD ALL cannot run inside a transaction block:
             // silently dropping the staged buffer under a live
             // 'Transaction' wire status would turn later writes
@@ -7788,6 +8128,29 @@ impl ExtendedQueryHandler for Backend {
                         .iter()
                         .map(|o| o.filter(|v| *v != 0))
                         .collect();
+                }
+                // R11: a DECLARE also creates a server-side cursor that
+                // PostgreSQL exposes as a named portal. Real clients (e.g.
+                // psycopg) issue Describe(portal = cursor_name) right after
+                // the DECLARE to learn the result shape; register a portal
+                // under the cursor name whose statement is the inner SELECT
+                // so that lookup succeeds and reports the correct row schema.
+                if let SessionCmd::Declare { name, query, .. } =
+                    classify(&portal.statement.statement.sql)
+                {
+                    let inner = PgStatement {
+                        sql: query,
+                        param_oids: portal.statement.statement.param_oids.clone(),
+                        param_types: portal.statement.statement.param_types.clone(),
+                    };
+                    let stored = Arc::new(StoredStatement::new(
+                        name.clone(),
+                        inner,
+                        portal.statement.parameter_types.clone(),
+                    ));
+                    client
+                        .portal_store()
+                        .put_portal(Arc::new(Portal::new_cursor(name, stored)));
                 }
                 client.portal_store().put_portal(Arc::new(portal));
             }

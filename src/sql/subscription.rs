@@ -264,7 +264,11 @@ pub(crate) fn column_to_values_def(col: &ColumnData, def: Option<&ColumnDef>) ->
         // Bool bytes 0/1 are false/true; the NULL sentinel maps to NULL.
         ColumnData::Bool(v) => v
             .iter()
-            .map(|&x| crate::types::bool_from_stored(x).map(Value::Bool).unwrap_or(Value::Null))
+            .map(|&x| {
+                crate::types::bool_from_stored(x)
+                    .map(Value::Bool)
+                    .unwrap_or(Value::Null)
+            })
             .collect(),
         ColumnData::Short(v) => v
             .iter()

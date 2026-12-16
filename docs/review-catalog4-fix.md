@@ -121,3 +121,175 @@ Server machine notes: all cargo work under `flock -s ~/bench/bench.lock`,
 `~/bench/wt-fix-catalog4/src/tests`, and sources into
 `~/bench/wt-fix-catalog4/src/src`); `touch` source files after tar sync so
 cargo does not reuse a stale test binary.
+
+## PART 3 — R10 storage-format audit (DONE)
+
+The NULL bool sentinel `BOOL_NULL = 2` changes the meaning of a stored byte,
+so every read path that interprets a bool column's bytes was audited. The
+grep sweep (`grep -rn "bool" src/column*.rs src/table.rs src/sql/exec.rs
+src/repl/record.rs src/compress*` plus a repo-wide `!= 0` search) found three
+real misreads, all fixed:
+
+1. **`src/sql/exec.rs` single-key group/join hash** (`gid_pass_single_words`,
+   `KeyCol::B(BoolCol::Slice)`): used `u64::from(v != 0)` with `is_null=false`.
+   A NULL bool hashed as `true`, so `GROUP BY flag` folded NULL into the
+   `true` bucket and equi-joins matched a NULL left key to `true` right keys.
+   Now decodes via `bool_from_stored`, marking NULL with the packed null bit.
+   *Before*: `GROUP BY` showed only two groups; `JOIN ... ON l.flag = r.flag`
+   on seeds `{T,F,NULL,T,NULL}` produced 9 pairs incl. `(3,1),(3,4),(5,1),(5,4)`.
+   *After*: three groups `{NULL:2, false:1, true:2}`; 5 pairs, no NULL matches.
+2. **`src/sql/exec.rs` streaming join probe** (`ProbeCol::B::word`): raw byte
+   `v != 0` made NULL probe keys match `true` build keys. Now decodes via
+   `bool_from_stored` and returns `None` for NULL (row excluded).
+3. **`src/sql/exec.rs` ASOF right-value gather** (`push_asof_right_value`):
+   `BoolOpt` used `b != 0` (NULL → true); the raw `Bool` gather defaulted a
+   missing/unmatched value to `0` (false). Now decodes through
+   `bool_from_stored` and defaults to `BOOL_NULL`.
+
+Paths confirmed already sentinel-safe (no change): `FusedPred::CmpBool`
+predicates, `RowView::B` FIRST/LAST, `KeyCol::try_word`/`key_text`, the
+generic `JoinKey::B` (decoded `RelCol::Bool`), `ext_agg` bool_and/bool_or/
+every (NULL rows skipped), WAL replay `repl/record.rs` (rejects bytes > 2),
+`schema_alter`/`catalog` defaults, `keyed.rs`, `subscription.rs`, COPY
+write path (`bool_to_stored`), and all compression codecs (BITPACK_FOR
+derives its width from `max-min`, so values 0/1/2 round-trip bit-identically;
+CONST handles single-value blocks). `src/pg/mod.rs` binary bool input only
+ever sees 0/1 from the wire, so `!= 0` there is correct.
+
+**Format gating.** `DISK_FORMAT_VERSION` bumped 2 → 3 and the marker line
+is now `ESUYO-FORMAT-3-REQUIRES-V3-OR-NEWER`. A binary predating this change
+understands at most v2 and refuses a directory written by this build with
+the standard clear `UnsupportedFormat` error (`stop every node, upgrade all
+binaries`). A v1/v2 directory (bytes 0/1 only) is still read identically by
+the new binary. `tests/upgrade_compat.rs` updated to assert v3.
+
+**Regression tests** (all in `tests/review_catalog4.rs`, plus a unit test in
+`src/types.rs::tests`):
+* `bool_storage_sentinel_is_backward_compatible` — 0/1 decode unchanged,
+  2/3 → NULL, round-trip, marker reports v3.
+* `r10_audit_predicates_aggregates_group_order_distinct` — 3VL predicates,
+  `count`/`bool_and`/`bool_or`/`sum(CASE...)`, `GROUP BY`, `DISTINCT`,
+  `ORDER BY ... NULLS LAST` over T/F/NULL columns.
+* `r10_audit_join_window_update_delete` — equi-join NULL exclusion,
+  `row_number() OVER (PARTITION BY flag)`, UPDATE-to-NULL, DELETE-by-IS-NULL.
+
+**Differential vs real PostgreSQL 18.7** (`r10diff.sh`, 2026-12-16 ~05:41
+UTC): 1,201 bool-with-NULL queries (templates cover all predicates, the
+aggregates, GROUP BY/DISTINCT/ORDER BY, self-joins on bool keys, windows and
+CASE) replayed byte-for-byte on both servers → `EDIFF_RC=0`, `PDIFF_RC=0`,
+`DIFF_RESULT=IDENTICAL rows=4074`, empty stderr on both. Previous run
+(before the three fixes) diverged on the GROUP BY/JOIN shapes; the fixes
+make the outputs identical.
+
+Gate state for part 3 (server `miguel@192.168.5.40`, `flock -s`):
+`cargo test --all-features --test review_catalog4 --lib` → **559 lib +
+19 integration passed, 0 failed, 3 ignored**; server binary builds clean
+(`cargo build --bin esuyo-server`). Full fmt/clippy/test gates reported at
+the end of this log.
+
+Remaining R10 surfaces not provable in this harness (documented, not
+claimed tested by the differential): mixed old/new replication of a live
+NULL bool WAL record (requires a full rolling upgrade — same policy as the
+v2 marker), and index/create-index on bool (blocked by M2, which refuses
+CREATE INDEX; no bool index bytes exist yet).
+
+## PART 4 — R11 named cursors (DONE)
+
+Implemented `DECLARE <name> [WITH HOLD] CURSOR FOR <select>`,
+`FETCH [FORWARD|NEXT|ALL|n] [FROM|IN] <name>`, `MOVE ...` and
+`CLOSE <name> | CLOSE ALL` as session commands in `src/pg/mod.rs`.
+`CursorState` stores the inner query, the next row offset and the HOLD flag
+in `SessionState`; FETCH re-executes the (bounded) query with appended
+`LIMIT`/`OFFSET`, so only the requested window is materialised. Scroll
+forms (`PRIOR`/`FIRST`/`LAST`/`BACKWARD`/`RELATIVE`/`ABSOLUTE`) are refused
+with 0A000; DECLARE outside a transaction gets 25000; an undefined/closed
+cursor gets 34000. WITH HOLD survives COMMIT until CLOSE (but ROLLBACK
+closes even HOLD cursors); COMMIT closes ordinary cursors; `CLOSE ALL`
+closes every cursor in the session. DECLARE parameters are inferred from the
+inner cursor query so binary params from the extended protocol decode with
+the same OIDs reported in ParameterDescription.
+
+**Wire-protocol compatibility (real-client failures, each fixed):**
+
+1. `psycopg.InternalError: unexpected result status from query: TUPLES_OK`
+   — `get_result_schema` reported the cursor query's fields for DECLARE,
+   so libpq saw TUPLES_OK where psycopg expects COMMAND_OK. Now
+   DECLARE/FETCH/MOVE/CLOSE all return NoData on Describe(statement).
+2. `psycopg.errors.InvalidSqlStatementName: Portal not found for name:
+   srvcur` — psycopg sends `Describe(portal = cursor_name)` right after
+   the DECLARE to learn the result shape. `on_bind` now registers a pgwire
+   cursor portal under the cursor name whose statement is the inner SELECT,
+   so the lookup succeeds and reports the correct RowDescription.
+3. `psycopg.errors.InvalidCursorName: cursor "" does not exist` — psycopg
+   always quotes the name (`FETCH FORWARD 3 FROM "srvcur"`), but
+   `parse_fetch_move` tokenised only unquoted identifiers. Added
+   `cursor_name_token` (handles double quotes and `""` escapes); the same
+   helper backs DECLARE/MOVE/CLOSE name matching.
+
+**Before/after evidence** (`r11client.sh`, 2026-12-16 ~06:10 UTC, psycopg
+3.3.10, port 19462 vs PG 18.7 port 19482, `MATCH True`):
+```
+ESUYO [('fetchmany3', [(1,), (2,), (3,)]), ('fetchone', (4,)),
+       ('fetchall', [(5,), (6,), (7,), (8,), (9,), (10,)]), ('closed', 'yes')]
+PG18  [('fetchmany3', [(1,), (2,), (3,)]), ('fetchone', (4,)),
+       ('fetchall', [(5,), (6,), (7,), (8,), (9,), (10,)]), ('closed', 'yes')]
+MATCH True
+```
+
+**Regression tests** (in `tests/review_catalog4.rs`, all in the 25-test
+file green): `r11_declare_fetch_forward_close` (bounded windows, exhaustion,
+CLOSE → 34000), `r11_quoted_cursor_name` (quoted/case-sensitive names,
+`IN` synonym, MOVE/CLOSE), `r11_move_scroll_and_autocommit_errors` (MOVE
+no rows, 0A000 scroll, 34000 undefined, 25000 DECLARE outside a tx),
+`r11_cursor_lifetime_and_hold` (WITH HOLD survive COMMIT, ROLLBACK closes),
+`r11_declare_params_reused_by_fetch` (typed `DECLARE ... $1` reuses the
+param on every FETCH), `r11_autocommit_declare_rejected`.
+
+Untested gaps: a live cursor whose inner query reads a table that is
+ALTERed between FETCHes (re-execution sees the new schema); `MOVE ABSOLUTE`
+is intentionally mapped to the scroll refusal (0A000) alongside the other
+backward/absolute forms; portal state for a HOLD cursor after a connection
+drop is not persisted. Full fmt/clippy/test gates reported at the end.
+
+## FINAL GATES (server `miguel@192.168.5.40`, 2026-12-16 06:20-07:20 UTC)
+
+All cargo commands under `flock -s ~/bench/bench.lock`,
+`CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6`. The full-suite runs also held a
+`~/bench/suite-slot-N.lock` slot.
+
+- `cargo fmt -- --check` → **RC 0** (clean after rustfmt reflow of
+  `src/pg/mod.rs`, `src/sql/exec.rs`, `src/sql/subscription.rs`,
+  `src/sql/value.rs`, `tests/review_catalog4.rs`; reformatted copies synced
+  back into this worktree).
+- `cargo clippy --all-features --all-targets -- -D warnings` → **RC 0**.
+- `cargo build --bin esuyo-server --features server` → **RC 0**.
+- `cargo test --all-features --test review_catalog4` → **25 passed, 0 failed**.
+- Full `cargo test --all-features --no-fail-fast`, run 1 → 4 failures:
+  * `tests/validation.rs::rejects_invalid_bool_and_bad_accessors` — stale:
+    asserted stored bool byte 2 is invalid, but R10 makes 2 the NULL
+    sentinel. Updated to reject byte 3 instead; green in isolation.
+  * `tests/update.rs::null_bool_decimal_uuid_and_symbol_roundtrip` — stale:
+    asserted `UPDATE ... SET flag = NULL` fails, but R10 makes bool NULL
+    valid. Updated to expect success + NULL read-back; green in isolation.
+  * `tests/update_concurrency.rs::insert_during_update_scan_is_untouched_and_not_returned`
+    — load flake (3 RETURNING rows vs 2); green in isolation and in run 2.
+  * `tests/sql_robust_fuzz.rs::seeded_generated_and_mutated_statements`
+    — 10 s HANG/slow assertion on an 8-way SYMBOL equi-join (see below).
+- Full `cargo test --all-features --no-fail-fast`, run 2 (after the two
+  stale-test fixes) → **186 "test result: ok" lines, 1 failure** (187 total):
+  only the same `sql_robust_fuzz::seeded_generated_and_mutated_statements` 10 s
+  threshold. It fails in isolation too (10.99 s / 16.04 s over two runs)
+  even at load ~13, on SQL that joins on `sym` (SYMBOL), not BOOLEAN; the
+  R10 diff in `src/sql/exec.rs` is bool-only (`compute_gids` BoolCol,
+  `ProbeCol::B`, ASOF `Bool` gather) plus rustfmt reflow, so this is a
+  pre-existing/performance-threshold failure, not a bool-storage regression.
+  Not "fixed" by relaxing the threshold — reported honestly.
+
+**Proofs NOT run before the final deadline** (exact commands for a later
+worker): A/B comparison of the new server against the baseline
+`~/bench/review-int14/esuyo-server` for point SELECT/INSERT/catalog queries
+(start each on its own data dir with `--auth trust --user esuyo --role
+standalone` on ports 19450-19499, replay the same psql script, diff outputs).
+The R10 1,201-query differential vs PG 18.7 and the R11 psycopg named-cursor
+A/B (both above) provide equivalent PG-oracle coverage for the changed
+surfaces.

@@ -233,9 +233,7 @@ impl SqlType {
             SqlType::Long => Some(ColumnType::Long),
             SqlType::Real => Some(ColumnType::Real),
             SqlType::Float => Some(ColumnType::Float),
-            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) => {
-                Some(ColumnType::Symbol)
-            }
+            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) => Some(ColumnType::Symbol),
             SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
                 Some(ColumnType::Timestamp)
             }

@@ -20912,8 +20912,16 @@ fn compute_gids(
                 )?;
             }
             KeyCol::B(BoolCol::Slice(s)) => {
+                // `s` holds *stored* bytes (0=false, 1=true, BOOL_NULL=2).
+                // Decode through `bool_from_stored` so the NULL sentinel is
+                // grouped as NULL, never folded into `true` by `v != 0`.
+                // (A NULL group key must not match another NULL key in a
+                // join, exactly like every other typed NULL sentinel.)
                 gid_pass_single_words(
-                    s.iter().map(|&v| (u64::from(v != 0), false)),
+                    s.iter().map(|&v| match crate::types::bool_from_stored(v) {
+                        Some(b) => (u64::from(b), false),
+                        None => (0, true),
+                    }),
                     mask,
                     len,
                     &mut gids,
@@ -21135,14 +21143,13 @@ fn is_textish_key(e: &Expr) -> bool {
     matches!(
         e.ty(),
         SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+    ) && !matches!(
+        e,
+        Expr::Column {
+            ty: SqlType::Symbol,
+            ..
+        }
     )
-        && !matches!(
-            e,
-            Expr::Column {
-                ty: SqlType::Symbol,
-                ..
-            }
-        )
 }
 
 /// Static typed/generic routing for one aggregate query. The generic
@@ -22884,7 +22891,9 @@ fn vector_to_result_column(
             return col;
         }
         Vector::BoolSlice(s) => ResultColumn::Bool(
-            s.iter().map(|&b| crate::types::bool_from_stored(b)).collect(),
+            s.iter()
+                .map(|&b| crate::types::bool_from_stored(b))
+                .collect(),
         ),
         Vector::BoolVec(s) => ResultColumn::Bool(s.clone()),
         Vector::BoolOptSlice(s) => ResultColumn::Bool(s.to_vec()),
@@ -26401,9 +26410,7 @@ fn relcol_to_result_column(
             (
                 RelCol::Text(v),
                 SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null,
-            ) => {
-                ResultColumn::Text(convert_slice_checked(v, n, cancel, |s| s.clone())?)
-            }
+            ) => ResultColumn::Text(convert_slice_checked(v, n, cancel, |s| s.clone())?),
             (RelCol::Numeric(v), SqlType::Numeric(_)) => {
                 ResultColumn::Numeric(convert_slice_checked(v, n, cancel, |v| v.clone())?)
             }
@@ -36660,12 +36667,8 @@ fn key_mode_for_tys(l: SqlType, r: SqlType) -> KeyMode {
         KeyMode::BoolK
     } else if l == SqlType::Uuid && r == SqlType::Uuid {
         KeyMode::Uuid
-    } else if (l == SqlType::Symbol
-        || l == SqlType::Text
-        || matches!(l, SqlType::TypedText(_, _)))
-        && (r == SqlType::Symbol
-            || r == SqlType::Text
-            || matches!(r, SqlType::TypedText(_, _)))
+    } else if (l == SqlType::Symbol || l == SqlType::Text || matches!(l, SqlType::TypedText(_, _)))
+        && (r == SqlType::Symbol || r == SqlType::Text || matches!(r, SqlType::TypedText(_, _)))
     {
         KeyMode::Str
     } else if numeric(l) && numeric(r) {
@@ -37739,7 +37742,11 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
         ColumnSlice::Bool(v) => GatheredCol::Bool(
             positions
                 .iter()
-                .map(|&i| v.get(i as usize).copied().unwrap_or(0))
+                .map(|&i| {
+                    v.get(i as usize)
+                        .copied()
+                        .unwrap_or(crate::types::BOOL_NULL)
+                })
                 .collect(),
         ),
         ColumnSlice::Long(v) => GatheredCol::Long(
@@ -38057,7 +38064,10 @@ impl ProbeCol<'_> {
                 }
                 f64_key_word(x as f64)
             }
-            ProbeCol::B(v) => u64::from(*v.get(pos)? != 0),
+            // `v` holds stored bytes (0=false, 1=true, BOOL_NULL=2). Decode
+            // through the sentinel-aware helper: a NULL key must not match
+            // `true` (or another NULL) on the streaming join probe.
+            ProbeCol::B(v) => u64::from(crate::types::bool_from_stored(*v.get(pos)?)?),
             ProbeCol::S(v) => {
                 let x = *v.get(pos)?;
                 if x == SYMBOL_NULL {
@@ -43739,11 +43749,18 @@ fn asof_match_row(
 fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, pos: usize) {
     match g {
         GatheredCol::Bool(out) => match slice {
-            Some(ColumnSlice::Bool(v)) => out.push(v.get(pos).copied().unwrap_or(0)),
-            _ => out.push(0),
+            // Raw byte gather: keep the stored byte verbatim (0/1/2) so the
+            // NULL sentinel survives; an unmatched ASOF row is NULL, not false.
+            Some(ColumnSlice::Bool(v)) => {
+                out.push(v.get(pos).copied().unwrap_or(crate::types::BOOL_NULL))
+            }
+            _ => out.push(crate::types::BOOL_NULL),
         },
         GatheredCol::BoolOpt(out) => match slice {
-            Some(ColumnSlice::Bool(v)) => out.push(v.get(pos).map(|&b| b != 0)),
+            // `v` holds stored bytes; decode through the sentinel-aware helper.
+            Some(ColumnSlice::Bool(v)) => {
+                out.push(v.get(pos).and_then(|&b| crate::types::bool_from_stored(b)))
+            }
             _ => out.push(None),
         },
         GatheredCol::Long(out) => match slice {

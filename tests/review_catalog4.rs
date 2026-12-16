@@ -60,6 +60,24 @@ fn flat(r: &[Vec<Option<String>>]) -> Vec<String> {
         .collect()
 }
 
+async fn r11_first_col(client: &Client, sql: &str) -> Vec<String> {
+    rows(client, sql)
+        .await
+        .into_iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect()
+}
+
+async fn r10_ids(client: &Client, sql: &str) -> Vec<i32> {
+    client
+        .query(sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .iter()
+        .map(|r| r.get::<_, i32>(0))
+        .collect()
+}
+
 /// R1: declared SQL types (TEXT / VARCHAR(n) / INTEGER) are preserved in
 /// pg_attribute + format_type, not flattened to legacy text/bigint.
 #[tokio::test(flavor = "multi_thread")]
@@ -575,4 +593,486 @@ async fn r9_pg_dump_catalog_queries_execute() {
     )
     .await;
     assert!(r.is_empty(), "no security labels expected");
+}
+
+// ---------------------------------------------------------------------------
+// R10 storage-format audit — bool bytes are 0=false, 1=true, 2=NULL.
+//
+// Every read path must go through `bool_from_stored` so that the new NULL
+// sentinel is never mistaken for `true`. Old data (bytes 0/1 only) must read
+// identically. `r10_audit_*` below exercises predicates, aggregates, grouping,
+// ordering, DISTINCT, joins, windows and mutation paths over a column holding
+// all three stored byte values.
+// ---------------------------------------------------------------------------
+
+async fn r10_seed(client: &Client, table: &str) {
+    for (id, flag) in [
+        (1, "TRUE"),
+        (2, "FALSE"),
+        (3, "NULL"),
+        (4, "TRUE"),
+        (5, "NULL"),
+    ] {
+        client
+            .simple_query(&format!(
+                "INSERT INTO {table} (id, flag) VALUES ({id}, {flag})"
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("seed {table} id={id}: {e}"));
+    }
+}
+
+/// WHERE / aggregates / GROUP BY / ORDER BY / DISTINCT over NULL booleans.
+#[tokio::test]
+async fn r10_audit_predicates_aggregates_group_order_distinct() {
+    let (client, _srv) = start(&["CREATE TABLE r10a (id INT PRIMARY KEY, flag BOOLEAN)"]).await;
+    r10_seed(&client, "r10a").await;
+
+    // Truth predicates exclude NULL (3VL); IS [NOT] NULL see it.
+    assert_eq!(
+        r10_ids(&client, "SELECT id FROM r10a WHERE flag ORDER BY id").await,
+        vec![1, 4]
+    );
+    assert_eq!(
+        r10_ids(&client, "SELECT id FROM r10a WHERE NOT flag ORDER BY id").await,
+        vec![2]
+    );
+    assert_eq!(
+        r10_ids(
+            &client,
+            "SELECT id FROM r10a WHERE flag IS NULL ORDER BY id"
+        )
+        .await,
+        vec![3, 5]
+    );
+    assert_eq!(
+        r10_ids(
+            &client,
+            "SELECT id FROM r10a WHERE flag IS NOT NULL ORDER BY id"
+        )
+        .await,
+        vec![1, 2, 4]
+    );
+    assert_eq!(
+        r10_ids(
+            &client,
+            "SELECT id FROM r10a WHERE flag <> TRUE ORDER BY id"
+        )
+        .await,
+        vec![2]
+    );
+
+    // Aggregates skip NULLs, exactly like PostgreSQL.
+    let r = rows(
+        &client,
+        "SELECT count(*), count(flag), bool_and(flag), bool_or(flag), \
+         sum(CASE WHEN flag THEN 1 ELSE 0 END) FROM r10a",
+    )
+    .await;
+    assert_eq!(
+        flat(&r),
+        vec!["5", "3", "f", "t", "2"],
+        "aggregate row: {r:?}"
+    );
+
+    // GROUP BY groups the NULL sentinel as its own bucket; DISTINCT dedups it.
+    let mut groups: Vec<(Option<bool>, String)> = client
+        .query("SELECT flag, count(*) FROM r10a GROUP BY flag", &[])
+        .await
+        .expect("group by flag")
+        .iter()
+        .map(|r| (r.get(0), r.get::<_, i64>(1).to_string()))
+        .collect();
+    groups.sort_by_key(|(v, _)| format!("{v:?}"));
+    assert_eq!(
+        groups,
+        vec![
+            (None, "2".into()),
+            (Some(false), "1".into()),
+            (Some(true), "2".into())
+        ],
+        "grouped flags: {groups:?}"
+    );
+
+    let mut distinct: Vec<Option<bool>> = client
+        .query("SELECT DISTINCT flag FROM r10a", &[])
+        .await
+        .expect("distinct flag")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    distinct.sort_by_key(|v| format!("{v:?}"));
+    assert_eq!(
+        distinct,
+        vec![None, Some(false), Some(true)],
+        "distinct: {distinct:?}"
+    );
+
+    // ORDER BY a bool column: NULLs sort last on ASC (PostgreSQL default).
+    let ordered: Vec<Option<bool>> = client
+        .query("SELECT flag FROM r10a ORDER BY flag NULLS LAST, id", &[])
+        .await
+        .expect("order by flag")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![Some(false), Some(true), Some(true), None, None],
+        "ordered: {ordered:?}"
+    );
+}
+
+/// JOIN keys, window partitions, and UPDATE/DELETE that write/read the
+/// sentinel must never treat byte 2 as true.
+#[tokio::test]
+async fn r10_audit_join_window_update_delete() {
+    let (client, _srv) = start(&[
+        "CREATE TABLE r10l (id INT PRIMARY KEY, flag BOOLEAN)",
+        "CREATE TABLE r10r (id INT PRIMARY KEY, flag BOOLEAN)",
+    ])
+    .await;
+    r10_seed(&client, "r10l").await;
+    r10_seed(&client, "r10r").await;
+
+    // Equality join excludes NULL keys on both sides (2 must not match 2).
+    let pairs: Vec<(i32, i32)> = client
+        .query(
+            "SELECT l.id, r.id FROM r10l l JOIN r10r r ON l.flag = r.flag \
+             ORDER BY l.id, r.id",
+            &[],
+        )
+        .await
+        .expect("bool join")
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    // true: {1,4} x {1,4}; false: {2} x {2} => 5 pairs, no NULL pairs.
+    assert_eq!(pairs.len(), 5, "join pairs: {pairs:?}");
+    assert!(pairs
+        .iter()
+        .all(|(a, b)| a != &3 && a != &5 && b != &3 && b != &5));
+
+    // Window partition over the bool column keeps NULL as a distinct group.
+    let win_rows = rows(
+        &client,
+        "SELECT id, flag, row_number() OVER (PARTITION BY flag ORDER BY id) \
+         FROM r10l ORDER BY id",
+    )
+    .await;
+    let win: Vec<(i32, Option<bool>, i64)> = win_rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_deref().unwrap().parse().unwrap(),
+                r[1].as_deref().and_then(|s| match s {
+                    "t" => Some(true),
+                    "f" => Some(false),
+                    _ => None,
+                }),
+                r[2].as_deref().unwrap().parse().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        win,
+        vec![
+            (1, Some(true), 1),
+            (2, Some(false), 1),
+            (3, None, 1),
+            (4, Some(true), 2),
+            (5, None, 2),
+        ],
+        "window over bool: {win:?}"
+    );
+
+    // UPDATE writes the sentinel and DELETE removes NULL-keyed rows exactly.
+    client
+        .simple_query("UPDATE r10l SET flag = NULL WHERE id = 4")
+        .await
+        .expect("update to NULL");
+    let after: Vec<Option<bool>> = client
+        .query("SELECT flag FROM r10l WHERE id = 4", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(after, vec![None], "updated to NULL: {after:?}");
+
+    client
+        .simple_query("DELETE FROM r10l WHERE flag IS NULL")
+        .await
+        .expect("delete NULL flags");
+    let remaining: Vec<i32> = client
+        .query("SELECT id FROM r10l ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(remaining, vec![1, 2], "after deleting NULLs: {remaining:?}");
+}
+
+// ---------------------------------------------------------------------------
+// R11 — named cursors: DECLARE / FETCH / MOVE / CLOSE.
+// ---------------------------------------------------------------------------
+
+async fn r11_seed(client: &Client) {
+    client
+        .simple_query("CREATE TABLE r11t (id INT PRIMARY KEY, v TEXT)")
+        .await
+        .expect("create r11t");
+    for id in 1..=6 {
+        client
+            .simple_query(&format!("INSERT INTO r11t VALUES ({id}, 'v{id}')"))
+            .await
+            .expect("insert r11t");
+    }
+}
+
+fn query_err(err: &(impl std::fmt::Debug + ?Sized)) -> String {
+    format!("{err:?}").to_ascii_lowercase()
+}
+
+/// Forward-only FETCH forms must stream bounded windows, in order, and
+/// CLOSE must remove the cursor (34000 on a later FETCH).
+#[tokio::test]
+async fn r11_declare_fetch_forward_close() {
+    let (client, _srv) = start(&[]).await;
+    r11_seed(&client).await;
+    for sql in [
+        "BEGIN",
+        "DECLARE c CURSOR FOR SELECT id FROM r11t ORDER BY id",
+    ] {
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        r11_first_col(&client, "FETCH FORWARD 2 FROM c").await,
+        vec!["1", "2"]
+    );
+    assert_eq!(r11_first_col(&client, "FETCH NEXT FROM c").await, vec!["3"]);
+    assert_eq!(
+        r11_first_col(&client, "FETCH FORWARD 3 FROM c").await,
+        vec!["4", "5", "6"]
+    );
+    assert_eq!(
+        r11_first_col(&client, "FETCH NEXT FROM c").await,
+        Vec::<String>::new(),
+        "exhausted"
+    );
+    client.simple_query("CLOSE c").await.expect("CLOSE");
+    let err = client
+        .simple_query("FETCH NEXT FROM c")
+        .await
+        .expect_err("closed cursor must be undefined");
+    assert!(
+        query_err(&err).contains("34000") || query_err(&err).contains("does not exist"),
+        "{err:?}"
+    );
+    client.simple_query("COMMIT").await.expect("commit");
+}
+
+/// Quoted (case-sensitive) cursor identifiers must round-trip through
+/// DECLARE and FETCH/MOVE/CLOSE, including the `IN` synonym. Real clients
+/// (psycopg) always quote the cursor name.
+#[tokio::test]
+async fn r11_quoted_cursor_name() {
+    let (client, _srv) = start(&[]).await;
+    r11_seed(&client).await;
+    for sql in [
+        "BEGIN",
+        r#"DECLARE "MyCur" CURSOR FOR SELECT id FROM r11t ORDER BY id"#,
+    ] {
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        r11_first_col(&client, r#"FETCH FORWARD 2 FROM "MyCur""#).await,
+        vec!["1", "2"]
+    );
+    let moved = rows(&client, r#"MOVE FORWARD 1 IN "MyCur""#).await;
+    assert!(moved.is_empty(), "MOVE must not return rows: {moved:?}");
+    assert_eq!(
+        r11_first_col(&client, r#"FETCH NEXT FROM "MyCur""#).await,
+        vec!["4"]
+    );
+    client
+        .simple_query(r#"CLOSE "MyCur""#)
+        .await
+        .expect("close");
+    client.simple_query("COMMIT").await.expect("commit");
+}
+
+/// MOVE advances without returning rows; scroll forms get a clean 0A000;
+/// DECLARE outside a transaction gets 25000, like PostgreSQL.
+#[tokio::test]
+async fn r11_move_scroll_and_autocommit_errors() {
+    let (client, _srv) = start(&[]).await;
+    r11_seed(&client).await;
+
+    for sql in [
+        "BEGIN",
+        "DECLARE c CURSOR FOR SELECT id FROM r11t ORDER BY id",
+    ] {
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // MOVE 2 skips rows 1-2 without emitting them; the next FETCH starts at 3.
+    let move_rows = rows(&client, "MOVE FORWARD 2 FROM c").await;
+    assert!(
+        move_rows.is_empty(),
+        "MOVE must not return rows: {move_rows:?}"
+    );
+    assert_eq!(
+        rows(&client, "FETCH FORWARD 2 FROM c").await,
+        vec![vec![Some("3".to_string())], vec![Some("4".to_string())]]
+    );
+    client.simple_query("CLOSE ALL").await.expect("CLOSE ALL");
+    client.simple_query("COMMIT").await.expect("commit");
+
+    // An error aborts the block, so each negative case gets a fresh one.
+    client.simple_query("BEGIN").await.expect("begin");
+    let err = client
+        .simple_query("FETCH PRIOR FROM nope")
+        .await
+        .expect_err("scroll direction must be refused");
+    assert!(
+        query_err(&err).contains("0a000") || query_err(&err).contains("not supported"),
+        "{err:?}"
+    );
+    client.simple_query("ROLLBACK").await.expect("rollback");
+
+    client.simple_query("BEGIN").await.expect("begin");
+    let err = client
+        .simple_query("FETCH NEXT FROM no_such_cursor")
+        .await
+        .expect_err("undefined cursor");
+    assert!(
+        query_err(&err).contains("34000") || query_err(&err).contains("does not exist"),
+        "{err:?}"
+    );
+    client.simple_query("ROLLBACK").await.expect("rollback");
+}
+
+/// Non-HOLD cursors close on COMMIT; WITH HOLD survives it until CLOSE, but
+/// ROLLBACK closes even WITH HOLD cursors.
+#[tokio::test]
+async fn r11_cursor_lifetime_and_hold() {
+    let (client, _srv) = start(&[]).await;
+    r11_seed(&client).await;
+
+    // Non-HOLD dies at COMMIT.
+    for sql in [
+        "BEGIN",
+        "DECLARE plain CURSOR FOR SELECT id FROM r11t ORDER BY id",
+        "FETCH FORWARD 1 FROM plain",
+        "COMMIT",
+    ] {
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let err = client
+        .simple_query("FETCH NEXT FROM plain")
+        .await
+        .expect_err("non-HOLD cursor must be closed at COMMIT");
+    assert!(
+        query_err(&err).contains("34000") || query_err(&err).contains("does not exist"),
+        "{err:?}"
+    );
+
+    // WITH HOLD survives COMMIT and still streams from its saved position.
+    for sql in [
+        "BEGIN",
+        "DECLARE held WITH HOLD CURSOR FOR SELECT id FROM r11t ORDER BY id",
+    ] {
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        rows(&client, "FETCH FORWARD 2 FROM held").await,
+        vec![vec![Some("1".to_string())], vec![Some("2".to_string())]]
+    );
+    client.simple_query("COMMIT").await.expect("commit");
+    assert_eq!(
+        rows(&client, "FETCH FORWARD 1 FROM held").await,
+        vec![vec![Some("3".to_string())]]
+    );
+    client.simple_query("CLOSE held").await.expect("close held");
+
+    // ROLLBACK closes even WITH HOLD cursors.
+    for sql in [
+        "BEGIN",
+        "DECLARE dead WITH HOLD CURSOR FOR SELECT id FROM r11t ORDER BY id",
+        "ROLLBACK",
+    ] {
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let err = client
+        .simple_query("FETCH NEXT FROM dead")
+        .await
+        .expect_err("ROLLBACK must close WITH HOLD cursors too");
+    assert!(
+        query_err(&err).contains("34000") || query_err(&err).contains("does not exist"),
+        "{err:?}"
+    );
+}
+
+/// Extended-protocol parameters bound at DECLARE must be reused by FETCH
+/// (psycopg `cursor(name=...)` binds once, then sends bare FETCH messages).
+#[tokio::test]
+async fn r11_declare_params_reused_by_fetch() {
+    let (client, _srv) = start(&[]).await;
+    r11_seed(&client).await;
+    client.simple_query("BEGIN").await.expect("begin");
+    let stmt = client
+        .prepare("DECLARE pc CURSOR FOR SELECT id FROM r11t WHERE id > $1 ORDER BY id")
+        .await
+        .expect("prepare DECLARE");
+    assert_eq!(
+        stmt.params(),
+        vec![Type::INT4],
+        "param type inferred from cursor query"
+    );
+    client
+        .execute(&stmt, &[&3i32])
+        .await
+        .expect("execute DECLARE with param");
+    let got = rows(&client, "FETCH FORWARD 2 FROM pc").await;
+    assert_eq!(
+        got,
+        vec![vec![Some("4".to_string())], vec![Some("5".to_string())]],
+        "params reused: {got:?}"
+    );
+    client.simple_query("CLOSE pc").await.expect("close");
+    client.simple_query("COMMIT").await.expect("commit");
+}
+
+/// PostgreSQL refuses DECLARE outside a transaction block (NoActiveSqlTransaction).
+#[tokio::test]
+async fn r11_autocommit_declare_rejected() {
+    let (client, _srv) = start(&[]).await;
+    r11_seed(&client).await;
+    let err = client
+        .simple_query("DECLARE d CURSOR FOR SELECT id FROM r11t")
+        .await
+        .expect_err("DECLARE in autocommit must fail");
+    assert!(
+        query_err(&err).contains("25000") || query_err(&err).contains("transaction"),
+        "{err:?}"
+    );
 }
