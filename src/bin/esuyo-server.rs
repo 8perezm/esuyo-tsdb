@@ -109,6 +109,12 @@ Backup/restore (see docs/OPERATIONS.md):
        Verify is read-only. --deep additionally restores into a
        scratch tree, opens it, and compares per-table row counts and
        content CRCs against the manifest.
+  esuyo-server admin verify-data <data-dir>
+       Verifies every partition's column files against their
+       .checksums sidecars (read-only; exit 1 on any mismatch or
+       malformed sidecar, a missing raw column or a partition that
+       is behind the WAL). Partitions without a sidecar report
+       unverified.
 ";
 
 struct Args {
@@ -1124,6 +1130,118 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
     }
 }
 
+/// Offline data verification (F3, durability audit):
+/// `esuyo-server admin verify-data <data-dir>` checks every
+/// partition's column files against their `.checksums` sidecars.
+/// Pure read (no lock, no recovery): exit 1 on any checksum
+/// mismatch or malformed sidecar, 0 otherwise (partitions without
+/// a sidecar report unverified).
+fn run_offline_verify_data(argv: &[String]) -> ExitCode {
+    let mut positional: Vec<String> = Vec::new();
+    for tok in &argv[3..] {
+        if tok == "-h" || tok == "--help" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        } else if tok.starts_with('-') {
+            eprintln!("esuyo-server admin verify-data: unknown option {tok}\n{USAGE}");
+            return ExitCode::from(2);
+        } else {
+            positional.push(tok.clone());
+        }
+    }
+    if positional.len() != 1 {
+        eprintln!("esuyo-server admin verify-data: expected admin verify-data <data-dir>\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    let root = std::path::Path::new(&positional[0]);
+    match esuyo_tsdb::verify_data_dir(root) {
+        Ok(reports) => {
+            let mut corrupt = 0usize;
+            for (part_root, report) in &reports {
+                match &report.sidecar {
+                    esuyo_tsdb::ChecksumsSidecarState::Corrupt(detail) => {
+                        corrupt += 1;
+                        println!("PARTITION {} SIDECAR-CORRUPT {detail}", part_root.display());
+                    }
+                    esuyo_tsdb::ChecksumsSidecarState::Absent => {
+                        println!("PARTITION {} NO-SIDECAR unverified", part_root.display());
+                    }
+                    esuyo_tsdb::ChecksumsSidecarState::Present => {}
+                }
+                let present = matches!(&report.sidecar, esuyo_tsdb::ChecksumsSidecarState::Present);
+                for (column, status) in &report.columns {
+                    match status {
+                        esuyo_tsdb::ColumnChecksumStatus::Mismatch {
+                            recorded_len,
+                            recorded_crc,
+                            computed_crc,
+                        } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} MISMATCH len={} \
+                                 recorded_crc={recorded_crc:#010x} \
+                                 computed_crc={computed_crc:#010x}",
+                                part_root.display(),
+                                column,
+                                recorded_len
+                            );
+                        }
+                        esuyo_tsdb::ColumnChecksumStatus::MissingFile { recorded_len } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} missing-file recorded_len={recorded_len}",
+                                part_root.display(),
+                                column
+                            );
+                        }
+                        esuyo_tsdb::ColumnChecksumStatus::ShorterThanRecorded {
+                            recorded_len,
+                            actual_len,
+                        } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} shorter-than-recorded recorded_len={recorded_len} \
+                                 actual_len={actual_len}",
+                                part_root.display(),
+                                column
+                            );
+                        }
+                        other => {
+                            if present {
+                                println!(
+                                    "COLUMN {}/{} {}",
+                                    part_root.display(),
+                                    column,
+                                    other.label()
+                                );
+                            }
+                        }
+                    }
+                }
+                for issue in &report.wal_issues {
+                    corrupt += 1;
+                    println!("WAL {} {issue}", part_root.display());
+                }
+            }
+            println!(
+                "VERIFY-DATA partitions={} corrupt={} root={}",
+                reports.len(),
+                corrupt,
+                root.display()
+            );
+            if corrupt > 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("esuyo-server admin verify-data: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 struct AdminArgs {
     addr: String,
     op: String,
@@ -1259,6 +1377,11 @@ async fn run() -> ExitCode {
         )
     {
         return run_offline_backup_restore(&argv).await;
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("admin")
+        && argv.get(2).map(|s| s.as_str()) == Some("verify-data")
+    {
+        return run_offline_verify_data(&argv);
     }
     if argv.get(1).map(|s| s.as_str()) == Some("admin") {
         let admin = match parse_admin(&argv) {

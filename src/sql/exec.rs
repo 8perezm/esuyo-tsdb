@@ -96,10 +96,10 @@ pub(crate) fn note_bars_fastpath_hit() {
 }
 
 use super::plan::{
-    AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
-    LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan,
-    SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, WindowDef, WindowFrame, WindowFunc,
-    WindowJoinPlan,
+    sample_linear_float_agg_flags, AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan,
+    InsertSource, JoinType, LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem,
+    QueryPlan, SamplePlan, SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, WindowDef,
+    WindowFrame, WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -4922,6 +4922,22 @@ fn execute_delete(
             }
         }
     }
+    // F7 ordering: sync live column files before the journal
+    // marker below can become durable — a durable tombstone
+    // pointer must imply durable columns up to snapshot_end
+    // (recovery hard-refuses snapshot_end past physical rows).
+    for s in &staged {
+        // Flush writer buffers first (userspace bytes are
+        // invisible to a path fsync), then sync the files.
+        if let Err(e) = handle.flush_disk_date(s.date) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
+        }
+        if let Err(e) = crate::partition::sync_live_partition(&s.part_root, schema) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
+        }
+    }
     delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
 
     let root = engine_disk_root(engine)
@@ -7201,6 +7217,12 @@ fn execute_update(
             let _ = std::fs::remove_file(s.part_root.join(updated_patch_staging_name(txid)));
         }
     };
+    // F7 ordering (see the DELETE twin): sync live column files
+    // before patch/pointer files become durable.
+    for s in &staged {
+        handle.flush_disk_date(s.date)?;
+        crate::partition::sync_live_partition(&s.part_root, schema)?;
+    }
     for s in &staged {
         // Byte-merged successor patches (the normal standalone
         // path); the typed successor is only a defensive fallback.
@@ -8140,11 +8162,17 @@ fn execute_alter(
             &plan.table,
             plan.expected_version,
         ) {
-            crate::schema_alter::delete_alter_journal(&journal);
+            if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+                engine.ban_writes(format!(
+                    "failed ALTER rollback: journal delete failed: {je}"
+                ));
+            }
         }
         return Err(e);
     }
-    crate::schema_alter::delete_alter_journal(&journal);
+    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+        engine.ban_writes(format!("ALTER journal delete failed: {je}"));
+    }
     Ok(alter_command())
 }
 
@@ -8311,7 +8339,11 @@ fn execute_rename(
             ) {
                 // As for ALTER: a reported failure must not replay.
                 if crate::schema_alter::rename_fully_undone(&root, new_name) {
-                    crate::schema_alter::delete_alter_journal(&journal);
+                    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+                        engine.ban_writes(format!(
+                            "failed RENAME rollback: journal delete failed: {je}"
+                        ));
+                    }
                 }
                 return Err(e);
             }
@@ -8319,7 +8351,9 @@ fn execute_rename(
         _ => unreachable!("rename kind by construction"),
     }
     engine.record_direct_schema_epochs(&kind)?;
-    crate::schema_alter::delete_alter_journal(&journal);
+    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+        engine.ban_writes(format!("RENAME journal delete failed: {je}"));
+    }
     Ok(alter_command())
 }
 
@@ -11927,7 +11961,9 @@ impl CopyTxState {
                     .open(&path)?;
                 file.sync_all()?;
             }
-            crate::partition::sync_dir_best_effort(&part_root);
+            // F5: strict — segment entries must be durable before
+            // the journal COMMIT that makes them the redo source.
+            crate::partition::sync_dir(&part_root)?;
         }
         Ok(())
     }
@@ -12233,14 +12269,32 @@ impl CopyTxState {
         // segments + journal stay on disk until this completes, so
         // a crash here redoes the merge from the journal at restart.
         // Failure bans writes (journal retained for recovery redo).
+        //
+        // F2 (durability audit): the rows are already PUBLISHED
+        // (visible above, under the commit lock) and the journal
+        // COMMIT + segments were fsynced before publish, so the
+        // outcome is already decided COMMITTED — a crash redoes
+        // the merge from the journal and the rows are present.
+        // Returning Err here told the client the COPY failed while
+        // the rows survived in-process and after restart
+        // (outcome-unknown without the error kind). Deterministic
+        // fix: ban writes (nothing new is acked until a restart
+        // reconciles from the journal), KEEP the journal, and
+        // report success — committed and acked, or redo-committed
+        // after any crash, never absent-after-ack.
         let t_sync = std::time::Instant::now();
+        let mut deferred_failed = false;
         if let Err(e) = engine.tx_finish_deferred_sync(handle, self.txid, &parts) {
             engine.ban_writes(format!(
                 "deferred live fsync for tx {} failed: {e}",
                 self.txid
             ));
-            self.resolved = true;
-            return Err(e);
+            eprintln!(
+                "[repl] standalone COPY tx {} committed; deferred live fsync failed ({e}); \
+                 journal retained for recovery redo, writes banned until restart",
+                self.txid
+            );
+            deferred_failed = true;
         }
         if timing {
             eprintln!(
@@ -12250,8 +12304,20 @@ impl CopyTxState {
                 t_all.elapsed()
             );
         }
-        if let Some(journal) = self.journal.take() {
-            let _ = journal.discard();
+        if !deferred_failed {
+            if let Some(journal) = self.journal.take() {
+                // Discard failure after a successful commit sync:
+                // a resurrected journal redoes this same committed
+                // merge idempotently at restart, so the outcome
+                // stays COMMITTED (acked Ok); ban writes because
+                // the on-disk journal state is uncertain.
+                if let Err(je) = journal.discard() {
+                    engine.ban_writes(format!(
+                        "COPY tx {} journal discard failed after commit: {je}",
+                        self.txid
+                    ));
+                }
+            }
         }
         // Standalone multi-date COPY: seal the older partition(s)
         // this transaction created (best-effort local seal, exactly
@@ -12697,12 +12763,20 @@ fn commit_txs_group_standalone(
                 // discipline (delete this journal COMMIT, abort
                 // the rest) rather than leave a redoable record.
                 if let Some(journal) = tx.journal.take() {
-                    let _ = journal.discard();
+                    if let Err(je) = journal.discard() {
+                        engine.ban_writes(format!(
+                            "failed tx group rollback: journal discard failed: {je}"
+                        ));
+                    }
                 }
                 let _ = engine.tx_abort_local(tx.txid);
                 for (tx2, _) in txs.iter_mut().skip(idx + 1) {
                     if let Some(journal) = tx2.journal.take() {
-                        let _ = journal.discard();
+                        if let Err(je) = journal.discard() {
+                            engine.ban_writes(format!(
+                                "failed tx group rollback: journal discard failed: {je}"
+                            ));
+                        }
                     }
                     let _ = engine.tx_abort_local(tx2.txid);
                 }
@@ -12750,21 +12824,42 @@ fn commit_txs_group_standalone(
     drop(_guards);
     // Deferred live fsyncs after unlock; journals + group files
     // stay on disk until every sync completes (crash redo).
+    // F2 (durability audit): rows were already published under the
+    // commit guards and every journal COMMIT was fsynced before
+    // publish, so the group outcome is decided COMMITTED; a
+    // deferred-sync failure keeps journals + group files for
+    // recovery redo, bans writes, and still reports success
+    // (committed-and-acked, redo-committed after any crash —
+    // never error-to-client yet present after restart).
+    let mut deferred_failed = false;
     for (idx, (tx, handle)) in txs.iter_mut().enumerate() {
         if let Err(e) = engine.tx_finish_deferred_sync(handle, tx.txid, &all_parts[idx]) {
             engine.ban_writes(format!(
                 "deferred live fsync for tx {} failed: {e}",
                 tx.txid
             ));
-            for (tx2, _) in txs.iter_mut() {
-                engine.tx_frontend_unregister(tx2.txid);
-            }
-            return Err(e);
+            eprintln!(
+                "[repl] standalone tx group committed; deferred live fsync for tx {} failed ({e}); \
+                 journals retained for recovery redo, writes banned until restart",
+                tx.txid
+            );
+            deferred_failed = true;
+            break;
         }
+    }
+    if deferred_failed {
+        for (tx2, _) in txs.iter_mut() {
+            engine.tx_frontend_unregister(tx2.txid);
+        }
+        return Ok(());
     }
     for (tx, _) in txs.iter_mut() {
         if let Some(journal) = tx.journal.take() {
-            let _ = journal.discard();
+            if let Err(je) = journal.discard() {
+                engine.ban_writes(format!(
+                    "tx group journal discard failed after commit: {je}"
+                ));
+            }
         }
     }
     if let Some(root) = root {
@@ -20717,11 +20812,8 @@ fn apply_kernel(
     dict: &SymSnapshot,
 ) -> Result<()> {
     match def.func {
-        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => match (arg, extra, accs.get(di)) {
-            (Some(a), Some(b), Some(Acc::WFloat { .. })) => {
-                kern_wfloat(a, b, accs, di, stride, gids, mask, len)
-            }
-            (Some(a), Some(b), Some(Acc::WNum { .. })) => kern_wnum(
+        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => match (arg, extra) {
+            (Some(a), Some(b)) if matches!(def.ty, SqlType::Numeric(_)) => kern_wnum(
                 |i| match (wnum_dec(a, i), wnum_dec(b, i)) {
                     (Some(Ok(w)), Some(Ok(v))) => Some(Ok((w, v))),
                     (Some(Err(e)), _) | (_, Some(Err(e))) => Some(Err(e)),
@@ -20734,6 +20826,7 @@ fn apply_kernel(
                 mask,
                 len,
             ),
+            (Some(a), Some(b)) => kern_wfloat(a, b, accs, di, stride, gids, mask, len),
             _ => Err(internal_err("weighted aggregate argument shape changed")),
         },
         AggFunc::Count if def.star => kern_count_star(accs, di, stride, gids, mask, len),
@@ -21214,6 +21307,16 @@ enum KeyCol<'a> {
     F(F64Col<'a>),
     B(BoolCol<'a>),
     Text(&'a [Option<String>]),
+    /// Fixed-tier numeric coefficients at the column scale
+    /// (`NUMERIC8_NULL` / `NUMERIC16_NULL` are NULL). The scale is
+    /// constant per vector, so the coefficient alone is an exact
+    /// within-chunk group identity.
+    Num8(&'a [i64], i32),
+    Num16(&'a [i128], i32),
+    /// Materialised exact decimals (`None` is NULL); scales may
+    /// vary row to row, so grouping keys on the value-normalised
+    /// `(coeff, scale)` pair (see `num_gid_key`).
+    NumDec(&'a [Option<Decimal>]),
     Any(&'a Vector<'a>),
 }
 
@@ -21222,6 +21325,10 @@ fn key_col<'a>(v: &'a Vector<'a>) -> KeyCol<'a> {
         Vector::SymbolSlice(s) => KeyCol::Sym(s),
         Vector::TextVec(s) => KeyCol::Text(s),
         Vector::TextSlice(s) => KeyCol::Text(s),
+        Vector::Numeric8Slice { coeff, scale } => KeyCol::Num8(coeff, *scale),
+        Vector::Numeric16Slice { coeff, scale } => KeyCol::Num16(coeff, *scale),
+        Vector::NumericVec(s) => KeyCol::NumDec(s),
+        Vector::NumericOptSlice(s) => KeyCol::NumDec(s),
         _ => {
             if let Some(c) = i64_col(v) {
                 KeyCol::I(c)
@@ -21259,6 +21366,15 @@ impl KeyCol<'_> {
                 Some(b) => Some((u64::from(b), false)),
                 None => Some((0, true)),
             },
+            // 8-byte-tier coefficients pack losslessly (the column
+            // scale is fixed); 16-byte coefficients and materialised
+            // decimals decline and use their dedicated single-key /
+            // canonical-text paths in `compute_gids`.
+            KeyCol::Num8(s, _) => match s.get(i) {
+                Some(&v) if v != NUMERIC8_NULL => Some((v as u64, false)),
+                _ => Some((0, true)),
+            },
+            KeyCol::Num16(..) | KeyCol::NumDec(_) => None,
             KeyCol::Text(_) => None,
             KeyCol::Any(v) => match v.get_scalar(i, dict) {
                 ScalarRef::Null => Some((0, true)),
@@ -21303,13 +21419,67 @@ impl KeyCol<'_> {
             KeyCol::B(c) => c
                 .get(i)
                 .map_or_else(|| "n".to_string(), |b| format!("b:{b}")),
+            KeyCol::Num8(s, scale) => match s.get(i) {
+                Some(&v) if v != NUMERIC8_NULL => {
+                    format!("d:{}", Decimal::from_coeff8(v, *scale).canonical_key())
+                }
+                _ => "n".to_string(),
+            },
+            KeyCol::Num16(s, scale) => match s.get(i) {
+                Some(&v) if v != NUMERIC16_NULL => {
+                    format!("d:{}", Decimal::from_coeff16(v, *scale).canonical_key())
+                }
+                _ => "n".to_string(),
+            },
+            KeyCol::NumDec(s) => match s.get(i) {
+                Some(Some(d)) => format!("d:{}", d.canonical_key()),
+                _ => "n".to_string(),
+            },
             KeyCol::Text(t) => t
                 .get(i)
                 .and_then(|o| o.as_ref())
                 .map_or_else(|| "n".to_string(), |s| format!("t:{s}")),
-            KeyCol::Any(v) => format!("v:{:?}", v.get_value(i, dict)),
+            // Exact numerics key by value, not representation: the
+            // `Debug` form would split `1.0` from `1.00` into two
+            // groups. Everything else keeps the Debug rendering.
+            KeyCol::Any(v) => match v.get_value(i, dict) {
+                Value::Numeric(d) => format!("d:{}", d.canonical_key()),
+                value => format!("v:{value:?}"),
+            },
         }
     }
+}
+
+/// Within-chunk identity of a materialised exact-decimal group
+/// key: the value-normalised `(coeff, scale)` for tier values that
+/// fit i128 (trailing decimal zeros stripped, so `1.0`, `1.00` and
+/// `1e2`-style spellings of one value share a key), falling back to
+/// the canonical string for `Big`/special values. Cross-chunk
+/// merging still goes through [`KeyVal::Numeric`] canonical keys.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum NumGidKey {
+    I(i128, i32),
+    S(String),
+}
+
+fn num_gid_key(d: &Decimal) -> NumGidKey {
+    if d.is_special() {
+        return NumGidKey::S(d.canonical_key());
+    }
+    if d.is_zero() {
+        return NumGidKey::I(0, 0);
+    }
+    let mut coeff = match d {
+        Decimal::Small { coeff, .. } => i128::from(*coeff),
+        Decimal::Wide { coeff, .. } => *coeff,
+        _ => return NumGidKey::S(d.canonical_key()),
+    };
+    let mut scale = d.scale();
+    while coeff % 10 == 0 {
+        coeff /= 10;
+        scale -= 1;
+    }
+    NumGidKey::I(coeff, scale)
 }
 
 struct GidResult {
@@ -21511,6 +21681,84 @@ fn compute_gids(
                     &mut gids,
                     &mut reps,
                 )?;
+            }
+            KeyCol::Num8(s, _) => {
+                gid_pass_single_words(
+                    s.iter().map(|&v| {
+                        if v != NUMERIC8_NULL {
+                            (v as u64, false)
+                        } else {
+                            (0, true)
+                        }
+                    }),
+                    mask,
+                    len,
+                    &mut gids,
+                    &mut reps,
+                )?;
+            }
+            KeyCol::Num16(s, _) => {
+                // The column scale is fixed, so the i128 coefficient
+                // itself is the exact group identity.
+                let mut map: FxHashMap<i128, u32> = fx_map_with_capacity(len.clamp(16, 8192));
+                let mut null_gid: Option<u32> = None;
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    match s.get(i) {
+                        Some(&v) if v != NUMERIC16_NULL => match map.entry(v) {
+                            MapEntry::Occupied(e) => gids[i] = *e.get(),
+                            MapEntry::Vacant(e) => {
+                                let gid = next_gid(reps.len())?;
+                                e.insert(gid);
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
+                        },
+                        _ => match null_gid {
+                            Some(gid) => gids[i] = gid,
+                            None => {
+                                let gid = next_gid(reps.len())?;
+                                null_gid = Some(gid);
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
+                        },
+                    }
+                }
+            }
+            KeyCol::NumDec(s) => {
+                let mut map: FxHashMap<NumGidKey, u32> = fx_map_with_capacity(len.clamp(16, 8192));
+                let mut null_gid: Option<u32> = None;
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    match s.get(i) {
+                        Some(Some(d)) => {
+                            let key = num_gid_key(d);
+                            match map.entry(key) {
+                                MapEntry::Occupied(e) => gids[i] = *e.get(),
+                                MapEntry::Vacant(e) => {
+                                    let gid = next_gid(reps.len())?;
+                                    e.insert(gid);
+                                    reps.push(i);
+                                    gids[i] = gid;
+                                }
+                            }
+                        }
+                        _ => match null_gid {
+                            Some(gid) => gids[i] = gid,
+                            None => {
+                                let gid = next_gid(reps.len())?;
+                                null_gid = Some(gid);
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
+                        },
+                    }
+                }
             }
             _ => {
                 // A non-packable single key (text/exact numeric from a
@@ -21764,14 +22012,12 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan.aggregates.iter().any(|d| !numeric_typed_ok_or_expr(d)) {
         return AggMode::Generic;
     }
-    // Numeric group keys have no packed-word representation (F16
-    // coefficients exceed u64, cross-scale keys need canonical
-    // decimals); the generic path keys them by canonical string.
-    if plan
-        .group_by
-        .iter()
-        .any(|e| matches!(e.ty(), SqlType::Numeric(_) | SqlType::Uuid))
-    {
+    // Numeric group keys run the typed path: `compute_gids` keys them
+    // by exact fixed-tier coefficients (Num8 packed word, Num16
+    // coefficient) or by value-normalised materialised decimals, and
+    // cross-chunk merging canonicalises through `KeyVal`. UUID keys
+    // still decline (no packed-word representation).
+    if plan.group_by.iter().any(|e| e.ty() == SqlType::Uuid) {
         return AggMode::Generic;
     }
     if plan.group_by.len() > 4 {
@@ -31116,10 +31362,11 @@ fn div_round_i128(num: i128, den: i128) -> i128 {
 /// Apply `FILL` semantics to synthetic SAMPLE BY rows
 /// (`[bucket, keys..., aggregates...]`).
 fn apply_sample_fill(
-    rows: Vec<Vec<Value>>,
+    mut rows: Vec<Vec<Value>>,
     sample: &SamplePlan,
     aggregates: &[AggregateDef],
     dict: &SymSnapshot,
+    linear_float: &[bool],
 ) -> Result<Vec<Vec<Value>>> {
     if matches!(sample.fill, FillSpec::None) || rows.is_empty() {
         return Ok(rows);
@@ -31140,6 +31387,27 @@ fn apply_sample_fill(
     };
     let nkeys = sample.key_cols.len();
     let agg_off = 1 + nkeys;
+    // W1: integral-result aggregate columns interpolate in float
+    // under LINEAR (see `sample_linear_float_agg_flags`). Converting
+    // the observed values up front makes the anchors, the synthetic
+    // gap rows and the observed rows agree on `float8` instead of
+    // rounding a fractional interpolation back to an integer.
+    if matches!(sample.fill, FillSpec::Linear) && linear_float.iter().any(|f| *f) {
+        for row in &mut rows {
+            for (j, flag) in linear_float.iter().enumerate() {
+                if !flag {
+                    continue;
+                }
+                if let Some(v) = row.get_mut(agg_off + j) {
+                    match v {
+                        Value::Long(x) => *v = Value::Float(*x as f64),
+                        Value::Numeric(d) => *v = Value::Float(d.to_f64()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
     let mut group_order: Vec<Vec<KeyVal>> = Vec::new();
     let mut groups: HashMap<Vec<KeyVal>, Vec<Vec<Value>>> = HashMap::new();
     for row in rows {
@@ -31480,6 +31748,19 @@ fn sample_synthetic_parts(
     }
     out_plan.sample_by = None;
     out_plan.windows = Vec::new();
+    // W1: the synthetic output plan reports float8 for the columns
+    // the executor floats under LINEAR, so result construction uses
+    // the same types the wire layer derives from the original plan.
+    let linear_flags = sample_linear_float_agg_flags(plan);
+    if linear_flags.iter().any(|f| *f) {
+        for item in &mut out_plan.projection {
+            if let Expr::Aggregate { id, ty } = &mut item.expr {
+                if linear_flags.get(*id).copied().unwrap_or(false) {
+                    *ty = SqlType::Float;
+                }
+            }
+        }
+    }
     (ts_name, bucket_expr, group_by, out_plan)
 }
 
@@ -31669,7 +31950,8 @@ fn finish_sample_by(
         }
         observed
     };
-    let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref)?;
+    let linear_float = sample_linear_float_agg_flags(plan);
+    let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref, &linear_float)?;
     let mut filled_rows = rows;
     // Direct resolvers, computed once: when every projection /
     // ORDER BY item resolves to a group key or aggregate slot,

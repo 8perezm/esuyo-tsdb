@@ -1,0 +1,22 @@
+wrote C:\SERVER\REPOS\Esuyo\esuyo-wt\finance-accept\scripts\finance_accept\results\merged.json (168 entries)
+
+>5s at 100M (warm preferred):
+  P-quote-imbalance: 186.44s
+  O06: 130.08s
+  P-concat: 78.73s
+  K05: 35.87s
+  A10: 30.23s
+  O07: 29.20s
+  P-cal-join: 26.65s
+  H-spread-p95: 22.11s
+  L02: 18.02s
+  H-spread: 17.91s
+  L06: 16.47s
+  G05: 15.98s
+  G06: 14.38s
+  L03: 11.25s
+  K04: 10.25s
+  K08: 9.67s
+  K07: 5.93s
+  L04: 5.27s
+  P-asof-tol100: 5.03s

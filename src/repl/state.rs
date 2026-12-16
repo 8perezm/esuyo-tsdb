@@ -347,6 +347,10 @@ pub struct ReplState {
     /// Last wall-clock ms a throttled checkpoint was claimed (see
     /// `claim_checkpoint_due`).
     last_checkpoint_ms: std::sync::atomic::AtomicU64,
+    /// A detached throttled checkpoint is currently running for
+    /// this state (see `Engine::spawn_throttled_checkpoint`); a
+    /// claim while set lapses instead of stacking syncs.
+    checkpoint_in_flight: std::sync::atomic::AtomicBool,
     /// `applied_seq` at the last claimed checkpoint; a new claim
     /// also requires enough progress since then, so a trickle
     /// workload does not syncfs every interval for a handful of
@@ -498,6 +502,7 @@ impl ReplState {
             applied_mirror: Default::default(),
             poison_mirror: Default::default(),
             last_checkpoint_ms: Default::default(),
+            checkpoint_in_flight: Default::default(),
             last_checkpoint_seq: Default::default(),
             pipeline_submit_lock: parking_lot::Mutex::new(()),
             snapshot_gate: RwLock::new(()),
@@ -1089,6 +1094,39 @@ impl ReplState {
         self.applied_mirror
             .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
         self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Startup recovery rewind: the on-disk state of a table generation
+    /// is damaged (e.g. an interrupted DROP left a half-deleted
+    /// partition), so replay must restart from the record before the
+    /// generation's CREATE and rebuild it from the WAL. Lowers
+    /// `applied_seq` and every replay/sync watermark to `seq` and
+    /// persists the state synchronously. Preserves the durable name
+    /// epochs (the replay needs them to recognise generations),
+    /// `acked_floor`, term/role/node identity and `last_write_seq`
+    /// (acknowledged writes are not forgotten — they are replayed from
+    /// the WAL). Clears per-process replay state (open-tx settlement,
+    /// pending publishes, positional pipeline counters).
+    pub(crate) fn rewind_applied_for_recovery(&self, seq: u64) -> Result<()> {
+        {
+            let mut g = self.lock_inner();
+            g.applied_seq = seq;
+            g.synced_seq = seq;
+            g.replay_floor = seq;
+            g.seal_synced_seq = seq;
+            g.seal_replay_floor = seq;
+            g.blocked_before_seq = 0;
+            g.pending_seal_seqs.clear();
+            g.settled_txs.clear();
+            g.pipeline_entries.clear();
+            g.pipeline_last_submitted_seq = g.pipeline_last_submitted_seq.min(seq);
+            self.persist_locked(&g)?;
+        }
+        self.applied_mirror
+            .store(seq, std::sync::atomic::Ordering::Relaxed);
+        self.changed.notify_all();
+        self.turn_changed.notify_all();
         Ok(())
     }
 
@@ -1798,13 +1836,37 @@ impl ReplState {
     }
 
     /// Claim the next throttled-checkpoint slot: at most one claim
-    /// per interval process-wide on this state. The caller runs the
-    /// checkpoint (filesystem sync + `mark_synced`) under the repl
-    /// write lock, mirroring the apply-time checkpoint invariant
-    /// that `applied_seq` is stable while the sync runs. Without a
+    /// per interval process-wide on this state. The caller spawns
+    /// the checkpoint on a detached thread (sample
+    /// `applied_seq_now`, sync, `mark_synced_to(sampled)`) — never
+    /// on the writer path; the sampled-seq certification replaces
+    /// the old stable-under-lock invariant. Without a
     /// periodic claim, a plain-INSERT workload never checkpoints
     /// (`mark_synced` fires only at schema/seal/delete boundaries),
     /// so a restart replays the whole WAL from a stale watermark.
+    /// Mark a detached throttled checkpoint as running; `false`
+    /// when one is already in flight for this state.
+    pub(crate) fn try_claim_checkpoint_in_flight(&self) -> bool {
+        !self
+            .checkpoint_in_flight
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Clear the detached-checkpoint in-flight mark (worker exit).
+    pub(crate) fn clear_checkpoint_in_flight(&self) {
+        self.checkpoint_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only view of the detached-checkpoint in-flight post
+    /// (lets tests wait for a gated worker to exit instead of
+    /// sleeping with a process-global fault armed).
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn checkpoint_in_flight_for_test(&self) -> bool {
+        self.checkpoint_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn claim_checkpoint_due(&self) -> bool {
         const INTERVAL_MS: u64 = 2_000;
         const MIN_PROGRESS: u64 = 1_024;
