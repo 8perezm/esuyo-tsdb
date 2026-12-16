@@ -1459,6 +1459,200 @@ fn sidecar_persists_and_corruption_rebuilds() {
     assert_eq!(expected.len(), 2000);
 }
 
+/// Differential fuzz vs a reference set: random batches (sorted /
+/// shuffled / with intra-batch and cross-batch duplicates) on a
+/// LONG key, plus NULL-component rows which are exempt. Every
+/// accepted/rejected statement and the final row set must match the
+/// model exactly.
+#[test]
+fn unique_differential_random_batches_and_null_exempt() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (a LONG, b LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        let mut model: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as i64
+        };
+        for op in 0..120i64 {
+            let n = 1 + (next() % 11) as usize;
+            let mut keys = Vec::with_capacity(n);
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                let k = if next() % 5 == 0 {
+                    // bias toward an existing key
+                    model
+                        .iter()
+                        .nth((next().unsigned_abs() as usize) % model.len().max(1))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    next() % 60
+                };
+                keys.push(k);
+                vals.push(format!("({k}, {op})"));
+            }
+            let unique_in_batch =
+                keys.iter().collect::<std::collections::HashSet<_>>().len() == keys.len();
+            let fresh = keys.iter().all(|k| !model.contains(k));
+            let sql = format!("INSERT INTO t VALUES {}", vals.join(", "));
+            if unique_in_batch && fresh {
+                ok(engine, &sql);
+                for k in keys {
+                    model.insert(k);
+                }
+            } else {
+                let msg = unique_err(engine, &sql);
+                assert!(msg.contains("uq_t_a"), "violation names index: {msg}");
+            }
+            if op % 17 == 0 {
+                // NULL components are exempt, even repeatedly.
+                ok(engine, "INSERT INTO t VALUES (NULL, 1), (NULL, 2)");
+            }
+        }
+        let rows = value_rows(engine, "SELECT a FROM t WHERE a IS NOT NULL ORDER BY a");
+        let expected: Vec<Vec<Value>> = model.iter().map(|k| vec![l(*k)]).collect();
+        assert_eq!(rows, expected, "final unique keys diverge from model");
+        // Index remains valid after the fuzz: every live key is still
+        // rejected.
+        for k in model {
+            let _ = unique_err(engine, &format!("INSERT INTO t VALUES ({k}, -1)"));
+        }
+    });
+}
+
+/// Keys across types: TEXT, DOUBLE incl -0.0 and NaN-as-NULL,
+/// NUMERIC fixed precision (1.5 == 1.50), TIMESTAMP + TEXT
+/// composite, and multi-column NULL exemption.
+#[test]
+fn unique_differential_types_float_text_numeric_timestamp_composite() {
+    both_backends(|engine| {
+        // TEXT
+        ok(engine, "CREATE TABLE tt (s TEXT, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_tt_s ON tt (s)");
+        ok(engine, "INSERT INTO tt VALUES ('aa', 1), ('ab', 2)");
+        let _ = unique_err(engine, "INSERT INTO tt VALUES ('aa', 3)");
+        ok(
+            engine,
+            "INSERT INTO tt VALUES ('ac', 4), (NULL, 5), (NULL, 6)",
+        );
+        assert_eq!(count(engine, "tt"), 5);
+
+        // DOUBLE: -0.0 == 0.0; 'NaN'::DOUBLE is the NULL sentinel and
+        // therefore exempt from UNIQUE.
+        ok(engine, "CREATE TABLE td (a DOUBLE, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_td_a ON td (a)");
+        ok(
+            engine,
+            "INSERT INTO td VALUES (0.0, 1), (1.25, 2), ('NaN'::DOUBLE, 3), (-2.5, 4)",
+        );
+        let _ = unique_err(engine, "INSERT INTO td VALUES (-0.0, 5)");
+        let _ = unique_err(engine, "INSERT INTO td VALUES (-2.5, 5)");
+        ok(
+            engine,
+            "INSERT INTO td VALUES ('NaN'::DOUBLE, 6), ('NaN'::DOUBLE, 7), (2.5, 8)",
+        );
+        assert_eq!(count(engine, "td"), 7);
+
+        // NUMERIC fixed precision: 1.5 and 1.50 are the same key.
+        ok(engine, "CREATE TABLE tn (n NUMERIC(10,2), v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_tn_n ON tn (n)");
+        ok(engine, "INSERT INTO tn VALUES (1.50, 1), (-3.25, 2)");
+        let _ = unique_err(engine, "INSERT INTO tn VALUES (1.5, 3)");
+        ok(
+            engine,
+            "INSERT INTO tn VALUES (NULL, 4), (NULL, 5), (2.00, 6)",
+        );
+        assert_eq!(count(engine, "tn"), 5);
+
+        // TIMESTAMP + TEXT composite, NULL component exempt; both
+        // column orders reject the same existing composite key.
+        ok(engine, "CREATE TABLE tc (ts TIMESTAMP, s TEXT, v LONG)");
+        ok(engine, "CREATE UNIQUE INDEX uq_tc ON tc (ts, s)");
+        ok(
+            engine,
+            "INSERT INTO tc VALUES ('2026-01-05 10:00:00', 'a', 1), \
+             ('2026-01-05 10:00:00', 'b', 2), \
+             ('2026-01-05 10:00:00', NULL, 3), \
+             ('2026-01-05 10:00:00', NULL, 4)",
+        );
+        let _ = unique_err(
+            engine,
+            "INSERT INTO tc VALUES ('2026-01-05 10:00:00', 'a', 5)",
+        );
+        // A batch whose second row collides must fail atomically.
+        let _ = unique_err(
+            engine,
+            "INSERT INTO tc VALUES ('2026-01-05 11:00:00', 'a', 6), \
+             ('2026-01-05 10:00:00', 'b', 7)",
+        );
+        ok(
+            engine,
+            "INSERT INTO tc VALUES ('2026-01-05 11:00:00', 'a', 6)",
+        );
+        assert_eq!(count(engine, "tc"), 5);
+    });
+}
+
+/// Keyed table with a UNIQUE secondary index: ON CONFLICT DO NOTHING
+/// and DO UPDATE must still respect the secondary UNIQUE key (both
+/// accepted and rejected updates, atomically).
+#[test]
+fn unique_secondary_with_on_conflict_do_nothing_and_update() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE t (id LONG PRIMARY KEY, a LONG, v LONG)",
+        );
+        ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        ok(engine, "INSERT INTO t VALUES (1, 10, 1), (2, 20, 2)");
+
+        // DO NOTHING on a PK conflict skips the row (no secondary
+        // check needed); a fresh PK whose a collides must still fail.
+        assert_eq!(
+            affected(
+                engine,
+                "INSERT INTO t VALUES (1, 30, 3) ON CONFLICT (id) DO NOTHING"
+            ),
+            0
+        );
+        let msg = unique_err(
+            engine,
+            "INSERT INTO t VALUES (3, 10, 3) ON CONFLICT (id) DO NOTHING",
+        );
+        assert!(msg.contains("uq_t_a"), "{msg}");
+        assert_eq!(count(engine, "t"), 2);
+
+        // DO UPDATE changing a onto another row's key: rejected, no
+        // partial mutation.
+        let msg = unique_err(
+            engine,
+            "INSERT INTO t VALUES (1, 20, 9) ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a, v = EXCLUDED.v",
+        );
+        assert!(msg.contains("uq_t_a"), "{msg}");
+        assert_eq!(
+            value_rows(engine, "SELECT id, a, v FROM t ORDER BY id"),
+            vec![vec![l(1), l(10), l(1)], vec![l(2), l(20), l(2)]]
+        );
+
+        // Legal DO UPDATE moves a off 10; a later insert can then use
+        // 10 while 30 is now taken.
+        assert_eq!(
+            affected(
+                engine,
+                "INSERT INTO t VALUES (1, 30, 9) ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a, v = EXCLUDED.v"
+            ),
+            1
+        );
+        let _ = unique_err(engine, "INSERT INTO t VALUES (4, 30, 1)");
+        ok(engine, "INSERT INTO t VALUES (4, 10, 1)");
+        assert_eq!(count(engine, "t"), 3);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Server-feature tests: COPY, explicit transactions, manual replication,
 // SIGKILL durability.
@@ -1599,6 +1793,17 @@ mod server_tests {
         .expect_err("cross-chunk dup");
         assert_eq!(db_code(&err).as_deref(), Some("23505"), "{err:?}");
         assert_eq!(count(&engine, "t"), 1, "failed COPY landed rows");
+        // The failed COPY left the UNIQUE index unchanged: the
+        // committed key still collides and none of the aborted
+        // payload keys became visible.
+        let _ = unique_err(&engine, "INSERT INTO t VALUES (100, 2)");
+        for k in [10, 11, 12, 13, 20, 21, 22] {
+            assert_eq!(
+                value_rows(&engine, &format!("SELECT COUNT(*) FROM t WHERE a = {k}")),
+                vec![vec![l(0)]],
+                "failed COPY leaked key {k} into the table/index"
+            );
+        }
 
         // Duplicate vs committed data in a later chunk: fail, 0 landed.
         let err = copy_in(
@@ -1610,6 +1815,14 @@ mod server_tests {
         .expect_err("dup vs committed in later chunk");
         assert_eq!(db_code(&err).as_deref(), Some("23505"), "{err:?}");
         assert_eq!(count(&engine, "t"), 1);
+        let _ = unique_err(&engine, "INSERT INTO t VALUES (100, 2)");
+        for k in [20, 21, 22] {
+            assert_eq!(
+                value_rows(&engine, &format!("SELECT COUNT(*) FROM t WHERE a = {k}")),
+                vec![vec![l(0)]],
+                "second failed COPY leaked key {k}"
+            );
+        }
 
         // Clean multi-chunk payload lands fully, unsorted keys included.
         copy_in(
@@ -1771,6 +1984,77 @@ mod server_tests {
 
         drop(c1);
         drop(c2);
+        server.shutdown().await;
+    }
+
+    /// 32 concurrent sessions racing 200 distinct keys: every round
+    /// has exactly one winner (the other 31 get 23505), the final
+    /// table has exactly one row per key, and the built index still
+    /// rejects duplicates afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_32_sessions_overlapping_keys_200_rounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("open"));
+        ok(&engine, "CREATE TABLE t (a LONG, v LONG)");
+        ok(&engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        let mut cfg = pg_config(None);
+        cfg.max_connections = 40;
+        let server = pg_start(Arc::clone(&engine), cfg).await.expect("pg start");
+        let port = server.local_addr().port();
+        let sessions = 32usize;
+        let rounds = 200usize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(sessions));
+        let mut joins = Vec::new();
+        for sid in 0..sessions {
+            let barrier = Arc::clone(&barrier);
+            joins.push(tokio::spawn(async move {
+                let client = connect(port).await;
+                let mut results = Vec::with_capacity(rounds);
+                for round in 0..rounds {
+                    barrier.wait().await;
+                    let key = 10_000 + round as i64;
+                    let r = client
+                        .simple_query(&format!("INSERT INTO t VALUES ({key}, {sid})"))
+                        .await;
+                    let outcome = match r {
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(db_code(&e).unwrap_or_else(|| format!("{e:?}"))),
+                    };
+                    results.push(outcome);
+                    barrier.wait().await;
+                }
+                results
+            }));
+        }
+        let mut all = Vec::with_capacity(sessions);
+        for j in joins {
+            all.push(j.await.expect("join session"));
+        }
+        let mut winners = vec![0usize; rounds];
+        for (sid, results) in all.iter().enumerate() {
+            assert_eq!(results.len(), rounds, "session {sid} result count");
+            for (round, outcome) in results.iter().enumerate() {
+                match outcome {
+                    Ok(()) => winners[round] += 1,
+                    Err(code) => assert_eq!(
+                        code, "23505",
+                        "session {sid} round {round}: unexpected error {code}"
+                    ),
+                }
+            }
+        }
+        for (round, &w) in winners.iter().enumerate() {
+            assert_eq!(w, 1, "round {round}: expected exactly one winner, got {w}");
+        }
+        assert_eq!(count(&engine, "t"), rounds as i64);
+        assert_eq!(
+            value_rows(&engine, "SELECT COUNT(DISTINCT a) FROM t"),
+            vec![vec![l(rounds as i64)]],
+            "duplicate keys landed after concurrent stress"
+        );
+        let _ = unique_err(&engine, "INSERT INTO t VALUES (10000, 99)");
+        ok(&engine, "INSERT INTO t VALUES (999999, 99)");
+        assert_eq!(count(&engine, "t"), rounds as i64 + 1);
         server.shutdown().await;
     }
 
@@ -2011,5 +2295,175 @@ mod server_tests {
                 vec![vec![l(1999998)]]
             );
         }
+    }
+
+    /// Real SIGKILL of the server process while a multi-chunk COPY
+    /// into a UNIQUE-indexed table is still streaming: after restart
+    /// the COPY leaves zero rows, the unique index is present and
+    /// consistent (duplicate rejected, fresh key accepted).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kill9_mid_copy_unique_consistent() {
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+        let progress = std::env::var("ESUYO_COPY_KILL_PROGRESS")
+            .ok()
+            .map(PathBuf::from);
+        if std::env::var("ESUYO_COPY_KILL_CHILD").ok().as_deref() == Some("1") {
+            let dir = PathBuf::from(std::env::var("ESUYO_COPY_KILL_DIR").expect("child dir env"));
+            let progress = progress.expect("child progress env");
+            let engine = Arc::new(Engine::open(&dir).expect("open"));
+            ok(&engine, "CREATE TABLE t (a LONG, v LONG)");
+            ok(&engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+            ok(&engine, "INSERT INTO t VALUES (0, 0)");
+            let server = pg_start(Arc::clone(&engine), pg_config(None))
+                .await
+                .expect("pg start");
+            let port = server.local_addr().port();
+            std::fs::write(&progress, port.to_string()).expect("write port");
+            // Serve until the parent SIGKILLs this process.
+            std::future::pending::<()>().await;
+            return;
+        }
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("data");
+        std::fs::create_dir_all(&dir).expect("data dir");
+        let progress = base.path().join("port");
+        let mut child = Command::new(std::env::current_exe().expect("current exe"))
+            .args([
+                "--exact",
+                "server_tests::kill9_mid_copy_unique_consistent",
+                "--nocapture",
+            ])
+            .env("ESUYO_COPY_KILL_CHILD", "1")
+            .env("ESUYO_COPY_KILL_DIR", &dir)
+            .env("ESUYO_COPY_KILL_PROGRESS", &progress)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let port: u16 = loop {
+            if let Ok(text) = std::fs::read_to_string(&progress) {
+                if let Ok(p) = text.trim().parse::<u16>() {
+                    break p;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child server never reported its port"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let client = connect(port).await;
+        let copy = tokio::spawn(async move {
+            use futures::SinkExt;
+            let Ok(sink) = client.copy_in::<_, bytes::Bytes>("COPY t FROM STDIN").await else {
+                return;
+            };
+            tokio::pin!(sink);
+            for chunk in 0..4000u32 {
+                let base = 1 + chunk * 500;
+                let mut payload = String::with_capacity(500 * 16);
+                use std::fmt::Write;
+                for i in base..base + 500 {
+                    let _ = writeln!(payload, "{i}\t{i}");
+                }
+                if sink.send(bytes::Bytes::from(payload)).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let _ = sink.finish().await;
+        });
+        // Let the COPY stream multiple chunks, then SIGKILL the server.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        copy.abort();
+        let _ = copy.await;
+
+        let engine = Engine::open(&dir).expect("reopen after SIGKILL");
+        assert!(
+            index_names(&engine, "t").iter().any(|n| n == "uq_t_a"),
+            "unique index lost across mid-COPY SIGKILL"
+        );
+        assert_eq!(
+            value_rows(&engine, "SELECT a, v FROM t"),
+            vec![vec![l(0), l(0)]],
+            "SIGKILLed COPY must leave zero landed rows"
+        );
+        let _ = unique_err(&engine, "INSERT INTO t VALUES (0, 99)");
+        ok(&engine, "INSERT INTO t VALUES (1, 1)");
+        assert_eq!(count(&engine, "t"), 2);
+    }
+
+    /// Manual-replication: a unique-indexed table receives a COPY on
+    /// the leader; the follower converges to identical rows and index
+    /// catalog, and a duplicate COPY is rejected on the leader with
+    /// nothing replicated.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copy_unique_replicates_identically_to_replica() {
+        let secret = b"unique-copy-repl-secret".to_vec();
+        let ldir = tempfile::tempdir().expect("ldir");
+        let rdir = tempfile::tempdir().expect("rdir");
+        let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+        let (follower, fstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+        ok(&leader, "CREATE TABLE t (a LONG, v LONG)");
+        ok(&leader, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        let leader_node = start_node(
+            Arc::clone(&leader),
+            Arc::clone(&lstate),
+            NodeConfig {
+                secret: Some(secret.clone()),
+                listen_addr: Some("127.0.0.1:0".to_string()),
+                follow_addr: None,
+            },
+        )
+        .await
+        .expect("leader node");
+        let laddr = leader_node.repl_addr().unwrap().to_string();
+        assert!(fstate.set_leader_addr(Some(laddr.clone())).is_ok());
+        let _fnode = start_node(
+            Arc::clone(&follower),
+            Arc::clone(&fstate),
+            NodeConfig {
+                secret: Some(secret),
+                listen_addr: Some("127.0.0.1:0".to_string()),
+                follow_addr: Some(laddr),
+            },
+        )
+        .await
+        .expect("follower node");
+        converge2(&leader, &follower, &lstate, &fstate);
+
+        let mut cfg = pg_config(Some(Arc::clone(&lstate)));
+        cfg.copy_chunk_rows = 2;
+        let server = pg_start(Arc::clone(&leader), cfg).await.expect("pg start");
+        let port = server.local_addr().port();
+        let client = connect(port).await;
+        // Duplicate COPY first: rejected, replica unchanged.
+        let err = copy_in(&client, "COPY t FROM STDIN", "1\t1\n2\t2\n1\t3\n")
+            .await
+            .expect_err("duplicate COPY");
+        assert_eq!(db_code(&err).as_deref(), Some("23505"), "{err:?}");
+        converge2(&leader, &follower, &lstate, &fstate);
+        assert_eq!(count(&leader, "t"), 0);
+
+        // Clean multi-chunk COPY (chunk 2) replicates identically.
+        let payload: String = (10..40).map(|i| format!("{i}\t{}\n", i * 10)).collect();
+        copy_in(&client, "COPY t FROM STDIN", &payload)
+            .await
+            .expect("clean copy");
+        converge2(&leader, &follower, &lstate, &fstate);
+        assert_eq!(count(&leader, "t"), 30);
+        assert_eq!(count(&follower, "t"), 30);
+        // Unique index is enforced on the leader and its definition is
+        // present on the replica (replica writes are rejected as
+        // read-only before index checks).
+        let _ = unique_err(&leader, "INSERT INTO t VALUES (15, 999)");
+        assert!(index_names(&follower, "t").iter().any(|n| n == "uq_t_a"));
+        drop(client);
+        server.shutdown().await;
     }
 }

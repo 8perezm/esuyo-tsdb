@@ -10303,13 +10303,13 @@ pub(crate) struct CopyTxState {
     landed_rows: u64,
     /// UNIQUE index definitions captured at `new` (COPY into a
     /// unique-indexed table is enforced here, since TxChunk apply
-    /// bypasses `append_partitioned`): `unique_sorted[i]` is the
-    /// sorted order-encoded key accumulator for `unique_defs[i]`
-    /// (one encoding per landed row, merged per chunk), so
-    /// duplicates within the transaction fail at `land` and
-    /// duplicates against committed data fail at commit.
+    /// bypasses `append_partitioned`): `unique_seen[i]` holds the
+    /// order-encoded keys landed so far for `unique_defs[i]` (one
+    /// hash insert per landed key, no per-chunk sort), so duplicates
+    /// within the transaction fail at `land` and duplicates against
+    /// committed data fail at commit after one sort of the set.
     unique_defs: Vec<super::indexes::IndexDef>,
-    unique_sorted: Vec<Vec<Vec<u8>>>,
+    unique_seen: Vec<std::collections::HashSet<Vec<u8>>>,
     /// Standalone-mode live-row retention for the commit tick (no WAL
     /// to re-read rows from). Unused in WAL modes.
     #[cfg(feature = "server")]
@@ -10439,7 +10439,8 @@ impl CopyTxState {
             .filter(|i| i.def.unique)
             .map(|i| i.def.clone())
             .collect();
-        let unique_sorted: Vec<Vec<Vec<u8>>> = vec![Vec::new(); unique_defs.len()];
+        let unique_seen: Vec<std::collections::HashSet<Vec<u8>>> =
+            vec![std::collections::HashSet::new(); unique_defs.len()];
         let state = CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
@@ -10452,7 +10453,7 @@ impl CopyTxState {
             tracks: BTreeMap::new(),
             landed_rows: 0,
             unique_defs,
-            unique_sorted,
+            unique_seen,
             #[cfg(feature = "server")]
             live_retention: LiveCopyRetention::default(),
         };
@@ -10608,8 +10609,9 @@ impl CopyTxState {
         // UNIQUE accumulation (before the transaction begins, so a
         // failure leaves no BEGIN behind): duplicates within the
         // landed rows fail here; duplicates against committed
-        // data fail at commit (`check_unique_vs_existing`).
-        let _uq_t0 = std::time::Instant::now();
+        // data fail at commit (`check_unique_vs_existing`). One
+        // ordered encoding per key and one hash insert, no per-chunk
+        // sort or merge.
         if !self.unique_defs.is_empty() {
             let schema = handle.schema();
             let symbols = engine.symbol_snapshot();
@@ -10618,25 +10620,20 @@ impl CopyTxState {
                     let Some(idxs) = def.column_indexes(schema) else {
                         continue;
                     };
-                    // Single ordered encoding straight from the
-                    // typed columns; the chunk is sorted and merged
-                    // into the transaction's sorted accumulator
-                    // (duplicates within/across chunks fail here,
-                    // before this chunk is logged).
-                    let mut chunk =
+                    let keys =
                         super::indexes::ordered_keys_of_columns(schema, columns, &idxs, &symbols)?;
-                    if chunk.is_empty() {
+                    if keys.is_empty() {
                         continue;
                     }
-                    if !super::indexes::merge_sorted_unique(&mut self.unique_sorted[di], &mut chunk)
-                    {
-                        return Err(super::indexes::unique_violation_index(def));
+                    let seen = &mut self.unique_seen[di];
+                    seen.reserve(keys.len());
+                    for key in keys {
+                        if !seen.insert(key) {
+                            return Err(super::indexes::unique_violation_index(def));
+                        }
                     }
                 }
             }
-        }
-        if std::env::var_os("ESUYO_UNIQUE_TIMING").is_some() {
-            eprintln!("[uqtime] land unique: {:?}", _uq_t0.elapsed());
         }
         // Early validation exactly as `append_partitioned` does
         // today (authoritative re-checks run at commit apply).
@@ -11156,30 +11153,35 @@ impl CopyTxState {
         if self.unique_defs.is_empty() {
             return Ok(());
         }
-        let _uq_t1 = std::time::Instant::now();
         let schema = handle.schema();
+        // A table with no committed rows has no existing key that the
+        // landed batch could collide with; skip materialising and
+        // sorting the batch keys (the common COPY into a fresh table
+        // with a unique index created on the empty table).
+        let table_empty = handle.list_dates_with_rows()?.is_empty();
         for (di, def) in self.unique_defs.iter().enumerate() {
-            let sorted = &self.unique_sorted[di];
-            if sorted.is_empty() || def.column_indexes(schema).is_none() {
+            let seen = &self.unique_seen[di];
+            if seen.is_empty() || def.column_indexes(schema).is_none() || table_empty {
                 continue;
             }
+            // Single sort of the landed key set at commit; references
+            // only (keys stay owned by the set, no clones).
+            let mut sorted: Vec<&Vec<u8>> = seen.iter().collect();
+            sorted.sort_unstable();
             // Index-accelerated membership when built (commit runs
             // under the table's commit guard at both call sites, so
             // check + publish are atomic w.r.t. other writers);
             // scan fallback while building (sorted merge against
             // live ordered keys).
-            match super::indexes::index_contains_any(engine, handle, def, sorted) {
+            match super::indexes::index_contains_any(engine, handle, def, &sorted) {
                 Some(true) => return Err(super::indexes::unique_violation_index(def)),
                 Some(false) => continue,
                 None => {}
             }
             let existing = super::indexes::existing_ordered_keys(engine, handle.name(), def)?;
-            if super::indexes::sorted_sets_intersect(sorted, &existing) {
+            if super::indexes::sorted_sets_intersect(&sorted, &existing) {
                 return Err(super::indexes::unique_violation_index(def));
             }
-        }
-        if std::env::var_os("ESUYO_UNIQUE_TIMING").is_some() {
-            eprintln!("[uqtime] commit unique check: {:?}", _uq_t1.elapsed());
         }
         Ok(())
     }
@@ -28115,6 +28117,39 @@ fn compute_window_column_fast(
                     if m <= 1 {
                         return Some(());
                     }
+                    let oriented = |row: usize| -> (u8, u64) {
+                        match ocol.packed(row) {
+                            None => (if nulls_first_eff { 0u8 } else { 1u8 }, 0u64),
+                            Some(p) => (
+                                if nulls_first_eff { 1u8 } else { 0u8 },
+                                if *desc { !p } else { p },
+                            ),
+                        }
+                    };
+                    // The counting-sort permutation already groups
+                    // rows by partition key in storage order; when
+                    // storage order within the segment is nondecreasing
+                    // in the order key (the common clustered/time-ordered
+                    // case, Q17/Q18), the sort is a no-op - verify with
+                    // one adjacent-pair scan instead of allocating keys
+                    // and sorting every row again.
+                    let mut already = true;
+                    let mut prev = oriented(seg[0] as usize);
+                    for pos in 1..m {
+                        if pos & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
+                        let row = seg[pos] as usize;
+                        let cur = oriented(row);
+                        if cur < prev || (cur == prev && seg[pos] < seg[pos - 1]) {
+                            already = false;
+                            break;
+                        }
+                        prev = cur;
+                    }
+                    if already {
+                        return Some(());
+                    }
                     // Packed order key in one u128: rank bits (NULL
                     // placement), oriented key bits, then the row id
                     // (the stable tiebreaker), so one tuple sort
@@ -28124,13 +28159,7 @@ fn compute_window_column_fast(
                         if pos & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
                             return None;
                         }
-                        let (rank, bits) = match ocol.packed(row as usize) {
-                            None => (if nulls_first_eff { 0u8 } else { 1u8 }, 0u64),
-                            Some(p) => (
-                                if nulls_first_eff { 1u8 } else { 0u8 },
-                                if *desc { !p } else { p },
-                            ),
-                        };
+                        let (rank, bits) = oriented(row as usize);
                         let key = ((rank as u128) << 96) | ((bits as u128) << 32) | u128::from(row);
                         keys.push((key, row));
                     }
@@ -33295,6 +33324,445 @@ fn sample_by_materialized_rows(
     Ok((rs.rows(), group_by, out_plan))
 }
 
+/// Typed column kinds supported by the dense keyless SAMPLE BY kernel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NkColKind {
+    F64,
+    F32,
+    I64,
+    I32,
+    I16,
+    Timestamp,
+}
+
+/// Aggregate plans the dense keyless kernel evaluates directly on typed
+/// slices. Only order-insensitive / order-preserving aggregates are
+/// listed: Count, First, Last, Min, Max. Float SUM/AVG are declined so
+/// the compensated-sum accumulation order stays on the generic path.
+#[derive(Clone, Copy)]
+enum NkAggPlan {
+    CountStar,
+    CountArg(usize, NkColKind),
+    First(usize, NkColKind),
+    Last(usize, NkColKind),
+    Min(usize, NkColKind),
+    Max(usize, NkColKind),
+}
+
+impl NkAggPlan {
+    fn arg(self) -> Option<(usize, NkColKind)> {
+        match self {
+            NkAggPlan::CountStar => None,
+            NkAggPlan::CountArg(i, k)
+            | NkAggPlan::First(i, k)
+            | NkAggPlan::Last(i, k)
+            | NkAggPlan::Min(i, k)
+            | NkAggPlan::Max(i, k) => Some((i, k)),
+        }
+    }
+}
+
+enum NkAcc {
+    /// Counters (CountStar / CountArg).
+    C(Vec<u64>),
+    /// Float First/Last/Min/Max; `f64::NAN` marks "no non-NULL value"
+    /// (stored NaN values are NULL and never enter the array).
+    F(Vec<f64>),
+    /// Integer/timestamp First/Last/Min/Max; `i64::MIN` is the unset
+    /// marker (NULL sentinels were skipped before insertion).
+    I(Vec<i64>),
+}
+
+enum NkCol<'a> {
+    F64(&'a [f64]),
+    F32(&'a [f32]),
+    I64(&'a [i64]),
+    I32(&'a [i32]),
+    I16(&'a [i16]),
+    Timestamp(&'a [i64]),
+}
+
+fn nk_col<'a>(slice: ColumnSlice<'a>, kind: NkColKind) -> Option<NkCol<'a>> {
+    match (slice, kind) {
+        (ColumnSlice::Float(v), NkColKind::F64) => Some(NkCol::F64(v)),
+        (ColumnSlice::Real(v), NkColKind::F32) => Some(NkCol::F32(v)),
+        (ColumnSlice::Long(v), NkColKind::I64) => Some(NkCol::I64(v)),
+        (ColumnSlice::Int(v), NkColKind::I32) => Some(NkCol::I32(v)),
+        (ColumnSlice::Short(v), NkColKind::I16) => Some(NkCol::I16(v)),
+        (ColumnSlice::Timestamp(v), NkColKind::Timestamp) => Some(NkCol::Timestamp(v)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn nk_present(col: &NkCol<'_>, i: usize) -> bool {
+    match col {
+        NkCol::F64(v) => v.get(i).is_some_and(|x| !x.is_nan()),
+        NkCol::F32(v) => v.get(i).is_some_and(|x| !x.is_nan()),
+        NkCol::I64(v) | NkCol::Timestamp(v) => v.get(i).is_some_and(|&x| x != i64::MIN),
+        NkCol::I32(v) => v.get(i).is_some_and(|&x| x != i32::MIN),
+        NkCol::I16(v) => v.get(i).is_some_and(|&x| x != i16::MIN),
+    }
+}
+
+#[inline]
+fn nk_f(col: &NkCol<'_>, i: usize) -> Option<f64> {
+    match col {
+        NkCol::F64(v) => v.get(i).copied().filter(|x| !x.is_nan()),
+        NkCol::F32(v) => v.get(i).copied().filter(|x| !x.is_nan()).map(f64::from),
+        _ => None,
+    }
+}
+
+#[inline]
+fn nk_i(col: &NkCol<'_>, i: usize) -> Option<i64> {
+    match col {
+        NkCol::I64(v) | NkCol::Timestamp(v) => v.get(i).copied().filter(|&x| x != i64::MIN),
+        NkCol::I32(v) => v.get(i).copied().filter(|&x| x != i32::MIN).map(i64::from),
+        NkCol::I16(v) => v.get(i).copied().filter(|&x| x != i16::MIN).map(i64::from),
+        _ => None,
+    }
+}
+
+fn nk_plan(plan: &SelectPlan, schema: &[ColumnDef]) -> Option<Vec<NkAggPlan>> {
+    let kind_of = |idx: usize| -> Option<NkColKind> {
+        Some(match schema.get(idx)?.ty {
+            ColumnType::Float => NkColKind::F64,
+            ColumnType::Real => NkColKind::F32,
+            ColumnType::Long => NkColKind::I64,
+            ColumnType::Int => NkColKind::I32,
+            ColumnType::Short => NkColKind::I16,
+            ColumnType::Timestamp => NkColKind::Timestamp,
+            _ => return None,
+        })
+    };
+    let mut out = Vec::with_capacity(plan.aggregates.len());
+    for def in &plan.aggregates {
+        if def.distinct || !def.extra_args.is_empty() || !def.order_by.is_empty() {
+            return None;
+        }
+        let argv = match &def.arg {
+            None => None,
+            Some(Expr::Column { idx, .. }) => Some((*idx, kind_of(*idx)?)),
+            Some(_) => return None,
+        };
+        let p = match def.func {
+            AggFunc::Count => {
+                if def.star {
+                    if def.arg.is_some() {
+                        return None;
+                    }
+                    NkAggPlan::CountStar
+                } else {
+                    let (i, k) = argv?;
+                    NkAggPlan::CountArg(i, k)
+                }
+            }
+            AggFunc::First => {
+                let (i, k) = argv?;
+                NkAggPlan::First(i, k)
+            }
+            AggFunc::Last => {
+                let (i, k) = argv?;
+                NkAggPlan::Last(i, k)
+            }
+            AggFunc::Min => {
+                let (i, k) = argv?;
+                NkAggPlan::Min(i, k)
+            }
+            AggFunc::Max => {
+                let (i, k) = argv?;
+                NkAggPlan::Max(i, k)
+            }
+            _ => return None,
+        };
+        out.push(p);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn nk_finalize(plan: NkAggPlan, acc: &NkAcc, idx: usize) -> Value {
+    match (plan, acc) {
+        (NkAggPlan::CountStar, NkAcc::C(c)) | (NkAggPlan::CountArg(..), NkAcc::C(c)) => {
+            Value::Long(i64::try_from(c[idx]).unwrap_or(i64::MAX))
+        }
+        (_, NkAcc::F(a)) => {
+            let x = a[idx];
+            if x.is_nan() {
+                Value::Null
+            } else {
+                Value::Float(x)
+            }
+        }
+        (p, NkAcc::I(a)) => {
+            let x = a[idx];
+            if x == i64::MIN {
+                Value::Null
+            } else if matches!(p.arg(), Some((_, NkColKind::Timestamp))) {
+                Value::Timestamp(x)
+            } else {
+                Value::Long(x)
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+/// Dense, partition-parallel keyless SAMPLE BY fast path.
+///
+/// Every scanned day partition owns a disjoint range of bucket labels
+/// (the interval divides a day), so each partition can bucket its rows
+/// independently into dense slot arrays and emit rows in bucket order;
+/// no cross-partition merge is needed and the result is identical to
+/// the serial BTreeMap/AggState kernel for the supported aggregate
+/// set (Count/First/Last/Min/Max over plain numeric/timestamp
+/// columns, no WHERE). Rows are visited in the same storage order
+/// within each partition, so First/Last and equal-key Min/Max follow
+/// the exact sequential semantics. Cancellation is checked every
+/// `CHUNK_ROWS` rows in each partition. Returns `None` for anything
+/// outside the covered shape so the serial kernel keeps ownership.
+fn try_sample_by_nokey_dense_rows(
+    plan: &SelectPlan,
+    schema: &[ColumnDef],
+    sources: &[PartitionSource<'_>],
+    dates: &[Date],
+    sample: &SamplePlan,
+    cancel: Option<&CancelToken>,
+) -> Option<Result<Vec<Vec<Value>>>> {
+    if plan.where_expr.is_some() || sources.len() != dates.len() || sources.is_empty() {
+        return None;
+    }
+    let interval = sample.interval_ns;
+    if interval <= 0 || crate::sql::value::NS_PER_DAY % interval != 0 {
+        return None;
+    }
+    let plans = nk_plan(plan, schema)?;
+    let nb_u64 = crate::sql::value::NS_PER_DAY / interval;
+    if nb_u64 <= 0 || nb_u64 > 4_000_000 {
+        return None;
+    }
+    let nb = nb_u64 as usize;
+    let slots = nb.checked_add(1)?;
+    if slots.checked_mul(plans.len())? > 32_000_000 {
+        return None;
+    }
+    for date in dates {
+        if day_start_ns(*date).rem_euclid(interval) != 0 {
+            return None;
+        }
+    }
+    if let Err(e) = check_token(cancel) {
+        return Some(Err(e));
+    }
+    let per_part: Vec<Result<Option<Vec<Vec<Value>>>>> = dates
+        .par_iter()
+        .zip(sources.par_iter())
+        .map(|(date, source)| -> Result<Option<Vec<Vec<Value>>>> {
+            if let Err(e) = check_token(cancel) {
+                return Err(e);
+            }
+            let date = *date;
+            let nrows = source.row_count();
+            let ts_all: &[i64] = match source.column_slice(schema, sample.ts_idx) {
+                Ok(ColumnSlice::Timestamp(v)) => v,
+                _ => return Ok(None),
+            };
+            if ts_all.len() < nrows {
+                return Ok(None);
+            }
+            let mut cols: Vec<Option<NkCol<'_>>> = Vec::with_capacity(plans.len());
+            for p in &plans {
+                if let Some((idx, kind)) = p.arg() {
+                    let slice = match source.column_slice(schema, idx) {
+                        Ok(s) => s,
+                        Err(_) => return Ok(None),
+                    };
+                    if slice.len() < nrows {
+                        return Ok(None);
+                    }
+                    let col = match nk_col(slice, kind) {
+                        Some(c) => c,
+                        None => return Ok(None),
+                    };
+                    cols.push(Some(col));
+                } else {
+                    cols.push(None);
+                }
+            }
+            let day_start = day_start_ns(date);
+            let mut present = vec![0u8; slots];
+            let mut accs: Vec<NkAcc> = plans
+                .iter()
+                .map(|p| match p {
+                    NkAggPlan::CountStar | NkAggPlan::CountArg(..) => NkAcc::C(vec![0; slots]),
+                    NkAggPlan::First(_, k)
+                    | NkAggPlan::Last(_, k)
+                    | NkAggPlan::Min(_, k)
+                    | NkAggPlan::Max(_, k) => match k {
+                        NkColKind::F64 | NkColKind::F32 => NkAcc::F(vec![f64::NAN; slots]),
+                        _ => NkAcc::I(vec![i64::MIN; slots]),
+                    },
+                })
+                .collect();
+            for i in 0..nrows {
+                if i & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
+                let ts = ts_all[i];
+                // NULL timestamps all share the i64::MIN bucket across
+                // partitions; leave that rare shape to the serial
+                // kernel which merges it globally.
+                if ts == i64::MIN {
+                    return Ok(None);
+                }
+                let delta = match ts.checked_sub(day_start) {
+                    Some(d) => d,
+                    None => return Ok(None),
+                };
+                if !(0..crate::sql::value::NS_PER_DAY).contains(&delta) {
+                    return Ok(None);
+                }
+                let bidx = (delta / interval) as usize;
+                present[bidx] = 1;
+                for (pi, acc) in accs.iter_mut().enumerate() {
+                    match (plans[pi], acc) {
+                        (NkAggPlan::CountStar, NkAcc::C(c)) => c[bidx] += 1,
+                        (NkAggPlan::CountArg(_, _), NkAcc::C(c)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if nk_present(col, i) {
+                                c[bidx] += 1;
+                            }
+                        }
+                        (NkAggPlan::First(_, _), NkAcc::F(a)) => {
+                            if a[bidx].is_nan() {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_f(col, i) {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::First(_, _), NkAcc::I(a)) => {
+                            if a[bidx] == i64::MIN {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_i(col, i) {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Last(_, _), NkAcc::F(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_f(col, i) {
+                                a[bidx] = x;
+                            }
+                        }
+                        (NkAggPlan::Last(_, _), NkAcc::I(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_i(col, i) {
+                                a[bidx] = x;
+                            }
+                        }
+                        (NkAggPlan::Min(_, _), NkAcc::F(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_f(col, i) {
+                                let cur = a[bidx];
+                                if cur.is_nan() || x < cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Min(_, _), NkAcc::I(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_i(col, i) {
+                                let cur = a[bidx];
+                                if cur == i64::MIN || x < cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Max(_, _), NkAcc::F(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_f(col, i) {
+                                let cur = a[bidx];
+                                if cur.is_nan() || x > cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Max(_, _), NkAcc::I(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_i(col, i) {
+                                let cur = a[bidx];
+                                if cur == i64::MIN || x > cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+            }
+            let mut count = 0usize;
+            for &p in present.iter() {
+                count += usize::from(p != 0);
+            }
+            let mut rows: Vec<Vec<Value>> = Vec::with_capacity(count);
+            if present[nb] != 0 {
+                let mut row = Vec::with_capacity(1 + plans.len());
+                row.push(Value::Null);
+                for (pi, acc) in accs.iter().enumerate() {
+                    row.push(nk_finalize(plans[pi], acc, nb));
+                }
+                rows.push(row);
+            }
+            for bidx in 0..nb {
+                if bidx & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
+                if present[bidx] == 0 {
+                    continue;
+                }
+                let mut row = Vec::with_capacity(1 + plans.len());
+                row.push(Value::Timestamp(day_start + (bidx as i64) * interval));
+                for (pi, acc) in accs.iter().enumerate() {
+                    row.push(nk_finalize(plans[pi], acc, bidx));
+                }
+                rows.push(row);
+            }
+            Ok(Some(rows))
+        })
+        .collect();
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    for res in per_part {
+        match res {
+            Err(e) => return Some(Err(e)),
+            Ok(None) => return None,
+            Ok(Some(rows)) => out.extend(rows),
+        }
+    }
+    Some(Ok(out))
+}
+
 /// Keyless bucket kernel for clustered (symbol-partitioned) tables.
 ///
 /// `try_sample_by_parted` needs a single symbol key and
@@ -33425,6 +33893,15 @@ fn try_sample_by_parted_nokey(
         return None;
     }
 
+    let dense_rows = try_sample_by_nokey_dense_rows(
+        plan,
+        &schema,
+        &sources,
+        &scanned_dates,
+        sample,
+        stats.cancel_token(),
+    );
+
     let run = || -> Result<Vec<Vec<Value>>> {
         let mut grouped: std::collections::BTreeMap<i64, Vec<AggState>> =
             std::collections::BTreeMap::new();
@@ -33492,9 +33969,13 @@ fn try_sample_by_parted_nokey(
         Ok(rows)
     };
 
-    let rows_out = match run() {
-        Ok(r) => r,
-        Err(e) => return Some(Err(e)),
+    let rows_out = match dense_rows {
+        Some(Ok(rows)) => rows,
+        Some(Err(e)) => return Some(Err(e)),
+        None => match run() {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        },
     };
     stats.partitions_total += all_dates.len();
     stats.partitions_scanned += sources.len();

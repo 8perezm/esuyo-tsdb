@@ -48,6 +48,8 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--label", default="run")
     ap.add_argument("--rows", type=int, default=5_000_000)
+    ap.add_argument("--inserts", type=int, default=200,
+                    help="single-row INSERT statements per case")
     ap.add_argument("--port", type=int, default=28731)
     a = ap.parse_args()
 
@@ -114,14 +116,17 @@ def main():
         emit("dup_probe_unique", statistics.median(probes),
              {"min": round(min(probes), 4), "all": [round(p, 4) for p in probes]})
 
-        # Single-row INSERT rate, fresh keys, both tables (200 statements)
+        # Single-row INSERT rate, fresh keys, both tables
+        # (`--inserts` statements, default 200; the round-3 target is
+        # 100k for the UNIQUE case).
+        nin = a.inserts
         for tbl, nm in (("t_plain", "insert1_plain"), ("t_uq", "insert1_unique")):
             base = n + (7_000_000 if tbl == "t_uq" else 0)
             t = time.perf_counter()
-            for k in range(200):
+            for k in range(nin):
                 cur.execute(f"INSERT INTO {tbl} VALUES ({base + k}, 1.0)")
             dt = time.perf_counter() - t
-            emit(nm, dt, {"rows": 200, "rows_per_s": round(200 / dt)})
+            emit(nm, dt, {"rows": nin, "rows_per_s": round(nin / dt)})
 
         # In-file duplicate COPY must fail atomically (0 rows landed)
         cur.execute("CREATE TABLE t_dup (a LONG, v DOUBLE)")

@@ -298,7 +298,7 @@ fn encode_ordered_component(out: &mut Vec<u8>, v: &Value) {
 /// Order-preserving encoding of `values` (one index key, in column
 /// order) — the cache entry key form.
 fn encode_ordered_key(values: &[Value]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 8);
+    let mut out = Vec::with_capacity(values.len() * 9);
     for v in values {
         encode_ordered_component(&mut out, v);
     }
@@ -1180,7 +1180,7 @@ impl SecondaryIndex {
     /// prefix with galloping/merge probes and the bounded unsorted
     /// tail suffix by scan or one hash-set per call.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn contains_keys(
+    pub(crate) fn contains_keys<K: AsRef<[u8]>>(
         &self,
         handle: &TableHandle,
         date: Date,
@@ -1188,7 +1188,7 @@ impl SecondaryIndex {
         source: &PartitionSource<'_>,
         col_indexes: &[usize],
         dict: &SymSnapshot,
-        keys: &[Vec<u8>],
+        keys: &[K],
     ) -> Option<bool> {
         if keys.is_empty() {
             return Some(false);
@@ -1213,10 +1213,11 @@ impl SecondaryIndex {
                     return false;
                 }
                 if keys.len() <= 8 {
-                    keys.iter().any(|k| suffix.iter().any(|(ek, _)| ek == k))
+                    keys.iter()
+                        .any(|k| suffix.iter().any(|(ek, _)| ek.as_slice() == k.as_ref()))
                 } else {
                     let set: HashSet<&[u8]> = suffix.iter().map(|(k, _)| k.as_slice()).collect();
-                    keys.iter().any(|k| set.contains(k.as_slice()))
+                    keys.iter().any(|k| set.contains(k.as_ref()))
                 }
             },
         )?;
@@ -1228,14 +1229,14 @@ impl SecondaryIndex {
 /// run. Dense batches merge-scan both runs once; sparse batches
 /// gallop from the previous hit position (keys are ascending, so
 /// the lower bound only moves forward).
-fn contains_in_sorted_run(entries: &[(Vec<u8>, u32)], keys: &[Vec<u8>]) -> bool {
+fn contains_in_sorted_run<K: AsRef<[u8]>>(entries: &[(Vec<u8>, u32)], keys: &[K]) -> bool {
     if entries.is_empty() || keys.is_empty() {
         return false;
     }
     if keys.len() > 64 && keys.len() > entries.len() / 64 {
         let (mut i, mut j) = (0usize, 0usize);
         while i < entries.len() && j < keys.len() {
-            match entries[i].0.as_slice().cmp(keys[j].as_slice()) {
+            match entries[i].0.as_slice().cmp(keys[j].as_ref()) {
                 std::cmp::Ordering::Less => i += 1,
                 std::cmp::Ordering::Equal => return true,
                 std::cmp::Ordering::Greater => j += 1,
@@ -1245,8 +1246,8 @@ fn contains_in_sorted_run(entries: &[(Vec<u8>, u32)], keys: &[Vec<u8>]) -> bool 
     }
     let mut cursor = 0usize;
     for key in keys {
-        cursor = lower_bound_from(entries, key, cursor);
-        if cursor < entries.len() && entries[cursor].0.as_slice() == key.as_slice() {
+        cursor = lower_bound_from(entries, key.as_ref(), cursor);
+        if cursor < entries.len() && entries[cursor].0.as_slice() == key.as_ref() {
             return true;
         }
     }
@@ -2023,56 +2024,16 @@ pub(crate) fn existing_ordered_keys(
 }
 
 /// Whether two ascending key slices share any key (merge scan).
-pub(crate) fn sorted_sets_intersect(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+pub(crate) fn sorted_sets_intersect<K: AsRef<[u8]>, L: AsRef<[u8]>>(a: &[K], b: &[L]) -> bool {
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
-        match a[i].as_slice().cmp(b[j].as_slice()) {
+        match a[i].as_ref().cmp(b[j].as_ref()) {
             std::cmp::Ordering::Less => i += 1,
             std::cmp::Ordering::Equal => return true,
             std::cmp::Ordering::Greater => j += 1,
         }
     }
     false
-}
-
-/// Merge one landed chunk's keys into the sorted accumulator for a
-/// COPY transaction: sorts `chunk`, rejects duplicates within the
-/// chunk or against `acc`, then merges (moving key vecs, no
-/// clones). Returns `false` on duplicate; `acc` then holds the
-/// merged prefix (the caller aborts the transaction either way).
-pub(crate) fn merge_sorted_unique(acc: &mut Vec<Vec<u8>>, chunk: &mut Vec<Vec<u8>>) -> bool {
-    chunk.sort();
-    if chunk.windows(2).any(|w| w[0] == w[1]) {
-        return false;
-    }
-    if acc.is_empty() {
-        *acc = std::mem::take(chunk);
-        return true;
-    }
-    let mut merged = Vec::with_capacity(acc.len() + chunk.len());
-    let mut a = std::mem::take(acc).into_iter().peekable();
-    let mut b = std::mem::take(chunk).into_iter().peekable();
-    let mut dup = false;
-    loop {
-        match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) if x == y => {
-                dup = true;
-                merged.push(a.next().expect("peeked"));
-                b.next().expect("peeked");
-            }
-            (Some(x), Some(y)) if x < y => {
-                merged.push(a.next().expect("peeked"));
-            }
-            (Some(_), Some(_)) => {
-                merged.push(b.next().expect("peeked"));
-            }
-            (Some(_), None) => merged.push(a.next().expect("peeked")),
-            (None, Some(_)) => merged.push(b.next().expect("peeked")),
-            (None, None) => break,
-        }
-    }
-    *acc = merged;
-    !dup
 }
 
 /// Encode one key component straight from a typed column vector
@@ -2223,7 +2184,7 @@ pub(crate) fn ordered_keys_of_columns(
     }
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(nrows);
     for r in 0..nrows {
-        let mut key = Vec::with_capacity(idxs.len() * 8);
+        let mut key = Vec::with_capacity(idxs.len() * 9);
         let mut null = false;
         for &idx in idxs {
             if !encode_column_component(&mut key, &schema[idx], &columns[idx], r, symbols)? {
@@ -2244,11 +2205,11 @@ pub(crate) fn ordered_keys_of_columns(
 /// partition). `None` when any partition is not ready yet — the
 /// caller re-schedules the background build and falls back to the
 /// scan-based ordered-key check (never to skipping).
-pub(crate) fn index_contains_any(
+pub(crate) fn index_contains_any<K: AsRef<[u8]>>(
     engine: &crate::Engine,
     handle: &TableHandle,
     def: &IndexDef,
-    keys: &[Vec<u8>],
+    keys: &[K],
 ) -> Option<bool> {
     if keys.is_empty() {
         return Some(false);
