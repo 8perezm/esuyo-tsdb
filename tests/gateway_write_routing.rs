@@ -129,6 +129,7 @@ impl Cluster {
             Arc::clone(&leader.engine),
             Arc::clone(&leader.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: None,
@@ -148,6 +149,7 @@ impl Cluster {
             Arc::clone(&replica.engine),
             Arc::clone(&replica.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: Some(leader_repl),
@@ -707,6 +709,7 @@ async fn nextval_fails_over_to_promoted_follower() {
         Arc::clone(&cluster.leader.engine),
         Arc::clone(&cluster.leader.state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(cluster.secret.clone()),
             listen_addr: Some(old_repl.to_string()),
             follow_addr: Some(cluster.replica.repl_addr.to_string()),

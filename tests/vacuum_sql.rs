@@ -490,6 +490,32 @@ fn vacuum_insert_during_build_tail_merges() {
     assert!(!root.join("2026.12.11").join("t").join(".deleted").exists());
 }
 
+/// L2-6: malformed `VACUUM (` must be a clean parse error, not the
+/// `slice index starts at 2 but ends at 1` panic the sql_parser fuzz
+/// target found (which aborts the process under panic=abort). The
+/// balanced forms stay accepted.
+#[test]
+fn vacuum_unterminated_options_error_cleanly() {
+    let _g = hook_lock();
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, n LONG)");
+    for sql in ["VACUUM\n(", "VACUUM (", "VACUUM (FULL", "\nVACUUM("] {
+        let err = engine
+            .execute(sql)
+            .expect_err(&format!("{sql:?} must error, not panic/succeed"));
+        assert!(
+            format!("{err}")
+                .to_lowercase()
+                .contains("unterminated vacuum"),
+            "{sql:?}: got {err:?}"
+        );
+    }
+    // Balanced option groups still parse (in-memory vacuum is a no-op).
+    ok(&engine, "VACUUM (FULL) t");
+    ok(&engine, "VACUUM (ANALYZE) t");
+    ok(&engine, "VACUUM t");
+}
+
 #[test]
 fn vacuum_unknown_table_errors() {
     let _g = hook_lock();

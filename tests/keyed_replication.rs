@@ -63,6 +63,7 @@ async fn serve(
         engine,
         state,
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.to_vec()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: follow,
@@ -343,6 +344,7 @@ async fn raft_cluster(n: usize) -> Vec<RNode> {
             Arc::clone(&engine),
             Arc::clone(&state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: secret.clone(),
                 listen_addr: Some(addr.clone()),
                 follow_addr: None,
