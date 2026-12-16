@@ -608,7 +608,7 @@ impl Engine {
                 f.sync_all()?;
             }
             std::fs::rename(&tmp, &path)?;
-            crate::partition::sync_dir_best_effort(&dir);
+            crate::partition::sync_dir(&dir)?;
         }
         self.views
             .write()
@@ -756,7 +756,7 @@ impl Engine {
                 f.sync_all()?;
             }
             std::fs::rename(&tmp, &path)?;
-            crate::partition::sync_dir_best_effort(&dir);
+            crate::partition::sync_dir(&dir)?;
         }
         let arc = Arc::new(indexes::SecondaryIndex::new(def.clone()));
         self.indexes
@@ -1324,6 +1324,9 @@ impl Engine {
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }
+        if let Some(r) = self.try_verify_table(sql)? {
+            return Ok((r, ExecStats::default()));
+        }
         if let Some(r) = self.try_wait_for_seq_text(sql, token.as_deref())? {
             return Ok((r, ExecStats::default()));
         }
@@ -1409,6 +1412,82 @@ impl Engine {
             vec![name.to_string()],
             &[SqlType::Text],
             vec![vec![Value::Text(value)]],
+        )?;
+        Ok(Some(QueryResult::Rows(rs)))
+    }
+
+    /// `VERIFY TABLE <name>` (F3, durability audit): check every
+    /// partition's column files against its `.checksums` sidecar,
+    /// returning one `(partition, column, status)` row per column
+    /// file. Statuses: `ok`, `ok-prefix` (recorded prefix matches,
+    /// uncheckpointed tail present), `mismatch` (bit rot in
+    /// checkpointed bytes), `shorter-than-recorded`,
+    /// `missing-file`, `unverified` (no sidecar/entry yet),
+    /// `sidecar-corrupt`, and `in-memory` for mem tables.
+    /// Read-only; any other shape falls through to the real parser.
+    fn try_verify_table(&self, sql: &str) -> Result<Option<QueryResult>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("verify") else {
+            return Ok(None);
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return Ok(None);
+        }
+        let Some(rest) = rest.trim_start().strip_prefix("table") else {
+            return Ok(None);
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return Ok(None);
+        }
+        let name = rest.trim().trim_matches('"');
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == ';') {
+            return Ok(None);
+        }
+        let handle = self.lookup_table(name)?;
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        for date in handle.list_dates()? {
+            let partition = date.to_string();
+            if handle.is_in_memory() {
+                rows.push(vec![
+                    Value::Text(partition),
+                    Value::Text(String::new()),
+                    Value::Text("in-memory".to_string()),
+                ]);
+                continue;
+            }
+            let Some(root) = self.root() else {
+                // Disk handle without a root: nothing on disk to check.
+                continue;
+            };
+            let part_root = root.join(&partition).join(handle.name());
+            let storage = crate::partition::resolve_storage_dir(&part_root);
+            let report =
+                crate::partition::verify_partition_checksums_report(&storage, handle.schema())?;
+            if let crate::partition::ChecksumsSidecarState::Corrupt(detail) = &report.sidecar {
+                rows.push(vec![
+                    Value::Text(partition),
+                    Value::Text(String::new()),
+                    Value::Text(format!("sidecar-corrupt: {detail}")),
+                ]);
+                continue;
+            }
+            for (column, status) in &report.columns {
+                rows.push(vec![
+                    Value::Text(partition.clone()),
+                    Value::Text(column.clone()),
+                    Value::Text(status.label().to_string()),
+                ]);
+            }
+        }
+        let rs = ResultSet::from_rows(
+            vec![
+                "partition".to_string(),
+                "column".to_string(),
+                "status".to_string(),
+            ],
+            &[SqlType::Text, SqlType::Text, SqlType::Text],
+            rows,
         )?;
         Ok(Some(QueryResult::Rows(rs)))
     }

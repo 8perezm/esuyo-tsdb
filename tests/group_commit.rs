@@ -861,6 +861,81 @@ fn auto_seal_vacuum_then_older_insert_no_gap() {
     assert_eq!(count(&engine2, "t"), 5);
 }
 
+/// W3 regression: the auto-sealed watermark reconcile is gated on
+/// first-for-date appends (a repeat append to an open date cannot
+/// trigger a seal, so sweeping every older partition per INSERT was
+/// pure overhead). Behaviour must be unchanged: repeated single-row
+/// inserts to the already-open newer date keep live counts exact,
+/// a later older-date insert still reseeds post-vacuum, and rolling
+/// to a third date reconciles again.
+#[test]
+fn repeated_newer_day_single_row_inserts_after_auto_seal_stay_exact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let (engine, state) = repl_engine(&root, Role::Leader, "leader-autoseal-w3");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'A', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0)",
+            )
+            .expect("seed");
+        engine
+            .execute("DELETE FROM t WHERE px = 2.0")
+            .expect("delete");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:03', 'A', 4.0)")
+            .expect("older append before seal");
+        // Newer date: auto-seals (vacuums) 2026-12-11; reconcile runs.
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-12 10:00:00', 'A', 5.0)")
+            .expect("newer insert triggers auto-seal");
+        assert_eq!(count(&engine, "t"), 4);
+        // Repeated single-row inserts to the already-open newer date:
+        // no seal can trigger, counts must stay exact.
+        for i in 0..10 {
+            engine
+                .execute(&format!(
+                    "INSERT INTO t VALUES ('2026-12-12 10:01:{:02}', 'A', {})",
+                    i,
+                    10.0 + i as f64
+                ))
+                .expect("repeat newer-day single-row insert");
+        }
+        assert_eq!(count(&engine, "t"), 14);
+        // Older-date insert after the vacuum still reseeds correctly.
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:04', 'A', 99.0)")
+            .expect("older insert after auto-seal vacuum");
+        assert_eq!(count(&engine, "t"), 15);
+        // Rolling to a third date is first-for-date again: reconcile
+        // runs and later appends to that date stay exact.
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-13 10:00:00', 'A', 100.0)")
+            .expect("third-day insert");
+        for i in 0..5 {
+            engine
+                .execute(&format!(
+                    "INSERT INTO t VALUES ('2026-12-13 10:01:{:02}', 'A', {})",
+                    i,
+                    110.0 + i as f64
+                ))
+                .expect("repeat third-day single-row insert");
+        }
+        assert_eq!(count(&engine, "t"), 21);
+        assert!(
+            state.apply_poison().is_none(),
+            "auto-seal repeat-insert sequence must not poison"
+        );
+    }
+    let (engine2, _state2) = repl_engine(&root, Role::Leader, "leader-autoseal-w3");
+    assert_eq!(count(&engine2, "t"), 21);
+}
+
 /// A logged SEAL that filters tombstones removes physical rows. The
 /// un-sealed appends that precede it must not be replayed into the
 /// compacted tree on restart: the seal's apply checkpoints
