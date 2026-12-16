@@ -21,7 +21,7 @@ import time
 BIN = os.environ.get("ESUYO_BIN", "")
 WORK = sys.argv[1]
 BASE = int(os.environ.get("PORT_BASE", "20080"))
-assert 20050 <= BASE and BASE + 5 <= 20099, BASE
+assert (20050 <= BASE and BASE + 5 <= 20099) or (20250 <= BASE and BASE + 5 <= 20299), BASE
 PG = [BASE, BASE + 1, BASE + 2]
 RP = [BASE + 3, BASE + 4, BASE + 5]
 SECONDS = float(os.environ.get("SECONDS", "20"))

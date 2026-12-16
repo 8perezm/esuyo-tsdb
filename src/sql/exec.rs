@@ -12620,19 +12620,28 @@ impl CopyTxState {
             let timing = crate::sql::tx::commit_timing_enabled();
             let t_gate = std::time::Instant::now();
             // Global lock order (HIGH-1 deadlock fix): table
-            // delete -> commit guards FIRST (the INSERT guard
-            // order), then write gate + pipeline barrier. The
-            // guards are dropped as soon as the TxCommit is
-            // submitted to the log (below): the SM apply of
-            // TxCommit needs the commit guard on ITS thread, so
-            // holding it across the apply wait would deadlock
-            // proposer <-> SM. Submit-before-drop makes log order
-            // the serialization point.
+            // delete guard FIRST (the INSERT guard order), then
+            // the write gate + pipeline barrier, and only THEN
+            // the commit guard. The barrier's
+            // `wait_applied_through_log` waits for the SM apply of
+            // earlier entries, and SM apply of `TxAbort` /
+            // `TxCommit` (and background seal/vacuum publishes)
+            // takes the table commit guard - holding it across
+            // that wait deadlocks apply <-> proposer. The commit
+            // guard is still held across the unique precheck,
+            // segment-start allocation, and log submit, then
+            // dropped before awaiting this entry's reply (whose
+            // SM apply needs it too). Submit-before-drop makes log
+            // order the serialization point; the delete guard
+            // stays held across the reply wait (apply never takes
+            // it) so a concurrent INSERT/COPY cannot pass its
+            // unique check against pre-apply state and append
+            // duplicates after this commit applies.
             let _delete = handle.delete_guard(cancel)?;
-            let _commit = handle.commit_guard();
             let _gate = rt.lock_write_gate();
             let t_barrier = std::time::Instant::now();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
+            let _commit = handle.commit_guard();
             if timing {
                 eprintln!(
                     "[commit-timing] raft tx {} gate wait {:?}, barrier {:?} (INSERTs pause from gate)",
@@ -12661,8 +12670,13 @@ impl CopyTxState {
             // Log order is the serialization point; gate + barrier
             // still hold off new writers until the apply wait ends.
             drop(_commit);
-            drop(_delete);
             let idx = rt.await_pipeline_reply(rx)?;
+            // Keep the delete guard held across the reply wait so a
+            // concurrent INSERT/COPY cannot pass its unique check
+            // against pre-apply state and then append duplicates after
+            // this commit applies. The apply path does not take the
+            // delete guard (only the commit guard dropped above).
+            drop(_delete);
             // Release gate+barrier BEFORE waiting for SM apply,
             // then wait off-lock.
             drop(_barrier);
@@ -13154,19 +13168,32 @@ fn commit_txs_group_raft(
             .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
         rt.ensure_leader_for_write()?;
         // Global lock order (HIGH-1 deadlock fix): per-table
-        // delete -> commit guards (name order) before gate +
-        // barrier; dropped after log assignment, before the SM
-        // apply wait (SM TxCommit apply needs the commit guard).
+        // delete guards (name order) before gate + barrier, then
+        // per-table commit guards (name order) AFTER the barrier's
+        // apply wait. The barrier's `wait_applied_through_log`
+        // waits for the SM apply of earlier entries, and SM apply
+        // of `TxAbort` / `TxCommit` (and background seal/vacuum
+        // publishes) takes the table commit guard - holding it
+        // across that wait deadlocks apply <-> proposer. The
+        // commit guards are held across precheck + log submit and
+        // dropped right after submit, before awaiting the reply
+        // (SM TxCommit apply needs them). Delete guards stay held
+        // across the reply wait (apply never takes them) so no
+        // concurrent INSERT/COPY can pass its unique check against
+        // pre-apply state and then append duplicates after this
+        // commit applies.
         let mut order: Vec<usize> = (0..txs.len()).collect();
         order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
         let mut _delete_guards = Vec::with_capacity(txs.len());
         let mut _commit_guards = Vec::with_capacity(txs.len());
         for &idx in &order {
             _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
-            _commit_guards.push(txs[idx].1.commit_guard());
         }
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
+        for &idx in &order {
+            _commit_guards.push(txs[idx].1.commit_guard());
+        }
         for (tx, handle) in txs.iter() {
             CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
         }
@@ -13183,10 +13210,13 @@ fn commit_txs_group_raft(
         // Same guard-order fix as `commit_raft`: the SM apply of the
         // batched TxCommits needs these commit guards to produce the
         // bridge reply, so drop them right after log submit and
-        // before awaiting confirmation.
+        // before awaiting confirmation. The delete guards stay held
+        // across the reply wait so no concurrent INSERT/COPY can pass
+        // its unique check against pre-apply state and then append
+        // duplicates after this commit applies.
         drop(_commit_guards);
-        drop(_delete_guards);
         let idx = rt.await_pipeline_reply(rx)?;
+        drop(_delete_guards);
         drop(_barrier);
         drop(_gate);
         if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {

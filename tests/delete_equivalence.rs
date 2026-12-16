@@ -389,11 +389,16 @@ fn mem_queries_unchanged_without_any_delete() {
 // The pause hook is compiled with `fault-inject` (enabled by --all-features).
 
 // The pause hook is a process-global one-shot keyed by table name, so
-// tests that use it must not run concurrently. An atomic flag (not a
-// MutexGuard) keeps the serialization safe to hold across `.await` in
-// the async COPY test.
+// tests that use it must not run concurrently. A plain mutex state +
+// condvar (not an owned MutexGuard) keeps the serialization safe to hold
+// across `.await` in the async COPY test, while blocking waiters instead
+// of busy-spinning or panicking after a fixed timeout when the suite is
+// heavily loaded.
 #[cfg(feature = "fault-inject")]
-static PAUSE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAUSE_BUSY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+#[cfg(feature = "fault-inject")]
+static PAUSE_FREE: std::sync::Condvar = std::sync::Condvar::new();
 
 #[cfg(feature = "fault-inject")]
 struct PauseSerialGuard;
@@ -401,18 +406,11 @@ struct PauseSerialGuard;
 #[cfg(feature = "fault-inject")]
 impl PauseSerialGuard {
     fn acquire() -> Self {
-        use std::sync::atomic::Ordering::SeqCst;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while PAUSE_BUSY
-            .compare_exchange(false, true, SeqCst, SeqCst)
-            .is_err()
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for the DELETE pause lock"
-            );
-            std::thread::yield_now();
+        let mut busy = PAUSE_BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy {
+            busy = PAUSE_FREE.wait(busy).unwrap_or_else(|e| e.into_inner());
         }
+        *busy = true;
         PauseSerialGuard
     }
 }
@@ -420,7 +418,9 @@ impl PauseSerialGuard {
 #[cfg(feature = "fault-inject")]
 impl Drop for PauseSerialGuard {
     fn drop(&mut self) {
-        PAUSE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut busy = PAUSE_BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = false;
+        PAUSE_FREE.notify_one();
     }
 }
 

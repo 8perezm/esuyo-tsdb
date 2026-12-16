@@ -43,7 +43,7 @@ SC = os.environ.get("SCENARIO", "a")
 ROUNDS = int(os.environ.get("ROUNDS", "30"))
 N = int(os.environ.get("N", "1000"))
 BASE = int(os.environ.get("PORT_BASE", "20050"))
-assert 20050 <= BASE and BASE + 5 <= 20099, BASE
+assert (20050 <= BASE and BASE + 5 <= 20099) or (20250 <= BASE and BASE + 5 <= 20299), BASE
 PG = [BASE, BASE + 1, BASE + 2]
 RP = [BASE + 3, BASE + 4, BASE + 5]
 
@@ -808,7 +808,13 @@ def scenario_c(procs, leader):
                     break
             multi = [k for k in applied]
             if len(multi) > 1:
-                anomalies.append(f"MULTIPLE-CONCURRENT-COMMITS applied={multi}")
+                # PostgreSQL READ COMMITTED: concurrent UPDATEs on the same
+                # row serialize on the row lock and each applies against the
+                # latest committed row version; all can commit. The
+                # expected_v check above verifies the final value equals
+                # serial application of every committed delta (no lost or
+                # mixed update), so this is an observation, not an anomaly.
+                pass
         else:
             # DELETE vs UPDATE on a=3: final either row present with a tag (winner) or absent; no mix
             present_tags = sorted({v for a, v in final.items()})
@@ -843,8 +849,25 @@ def scenario_d(procs, leader):
         variant = rnd % 3
         info = {}
         if variant == 0:
-            # cancel backend racing COPY tx commit
+            # Cancel a running COMMIT. Seed one row so the unique
+            # verification is not skipped for an empty table, and use a
+            # larger COPY for variant 0 so the COMMIT statement stays
+            # active long enough to be observed and cancelled. The poll
+            # connection is opened BEFORE the race and targets the
+            # copier's own backend pid, issuing pg_cancel_backend only
+            # from pg_stat_activity rows whose query is COMMIT.
+            n = min(max(N, 20000), 100000)
+            cc0 = C(PG[leader])
+            for attempt in range(8):
+                st, ssx, msg = cc0.ex(f"INSERT INTO {t} VALUES (-1, 0)")
+                if st == "ok":
+                    break
+                if ssx != "40001":
+                    raise RuntimeError(f"d seed {t}: {ssx} {msg}")
+                time.sleep(0.4)
+            cc0.close()
             barrier = threading.Barrier(2)
+            done = threading.Event()
 
             def copier():
                 cc = None
@@ -877,6 +900,7 @@ def scenario_d(procs, leader):
                     except Exception:
                         pass
                 finally:
+                    done.set()
                     if cc:
                         try:
                             cc.c.autocommit = True
@@ -884,37 +908,63 @@ def scenario_d(procs, leader):
                             pass
                         cc.close()
 
+            pc = C(PG[leader])
             th = threading.Thread(target=copier, daemon=True)
             th.start()
             barrier.wait(timeout=30)
-            time.sleep(random.uniform(0.0, 0.03))
-            cc = C(PG[leader])
-            cancel = cc.ex(f"SELECT pg_cancel_backend({info.get('pid', 0)})")
-            cc.close()
+            cancel = ("not-attempted", None)
+            observed = None
+            t_poll = time.time()
+            while not done.is_set() and time.time() - t_poll < 180:
+                pid = info.get("pid", 0)
+                try:
+                    pc.cur.execute(
+                        f"SELECT state, query FROM pg_stat_activity WHERE pid = {pid}"
+                    )
+                    rows = pc.cur.fetchall()
+                except Exception:
+                    rows = []
+                if rows and rows[0][0] == "active" and str(rows[0][1]).upper().startswith("COMMIT"):
+                    observed = (rows[0][0], str(rows[0][1])[:60])
+                    try:
+                        pc.cur.execute(f"SELECT pg_cancel_backend({pid})")
+                        crow = pc.cur.fetchall()
+                        cancel = ("ok", None, bool(crow and crow[0][0]))
+                    except Exception as e:
+                        cancel = ("err", sqlstate(e), str(e)[:80])
+                    break
+            if cancel[0] == "not-attempted":
+                cancel = ("missed", None)
+            info["cancel"] = cancel
+            info["observed"] = observed
+            pc.close()
             th.join(timeout=180)
             if th.is_alive():
                 FAILS.append(f"d-r{rnd} HANG cancel_commit")
                 raise RuntimeError("d hang")
-            info["cancel"] = cancel
             ok, rows, detail = converge(t, timeout=120)
             anomalies = []
             if not ok:
                 anomalies.append(f"NODES-DIVERGED {detail}")
                 cnt = -1
             else:
-                cnt = len(rows)
+                if info.get("cancel", (None,))[0] != "ok":
+                    anomalies.append(f"CANCEL-NOT-DELIVERED {info.get('cancel')}")
+                seed = [v for a, v in rows if a == -1]
+                if seed != [0]:
+                    anomalies.append(f"SEED-ROW-MISSING seed={seed}")
+                copy_rows = [(a, v) for a, v in rows if a != -1]
+                cnt = len(copy_rows)
                 if cnt not in (0, n):
                     anomalies.append(f"PARTIAL-COMMIT count={cnt}/{n}")
-                tags = {v for _, v in rows}
+                tags = {v for _, v in copy_rows}
                 if tags - {1}:
                     anomalies.append(f"BAD-TAG {tags}")
             if info.get("commit", (None,))[0] == "ok" and ok and cnt != n:
                 anomalies.append(f"COMMIT-OK-BUT-count={cnt}")
-            if ok and cnt not in (0, n):
-                pass
             if anomalies:
                 FAILS.append(f"d-r{rnd} v0 " + " | ".join(anomalies)[:700])
-            print(f"d-r{rnd} v0 ok={not anomalies} count={cnt} info={info}", flush=True)
+            print(f"d-r{rnd} v0 ok={not anomalies} count={cnt} n={n} info={info}", flush=True)
         elif variant == 1:
             # tx A COPY then ROLLBACK racing tx B COPY same keys then COMMIT
             res = {}
