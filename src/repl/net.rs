@@ -35,6 +35,7 @@ use super::log::{decode_frame_bytes, encode_frame_bytes};
 use super::snapshot::{create_snapshot, SnapshotManifest, SnapshotReceiver};
 use super::state::{ReplState, Role};
 use crate::error::{Error, Result};
+use crate::LogRecord;
 
 /// Replication protocol version. v2 (mutual authentication +
 /// per-frame MAC/sequence) replaced v1 (client proof only, CRC-only
@@ -1830,6 +1831,33 @@ async fn follower_session(
                 let mut r = Reader::new(&body);
                 let count = r.u32().unwrap_or(0);
                 let mut diverged = false;
+                // F1 (durability audit): append the whole frame
+                // first, wait for ONE group-commit fsync wave
+                // (`wait_synced_through`), and only then apply and
+                // ack. Previously this path applied and acked
+                // straight off `append_at` under `WalSync::Batch`,
+                // so a replica ack rested on page-cache bytes and
+                // kept flowing after a sticky WAL sync failure —
+                // `--ack-mode replicas=N` client-acks were not
+                // power-loss durable on the replica copy. Holding
+                // the wait until here keeps one fsync per frame
+                // (the leader ships up to 128 records per frame),
+                // not one per record.
+                //
+                // Hold the repl write lock across the overlap
+                // re-checks, `append_at`, the sync wait, and apply:
+                // a concurrent manual `promote` also takes it for
+                // its whole truncate-tail + TermStart-append +
+                // apply sequence. Without the lock spanning
+                // append_at, promote could truncate this record's
+                // seq and reuse it for TermStart between our WAL
+                // append and our apply — the stale record would
+                // then apply ghost rows the new leader's log does
+                // not contain (promote's truncation narrowed that
+                // race to append-vs-apply; this closes it).
+                let _repl_lock = engine.repl_write_lock().lock();
+                let mut to_apply: Vec<LogRecord> = Vec::new();
+                let mut appended_through: u64 = 0;
                 for _ in 0..count {
                     let frame_bytes = match r.bytes() {
                         Ok(b) => b,
@@ -1849,19 +1877,6 @@ async fn follower_session(
                             return Err(refuse_undecodable_record(state, &e));
                         }
                     };
-                    // Hold the repl write lock across the overlap
-                    // re-check, `append_at`, and apply: a concurrent
-                    // manual `promote` also takes it for its whole
-                    // truncate-tail + TermStart-append + apply
-                    // sequence. Without the lock spanning append_at,
-                    // promote could truncate this record's seq and
-                    // reuse it for TermStart between our WAL append
-                    // and our apply — the stale record would then
-                    // apply ghost rows the new leader's log does not
-                    // contain (promote's truncation narrowed that
-                    // race to append-vs-apply; this closes it).
-                    // The lock drops at every continue/break below.
-                    let _repl_lock = engine.repl_write_lock().lock();
                     // Divergence: overlapping seq whose record differs
                     // from ours at the same seq (see
                     // `overlap_record_diverged`).
@@ -1882,7 +1897,9 @@ async fn follower_session(
                     }
                     if let Some(wal) = state.wal() {
                         match wal.append_at(&record) {
-                            Ok(_) => {}
+                            Ok(_) => {
+                                appended_through = appended_through.max(record.seq);
+                            }
                             Err(Error::LogGap(_)) => {
                                 // Out of order: will resubscribe below.
                                 continue;
@@ -1899,7 +1916,24 @@ async fn follower_session(
                     } else {
                         return Err(Error::Repl("follower WAL not open".into()));
                     }
-                    match engine.apply_log_record_locked(&record) {
+                    to_apply.push(record);
+                }
+                // Durable before apply/ack: one fsync wave covers
+                // the frame. On failure (including a sticky
+                // `sync_error` from an earlier wave) the session
+                // ends WITHOUT an ack for this frame — the leader
+                // treats the replica as not acked and the client
+                // write is not acked on this copy. Appended-but-
+                // unapplied records stay in the WAL; the resend
+                // after reconnect finds them as duplicates
+                // (`append_at` Ok(false)), re-waits, and applies.
+                if appended_through > 0 {
+                    if let Some(wal) = state.wal() {
+                        wal.wait_synced_through(appended_through)?;
+                    }
+                }
+                for record in &to_apply {
+                    match engine.apply_log_record_locked(record) {
                         Ok(()) => {}
                         Err(Error::LogGap(_)) => {
                             // Store position moved (e.g. torn recovery needed
@@ -1948,6 +1982,7 @@ async fn follower_session(
                         let _ = state.set_term(record.term);
                     }
                 }
+                drop(_repl_lock);
                 // Our ack tells the leader it may client-ack up to
                 // here: raise the cross-term acked floor before
                 // sending (see `ReplState::note_own_ack`).

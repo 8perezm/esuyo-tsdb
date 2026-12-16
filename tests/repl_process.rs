@@ -713,7 +713,13 @@ fn tree_files(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
                 visit(base, &path, out);
             } else if path.is_file() {
                 // `.gidx` is a lazily-built derived cache, not layout.
-                if path.to_string_lossy().ends_with(".gidx") {
+                // `.checksums` likewise records this node's publish-
+                // time column lengths/CRCs (prefix semantics cover
+                // later tail appends), so its bytes legitimately
+                // differ with publish/checkpoint timing per node.
+                if path.to_string_lossy().ends_with(".gidx")
+                    || path.file_name().is_some_and(|n| n == ".checksums")
+                {
                     continue;
                 }
                 let rel = path

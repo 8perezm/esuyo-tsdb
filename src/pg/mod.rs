@@ -1867,6 +1867,12 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             "53100"
         }
+        // F3 (durability audit): corrupt on-disk data files are
+        // data_corrupted (XX001), a corrupt replication log is
+        // XX002 — both distinct from the generic internal XX000 so
+        // operators can tell media corruption from engine bugs.
+        EngineError::CorruptColumnFile(_) => "XX001",
+        EngineError::CorruptLog(_) => "XX002",
         _ => "XX000",
     };
     err_info(code, e.to_string())
@@ -8928,6 +8934,18 @@ mod tests {
         assert_eq!(
             code_of(&EngineError::SchemaMismatch("extra column".to_string())),
             "55000"
+        );
+        // F3 (durability audit): corrupt data files are XX001,
+        // a corrupt replication log is XX002.
+        assert_eq!(
+            code_of(&EngineError::CorruptColumnFile(
+                "px checksum mismatch".to_string()
+            )),
+            "XX001"
+        );
+        assert_eq!(
+            code_of(&EngineError::CorruptLog("divergent Append".to_string())),
+            "XX002"
         );
         assert_eq!(
             code_of(&EngineError::TypeError(

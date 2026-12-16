@@ -217,6 +217,13 @@ pub fn write_attrs_atomic_full(
         f.sync_all()?;
     }
     std::fs::rename(&tmp, dir.join(".attrs"))?;
+    // F5 (durability audit): strict dir sync, mirroring
+    // `write_attrs_atomic_cluster`. ALTER publish rewrites `.attrs`
+    // alongside the CURRENT/`.schema` flips; without the dir sync
+    // the rename could revert after power loss while the other
+    // publish steps survive, resurrecting stale sorted/grouped/
+    // cluster flags.
+    crate::partition::sync_dir(dir)?;
     Ok(())
 }
 
