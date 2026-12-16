@@ -33,6 +33,10 @@ struct Job {
     expected_desc: Option<LayoutDesc>,
     attempts: u32,
     explicit: bool,
+    /// Per-date layout guard held for the whole job (detached from
+    /// the scheduling thread): excludes a MOVE of `date` while the
+    /// vacuum builds/publishes against `root`.
+    layout: Option<crate::tiering::TierLayoutGuard>,
     done: DoneSignal,
     /// Log seq of the `VacuumPartition` record that scheduled this
     /// job (0 = standalone/explicit): clamped in the engine's seal
@@ -67,6 +71,9 @@ fn err_tuple(e: &Error) -> (std::io::ErrorKind, String) {
 type DoneSignal = Arc<(Mutex<VacDone>, Condvar)>;
 
 struct Slot {
+    /// Engine data root (hot root) this partition belongs to; lets
+    /// `wait_all_settled` find slots after their partition moved tier.
+    engine_root: PathBuf,
     done: DoneSignal,
     /// Tombstone rows the pending publish will remove (0 = no barrier).
     vacuum: u64,
@@ -240,6 +247,7 @@ fn new_done() -> DoneSignal {
 fn schedule(
     handle: Arc<crate::sql::catalog::TableHandle>,
     table: Table,
+    engine_root: PathBuf,
     root: PathBuf,
     date: Date,
     schema: Vec<ColumnDef>,
@@ -247,12 +255,14 @@ fn schedule(
     expected_desc: Option<LayoutDesc>,
     explicit: bool,
     record_seq: u64,
+    layout: Option<crate::tiering::TierLayoutGuard>,
 ) {
     let c = coord();
     let key = (root.clone(), date);
     let vacuum = fence_vacuum(&fence);
     let mut state = c.state.lock().expect("bg-vacuum state");
     let slot = state.slots.entry(key).or_insert_with(|| Slot {
+        engine_root: engine_root.clone(),
         done: new_done(),
         vacuum: 0,
         queued: false,
@@ -291,6 +301,7 @@ fn schedule(
         expected_desc,
         attempts: 0,
         explicit,
+        layout: layout.map(crate::tiering::TierLayoutGuard::into_detached),
         done: Arc::clone(&done),
         record_seq,
     };
@@ -322,17 +333,54 @@ pub(crate) fn schedule_handle_at(
     record_seq: u64,
     expected_desc: Option<LayoutDesc>,
 ) -> Result<()> {
+    schedule_handle_inner(handle, date, explicit, record_seq, expected_desc, false)
+}
+
+/// Best-effort background auto-vacuum: skips instead of blocking when a
+/// MOVE of `date` is in flight (never block under a commit/write guard).
+pub(crate) fn schedule_handle_auto(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    date: Date,
+) -> Result<()> {
+    schedule_handle_inner(handle, date, false, 0, None, true)
+}
+
+fn schedule_handle_inner(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    date: Date,
+    explicit: bool,
+    record_seq: u64,
+    expected_desc: Option<LayoutDesc>,
+    best_effort: bool,
+) -> Result<()> {
     if handle.is_in_memory() {
         return Ok(()); // mem DELETE already reclaims at publish
     }
     let Some(table) = handle.disk_table_clone() else {
         return Ok(());
     };
+    // Take the layout guard BEFORE resolving the partition root so a
+    // concurrent MOVE cannot switch the tier under this job (M11).
+    let layout = match table.tier_registry() {
+        Some(reg) => {
+            let guard = if best_effort {
+                match reg.try_begin_layout(date) {
+                    Some(g) => g,
+                    None => return Ok(()),
+                }
+            } else {
+                reg.begin_layout(date)
+            };
+            Some(guard)
+        }
+        None => None,
+    };
     let root = table.partition_path_bg(date);
     let fence = crate::vacuum::vacuum_fence_of(&root, handle.schema(), handle.schema_version())?;
     schedule(
         Arc::clone(&handle),
-        table,
+        table.clone(),
+        table.bg_root(),
         root,
         date,
         handle.schema().to_vec(),
@@ -340,6 +388,7 @@ pub(crate) fn schedule_handle_at(
         expected_desc,
         explicit,
         record_seq,
+        layout,
     );
     Ok(())
 }
@@ -389,7 +438,7 @@ pub fn wait_all_settled(root: &Path) {
             state
                 .slots
                 .iter()
-                .filter(|((r, _), _)| r.starts_with(root))
+                .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
                 .map(|(_, s)| Arc::clone(&s.done))
                 .filter(|sig| !signal_done(sig))
                 .collect()
@@ -580,6 +629,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 expected_desc: job.expected_desc,
                 attempts: job.attempts,
                 explicit: job.explicit,
+                layout: job.layout.take(),
                 done: Arc::clone(&job.done),
                 record_seq: job.record_seq,
             };

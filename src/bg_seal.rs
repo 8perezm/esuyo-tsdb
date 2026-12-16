@@ -84,6 +84,10 @@ struct Job {
     cluster_col: String,
     fence: Fence,
     attempts: u32,
+    /// Per-date layout guard held for the whole job (detached from the
+    /// scheduling thread): keeps a MOVE of `date` from taking its copy
+    /// snapshot / switching the tier while the seal builds/publishes.
+    _layout: Option<crate::tiering::TierLayoutGuard>,
     /// Explicit SEAL propagates build/publish errors to the caller and
     /// does not retry (the caller may inspect/retry itself); auto-seal
     /// always retries because it is best-effort.
@@ -128,6 +132,10 @@ type DoneSignal = Arc<(Mutex<SealDone>, Condvar)>;
 
 struct Slot {
     generation: u64,
+    /// Engine data root this partition belongs to (hot root). Used by
+    /// `wait_all`/`wait_all_settled` to find partitions that were moved
+    /// to another tier after scheduling (M11).
+    engine_root: PathBuf,
     done: DoneSignal,
     /// Tombstones this partition's pending seal will vacuum out
     /// (physical rows it will remove). Reserve/apply paths wait out
@@ -450,6 +458,7 @@ fn fence_vacuum(fence: &Fence) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn schedule(
     target: Target,
+    engine_root: PathBuf,
     root: PathBuf,
     date: Date,
     schema: Vec<ColumnDef>,
@@ -457,6 +466,7 @@ fn schedule(
     fence: Fence,
     fail_fast: bool,
     record_seq: u64,
+    layout: Option<crate::tiering::TierLayoutGuard>,
 ) {
     let c = coord();
     let key = (root.clone(), date);
@@ -464,6 +474,7 @@ fn schedule(
     let mut state = c.state.lock().expect("bg-seal state");
     let slot = state.slots.entry(key).or_insert_with(|| Slot {
         generation: 0,
+        engine_root: engine_root.clone(),
         done: Arc::new((
             Mutex::new(SealDone {
                 done: false,
@@ -560,6 +571,7 @@ fn schedule(
         cluster_col,
         fence,
         attempts: 0,
+        _layout: layout.map(crate::tiering::TierLayoutGuard::into_detached),
         fail_fast,
         done: Arc::clone(&done),
         record_seq,
@@ -597,6 +609,15 @@ pub(crate) fn schedule_table(table: &Table, date: Date) {
     let Some(cluster_col) = table.cluster_by().map(str::to_string) else {
         return;
     };
+    // Best-effort auto-seal: never block an INSERT that is already
+    // holding a TierWriteGuard/commit guard on an in-flight MOVE.
+    let layout = match table.tier_registry() {
+        Some(reg) => match reg.try_begin_layout(date) {
+            Some(g) => Some(g),
+            None => return,
+        },
+        None => None,
+    };
     let root = table.partition_path_bg(date);
     let fence = match fence_of(&root, table, table.schema_version()) {
         Ok(f) => f,
@@ -604,6 +625,7 @@ pub(crate) fn schedule_table(table: &Table, date: Date) {
     };
     schedule(
         Target::Table(table.clone()),
+        table.bg_root(),
         root,
         date,
         table.schema().to_vec(),
@@ -611,6 +633,7 @@ pub(crate) fn schedule_table(table: &Table, date: Date) {
         fence,
         false,
         0,
+        layout,
     );
 }
 
@@ -624,6 +647,17 @@ pub(crate) fn schedule_handle(
     schedule_handle_at(handle, date, explicit, 0, None, None)
 }
 
+/// Best-effort background auto-seal scheduled from SQL INSERT/COPY
+/// (`auto_seal_older_bg`): skips instead of blocking when a MOVE is in
+/// flight for `date` (the caller may hold a commit/write guard for a
+/// different date and layout guard waits must never nest under them).
+pub(crate) fn schedule_handle_auto(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    date: Date,
+) -> Result<()> {
+    schedule_handle_inner(handle, date, false, 0, None, None, true)
+}
+
 /// [`schedule_handle`] with the applying record's log seq, for
 /// duplicate-delivery dedup (see `Slot::last_record_seq`).
 pub(crate) fn schedule_handle_at(
@@ -633,6 +667,27 @@ pub(crate) fn schedule_handle_at(
     record_seq: u64,
     target_rows: Option<u64>,
     expected_epoch: Option<u64>,
+) -> Result<()> {
+    schedule_handle_inner(
+        handle,
+        date,
+        explicit,
+        record_seq,
+        target_rows,
+        expected_epoch,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_handle_inner(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    date: Date,
+    explicit: bool,
+    record_seq: u64,
+    target_rows: Option<u64>,
+    expected_epoch: Option<u64>,
+    best_effort: bool,
 ) -> Result<()> {
     if handle.is_in_memory() {
         // In-memory seals are pure in-place work (no generation files);
@@ -653,13 +708,33 @@ pub(crate) fn schedule_handle_at(
     let Some(cluster_col) = handle.seal_column_for_date(date) else {
         return Ok(());
     };
+    // Acquire the layout guard BEFORE resolving the partition root and
+    // reading its fence: MOVE must wait while this job builds/publishes
+    // so `root` cannot switch tiers underneath it (M11). Explicit and
+    // replicated paths block until any in-flight MOVE settles; the
+    // auto-seal path skips (best-effort) rather than blocking.
+    let layout = match table.tier_registry() {
+        Some(reg) => {
+            let guard = if best_effort {
+                match reg.try_begin_layout(date) {
+                    Some(g) => g,
+                    None => return Ok(()),
+                }
+            } else {
+                reg.begin_layout(date)
+            };
+            Some(guard)
+        }
+        None => None,
+    };
     let root = table.partition_path_bg(date);
     let mut fence = fence_of(&root, &table, handle.schema_version())?;
     fence.target_rows = target_rows.map(|n| n as usize);
     fence.expected_epoch = expected_epoch;
     apply_target(&mut fence);
     schedule(
-        Target::Handle(Arc::clone(&handle), table),
+        Target::Handle(Arc::clone(&handle), table.clone()),
+        table.bg_root(),
         root,
         date,
         handle.schema().to_vec(),
@@ -667,6 +742,7 @@ pub(crate) fn schedule_handle_at(
         fence,
         explicit,
         record_seq,
+        layout,
     );
     Ok(())
 }
@@ -713,7 +789,7 @@ pub fn wait_all(root: &Path, timeout: Duration) -> bool {
         state
             .slots
             .iter()
-            .filter(|((r, _), _)| r.starts_with(root))
+            .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
             .map(|(_, s)| Arc::clone(&s.done))
             .collect()
     };
@@ -841,7 +917,7 @@ pub fn wait_all_settled(root: &Path) {
             state
                 .slots
                 .iter()
-                .filter(|((r, _), _)| r.starts_with(root))
+                .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
                 .map(|(_, s)| Arc::clone(&s.done))
                 .filter(|sig| !signal_done(sig))
                 .collect()

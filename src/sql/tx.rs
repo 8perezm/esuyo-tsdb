@@ -675,8 +675,12 @@ impl crate::Engine {
     }
 
     fn tx_partition_root(&self, table: &str, date: Date) -> Option<PathBuf> {
-        self.root()
-            .map(|r| crate::tiering::date_root_on_disk(r, date).join(table))
+        let root = self.root()?;
+        let date_root = match self.tier_registry() {
+            Some(tiers) => tiers.date_root(date),
+            None => crate::tiering::date_root_on_disk(root, date),
+        };
+        Some(date_root.join(table))
     }
 
     // -----------------------------------------------------------------------
@@ -1222,6 +1226,15 @@ impl crate::Engine {
             }
             (handle, plan)
         };
+        // N2: disk chunk landing writes per-partition files (segments /
+        // new-partition staging / InPlace tails) directly. Guard every
+        // touched date for the land phase so a concurrent MOVE cannot
+        // switch the tier or delete the directory under these files.
+        let _tier_guards = if handle.is_in_memory() {
+            Vec::new()
+        } else {
+            self.tier_write_guards(partitions.iter().map(|p| p.date))?
+        };
         // Phase B: land bytes unlocked (disk) / under lock (mem
         // vectors live in the registry). Redo-safe: InPlace lands
         // positionally via apply_append overlap-verify; staging /
@@ -1404,6 +1417,10 @@ impl crate::Engine {
         let Some((table, partitions)) = snapshot else {
             return Ok(());
         };
+        // N2: truncating in-place tails / deleting staging is a direct
+        // partition write; exclude concurrent MOVE for those dates and
+        // acquire the guards before the commit guard (total lock order).
+        let _tier_guards = self.tier_write_guards(partitions.iter().map(|(d, _, _)| *d))?;
         if let Ok(handle) = self.lookup_table(&table) {
             let _commit = handle.commit_guard();
             for (date, placement, start_row) in &partitions {
@@ -1419,7 +1436,11 @@ impl crate::Engine {
         } else if let Some(root) = self.root() {
             for (date, _, _) in &partitions {
                 // M10: tier-aware root cleanup for a dropped table.
-                let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
+                let date_root = match self.tier_registry() {
+                    Some(tiers) => tiers.date_root(*date),
+                    None => crate::tiering::date_root_on_disk(root, *date),
+                };
+                let part_root = date_root.join(&table);
                 partition::delete_tx_staging_in_partition(&part_root, txid);
             }
         }
@@ -1434,9 +1455,22 @@ impl crate::Engine {
         let Some(root) = self.root() else { return };
         // M10: sweep every tier root (hot + warm/cold), not just hot.
         let mut roots = vec![root.to_path_buf()];
-        if let Some(tiers) = self.tier_registry() {
+        let _layouts = if let Some(tiers) = self.tier_registry() {
             roots = tiers.all_roots();
-        }
+            let dates: Vec<Date> = tiers.live_date_dirs().into_keys().collect();
+            // Best-effort staging GC: do not block a MOVE (and never
+            // deadlock under an outer TierWriteGuard); a date whose
+            // MOVE is in flight is skipped and its orphan staging is
+            // collected by startup recovery.
+            Some(
+                dates
+                    .into_iter()
+                    .filter_map(|d| tiers.try_begin_layout(d))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
         for root in roots {
             let Ok(dates) = std::fs::read_dir(&root) else {
                 continue;
@@ -1567,6 +1601,15 @@ impl crate::Engine {
             self.tx_drain_pending()?;
             return Ok(Vec::new());
         }
+        // N2: explicit/COPY transaction commit is a direct partition
+        // writer (segment merges / new-partition publish / staging
+        // deletes / rollback). Hold tier write guards for every touched
+        // date, acquired BEFORE the table commit guard.
+        let _tier_guards = if handle.is_in_memory() {
+            Vec::new()
+        } else {
+            self.tier_write_guards(partitions.iter().map(|p| p.date))?
+        };
         if !handle.is_in_memory() && self.tx_already_merged(&handle, partitions)? {
             // Nothing to move. Drop the staging and the registry entry
             // without the truncation an abort would do.
@@ -1579,6 +1622,7 @@ impl crate::Engine {
             }
             self.tx_record_outcome(txid, TxOutcome::Committed);
             self.tx_rebuild_blocked();
+            drop(_tier_guards);
             self.tx_drain_pending()?;
             return Ok(Vec::new());
         }
@@ -1588,6 +1632,7 @@ impl crate::Engine {
                     self.tx_discard_registered(txid)?;
                     self.tx_record_outcome(txid, TxOutcome::PartitionClosed(part.date));
                     self.tx_rebuild_blocked();
+                    drop(_tier_guards);
                     self.tx_drain_pending()?;
                     return Ok(Vec::new());
                 }
@@ -2001,6 +2046,7 @@ impl crate::Engine {
             }
             return Err(e);
         }
+        drop(_tier_guards);
         // Release the auto-seal holds taken at chunk land for this
         // tx's in-place partitions (the tail is published now, so
         // sealing it — including by the deferred-seal drain below —
@@ -2067,6 +2113,13 @@ impl crate::Engine {
         txid: u64,
         partitions: &[TxPartitionCommit],
     ) -> Result<()> {
+        // N2: fsyncing live files + deleting staging/segments resolves
+        // the live partition root; guard the dates against a MOVE.
+        let _tier_guards = if handle.is_in_memory() {
+            Vec::new()
+        } else {
+            self.tier_write_guards(partitions.iter().map(|p| p.date))?
+        };
         if !handle.is_in_memory() {
             for part in partitions {
                 let Some(part_root) = self.tx_partition_root(handle.name(), part.date) else {
@@ -2092,6 +2145,11 @@ impl crate::Engine {
         txid: u64,
         touched: &[TxTouchedPart],
     ) -> Result<()> {
+        let _tier_guards = if handle.is_in_memory() {
+            Vec::new()
+        } else {
+            self.tier_write_guards(touched.iter().map(|t| t.date))?
+        };
         let _commit = handle.commit_guard();
         for t in touched.iter().rev() {
             if handle.is_in_memory() {
@@ -2221,6 +2279,14 @@ impl crate::Engine {
     /// are live now, which would sort a later tail into the body
     /// on this node only.
     pub(crate) fn tx_drain_pending(&self) -> Result<()> {
+        // Lock order: layout guard (needed by close/schedule below)
+        // must never be acquired while this thread already holds a
+        // TierWriteGuard — a concurrent MOVE finalization would wait
+        // on our active count while we wait on its move fence. Callers
+        // holding write guards re-invoke drain after releasing them.
+        if self.tier_write_guard_held_any() {
+            return Ok(());
+        }
         // Release the seal-watermark clamp for entries that settle
         // here (close ran, or a deterministic no-op). Seal/vacuum
         // entries stay clamped until their bg publish lands — the
@@ -2368,6 +2434,9 @@ impl crate::Engine {
                     );
                     unpend(record_seq);
                 } else {
+                    // Layout guard: close writes `.closed`/seal state
+                    // into the partition directory; exclude MOVE.
+                    let _layout = self.tier_registry().map(|t| t.begin_layout(date));
                     handle.close_partition_date(date)?;
                     unpend(record_seq);
                 }
@@ -3219,5 +3288,209 @@ mod tests {
         assert!(reg.resolved.contains(&12));
         reg.txs.remove(&11);
         assert_eq!(reg.blocked_before(), 0, "all resolved: watermark released");
+    }
+
+    /// N2: explicit SQL transactions (staged INSERT, SAVEPOINT rollback,
+    /// UPDATE publish-first, COMMIT) must take the same TierWriteGuard
+    /// as autocommit writes and must not deadlock with a concurrent
+    /// rate-limited MOVE. Before the fix, tx landing/commit bypassed the
+    /// move fence: a concurrent MOVE raced the `.seg-*` files with ENOENT
+    /// (or a drain took a layout guard while holding a write guard and
+    /// deadlocked against the MOVE waiting for active == 0).
+    #[test]
+    fn n2_explicit_tx_savepoint_update_commit_during_move() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hot = dir.path().join("hot");
+        let warm = dir.path().join("warm");
+        let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(i64, i64), String>>();
+        let hot_bg = hot.clone();
+        let warm_bg = warm.clone();
+        std::thread::spawn(move || {
+            let engine = match crate::Engine::open_with_options(
+                &hot_bg,
+                crate::EngineOptions {
+                    tiers: vec![("warm".to_string(), warm_bg.clone())],
+                    tier_move_rate_bytes_per_sec: 12_000,
+                    ..Default::default()
+                },
+            ) {
+                Ok(e) => Arc::new(e),
+                Err(e) => {
+                    let _ = tx.send(Err(format!("open: {e}")));
+                    return;
+                }
+            };
+            if let Err(e) =
+                engine.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            {
+                let _ = tx.send(Err(format!("create: {e}")));
+                return;
+            }
+            for chunk in 0..6 {
+                let mut vals = String::new();
+                for j in 0..200 {
+                    let i = chunk * 200 + j;
+                    if !vals.is_empty() {
+                        vals.push_str(", ");
+                    }
+                    vals.push_str(&format!(
+                        "('2026-12-11 10:{:02}:{:02}', 'S{}', {:.2})",
+                        (i / 60) % 60,
+                        i % 60,
+                        i % 37,
+                        100.0 + (i % 100) as f64
+                    ));
+                }
+                if let Err(e) = engine.execute(&format!("INSERT INTO trades VALUES {vals}")) {
+                    let _ = tx.send(Err(format!("seed: {e}")));
+                    return;
+                }
+            }
+            let date = Date::new(2026, 12, 11).expect("date");
+            let staged = |sym: &str, px: f64| {
+                vec![(
+                    date,
+                    vec![
+                        ColumnData::Timestamp(vec![1_796_947_200_000_000_000]),
+                        ColumnData::SymbolStr(vec![Some(sym.to_string())]),
+                        ColumnData::Float(vec![px]),
+                    ],
+                )]
+            };
+            let mover = {
+                let engine = Arc::clone(&engine);
+                std::thread::spawn(move || {
+                    engine.execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+                })
+            };
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let sid = 8801u64;
+            const ROUNDS: i64 = 6;
+            for round in 0..ROUNDS {
+                engine.explicit_tx_begin(sid);
+                if let Err(e) = engine.explicit_tx_stage(
+                    sid,
+                    "trades",
+                    staged("LIVE", 1_000_000.0 + round as f64),
+                ) {
+                    let _ = tx.send(Err(format!("stage A: {e}")));
+                    return;
+                }
+                if let Err(e) = engine.explicit_tx_savepoint(sid, "sp") {
+                    let _ = tx.send(Err(format!("savepoint: {e}")));
+                    return;
+                }
+                if let Err(e) =
+                    engine.explicit_tx_stage(sid, "trades", staged("DROPPED", 2_000_000.0))
+                {
+                    let _ = tx.send(Err(format!("stage B: {e}")));
+                    return;
+                }
+                if let Err(e) = engine.explicit_tx_rollback_to_savepoint(sid, "sp") {
+                    let _ = tx.send(Err(format!("rollback to sp: {e}")));
+                    return;
+                }
+                // UPDATE inside a block publishes staged rows first, then
+                // runs immediately through the guarded write path.
+                if let Err(e) = engine
+                    .execute_in_session("UPDATE trades SET px = px + 0.5 WHERE sym = 'S0'", sid)
+                {
+                    let _ = tx.send(Err(format!("update: {e}")));
+                    return;
+                }
+                if let Err(e) = engine.explicit_tx_stage(
+                    sid,
+                    "trades",
+                    staged("LIVE", 3_000_000.0 + round as f64),
+                ) {
+                    let _ = tx.send(Err(format!("stage C: {e}")));
+                    return;
+                }
+                match engine.explicit_tx_commit(sid, None) {
+                    Ok(1) => {}
+                    Ok(n) => {
+                        let _ = tx.send(Err(format!("commit round {round}: published {n}")));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("commit round {round}: {e}")));
+                        return;
+                    }
+                }
+            }
+            if let Err(e) = mover.join().expect("mover thread") {
+                let _ = tx.send(Err(format!("move: {e}")));
+                return;
+            }
+            let text_count = |sql: &str| -> std::result::Result<i64, String> {
+                match engine.execute(sql) {
+                    Ok(crate::QueryResult::Rows(rs)) => rs.to_text_rows()[0][0]
+                        .as_deref()
+                        .ok_or_else(|| "null count".to_string())?
+                        .parse::<i64>()
+                        .map_err(|e| format!("count parse: {e}")),
+                    Ok(other) => Err(format!("unexpected result: {other:?}")),
+                    Err(e) => Err(format!("query {sql}: {e}")),
+                }
+            };
+            let total = match text_count("SELECT COUNT(*) FROM trades") {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let live = match text_count("SELECT COUNT(*) FROM trades WHERE sym = 'LIVE'") {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let dropped = match text_count("SELECT COUNT(*) FROM trades WHERE sym = 'DROPPED'") {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            if dropped != 0 {
+                let _ = tx.send(Err(format!("savepoint discarded rows visible: {dropped}")));
+                return;
+            }
+            let _ = tx.send(Ok((total, live)));
+        });
+        let (total, live) = match rx.recv_timeout(std::time::Duration::from_secs(45)) {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => panic!("{e}"),
+            Err(_) => panic!(
+                "explicit tx + MOVE deadlocked or exceeded 45s (tx holding a tier \
+                 write guard waited on the MOVE that waits for active == 0)"
+            ),
+        };
+        assert_eq!(
+            live, 12,
+            "each round publishes A (via UPDATE) and C (via COMMIT)"
+        );
+        assert_eq!(total, 1200 + 12, "seed + committed explicit-tx rows");
+        assert!(
+            warm.join("2026.12.11").join("trades").is_dir(),
+            "move landed in warm"
+        );
+        assert!(
+            !hot.join("2026.12.11").exists(),
+            "source removed after move"
+        );
+        let journals: Vec<_> = std::fs::read_dir(&hot)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        n.starts_with(".tier-move-") && n.ends_with(".journal")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(journals.is_empty(), "no journal left: {journals:?}");
     }
 }

@@ -38,7 +38,7 @@ use crate::symbol::SymbolDictionary;
 use crate::table::Table;
 use crate::types::{
     read_schema_file, read_schema_file_full, schema_file_is_empty, validate_name, validate_schema,
-    ColumnDef,
+    ColumnDef, Date,
 };
 
 /// Identity of a lock file (device + inode / volume + file id),
@@ -1049,6 +1049,12 @@ impl Database {
             let schema = read_schema_file(&root.join(".schema")).ok();
             cleanup_partition_generations(root, schema.as_deref())?;
         }
+        // N1: repair stale per-partition `.schema` left behind in another
+        // tier by an earlier schema-changing DDL (e.g. ADD COLUMN before
+        // partition scans were tier-aware). Promotes the highest-version
+        // partition schema and fills the stale partitions through the
+        // idempotent REPAIR path so an already-damaged store opens.
+        self.repair_stale_tier_schemas()?;
         // Design §18 steps 4-5: tombstone pointer validation +
         // inert/orphan GC, stated against the recovered physical row
         // counts and the post-cleanup live generation. Partitions
@@ -1080,6 +1086,99 @@ impl Database {
             }
         }
         Ok(reports)
+    }
+
+    /// Repair partitions whose `.schema` lags the table's authoritative
+    /// schema across tiers (N1). Scans live date dirs in every tier; a
+    /// single table whose partitions disagree resolves the highest
+    /// `(schema version, column count)` as authoritative and fills each
+    /// stale partition's missing columns from that schema's defaults,
+    /// rewriting `.schema`. Divergent same-version schemas or
+    /// incompatible columns are left untouched for the normal open error
+    /// (never guess).
+    fn repair_stale_tier_schemas(&self) -> Result<()> {
+        let mut by_table: std::collections::BTreeMap<String, Vec<(Date, PathBuf)>> =
+            std::collections::BTreeMap::new();
+        for (date, table, path) in self.tiers.live_partition_dirs() {
+            if path.join(".schema").exists() {
+                by_table.entry(table).or_default().push((date, path));
+            }
+        }
+        if by_table.is_empty() {
+            return Ok(());
+        }
+        let planner = crate::Engine::in_memory();
+        let ctx = crate::schema_alter::AlterCtx::for_database(self, &planner);
+        for (table, dirs) in by_table {
+            struct Info {
+                columns: Vec<ColumnDef>,
+                version: u64,
+                table_id: Option<u64>,
+            }
+            let mut infos: Vec<Info> = Vec::new();
+            let mut unreadable = false;
+            for (_date, path) in dirs {
+                match read_schema_file_full(&path.join(".schema")) {
+                    Ok(parsed) => infos.push(Info {
+                        columns: parsed.columns,
+                        version: parsed.version,
+                        table_id: parsed.table_id,
+                    }),
+                    Err(_) => unreadable = true,
+                }
+            }
+            if unreadable || infos.len() < 2 {
+                continue;
+            }
+            let best_idx = infos
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, i)| (i.version, i.columns.len()))
+                .map(|(idx, _)| idx)
+                .expect("non-empty");
+            let best_version = infos[best_idx].version;
+            let best_cols = infos[best_idx].columns.clone();
+            let best_id = infos[best_idx].table_id.unwrap_or(0);
+            let mut conflict = false;
+            let mut needs_repair = false;
+            for (idx, info) in infos.iter().enumerate() {
+                if idx == best_idx {
+                    continue;
+                }
+                if info.version == best_version {
+                    if info.columns != best_cols {
+                        conflict = true;
+                        break;
+                    }
+                    continue;
+                }
+                // Older partition: every column it has must match the
+                // authoritative column by id/name/type (a compatible
+                // subset). Anything else is real divergence, not lag.
+                let compatible = info.columns.iter().all(|pc| {
+                    best_cols
+                        .iter()
+                        .any(|bc| bc.id == pc.id && bc.name == pc.name && bc.ty == pc.ty)
+                });
+                if !compatible {
+                    conflict = true;
+                    break;
+                }
+                needs_repair = true;
+            }
+            if conflict || !needs_repair {
+                continue;
+            }
+            crate::schema_alter::repair_partitions_fs(
+                self.root(),
+                &table,
+                &best_cols,
+                best_id,
+                best_version,
+                &ctx.interner,
+            )?;
+        }
+        Ok(())
     }
 
     /// Close the symbol dictionary writer (releasing the `sym` handle),

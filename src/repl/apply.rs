@@ -903,24 +903,56 @@ impl crate::Engine {
         let Some(state) = self.replication() else {
             return;
         };
+        // R1: a filesystem-wide `syncfs` flushes every dirty page; while
+        // a large tier MOVE is copying data that takes hundreds of ms
+        // and would stall this writer. Defer the throttled periodic
+        // checkpoint without consuming the claim slot; the next write
+        // after the move retries, and apply-time durability checkpoints
+        // (schema epochs, delete commit, vacuum) stay synchronous.
+        if self.tier_move_in_progress() {
+            return;
+        }
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
-        let _ = self.checkpoint_applied();
+        // Run the periodic checkpoint off the writer path: sample the
+        // applied seq, sync asynchronously, then certify at most that
+        // seq (records applied before the sample had their buffers
+        // flushed and are on disk before `syncfs` starts). Keeps a
+        // large dirty page cache from stalling an INSERT (R1).
+        self.spawn_throttled_checkpoint(state);
     }
 
     /// [`Self::maybe_checkpoint_applied_locked`] for callers holding
-    /// no locks (pipeline finishers): claim first, then take the
-    /// write lock for the checkpoint proper.
+    /// no locks (pipeline finishers): claim first, then spawn the
+    /// asynchronous checkpoint proper.
     pub(crate) fn maybe_checkpoint_applied(&self) {
         let Some(state) = self.replication() else {
             return;
         };
+        if self.tier_move_in_progress() {
+            return;
+        }
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
-        let _lock = self.repl_write_lock().lock();
-        let _ = self.checkpoint_applied();
+        self.spawn_throttled_checkpoint(state);
+    }
+
+    /// Periodic-checkpoint worker: `syncfs` + `mark_synced_to(upto)`
+    /// on a detached thread so the triggering writer never waits on a
+    /// whole-filesystem sync (R1). `mark_synced_to` certifies only the
+    /// sequence sampled before the sync started.
+    fn spawn_throttled_checkpoint(&self, state: Arc<crate::repl::ReplState>) {
+        let Some(root) = self.root().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let upto = state.applied_seq_now();
+            if sync_filesystem(&root).is_ok() {
+                let _ = state.mark_synced_to(upto);
+            }
+        });
     }
 
     /// Work out, before anything is replayed or re-applied, which
@@ -2026,6 +2058,11 @@ impl crate::Engine {
         let root = self.root().ok_or_else(|| {
             Error::CorruptLog("DeleteCommit on an engine without a data directory".into())
         })?;
+        // N2: apply writes bitmap/pointer files directly into each
+        // touched partition. Hold tier write guards (ascending date)
+        // from before root resolution through the pointer flips so a
+        // concurrent MOVE cannot switch the tier under this apply.
+        let _tier_guards = self.tier_write_guards(partitions.iter().map(|p| p.date))?;
 
         // Validate EVERY partition before writing ANY file. The bitmap
         // bits are node-local physical positions, so a mismatch on one
@@ -2043,7 +2080,11 @@ impl crate::Engine {
         for part in partitions {
             // H2: resolve the live tier location (partition may live
             // in warm/cold) instead of hardcoding the hot root.
-            let part_root = crate::tiering::date_root_on_disk(root, part.date).join(handle.name());
+            let date_root = match handle.tier_registry() {
+                Some(tiers) => tiers.date_root(part.date),
+                None => crate::tiering::date_root_on_disk(root, part.date),
+            };
+            let part_root = date_root.join(handle.name());
             let live_layout = current_layout_desc(&part_root)?;
             if live_layout != part.layout {
                 let reason = format!(
@@ -2218,6 +2259,10 @@ impl crate::Engine {
         let root = self.root().ok_or_else(|| {
             Error::CorruptLog("UpdateCommit on an engine without a data directory".into())
         })?;
+        // N2: apply writes patch/pointer files directly into each
+        // touched partition; hold tier write guards through the flips
+        // so MOVE cannot switch tiers under this apply.
+        let _tier_guards = self.tier_write_guards(partitions.iter().map(|p| p.date))?;
 
         type UpdateApplyPlan = (
             crate::types::Date,
@@ -2230,7 +2275,11 @@ impl crate::Engine {
         for part in partitions {
             // H2: resolve the live tier location (partition may live
             // in warm/cold) instead of hardcoding the hot root.
-            let part_root = crate::tiering::date_root_on_disk(root, part.date).join(handle.name());
+            let date_root = match handle.tier_registry() {
+                Some(tiers) => tiers.date_root(part.date),
+                None => crate::tiering::date_root_on_disk(root, part.date),
+            };
+            let part_root = date_root.join(handle.name());
             let live_layout = current_layout_desc(&part_root)?;
             if live_layout != part.layout {
                 let reason = format!(

@@ -1253,6 +1253,30 @@ impl Default for MemTable {
 /// generation on append; snapshot acquisition validates generation +
 /// live row count + closed flag and refreshes (extending cached grouped
 /// indexes over the appended segment) when they diverge.
+/// Buffer-only move flush hook for one [`DiskTable`] (R1): flushes and
+/// drops the cached writer for the moving date without fsyncing the
+/// source column files. See [`crate::tiering::MoveBufferHook`].
+struct DiskMoveBufferHook {
+    table: std::sync::Weak<DiskTable>,
+}
+
+impl crate::tiering::MoveBufferHook for DiskMoveBufferHook {
+    fn drop_writer_buffers(&self, date: Date) -> Result<()> {
+        let Some(disk) = self.table.upgrade() else {
+            return Ok(());
+        };
+        let table = disk
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.drop_writer_for_date(date)
+    }
+
+    fn alive(&self) -> bool {
+        self.table.strong_count() > 0
+    }
+}
+
 pub struct DiskTable {
     table: std::sync::Mutex<Table>,
     cache: std::sync::Mutex<PartitionCacheState>,
@@ -2272,6 +2296,13 @@ impl TableHandle {
         }
     }
 
+    /// The storage-tier registry backing this handle (`None` for
+    /// in-memory tables or non-tiered databases).
+    pub(crate) fn tier_registry(&self) -> Option<Arc<crate::tiering::TierRegistry>> {
+        self.disk_table_clone()
+            .and_then(|t| t.tier_registry().cloned())
+    }
+
     /// Drop cached partition state after a background seal flip so the
     /// next reader resolves the new generation (mirrors the inline path's
     /// `disk.invalidate_date`).
@@ -2365,9 +2396,16 @@ impl TableHandle {
 
     /// Dates an auto-seal round triggered by `before` would rewrite
     /// (unsealed, unclosed, unheld, strictly older than `before`).
+    /// The internal schema-stamp sentinel (`1970.01.01`, created empty
+    /// at `CREATE TABLE`) is not a data partition and must never
+    /// consume an auto-seal round / `SealPartition` record.
     pub(crate) fn auto_seal_targets(&self, before: Date) -> Vec<Date> {
         if let TableKind::Disk(disk) = &self.kind {
-            disk.lock().auto_seal_targets(before)
+            disk.lock()
+                .auto_seal_targets(before)
+                .into_iter()
+                .filter(|d| !crate::tiering::is_schema_stamp_date(*d))
+                .collect()
         } else {
             Vec::new()
         }
@@ -2379,7 +2417,7 @@ impl TableHandle {
     /// tombstones. `Table::append` delegates here when a handle owns it.
     pub(crate) fn auto_seal_older_bg(self: &Arc<Self>, before: Date) {
         for date in self.auto_seal_targets(before) {
-            let _ = crate::bg_seal::schedule_handle(Arc::clone(self), date, false);
+            let _ = crate::bg_seal::schedule_handle_auto(Arc::clone(self), date);
         }
     }
 
@@ -3875,9 +3913,14 @@ impl TableHandle {
                 self.drop_disk_writers();
                 disk.clear_cache();
                 let dates = self.list_dates()?;
+                let _layouts = self.tier_registry().map(|t| t.begin_layout_dates(&dates));
                 for date in dates {
                     // Tier-aware: the date may live in a warm/cold root.
-                    let dir = crate::tiering::date_root_on_disk(root, date).join(&self.name);
+                    let date_root = match self.tier_registry() {
+                        Some(tiers) => tiers.date_root(date),
+                        None => crate::tiering::date_root_on_disk(root, date),
+                    };
+                    let dir = date_root.join(&self.name);
                     if dir.exists() {
                         std::fs::remove_dir_all(&dir).map_err(|e| {
                             Error::Io(std::io::Error::new(
@@ -4989,18 +5032,26 @@ impl crate::Engine {
                     }
                 }
                 table.delegate_bg_seal();
-                (
-                    TableKind::Disk(Arc::new(DiskTable {
-                        table: std::sync::Mutex::new(table),
-                        cache: std::sync::Mutex::new(PartitionCacheState::default()),
-                        capacity: self.options.partition_cache_capacity,
-                        visible: std::sync::Mutex::new(visible),
-                        deleted: std::sync::Mutex::new(deleted),
-                        updated: std::sync::Mutex::new(HashMap::new()),
-                        read_only,
-                    })),
-                    Arc::new(TableStats::default()),
-                )
+                let tier_registry = table.tier_registry().cloned();
+                let disk = Arc::new(DiskTable {
+                    table: std::sync::Mutex::new(table),
+                    cache: std::sync::Mutex::new(PartitionCacheState::default()),
+                    capacity: self.options.partition_cache_capacity,
+                    visible: std::sync::Mutex::new(visible),
+                    deleted: std::sync::Mutex::new(deleted),
+                    updated: std::sync::Mutex::new(HashMap::new()),
+                    read_only,
+                });
+                // R1: a MOVE's short finalization fence flushes this
+                // handle's cached writer via `Table::drop_writer_for_date`
+                // (userspace buffers only, no source fsync); the legacy
+                // sync hook then finds no writer for the date.
+                if let Some(reg) = tier_registry {
+                    reg.register_move_buffer_hook(Arc::new(DiskMoveBufferHook {
+                        table: Arc::downgrade(&disk),
+                    }));
+                }
+                (TableKind::Disk(disk), Arc::new(TableStats::default()))
             }
         };
         let handle = Arc::new(TableHandle {

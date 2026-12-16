@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -399,6 +399,86 @@ pub fn date_root_on_disk(hot_root: &Path, date: Date) -> PathBuf {
     }
 }
 
+// ---------------------------------------------------------------------
+// Tier-aware partition enumeration (N1)
+//
+// Every filesystem scan that looks for per-partition table artefacts
+// (ALTER build/publish/recovery, RENAME, REPAIR, temp cleanup, startup
+// schema repair) must see the tier that actually holds each date.
+// These helpers are the single source of truth for that walk. They
+// work both against the live registry and from the persisted tier /
+// location files (journal recovery / offline tools).
+
+/// Tier roots (hot + persisted non-hot) derived from disk config.
+fn persisted_tier_map(hot_root: &Path) -> BTreeMap<String, PathBuf> {
+    let mut map = BTreeMap::new();
+    map.insert(HOT_TIER.to_string(), hot_root.to_path_buf());
+    for (name, root) in load_persisted_tiers(hot_root) {
+        map.insert(name, root);
+    }
+    map
+}
+
+/// Live date -> date directory, given a tier map and placement map.
+/// Each date resolves to the root named by its placement (hot when
+/// unrecorded); a date directory found only in another tier is kept as
+/// a fallback, matching [`Database::root_subdirs`].
+fn live_date_dirs_from(
+    tiers: &BTreeMap<String, PathBuf>,
+    locations: &BTreeMap<Date, String>,
+) -> BTreeMap<Date, PathBuf> {
+    let mut chosen: BTreeMap<Date, PathBuf> = BTreeMap::new();
+    let mut fallback: BTreeMap<Date, PathBuf> = BTreeMap::new();
+    for (name, root) in tiers {
+        let Ok(rd) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Ok(date) = Date::parse(&entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let is_live = match locations.get(&date) {
+                Some(tier) => tier == name,
+                None => name == HOT_TIER,
+            };
+            if is_live {
+                chosen.insert(date, path);
+            } else {
+                fallback.entry(date).or_insert(path);
+            }
+        }
+    }
+    for (date, path) in fallback {
+        chosen.entry(date).or_insert(path);
+    }
+    chosen
+}
+
+/// Tier-aware live date directories derived from the persisted config
+/// under `hot_root` (for recovery/journal paths that only have a root).
+pub fn live_date_dirs_on_disk(hot_root: &Path) -> BTreeMap<Date, PathBuf> {
+    let tiers = persisted_tier_map(hot_root);
+    let locations = load_persisted_locations(hot_root);
+    live_date_dirs_from(&tiers, &locations)
+}
+
+/// Live partition dirs `(date, path)` of `table` across every tier,
+/// ascending by date. This is the tier-aware replacement for scanning
+/// `<hot>/<date>/<table>` directly.
+pub fn live_table_partition_dirs_on_disk(hot_root: &Path, table: &str) -> Vec<(Date, PathBuf)> {
+    live_date_dirs_on_disk(hot_root)
+        .into_iter()
+        .filter_map(|(date, date_dir)| {
+            let part = date_dir.join(table);
+            part.is_dir().then_some((date, part))
+        })
+        .collect()
+}
+
 /// Whether a relative backup path is tiering node-local state that
 /// must not travel into a backup/snapshot (the restore collapses every
 /// partition onto the hot root, so placement/config files are
@@ -412,6 +492,18 @@ pub fn is_tier_state_rel(rel: &str) -> bool {
         || rel.starts_with(".tiers.tmp")
         || rel.starts_with(".tier-policy.tmp")
         || rel.split(['/', '\\']).any(|c| c == STAGING_DIR)
+        // Transient atomic-write temps from concurrent derived-state
+        // builders (index sidecars, attribute group/parted indexes):
+        // never valid backup/snapshot input, and a builder may rename
+        // them away mid-copy.
+        || rel.split(['/', '\\']).any(|c| {
+            c.ends_with(".sidx.tmp")
+                || c.ends_with(".gidx.tmp")
+                || c.ends_with(".parted.tmp")
+                || c == ".attrs.tmp"
+                || c.ends_with(".cluster.tmp")
+                || c.ends_with(".primarykey.tmp")
+        })
 }
 
 /// Canonical absolute form for nesting checks (best effort).
@@ -485,6 +577,20 @@ fn absolute_tier_root(path: &Path) -> Result<PathBuf> {
 pub trait FlushHook: Send + Sync {
     /// Sync + drop the cached writer for `date`, if any.
     fn flush_date(&self, date: Date) -> Result<()>;
+    /// Whether the owning table is still alive.
+    fn alive(&self) -> bool;
+}
+
+/// A cheaper move-finalization flush hook: flush userspace writer
+/// buffers and drop the cached writer for `date` WITHOUT fsyncing the
+/// source column files (the destination catch-up copy fsyncs those).
+/// R1: called before the legacy [`FlushHook`]s inside the short writer
+/// fence, so a catalog table's legacy sync hook finds the writer
+/// already removed and does no fsyncs; tables without a buffer hook
+/// keep the legacy sync behaviour. Weak: pruned when the owner dies.
+pub trait MoveBufferHook: Send + Sync {
+    /// Flush userspace buffers + drop the cached writer for `date`.
+    fn drop_writer_buffers(&self, date: Date) -> Result<()>;
     /// Whether the owning table is still alive.
     fn alive(&self) -> bool;
 }
@@ -617,18 +723,51 @@ pub struct MoveOutcome {
 /// The shared tier registry: tier roots, the live date->tier map,
 /// move fencing/pinning, policy, and metrics. One per [`crate::Database`],
 /// shared (`Arc`) with every [`crate::Table`] it creates.
+///
+/// Lock ordering (N2 / R1), always acquired in this order:
+///   layout guard (per-date) -> TierWriteGuard / tx pin (per-date,
+///   ascending date order) -> table commit guard -> PK guard -> seal.
+/// A MOVE takes `move_in_progress` for the whole move (which blocks new
+/// layout guards and snapshots, not writers), then for the short
+/// finalization phase sets `move_wanted` and waits for `active == 0`
+/// *before* inserting `moving` (never holding `moving` while waiting),
+/// flushes writer caches, catches up the copy and switches location,
+/// then releases `moving` before any pin wait / source deletion.
 #[derive(Default)]
 struct WriteState {
-    /// Dates with a move in flight. A move inserted here fences every
-    /// later writer of that date.
+    /// Dates with a MOVE in flight for the whole operation (copy +
+    /// finalization). Rejects concurrent moves of the same date,
+    /// blocks layout ops and the snapshot fence; writers may continue.
+    move_in_progress: HashSet<Date>,
+    /// Short finalization fence: writers wait while this contains the
+    /// date (set only after `active` drained to zero).
     moving: HashSet<Date>,
-    /// Per-date count of writers that have passed the fence and are
-    /// inside their append path. A move waits until this reaches zero
-    /// before flushing/copying, so no append can straddle a switch.
+    /// Fairness signal: set before waiting for active writers to drain
+    /// so new writers queue instead of extending the drain forever.
+    move_wanted: HashSet<Date>,
+    /// Per-date count of writers/transactions inside their write path.
+    /// A MOVE waits until this reaches zero in the finalization phase so
+    /// no write can straddle catch-up/location switch.
     active: HashMap<Date, usize>,
+    /// Per-date count of in-flight layout operations (SEAL / COMPRESS /
+    /// VACUUM / ALTER / RENAME / REPAIR). A MOVE waits for zero before
+    /// taking its snapshot; layout ops wait while a MOVE is in flight.
+    layouts: HashMap<Date, usize>,
     /// Snapshots currently walking tier roots; moves wait for zero and
     /// new snapshots wait while any move is in flight (M9).
     snapshots: usize,
+}
+
+thread_local! {
+    /// Reentrant same-thread TierWriteGuard counts keyed by
+    /// (registry pointer, date): a nested write on a date the thread
+    /// already guards must bypass the finalization fence (otherwise the
+    /// MOVE would wait forever on its own thread's `active` count).
+    static HELD_WRITE_GUARDS: std::cell::RefCell<HashMap<(usize, Date), usize>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Reentrant same-thread TierLayoutGuard counts.
+    static HELD_LAYOUTS: std::cell::RefCell<HashMap<(usize, Date), usize>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 pub struct TierRegistry {
@@ -646,6 +785,7 @@ pub struct TierRegistry {
     pins_cv: Condvar,
     policy: std::sync::RwLock<Vec<(String, u64)>>,
     flush_hooks: Mutex<Vec<Arc<dyn FlushHook>>>,
+    move_buffer_hooks: Mutex<Vec<Arc<dyn MoveBufferHook>>>,
     metrics: Mutex<TierMetrics>,
     last_error: Mutex<Option<String>>,
     /// False for a read-only open: moves are refused (another process
@@ -804,6 +944,7 @@ impl TierRegistry {
             pins_cv: Condvar::new(),
             policy: std::sync::RwLock::new(policy),
             flush_hooks: Mutex::new(Vec::new()),
+            move_buffer_hooks: Mutex::new(Vec::new()),
             metrics: Mutex::new(TierMetrics::default()),
             last_error: Mutex::new(None),
             writable: AtomicBool::new(writable),
@@ -873,6 +1014,114 @@ impl TierRegistry {
         roots
     }
 
+    /// Live date directories across every tier using the live
+    /// placement map (tier-aware partition enumeration helper).
+    pub fn live_date_dirs(&self) -> BTreeMap<Date, PathBuf> {
+        let tiers: BTreeMap<String, PathBuf> = self.tiers().into_iter().collect();
+        let locations = self.locations();
+        live_date_dirs_from(&tiers, &locations)
+    }
+
+    /// Live partition directories `(date, path)` of `table` across all
+    /// tiers, ascending by date.
+    pub fn live_table_partition_dirs(&self, table: &str) -> Vec<(Date, PathBuf)> {
+        self.live_date_dirs()
+            .into_iter()
+            .filter_map(|(date, date_dir)| {
+                let part = date_dir.join(table);
+                part.is_dir().then_some((date, part))
+            })
+            .collect()
+    }
+
+    /// Every live table partition dir `(date, table, path)` across all
+    /// tiers, ascending by date then table name.
+    pub fn live_partition_dirs(&self) -> Vec<(Date, String, PathBuf)> {
+        let mut out = Vec::new();
+        for (date, date_dir) in self.live_date_dirs() {
+            let Ok(rd) = fs::read_dir(&date_dir) else {
+                continue;
+            };
+            let mut tables: Vec<(String, PathBuf)> = Vec::new();
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') {
+                    tables.push((name, path));
+                }
+            }
+            tables.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, path) in tables {
+                out.push((date, name, path));
+            }
+        }
+        out
+    }
+
+    /// Layout guard for one date: waits while a MOVE of `date` is in
+    /// flight and keeps new moves from taking their copy snapshot until
+    /// dropped. Reentrant on the same thread.
+    pub fn begin_layout(self: &Arc<Self>, date: Date) -> TierLayoutGuard {
+        let key = (Arc::as_ptr(self) as usize, date);
+        let already = HELD_LAYOUTS.with(|h| h.borrow().get(&key).copied().unwrap_or(0) > 0);
+        let mut st = crate::lock(&self.write_state);
+        if !already {
+            while st.move_in_progress.contains(&date) {
+                st = self
+                    .write_cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        *st.layouts.entry(date).or_insert(0) += 1;
+        drop(st);
+        HELD_LAYOUTS.with(|h| {
+            *h.borrow_mut().entry(key).or_insert(0) += 1;
+        });
+        TierLayoutGuard {
+            registry: Arc::clone(self),
+            date,
+            key,
+            detached: false,
+        }
+    }
+
+    /// Best-effort [`Self::begin_layout`]: returns `None` instead of
+    /// waiting when a MOVE of `date` is in flight. Used by background
+    /// auto-seal/auto-vacuum schedulers that must not block under a
+    /// table commit guard or writer guard (lock order); explicit and
+    /// replicated layout operations use the blocking variant.
+    pub fn try_begin_layout(self: &Arc<Self>, date: Date) -> Option<TierLayoutGuard> {
+        let key = (Arc::as_ptr(self) as usize, date);
+        let already = HELD_LAYOUTS.with(|h| h.borrow().get(&key).copied().unwrap_or(0) > 0);
+        let mut st = crate::lock(&self.write_state);
+        if !already && st.move_in_progress.contains(&date) {
+            return None;
+        }
+        *st.layouts.entry(date).or_insert(0) += 1;
+        drop(st);
+        HELD_LAYOUTS.with(|h| {
+            *h.borrow_mut().entry(key).or_insert(0) += 1;
+        });
+        Some(TierLayoutGuard {
+            registry: Arc::clone(self),
+            date,
+            key,
+            detached: false,
+        })
+    }
+
+    /// Acquire layout guards for a set of dates in ascending order.
+    pub fn begin_layout_dates(self: &Arc<Self>, dates: &[Date]) -> Vec<TierLayoutGuard> {
+        let mut unique: Vec<Date> = dates.to_vec();
+        unique.sort();
+        unique.dedup();
+        unique.into_iter().map(|d| self.begin_layout(d)).collect()
+    }
+
     /// Live date -> tier placement snapshot.
     pub fn locations(&self) -> BTreeMap<Date, String> {
         self.locations
@@ -927,6 +1176,35 @@ impl TierRegistry {
             hook.flush_date(date)?;
         }
         Ok(())
+    }
+
+    /// Register a buffer-only move-finalization hook (R1): flushes
+    /// userspace buffers into the page cache without fsyncing source
+    /// files; the destination catch-up fsyncs the copied bytes.
+    pub fn register_move_buffer_hook(&self, hook: Arc<dyn MoveBufferHook>) {
+        crate::lock(&self.move_buffer_hooks).push(hook);
+    }
+
+    fn run_move_buffer_hooks(&self, date: Date) -> Result<()> {
+        let hooks: Vec<Arc<dyn MoveBufferHook>> = {
+            let mut hooks = crate::lock(&self.move_buffer_hooks);
+            hooks.retain(|h| h.alive());
+            hooks.clone()
+        };
+        for hook in hooks {
+            hook.drop_writer_buffers(date)?;
+        }
+        Ok(())
+    }
+
+    /// Flush + drop writers for `date` before the move copies/walks
+    /// the source tree. R1: buffer-only hooks run first (no source
+    /// fsync, no long `writers`-lock hold blocking concurrent INSERTs);
+    /// the legacy sync hook then finds no writer for a catalog table
+    /// and falls back to syncing only for tables without a buffer hook.
+    fn flush_writers_for_move(&self, date: Date) -> Result<()> {
+        self.run_move_buffer_hooks(date)?;
+        self.run_flush_hooks(date)
     }
 
     /// Validate a target tier name (M13) and return its normalized
@@ -1067,24 +1345,59 @@ impl TierRegistry {
         }
     }
 
-    /// Enter the per-date write fence (H1). Returns a guard that keeps
-    /// the date's active-write count > 0 until dropped, so a MOVE of
-    /// that date waits for this whole append to finish (and a writer
-    /// blocks while a move is in flight). Fails closed if the date's
-    /// tier root is missing.
+    /// Whether the calling thread currently holds any TierWriteGuard
+    /// for this registry. Used to defer layout-touching work (pending
+    /// seal/close drain) until the outer write guards are released,
+    /// respecting the lock order layout-guard-before-write-guard.
+    pub(crate) fn holds_any_write_guard_on_thread(&self) -> bool {
+        let ptr = self as *const TierRegistry as usize;
+        HELD_WRITE_GUARDS.with(|h| h.borrow().keys().any(|(p, _)| *p == ptr))
+    }
+
+    /// Enter the per-date write fence (H1/N2/R1). Returns a guard that
+    /// keeps the date's active-write count > 0 until dropped. During
+    /// the copy phase of a MOVE writers are free to continue; only the
+    /// short finalization phase (`move_wanted`/`moving`) blocks them,
+    /// and the move waits for `active == 0` before catching up/switching.
+    /// Fails closed if the date's tier root is missing.
     pub fn begin_write(self: &Arc<Self>, date: Date) -> Result<TierWriteGuard> {
+        let key = (Arc::as_ptr(self) as usize, date);
+        let already = HELD_WRITE_GUARDS.with(|h| h.borrow().get(&key).copied().unwrap_or(0) > 0);
         let mut st = crate::lock(&self.write_state);
-        loop {
-            if !st.moving.contains(&date) {
-                // Check the live tier root before entering; a write
-                // must never recreate a missing/unmounted tier root.
-                let _ = self.available_tier_root(date)?;
-                *st.active.entry(date).or_insert(0) += 1;
-                return Ok(TierWriteGuard {
-                    registry: Arc::clone(self),
-                    date,
-                });
+        if !already {
+            loop {
+                if !st.moving.contains(&date) && !st.move_wanted.contains(&date) {
+                    // Check the live tier root before entering; a write
+                    // must never recreate a missing/unmounted tier root.
+                    let _ = self.available_tier_root(date)?;
+                    *st.active.entry(date).or_insert(0) += 1;
+                    break;
+                }
+                st = self
+                    .write_cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+        } else {
+            // Nested same-thread guard: the outer guard already passed
+            // the fence and the mover is waiting on our active count.
+            *st.active.entry(date).or_insert(0) += 1;
+        }
+        drop(st);
+        HELD_WRITE_GUARDS.with(|h| {
+            *h.borrow_mut().entry(key).or_insert(0) += 1;
+        });
+        Ok(TierWriteGuard {
+            registry: Arc::clone(self),
+            date,
+            key,
+        })
+    }
+
+    /// Block until no move is finalizing/switching `date`.
+    pub fn wait_not_moving(&self, date: Date) {
+        let mut st = crate::lock(&self.write_state);
+        while st.moving.contains(&date) || st.move_wanted.contains(&date) {
             st = self
                 .write_cv
                 .wait(st)
@@ -1092,22 +1405,21 @@ impl TierRegistry {
         }
     }
 
-    /// Block until no move is in flight for `date` (append fence).
-    pub fn wait_not_moving(&self, date: Date) {
-        let mut st = crate::lock(&self.write_state);
-        while st.moving.contains(&date) {
-            st = self
-                .write_cv
-                .wait(st)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
+    /// Whether any tier move (copy, finalization, or source cleanup) is
+    /// currently in flight. The throttled periodic WAL checkpoint uses
+    /// this to defer its filesystem-wide `syncfs` while a large MOVE has
+    /// filled the page cache (R1): a whole-filesystem sync there stalls
+    /// the writer that triggered it for hundreds of ms, while the next
+    /// write after the move completes still checkpoints.
+    pub fn any_move_in_progress(&self) -> bool {
+        !crate::lock(&self.write_state).move_in_progress.is_empty()
     }
 
     /// Enter the snapshot fence (M9): waits until no move is in flight,
     /// then keeps new moves from starting until the guard drops.
     pub fn begin_snapshot(self: &Arc<Self>) -> SnapshotFenceGuard {
         let mut st = crate::lock(&self.write_state);
-        while !st.moving.is_empty() {
+        while !st.move_in_progress.is_empty() {
             st = self
                 .write_cv
                 .wait(st)
@@ -1121,12 +1433,15 @@ impl TierRegistry {
 
     fn begin_move(&self, date: Date) -> Result<MoveGuard<'_>> {
         let mut st = crate::lock(&self.write_state);
-        if !st.moving.insert(date) {
+        if !st.move_in_progress.insert(date) {
             return Err(tier_error(format!(
                 "a move of partition {date} is already in progress; retry"
             )));
         }
-        while st.active.get(&date).copied().unwrap_or(0) > 0 || st.snapshots > 0 {
+        // Layout operations already running must finish before we take
+        // the copy snapshot; new ones wait on `move_in_progress`. The
+        // snapshot fence lets any in-flight snapshot walk finish.
+        while st.layouts.get(&date).copied().unwrap_or(0) > 0 || st.snapshots > 0 {
             st = self
                 .write_cv
                 .wait(st)
@@ -1383,6 +1698,23 @@ impl TierRegistry {
             }
             self.process_journal(&path, &fields, true, Duration::ZERO)?;
         }
+        // Atomic journal/placement writes leave `<name>.tmp-tier` siblings
+        // when a hard kill lands between the temp write and rename. They
+        // are never live state; sweep them so the tier root stays clean
+        // and the harness's stray-state invariant holds after every crash
+        // point.
+        let mut removed_tmp = false;
+        if let Ok(rd) = fs::read_dir(&self.hot_root) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".tmp-tier") && fs::remove_file(entry.path()).is_ok() {
+                    removed_tmp = true;
+                }
+            }
+        }
+        if removed_tmp {
+            crate::partition::sync_dir_best_effort(&self.hot_root);
+        }
         // Orphan staging sweep: with no live mover at open, every
         // remaining staging tree is garbage from a torn move.
         for (_, root) in self.tiers() {
@@ -1428,7 +1760,9 @@ impl TierRegistry {
         // in-flight appends/snapshots, and prevents two movers of the
         // same date from clobbering each other's journal (M6/H1).
         let mut fence = self.begin_move(date)?;
-        let outcome = self.move_date_fenced(date, &target, opts);
+        let outcome = self
+            .move_date_fenced(date, &target, opts, &mut fence)
+            .map_err(|e| map_move_permission_error(e, &target, date));
         match outcome {
             Ok(outcome) => {
                 fence.release();
@@ -1449,6 +1783,7 @@ impl TierRegistry {
         date: Date,
         target: &str,
         opts: MoveOptions,
+        fence: &mut MoveGuard<'_>,
     ) -> Result<MoveOutcome> {
         // Settle any previous move journal for this date first (M6):
         // roll a committed move forward (removing its pending source
@@ -1515,7 +1850,7 @@ impl TierRegistry {
             self.note_error(&e.to_string());
             return Err(e);
         }
-        self.move_date_inner(date, &src_tier, target, &src_root, &dst_root, opts)
+        self.move_date_inner(date, &src_tier, target, &src_root, &dst_root, opts, fence)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1527,12 +1862,15 @@ impl TierRegistry {
         src_root: &Path,
         dst_root: &Path,
         opts: MoveOptions,
+        fence: &mut MoveGuard<'_>,
     ) -> Result<MoveOutcome> {
         let src_dir = src_root.join(date.to_string());
         let dst_dir = dst_root.join(date.to_string());
-        // Fence writers first, then sync+drop cached writers so every
-        // acknowledged append is in the files we are about to copy.
-        self.run_flush_hooks(date)?;
+        // Flush buffers + drop cached writers so the prefix copy starts
+        // from a consistent view; writers are NOT blocked while copying
+        // (R1) and no fsync runs under the writer lock at move start
+        // (that stalled a concurrent INSERT for the full 54-file sync).
+        self.flush_writers_for_move(date)?;
         let seq = self.move_seq.fetch_add(1, Ordering::SeqCst);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1556,7 +1894,23 @@ impl TierRegistry {
                 "BEGIN",
             )?;
             tier_fault_checkpoint(TIER_FAULT_AFTER_BEGIN)?;
-            let copied = copy_tree_rate_limited(&src_dir, &staging_dir, opts.rate_bytes_per_sec)?;
+            // R1: copy the bulk while writers keep appending. Any writes
+            // that land after the copy passed their file are caught up
+            // below inside the short finalization fence.
+            let mut copied =
+                copy_tree_rate_limited(&src_dir, &staging_dir, opts.rate_bytes_per_sec)?;
+            // Short finalization phase: queue new writers, wait for the
+            // in-flight ones to drain, then stop writers only for catch-up
+            // + rename + location switch.
+            fence.begin_finalize()?;
+            // R1: flush writers' userspace buffers + drop the cached
+            // writer without fsyncing source files (destination tail
+            // copies are fsynced below); the legacy sync hook then sees
+            // no writer to fsync. Tables without a buffer-only hook
+            // still sync through `run_flush_hooks`.
+            self.flush_writers_for_move(date)?;
+            let catch_up = sync_tree_incremental(&src_dir, &staging_dir, target, date)?;
+            copied = copied.saturating_add(catch_up);
             tier_fault_checkpoint(TIER_FAULT_AFTER_COPY)?;
             // Publish the copy inside the target tier (same-filesystem
             // rename), then fsync the tier root's directory.
@@ -1579,6 +1933,10 @@ impl TierRegistry {
             tier_fault_checkpoint(TIER_FAULT_AFTER_COMMIT)?;
             // Atomic location switch (durable record first, then memory).
             self.switch_location(date, target)?;
+            // Writers may resume on the new location now; the source copy
+            // is no longer live and its deletion/pin wait must not hold
+            // the writer fence (R1 latency).
+            fence.open_writer_fence();
             tier_fault_checkpoint(TIER_FAULT_AFTER_SWITCH)?;
             // Delete the source once readers pinning it have drained.
             let mut pending = false;
@@ -1801,7 +2159,7 @@ impl TierRegistry {
             moves_completed: metrics.moves_completed,
             moves_failed: metrics.moves_failed,
             bytes_moved: metrics.bytes_moved,
-            moves_in_flight: crate::lock(&self.write_state).moving.len(),
+            moves_in_flight: crate::lock(&self.write_state).move_in_progress.len(),
             last_error: crate::lock(&self.last_error).clone(),
         }
     }
@@ -1956,19 +2314,91 @@ impl TierRegistry {
 }
 
 /// Guard returned by [`TierRegistry::begin_write`]: keeps the date's
-/// active-write count non-zero until the append completes.
+/// active-write count non-zero until the append/commit completes.
 pub struct TierWriteGuard {
     registry: Arc<TierRegistry>,
     date: Date,
+    key: (usize, Date),
 }
 
 impl Drop for TierWriteGuard {
     fn drop(&mut self) {
+        HELD_WRITE_GUARDS.with(|h| {
+            let mut map = h.borrow_mut();
+            if let Some(n) = map.get_mut(&self.key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(&self.key);
+                }
+            }
+        });
         let mut st = crate::lock(&self.registry.write_state);
         if let Some(n) = st.active.get_mut(&self.date) {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 st.active.remove(&self.date);
+            }
+        }
+        drop(st);
+        self.registry.write_cv.notify_all();
+    }
+}
+
+/// Guard returned by [`TierRegistry::begin_layout`]: excludes a MOVE of
+/// the date while a layout-mutating operation runs (SEAL, COMPRESS,
+/// VACUUM, ALTER, RENAME, REPAIR).
+pub struct TierLayoutGuard {
+    registry: Arc<TierRegistry>,
+    date: Date,
+    key: (usize, Date),
+    detached: bool,
+}
+
+impl TierLayoutGuard {
+    /// Hand this guard off to another thread (a background worker):
+    /// clear the creator thread's reentrancy count now and drop only
+    /// the registry's layout count when the guard is eventually
+    /// dropped on the worker.
+    pub(crate) fn into_detached(mut self) -> Self {
+        self.clear_creator_tls();
+        self
+    }
+
+    fn clear_creator_tls(&mut self) {
+        if self.detached {
+            return;
+        }
+        self.detached = true;
+        HELD_LAYOUTS.with(|h| {
+            let mut map = h.borrow_mut();
+            if let Some(n) = map.get_mut(&self.key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(&self.key);
+                }
+            }
+        });
+    }
+}
+
+impl Drop for TierLayoutGuard {
+    fn drop(&mut self) {
+        if !self.detached {
+            HELD_LAYOUTS.with(|h| {
+                let mut map = h.borrow_mut();
+                if let Some(n) = map.get_mut(&self.key) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        map.remove(&self.key);
+                    }
+                }
+            });
+        }
+        let mut st = crate::lock(&self.registry.write_state);
+        if let Some(n) = st.layouts.get_mut(&self.date) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.layouts.remove(&self.date);
             }
         }
         drop(st);
@@ -1998,10 +2428,45 @@ struct MoveGuard<'a> {
 }
 
 impl<'a> MoveGuard<'a> {
+    /// Enter the short finalization writer fence: queue new writers,
+    /// wait for in-flight writers to drain, then block writers while
+    /// `moving` holds the date. Never holds `moving` while waiting on
+    /// `active`, so a writer can always release its guard.
+    fn begin_finalize(&mut self) -> Result<()> {
+        let mut st = crate::lock(&self.registry.write_state);
+        st.move_wanted.insert(self.date);
+        self.registry.write_cv.notify_all();
+        while st.active.get(&self.date).copied().unwrap_or(0) > 0 {
+            st = self
+                .registry
+                .write_cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.moving.insert(self.date);
+        st.move_wanted.remove(&self.date);
+        drop(st);
+        self.registry.write_cv.notify_all();
+        Ok(())
+    }
+
+    /// Release the writer fence after the location switch; the move
+    /// marker (`move_in_progress`) stays until source deletion/journal
+    /// removal so another move of the same date still waits.
+    fn open_writer_fence(&mut self) {
+        let mut st = crate::lock(&self.registry.write_state);
+        st.moving.remove(&self.date);
+        st.move_wanted.remove(&self.date);
+        drop(st);
+        self.registry.write_cv.notify_all();
+    }
+
     fn release(&mut self) {
         if !self.done {
             let mut st = crate::lock(&self.registry.write_state);
             st.moving.remove(&self.date);
+            st.move_wanted.remove(&self.date);
+            st.move_in_progress.remove(&self.date);
             drop(st);
             self.registry.write_cv.notify_all();
         }
@@ -2018,6 +2483,213 @@ impl Drop for MoveGuard<'_> {
 fn path_contains_tab_newline(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.contains('\t') || s.contains('\n') || s.contains('\r')
+}
+
+/// Map destination permission/read-only errors to a clear
+/// `TierUnavailable` (pg SQLSTATE 58030) instead of a raw EACCES (R3).
+fn map_move_permission_error(e: Error, target: &str, date: Date) -> Error {
+    match e {
+        Error::Io(io)
+            if io.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(io.raw_os_error(), Some(1) | Some(13) | Some(30)) =>
+        {
+            tier_unavailable(format!(
+                "tier {target:?} cannot store partition {date}: destination is not \
+                 writable or unavailable ({io})"
+            ))
+        }
+        other => other,
+    }
+}
+
+/// Whether a relative path inside a date tree is an append-only base
+/// column file (safe to catch up by copying only the tail). Dot-files
+/// and `CURRENT` are metadata (overlays, pointers, schema, generation
+/// pointer, segments, staging) and are always re-copied in full.
+fn is_append_only_data_rel(rel: &Path) -> bool {
+    for comp in rel.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if s.starts_with('.') || s == crate::partition::CURRENT_FILE {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_file_full(src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<u64> {
+    let mut input = File::open(src)?;
+    let mut output = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dst)?;
+    output.set_permissions(meta.permissions())?;
+    let mut buf = [0u8; 256 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        copied = copied.saturating_add(n as u64);
+    }
+    output.sync_all()?;
+    Ok(copied)
+}
+
+fn copy_file_tail(
+    src: &Path,
+    dst: &Path,
+    meta: &fs::Metadata,
+    have: u64,
+    src_len: u64,
+) -> Result<u64> {
+    if src_len < have {
+        return copy_file_full(src, dst, meta);
+    }
+    if src_len == have {
+        // Ensure permission bits match without rewriting bytes.
+        fs::set_permissions(dst, meta.permissions())?;
+        return Ok(0);
+    }
+    let mut input = File::open(src)?;
+    let mut output = OpenOptions::new().write(true).open(dst)?;
+    output.set_permissions(meta.permissions())?;
+    input.seek(SeekFrom::Start(have))?;
+    output.seek(SeekFrom::Start(have))?;
+    let mut buf = [0u8; 256 * 1024];
+    let mut remaining = src_len - have;
+    let mut copied = 0u64;
+    while remaining > 0 {
+        let want = (buf.len() as u64).min(remaining) as usize;
+        let n = input.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        remaining -= n as u64;
+        copied = copied.saturating_add(n as u64);
+    }
+    output.sync_all()?;
+    Ok(copied)
+}
+
+fn sync_dir_incremental(sdir: &Path, ddir: &Path, rel: &Path, copied: &mut u64) -> Result<()> {
+    let s_meta = fs::symlink_metadata(sdir)?;
+    if !ddir.is_dir() {
+        if ddir.exists() {
+            remove_file_if_exists(ddir)?;
+        }
+        fs::create_dir_all(ddir)?;
+    }
+    fs::set_permissions(ddir, s_meta.permissions())?;
+    let mut src_names: HashSet<OsString> = HashSet::new();
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(sdir)?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        src_names.insert(name.clone());
+        let sp = entry.path();
+        let dp = ddir.join(&name);
+        let rel_p = rel.join(&name);
+        let meta = fs::symlink_metadata(&sp)?;
+        if meta.is_dir() {
+            if dp.exists() && !dp.is_dir() {
+                remove_file_if_exists(&dp)?;
+            }
+            sync_dir_incremental(&sp, &dp, &rel_p, copied)?;
+        } else if meta.is_file() {
+            if fs::symlink_metadata(&dp).is_ok_and(|m| m.is_dir()) {
+                remove_dir_all_if_exists(&dp)?;
+            }
+            let existing_len = fs::symlink_metadata(&dp)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len());
+            let append_only = is_append_only_data_rel(&rel_p);
+            match existing_len {
+                Some(have) if append_only => {
+                    *copied =
+                        copied.saturating_add(copy_file_tail(&sp, &dp, &meta, have, meta.len())?);
+                }
+                Some(_) => {
+                    // Metadata / rewritten files (and shrunk base files)
+                    // are re-copied in full: pointers and overlays may
+                    // change in place.
+                    *copied = copied.saturating_add(copy_file_full(&sp, &dp, &meta)?);
+                }
+                None => {
+                    *copied = copied.saturating_add(copy_file_full(&sp, &dp, &meta)?);
+                }
+            }
+        } else {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "unsupported special file {} in tier move source",
+                    sp.display()
+                ),
+            )));
+        }
+    }
+    // Mirror deletions: drop destination entries absent from the source
+    // (superseded generation dirs, renamed temp files, deleted metadata).
+    if let Ok(rd) = fs::read_dir(ddir) {
+        for entry in rd.flatten() {
+            if src_names.contains(&entry.file_name()) {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                remove_dir_all_if_exists(&p)?;
+            } else {
+                remove_file_if_exists(&p)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Catch up a staging copy taken while writers were still active: copy
+/// tails of append-only base files, re-copy every metadata file in
+/// full, add new files/dirs and mirror removals. Must run under the
+/// finalization writer fence (source stable). This is the R1 short
+/// finalization work.
+fn sync_tree_incremental(src: &Path, dst: &Path, target_tier: &str, date: Date) -> Result<u64> {
+    let mut copied = 0u64;
+    if !dst.is_dir() {
+        // Prefix copy never created the staging dir (e.g. an empty
+        // source tree created before the first flush): full copy.
+        copied = copy_tree_rate_limited(src, dst, 0)?;
+        return Ok(copied);
+    }
+    sync_dir_incremental(src, dst, Path::new(""), &mut copied)
+        .map_err(|e| map_move_permission_error(e, target_tier, date))?;
+    Ok(copied)
+}
+
+/// Whether `name` is a transient/staging entry inside a partition tree
+/// that may be created, renamed or deleted by active writers/layout
+/// code while the prefix copy walks the source. The prefix copy skips
+/// these; the finalization catch-up under the writer fence mirrors the
+/// final source tree exactly, so no live state depends on copying a
+/// transient file.
+fn is_transient_move_entry(name: &str) -> bool {
+    name == ".tx"
+        || name.ends_with(".tmp")
+        || name.ends_with(".tmp-tier")
+        || name.starts_with(".seal-")
+        || name.starts_with(".compress-tmp-")
+        || name.starts_with(".compress-patched-")
+        || name.starts_with(".alter-tmp-")
+        || name.starts_with(".alter-decoded-")
+        || name.starts_with(".seal-decoded-")
+        || name.starts_with(".vacuum-tmp-")
+        || name.starts_with(".vacuum-decoded-")
+        || name.starts_with(".seg-")
+        || name.starts_with(".copy-tmp-")
+        || name.starts_with(".repair-")
 }
 
 /// Copy a directory tree file-by-file (never rename across devices),
@@ -2040,8 +2712,26 @@ fn copy_tree_rate_limited(src: &Path, dst: &Path, rate: u64) -> Result<u64> {
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((sdir, ddir)) = stack.pop() {
         let mut entries: Vec<PathBuf> = Vec::new();
-        for entry in fs::read_dir(&sdir)? {
-            entries.push(entry?.path());
+        match fs::read_dir(&sdir) {
+            Ok(rd) => {
+                for entry in rd {
+                    match entry {
+                        Ok(e) => entries.push(e.path()),
+                        // R1: writers (INSERT/UPDATE/rollback) are active
+                        // during the prefix copy and atomically replace
+                        // temp files/dirs. An entry that vanishes between
+                        // readdir and next() is not an error; the
+                        // finalization catch-up mirrors the final tree.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            // A nested temp/staging directory removed mid-walk: skip it
+            // (the catch-up mirrors its disappearance). The top-level
+            // source date directory must still exist.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && sdir != src => continue,
+            Err(e) => return Err(e.into()),
         }
         entries.sort();
         for sp in entries {
@@ -2051,15 +2741,26 @@ fn copy_tree_rate_limited(src: &Path, dst: &Path, rate: u64) -> Result<u64> {
                     format!("bad path {}", sp.display()),
                 ))
             })?;
+            if is_transient_move_entry(&name.to_string_lossy()) {
+                continue;
+            }
             let dp = ddir.join(name);
-            let meta = fs::symlink_metadata(&sp)?;
+            let meta = match fs::symlink_metadata(&sp) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             if meta.is_dir() {
                 fs::create_dir_all(&dp)?;
                 fs::set_permissions(&dp, meta.permissions())?;
                 dirs.push(dp.clone());
                 stack.push((sp, dp));
             } else if meta.is_file() {
-                let mut input = File::open(&sp)?;
+                let mut input = match File::open(&sp) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 let mut output = OpenOptions::new()
                     .create(true)
                     .write(true)
@@ -2080,14 +2781,21 @@ fn copy_tree_rate_limited(src: &Path, dst: &Path, rate: u64) -> Result<u64> {
                         std::thread::yield_now();
                     }
                     if rate > 0 {
-                        let expected = Duration::from_secs_f64(total as f64 / rate as f64);
-                        let elapsed = started.elapsed();
-                        if expected > elapsed {
-                            let sleep_for = expected - elapsed;
-                            // Cap individual sleeps so a tiny rate on a
-                            // huge first chunk still stays responsive
-                            // to cancellation-less shutdown paths.
-                            std::thread::sleep(sleep_for.min(Duration::from_millis(200)));
+                        // R2: honour the configured cap even when the
+                        // required sleep per chunk exceeds 200 ms: loop
+                        // in short slices until the byte schedule catches
+                        // up (still yielding to INSERT streams).
+                        loop {
+                            let expected = Duration::from_secs_f64(total as f64 / rate as f64);
+                            let elapsed = started.elapsed();
+                            if expected <= elapsed {
+                                break;
+                            }
+                            let remaining = expected - elapsed;
+                            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                            if crate::delete_sched::inserts_active() {
+                                std::thread::yield_now();
+                            }
                         }
                     }
                 }
@@ -2463,6 +3171,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn any_move_in_progress_tracks_move_guards() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hot = tmp.path().join("hot");
+        fs::create_dir_all(&hot).expect("hot");
+        let registry = TierRegistry::load(&hot, &[], true).expect("load registry");
+        let date = Date::new(2026, 12, 11).expect("date");
+        assert!(!registry.any_move_in_progress());
+        {
+            let guard = registry.begin_move(date).expect("begin move");
+            assert!(registry.any_move_in_progress());
+            // A second move for the same date is refused and must not
+            // clear the first move's in-progress marker.
+            let err = registry.begin_move(date).err().expect("duplicate move");
+            assert!(err.to_string().contains("already in progress"), "{err}");
+            assert!(registry.any_move_in_progress());
+            drop(guard);
+        }
+        assert!(!registry.any_move_in_progress());
+    }
+
+    #[test]
     fn parse_move_partition() {
         let s = parse_tier_statement("MOVE PARTITION '2024-01-05' TO TIER cold").expect("some");
         assert_eq!(
@@ -2582,6 +3311,95 @@ mod tests {
         assert!(err.to_string().contains("injected"), "{err}");
         assert_eq!(registry.tier_of(date2), HOT_TIER);
         assert!(!load_persisted_locations(&hot).contains_key(&date2));
+    }
+
+    #[test]
+    fn prefix_copy_tolerates_vanishing_entries_and_skips_transients() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&src).expect("src");
+        // A slow first file keeps the copy walking its captured entry list
+        // while the churn files below are removed.
+        fs::write(src.join("aaa-big"), vec![7u8; 1_000_000]).expect("big");
+        for i in 0..20 {
+            fs::write(src.join(format!("churn-{i:02}")), b"x").expect("churn");
+        }
+        for transient in [
+            ".attrs.tmp",
+            "CURRENT.tmp",
+            ".upd-9.bin.tmp",
+            ".seal-tmp-gen-000001",
+        ] {
+            let p = src.join(transient);
+            if transient.starts_with(".seal-") {
+                fs::create_dir_all(&p).expect("seal dir");
+                fs::write(p.join("f"), b"x").expect("seal file");
+            } else {
+                fs::write(&p, b"x").expect("transient file");
+            }
+        }
+        assert!(is_transient_move_entry(".updated.tmp"));
+        assert!(!is_transient_move_entry(".schema"));
+        let src2 = src.clone();
+        let dst2 = dst.clone();
+        let deleter = std::thread::spawn(move || {
+            // Wait until the copy has captured its entry list and started
+            // writing the slow first file, then delete the churn files.
+            let big_out = dst2.join("aaa-big");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !big_out.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            for i in 0..20 {
+                let _ = fs::remove_file(src2.join(format!("churn-{i:02}")));
+            }
+        });
+        let copied = copy_tree_rate_limited(&src, &dst, 2_000_000).expect("copy");
+        deleter.join().expect("deleter");
+        assert_eq!(copied, 1_000_000, "only the stable file's bytes");
+        assert_eq!(
+            fs::read(dst.join("aaa-big")).expect("copied big").len(),
+            1_000_000
+        );
+        for transient in [
+            ".attrs.tmp",
+            "CURRENT.tmp",
+            ".upd-9.bin.tmp",
+            ".seal-tmp-gen-000001",
+        ] {
+            assert!(
+                fs::symlink_metadata(dst.join(transient)).is_err(),
+                "transient {transient} must not be copied by the prefix pass"
+            );
+        }
+    }
+
+    #[test]
+    fn transient_derived_state_temps_are_not_copied_into_snapshots() {
+        for rel in [
+            "2026.12.11/t/uq_t_a.sidx.tmp",
+            "2026.12.11/t/c.gidx.tmp",
+            "2026.12.11/t/c.parted.tmp",
+            "2026.12.11/t/.attrs.tmp",
+            "t.cluster.tmp",
+            "t.primarykey.tmp",
+        ] {
+            assert!(is_tier_state_rel(rel), "{rel} must be skipped");
+        }
+        for rel in [
+            "2026.12.11/t/uq_t_a.sidx",
+            "2026.12.11/t/a",
+            ".tier-move-1.journal",
+            ".tier-locations",
+        ] {
+            if rel == ".tier-move-1.journal" || rel == ".tier-locations" {
+                assert!(is_tier_state_rel(rel), "{rel} must be skipped");
+            } else {
+                assert!(!is_tier_state_rel(rel), "{rel} must be copied");
+            }
+        }
     }
 
     #[test]

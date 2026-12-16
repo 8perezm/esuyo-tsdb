@@ -22,6 +22,7 @@ use esuyo_tsdb::{
     EngineOptions, QueryResult, TIER_FAULT_AFTER_BEGIN, TIER_FAULT_AFTER_COMMIT,
     TIER_FAULT_AFTER_COPY, TIER_FAULT_AFTER_DST_RENAME, TIER_FAULT_AFTER_SRC_DELETE,
     TIER_FAULT_AFTER_SWITCH, TIER_FAULT_MID_COPY, TIER_FAULT_MID_COPY_REAL,
+    TIER_FAULT_PERSIST_LOCATIONS,
 };
 
 fn journal_files(hot: &Path) -> Vec<PathBuf> {
@@ -453,6 +454,42 @@ fn crash_recovery_at_every_move_phase() {
     crash_case(TIER_FAULT_AFTER_SRC_DELETE, "warm");
 }
 
+#[test]
+fn recover_moves_removes_stale_atomic_temp_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    {
+        let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+        ok(&engine, CREATE);
+        seed(&engine, "2026-12-11", 0, 30, 0);
+    }
+    // A kill between the temp write and rename in `atomic_write_file`
+    // leaves `.tmp-tier` siblings for journal/placement files.
+    let strays = [
+        ".tier-move-2026.12.11-1-2-3.tmp-tier",
+        ".tier-locations.tmp-tier",
+        ".tiers.tmp-tier",
+        ".tier-policy.tmp-tier",
+    ];
+    for name in strays {
+        fs::write(hot.join(name), b"partial").expect("write stray temp");
+    }
+    let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+    for name in strays {
+        assert!(
+            !hot.join(name).exists(),
+            "startup recovery must sweep stale temp {name}"
+        );
+    }
+    assert_eq!(count_of(&engine), 30);
+    // The live placement/journal state is untouched.
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "hot");
+    assert!(journal_files(&hot).is_empty());
+    ok(&engine, "MOVE PARTITION '2026-12-11' TO TIER warm");
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+}
+
 // ---------------------------------------------------------------------------
 // Missing tier root / full target disk
 // ---------------------------------------------------------------------------
@@ -586,6 +623,70 @@ fn concurrent_inserts_and_queries_during_move() {
     );
     assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
     assert_eq!(tier_of_date(&engine, "2026.12.12"), "hot");
+}
+
+#[test]
+fn r1_concurrent_updates_and_moves_tolerate_transient_write_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &hot,
+            EngineOptions {
+                tiers: vec![("warm".to_string(), warm.clone())],
+                tier_move_rate_bytes_per_sec: 40_000,
+                ..Default::default()
+            },
+        )
+        .expect("open"),
+    );
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 1200, 0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_err = Arc::new(std::sync::Mutex::new(None::<String>));
+    let writer = {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        let writer_err = Arc::clone(&writer_err);
+        std::thread::spawn(move || {
+            let mut i = 0i64;
+            while !stop.load(Ordering::SeqCst) {
+                let q = i % 1200;
+                // Every standalone UPDATE stages `.upd-<txid>.bin.tmp`
+                // and `.updated.tmp` before rename while MOVE's prefix
+                // copy may be walking the same directory.
+                let sql = format!("UPDATE trades SET px = px + 1.0 WHERE qty = {q}");
+                if let Err(e) = engine.execute(&sql) {
+                    let mut slot = writer_err.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(format!("update qty={q}: {e}"));
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        })
+    };
+    for i in 0..4usize {
+        let target = if i % 2 == 0 { "warm" } else { "hot" };
+        let sql = format!("MOVE PARTITION '2026-12-11' TO TIER {target}");
+        let res = engine.execute(&sql);
+        assert!(res.is_ok(), "move {i} to {target} failed: {:?}", res.err());
+    }
+    stop.store(true, Ordering::SeqCst);
+    writer.join().expect("writer thread");
+    let err = writer_err.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert!(
+        err.is_none(),
+        "concurrent UPDATE errored during MOVE: {err:?}"
+    );
+    assert_eq!(count_of(&engine), 1200);
+    assert_eq!(tier_of_date(&engine, "2026-12-11"), "hot");
+    assert!(
+        !warm.join("2026.12.11").exists(),
+        "source copy must be deleted after the final move back to hot"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -827,6 +928,18 @@ fn repl_engine_tiered(
     node: &str,
     tiers: Vec<(String, PathBuf)>,
 ) -> (Arc<Engine>, Arc<esuyo_tsdb::ReplState>) {
+    repl_engine_tiered_with_rate(root, mode, role, node, tiers, 0)
+}
+
+#[cfg(feature = "server")]
+fn repl_engine_tiered_with_rate(
+    root: &Path,
+    mode: esuyo_tsdb::ReplMode,
+    role: esuyo_tsdb::Role,
+    node: &str,
+    tiers: Vec<(String, PathBuf)>,
+    rate_bytes_per_sec: u64,
+) -> (Arc<Engine>, Arc<esuyo_tsdb::ReplState>) {
     let cfg = esuyo_tsdb::ReplConfig {
         mode,
         node_id: node.to_string(),
@@ -840,6 +953,7 @@ fn repl_engine_tiered(
         EngineOptions {
             replication: Some(Arc::clone(&state)),
             tiers,
+            tier_move_rate_bytes_per_sec: rate_bytes_per_sec,
             ..Default::default()
         },
     )
@@ -907,6 +1021,55 @@ fn moves_not_logged_and_snapshot_collapses_to_follower_layout() {
         tier_of_date(&leader, "2026.12.11"),
         "warm",
         "leader placement is independent of the follower's"
+    );
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn auto_seal_skips_schema_stamp_sentinel_on_replicated_insert() {
+    use esuyo_tsdb::{RecordKind, ReplMode, Role};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("leader");
+    let warm = tmp.path().join("leader-warm");
+    let (leader, lstate) = repl_engine_tiered(
+        &hot,
+        ReplMode::Manual,
+        Role::Leader,
+        "leader-sentinel",
+        vec![("warm".to_string(), warm)],
+    );
+    ok(
+        &leader,
+        "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+    );
+    seed(&leader, "2026-12-11", 0, 4, 0);
+
+    // The first INSERT into the only data date triggers a leader
+    // auto-seal round. The internal schema-stamp sentinel partition
+    // (`1970.01.01`) is not user data and must never be auto-sealed /
+    // logged as a `SealPartition` record: a spurious older-date seal
+    // races the real seal jobs (and burns the single fault-injection
+    // pause in repl_apply's queued-seal checkpoint test).
+    let wal = lstate.wal().expect("wal");
+    let last = wal.last_seq();
+    let mut seals = Vec::new();
+    for seq in 1..=last {
+        if let Some(rec) = wal.read_at(seq).expect("read wal record") {
+            if let RecordKind::SealPartition { date, .. } = rec.kind {
+                seals.push(date);
+            }
+        }
+    }
+    assert!(
+        seals.is_empty(),
+        "auto-seal must not target the 1970.01.01 schema-stamp sentinel \
+         (or auto-seal with no older data partition), logged: {seals:?}"
+    );
+    let stamp_part = hot.join("1970.01.01").join("trades");
+    assert!(
+        !stamp_part.join("gen-000001").exists(),
+        "schema-stamp partition must not be sealed"
     );
 }
 
@@ -1184,7 +1347,7 @@ fn h1_concurrent_writers_and_move_loop_match_model() {
         std::thread::spawn(move || -> Result<(), String> {
             barrier.wait();
             for i in 0..MOVES {
-                let target = if i % 2 == 0 { "warm" } else { "hot" };
+                let target = if i.is_multiple_of(2) { "warm" } else { "hot" };
                 engine
                     .execute(&format!("MOVE PARTITION '2026-12-11' TO TIER {target}"))
                     .map_err(|e| format!("move {i} to {target}: {e}"))?;
@@ -1642,4 +1805,1213 @@ fn h2_replicated_delete_update_on_tiered_partition() {
         "follower apply must not create a hot partition for a tiered date"
     );
     drop(fstate);
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 review regression tests (N1/N2/R1/R2/R3/M7/M11 and extras)
+// ---------------------------------------------------------------------------
+
+fn seed_table(engine: &Engine, table: &str, date: &str, start: usize, n: usize, base: i64) {
+    const BATCH: usize = 200;
+    let mut done = 0usize;
+    while done < n {
+        let take = BATCH.min(n - done);
+        let mut values = String::new();
+        for j in 0..take {
+            let i = start + done + j;
+            if !values.is_empty() {
+                values.push_str(", ");
+            }
+            values.push_str(&format!(
+                "('{date} 10:{:02}:{:02}', 'S{}', {:.2}, {})",
+                (i / 60) % 60,
+                i % 60,
+                i % 37,
+                100.0 + (i % 100) as f64 * 0.01,
+                base + (done + j) as i64
+            ));
+        }
+        ok(engine, &format!("INSERT INTO {table} VALUES {values}"));
+        done += take;
+    }
+}
+
+#[test]
+fn n1_alter_add_column_updates_all_tier_partitions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 20, 0);
+    seed(&engine, "2026-12-12", 100, 15, 1000);
+    ok(&engine, "MOVE PARTITION '2026-12-12' TO TIER warm");
+    assert_eq!(tier_of_date(&engine, "2026.12.12"), "warm");
+
+    ok(
+        &engine,
+        "ALTER TABLE trades ADD COLUMN extra LONG DEFAULT 3",
+    );
+    assert_eq!(count_of(&engine), 35);
+    let rows = text_rows(
+        &engine,
+        "SELECT COUNT(*), MIN(extra), MAX(extra) FROM trades",
+    );
+    assert_eq!(rows[0][0].as_deref(), Some("35"));
+    assert_eq!(rows[0][1].as_deref(), Some("3"));
+    assert_eq!(rows[0][2].as_deref(), Some("3"));
+    for (label, path) in [
+        ("hot", hot.join("2026.12.11").join("trades").join(".schema")),
+        (
+            "warm",
+            warm.join("2026.12.12").join("trades").join(".schema"),
+        ),
+    ] {
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{label} schema {}: {e}", path.display()));
+        assert!(
+            text.contains("extra"),
+            "{label} partition schema must carry the new column: {text:?}"
+        );
+        assert!(
+            text.contains("#version 2"),
+            "{label} partition schema must be at version 2: {text:?}"
+        );
+    }
+    // Writes keep working on both tiers after the ALTER.
+    ok(
+        &engine,
+        "INSERT INTO trades VALUES ('2026-12-11 11:00:00', 'X', 1.0, 9001, 7)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO trades VALUES ('2026-12-12 11:00:00', 'Y', 2.0, 9002, 8)",
+    );
+    assert_eq!(count_of(&engine), 37);
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT extra FROM trades WHERE qty IN (9001, 9002) ORDER BY qty"
+        ),
+        vec![vec![Some("7".to_string())], vec![Some("8".to_string())]]
+    );
+}
+
+#[test]
+fn n1_startup_repairs_stale_tier_schema_from_authoritative() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let tiers = [("warm".to_string(), warm.clone())];
+    let saved_warm_date = tmp.path().join("stale-warm-date");
+    {
+        let engine = tiered_engine(&hot, &tiers);
+        ok(&engine, CREATE);
+        seed(&engine, "2026-12-11", 0, 20, 0);
+        seed(&engine, "2026-12-12", 100, 15, 1000);
+        ok(&engine, "MOVE PARTITION '2026-12-12' TO TIER warm");
+        assert_eq!(tier_of_date(&engine, "2026.12.12"), "warm");
+        // Simulate the pre-fix state: the warm partition keeps its old
+        // v1 directory while ALTER only rebuilds the hot partition.
+        fs::rename(warm.join("2026.12.12"), &saved_warm_date).expect("hide warm date");
+        ok(
+            &engine,
+            "ALTER TABLE trades ADD COLUMN extra LONG DEFAULT 3",
+        );
+    }
+    wait_data_dir_unlocked(&hot);
+    fs::rename(&saved_warm_date, warm.join("2026.12.12")).expect("restore stale warm date");
+
+    // The stale warm .schema is older (v1) than the hot one (v2).
+    let warm_schema_path = warm.join("2026.12.12").join("trades").join(".schema");
+    let stale_before = fs::read_to_string(&warm_schema_path).expect("stale schema");
+    assert!(
+        !stale_before.contains("extra"),
+        "test setup: warm schema must be stale before recovery: {stale_before:?}"
+    );
+
+    let engine = tiered_engine(&hot, &tiers);
+    assert_eq!(count_of(&engine), 35);
+    assert_eq!(tier_of_date(&engine, "2026.12.12"), "warm");
+    let rows = text_rows(
+        &engine,
+        "SELECT COUNT(*), MIN(extra), MAX(extra) FROM trades",
+    );
+    assert_eq!(rows[0][0].as_deref(), Some("35"));
+    assert_eq!(rows[0][1].as_deref(), Some("3"));
+    assert_eq!(rows[0][2].as_deref(), Some("3"));
+    let repaired = fs::read_to_string(&warm_schema_path).expect("repaired schema");
+    assert!(
+        repaired.contains("extra") && repaired.contains("#version 2"),
+        "startup repair must rewrite the stale warm schema: {repaired:?}"
+    );
+    ok(
+        &engine,
+        "INSERT INTO trades VALUES ('2026-12-12 11:00:00', 'Z', 1.0, 9003, 9)",
+    );
+    assert_eq!(count_of(&engine), 36);
+}
+
+#[test]
+fn r1_inserts_continue_during_rate_limited_copy_without_stall() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &hot,
+            EngineOptions {
+                tiers: vec![("warm".to_string(), warm.clone())],
+                tier_move_rate_bytes_per_sec: 40_000,
+                ..Default::default()
+            },
+        )
+        .expect("open tiered engine"),
+    );
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 3000, 0);
+
+    let mover_engine = Arc::clone(&engine);
+    let move_started = Instant::now();
+    let mover = std::thread::spawn(move || {
+        mover_engine.execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    let mut max_insert = Duration::ZERO;
+    for i in 0..5 {
+        let t0 = Instant::now();
+        let sql = format!(
+            "INSERT INTO trades VALUES ('2026-12-11 12:00:0{i}', 'LIVE{i}', {i}.0, {})",
+            900_000 + i
+        );
+        ok(&engine, &sql);
+        max_insert = max_insert.max(t0.elapsed());
+    }
+    let move_res = mover.join().expect("mover thread");
+    let move_elapsed = move_started.elapsed();
+    assert!(
+        move_res.is_ok(),
+        "move must succeed alongside inserts: {move_res:?}"
+    );
+    assert!(
+        move_elapsed >= Duration::from_millis(800),
+        "rate cap must keep the copy running long enough to prove liveness (elapsed {move_elapsed:?})"
+    );
+    assert!(
+        max_insert < Duration::from_millis(1200),
+        "INSERT during MOVE copy must not wait for the copy: max latency {max_insert:?}, move {move_elapsed:?}"
+    );
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+    assert_eq!(count_of(&engine), 3005);
+}
+
+#[test]
+fn r2_rate_limiter_honours_low_byte_cap() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    // Measure the exact date-tree bytes first.
+    let bytes = {
+        let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+        ok(&engine, CREATE);
+        seed(&engine, "2026-12-11", 0, 1500, 0);
+        esuyo_tsdb::tiering::dir_bytes(&hot.join("2026.12.11"))
+    };
+    assert!(bytes > 0, "partition bytes must be non-zero");
+    // Pick a cap that needs ~2 seconds to copy the partition: above the
+    // old 200 ms-per-chunk floor, a slow cap used to finish far early.
+    let rate = (bytes / 2).max(1);
+    let engine = Engine::open_with_options(
+        &hot,
+        EngineOptions {
+            tiers: vec![("warm".to_string(), warm.clone())],
+            tier_move_rate_bytes_per_sec: rate,
+            ..Default::default()
+        },
+    )
+    .expect("reopen tiered engine");
+    let t0 = Instant::now();
+    ok(&engine, "MOVE PARTITION '2026-12-11' TO TIER warm");
+    let elapsed = t0.elapsed();
+    let expected = Duration::from_secs_f64(bytes as f64 / rate as f64);
+    assert!(
+        elapsed >= expected.mul_f64(0.85),
+        "rate cap {rate} B/s over {bytes} bytes must take ~{expected:?}, took {elapsed:?}"
+    );
+    assert!(
+        elapsed < expected + Duration::from_secs(4),
+        "rate cap over-slept: expected ~{expected:?}, took {elapsed:?}"
+    );
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+    assert_eq!(count_of(&engine), 1500);
+}
+
+#[cfg(unix)]
+#[test]
+fn r3_read_only_destination_reports_tier_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 40, 0);
+    fs::set_permissions(&warm, fs::Permissions::from_mode(0o555)).expect("chmod warm read-only");
+    let err = engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+        .expect_err("read-only destination must refuse the move");
+    fs::set_permissions(&warm, fs::Permissions::from_mode(0o755)).expect("restore warm perms");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::TierUnavailable(_)),
+        "expected TierUnavailable (58030), got {err:?}"
+    );
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("tier") && (msg.contains("writable") || msg.contains("unavailable")),
+        "unexpected error text: {err}"
+    );
+    assert!(
+        journal_files(&hot).is_empty(),
+        "failed move must clean its journal"
+    );
+    assert_eq!(staging_entries(&warm), 0, "no staging leftovers");
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "hot");
+    assert_eq!(count_of(&engine), 40);
+}
+
+#[test]
+fn m7_persist_locations_fault_rolls_back_placement_and_recovers_forward() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let tiers = [("warm".to_string(), warm.clone())];
+    let before: Vec<Vec<Option<String>>>;
+    {
+        let engine = tiered_engine(&hot, &tiers);
+        ok(&engine, CREATE);
+        seed(&engine, "2026-12-11", 0, 50, 0);
+        before = rows_of(&engine);
+        set_tier_fault(Some(TIER_FAULT_PERSIST_LOCATIONS));
+        let err = engine
+            .execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+            .expect_err("persist fault must fail the move");
+        set_tier_fault(None);
+        assert!(err.to_string().contains("injected"), "{err}");
+        // M7: failed durable switch restores the previous in-memory
+        // placement; the COMMIT journal + destination remain for
+        // recovery roll-forward.
+        assert_eq!(
+            tier_of_date(&engine, "2026.12.11"),
+            "hot",
+            "failed switch must restore previous placement"
+        );
+        assert_eq!(rows_of(&engine), before);
+        assert_eq!(
+            journal_files(&hot).len(),
+            1,
+            "COMMIT journal must stay for roll-forward"
+        );
+    }
+    wait_data_dir_unlocked(&hot);
+    let engine = tiered_engine(&hot, &tiers);
+    assert_eq!(rows_of(&engine), before);
+    assert_eq!(
+        tier_of_date(&engine, "2026.12.11"),
+        "warm",
+        "restart recovery must roll the committed move forward"
+    );
+    assert!(
+        journal_files(&hot).is_empty(),
+        "recovery removes the settled journal"
+    );
+    assert_eq!(staging_entries(&warm), 0);
+    assert!(!hot.join("2026.12.11").exists(), "source removed");
+    assert!(warm.join("2026.12.11").is_dir(), "destination live");
+}
+
+#[test]
+fn m11_bg_seal_during_move_waits_and_publishes_on_tiered_partition() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &hot,
+            EngineOptions {
+                tiers: vec![("warm".to_string(), warm.clone())],
+                tier_move_rate_bytes_per_sec: 20_000,
+                ..Default::default()
+            },
+        )
+        .expect("open tiered engine"),
+    );
+    ok(
+        &engine,
+        "CREATE TABLE m11_trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+    );
+    seed_table(&engine, "m11_trades", "2026-12-11", 0, 900, 0);
+    let mover_engine = Arc::clone(&engine);
+    let mover = std::thread::spawn(move || {
+        mover_engine.execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    // Explicit SEAL blocks on the layout guard until the MOVE settles,
+    // then builds/publishes against the warm partition; wait_all(hot)
+    // must still find the job (M11 slot engine_root) and publish must
+    // resolve the handle on the tiered path.
+    ok(&engine, "SEAL TABLE m11_trades FOR DATE '2026-12-11'");
+    let move_res = mover.join().expect("mover thread");
+    assert!(move_res.is_ok(), "move failed: {move_res:?}");
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_all(&hot, Duration::from_secs(5)),
+        "M11: wait_all(hot) must find the seal slot whose partition moved to warm"
+    );
+    let rows = text_rows(&engine, "SELECT COUNT(*) FROM m11_trades");
+    assert_eq!(rows[0][0].as_deref(), Some("900"));
+    assert!(warm.join("2026.12.11").join("m11_trades").is_dir());
+    assert!(!hot.join("2026.12.11").exists());
+}
+
+#[test]
+fn concurrent_move_same_date_second_gets_clear_conflict() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &hot,
+            EngineOptions {
+                tiers: vec![("warm".to_string(), warm.clone())],
+                tier_move_rate_bytes_per_sec: 40_000,
+                ..Default::default()
+            },
+        )
+        .expect("open tiered engine"),
+    );
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 2500, 0);
+    let e1 = Arc::clone(&engine);
+    let first = std::thread::spawn(move || e1.execute("MOVE PARTITION '2026-12-11' TO TIER warm"));
+    std::thread::sleep(Duration::from_millis(100));
+    let second = engine.execute("MOVE PARTITION '2026-12-11' TO TIER warm");
+    let first_res = first.join().expect("first mover thread");
+    assert!(first_res.is_ok(), "first move failed: {first_res:?}");
+    let err = second.expect_err("concurrent move of the same date must be refused");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("already in progress") || msg.contains("move of partition"),
+        "unexpected concurrent-move error: {err}"
+    );
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+    assert_eq!(count_of(&engine), 2500);
+    assert!(
+        journal_files(&hot).is_empty(),
+        "no journal left after concurrent moves"
+    );
+    assert_eq!(staging_entries(&warm), 0);
+    assert!(!hot.join("2026.12.11").exists());
+    assert!(warm.join("2026.12.11").is_dir());
+}
+
+#[test]
+fn deferred_pin_delete_completes_on_last_reader_drop() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 30, 0);
+    let date = Date::new(2026, 12, 11).expect("date");
+    let registry = engine.tier_registry().expect("tier registry");
+    let pin = registry.resolve_and_pin(date).expect("pin").1;
+    let outcome = registry
+        .move_date(
+            date,
+            "warm",
+            MoveOptions {
+                rate_bytes_per_sec: 0,
+                pin_wait: Duration::from_millis(20),
+            },
+        )
+        .expect("move with pinned source");
+    assert!(outcome.source_pending_delete);
+    assert!(hot.join("2026.12.11").is_dir(), "source kept while pinned");
+    assert_eq!(journal_files(&hot).len(), 1, "journal kept while pinned");
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+    drop(pin);
+    assert!(
+        !hot.join("2026.12.11").exists(),
+        "dropping the last pin must complete the deferred source delete"
+    );
+    assert!(
+        journal_files(&hot).is_empty(),
+        "deferred delete completion removes the journal"
+    );
+    assert_eq!(count_of(&engine), 30);
+}
+
+#[test]
+fn backup_restore_tiered_without_tier_root_is_clear() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    {
+        let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+        ok(&engine, CREATE);
+        seed(&engine, "2026-12-11", 0, 25, 0);
+        ok(&engine, "MOVE PARTITION '2026-12-11' TO TIER warm");
+    }
+    wait_data_dir_unlocked(&hot);
+    // A backup taken from the tiered node collapses to hot and opens
+    // on a node with no tier configuration.
+    let backup = tmp.path().join("backup");
+    backup_data_dir(&hot, &backup).expect("backup tiered tree");
+    let restored = tmp.path().join("restored");
+    restore_backup(&backup, &restored).expect("restore backup");
+    let restored_engine = Engine::open(&restored).expect("restored opens without tier root");
+    assert_eq!(count_of(&restored_engine), 25);
+    assert_eq!(tier_of_date(&restored_engine, "2026.12.11"), "hot");
+    drop(restored_engine);
+
+    // Restoring the raw tiered directory onto a node where the recorded
+    // warm root is absent must refuse open with a clear tier error (not
+    // silently hide rows or treat them as empty).
+    let moved_hot = tmp.path().join("restored-raw");
+    fs::rename(&hot, &moved_hot).expect("move hot tree");
+    let gone_warm = tmp.path().join("warm-gone");
+    fs::rename(&warm, &gone_warm).expect("hide warm root");
+    let err = match Engine::open(&moved_hot) {
+        Ok(_) => panic!("missing warm tier root must refuse open"),
+        Err(e) => e,
+    };
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("tier") && msg.contains("warm"),
+        "expected clear tier-root error, got: {err}"
+    );
+    fs::rename(&gone_warm, &warm).expect("restore warm root");
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn n2_follower_apply_delete_update_while_follower_moves_same_partition() {
+    use esuyo_tsdb::{ReplMode, Role};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let leader_hot = tmp.path().join("leader");
+    let leader_warm = tmp.path().join("leader-warm");
+    let follower_hot = tmp.path().join("follower");
+    let follower_warm = tmp.path().join("follower-warm");
+    let (leader, lstate) = repl_engine_tiered(
+        &leader_hot,
+        ReplMode::Manual,
+        Role::Leader,
+        "n2-leader",
+        vec![("warm".to_string(), leader_warm.clone())],
+    );
+    // Rate-limit the follower's MOVE so apply records have a wide window
+    // to race the copy/switch.
+    let (follower, fstate) = repl_engine_tiered_with_rate(
+        &follower_hot,
+        ReplMode::Manual,
+        Role::Replica,
+        "n2-follower",
+        vec![("warm".to_string(), follower_warm.clone())],
+        12_000,
+    );
+
+    ok(&leader, CREATE);
+    seed(&leader, "2026-12-11", 0, 1200, 0);
+    let wal = lstate.wal().expect("leader wal");
+    let seed_seq = lstate.applied_seq();
+    for seq in wal.first_seq().max(1)..=seed_seq {
+        if let Some(rec) = wal.read_at(seq).expect("read wal") {
+            follower
+                .apply_log_record(&rec)
+                .unwrap_or_else(|e| panic!("follower seed apply seq {seq}: {e}"));
+        }
+    }
+    assert_eq!(rows_of(&follower), rows_of(&leader));
+
+    // Follower moves its own copy to warm while the leader runs
+    // DELETE + UPDATE; the follower applies those records against the
+    // moving partition.
+    let mover_engine = Arc::clone(&follower);
+    let mover = std::thread::spawn(move || {
+        mover_engine.execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    ok(&leader, "DELETE FROM trades WHERE qty % 7 = 0");
+    ok(&leader, "UPDATE trades SET px = px + 1.0 WHERE qty % 5 = 0");
+    let after_seq = lstate.applied_seq();
+    let mut applied = 0usize;
+    for seq in seed_seq + 1..=after_seq {
+        if let Some(rec) = wal.read_at(seq).expect("read wal") {
+            follower
+                .apply_log_record(&rec)
+                .unwrap_or_else(|e| panic!("follower apply seq {seq} during move: {e}"));
+            applied += 1;
+        }
+    }
+    assert!(
+        applied >= 2,
+        "expected delete/update records, applied {applied}"
+    );
+    let move_res = mover.join().expect("mover thread");
+    assert!(move_res.is_ok(), "follower move failed: {move_res:?}");
+    assert!(
+        follower
+            .replication()
+            .and_then(|s| s.apply_poison())
+            .is_none(),
+        "follower must not be poisoned by apply racing MOVE"
+    );
+    assert_eq!(rows_of(&follower), rows_of(&leader));
+    assert_eq!(count_of(&follower), count_of(&leader));
+    assert_eq!(tier_of_date(&follower, "2026.12.11"), "warm");
+    assert!(follower_warm.join("2026.12.11").join("trades").is_dir());
+    assert!(
+        !follower_hot.join("2026.12.11").exists(),
+        "follower hot source must be gone after move"
+    );
+    drop(fstate);
+}
+
+fn soak_tiered_64_writers(
+    per_writer: Option<usize>,
+    duration: Duration,
+    throttle_long: bool,
+) -> (i64, i64, Vec<i64>) {
+    use std::sync::atomic::AtomicI64;
+    const WRITERS: usize = 64;
+    const READERS: usize = 4;
+    const SEED_ROWS: i64 = 200;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &hot,
+            EngineOptions {
+                tiers: vec![("warm".to_string(), warm.clone())],
+                tier_move_rate_bytes_per_sec: 2_000_000,
+                ..Default::default()
+            },
+        )
+        .expect("open tiered engine"),
+    );
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, SEED_ROWS as usize, 0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let next_qty = Arc::new(AtomicI64::new(1_000_000));
+    let mut writers = Vec::with_capacity(WRITERS);
+    for t in 0..WRITERS {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        let next_qty = Arc::clone(&next_qty);
+        writers.push(std::thread::spawn(move || -> Result<usize, String> {
+            let mut done = 0usize;
+            loop {
+                if let Some(limit) = per_writer {
+                    if done >= limit {
+                        break;
+                    }
+                } else if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let qty = next_qty.fetch_add(1, Ordering::SeqCst);
+                engine
+                    .execute(&format!(
+                        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'W{t}', 1.5, {qty})"
+                    ))
+                    .map_err(|e| format!("writer {t} insert qty {qty}: {e}"))?;
+                done += 1;
+                if throttle_long {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            Ok(done)
+        }));
+    }
+
+    let mover = {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || -> Result<(), String> {
+            let mut i = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let target = if i.is_multiple_of(2) { "warm" } else { "hot" };
+                engine
+                    .execute(&format!("MOVE PARTITION '2026-12-11' TO TIER {target}"))
+                    .map_err(|e| format!("mover iter {i} -> {target}: {e}"))?;
+                i += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })
+    };
+    let mut readers = Vec::with_capacity(READERS);
+    for r in 0..READERS {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        readers.push(std::thread::spawn(move || -> Result<(), String> {
+            while !stop.load(Ordering::Relaxed) {
+                let rows = match engine
+                    .execute("SELECT COUNT(*), COUNT(qty), COUNT(px), COUNT(sym) FROM trades")
+                {
+                    Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+                    Ok(other) => return Err(format!("reader {r} unexpected result {other:?}")),
+                    Err(e) => return Err(format!("reader {r} query: {e}")),
+                };
+                let vals: Vec<i64> = rows[0]
+                    .iter()
+                    .map(|v| {
+                        v.as_deref()
+                            .unwrap_or("")
+                            .parse::<i64>()
+                            .map_err(|e| format!("reader {r} parse {v:?}: {e}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                if vals.iter().any(|&n| n != vals[0]) {
+                    return Err(format!("reader {r} column counts disagree: {vals:?}"));
+                }
+                let seed_rows = match engine.execute("SELECT COUNT(*) FROM trades WHERE qty < 200")
+                {
+                    Ok(QueryResult::Rows(rs)) => rs.to_text_rows()[0][0]
+                        .as_deref()
+                        .unwrap_or("")
+                        .parse::<i64>()
+                        .map_err(|e| format!("reader {r} seed parse: {e}"))?,
+                    Ok(other) => return Err(format!("reader {r} seed query result {other:?}")),
+                    Err(e) => return Err(format!("reader {r} seed query: {e}")),
+                };
+                if seed_rows != SEED_ROWS {
+                    return Err(format!(
+                        "reader {r} saw {seed_rows} seed rows during move, want {SEED_ROWS}"
+                    ));
+                }
+                if vals[0] < SEED_ROWS {
+                    return Err(format!("reader {r} saw dropped rows: {}", vals[0]));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }));
+    }
+
+    let mut total_inserted = 0i64;
+    if per_writer.is_some() {
+        for w in writers {
+            let n = w
+                .join()
+                .expect("writer thread")
+                .unwrap_or_else(|e| panic!("{e}"));
+            total_inserted += n as i64;
+        }
+        stop.store(true, Ordering::Relaxed);
+    } else {
+        std::thread::sleep(duration);
+        stop.store(true, Ordering::Relaxed);
+        for w in writers {
+            let n = w
+                .join()
+                .expect("writer thread")
+                .unwrap_or_else(|e| panic!("{e}"));
+            total_inserted += n as i64;
+        }
+    }
+    mover
+        .join()
+        .expect("mover thread")
+        .unwrap_or_else(|e| panic!("{e}"));
+    for r in readers {
+        r.join()
+            .expect("reader thread")
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    let expected_total = SEED_ROWS + total_inserted;
+    let counts = text_rows(
+        &engine,
+        "SELECT COUNT(*), COUNT(qty), COUNT(px), COUNT(sym) FROM trades",
+    );
+    let expected_s = expected_total.to_string();
+    assert_eq!(
+        counts[0],
+        vec![Some(expected_s); 4],
+        "final column counts must equal seed + acknowledged writer rows"
+    );
+    let qty_rows = text_rows(&engine, "SELECT qty FROM trades ORDER BY qty");
+    let qtys: Vec<i64> = qty_rows
+        .into_iter()
+        .map(|r| {
+            r[0].as_deref()
+                .expect("qty")
+                .parse::<i64>()
+                .expect("numeric")
+        })
+        .collect();
+    if per_writer.is_some() {
+        let mut expected: Vec<i64> = (0..SEED_ROWS).collect();
+        expected.extend(1_000_000..1_000_000 + total_inserted);
+        assert_eq!(qtys, expected, "row set diverged from the model");
+    } else {
+        assert_eq!(qtys.len() as i64, expected_total);
+        if total_inserted > 0 {
+            assert_eq!(*qtys.get(SEED_ROWS as usize).unwrap(), 1_000_000);
+            assert_eq!(*qtys.last().unwrap(), 999_999 + total_inserted);
+        }
+    }
+    // Leave the partition in a known tier and verify exactly one copy.
+    ok(&engine, "MOVE PARTITION '2026-12-11' TO TIER warm");
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+    assert!(warm.join("2026.12.11").join("trades").is_dir());
+    assert!(!hot.join("2026.12.11").exists());
+    assert!(journal_files(&hot).is_empty());
+    (expected_total, total_inserted, qtys)
+}
+
+#[test]
+fn soak_64_writers_moves_readers_match_model() {
+    let (total, inserted, _) = soak_tiered_64_writers(Some(4), Duration::ZERO, false);
+    assert_eq!(inserted, 64 * 4);
+    assert_eq!(total, 200 + 64 * 4);
+}
+
+#[test]
+#[ignore = "10-minute 64-writer/reader/MOVE soak (set ESUYO_TIER_SOAK_SECS to shorten)"]
+fn soak_64_writers_moves_readers_10min() {
+    let secs: u64 = std::env::var("ESUYO_TIER_SOAK_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    let (total, inserted, _) = soak_tiered_64_writers(None, Duration::from_secs(secs), true);
+    assert_eq!(total, 200 + inserted);
+    assert!(inserted > 0, "soak must insert rows");
+}
+
+// ---------------------------------------------------------------------------
+// Raft failover with a real process kill (-9) during a tier MOVE
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "server")]
+struct RaftTestNode {
+    id: u64,
+    pg: u16,
+    raft: u16,
+    data: PathBuf,
+    warm: PathBuf,
+    log: PathBuf,
+    child: Option<std::process::Child>,
+}
+
+#[cfg(feature = "server")]
+impl RaftTestNode {
+    fn new(id: u64, pg: u16, raft: u16, data: PathBuf, warm: PathBuf) -> Self {
+        RaftTestNode {
+            id,
+            pg,
+            raft,
+            log: data.with_extension("log"),
+            data,
+            warm,
+            child: None,
+        }
+    }
+
+    fn args(&self, peers: &[(u64, u16, u16)], secret: &Path) -> Vec<String> {
+        let mut args = vec![
+            "--data-dir".to_string(),
+            self.data.to_string_lossy().into_owned(),
+            "--listen".to_string(),
+            format!("127.0.0.1:{}", self.pg),
+            "--auth".to_string(),
+            "trust".to_string(),
+            "--tier".to_string(),
+            format!("warm={}", self.warm.display()),
+            "--tier-move-rate-bytes-per-sec".to_string(),
+            "4000".to_string(),
+            "--raft-id".to_string(),
+            self.id.to_string(),
+            "--raft-listen".to_string(),
+            format!("127.0.0.1:{}", self.raft),
+            "--raft-election-timeout-ms".to_string(),
+            "500-1000".to_string(),
+            "--raft-read-mode".to_string(),
+            "readindex".to_string(),
+            "--cluster-secret-file".to_string(),
+            secret.to_string_lossy().into_owned(),
+            "--wal-sync".to_string(),
+            "batch".to_string(),
+        ];
+        for &(id, pg, raft) in peers {
+            args.push("--raft-peer".to_string());
+            args.push(format!("{id}=127.0.0.1:{pg}@127.0.0.1:{raft}"));
+        }
+        args
+    }
+
+    fn start(&mut self, peers: &[(u64, u16, u16)], secret: &Path) {
+        use std::process::{Command, Stdio};
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .expect("node log");
+        let child = Command::new(env!("CARGO_BIN_EXE_esuyo-server"))
+            .args(self.args(peers, secret))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("spawn esuyo-server");
+        self.child = Some(child);
+    }
+
+    fn kill_hard(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // std Child::kill sends SIGKILL on Unix (kill -9 semantics).
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl Drop for RaftTestNode {
+    fn drop(&mut self) {
+        self.kill_hard();
+    }
+}
+
+#[cfg(feature = "server")]
+async fn raft_pg_connect(port: u16, deadline: Instant) -> tokio_postgres::Client {
+    use tokio_postgres::{Config, NoTls};
+    loop {
+        let mut cfg = Config::new();
+        cfg.host("127.0.0.1")
+            .port(port)
+            .user("esuyo")
+            .dbname("esuyo");
+        match tokio::time::timeout(Duration::from_millis(500), cfg.connect(NoTls)).await {
+            Ok(Ok((client, connection))) => {
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                return client;
+            }
+            Ok(Err(e)) => {
+                if Instant::now() >= deadline {
+                    panic!("connect 127.0.0.1:{port} failed: {e}");
+                }
+            }
+            Err(_) => {
+                if Instant::now() >= deadline {
+                    panic!("connect 127.0.0.1:{port} timed out");
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(feature = "server")]
+async fn raft_query_i64(client: &tokio_postgres::Client, sql: &str) -> Result<Vec<i64>, String> {
+    let rows = client.query(sql, &[]).await.map_err(|e| e.to_string())?;
+    rows.iter()
+        .map(|r| r.try_get::<_, i64>(0).map_err(|e| e.to_string()))
+        .collect()
+}
+
+#[cfg(feature = "server")]
+async fn raft_count(client: &tokio_postgres::Client, table: &str) -> Result<i64, String> {
+    let sql = format!("SELECT COUNT(*) FROM {table}");
+    let v = raft_query_i64(client, &sql).await?;
+    v.first().copied().ok_or_else(|| "empty count".to_string())
+}
+
+#[cfg(feature = "server")]
+fn raft_node_logs(nodes: &[RaftTestNode]) -> String {
+    nodes
+        .iter()
+        .map(|n| {
+            format!(
+                "--- node {} ({}) ---\n{}",
+                n.id,
+                n.log.display(),
+                fs::read_to_string(&n.log).unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_failover_mid_move_process_kill_is_single_tier_and_converges() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let secret = tmp.path().join("raft-secret.txt");
+    fs::write(&secret, b"tiering-raft-failover-secret\n").expect("secret");
+
+    let mut ports: Vec<u16> = Vec::new();
+    while ports.len() < 6 {
+        let p = free_port();
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    let peers: Vec<(u64, u16, u16)> = (0..3)
+        .map(|i| ((i + 1) as u64, ports[i], ports[3 + i]))
+        .collect();
+    let mut nodes: Vec<RaftTestNode> = (0..3)
+        .map(|i| {
+            RaftTestNode::new(
+                (i + 1) as u64,
+                ports[i],
+                ports[3 + i],
+                tmp.path().join(format!("node{}", i + 1)),
+                tmp.path().join(format!("node{}-warm", i + 1)),
+            )
+        })
+        .collect();
+    for n in nodes.iter_mut() {
+        n.start(&peers, &secret);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut clients: Vec<Option<tokio_postgres::Client>> = Vec::new();
+    for n in &nodes {
+        clients.push(Some(raft_pg_connect(n.pg, deadline).await));
+    }
+
+    // Find the Raft leader by asking each node to create the table; only
+    // the leader accepts writes (followers fail fast, nothing changes).
+    let create_sql = "CREATE TABLE trades (ts TIMESTAMP, n LONG)";
+    let leader = loop {
+        let mut found = None;
+        for (i, c) in clients.iter().enumerate() {
+            let Some(c) = c else { continue };
+            match c.batch_execute(create_sql).await {
+                Ok(_) => {
+                    found = Some(i);
+                    break;
+                }
+                Err(e) => {
+                    if e.to_string().to_lowercase().contains("already exists") {
+                        found = Some(i);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(i) = found {
+            break i;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "no Raft leader accepted CREATE TABLE within 60s:\n{}",
+                raft_node_logs(&nodes)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+
+    // Seed 2000 rows on the leader (batches of 200).
+    for chunk in 0..10 {
+        let mut values = String::new();
+        for j in 0..200 {
+            let n = chunk * 200 + j;
+            if !values.is_empty() {
+                values.push_str(", ");
+            }
+            values.push_str(&format!(
+                "('2026-12-11 10:{:02}:{:02}', {})",
+                (n / 60) % 60,
+                n % 60,
+                n
+            ));
+        }
+        let sql = format!("INSERT INTO trades VALUES {values}");
+        let mut ok = false;
+        for _ in 0..100 {
+            match clients[leader].as_ref().unwrap().batch_execute(&sql).await {
+                Ok(_) => {
+                    ok = true;
+                    break;
+                }
+                Err(e) if e.to_string().to_lowercase().contains("not leader") => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("seed insert failed: {e}"),
+            }
+        }
+        assert!(ok, "leader never accepted seed chunk {chunk}");
+    }
+    let deadline_seed = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut all = true;
+        for c in clients.iter() {
+            match raft_count(c.as_ref().unwrap(), "trades").await {
+                Ok(2000) => {}
+                _ => all = false,
+            }
+        }
+        if all {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_seed,
+            "replicas never converged on 2000 seed rows:\n{}",
+            raft_node_logs(&nodes)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Start a rate-limited MOVE on the leader (32 KB partition at 4 KB/s
+    // -> several seconds), then kill -9 the leader process mid-copy.
+    let leader_port = nodes[leader].pg;
+    let move_task = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let c = raft_pg_connect(leader_port, deadline).await;
+        c.simple_query("MOVE PARTITION '2026-12-11' TO TIER warm")
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !move_task.is_finished(),
+        "rate-limited MOVE finished before the kill; test could not hit mid-copy:\n{}",
+        raft_node_logs(&nodes)
+    );
+    nodes[leader].kill_hard();
+    clients[leader] = None;
+    let _ = tokio::time::timeout(Duration::from_secs(10), move_task).await;
+
+    // Elect a new leader among the two survivors and write a row there.
+    let survivors: Vec<usize> = (0..3).filter(|&i| i != leader).collect();
+    let failover_deadline = Instant::now() + Duration::from_secs(60);
+    let new_leader = 'find: loop {
+        for &i in &survivors {
+            let Some(c) = &clients[i] else { continue };
+            let probe_ok = c
+                .batch_execute("CREATE TABLE IF NOT EXISTS leader_probe (ts TIMESTAMP)")
+                .await
+                .is_ok();
+            if !probe_ok {
+                continue;
+            }
+            if c.batch_execute("INSERT INTO trades VALUES ('2026-12-11 11:00:00', 9999)")
+                .await
+                .is_ok()
+            {
+                break 'find i;
+            }
+        }
+        if Instant::now() >= failover_deadline {
+            panic!(
+                "no new leader elected/writable within 60s after killing node {}:\n{}",
+                nodes[leader].id,
+                raft_node_logs(&nodes)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    assert_ne!(new_leader, leader);
+
+    // Both survivors converge on the original rows + the new row.
+    let conv_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut counts = Vec::new();
+        for &i in &survivors {
+            counts.push(
+                raft_count(clients[i].as_ref().unwrap(), "trades")
+                    .await
+                    .unwrap_or(-1),
+            );
+        }
+        if counts == vec![2001, 2001] {
+            break;
+        }
+        assert!(
+            Instant::now() < conv_deadline,
+            "survivors did not converge on 2001 rows ({counts:?}):\n{}",
+            raft_node_logs(&nodes)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Restart the killed node from its on-disk state: recovery must settle
+    // the interrupted MOVE to exactly one tier and Raft must catch it up.
+    nodes[leader].start(&peers, &secret);
+    let restarted_client =
+        raft_pg_connect(nodes[leader].pg, Instant::now() + Duration::from_secs(60)).await;
+    clients[leader] = Some(restarted_client);
+    let expected: Vec<i64> = (0..2000).chain(std::iter::once(9999)).collect();
+    let catchup_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut done = true;
+        for c in clients.iter() {
+            let vals = raft_query_i64(c.as_ref().unwrap(), "SELECT n FROM trades ORDER BY n")
+                .await
+                .unwrap_or_default();
+            if vals != expected {
+                done = false;
+                break;
+            }
+        }
+        if done {
+            break;
+        }
+        assert!(
+            Instant::now() < catchup_deadline,
+            "restarted node did not converge on identical contents:\n{}",
+            raft_node_logs(&nodes)
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    for n in &nodes {
+        let hot_date = n.data.join("2026.12.11").join("trades");
+        let warm_date = n.warm.join("2026.12.11").join("trades");
+        assert_ne!(
+            hot_date.is_dir(),
+            warm_date.is_dir(),
+            "node {} partition must exist in exactly one tier (hot={}, warm={})",
+            n.id,
+            hot_date.is_dir(),
+            warm_date.is_dir()
+        );
+        assert!(
+            journal_files(&n.data).is_empty(),
+            "node {} still has a move journal after recovery",
+            n.id
+        );
+        assert_eq!(
+            staging_entries(&n.warm),
+            0,
+            "node {} still has staging leftovers after recovery",
+            n.id
+        );
+    }
+    // The killed leader was mid-BEGIN (no COMMIT): recovery rolls the move
+    // back to hot, so the write added by the new leader lands in hot too.
+    assert!(
+        nodes[leader]
+            .data
+            .join("2026.12.11")
+            .join("trades")
+            .is_dir(),
+        "killed leader must roll an uncommitted MOVE back to hot"
+    );
+    assert!(
+        !nodes[leader].warm.join("2026.12.11").exists(),
+        "killed leader must not leave a destination partition in warm"
+    );
+
+    for n in nodes.iter_mut() {
+        n.kill_hard();
+    }
 }

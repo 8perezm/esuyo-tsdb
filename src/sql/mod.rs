@@ -1223,6 +1223,16 @@ impl Engine {
         self.backend.root()
     }
 
+    /// Whether a storage-tier move is in flight (R1: the throttled
+    /// periodic checkpoint defers its filesystem-wide sync while a
+    /// large MOVE copy has page cache filled).
+    pub(crate) fn tier_move_in_progress(&self) -> bool {
+        match self.backend() {
+            crate::sql::catalog::Backend::Disk { db } => db.tiers().any_move_in_progress(),
+            crate::sql::catalog::Backend::Mem { .. } => false,
+        }
+    }
+
     pub(crate) fn catalog(&self) -> &RwLock<BTreeMap<String, Arc<TableHandle>>> {
         &self.catalog
     }
@@ -1458,6 +1468,51 @@ impl Engine {
             Backend::Disk { db } => Some(db.tiers().clone()),
             Backend::Mem { .. } => None,
         }
+    }
+
+    /// Acquire per-date layout guards for every live partition of
+    /// `table` (sorted by date), excluding concurrent MOVE of those
+    /// dates while a layout-mutating operation runs. No-op in memory.
+    pub(crate) fn layout_guards_for_table(
+        &self,
+        table: &str,
+    ) -> Vec<crate::tiering::TierLayoutGuard> {
+        let Some(tiers) = self.tier_registry() else {
+            return Vec::new();
+        };
+        let dates: Vec<crate::types::Date> = tiers
+            .live_table_partition_dirs(table)
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        tiers.begin_layout_dates(&dates)
+    }
+
+    /// Whether the calling thread holds any tier write guard for this
+    /// engine's registry (used to defer layout-touching drains).
+    pub(crate) fn tier_write_guard_held_any(&self) -> bool {
+        self.tier_registry()
+            .is_some_and(|t| t.holds_any_write_guard_on_thread())
+    }
+
+    /// Acquire tier write guards for a set of dates in ascending order
+    /// (deduped). No-op in memory. Used by explicit transaction and
+    /// DELETE/UPDATE commit paths that write partitions directly.
+    pub(crate) fn tier_write_guards(
+        &self,
+        dates: impl IntoIterator<Item = crate::types::Date>,
+    ) -> Result<Vec<crate::tiering::TierWriteGuard>> {
+        let Some(tiers) = self.tier_registry() else {
+            return Ok(Vec::new());
+        };
+        let mut unique: Vec<crate::types::Date> = dates.into_iter().collect();
+        unique.sort();
+        unique.dedup();
+        let mut guards = Vec::with_capacity(unique.len());
+        for date in unique {
+            guards.push(tiers.begin_write(date)?);
+        }
+        Ok(guards)
     }
 
     /// Tier introspection rows `(partition, tier, bytes, rows)` for

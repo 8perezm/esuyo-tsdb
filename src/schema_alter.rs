@@ -1536,32 +1536,11 @@ fn column_data_to_bytes(col: &ColumnData, interner: &Interner) -> Result<Vec<u8>
 // Filesystem helpers
 // ---------------------------------------------------------------------------
 
-/// Partition roots of `table` under `root`, ascending by date
-/// (directory scan — the same discovery order `Database::tables`
-/// uses, so a flipped prefix decides the discovered schema).
+/// Partition roots of `table` across every tier holding a date,
+/// ascending by date (the single tier-aware partition iterator used by
+/// build/publish/recovery — N1).
 fn scan_partitions(root: &Path, table: &str) -> Vec<(Date, PathBuf)> {
-    let mut out = Vec::new();
-    let Ok(date_dirs) = fs::read_dir(root) else {
-        return out;
-    };
-    for entry in date_dirs.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Ok(date) = Date::parse(name) else {
-            continue;
-        };
-        let part = path.join(table);
-        if part.is_dir() {
-            out.push((date, part));
-        }
-    }
-    out.sort_by_key(|(d, _)| *d);
-    out
+    crate::tiering::live_table_partition_dirs_on_disk(root, table)
 }
 
 /// Row count of a storage dir: min over the schema files present
@@ -3230,6 +3209,9 @@ fn publish_and_swap(
     spec: &AlterSpec,
     old_handle: &Arc<TableHandle>,
 ) -> Result<()> {
+    // Layout guard before commit guard: MOVE waits until the ALTER
+    // rebuilds every tier's partition artefacts (N1).
+    let _layouts = engine.layout_guards_for_table(&spec.table);
     let _commit = old_handle.commit_guard();
     let _gate = old_handle.publish_write_guard();
     let table_id = if old_handle.table_id() != 0 {
@@ -3432,6 +3414,8 @@ pub(crate) fn leader_prebuild_alter(
             handle.schema_version()
         )));
     }
+    // Exclude MOVE of any partition while build/validation scans it.
+    let _layouts = engine.layout_guards_for_table(table);
     let spec = AlterSpec {
         txid,
         table: table.to_string(),
@@ -3866,6 +3850,10 @@ pub(crate) fn apply_alter_table_record(
             )));
         }
     };
+    // Exclude MOVE across the apply/replay (tier-aware partition scans
+    // and schema rewrites must not race a location switch). Acquired
+    // before any commit guard inside publish_and_swap.
+    let _layouts = engine.layout_guards_for_table(table);
     let cur = handle.schema_version();
     let new_version = expected_version + 1;
     // Index definitions follow the alter (DROP/RENAME/RETYPE
@@ -4008,6 +3996,9 @@ pub(crate) fn apply_rename_table_record(
                     Backend::Disk { db } => db.root().to_path_buf(),
                     Backend::Mem { .. } => unreachable!(),
                 };
+                // Layout guard before commit guard: MOVE must wait for
+                // the tier-aware partition directory rename.
+                let _layouts = engine.layout_guards_for_table(old_name);
                 let _commit = oh.commit_guard();
                 let _gate = oh.publish_write_guard();
                 oh.drop_disk_writers();
@@ -4092,6 +4083,7 @@ pub(crate) fn apply_rename_table_record(
                 };
             }
             if !oh.is_in_memory() {
+                let _layouts = engine.layout_guards_for_table(old_name);
                 oh.drop_disk_writers();
                 if let Backend::Disk { db } = engine.backend() {
                     let root = db.root().to_path_buf();
@@ -4194,15 +4186,11 @@ fn rename_with_retry(src: &Path, dst: &Path) -> Result<()> {
 /// commit lock, so the old catalog handle stays consistent;
 /// journal recovery simply retries from the clean base).
 pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = fs::read_dir(root) {
-        for entry in rd.flatten() {
-            if entry.path().is_dir() {
-                dirs.push(entry.path());
-            }
-        }
-    }
-    dirs.sort();
+    // Tier-aware (N1): rename the partition dir in whichever tier holds
+    // each date, not only the hot root.
+    let dirs: Vec<PathBuf> = crate::tiering::live_date_dirs_on_disk(root)
+        .into_values()
+        .collect();
     let cluster_old = root.join(format!("{old}.cluster"));
     let cluster_new = root.join(format!("{new}.cluster"));
     let cluster_old_before = fs::read(&cluster_old).ok();
@@ -4286,15 +4274,12 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
 /// Leader preflight (before any marker): no date dir may contain
 /// both the old and new partition dirs.
 pub(crate) fn rename_preflight_fs(root: &Path, old: &str, new: &str) -> Result<()> {
-    if let Ok(rd) = fs::read_dir(root) {
-        for entry in rd.flatten() {
-            let dir = entry.path();
-            if dir.is_dir() && dir.join(old).is_dir() && dir.join(new).is_dir() {
-                return Err(Error::SchemaMismatch(format!(
-                    "RENAME_TABLE: both {old:?} and {new:?} exist at {}",
-                    dir.display()
-                )));
-            }
+    for dir in crate::tiering::live_date_dirs_on_disk(root).into_values() {
+        if dir.join(old).is_dir() && dir.join(new).is_dir() {
+            return Err(Error::SchemaMismatch(format!(
+                "RENAME_TABLE: both {old:?} and {new:?} exist at {}",
+                dir.display()
+            )));
         }
     }
     Ok(())
@@ -4330,6 +4315,8 @@ pub(crate) fn apply_repair_record(
     if handle.is_in_memory() {
         return Ok(()); // no files to repair
     }
+    // Exclude MOVE for repairs (layout guard before commit guard).
+    let _layouts = engine.layout_guards_for_table(table);
     let _commit = handle.commit_guard();
     let root = match engine.backend() {
         Backend::Disk { db } => db.root().to_path_buf(),
@@ -4505,22 +4492,32 @@ fn parse_alter_journal(bytes: &[u8]) -> Option<RecordKind> {
 /// journal/WAL roll-forward rebuilds whatever it needs, and a
 /// build without a durable marker is garbage by definition).
 fn cleanup_alter_tmps(root: &Path) {
-    let Ok(date_dirs) = fs::read_dir(root) else {
-        return;
-    };
-    for date_dir in date_dirs.flatten() {
-        let Ok(tables) = fs::read_dir(date_dir.path()) else {
+    // Tier-aware (N1): stray build dirs may live beside a partition in
+    // any configured tier root, not only the hot root.
+    let mut roots = vec![root.to_path_buf()];
+    for (_, tier_root) in crate::tiering::load_persisted_tiers(root) {
+        if !roots.contains(&tier_root) {
+            roots.push(tier_root);
+        }
+    }
+    for root in roots {
+        let Ok(date_dirs) = fs::read_dir(&root) else {
             continue;
         };
-        for table in tables.flatten() {
-            let Ok(children) = fs::read_dir(table.path()) else {
+        for date_dir in date_dirs.flatten() {
+            let Ok(tables) = fs::read_dir(date_dir.path()) else {
                 continue;
             };
-            for child in children.flatten() {
-                let name = child.file_name();
-                if let Some(name) = name.to_str() {
-                    if name.starts_with(".alter-tmp-") || name.starts_with(".alter-decoded-") {
-                        let _ = fs::remove_dir_all(child.path());
+            for table in tables.flatten() {
+                let Ok(children) = fs::read_dir(table.path()) else {
+                    continue;
+                };
+                for child in children.flatten() {
+                    let name = child.file_name();
+                    if let Some(name) = name.to_str() {
+                        if name.starts_with(".alter-tmp-") || name.starts_with(".alter-decoded-") {
+                            let _ = fs::remove_dir_all(child.path());
+                        }
                     }
                 }
             }
