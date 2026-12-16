@@ -96,7 +96,7 @@ stated.
 
 | Feature | Branch | State |
 |---|---|---|
-| Roles, privileges, authentication (SCRAM, SASLprep) | `feat/roles`, `fix/roles2`, `fix/roles3`, `fix/roles4` | Four review rounds done; round 5 found a high column-privilege bypass (8.2); fix round 4 queued, then review round 6. New dependency `stringprep` to be accepted by the owner. |
+| Roles, privileges, authentication (SCRAM, SASLprep) | `feat/roles`, `fix/roles2`, `fix/roles3`, `fix/roles4`, `review/roles6` | Round 5's column-privilege bypass fixed with one exhaustive privilege walk (3,436 generated shapes all denied, 0 divergences from PostgreSQL in the author's matrix); role changes no longer hold a global lock across disk and Raft waits; `ALTER ... OWNER TO` for views, sequences, functions; view column lists; a race in `CONNECTION LIMIT` fixed. Review round 6 running. New dependency `stringprep` to be accepted by the owner. |
 | Materialized views | `feat/matviews`, `fix/matviews2`, `fix/matviews3` | Round 1's findings fixed, but round 2 introduced a refresh regression (8.2); fix round 3 running. |
 | Table constraints (`NOT NULL`, `DEFAULT`, `CHECK`, generated columns) | `feat/constraints`, `fix/constraints2`, `fix/constraints3` | The concurrent-write race is fixed and verified (300 rounds in three modes, 140 kills). Round 2 review found smaller problems (8.2); fix round 3 queued. `FOREIGN KEY` is refused. |
 | Storage tiering (hot, warm, cold) | `feat/tiering`, `fix/tiering`, `fix/tiering2` | Round 2 fixes written (tier-aware iterators, startup repair, lock order, move guards); cause of the 700 ms insert stall found (a filesystem sync in the periodic checkpoint on the writer path) and moved to a background thread. Final suite and timing not finished; independent review queued. |
@@ -208,8 +208,8 @@ in the named document on its branch.
 
 | Sev | Branch | Problem |
 |---|---|---|
-| H | roles | A role with `SELECT` on one column can read other columns through a subquery in the select list (seven variants). PostgreSQL gives 42501. |
-| M | roles | The global lock on role changes: 2 of 10 race rounds ran past 90 seconds. `ALTER VIEW ... OWNER TO` unsupported. View column lists, correlated subqueries in views, SQL `PREPARE`/`EXECUTE` and cursors unsupported (L). |
+| H | roles | A role with `SELECT` on one column can read other columns through a subquery in the select list (seven variants). PostgreSQL gives 42501. Fixed on `fix/roles4` (exhaustive walk, 3,436 shapes); review round 6 attacking it. |
+| M | roles | Fixed on `fix/roles4`: the global lock on role changes, `ALTER VIEW/SEQUENCE/FUNCTION ... OWNER TO`, view column lists, correlated subqueries in views, racing logins exceeding `CONNECTION LIMIT`. Still open: SQL `PREPARE`/`EXECUTE`, materialized views and cursors with privileges; the 100-round race, 300 kill tests and Raft failover during role DDL were not rerun by the author. |
 | H | tiering | `ADD COLUMN` on a moved partition leaves a stale schema in the tier and the server refuses to restart. Explicit transactions are not covered by the move guard, so a move can fail and poison log replay. |
 | M | tiering | The writer fence is held for the whole copy, so inserts stall for the whole move. The rate limiter floor and a raw permission error need fixing (L). |
 | H | own-data | Duplicate primary key on a replicated, keyed, clustered table with a unique index under 24 sessions plus `SEAL` and DDL. One run poisoned the node (`UpdateCommit layout mismatch`). Also stale test expectations, a flaky `repl_process` test and `NUMERIC` probe handling (M, L). |
