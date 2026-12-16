@@ -321,6 +321,12 @@ pub struct Engine {
     /// the guard keeps a refresh-triggered statement from
     /// recursing into another refresh pass).
     matview_auto_running: std::sync::atomic::AtomicBool,
+    /// Superseded matview physical generations whose files could not
+    /// be removed yet because a reader still holds a handle Arc;
+    /// retried on the next matview publish/drop.
+    matview_pending_cleanup: std::sync::Mutex<Vec<std::sync::Arc<catalog::TableHandle>>>,
+    /// Per-view retry floor (epoch ms) after a failed AUTO_REFRESH.
+    matview_auto_backoff: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// Table-granularity row locks (`sql::locks`) behind
     /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses.
     pub(crate) row_locks: Arc<locks::LockManager>,
@@ -363,6 +369,8 @@ impl Engine {
             notify_hub: Arc::new(notify::NotifyHub::default()),
             matviews: RwLock::new(BTreeMap::new()),
             matview_auto_running: std::sync::atomic::AtomicBool::new(false),
+            matview_pending_cleanup: std::sync::Mutex::new(Vec::new()),
+            matview_auto_backoff: std::sync::Mutex::new(std::collections::HashMap::new()),
             row_locks: Arc::new(locks::LockManager::default()),
         }
     }
@@ -412,6 +420,8 @@ impl Engine {
             notify_hub: Arc::new(notify::NotifyHub::default()),
             matviews: RwLock::new(BTreeMap::new()),
             matview_auto_running: std::sync::atomic::AtomicBool::new(false),
+            matview_pending_cleanup: std::sync::Mutex::new(Vec::new()),
+            matview_auto_backoff: std::sync::Mutex::new(std::collections::HashMap::new()),
             row_locks: Arc::new(locks::LockManager::default()),
         };
         // Load durable sequence high-water before WAL replay: replay's
@@ -445,6 +455,10 @@ impl Engine {
 
     /// (Re)discover disk tables into an empty catalog.
     pub(crate) fn discover_disk_tables(&self) -> Result<()> {
+        // Remove crash-orphaned staging directories first: torn/empty
+        // `.schema` files make them invisible to `Database::tables()`,
+        // so the per-table discovery loop below cannot see them.
+        self.cleanup_orphan_matview_staging_dirs();
         let names = match self.backend() {
             Backend::Disk { db } => db.tables()?,
             Backend::Mem { .. } => Vec::new(),
@@ -1112,6 +1126,13 @@ impl Engine {
             return Ok(());
         }
         self.replay_wal()?;
+        // Replay of an uncommitted matview build's staging-table
+        // `CreateTable`/`Append` records recreates the staging
+        // table + directory *after* `discover_disk_tables` swept
+        // crash orphans; clean them again now that the log has been
+        // replayed (records named by a committed publish record are
+        // kept).
+        self.cleanup_orphan_matview_staging_dirs();
         let _ = state.apply_retention();
         Ok(())
     }
@@ -1353,29 +1374,46 @@ impl Engine {
     /// refresh. No background thread (an `Arc<Engine>`-owning thread
     /// would fight the engine lifecycle); the guard flag stops
     /// recursion and concurrent statements from double-refreshing.
-    /// Best-effort: failures are logged, never fail the caller's
-    /// statement. Skipped inside explicit transaction blocks.
+    /// Best-effort: failures are logged and backed off per view, never
+    /// fail the caller's statement. Skipped inside explicit transaction
+    /// blocks and on read-only/replica roles.
     pub(crate) fn maybe_matview_auto_refresh(&self, sql: &str) {
         if self.explicit_tx_is_active_current() {
             return;
+        }
+        if let Some(state) = self.replication() {
+            if !state.is_write_allowed() {
+                return;
+            }
         }
         let upper = sql.to_ascii_uppercase();
         if upper.contains("REFRESH") || upper.contains("MATERIALIZED") {
             return;
         }
         let now = matview::now_ms();
+        let backoff = self
+            .matview_auto_backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let due: Vec<String> = self
             .all_matview_defs()
             .into_iter()
             .filter(|d| {
-                d.auto_refresh_secs
+                let interval_due = d
+                    .auto_refresh_secs
                     .map(|s| {
                         s > 0 && now >= d.last_refresh_ms.saturating_add(s.saturating_mul(1000))
                     })
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                if !interval_due {
+                    return false;
+                }
+                let key = d.name.to_ascii_lowercase();
+                !backoff.get(&key).is_some_and(|&next| now < next)
             })
             .map(|d| d.name)
             .collect();
+        drop(backoff);
         if due.is_empty() {
             return;
         }
@@ -1386,12 +1424,33 @@ impl Engine {
             return;
         }
         for name in &due {
-            if let Err(e) = self.execute(&format!("REFRESH MATERIALIZED VIEW \"{name}\"")) {
-                eprintln!("warning: AUTO_REFRESH of materialized view {name:?} failed: {e}");
+            let escaped = name.replace('"', "\"\"");
+            match self.execute(&format!("REFRESH MATERIALIZED VIEW \"{escaped}\"")) {
+                Ok(_) => {
+                    self.clear_matview_auto_backoff(name);
+                }
+                Err(e) => {
+                    eprintln!("warning: AUTO_REFRESH of materialized view {name:?} failed: {e}");
+                    let retry_at =
+                        matview::now_ms().saturating_add(matview::AUTO_REFRESH_FAILURE_BACKOFF_MS);
+                    self.matview_auto_backoff
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(name.to_ascii_lowercase(), retry_at);
+                }
             }
         }
         self.matview_auto_running
             .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Clear the AUTO_REFRESH failure backoff for `name` (successful
+    /// refresh or explicit REFRESH resets the retry clock).
+    pub(crate) fn clear_matview_auto_backoff(&self, name: &str) {
+        self.matview_auto_backoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&name.to_ascii_lowercase());
     }
 
     fn execute_with_stats_inner(
@@ -2079,6 +2138,27 @@ impl Engine {
             let sid = sequences::current_session_id();
             match &plan {
                 plan::LogicalPlan::Select(_) => {}
+                // Matview DDL/REFRESH cannot join the transaction: the
+                // refresh path publishes durably outside the staging
+                // buffer, so silently running it mid-block would break
+                // ROLLBACK durability for every earlier staged statement.
+                plan::LogicalPlan::CreateMatView { .. }
+                | plan::LogicalPlan::RefreshMatView { .. }
+                | plan::LogicalPlan::DropMatView { .. }
+                | plan::LogicalPlan::RenameMatView { .. } => {
+                    return Err(Error::ActiveTransaction(
+                        "CREATE/REFRESH/DROP/ALTER MATERIALIZED VIEW cannot run inside an \
+                         explicit transaction block; COMMIT or ROLLBACK first"
+                            .to_string(),
+                    ));
+                }
+                plan::LogicalPlan::RenameTable { old, .. } if self.matview_exists(old) => {
+                    return Err(Error::ActiveTransaction(
+                        "ALTER MATERIALIZED VIEW ... RENAME cannot run inside an explicit \
+                         transaction block; COMMIT or ROLLBACK first"
+                            .to_string(),
+                    ));
+                }
                 // Keyed tables (PRIMARY KEY) enforce uniqueness at the
                 // append seam, which a staged block cannot do before
                 // COMMIT: INSERT into a keyed table runs immediately

@@ -1765,6 +1765,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::DependentObjects(_) => "2BP01",
         EngineError::MatViewNotPopulated(_) => "55000",
         EngineError::WrongObjectType(_) => "42809",
+        EngineError::ActiveTransaction(_) => "25001",
         EngineError::NotNull(_) => "23502",
         EngineError::UniqueViolation(_) => "23505",
         EngineError::ConflictTargetMismatch(_) => "42P10",
@@ -3847,6 +3848,11 @@ where
         return None;
     }
     let engine = &inner.engine;
+    {
+        let zone_name = resolve_session_zone_name(session);
+        let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+        engine.maybe_matview_auto_refresh(sql);
+    }
     let (stmt, extras) = match params {
         Some((values, hints)) => {
             match crate::sql::pg_compat::parse_one_with_params(engine, sql, values, hints) {

@@ -107,6 +107,32 @@ pub(crate) fn is_matview_staging(name: &str) -> bool {
     name.starts_with(MATVIEW_STAGING_PREFIX)
 }
 
+/// Minimum delay before retrying a failed AUTO_REFRESH of the same view.
+pub(crate) const AUTO_REFRESH_FAILURE_BACKOFF_MS: u64 = 5_000;
+
+/// Kind of a relation in the shared drop-dependency graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DependentKind {
+    View = 0,
+    MatView = 1,
+}
+
+/// One dependent relation discovered by the drop-dependency graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DependentRel {
+    pub(crate) name: String,
+    pub(crate) kind: DependentKind,
+}
+
+impl DependentRel {
+    pub(crate) fn describe(&self) -> String {
+        match self.kind {
+            DependentKind::View => format!("view {:?}", self.name),
+            DependentKind::MatView => format!("materialized view {:?}", self.name),
+        }
+    }
+}
+
 /// Epoch milliseconds now (auto-refresh bookkeeping).
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -114,24 +140,60 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Replace whole-word occurrences of table name `old` in SQL text
-/// with `new`, respecting string literals, quoted identifiers and
-/// comments. Used when a source table is renamed (the defining
-/// query must follow) and to retarget an incremental-refresh
-/// query at its staging source copy. Identifiers are matched
-/// case-insensitively (unquoted names fold to lowercase here);
-/// qualified `qual.old` forms keep their qualifier.
-pub(crate) fn replace_table_token(sql: &str, old: &str, new: &str) -> String {
-    if old.is_empty() {
-        return sql.to_string();
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SqlTokKind {
+    Word,
+    Quoted,
+    Dot,
+    LParen,
+    RParen,
+    Comma,
+    Other,
+}
+
+struct SqlTok {
+    start: usize,
+    end: usize,
+    kind: SqlTokKind,
+    ident: Option<String>,
+}
+
+/// Tokenize SQL text enough to distinguish identifiers from string
+/// literals/comments and punctuation (identifier tokens carry their
+/// unquoted/de-escaped text).
+fn tokenize_sql(sql: &str) -> Vec<SqlTok> {
     let b = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
+    let mut out = Vec::new();
     let mut i = 0usize;
-    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
     while i < b.len() {
         let c = b[i];
-        // String literal ('…' with '' escapes) — copy verbatim.
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
         if c == b'\'' {
             let start = i;
             i += 1;
@@ -146,86 +208,261 @@ pub(crate) fn replace_table_token(sql: &str, old: &str, new: &str) -> String {
                 }
                 i += 1;
             }
-            out.push_str(&sql[start..i]);
+            out.push(SqlTok {
+                start,
+                end: i,
+                kind: SqlTokKind::Other,
+                ident: None,
+            });
             continue;
         }
-        // Quoted identifier ("…" with "" escapes) — copy verbatim,
-        // unless it is exactly the old name, which is retargeted.
         if c == b'"' {
             let start = i;
             i += 1;
-            let mut inner_end = i;
+            let mut inner = String::new();
             while i < b.len() {
                 if b[i] == b'"' {
                     if b.get(i + 1) == Some(&b'"') {
+                        inner.push('"');
                         i += 2;
                         continue;
                     }
-                    inner_end = i;
                     i += 1;
                     break;
                 }
-                i += 1;
+                let ch_len = utf8_len(b[i]);
+                let end = (i + ch_len).min(sql.len());
+                if let Some(s) = sql.get(i..end) {
+                    inner.push_str(s);
+                }
+                i = end;
             }
-            let inner = &sql[start + 1..inner_end.min(sql.len())];
-            if inner == old {
-                out.push('"');
-                out.push_str(new);
-                out.push('"');
-            } else {
-                out.push_str(&sql[start..i]);
-            }
+            out.push(SqlTok {
+                start,
+                end: i,
+                kind: SqlTokKind::Quoted,
+                ident: Some(inner),
+            });
             continue;
         }
-        // Line comment — copy verbatim.
-        if c == b'-' && b.get(i + 1) == Some(&b'-') {
-            let start = i;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
+        if c == b'.' {
+            out.push(SqlTok {
+                start: i,
+                end: i + 1,
+                kind: SqlTokKind::Dot,
+                ident: None,
+            });
+            i += 1;
             continue;
         }
-        // Block comment — copy verbatim.
-        if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            let start = i;
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
-            out.push_str(&sql[start..i]);
+        if c == b'(' {
+            out.push(SqlTok {
+                start: i,
+                end: i + 1,
+                kind: SqlTokKind::LParen,
+                ident: None,
+            });
+            i += 1;
             continue;
         }
-        if is_ident(c) && (i == 0 || !is_ident(b[i - 1])) {
+        if c == b')' {
+            out.push(SqlTok {
+                start: i,
+                end: i + 1,
+                kind: SqlTokKind::RParen,
+                ident: None,
+            });
+            i += 1;
+            continue;
+        }
+        if c == b',' {
+            out.push(SqlTok {
+                start: i,
+                end: i + 1,
+                kind: SqlTokKind::Comma,
+                ident: None,
+            });
+            i += 1;
+            continue;
+        }
+        if is_ident(c) && !c.is_ascii_digit() {
             let start = i;
             while i < b.len() && is_ident(b[i]) {
                 i += 1;
             }
-            let word = &sql[start..i];
-            // Skip a following `.word` run: `old` only matches as
-            // the last component of a qualified name, handled by
-            // replacing just this component when it qualifies.
-            let qualified_next = b.get(i) == Some(&b'.');
-            let qualified_prev = start >= 2 && b[start - 1] == b'.';
-            if word.eq_ignore_ascii_case(old) && (!qualified_next || qualified_prev) {
-                out.push_str(new);
-            } else if word.eq_ignore_ascii_case(old) && qualified_next {
-                // `old.col` where old is a table NAME (not a
-                // schema): only replace when single-component —
-                // the common FROM source spelling.
-                out.push_str(new);
-            } else {
-                out.push_str(word);
-            }
+            let ident = sql.get(start..i).unwrap_or("").to_string();
+            out.push(SqlTok {
+                start,
+                end: i,
+                kind: SqlTokKind::Word,
+                ident: Some(ident),
+            });
             continue;
         }
-        // Non-ASCII bytes pass through one at a time (UTF-8 safe:
-        // continuation bytes are never ASCII idents/quotes).
-        let ch_len = utf8_len(b[i]);
-        out.push_str(&sql[i..(i + ch_len).min(sql.len())]);
-        i += ch_len;
+        if c.is_ascii_digit() {
+            let start = i;
+            while i < b.len() && (is_ident(b[i]) || b[i] == b'.') {
+                i += 1;
+            }
+            out.push(SqlTok {
+                start,
+                end: i,
+                kind: SqlTokKind::Other,
+                ident: None,
+            });
+            continue;
+        }
+        let ch_len = utf8_len(c);
+        let end = (i + ch_len).min(sql.len());
+        out.push(SqlTok {
+            start: i,
+            end,
+            kind: SqlTokKind::Other,
+            ident: None,
+        });
+        i = end;
     }
+    out
+}
+
+/// Format `new` as a SQL identifier, quoting when the original was
+/// quoted or the name is not a plain lowercase unquoted identifier.
+fn format_replaced_ident(original_quoted: bool, new: &str) -> String {
+    let plain = !new.is_empty()
+        && !new.as_bytes()[0].is_ascii_digit()
+        && new
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'$');
+    if original_quoted || !plain {
+        format!("\"{}\"", new.replace('"', "\"\""))
+    } else {
+        new.to_string()
+    }
+}
+
+/// Replace table references to source table `old` with `new` in SQL
+/// text, respecting string literals, quoted identifiers and comments.
+/// Only table-factor positions (after `FROM`/`JOIN`, and in a `FROM`
+/// list) and qualifier tokens (`old.` / `old.col`) are rewritten; a
+/// select-list column or alias that merely shares the table's name is
+/// left untouched. Used when a source table is renamed (the defining
+/// query must follow) and to retarget an incremental-refresh query at
+/// its staging source copy.
+pub(crate) fn replace_table_token(sql: &str, old: &str, new: &str) -> String {
+    if old.is_empty() {
+        return sql.to_string();
+    }
+    let tokens = tokenize_sql(sql);
+    let matches = |t: &SqlTok| -> bool {
+        match (&t.kind, &t.ident) {
+            (SqlTokKind::Quoted, Some(inner)) => inner == old,
+            (SqlTokKind::Word, Some(word)) => word.eq_ignore_ascii_case(old),
+            _ => false,
+        }
+    };
+    let mut replacements: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
+    let mut in_from = false;
+    let mut expect_table = false;
+    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if tok.kind == SqlTokKind::LParen {
+            paren_stack.push(in_from);
+            in_from = false;
+            expect_table = false;
+            idx += 1;
+            continue;
+        }
+        if tok.kind == SqlTokKind::RParen {
+            if let Some(prev) = paren_stack.pop() {
+                in_from = prev;
+            }
+            expect_table = false;
+            idx += 1;
+            continue;
+        }
+        if tok.kind == SqlTokKind::Comma {
+            if in_from && !expect_table {
+                expect_table = true;
+            }
+            idx += 1;
+            continue;
+        }
+        if tok.kind == SqlTokKind::Word {
+            let lower = tok.ident.as_deref().unwrap_or("").to_ascii_lowercase();
+            match lower.as_str() {
+                "from" | "join" => {
+                    in_from = true;
+                    expect_table = true;
+                    idx += 1;
+                    continue;
+                }
+                "lateral" | "only" => {
+                    // keep expect_table as-is: modifier before a table factor
+                    idx += 1;
+                    continue;
+                }
+                "on" | "using" => {
+                    expect_table = false;
+                    idx += 1;
+                    continue;
+                }
+                "where" | "group" | "having" | "order" | "limit" | "offset" | "union"
+                | "intersect" | "except" | "window" | "qualify" | "sample" | "settings"
+                | "format" | "returning" | "select" | "by" | "into" | "set" | "values" => {
+                    in_from = false;
+                    expect_table = false;
+                    idx += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if matches!(tok.kind, SqlTokKind::Word | SqlTokKind::Quoted) {
+            if expect_table {
+                expect_table = false;
+                // A table factor may be schema-qualified: `a.b.old`.
+                let mut last = idx;
+                let mut j = idx + 1;
+                while j + 1 < tokens.len()
+                    && tokens[j].kind == SqlTokKind::Dot
+                    && matches!(tokens[j + 1].kind, SqlTokKind::Word | SqlTokKind::Quoted)
+                {
+                    last = j + 1;
+                    j += 2;
+                }
+                if matches(&tokens[last]) {
+                    let quoted = tokens[last].kind == SqlTokKind::Quoted;
+                    replacements.insert(last, format_replaced_ident(quoted, new));
+                }
+                idx = last + 1;
+                continue;
+            }
+            // Qualifier reference: `old.column`.
+            if matches(tok) && idx + 1 < tokens.len() && tokens[idx + 1].kind == SqlTokKind::Dot {
+                let quoted = tok.kind == SqlTokKind::Quoted;
+                replacements.insert(idx, format_replaced_ident(quoted, new));
+            }
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+    }
+    if replacements.is_empty() {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len() + replacements.len() * 4);
+    let mut cursor = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let Some(rep) = replacements.get(&idx) {
+            out.push_str(&sql[cursor..tok.start]);
+            out.push_str(rep);
+            cursor = tok.end;
+        }
+    }
+    out.push_str(&sql[cursor..]);
     out
 }
 
@@ -425,7 +662,7 @@ impl crate::Engine {
             match std::fs::read_to_string(&path) {
                 Ok(text) => match Self::parse_matview_def(&text) {
                     Some(def) => {
-                        reg.insert(def.name.clone(), def);
+                        reg.insert(def.name.to_ascii_lowercase(), def);
                     }
                     None => eprintln!(
                         "warning: skipping malformed materialized view record {}",
@@ -474,14 +711,167 @@ impl crate::Engine {
     /// Materialized views whose defining query reads `table`
     /// (DROP TABLE dependency refusal; ALTER hooks).
     pub(crate) fn matviews_depending_on(&self, table: &str) -> Vec<String> {
-        let key = table.to_ascii_lowercase();
         self.matviews
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .filter(|(_, d)| d.sources.iter().any(|s| s == &key))
-            .map(|(n, _)| n.clone())
+            .filter(|(_, d)| d.sources.iter().any(|s| s.eq_ignore_ascii_case(table)))
+            .map(|(_, d)| d.name.clone())
             .collect()
+    }
+
+    /// Direct source relations of registered view `name` (parsed from
+    /// its stored defining query), for the shared dependency graph.
+    pub(crate) fn view_sources(&self, name: &str) -> Vec<String> {
+        let Some(sql) = self.view_query(name) else {
+            return Vec::new();
+        };
+        match self.parse_one(&sql) {
+            Ok((stmt, _)) => super::exec::matview_collect_sources(&stmt),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Direct views and materialized views whose defining query reads
+    /// `table` (case-insensitive relation match).
+    pub(crate) fn relation_dependents(&self, table: &str) -> Vec<DependentRel> {
+        let mut out = Vec::new();
+        for vname in self.view_names() {
+            let sources = self.view_sources(&vname);
+            if sources.iter().any(|s| s.eq_ignore_ascii_case(table)) {
+                out.push(DependentRel {
+                    name: vname,
+                    kind: DependentKind::View,
+                });
+            }
+        }
+        for def in self.all_matview_defs() {
+            if def.name.eq_ignore_ascii_case(table) {
+                continue;
+            }
+            if def.sources.iter().any(|s| s.eq_ignore_ascii_case(table)) {
+                out.push(DependentRel {
+                    name: def.name,
+                    kind: DependentKind::MatView,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
+        });
+        out
+    }
+
+    /// Transitive dependent closure of `roots`, ordered leaves-first
+    /// (an object that depends on another closure member comes before
+    /// its dependency), so DROP … CASCADE can remove dependents in a
+    /// valid order. Roots themselves are never included.
+    pub(crate) fn dependents_leaves_first(&self, roots: &[String]) -> Vec<DependentRel> {
+        let mut visited: std::collections::HashSet<String> =
+            roots.iter().map(|r| r.to_ascii_lowercase()).collect();
+        let mut out = Vec::new();
+        fn visit(
+            engine: &crate::Engine,
+            name: &str,
+            visited: &mut std::collections::HashSet<String>,
+            out: &mut Vec<DependentRel>,
+        ) {
+            for dep in engine.relation_dependents(name) {
+                let key = dep.name.to_ascii_lowercase();
+                if !visited.insert(key) {
+                    continue;
+                }
+                visit(engine, &dep.name, visited, out);
+                out.push(dep);
+            }
+        }
+        for root in roots {
+            visit(self, root, &mut visited, &mut out);
+        }
+        out
+    }
+
+    /// Remove crash-orphaned materialized-view staging tables from
+    /// the catalog and disk. Scans the date directories directly
+    /// instead of relying on `Database::tables()`, which skips tables
+    /// whose `.schema` is absent/empty/torn — exactly what a kill
+    /// during staging partition creation leaves behind. A staging
+    /// directory named by a loaded record's `current_physical` is a
+    /// live generation and is kept (discovery maps it onto the
+    /// logical name).
+    ///
+    /// Also drops staging-named *catalog* entries recreated by WAL
+    /// replay of an uncommitted build's `CreateTable`/`Append`
+    /// records (the matching `MatViewPublish` never landed). Without
+    /// this the replay recreates the orphan the startup disk sweep
+    /// just removed, leaking it on every crash.
+    pub(crate) fn cleanup_orphan_matview_staging_dirs(&self) {
+        let orphan_keys: Vec<String> = {
+            let cat = match self.catalog().read() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            cat.keys()
+                .filter(|k| is_matview_staging(k))
+                .filter(|k| self.matview_logical_for_physical(k).is_none())
+                .cloned()
+                .collect()
+        };
+        for key in orphan_keys {
+            if let Some(handle) = self.remove_table(&key) {
+                eprintln!(
+                    "warning: removing orphaned materialized-view staging table {:?}",
+                    handle.name()
+                );
+                self.cleanup_physical_table(&handle);
+            }
+        }
+        let Some(root) = self.backend().root().map(|r| r.to_path_buf()) else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
+        let mut removed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for entry in entries.flatten() {
+            let date_dir = entry.path();
+            if !date_dir.is_dir() {
+                continue;
+            }
+            let Ok(inner) = std::fs::read_dir(&date_dir) else {
+                continue;
+            };
+            for sub in inner.flatten() {
+                let sub_path = sub.path();
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                let Some(name) = sub.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if !is_matview_staging(&name) {
+                    continue;
+                }
+                if self.matview_logical_for_physical(&name).is_some() {
+                    continue;
+                }
+                if removed.insert(name.clone()) {
+                    eprintln!(
+                        "warning: removing orphaned materialized-view staging table {name:?}"
+                    );
+                }
+                let _ = std::fs::remove_dir_all(&sub_path);
+                let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
+                let _ = std::fs::remove_file(root.join(format!("{name}.primarykey")));
+                let _ = std::fs::remove_file(root.join(format!("{name}.primarykey.tmp")));
+            }
+        }
+        if !removed.is_empty() {
+            crate::partition::sync_dir_best_effort(&root);
+        }
     }
 
     /// Snapshot of every registered definition (auto-refresh scans,
@@ -501,7 +891,7 @@ impl crate::Engine {
     pub(crate) fn store_matview_def(&self, def: &MatViewDef) -> Result<()> {
         if let Some(dir) = self.matviews_dir() {
             std::fs::create_dir_all(&dir)?;
-            let path = dir.join(format!("{}.meta", def.name));
+            let path = dir.join(format!("{}.meta", def.name.to_ascii_lowercase()));
             let mut tmp_os = path.as_os_str().to_owned();
             tmp_os.push(".tmp");
             let tmp = std::path::PathBuf::from(tmp_os);
@@ -521,7 +911,7 @@ impl crate::Engine {
         self.matviews
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(def.name.clone(), def.clone());
+            .insert(def.name.to_ascii_lowercase(), def.clone());
         Ok(())
     }
 
@@ -563,6 +953,51 @@ impl crate::Engine {
         }
     }
 
+    /// Clean up a superseded physical generation unless an in-flight
+    /// reader still holds a handle reference: unlinking files under a
+    /// live reader's mmaps surfaces as transient `corrupt column
+    /// file` / IO errors. Deferred handles are retried on the next
+    /// matview publish/drop; discovery cleans any crash leftovers.
+    fn defer_cleanup_physical_table(&self, handle: Arc<TableHandle>) {
+        if handle.is_in_memory() {
+            return;
+        }
+        if Arc::strong_count(&handle) > 1 {
+            self.matview_pending_cleanup
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(handle);
+        } else {
+            self.cleanup_physical_table(&handle);
+        }
+    }
+
+    /// Retry cleanup of superseded generations whose readers have since
+    /// dropped their handle references.
+    pub(crate) fn drain_pending_matview_cleanup(&self) {
+        let taken = {
+            let mut pending = self
+                .matview_pending_cleanup
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *pending)
+        };
+        let mut keep = Vec::new();
+        for handle in taken {
+            if Arc::strong_count(&handle) > 1 {
+                keep.push(handle);
+            } else {
+                self.cleanup_physical_table(&handle);
+            }
+        }
+        if !keep.is_empty() {
+            self.matview_pending_cleanup
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(keep);
+        }
+    }
+
     /// Publish `def` (standalone execution and WAL/Raft apply):
     /// persist the record FIRST (the crash commit point — a
     /// restart maps `current_physical` onto the logical name),
@@ -572,6 +1007,7 @@ impl crate::Engine {
     /// (in-flight readers keep their pinned snapshots; on Linux
     /// their mmaps stay valid after unlink).
     pub(crate) fn apply_matview_publish(&self, def: &MatViewDef) -> Result<()> {
+        self.drain_pending_matview_cleanup();
         let physical_handle = if def.current_physical == def.name {
             self.lookup_table(&def.name).ok()
         } else {
@@ -587,7 +1023,7 @@ impl crate::Engine {
             let old = self.swap_table_handle(&def.name, Arc::clone(&handle));
             if let Some(old) = old {
                 if old.name() != def.current_physical {
-                    self.cleanup_physical_table(&old);
+                    self.defer_cleanup_physical_table(old);
                 }
             }
             // The staging name must not stay registered beside the
@@ -605,14 +1041,15 @@ impl crate::Engine {
     /// Apply a DROP MATERIALIZED VIEW (standalone and replica):
     /// registry record, catalog entry and physical files go.
     pub(crate) fn apply_drop_matview(&self, name: &str) -> Result<()> {
+        self.drain_pending_matview_cleanup();
         let def = self.remove_matview_def(name);
         if let Some(handle) = self.remove_table(name) {
-            self.cleanup_physical_table(&handle);
+            self.defer_cleanup_physical_table(handle);
         }
         if let Some(def) = def {
             if def.current_physical != def.name {
                 if let Some(handle) = self.remove_table(&def.current_physical) {
-                    self.cleanup_physical_table(&handle);
+                    self.defer_cleanup_physical_table(handle);
                 }
             }
         }
@@ -648,12 +1085,12 @@ impl crate::Engine {
                 }
             }
         }
-        def.name = new_key.clone();
+        def.name = new.to_string();
         // Secondary indexes follow the logical name (their
         // definitions key on the table name).
         self.retarget_indexes_for_rename(&old_key, &new_key);
         self.store_matview_def(&def)?;
-        self.matview_on_source_renamed(&old_key, &new_key);
+        self.matview_on_source_renamed(old, new);
         Ok(())
     }
 
@@ -670,14 +1107,14 @@ impl crate::Engine {
     pub(crate) fn matview_on_source_renamed(&self, old: &str, new: &str) {
         let dependents = self.matviews_depending_on(old);
         for name in dependents {
-            if name == new {
+            if name.eq_ignore_ascii_case(new) {
                 continue; // the renamed view itself (already moved)
             }
             let Some(mut def) = self.matview_def(&name) else {
                 continue;
             };
             for s in def.sources.iter_mut() {
-                if s == old {
+                if s.eq_ignore_ascii_case(old) {
                     *s = new.to_string();
                 }
             }

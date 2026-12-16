@@ -8154,9 +8154,7 @@ fn plan_table_factor(
             // silently-empty relation.
             if let Some(def) = engine.matview_def(&table) {
                 if !def.populated {
-                    return Err(Error::MatViewNotPopulated(format!(
-                        "materialized view {table:?} has not been populated"
-                    )));
+                    return Err(Error::MatViewNotPopulated(table.clone()));
                 }
             }
             let handle = engine.lookup_table(&table)?;

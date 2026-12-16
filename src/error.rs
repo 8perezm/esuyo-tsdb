@@ -306,6 +306,12 @@ pub enum Error {
     /// dependents first.
     #[error("dependent objects: {0}")]
     DependentObjects(String),
+
+    /// A statement that cannot join an explicit transaction block (matview
+    /// DDL / REFRESH) was issued while the session is inside `BEGIN`.
+    /// PostgreSQL raises SQLSTATE `25001` (`active_sql_transaction`).
+    #[error("cannot run inside an explicit transaction block: {0}")]
+    ActiveTransaction(String),
 }
 
 /// Convenience alias used throughout the crate.

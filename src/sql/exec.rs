@@ -7496,6 +7496,7 @@ fn execute_rename(
             new,
             u64::MAX, // standalone: preflight already proved the table exists
         )?;
+        engine.matview_on_source_renamed(&canonical_old, new);
         engine.record_direct_schema_epochs(&kind)?;
         return Ok(alter_command());
     }
@@ -7529,6 +7530,7 @@ fn execute_rename(
         }
         _ => unreachable!("rename kind by construction"),
     }
+    engine.matview_on_source_renamed(&canonical_old, new);
     engine.record_direct_schema_epochs(&kind)?;
     crate::schema_alter::delete_alter_journal(&journal);
     Ok(alter_command())
@@ -7539,6 +7541,69 @@ fn kind_table_id(kind: &crate::repl::RecordKind) -> u64 {
         crate::repl::RecordKind::RenameTable { table_id, .. } => *table_id,
         _ => 0,
     }
+}
+
+/// Build the replicated records for one `DROP TABLE` statement:
+/// transitive dependent views/matviews first (leaves-first), then the
+/// target tables. Validation runs before any record is created.
+fn repl_drop_entries(
+    engine: &crate::Engine,
+    names: &[String],
+    if_exists: bool,
+    cascade: bool,
+) -> Result<Vec<crate::repl::RecordKind>> {
+    let mut handles: Vec<(String, Option<std::sync::Arc<TableHandle>>)> = Vec::new();
+    for name in names {
+        if engine.matview_exists(name) {
+            return Err(Error::WrongObjectType(format!(
+                "{name:?} is a materialized view; use DROP MATERIALIZED VIEW"
+            )));
+        }
+        match engine.lookup_table(name) {
+            Ok(handle) => handles.push((name.clone(), Some(handle))),
+            Err(Error::TableNotFound(_)) if if_exists => handles.push((name.clone(), None)),
+            Err(e) => return Err(e),
+        }
+    }
+    let roots: Vec<String> = handles
+        .iter()
+        .filter_map(|(_, h)| h.as_ref().map(|h| h.name().to_string()))
+        .collect();
+    let dependents = engine.dependents_leaves_first(&roots);
+    if !dependents.is_empty() && !cascade {
+        return Err(Error::DependentObjects(format!(
+            "cannot drop table {:?} because {} depend(s) on it; drop them first or use DROP TABLE … CASCADE",
+            names.first().map(String::as_str).unwrap_or(""),
+            dependents
+                .iter()
+                .map(super::matview::DependentRel::describe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let mut entries: Vec<crate::repl::RecordKind> = Vec::new();
+    for dep in &dependents {
+        match dep.kind {
+            super::matview::DependentKind::View => {
+                entries.push(crate::repl::RecordKind::DropView {
+                    name: dep.name.clone(),
+                });
+            }
+            super::matview::DependentKind::MatView => {
+                entries.push(crate::repl::RecordKind::DropMatView {
+                    name: dep.name.clone(),
+                });
+            }
+        }
+    }
+    for (_, handle) in handles {
+        if let Some(handle) = handle {
+            entries.push(crate::repl::RecordKind::DropTable {
+                name: handle.name().to_string(),
+            });
+        }
+    }
+    Ok(entries)
 }
 
 fn repl_drop(
@@ -7556,32 +7621,7 @@ fn repl_drop(
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         rt.wait_applied_through_log(&state)?;
-        let mut entries: Vec<crate::repl::RecordKind> = Vec::new();
-        for name in names {
-            if engine.matview_exists(name) {
-                return Err(Error::WrongObjectType(format!(
-                    "{name:?} is a materialized view; use DROP MATERIALIZED VIEW"
-                )));
-            }
-            match engine.lookup_table(name) {
-                Ok(handle) => {
-                    let tname = handle.name().to_string();
-                    let deps = engine.matviews_depending_on(&tname);
-                    if !deps.is_empty() && !cascade {
-                        return Err(Error::DependentObjects(format!(
-                            "cannot drop table {tname:?} because materialized view(s) {} depend on it; drop them first or use DROP TABLE … CASCADE",
-                            deps.iter().map(|d| format!("{d:?}")).collect::<Vec<_>>().join(", ")
-                        )));
-                    }
-                    for dep in &deps {
-                        entries.push(crate::repl::RecordKind::DropMatView { name: dep.clone() });
-                    }
-                    entries.push(crate::repl::RecordKind::DropTable { name: tname });
-                }
-                Err(Error::TableNotFound(_)) if if_exists => {}
-                Err(e) => return Err(e),
-            }
-        }
+        let entries = repl_drop_entries(engine, names, if_exists, cascade)?;
         if !entries.is_empty() {
             check_token(cancel)?;
             rt.propose_blocking(entries)?;
@@ -7598,32 +7638,7 @@ fn repl_drop(
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     // Collect every drop first, then log the whole statement as one
     // Batch record (atomic: all tables or none after a crash).
-    let mut entries: Vec<crate::repl::RecordKind> = Vec::new();
-    for name in names {
-        if engine.matview_exists(name) {
-            return Err(Error::WrongObjectType(format!(
-                "{name:?} is a materialized view; use DROP MATERIALIZED VIEW"
-            )));
-        }
-        match engine.lookup_table(name) {
-            Ok(handle) => {
-                let tname = handle.name().to_string();
-                let deps = engine.matviews_depending_on(&tname);
-                if !deps.is_empty() && !cascade {
-                    return Err(Error::DependentObjects(format!(
-                        "cannot drop table {tname:?} because materialized view(s) {} depend on it; drop them first or use DROP TABLE … CASCADE",
-                        deps.iter().map(|d| format!("{d:?}")).collect::<Vec<_>>().join(", ")
-                    )));
-                }
-                for dep in &deps {
-                    entries.push(crate::repl::RecordKind::DropMatView { name: dep.clone() });
-                }
-                entries.push(crate::repl::RecordKind::DropTable { name: tname });
-            }
-            Err(Error::TableNotFound(_)) if if_exists => {}
-            Err(e) => return Err(e),
-        }
-    }
+    let entries = repl_drop_entries(engine, names, if_exists, cascade)?;
     if !entries.is_empty() {
         let rec = engine.log_and_apply_batch_locked(entries)?;
         engine.wait_ack_mode(rec.seq)?;
@@ -7743,39 +7758,55 @@ fn execute_drop(
 ) -> Result<QueryResult> {
     // Validate everything before mutating anything (2BP01 refusal
     // and matview-name refusal must leave the catalog untouched).
+    let mut handles: Vec<(String, Option<std::sync::Arc<TableHandle>>)> = Vec::new();
     for name in names {
         if engine.matview_exists(name) {
             return Err(Error::WrongObjectType(format!(
                 "{name:?} is a materialized view; use DROP MATERIALIZED VIEW"
             )));
         }
-        if engine.table_exists(name) {
-            let deps = engine.matviews_depending_on(name);
-            if !deps.is_empty() && !cascade {
-                return Err(Error::DependentObjects(format!(
-                    "cannot drop table {name:?} because materialized view(s) {} depend on it; drop them first or use DROP TABLE … CASCADE",
-                    deps.iter().map(|d| format!("{d:?}")).collect::<Vec<_>>().join(", ")
-                )));
+        match engine.lookup_table(name) {
+            Ok(handle) => handles.push((name.clone(), Some(handle))),
+            Err(Error::TableNotFound(_)) if if_exists => handles.push((name.clone(), None)),
+            Err(e) => return Err(e),
+        }
+    }
+    let roots: Vec<String> = handles
+        .iter()
+        .filter_map(|(_, h)| h.as_ref().map(|h| h.name().to_string()))
+        .collect();
+    let dependents = engine.dependents_leaves_first(&roots);
+    if !dependents.is_empty() && !cascade {
+        return Err(Error::DependentObjects(format!(
+            "cannot drop table {:?} because {} depend(s) on it; drop them first or use DROP TABLE … CASCADE",
+            names.first().map(String::as_str).unwrap_or(""),
+            dependents
+                .iter()
+                .map(super::matview::DependentRel::describe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    if cascade {
+        // Leaves-first: dependent views/matviews go before anything
+        // they depend on (registry + catalog + physical files).
+        for dep in &dependents {
+            match dep.kind {
+                super::matview::DependentKind::View => {
+                    engine.remove_view(&dep.name);
+                }
+                super::matview::DependentKind::MatView => {
+                    engine.apply_drop_matview(&dep.name)?;
+                }
             }
         }
     }
-    for name in names {
-        // CASCADE: dependent matviews go first (registry +
-        // catalog + physical files).
-        if cascade {
-            for dep in engine.matviews_depending_on(name) {
-                engine.apply_drop_matview(&dep)?;
-            }
-        }
-        match engine.lookup_table(name) {
-            Ok(handle) => {
-                remove_table_everywhere(engine, &handle)?;
-                engine.record_direct_schema_epochs(&crate::repl::RecordKind::DropTable {
-                    name: name.to_string(),
-                })?;
-            }
-            Err(Error::TableNotFound(_)) if if_exists => {}
-            Err(e) => return Err(e),
+    for (_name, handle) in handles {
+        if let Some(handle) = handle {
+            remove_table_everywhere(engine, &handle)?;
+            engine.record_direct_schema_epochs(&crate::repl::RecordKind::DropTable {
+                name: handle.name().to_string(),
+            })?;
         }
     }
     Ok(QueryResult::Command {
@@ -7856,11 +7887,7 @@ fn execute_create_table_as(
                 "CREATE TABLE AS: cannot derive a storage type for column {col_name:?} ({ty})"
             ))
         })?;
-        let typmod = if storage_ty == ColumnType::Numeric {
-            ty.typmod().unwrap_or(crate::types::NUMERIC_UNCONSTRAINED)
-        } else {
-            crate::types::NUMERIC_UNCONSTRAINED
-        };
+        let typmod = matview_column_typmod(*ty, storage_ty);
         schema.push(ColumnDef {
             name: col_name.clone(),
             ty: storage_ty,
@@ -8184,11 +8211,7 @@ fn matview_schema_from_result(rs: &ResultSet) -> Result<Vec<crate::types::Column
                 "materialized view: cannot derive a storage type for column {col_name:?} ({ty})"
             ))
         })?;
-        let typmod = if storage_ty == crate::types::ColumnType::Numeric {
-            ty.typmod().unwrap_or(crate::types::NUMERIC_UNCONSTRAINED)
-        } else {
-            crate::types::NUMERIC_UNCONSTRAINED
-        };
+        let typmod = matview_column_typmod(*ty, storage_ty);
         schema.push(crate::types::ColumnDef {
             name: col_name.clone(),
             ty: storage_ty,
@@ -8199,6 +8222,18 @@ fn matview_schema_from_result(rs: &ResultSet) -> Result<Vec<crate::types::Column
     }
     crate::types::validate_schema(&schema)?;
     Ok(schema)
+}
+
+/// Preserve type markers through a derived storage schema: DATE,
+/// TIME and TIMESTAMPTZ are physically TIMESTAMP columns distinguished
+/// by typmod, exactly as CREATE TABLE stores them.
+fn matview_column_typmod(ty: super::value::SqlType, storage_ty: crate::types::ColumnType) -> i32 {
+    match storage_ty {
+        crate::types::ColumnType::Numeric | crate::types::ColumnType::Timestamp => {
+            ty.typmod().unwrap_or(crate::types::NUMERIC_UNCONSTRAINED)
+        }
+        _ => crate::types::NUMERIC_UNCONSTRAINED,
+    }
 }
 
 /// Derive a storage schema from a planned query without executing
@@ -8220,11 +8255,7 @@ fn matview_schema_from_plan(
                 "materialized view: cannot derive a storage type for column {col_name:?} ({ty})"
             ))
         })?;
-        let typmod = if storage_ty == crate::types::ColumnType::Numeric {
-            ty.typmod().unwrap_or(crate::types::NUMERIC_UNCONSTRAINED)
-        } else {
-            crate::types::NUMERIC_UNCONSTRAINED
-        };
+        let typmod = matview_column_typmod(*ty, storage_ty);
         schema.push(crate::types::ColumnDef {
             name: col_name.clone(),
             ty: storage_ty,
@@ -8366,7 +8397,7 @@ fn matview_publish(
 /// Collect source table names from a parsed defining query
 /// (FROM/JOIN factors, derived tables and CTE bodies, minus CTE
 /// names themselves) for dependency tracking.
-fn matview_collect_sources(stmt: &sqlparser::ast::Statement) -> Vec<String> {
+pub(crate) fn matview_collect_sources(stmt: &sqlparser::ast::Statement) -> Vec<String> {
     fn norm_last(name: &sqlparser::ast::ObjectName) -> Option<String> {
         name.0.last().and_then(|p| p.as_ident()).map(|id| {
             if id.quote_style.is_some() {
@@ -8469,6 +8500,26 @@ fn matview_key_columns(sel: &super::plan::SelectPlan) -> Vec<String> {
             }
         }
         return keys;
+    }
+    // The incremental merge keys rows by their time bucket, so the
+    // bucket column must be first even when GROUP BY lists another key
+    // before `date_trunc(...)`.
+    let mut bucket_expr: Option<&Expr> = None;
+    for g in &sel.group_by {
+        if let Expr::Function { name, args, .. } = g {
+            if name == "date_trunc" && args.len() == 2 && matches!(args[1], Expr::Column { .. }) {
+                bucket_expr = Some(g);
+                break;
+            }
+        }
+    }
+    if let Some(bucket) = bucket_expr {
+        for p in &sel.projection {
+            if &p.expr == bucket {
+                push(&p.name);
+                break;
+            }
+        }
     }
     for g in &sel.group_by {
         for p in &sel.projection {
@@ -8728,6 +8779,14 @@ fn matview_try_incremental(
         let (ts_idx, ts_col_name) = match &spec {
             BucketSpec::Sample { ts_idx, .. } => (*ts_idx, sel.columns.get(*ts_idx)?.name.clone()),
             BucketSpec::DateTrunc { ts_idx, .. } => {
+                // TIMESTAMPTZ buckets depend on the session time zone;
+                // the incremental path computes buckets in UTC and would
+                // mix/mis-key rows. Fall back to a full refresh (which
+                // executes the defining query under the session zone).
+                let col_ty = sel.columns.get(*ts_idx)?.ty;
+                if matches!(col_ty, super::value::SqlType::TimestampTz) {
+                    return None;
+                }
                 (*ts_idx, sel.columns.get(*ts_idx)?.name.clone())
             }
         };
@@ -8916,6 +8975,7 @@ fn execute_refresh_matview(
     let cancel_arc = stats.cancel_token.clone();
     let cancel = cancel_arc.as_deref();
     check_token(cancel)?;
+    engine.clear_matview_auto_backoff(name);
     if with_no_data {
         let schema = engine.lookup_table(name)?.schema().to_vec();
         let physical = matview_build_staging(engine, &schema, &[], cancel)?;
@@ -9018,13 +9078,18 @@ fn execute_drop_matview(
     engine: &crate::Engine,
     names: &[String],
     if_exists: bool,
-    _cascade: bool,
+    cascade: bool,
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let mut existing: Vec<String> = Vec::new();
     for name in names {
         if engine.matview_exists(name) {
-            existing.push(name.clone());
+            existing.push(
+                engine
+                    .matview_def(name)
+                    .map(|d| d.name)
+                    .unwrap_or_else(|| name.clone()),
+            );
         } else if engine.table_exists(name) || engine.view_exists(name) {
             return Err(Error::WrongObjectType(format!(
                 "{name:?} is not a materialized view"
@@ -9041,14 +9106,42 @@ fn execute_drop_matview(
             rows_affected: 0,
         });
     }
+    let dependents = engine.dependents_leaves_first(&existing);
+    if !dependents.is_empty() && !cascade {
+        return Err(Error::DependentObjects(format!(
+            "cannot drop materialized view {:?} because {} depend(s) on it; drop them first or use DROP MATERIALIZED VIEW … CASCADE",
+            existing.first().map(String::as_str).unwrap_or(""),
+            dependents
+                .iter()
+                .map(super::matview::DependentRel::describe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        let records: Vec<crate::repl::RecordKind> = existing
-            .iter()
-            .map(|n| crate::repl::RecordKind::DropMatView { name: n.clone() })
-            .collect();
+        let mut records: Vec<crate::repl::RecordKind> = Vec::new();
+        for dep in &dependents {
+            match dep.kind {
+                super::matview::DependentKind::View => {
+                    records.push(crate::repl::RecordKind::DropView {
+                        name: dep.name.clone(),
+                    });
+                }
+                super::matview::DependentKind::MatView => {
+                    records.push(crate::repl::RecordKind::DropMatView {
+                        name: dep.name.clone(),
+                    });
+                }
+            }
+        }
+        records.extend(
+            existing
+                .iter()
+                .map(|n| crate::repl::RecordKind::DropMatView { name: n.clone() }),
+        );
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
@@ -9069,6 +9162,16 @@ fn execute_drop_matview(
         let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
+        for dep in &dependents {
+            match dep.kind {
+                super::matview::DependentKind::View => {
+                    engine.remove_view(&dep.name);
+                }
+                super::matview::DependentKind::MatView => {
+                    engine.apply_drop_matview(&dep.name)?;
+                }
+            }
+        }
         for name in &existing {
             engine.apply_drop_matview(name)?;
         }
@@ -14942,6 +15045,7 @@ pub(crate) fn try_execute_insert_many(
     if param_sets.iter().any(|s| s.len() != parsed.param_count) {
         return None;
     }
+    engine.maybe_matview_auto_refresh(sql);
     if let Some(e) = fast_write_reject(engine) {
         return Some(Err(InsertManyFailure {
             error: e,

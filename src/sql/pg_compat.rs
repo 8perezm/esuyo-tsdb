@@ -417,6 +417,7 @@ impl crate::Engine {
         token: Option<std::sync::Arc<crate::sql::CancelToken>>,
     ) -> Result<QueryResult> {
         super::cancel::check_token(token.as_deref())?;
+        self.maybe_matview_auto_refresh(sql);
         // Phase 7b fast INSERT for prepared/extended executes:
         // literal+placeholder templates append directly. Parameter
         // count mismatches and other shapes fall back to the AST
@@ -6315,6 +6316,12 @@ fn pg_type_oid(col: &crate::ColumnDef) -> i64 {
     if col.is_date() {
         return 1082;
     }
+    if col.is_time() {
+        return 1083;
+    }
+    if col.is_timestamptz() {
+        return 1184;
+    }
     match col.ty {
         ColumnType::Bool => 16,
         ColumnType::Short => 21,
@@ -6399,6 +6406,9 @@ struct UserInfo {
     /// Catalog entry is a materialized view's storage table
     /// (pg_class relkind 'm', pg_matviews row).
     is_matview: bool,
+    /// pg_class.relispopulated: false for a WITH NO DATA materialized
+    /// view, true for every other relation kind.
+    populated: bool,
 }
 
 fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
@@ -6409,7 +6419,9 @@ fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
         };
         catalog
             .iter()
-            .filter(|(k, _)| !is_virtual_name(k.as_str()))
+            .filter(|(k, _)| {
+                !is_virtual_name(k.as_str()) && !super::matview::is_matview_staging(k.as_str())
+            })
             .map(|(k, v)| (k.clone(), std::sync::Arc::clone(v)))
             .collect()
     };
@@ -6420,11 +6432,12 @@ fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
             // Materialized views: the catalog key is the logical
             // name while the handle still carries the staging
             // physical name — catalogs must show the logical name.
-            let is_matview = engine.matview_exists(&key);
-            let name = if is_matview {
-                key.clone()
-            } else {
-                handle.name().to_string()
+            // `def.name` preserves quoted/mixed-case spelling.
+            let mv_def = engine.matview_def(&key);
+            let is_matview = mv_def.is_some();
+            let name = match &mv_def {
+                Some(def) => def.name.clone(),
+                None => handle.name().to_string(),
             };
             UserInfo {
                 row_count: handle.row_count_total(),
@@ -6437,6 +6450,7 @@ fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
                     .unwrap_or(0),
                 name,
                 is_matview,
+                populated: mv_def.as_ref().is_none_or(|def| def.populated),
             }
         })
         .collect()
@@ -7394,6 +7408,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         kind: &'static str,
         schema: Vec<ColumnDef>,
         rows: usize,
+        populated: bool,
     }
     let mut rels: Vec<RelInfo> = users
         .iter()
@@ -7404,6 +7419,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: if u.is_matview { "m" } else { "r" },
             schema: u.schema.clone(),
             rows: u.row_count,
+            populated: u.populated,
         })
         .collect();
     // SERIAL columns are real sequences: they appear in pg_class with
@@ -7420,6 +7436,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 col("is_called", ColumnType::Bool),
             ],
             rows: usize::from(q.last_value.is_some()),
+            populated: true,
         });
     }
     // PRIMARY KEY / UNIQUE backing indexes (relkind 'i'). psql `\di`,
@@ -7437,6 +7454,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: "i",
             schema,
             rows: 0,
+            populated: true,
         });
     }
     // Secondary indexes (CREATE INDEX, relkind 'i'): psql `\di`,
@@ -7454,6 +7472,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: "i",
             schema,
             rows: 0,
+            populated: true,
         });
     }
     // User views created by CREATE VIEW (relkind 'v'). They are queryable
@@ -7480,6 +7499,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: "v",
             schema,
             rows: 0,
+            populated: true,
         });
     }
     for vname in all_virtual_names() {
@@ -7496,6 +7516,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: "r",
             schema: virtual_schema(vname),
             rows: 0,
+            populated: true,
         });
     }
     // info-schema relations themselves, in their schema
@@ -7507,6 +7528,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: "r",
             schema: virtual_schema(vname),
             rows: 0,
+            populated: true,
         });
     }
 
@@ -7578,7 +7600,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     boolean(false),
                     lng(0),
                     lng(0),
-                    boolean(true),
+                    boolean(r.populated),
                     txt("d"),
                     boolean(false),
                     lng(0),
@@ -7667,7 +7689,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- pg_type ---
-    let builtin_types: [(i64, &str, i64, &str); 16] = [
+    let builtin_types: [(i64, &str, i64, &str); 18] = [
         (16, "bool", 1, "B"),
         (20, "int8", 8, "N"),
         (21, "int2", 2, "N"),
@@ -7684,6 +7706,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         (2205, "regclass", 4, "N"),
         (1700, "numeric", -1, "N"),
         (2950, "uuid", 16, "U"),
+        (1082, "date", 4, "D"),
+        (1083, "time", 8, "D"),
     ];
     defs.push((
         "pg_type".into(),
@@ -8845,6 +8869,119 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             compat_view_schema("pg_stat_user_indexes").expect("schema"),
             stat_rows,
         ));
+    }
+
+    // --- pg_depend ------------------------------------------------------
+    // Relation-level dependency rows: views and materialized views
+    // depend on the source relations named by their defining queries;
+    // backing/secondary indexes and constraints depend on their table.
+    // `classid`/`refclassid` use the PostgreSQL catalog oids (1259 =
+    // pg_class, 2606 = pg_constraint).
+    {
+        const PG_CLASS_OID: i64 = 1259;
+        const PG_CONSTRAINT_OID: i64 = 2606;
+        let relation_oid = |name: &str| -> Option<i64> {
+            if let Some(u) = users.iter().find(|u| u.name == name) {
+                return Some(u.oid);
+            }
+            if let Some(u) = users.iter().find(|u| u.name.eq_ignore_ascii_case(name)) {
+                return Some(u.oid);
+            }
+            let vnames = engine.view_names();
+            if let Some(v) = vnames.iter().find(|v| v.as_str() == name) {
+                return Some(view_oid(v));
+            }
+            vnames
+                .iter()
+                .find(|v| v.eq_ignore_ascii_case(name))
+                .map(|v| view_oid(v))
+        };
+        let mut dep_rows: Vec<Vec<Value>> = Vec::new();
+        let mut push_dep =
+            |classid: i64, objid: i64, refclassid: i64, refobjid: i64, deptype: &str| {
+                if objid == 0 || refobjid == 0 || objid == refobjid {
+                    return;
+                }
+                dep_rows.push(vec![
+                    lng(classid),
+                    lng(objid),
+                    lng(0),
+                    lng(refclassid),
+                    lng(refobjid),
+                    lng(0),
+                    txt(deptype),
+                ]);
+            };
+        for vname in engine.view_names() {
+            let objid = view_oid(&vname);
+            for src in engine.view_sources(&vname) {
+                if let Some(refobjid) = relation_oid(&src) {
+                    push_dep(PG_CLASS_OID, objid, PG_CLASS_OID, refobjid, "n");
+                }
+            }
+        }
+        for def in engine.all_matview_defs() {
+            let Some(objid) = relation_oid(&def.name) else {
+                continue;
+            };
+            for src in &def.sources {
+                if let Some(refobjid) = relation_oid(src) {
+                    push_dep(PG_CLASS_OID, objid, PG_CLASS_OID, refobjid, "n");
+                }
+            }
+        }
+        for c in &index_constraints {
+            let idx_oid = index_oid_of(c);
+            if let Some(refobjid) = relation_oid(&c.table) {
+                push_dep(PG_CLASS_OID, idx_oid, PG_CLASS_OID, refobjid, "a");
+            }
+        }
+        for (pos, index) in sec_indexes.iter().enumerate() {
+            if let Some(refobjid) = relation_oid(&index.def.table) {
+                push_dep(PG_CLASS_OID, sec_oid_of(pos), PG_CLASS_OID, refobjid, "a");
+            }
+        }
+        for (i, c) in constraints.iter().enumerate() {
+            if let Some(refobjid) = relation_oid(&c.table) {
+                push_dep(
+                    PG_CONSTRAINT_OID,
+                    400_000 + i as i64,
+                    PG_CLASS_OID,
+                    refobjid,
+                    "a",
+                );
+            }
+        }
+        defs.push((
+            "pg_depend".into(),
+            vec![
+                col("classid", ColumnType::Long),
+                col("objid", ColumnType::Long),
+                col("objsubid", ColumnType::Long),
+                col("refclassid", ColumnType::Long),
+                col("refobjid", ColumnType::Long),
+                col("refobjsubid", ColumnType::Long),
+                col("deptype", ColumnType::Symbol),
+            ],
+            dep_rows,
+        ));
+    }
+
+    // Definitions for pg_get_viewdef (psql `\d+ <view|matview>` joins
+    // pg_class.oid and asks for the definition by oid). Published under
+    // the same oids the pg_class rows carry.
+    for def in engine.all_matview_defs() {
+        if let Some(u) = users
+            .iter()
+            .find(|u| u.name.eq_ignore_ascii_case(&def.name))
+        {
+            super::catalog_meta::set_definition(u.oid, def.query_sql.clone());
+        }
+    }
+    for vname in engine.view_names() {
+        if let Some(sql) = engine.view_query(&vname) {
+            super::catalog_meta::set_definition(view_oid(&vname), sql);
+        }
     }
 
     // --- empty catalog/view stubs -------------------------------------

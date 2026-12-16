@@ -3337,7 +3337,10 @@ fn publish_and_swap(
     // constructor's physical scan — keeps any unpublished tail
     // invisible exactly as before.
     new_handle.seed_visible_map(old_handle.visible_map_snapshot());
-    engine.swap_table_handle(&spec.table, new_handle);
+    // `_gate` above holds old_handle's publish write guard; retire the
+    // superseded handle through the pre-gated variant so `mark_retired`
+    // does not re-acquire the same non-reentrant gate and self-deadlock.
+    engine.swap_table_handle_pregated(&spec.table, new_handle, old_handle);
     Ok(())
 }
 
