@@ -679,14 +679,23 @@ pub struct InsertPlan {
 }
 
 /// A planned `INSERT … ON CONFLICT …` action. The conflict target
-/// was validated at plan time against the target's PRIMARY KEY;
-/// `DO UPDATE` expressions are planned over the combined scope
+/// was validated at plan time against the target's PRIMARY KEY or
+/// any UNIQUE secondary index (PostgreSQL inference); `DO UPDATE`
+/// expressions are planned over the combined scope
 /// (target columns `0..n`, `EXCLUDED` columns `n..2n`) and rewritten
 /// per conflicting row at execution (`super::keyed::substitute_excluded`).
 #[derive(Debug, Clone)]
 pub struct OnConflictPlan {
     /// What to do with a conflicting proposed row.
     pub action: OnConflictActionPlan,
+    /// Whether a conflict target (`(cols)` or `ON CONSTRAINT`) was
+    /// explicitly given. Without one, `DO NOTHING` catches conflicts
+    /// on ANY unique index (PostgreSQL semantics).
+    pub has_target: bool,
+    /// Schema indexes of the matched arbiter unique index (PRIMARY
+    /// KEY or UNIQUE secondary), in index-column order. Empty when
+    /// no target was given.
+    pub arbiter_indexes: Vec<usize>,
 }
 
 /// The `DO NOTHING` / `DO UPDATE` half of an `ON CONFLICT` clause.
@@ -5097,16 +5106,17 @@ fn plan_insert(
 }
 
 /// Plan an `INSERT … ON CONFLICT` clause against the target's
-/// PRIMARY KEY. Target validation mirrors PostgreSQL inference:
-/// the conflict target (columns as a set, or the constraint name
-/// `{table}_pkey`) must match the table's PRIMARY KEY exactly —
-/// anything else is [`Error::ConflictTargetMismatch`] (42P10), and
-/// ON CONFLICT on an unkeyed table likewise. `DO UPDATE`
-/// assignments/WHERE are planned over the combined scope
-/// target++EXCLUDED; unqualified references name the target row
-/// (PG rule), which the AST rewrite below arranges by qualifying
-/// bare column identifiers with the target qualifier before
-/// planning (the combined resolver would otherwise call them
+/// PRIMARY KEY or any UNIQUE secondary index. Target validation
+/// mirrors PostgreSQL inference: the conflict target (columns as a
+/// set, or the constraint name `{table}_pkey`) must match a unique
+/// index exactly — anything else is
+/// [`Error::ConflictTargetMismatch`] (42P10). Without a target,
+/// `DO NOTHING` catches conflicts on ANY unique index (PG
+/// semantics). `DO UPDATE` assignments/WHERE are planned over the
+/// combined scope target++EXCLUDED; unqualified references name the
+/// target row (PG rule), which the AST rewrite below arranges by
+/// qualifying bare column identifiers with the target qualifier
+/// before planning (the combined resolver would otherwise call them
 /// ambiguous).
 fn plan_on_conflict(
     engine: &crate::Engine,
@@ -5126,42 +5136,78 @@ fn plan_on_conflict(
     let schema = handle.schema().to_vec();
     let pk_names: Vec<String> = handle.primary_key().to_vec();
     let pk_constraint = super::keyed::pk_constraint_name(handle.name());
-    // Validate the conflict target (when given) against the PK.
+    // UNIQUE secondary indexes on the target (arbiter candidates
+    // alongside the PRIMARY KEY, per PostgreSQL inference).
+    let unique_defs: Vec<super::indexes::IndexDef> = engine
+        .indexes_for_table(table)
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect();
+    let sets_equal_ci = |a: &[String], b: &[String]| -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut x: Vec<String> = a.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut y: Vec<String> = b.iter().map(|s| s.to_ascii_lowercase()).collect();
+        x.sort();
+        y.sort();
+        x == y
+    };
+    let indexes_of = |cols: &[String]| -> Vec<usize> {
+        cols.iter()
+            .filter_map(|c| schema.iter().position(|s| s.name.eq_ignore_ascii_case(c)))
+            .collect()
+    };
+    // Validate the conflict target (when given) against the PK and
+    // every UNIQUE secondary index — PostgreSQL arbiter inference.
+    let mut has_target = false;
+    let mut arbiter_indexes: Vec<usize> = Vec::new();
     match &oc.conflict_target {
         None => {
             if matches!(oc.action, sast::OnConflictAction::DoUpdate(_)) {
                 return unsupported("ON CONFLICT DO UPDATE requires a conflict target");
             }
-            if pk_names.is_empty() {
-                // `ON CONFLICT DO NOTHING` without a target on an
-                // unkeyed table is a no-op in PG (nothing can
-                // conflict); accept it as plain DO NOTHING.
-            }
+            // `ON CONFLICT DO NOTHING` without a target catches
+            // conflicts on ANY unique index (PG semantics); on a
+            // table with none it is a plain INSERT.
         }
         Some(sast::ConflictTarget::Columns { columns, predicate }) => {
             if predicate.is_some() {
                 return unsupported("ON CONFLICT with a partial-index predicate");
             }
+            has_target = true;
             let wanted: Vec<String> = columns.iter().map(norm_ident).collect();
-            let mut sorted_wanted = wanted.clone();
-            sorted_wanted.sort();
-            let mut sorted_pk = pk_names.clone();
-            sorted_pk.sort();
-            if sorted_wanted != sorted_pk || pk_names.is_empty() {
-                return Err(Error::ConflictTargetMismatch(format!(
-                    "ON CONFLICT ({}) has no matching unique index on table {table:?} (PRIMARY KEY is {})",
-                    wanted.join(", "),
-                    if pk_names.is_empty() {
-                        "absent".to_string()
-                    } else {
-                        pk_names.join(", ")
-                    }
-                )));
+            let matched: Option<Vec<String>> =
+                if !pk_names.is_empty() && sets_equal_ci(&wanted, &pk_names) {
+                    Some(pk_names.clone())
+                } else {
+                    unique_defs
+                        .iter()
+                        .find(|d| sets_equal_ci(&wanted, &d.columns))
+                        .map(|d| d.columns.clone())
+                };
+            match matched {
+                Some(cols) => arbiter_indexes = indexes_of(&cols),
+                None => {
+                    return Err(Error::ConflictTargetMismatch(format!(
+                        "ON CONFLICT ({}) has no matching unique index on table {table:?} (PRIMARY KEY is {})",
+                        wanted.join(", "),
+                        if pk_names.is_empty() {
+                            "absent".to_string()
+                        } else {
+                            pk_names.join(", ")
+                        }
+                    )));
+                }
             }
         }
         Some(sast::ConflictTarget::OnConstraint(name)) => {
             let cname = object_name_last(name)?;
-            if pk_names.is_empty() || cname != pk_constraint {
+            has_target = true;
+            if !pk_names.is_empty() && cname.eq_ignore_ascii_case(&pk_constraint) {
+                arbiter_indexes = indexes_of(&pk_names);
+            } else {
                 return Err(Error::ConflictTargetMismatch(format!(
                     "constraint {cname:?} does not exist (PRIMARY KEY constraint is {pk_constraint:?})"
                 )));
@@ -5186,11 +5232,13 @@ fn plan_on_conflict(
     match &oc.action {
         sast::OnConflictAction::DoNothing => Ok(OnConflictPlan {
             action: OnConflictActionPlan::DoNothing,
+            has_target,
+            arbiter_indexes,
         }),
         sast::OnConflictAction::DoUpdate(du) => {
-            if pk_names.is_empty() {
+            if arbiter_indexes.is_empty() {
                 return Err(Error::ConflictTargetMismatch(
-                    "ON CONFLICT DO UPDATE requires a PRIMARY KEY on the target table".into(),
+                    "ON CONFLICT DO UPDATE requires a matching unique index as arbiter".into(),
                 ));
             }
             if du.assignments.is_empty() {
@@ -5308,6 +5356,8 @@ fn plan_on_conflict(
                     assignments,
                     where_expr,
                 },
+                has_target,
+                arbiter_indexes,
             })
         }
     }
