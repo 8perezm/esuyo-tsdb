@@ -184,6 +184,18 @@ pub enum LogicalPlan {
         /// Partition date, or `None` for all partitions.
         date: Option<Date>,
     },
+    /// `BACKUP TO '<dir>' [INCREMENTAL FROM '<parent>'] [RATE LIMIT <mb/s>]`:
+    /// a node-local, superuser/admin-only online backup. It is
+    /// deliberately NOT logged/replicated (like reading local files)
+    /// and works on followers; authorization happens in the pg layer.
+    Backup {
+        /// Server-side destination directory.
+        dest: String,
+        /// Previous backup directory for an incremental backup.
+        incremental_from: Option<String>,
+        /// Copy-rate ceiling in MiB/s (0 = unlimited).
+        rate_limit_mb_s: u64,
+    },
     /// `DROP TABLE`.
     Drop {
         /// Table names (normalized).

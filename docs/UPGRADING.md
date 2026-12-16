@@ -106,6 +106,21 @@ undecodable-record guard refuses a session that somehow receives one.
 Deleting or vacuuming data does not lower the protocol version: once any
 node has run this build, treat the whole deployment as v5.
 
+## Backup manifest v2 (online backups)
+
+Online/incremental backups write manifest **v2**
+(`esuyo-backup\t2`, additive `kind`/`wal_seq`/`term`/`table`/
+`incr_from` lines and `file`/`reffile` entries carrying a source
+mtime). This is a backup-format addition, not a data-directory
+format change: **v1 offline backups written by earlier builds
+still verify and restore in this build** (`tests/backup_offline.rs`
+pins the v1 path; `tests/backup_online.rs` pins v2). Conversely, an
+earlier binary cannot read a v2 manifest (unknown header) — under
+the stop-all/no-downgrade rule above, restore v2 backups only with
+this build or newer. No new WAL record kinds were added for online
+backup (`BACKUP TO` is a node-local admin statement and is not
+logged or replicated).
+
 ## Cross-build check used to validate this document
 
 Both builds were compiled on the Linux test node from a `git archive` of

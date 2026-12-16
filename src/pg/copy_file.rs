@@ -629,7 +629,7 @@ impl PendingWrite {
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn commit(self) -> Result<u64, FileError> {
+    pub(crate) fn commit(&mut self) -> Result<u64, FileError> {
         Err(FileError::new(
             "0A000",
             "server-side COPY files are only supported on Linux",

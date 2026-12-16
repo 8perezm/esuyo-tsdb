@@ -4606,6 +4606,34 @@ impl Drop for StreamStatementRecorder {
     }
 }
 
+/// Whether `sql` is a `BACKUP TO '<dir>' …` statement (leading
+/// comments/whitespace ignored). BACKUP is a server-side directory
+/// operation, so the pg layer restricts it to the configured admin
+/// user before it ever reaches the engine.
+fn sql_is_backup(sql: &str) -> bool {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = match rest.find('\n') {
+                Some(pos) => rest[pos + 1..].trim_start(),
+                None => return false,
+            };
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(pos) => s = rest[pos + 2..].trim_start(),
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    let word: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic() || *c == '_')
+        .collect();
+    word.eq_ignore_ascii_case("BACKUP")
+}
+
 /// Execute one statement (simple or extended) and produce a single
 /// `Response`. Session statements are answered here.
 async fn handle_sql_inner<C>(
@@ -4641,6 +4669,22 @@ where
             "54000",
             "statement exceeds the maximum message size".to_string(),
         )));
+    }
+    // BACKUP TO is superuser/admin-only: this single funnel serves
+    // both the simple and the extended protocol, so checking here
+    // authorizes every wire path. The library path remains available
+    // to embedders who own the process.
+    if sql_is_backup(sql) {
+        let client_user = client
+            .metadata()
+            .get(pgwire::api::METADATA_USER)
+            .map(String::as_str);
+        if client_user != Some(inner.config.user.as_str()) {
+            return Response::Error(Box::new(err_info(
+                "42501",
+                "permission denied: BACKUP requires the admin (superuser) account".to_string(),
+            )));
+        }
     }
     let cmd = classify(sql);
     let tx_status = client.transaction_status();

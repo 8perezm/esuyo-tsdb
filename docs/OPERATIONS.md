@@ -117,19 +117,101 @@ sanitised to `[a-z0-9_-]` before rendering.
   writability probe) are O(partitions). Scrape at normal Prometheus
   intervals (≥15 s), not in a tight loop.
 
-## 2. Backup and restore (stopped data directory)
+## 2. Backup and restore (offline, online, incremental, PITR)
 
 Commands (`backup`/`restore` refuse while a server holds the
 data-dir lock — see below; `verify` is read-only):
 
 ```
 esuyo-server admin backup  <data-dir> <dest>
-esuyo-server admin restore <backup-dir> <data-dir>
-esuyo-server admin verify  <backup-dir>
+esuyo-server admin backup  --online <dest> [--addr host:port] [--user name]
+       [--password-file path] [--incremental-from <parent>] [--rate-limit-mb-s <n>]
+esuyo-server admin restore <backup-dir> <data-dir> [--until <wal_seq> --wal-dir <archive>]
+esuyo-server admin verify  <backup-dir> [--deep]
 ```
 
-Library equivalents: `esuyo_tsdb::ops::{backup_data_dir,
-restore_backup, verify_backup}`.
+Library equivalents: `esuyo_tsdb::ops::{backup_data_dir, backup_online,
+restore_backup, restore_backup_until, verify_backup, verify_backup_deep,
+archive_wal_segments}`.
+
+### Online backup (running server)
+
+`admin backup --online <dest>` sends the admin-only SQL statement
+`BACKUP TO '<dest>'` to a running server (`--addr` defaults to
+`127.0.0.1:5432`, `--user` to `esuyo`, password from `--password-file`
+or `ESUYO_PASSWORD`). `<dest>` is a **server-side** path; the backup
+lands on the server host. The statement is node-local and never
+replicated: it works on a follower too (point `--addr` at the
+follower's pg listener; `BACKUP` is leader-bound through the
+gateway, so a gateway address always lands on the leader). Over the
+wire it is authorized against the configured admin user (`42501`
+otherwise) on both the simple and extended protocols. In SQL directly:
+
+```sql
+BACKUP TO '/var/backups/esuyo-2026-12-13';
+BACKUP TO '/var/backups/esuyo-2026-12-14' INCREMENTAL FROM '/var/backups/esuyo-2026-12-13' RATE LIMIT 50;
+```
+
+The cut reuses the replication snapshot (`repl::snapshot`): a brief
+fence picks the blocked-durable WAL seq, sealed/immutable files are
+copied whole, and append-only column files are copied truncated to
+exactly their published visible row counts. Writers keep running
+during the copy phase; the result is the state at exactly the
+recorded `wal_seq`/term in the manifest — never a torn mix. The
+statement returns one row `(dest, wal_seq, term, files, bytes)`.
+`--rate-limit-mb-s` throttles the copy (MiB/s, server-side). Progress
+is reported by the library API (`OnlineBackupOptions::progress`),
+not streamed over the wire. A backup killed mid-run has no manifest
+(it is renamed in last) and is refused by `verify`/`restore` as
+incomplete; a failed backup removes everything it created.
+
+Library engines need replication state for the cut: every
+`esuyo-server` disk engine has it; a library engine opened without
+`EngineOptions::replication` gets a clear refusal.
+
+### Incremental backups
+
+`--incremental-from <previous backup>` (or the SQL form) references
+files unchanged since the parent — same size, same source mtime,
+same CRC — instead of copying them: the child manifest carries
+`reffile` entries and an `incr_from` pointer (absolute parent path +
+parent manifest CRC) and the bytes stay in the parent's `data/`.
+Keep the whole chain together; copy/move chains as a unit (a
+sibling-relocation fallback by directory name exists, still
+CRC-checked). Verify/restore resolve the chain and refuse loudly
+(`broken incremental chain …`) on a missing parent, a parent CRC
+mismatch, a referenced file the chain does not hold, or a cycle —
+before touching any target. Anything changed or new is copied.
+
+### Point-in-time recovery (WAL archiving + `--until`)
+
+Run the server with `--archive-wal <dir>` to continuously archive
+WAL segments (sealed segments are immutable; the active segment is
+re-copied as it grows). Then:
+
+```
+esuyo-server admin restore <online-backup> <new-data-dir> --until <wal_seq> --wal-dir <archive>
+```
+
+restores the base backup and replays archived WAL records
+`base_seq+1 ..= until_seq` through the replication apply path.
+Replay is transaction-atomic: it stops exactly at `until_seq`, and
+an uncommitted transaction's staged rows stay invisible. A missing
+archived record (archive gap) refuses loudly and leaves no
+half-restored tree. `--until` takes a numeric WAL seq only —
+archived WAL records carry no wall-clock commit timestamp, so the
+timestamp form of PITR is not supported. The base backup must
+record `wal_seq` (online/incremental backups do; offline v1 backups
+do not).
+
+### Deep verify
+
+`admin verify --deep` verifies sizes/CRCs/chain as usual, then
+restores into a scratch tree, opens it read-only, and compares
+per-table row counts and content CRCs against the v2 manifest's
+`table` lines. It catches a backup that is CRC-clean but logically
+wrong (e.g. files from two different cuts). The scratch tree is
+removed afterwards.
 
 ### Layout and manifest
 
@@ -140,13 +222,20 @@ A backup is a directory containing:
 <dest>/data/...                   # byte copy of the source tree
 ```
 
-The manifest is tab-separated text:
+The manifest is tab-separated text. Offline backups write v1;
+online/incremental backups write the additive v2 (v1 backups still
+restore and verify in this build):
 
 ```
-esuyo-backup\t1
+esuyo-backup\t1|2
 created_unix_ms\t<milliseconds>
+kind\tonline|incremental|offline               (v2 only)
+wal_seq\t<n>   term\t<n>                        (v2 only, online/incr)
+table\t<name>\t<rows>\t<content crc32c>         (v2 only, per table)
+incr_from\t<absolute parent path>\t<parent manifest crc32c>   (incremental only)
 dir\t<escaped relative path>            (one per directory)
-file\t<crc32c hex>\t<bytes>\t<escaped relative path>   (one per file)
+file\t<crc32c hex>\t<bytes>\t<escaped relative path>   (one per file, v1)
+file|reffile\t<crc32c hex>\t<bytes>\t<source mtime ms>\t<escaped path>   (v2)
 end\t<file count>\t<total bytes>\t<manifest crc32c>
 ```
 
@@ -188,17 +277,19 @@ Guarantees:
 
 ### Runbook
 
-1. **Stop the server** serving the data dir (graceful shutdown;
-   confirm the process is gone and the pg port is closed). This is
-   enforced, not just advised: `backup` (source) and `restore`
-   (target) hold the data directory's advisory lock
-   (`<data-dir>/.lock`) for the whole run, and refuse with exit 1
-   while a server holds it. Do not work around the lock (e.g. with
-   a raw file copy against a live dir): column files, the symbol
-   dictionary and WAL segments are updated in place, so a live copy
-   can tear across files and silently produce a backup that
-   verifies (it is self-consistent CRC-wise) yet mixes states.
-   There is no online file-copy backup; see §3.
+1. Pick the path. For a **live** server use `--online` (above) —
+   it never stops writers and cuts at a recorded WAL seq. For a
+   **stopped** directory, stop the server serving the data dir
+   (graceful shutdown; confirm the process is gone and the pg port
+   is closed). The offline path is enforced, not just advised:
+   `backup` (source) and `restore` (target) hold the data
+   directory's advisory lock (`<data-dir>/.lock`) for the whole
+   run, and refuse with exit 1 while a server holds it. Do not work
+   around the lock (e.g. with a raw file copy against a live dir):
+   column files, the symbol dictionary and WAL segments are
+   updated in place, so a live copy can tear across files and
+   silently produce a backup that verifies (it is self-consistent
+   CRC-wise) yet mixes states. Use `--online` for live servers.
 2. Take the backup on the same filesystem if possible (the copy is
    plain file I/O; cross-filesystem works too):
    `esuyo-server admin backup /var/lib/esuyo/data /mnt/backups/esuyo-2026-12-13`
@@ -217,9 +308,9 @@ Guarantees:
 
 The offline `backup`/`restore` path is stopped-directory only: it
 holds the source/target advisory lock and refuses a live directory
-(§2 runbook step 1, §3). There is deliberately **no online file-copy
-backup**. A "backup under load" is therefore produced in one of two
-ways, both covered by `tests/backup_offline.rs` and
+(§2 runbook step 1). A "backup under load" is produced by the
+online path (or the equivalent replication snapshot), covered by
+`tests/backup_online.rs`, `tests/backup_offline.rs` and
 `tests/backup_snapshot.rs`:
 
 1. **Standalone / stopped directory.** Run the mixed load
@@ -229,7 +320,13 @@ ways, both covered by `tests/backup_offline.rs` and
    *prefix* of the committed statement history. A raw copy of the
    live tree is **not** supported and can tear across column files,
    the symbol dictionary and the WAL even when its own CRC passes.
-2. **Replication leader (online).** `repl::snapshot::create_snapshot`
+2. **Online backup (running server).** `admin backup --online`
+   (SQL `BACKUP TO`) reuses the replication snapshot cut below and
+   ships it as a v2 backup at a recorded `wal_seq`: writers keep
+   running, append-only files are copied only to their visible
+   prefixes, and the restored tree equals exactly the WAL prefix
+   state at that seq (see the limits below).
+3. **Replication leader (snapshot).** `repl::snapshot::create_snapshot`
    takes the snapshot gate + repl write lock, so it cuts at a
    statement boundary while writes continue. Its manifest `seq` is
    the *blocked-durable* applied seq (never past an open COPY's first
@@ -332,20 +429,53 @@ lineage, which Raft/mode discipline may (rightly) reject or, worse,
 diverge. When in doubt: whole-cluster stop → backup → whole-cluster
 restore.
 
-## 3. Why there is no online backup
+### Restoring one cluster node from an online backup
 
-The replication snapshot machinery (`repl::snapshot`) exists to
-install a leader snapshot *over* a follower's root under the
-snapshot gate — it swaps the directory tree wholesale. It is not a
-safe or simple "copy the live tree" primitive: column files are
-memory-mapped and appended in place, and no existing code path
-produces a consistent live file copy. Rather than improvise one,
-backup is defined strictly for stopped directories, where the copy
-is trivially consistent — and the data-dir advisory lock enforces
-that definition: `backup`/`restore` refuse to run against a
-directory a server currently holds. If downtime must shrink, stop
-writers, stop the server, backup, restart — the copy is fast local
-file I/O.
+The backup contains the node's `.repl_state`/WAL lineage files, so
+a restored tree is that node *as of* `wal_seq`. To rebuild one
+member without stopping the cluster:
+
+1. Take (or reuse) an online backup from any live node — prefer a
+   follower (`--online --addr <follower-pg>`), so the leader is not
+   the one paying the copy. The manifest records `wal_seq`/`term`.
+2. Stop only the node being rebuilt. Restore the backup into its
+   (emptied) data dir, or into a fresh dir if the old one is
+   corrupt: `admin restore <backup> <data-dir>`.
+3. Start the node with its normal replication flags (`--follow
+   <leader-repl>` for manual mode, or its usual `--raft-peer`
+   set). Its persisted applied seq is the backup's `wal_seq`; the
+   normal snapshot/WAL catch-up replays everything after it and
+   the node converges. If the leader has already compacted past
+   `wal_seq + 1`, catch-up falls back to a fresh snapshot, as usual.
+4. Verify convergence (`SHOW esuyo_status`, applied seq == leader,
+   row counts) before returning the node to service.
+
+Do **not** start the restored copy *beside* its still-live original
+as an additional node: it shares node identity/lineage. Replace
+the original node with the restored copy, or give it a fresh
+identity and let it bootstrap empty.
+
+## 3. How online backup stays consistent
+
+A running server's column files are memory-mapped and appended in
+place, so a naive file copy can tear across files and mix states
+that never coexisted. The online path therefore does not copy the
+live tree directly: `backup_online` reuses the replication
+snapshot cut (`repl::snapshot::create_snapshot_opts`). A brief
+fence (snapshot gate + repl write lock) picks the blocked-durable
+WAL seq; sealed partitions are immutable and copied whole;
+append-only files are copied truncated to exactly their published
+visible row counts at that seq; open-transaction staging files
+follow the snapshot's `open_tx` rules. The copy phase then runs
+with writers live (only the seal-publish guard + catalog read
+guard held), is paceable (`--rate-limit-mb-s`) and cancellable, and
+the shipped bytes are re-CRC'd into a v2 manifest recording
+`wal_seq`/`term` and per-table logical stats. The manifest is
+renamed in last, so an interrupted backup is detectably incomplete
+rather than silently wrong. The offline path is unchanged and
+still requires a stopped directory (data-dir lock enforced);
+restore/verify accept both v1 (offline) and v2
+(online/incremental) manifests. See `docs/design/ONLINE-BACKUP.md`.
 
 ## 4. Upgrades: data written by an earlier build
 

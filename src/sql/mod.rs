@@ -1838,6 +1838,13 @@ impl Engine {
                 date: vacuum.date,
             });
         }
+        if let Some(backup) = extras.backup.take() {
+            return Ok(plan::LogicalPlan::Backup {
+                dest: backup.dest,
+                incremental_from: backup.incremental_from,
+                rate_limit_mb_s: backup.rate_limit_mb_s,
+            });
+        }
         if let Some(alter) = extras.alter.take() {
             return plan::plan_alter_spec(self, alter);
         }
@@ -1923,6 +1930,8 @@ impl Engine {
                 Some("COMPRESS")
             } else if extras.vacuum.is_some() {
                 Some("VACUUM")
+            } else if extras.backup.is_some() {
+                Some("BACKUP")
             } else if extras.alter.is_some() {
                 Some("ALTER TABLE")
             } else {
@@ -1955,6 +1964,15 @@ impl Engine {
             let plan = plan::LogicalPlan::Vacuum {
                 tables: vacuum.tables,
                 date: vacuum.date,
+            };
+            let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
+            return Ok((result, stats));
+        }
+        if let Some(backup) = extras.backup.take() {
+            let plan = plan::LogicalPlan::Backup {
+                dest: backup.dest,
+                incremental_from: backup.incremental_from,
+                rate_limit_mb_s: backup.rate_limit_mb_s,
             };
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
@@ -2026,6 +2044,7 @@ impl Engine {
                         plan::LogicalPlan::Seal { .. } => "SEAL TABLE",
                         plan::LogicalPlan::Compress { .. } => "COMPRESS",
                         plan::LogicalPlan::Vacuum { .. } => "VACUUM",
+                        plan::LogicalPlan::Backup { .. } => "BACKUP",
                         plan::LogicalPlan::Alter(_) => "ALTER TABLE",
                         plan::LogicalPlan::RenameTable { .. } => "RENAME TABLE",
                         plan::LogicalPlan::Insert(_) => "INSERT into a keyed table",

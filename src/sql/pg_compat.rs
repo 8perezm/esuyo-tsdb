@@ -305,6 +305,14 @@ impl crate::Engine {
                 name: "QUERY PLAN".to_string(),
                 ty: SqlType::Text,
             }],
+            LogicalPlan::Backup { .. } => ["dest", "wal_seq", "term", "files", "bytes"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| ResultColumnDesc {
+                    name: name.to_string(),
+                    ty: if i == 0 { SqlType::Text } else { SqlType::Long },
+                })
+                .collect(),
             LogicalPlan::Insert(insert) => insert
                 .returning
                 .iter()

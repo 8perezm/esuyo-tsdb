@@ -7,7 +7,7 @@ license = "Apache-2.0"
 
 [features]
 default = ["server"]
-server = ["dep:pgwire", "dep:tokio", "dep:tokio-util", "dep:async-trait", "dep:futures", "dep:bytes", "dep:sha2", "dep:hmac", "dep:md-5", "dep:pbkdf2", "dep:digest", "dep:openraft", "dep:serde", "dep:serde_json", "dep:getrandom"]
+server = ["dep:pgwire", "dep:tokio", "dep:tokio-util", "dep:tokio-postgres", "dep:async-trait", "dep:futures", "dep:bytes", "dep:sha2", "dep:hmac", "dep:md-5", "dep:pbkdf2", "dep:digest", "dep:openraft", "dep:serde", "dep:serde_json", "dep:getrandom"]
 # Test-only WAL fault-injection hooks (off by default; see docs/RAFT.md).
 fault-inject = []
 
@@ -31,6 +31,11 @@ regex = "1"
 pgwire = { version = "0.43", optional = true, default-features = false, features = ["server-api-ring"] }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
 tokio-util = { version = "0.7", optional = true, default-features = false, features = ["codec"] }
+# Runtime wire client for `esuyo-server admin backup --online` (sends
+# the SQL BACKUP TO statement to a running server). Already in
+# Cargo.lock as a dev-dependency; below it becomes a server-feature
+# runtime dependency so the shipped binary can connect.
+tokio-postgres = { version = "0.7", optional = true }
 async-trait = { version = "0.1", optional = true }
 futures = { version = "0.3", optional = true }
 bytes = { version = "1", optional = true }

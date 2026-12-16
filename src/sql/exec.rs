@@ -1062,6 +1062,17 @@ pub fn execute_plan<'a>(
             }
             result
         }
+        LogicalPlan::Backup {
+            dest,
+            incremental_from,
+            rate_limit_mb_s,
+        } => execute_backup(
+            engine,
+            dest,
+            incremental_from.as_deref(),
+            *rate_limit_mb_s,
+            stats.cancel_token.clone(),
+        ),
         LogicalPlan::Drop { names, if_exists } => {
             if repl_wal_ready(engine)? {
                 repl_drop(engine, names, *if_exists, stats.cancel_token())
@@ -2360,6 +2371,67 @@ fn execute_vacuum(
         tag: "VACUUM".to_string(),
         rows_affected: 0,
     })
+}
+
+/// `BACKUP TO '<dir>'`: a node-local online backup of this (running)
+/// engine. Deliberately NOT logged/replicated and NOT gated by the
+/// replicate-write check above: it is a read of local files (works on
+/// followers) whose consistency comes from the replication snapshot
+/// cut. Authorization (superuser/admin only) is enforced in the pg
+/// layer before dispatch; the library path still requires an
+/// on-disk, replication-carrying engine (enforced in `backup_online`).
+fn execute_backup(
+    engine: &crate::Engine,
+    dest: &str,
+    incremental_from: Option<&str>,
+    rate_limit_mb_s: u64,
+    cancel: Option<Arc<CancelToken>>,
+) -> Result<QueryResult> {
+    let opts = crate::ops::OnlineBackupOptions {
+        incremental_from: incremental_from.map(std::path::PathBuf::from),
+        rate_limit_mb_s,
+        progress: None,
+        cancel,
+    };
+    let report = crate::ops::backup_online(engine, std::path::Path::new(dest), &opts).map_err(
+        |e| match e {
+            crate::ops::OpsError::Io(ioe) => Error::Io(ioe),
+            crate::ops::OpsError::Corrupt(msg) => Error::CorruptLog(msg),
+            crate::ops::OpsError::Invalid(msg) => Error::TypeError(msg),
+        },
+    )?;
+    let names = vec![
+        "dest".to_string(),
+        "wal_seq".to_string(),
+        "term".to_string(),
+        "files".to_string(),
+        "bytes".to_string(),
+    ];
+    let types = [
+        super::value::SqlType::Text,
+        super::value::SqlType::Long,
+        super::value::SqlType::Long,
+        super::value::SqlType::Long,
+        super::value::SqlType::Long,
+    ];
+    let row = vec![
+        super::value::Value::Text(report.dest.to_string_lossy().into_owned()),
+        report
+            .wal_seq
+            .map(|v| super::value::Value::Long(v as i64))
+            .unwrap_or(super::value::Value::Null),
+        report
+            .term
+            .map(|v| super::value::Value::Long(v as i64))
+            .unwrap_or(super::value::Value::Null),
+        super::value::Value::Long(report.files as i64),
+        super::value::Value::Long(report.bytes as i64),
+    ];
+    Ok(QueryResult::Rows(ResultSet::from_rows(
+        names,
+        &types,
+        vec![row],
+    )?))
 }
 
 /// Publish `last_vacuum` / `vacuum_count` for every table a VACUUM

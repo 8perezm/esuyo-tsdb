@@ -241,6 +241,7 @@ pub fn explain_lines(plan: &LogicalPlan) -> Vec<String> {
                 LogicalPlan::Seal { .. } => "Seal",
                 LogicalPlan::Compress { .. } => "Compress",
                 LogicalPlan::Vacuum { .. } => "Vacuum",
+                LogicalPlan::Backup { .. } => "Backup",
                 LogicalPlan::Alter(_) => "Alter",
                 LogicalPlan::RenameTable { .. } => "RenameTable",
                 _ => "Statement",

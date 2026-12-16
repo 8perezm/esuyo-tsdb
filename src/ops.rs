@@ -1570,6 +1570,10 @@ pub struct BackupReport {
     pub dest: PathBuf,
     pub files: usize,
     pub bytes: u64,
+    /// WAL position (blocked-durable applied seq) an online backup
+    /// was cut at; `None` for offline backups.
+    pub wal_seq: Option<u64>,
+    pub term: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1584,6 +1588,18 @@ pub struct VerifyReport {
     pub src: PathBuf,
     pub files: usize,
     pub bytes: u64,
+    pub wal_seq: Option<u64>,
+    pub term: Option<u64>,
+    pub kind: String,
+}
+
+/// Per-table logical statistics recorded in a v2 manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableStat {
+    pub name: String,
+    pub rows: u64,
+    /// CRC32C over the sorted text rows of the table.
+    pub crc: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1591,10 +1607,24 @@ struct ManifestEntry {
     rel: String,
     size: u64,
     crc: u32,
+    /// Source mtime (unix ms) recorded at backup time (0 = unknown).
+    mtime_ms: u64,
+    /// Incremental reference: bytes live in the parent backup, not
+    /// in this backup's `data/` tree.
+    referenced: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Manifest {
+    version: u32,
+    kind: String,
+    wal_seq: Option<u64>,
+    term: Option<u64>,
+    tables: Vec<TableStat>,
+    incr_from: Option<String>,
+    incr_from_crc: Option<u32>,
+    /// CRC of this manifest itself (from its `end` line).
+    crc: u32,
     dirs: Vec<String>,
     files: Vec<ManifestEntry>,
     total_bytes: u64,
@@ -1953,6 +1983,8 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
     }
 
     let mut manifest = Manifest {
+        version: 1,
+        kind: "offline".to_string(),
         dirs,
         ..Manifest::default()
     };
@@ -1961,12 +1993,15 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
         let from = src.join(&rel_path);
         let to = data_root.join(&rel_path);
         create_parent_dirs(&to)?;
+        let mtime_ms = mtime_ms_of(&from);
         let (size, crc) = copy_file_crc(&from, &to)?;
         manifest.total_bytes += size;
         manifest.files.push(ManifestEntry {
             rel: rel.clone(),
             size,
             crc,
+            mtime_ms,
+            referenced: false,
         });
     }
 
@@ -1977,28 +2012,73 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
         dest: dest.to_path_buf(),
         files: verify.files,
         bytes: verify.bytes,
+        wal_seq: None,
+        term: None,
     })
+}
+
+fn mtime_ms_of(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
     use std::io::Write;
+    let v2 = manifest.version >= 2;
     let mut body = String::new();
-    body.push_str("esuyo-backup\t1\n");
+    body.push_str(&format!("esuyo-backup\t{}\n", if v2 { 2 } else { 1 }));
     let created_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     body.push_str(&format!("created_unix_ms\t{created_ms}\n"));
+    if v2 {
+        if !manifest.kind.is_empty() {
+            body.push_str(&format!("kind\t{}\n", manifest.kind));
+        }
+        if let Some(seq) = manifest.wal_seq {
+            body.push_str(&format!("wal_seq\t{seq}\n"));
+        }
+        if let Some(term) = manifest.term {
+            body.push_str(&format!("term\t{term}\n"));
+        }
+        for t in &manifest.tables {
+            body.push_str(&format!(
+                "table\t{}\t{}\t{:08x}\n",
+                escape_rel(&t.name),
+                t.rows,
+                t.crc
+            ));
+        }
+        if let (Some(parent), Some(pcrc)) = (&manifest.incr_from, manifest.incr_from_crc) {
+            body.push_str(&format!("incr_from\t{}\t{pcrc:08x}\n", escape_rel(parent)));
+        }
+    }
     for rel in &manifest.dirs {
         body.push_str(&format!("dir\t{}\n", escape_rel(rel)));
     }
     for f in &manifest.files {
-        body.push_str(&format!(
-            "file\t{:08x}\t{}\t{}\n",
-            f.crc,
-            f.size,
-            escape_rel(&f.rel)
-        ));
+        if v2 {
+            let kw = if f.referenced { "reffile" } else { "file" };
+            body.push_str(&format!(
+                "{kw}\t{:08x}\t{}\t{}\t{}\n",
+                f.crc,
+                f.size,
+                f.mtime_ms,
+                escape_rel(&f.rel)
+            ));
+        } else {
+            body.push_str(&format!(
+                "file\t{:08x}\t{}\t{}\n",
+                f.crc,
+                f.size,
+                escape_rel(&f.rel)
+            ));
+        }
     }
     let manifest_crc = crc32c(body.as_bytes());
     body.push_str(&format!(
@@ -2007,10 +2087,17 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
         manifest.total_bytes,
         manifest_crc
     ));
+    // Write-then-rename: a backup killed mid-write has no manifest
+    // at all and is recognised as incomplete by verify/restore.
     let path = backup_dir.join(BACKUP_MANIFEST_NAME);
-    let mut file = fs::File::create(&path)?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()?;
+    let tmp = backup_dir.join(format!("{BACKUP_MANIFEST_NAME}.tmp-{}", std::process::id()));
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        backup_sync_check()?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -2023,9 +2110,13 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
     let mut crc_hasher = Crc32c::new();
     let mut lines = text.lines().peekable();
     let header = lines.next().ok_or_else(|| corrupt("empty manifest"))?;
-    if header != "esuyo-backup\t1" {
-        return Err(corrupt(format!("bad manifest header {header:?}")));
-    }
+    let version: u32 = match header.strip_prefix("esuyo-backup\t") {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => return Err(corrupt(format!("bad manifest header {header:?}"))),
+    };
+    manifest.version = version;
+    manifest.kind = "offline".to_string();
     crc_hasher.update(header.as_bytes());
     crc_hasher.update(b"\n");
     for line in lines {
@@ -2035,6 +2126,49 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.first().copied() {
             Some("created_unix_ms") => {
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("kind") if fields.len() == 2 => {
+                manifest.kind = fields[1].to_string();
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("wal_seq") if fields.len() == 2 => {
+                manifest.wal_seq = Some(
+                    fields[1]
+                        .parse()
+                        .map_err(|_| corrupt(format!("bad wal_seq in manifest line {line:?}")))?,
+                );
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("term") if fields.len() == 2 => {
+                manifest.term = Some(
+                    fields[1]
+                        .parse()
+                        .map_err(|_| corrupt(format!("bad term in manifest line {line:?}")))?,
+                );
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("table") if fields.len() == 4 => {
+                let name = unescape_rel(fields[1])?;
+                let rows: u64 = fields[2]
+                    .parse()
+                    .map_err(|_| corrupt(format!("bad table rows in line {line:?}")))?;
+                let crc = u32::from_str_radix(fields[3], 16)
+                    .map_err(|_| corrupt(format!("bad table crc in line {line:?}")))?;
+                manifest.tables.push(TableStat { name, rows, crc });
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("incr_from") if fields.len() == 3 => {
+                manifest.incr_from = Some(unescape_rel(fields[1])?);
+                manifest.incr_from_crc = Some(
+                    u32::from_str_radix(fields[2], 16)
+                        .map_err(|_| corrupt(format!("bad incr_from crc in line {line:?}")))?,
+                );
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
@@ -2048,13 +2182,27 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
-            Some("file") if fields.len() == 4 => {
+            Some("file") | Some("reffile") if fields.len() == 4 || fields.len() == 5 => {
+                let referenced = fields[0] == "reffile";
+                if referenced && fields.len() != 5 {
+                    return Err(corrupt(format!("bad reffile line {line:?}")));
+                }
                 let crc = u32::from_str_radix(fields[1], 16)
                     .map_err(|_| corrupt(format!("bad crc in manifest line {line:?}")))?;
                 let size: u64 = fields[2]
                     .parse()
                     .map_err(|_| corrupt(format!("bad size in manifest line {line:?}")))?;
-                let rel = unescape_rel(fields[3])?;
+                let (mtime_ms, rel_s) = if fields.len() == 5 {
+                    (
+                        fields[3]
+                            .parse()
+                            .map_err(|_| corrupt(format!("bad mtime in line {line:?}")))?,
+                        fields[4],
+                    )
+                } else {
+                    (0, fields[3])
+                };
+                let rel = unescape_rel(rel_s)?;
                 rel_path_from_slash(&rel)?;
                 if rel == DATA_DIR_LOCK_NAME {
                     return Err(corrupt(format!(
@@ -2065,7 +2213,13 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                     return Err(corrupt(format!("duplicate file entry {rel:?}")));
                 }
                 manifest.total_bytes += size;
-                manifest.files.push(ManifestEntry { rel, size, crc });
+                manifest.files.push(ManifestEntry {
+                    rel,
+                    size,
+                    crc,
+                    mtime_ms,
+                    referenced,
+                });
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
@@ -2081,6 +2235,7 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                 if want_crc != crc_hasher.finish() {
                     return Err(corrupt("manifest CRC mismatch"));
                 }
+                manifest.crc = want_crc;
                 if nfiles != manifest.files.len() || total != manifest.total_bytes {
                     return Err(corrupt("manifest end totals do not match entries"));
                 }
@@ -2100,6 +2255,220 @@ fn read_manifest(backup_dir: &Path) -> OpsResult<Manifest> {
     let text = fs::read_to_string(&path)
         .map_err(|e| corrupt(format!("cannot read manifest {}: {e}", path.display())))?;
     parse_manifest(&text)
+}
+
+/// One effective file of a (possibly incremental) backup, resolved
+/// to the chain link whose `data/` tree physically holds it.
+#[derive(Debug, Clone)]
+struct EffectiveEntry {
+    entry: ManifestEntry,
+    source_backup: PathBuf,
+}
+
+/// A backup directory resolved through its incremental chain.
+#[derive(Debug, Clone)]
+struct ResolvedBackup {
+    /// Leaf (this backup's own) manifest, with v2 metadata.
+    leaf: Manifest,
+    /// Effective file set (leaf view, references resolved).
+    files: Vec<ManifestEntry>,
+    /// Effective (rel -> holding backup) in the same order as `files`.
+    sources: Vec<PathBuf>,
+    dirs: Vec<String>,
+    total_bytes: u64,
+    /// Every link from leaf to root ancestor.
+    chain: Vec<PathBuf>,
+}
+
+impl ResolvedBackup {
+    fn effective_manifest(&self) -> Manifest {
+        Manifest {
+            version: self.leaf.version,
+            kind: self.leaf.kind.clone(),
+            wal_seq: self.leaf.wal_seq,
+            term: self.leaf.term,
+            tables: self.leaf.tables.clone(),
+            incr_from: self.leaf.incr_from.clone(),
+            incr_from_crc: self.leaf.incr_from_crc,
+            crc: self.leaf.crc,
+            dirs: self.dirs.clone(),
+            files: self
+                .files
+                .iter()
+                .map(|f| ManifestEntry {
+                    referenced: false,
+                    ..f.clone()
+                })
+                .collect(),
+            total_bytes: self.total_bytes,
+        }
+    }
+}
+
+/// Resolve `backup_dir` through its incremental chain, refusing a
+/// broken chain (missing parent, parent manifest CRC mismatch, a
+/// referenced file the parent chain does not hold with the recorded
+/// size/CRC, or a cycle) loudly.
+fn resolve_chain(backup_dir: &Path) -> OpsResult<ResolvedBackup> {
+    let mut chain_dirs: Vec<PathBuf> = Vec::new();
+    let mut manifests: Vec<Manifest> = Vec::new();
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut cur = backup_dir.to_path_buf();
+    loop {
+        let key = resolved_lexical(&cur);
+        if !visited.insert(key) {
+            return Err(corrupt(format!(
+                "incremental backup chain has a cycle at {}",
+                cur.display()
+            )));
+        }
+        let manifest = read_manifest(&cur)?;
+        let is_leaf = manifests.is_empty();
+        let _ = is_leaf;
+        let parent_ref = manifest.incr_from.clone();
+        let parent_crc = manifest.incr_from_crc;
+        chain_dirs.push(cur.clone());
+        manifests.push(manifest);
+        let Some(parent_s) = parent_ref else { break };
+        let mut parent = PathBuf::from(&parent_s);
+        if !parent.join(BACKUP_MANIFEST_NAME).is_file() {
+            // Relocation fallback: a sibling with the parent's
+            // directory name (its manifest CRC is still checked).
+            if let Some(name) = parent.file_name() {
+                let sibling = cur
+                    .parent()
+                    .map(|p| p.join(name))
+                    .unwrap_or_else(|| parent.clone());
+                if sibling.join(BACKUP_MANIFEST_NAME).is_file() {
+                    parent = sibling;
+                }
+            }
+        }
+        if !parent.join(BACKUP_MANIFEST_NAME).is_file() {
+            return Err(corrupt(format!(
+                "broken incremental chain: parent backup {parent_s} of {} is missing",
+                cur.display()
+            )));
+        }
+        let parent_manifest = read_manifest(&parent)?;
+        if let Some(want) = parent_crc {
+            if parent_manifest.crc != want {
+                return Err(corrupt(format!(
+                    "broken incremental chain: parent {} manifest CRC mismatch (chain broken)",
+                    parent.display()
+                )));
+            }
+        }
+        cur = parent;
+    }
+    // Overlay root -> leaf.
+    let mut by_rel: BTreeMap<String, EffectiveEntry> = BTreeMap::new();
+    let mut dirs_set: BTreeSet<String> = BTreeSet::new();
+    for (manifest, link_dir) in manifests.iter().rev().zip(chain_dirs.iter().rev()) {
+        let link_dir = link_dir.clone();
+        for d in &manifest.dirs {
+            dirs_set.insert(d.clone());
+        }
+        for f in &manifest.files {
+            if f.referenced {
+                match by_rel.get(&f.rel) {
+                    Some(existing)
+                        if existing.entry.size == f.size && existing.entry.crc == f.crc =>
+                    {
+                        // Reference to the ancestor's copy: keep it.
+                    }
+                    _ => {
+                        return Err(corrupt(format!(
+                            "broken incremental chain: referenced file {:?} is not held \
+                             by the parent chain with the recorded size/CRC",
+                            f.rel
+                        )));
+                    }
+                }
+            } else {
+                by_rel.insert(
+                    f.rel.clone(),
+                    EffectiveEntry {
+                        entry: f.clone(),
+                        source_backup: link_dir.clone(),
+                    },
+                );
+            }
+        }
+    }
+    let mut files = Vec::with_capacity(by_rel.len());
+    let mut sources = Vec::with_capacity(by_rel.len());
+    let mut total_bytes = 0u64;
+    for (_, eff) in by_rel {
+        total_bytes += eff.entry.size;
+        files.push(eff.entry);
+        sources.push(eff.source_backup);
+    }
+    Ok(ResolvedBackup {
+        leaf: manifests.into_iter().next().unwrap_or_default(),
+        files,
+        sources,
+        dirs: dirs_set.into_iter().collect(),
+        total_bytes,
+        chain: chain_dirs,
+    })
+}
+
+/// Verify every link's physically present files (size + CRC, no
+/// extras) and, for a single-link backup, the strict tree check.
+fn verify_resolved(resolved: &ResolvedBackup) -> OpsResult<()> {
+    if resolved.chain.len() == 1 {
+        let data_root = resolved.chain[0].join(BACKUP_DATA_DIR);
+        return verify_tree(&data_root, &resolved.leaf);
+    }
+    for link in &resolved.chain {
+        let manifest = read_manifest(link)?;
+        let data_root = link.join(BACKUP_DATA_DIR);
+        if !data_root.is_dir() {
+            return Err(corrupt(format!(
+                "backup data directory {} is missing (broken chain)",
+                data_root.display()
+            )));
+        }
+        let mut expected: BTreeSet<String> = BTreeSet::new();
+        for f in manifest.files.iter().filter(|f| !f.referenced) {
+            expected.insert(f.rel.clone());
+            let p = data_root.join(rel_path_from_slash(&f.rel)?);
+            let meta = fs::metadata(&p).map_err(|e| {
+                corrupt(format!(
+                    "missing file {:?} in {}: {e} (broken chain)",
+                    f.rel,
+                    data_root.display()
+                ))
+            })?;
+            if !meta.is_file() || meta.len() != f.size {
+                return Err(corrupt(format!(
+                    "size mismatch for {:?} in {} (broken chain)",
+                    f.rel,
+                    data_root.display()
+                )));
+            }
+            let (size, crc) = file_crc(&p)?;
+            if size != f.size || crc != f.crc {
+                return Err(corrupt(format!(
+                    "CRC mismatch for {:?} in {} (broken chain)",
+                    f.rel,
+                    data_root.display()
+                )));
+            }
+        }
+        let (_dirs, present) = collect_tree(&data_root)
+            .map_err(|e| corrupt(format!("cannot walk backup tree: {e}")))?;
+        for f in &present {
+            if !expected.contains(f) {
+                return Err(corrupt(format!(
+                    "unexpected file {f:?} in backup tree {}",
+                    data_root.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check every manifest entry against the tree at `data_root`, and
@@ -2175,13 +2544,19 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
 /// even a `.lock` file. It is therefore safe to run at any time,
 /// including while a server runs on the original data directory.
 pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
-    let manifest = read_manifest(backup_dir)?;
-    let data_root = backup_dir.join(BACKUP_DATA_DIR);
-    verify_tree(&data_root, &manifest)?;
+    let resolved = resolve_chain(backup_dir)?;
+    verify_resolved(&resolved)?;
     Ok(VerifyReport {
         src: backup_dir.to_path_buf(),
-        files: manifest.files.len(),
-        bytes: manifest.total_bytes,
+        files: resolved.files.len(),
+        bytes: resolved.total_bytes,
+        wal_seq: resolved.leaf.wal_seq,
+        term: resolved.leaf.term,
+        kind: if resolved.leaf.kind.is_empty() {
+            "offline".to_string()
+        } else {
+            resolved.leaf.kind.clone()
+        },
     })
 }
 
@@ -2212,9 +2587,12 @@ fn restore_backup_inner(
 ) -> OpsResult<RestoreReport> {
     check_no_overlap(src_backup, dest, "backup source", "restore destination")?;
     // Verify first: a corrupt backup must not create/modify the target.
-    let manifest = read_manifest(src_backup)?;
-    let data_root = src_backup.join(BACKUP_DATA_DIR);
-    verify_tree(&data_root, &manifest)?;
+    let resolved = resolve_chain(src_backup)?;
+    verify_resolved(&resolved)?;
+    for link in &resolved.chain {
+        check_no_overlap(link, dest, "backup source", "restore destination")?;
+    }
+    let manifest = resolved.effective_manifest();
 
     match fs::metadata(dest) {
         Ok(m) if !m.is_dir() => {
@@ -2249,7 +2627,9 @@ fn restore_backup_inner(
             fs::create_dir_all(dest.join(rel_path_from_slash(rel)?))?;
         }
         for (idx, f) in manifest.files.iter().enumerate() {
-            let from = data_root.join(rel_path_from_slash(&f.rel)?);
+            let from = resolved.sources[idx]
+                .join(BACKUP_DATA_DIR)
+                .join(rel_path_from_slash(&f.rel)?);
             let to = dest.join(rel_path_from_slash(&f.rel)?);
             create_parent_dirs(&to)?;
             let (size, crc) = copy_file_crc(&from, &to)?;
@@ -2285,6 +2665,500 @@ fn restore_backup_inner(
         files: manifest.files.len(),
         bytes: manifest.total_bytes,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Online backup (running server), deep verify, WAL archiving / PITR
+// ---------------------------------------------------------------------------
+
+/// Options for [`backup_online`].
+#[derive(Default)]
+pub struct OnlineBackupOptions {
+    /// Previous backup to increment from: files unchanged since it
+    /// (same size + source mtime + CRC recorded in its manifest)
+    /// are referenced, not copied.
+    pub incremental_from: Option<PathBuf>,
+    /// Copy-rate ceiling in MiB/s (0 = unlimited).
+    pub rate_limit_mb_s: u64,
+    /// `(bytes_copied, planned_bytes)` progress callback.
+    pub progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    /// Cooperative cancellation.
+    pub cancel: Option<Arc<crate::sql::CancelToken>>,
+}
+
+/// Logical per-table stats over an engine rooted at `root` (used on
+/// the static snapshot staging tree, and by deep verify). `names`
+/// are the tables to measure; a missing table counts as empty.
+fn table_stats_for(engine: &crate::Engine, names: &[String]) -> OpsResult<Vec<TableStat>> {
+    let mut out = Vec::new();
+    for name in names {
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.is_empty() {
+            return Err(corrupt(format!("unsafe table name {name:?}")));
+        }
+        let rows_sql = format!("SELECT * FROM {name}");
+        let (rows, crc) = match engine.execute(&rows_sql) {
+            Ok(crate::QueryResult::Rows(rs)) => {
+                let mut text_rows = rs.to_text_rows();
+                text_rows.sort();
+                let mut h = Crc32c::new();
+                for row in &text_rows {
+                    for cell in row {
+                        match cell {
+                            Some(s) => {
+                                h.update(b"V");
+                                h.update(s.as_bytes());
+                            }
+                            None => h.update(b"N"),
+                        }
+                        h.update(b"\x1f");
+                    }
+                    h.update(b"\x1e");
+                }
+                (text_rows.len() as u64, h.finish())
+            }
+            Ok(_) => (0, crc32c(b"")),
+            Err(_) => (0, crc32c(b"")),
+        };
+        out.push(TableStat {
+            name: name.clone(),
+            rows,
+            crc,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+fn sync_tree_files(root: &Path) -> OpsResult<()> {
+    fn visit(dir: &Path) -> OpsResult<()> {
+        for entry in fs::read_dir(dir)? {
+            let p = entry?.path();
+            if p.is_dir() {
+                visit(&p)?;
+            } else if p.is_file() {
+                backup_sync_check()?;
+                // Read+write: sync_all (FlushFileBuffers) refuses a
+                // read-only handle on Windows. These are files we
+                // just copied, so opening for write is fine.
+                let f = fs::OpenOptions::new().read(true).write(true).open(&p)?;
+                f.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+    if root.is_dir() {
+        visit(root)?;
+    }
+    Ok(())
+}
+
+/// Take a consistent online backup of a **running** engine into
+/// `dest`, reusing the replication snapshot cut
+/// (`repl::snapshot::create_snapshot_opts`): a brief fence picks the
+/// blocked-durable WAL seq, append-only column files are copied
+/// capped at their visible prefixes, and the manifest records
+/// `wal_seq`/`term`, per-table row counts + content CRCs, and every
+/// file's size/CRC/mtime. Writers keep running (the snapshot copy
+/// phase holds only the seal-publish guard + catalog read guard).
+///
+/// The manifest is written last (tmp + rename): a backup killed
+/// mid-run has no manifest and is refused by verify/restore as
+/// incomplete. A failed backup removes everything it created.
+///
+/// Requires the engine to carry replication state (every
+/// `esuyo-server` disk engine does); library engines opened without
+/// `EngineOptions::replication` get a clear refusal.
+pub fn backup_online(
+    engine: &crate::Engine,
+    dest: &Path,
+    opts: &OnlineBackupOptions,
+) -> OpsResult<BackupReport> {
+    let root = engine
+        .root()
+        .ok_or_else(|| invalid("online backup requires an on-disk engine"))?
+        .to_path_buf();
+    let state = engine.replication().ok_or_else(|| {
+        invalid(
+            "online backup requires replication/WAL state on the engine \
+             (server engines always have it; library engines must set \
+             EngineOptions::replication)",
+        )
+    })?;
+    check_no_overlap(&root, dest, "online backup source", "backup destination")?;
+    ensure_target_available(dest)?;
+    let dest_existed = dest.exists();
+
+    // Resolve + verify the incremental parent up front (broken
+    // chains fail before any copying).
+    let parent_map: BTreeMap<String, ManifestEntry> = match &opts.incremental_from {
+        Some(parent) => {
+            let resolved = resolve_chain(parent)?;
+            verify_resolved(&resolved)?;
+            resolved
+                .files
+                .iter()
+                .map(|f| (f.rel.clone(), f.clone()))
+                .collect()
+        }
+        None => BTreeMap::new(),
+    };
+    let parent_crc = match &opts.incremental_from {
+        Some(parent) => Some(read_manifest(parent)?.crc),
+        None => None,
+    };
+
+    let staging = {
+        let base = dest
+            .parent()
+            .map(|p| p.to_path_buf())
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "backup".to_string());
+        let mut cand = base.join(format!(
+            ".{name}.staging-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        let mut n = 0;
+        while cand.exists() {
+            n += 1;
+            cand = base.join(format!(".{name}.staging-{}-{n}", std::process::id()));
+        }
+        cand
+    };
+
+    let inner = (|| -> OpsResult<BackupReport> {
+        let snap_opts = crate::repl::snapshot::SnapshotCopyOptions {
+            rate_limit_bytes_per_sec: opts.rate_limit_mb_s.saturating_mul(1024 * 1024),
+            progress: opts.progress.clone(),
+            cancel: opts.cancel.clone(),
+        };
+        let snap =
+            crate::repl::snapshot::create_snapshot_opts(engine, &state, &staging, &snap_opts)
+                .map_err(|e| match e {
+                    crate::Error::Io(ioe) => OpsError::Io(ioe),
+                    other => invalid(format!("online backup snapshot failed: {other}")),
+                })?;
+        sync_tree_files(&staging)?;
+
+        // Per-table logical stats from the static staging tree.
+        let table_names: Vec<String> = snap.tables.iter().map(|t| t.name.clone()).collect();
+        let tables = {
+            let staging_engine = crate::Engine::open(&staging)
+                .map_err(|e| invalid(format!("online backup: cannot open snapshot tree: {e}")))?;
+            let stats = table_stats_for(&staging_engine, &table_names)?;
+            drop(staging_engine);
+            stats
+        };
+
+        let (dirs, staging_files) = collect_tree(&staging)?;
+        let staging_set: BTreeSet<String> = staging_files.into_iter().collect();
+
+        // Ship: move non-referenced files into dest/data, record
+        // referenced ones by manifest entry only. Sizes/CRCs are
+        // recomputed from the staging bytes actually shipped.
+        let data_root = dest.join(BACKUP_DATA_DIR);
+        fs::create_dir_all(&data_root)?;
+        for rel in &dirs {
+            fs::create_dir_all(data_root.join(rel_path_from_slash(rel)?))?;
+        }
+        let mut manifest = Manifest {
+            version: 2,
+            kind: if opts.incremental_from.is_some() {
+                "incremental".to_string()
+            } else {
+                "online".to_string()
+            },
+            wal_seq: Some(snap.seq),
+            term: Some(snap.term),
+            tables,
+            incr_from: opts.incremental_from.as_ref().map(|p| {
+                fs::canonicalize(p)
+                    .unwrap_or_else(|_| absolute_lexical(p))
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+            incr_from_crc: parent_crc,
+            dirs,
+            ..Manifest::default()
+        };
+        for entry in &snap.entries {
+            let rel = entry.path.clone();
+            if rel == "snapshot.manifest" {
+                continue;
+            }
+            let staging_path = staging.join(rel_path_from_slash(&rel)?);
+            if !staging_set.contains(&rel) {
+                return Err(corrupt(format!(
+                    "snapshot file {rel:?} missing from staging tree"
+                )));
+            }
+            let (size, crc) = file_crc(&staging_path)?;
+            let source_mtime = {
+                let sp = root.join(rel_path_from_slash(&rel)?);
+                let m = mtime_ms_of(&sp);
+                if m != 0 {
+                    m
+                } else {
+                    mtime_ms_of(&staging_path)
+                }
+            };
+            let referenced = match parent_map.get(&rel) {
+                Some(p) => p.size == size && p.crc == crc && p.mtime_ms == source_mtime,
+                None => false,
+            };
+            if !referenced {
+                let to = data_root.join(rel_path_from_slash(&rel)?);
+                create_parent_dirs(&to)?;
+                match fs::rename(&staging_path, &to) {
+                    Ok(()) => {}
+                    Err(_) => {
+                        let (s2, c2) = copy_file_crc(&staging_path, &to)?;
+                        if s2 != size || c2 != crc {
+                            return Err(corrupt(format!(
+                                "copy of {rel:?} did not match snapshot bytes"
+                            )));
+                        }
+                    }
+                }
+            }
+            manifest.total_bytes += size;
+            manifest.files.push(ManifestEntry {
+                rel,
+                size,
+                crc,
+                mtime_ms: source_mtime,
+                referenced,
+            });
+        }
+        manifest.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        write_manifest(dest, &manifest)?;
+        let verify = verify_backup(dest)?;
+        Ok(BackupReport {
+            dest: dest.to_path_buf(),
+            files: verify.files,
+            bytes: verify.bytes,
+            wal_seq: Some(snap.seq),
+            term: Some(snap.term),
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&staging);
+    match inner {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            // No partial backup may look complete: the manifest is
+            // only renamed in at the end, and everything created
+            // here is removed on failure.
+            if dest_existed {
+                cleanup_failed_restore(dest);
+            } else {
+                let _ = fs::remove_dir_all(dest);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Deep verify: CRC/manifest/chain verification, then restore into
+/// a scratch tree, open it with the engine, and compare per-table
+/// row counts and content CRCs against the manifest (v2 backups).
+pub fn verify_backup_deep(backup_dir: &Path) -> OpsResult<VerifyReport> {
+    let report = verify_backup(backup_dir)?;
+    let leaf = read_manifest(backup_dir)?;
+    let scratch_root = std::env::temp_dir().join(format!(
+        "esuyo-deep-verify-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let data = scratch_root.join("data");
+    let result = (|| -> OpsResult<()> {
+        restore_backup(backup_dir, &data)?;
+        let engine = crate::Engine::open(&data)
+            .map_err(|e| corrupt(format!("deep verify: cannot open restored tree: {e}")))?;
+        if !leaf.tables.is_empty() {
+            let names: Vec<String> = leaf.tables.iter().map(|t| t.name.clone()).collect();
+            let got = table_stats_for(&engine, &names)?;
+            for want in &leaf.tables {
+                let g = got.iter().find(|g| g.name == want.name).ok_or_else(|| {
+                    corrupt(format!("deep verify: table {:?} missing", want.name))
+                })?;
+                if g.rows != want.rows {
+                    return Err(corrupt(format!(
+                        "deep verify: table {:?} row count {} != manifest {}",
+                        want.name, g.rows, want.rows
+                    )));
+                }
+                if g.crc != want.crc {
+                    return Err(corrupt(format!(
+                        "deep verify: table {:?} content CRC mismatch",
+                        want.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&scratch_root);
+    result?;
+    Ok(report)
+}
+
+/// Report from [`archive_wal_segments`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveReport {
+    pub copied: usize,
+    pub skipped: usize,
+    pub bytes: u64,
+}
+
+/// Copy WAL segments from `wal_dir` into `archive_dir` (sealed
+/// segments are immutable; the active segment is copied over each
+/// time it grew, via tmp + rename). Already-archived segments of
+/// the same size are skipped. This is the continuous-archiving half
+/// of point-in-time recovery: run it periodically (the server's
+/// `--archive-wal` does), then retain/prune the source WAL freely.
+pub fn archive_wal_segments(wal_dir: &Path, archive_dir: &Path) -> OpsResult<ArchiveReport> {
+    fs::create_dir_all(archive_dir)?;
+    let mut segs: Vec<PathBuf> = Vec::new();
+    if wal_dir.is_dir() {
+        for entry in fs::read_dir(wal_dir)? {
+            let p = entry?.path();
+            if p.extension().map(|e| e == "seg").unwrap_or(false) && p.is_file() {
+                segs.push(p);
+            }
+        }
+    }
+    segs.sort();
+    let mut report = ArchiveReport {
+        copied: 0,
+        skipped: 0,
+        bytes: 0,
+    };
+    for src in segs {
+        let name = src.file_name().unwrap_or_default().to_string_lossy();
+        let dst = archive_dir.join(&*name);
+        let src_len = fs::metadata(&src)?.len();
+        if let Ok(m) = fs::metadata(&dst) {
+            if m.len() == src_len {
+                report.skipped += 1;
+                continue;
+            }
+        }
+        let tmp = archive_dir.join(format!(".{name}.tmp-{}", std::process::id()));
+        let (size, _crc) = copy_file_crc(&src, &tmp)?;
+        let _ = size;
+        fs::rename(&tmp, &dst)?;
+        report.copied += 1;
+        report.bytes += src_len;
+    }
+    Ok(report)
+}
+
+/// Point-in-time restore: restore the base backup `src_backup`
+/// (whose manifest must record `wal_seq`) into `dest`, then replay
+/// archived WAL records `wal_seq+1 ..= until_seq` from
+/// `archive_wal` through the replication apply path. A transaction
+/// is applied entirely or not at all: replay stops exactly at
+/// `until_seq`, and an uncommitted transaction's staged rows stay
+/// invisible. A missing archived record refuses loudly and leaves
+/// no half-restored tree.
+pub fn restore_backup_until(
+    src_backup: &Path,
+    dest: &Path,
+    archive_wal: &Path,
+    until_seq: u64,
+) -> OpsResult<RestoreReport> {
+    let resolved = resolve_chain(src_backup)?;
+    let base_seq = resolved.leaf.wal_seq.ok_or_else(|| {
+        invalid(
+            "point-in-time recovery requires a base backup with a recorded wal_seq \
+             (online/incremental backup); offline backups have none",
+        )
+    })?;
+    if until_seq < base_seq {
+        return Err(invalid(format!(
+            "until seq {until_seq} is before the base backup wal_seq {base_seq}"
+        )));
+    }
+    let dest_existed = dest.exists();
+    let report = restore_backup(src_backup, dest)?;
+    if until_seq == base_seq {
+        return Ok(report);
+    }
+    let cleanup = |dest: &Path, dest_existed: bool| {
+        if dest_existed {
+            cleanup_failed_restore(dest);
+        } else {
+            let _ = fs::remove_dir_all(dest);
+        }
+    };
+    let replay = (|| -> OpsResult<()> {
+        let wal = crate::repl::log::Wal::open(archive_wal, crate::repl::log::WalConfig::default())
+            .map_err(|e| invalid(format!("cannot open WAL archive {archive_wal:?}: {e}")))?;
+        let cfg = crate::ReplConfig {
+            mode: crate::ReplMode::Manual,
+            node_id: "pitr-restore".to_string(),
+            initial_role: Some(crate::Role::Replica),
+            ..Default::default()
+        };
+        let state = Arc::new(
+            crate::ReplState::new(dest.to_path_buf(), cfg)
+                .map_err(|e| invalid(format!("pitr repl state: {e}")))?,
+        );
+        let _ = state.set_role(crate::Role::Replica);
+        let engine = crate::Engine::open_with_options(
+            dest,
+            crate::EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| OpsError::Invalid(format!("pitr: cannot open restored tree: {e}")))?;
+        state
+            .force_set_applied_persisted(base_seq)
+            .map_err(|e| OpsError::Invalid(format!("pitr: cannot set base seq: {e}")))?;
+        for seq in (base_seq + 1)..=until_seq {
+            let rec = wal
+                .read_at(seq)
+                .map_err(|e| {
+                    OpsError::Invalid(format!("pitr: cannot read archived WAL seq {seq}: {e}"))
+                })?
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "point-in-time recovery: archived WAL record {seq} is missing \
+                         (archive gap); refusing to restore past it"
+                    ))
+                })?;
+            engine.apply_log_record(&rec).map_err(|e| {
+                OpsError::Invalid(format!("pitr: archived WAL seq {seq} does not apply: {e}"))
+            })?;
+        }
+        drop(engine);
+        drop(state);
+        // Leave a plain data tree (like an offline restore): the
+        // replay scaffolding WAL/repl-state are removed so the
+        // restored directory opens standalone without a phantom
+        // replica role.
+        let _ = fs::remove_dir_all(dest.join("wal"));
+        let _ = fs::remove_file(dest.join(".repl_state"));
+        let _ = fs::remove_file(dest.join(".repl_state.tmp"));
+        Ok(())
+    })();
+    if let Err(e) = replay {
+        cleanup(dest, dest_existed);
+        return Err(e);
+    }
+    Ok(report)
 }
 
 /// Remove every entry a restore created under `dest` except the

@@ -289,10 +289,36 @@ fn rel_string(root: &Path, path: &Path) -> String {
 ///    therefore exactly the tree at the captured seq while INSERTs
 ///    keep flowing (their records sit after `seq` and replay on the
 ///    follower after install, as with any post-snapshot write).
+///
+/// Copy pacing options for [`create_snapshot_opts`] (online backup).
+#[derive(Default)]
+pub struct SnapshotCopyOptions {
+    /// Maximum copy throughput in bytes/second for the phase-2 copy
+    /// (0 = unlimited). Pacing sleeps between chunks; INSERTs are
+    /// never blocked by it beyond normal disk contention.
+    pub rate_limit_bytes_per_sec: u64,
+    /// `(bytes_copied, planned_bytes)` progress callback, invoked
+    /// after each copied file.
+    pub progress: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    /// Cooperative cancellation checked between files/chunks.
+    pub cancel: Option<std::sync::Arc<crate::sql::CancelToken>>,
+}
+
 pub fn create_snapshot(
     engine: &crate::Engine,
     state: &ReplState,
     dest_dir: &Path,
+) -> Result<SnapshotManifest> {
+    create_snapshot_opts(engine, state, dest_dir, &SnapshotCopyOptions::default())
+}
+
+/// Like [`create_snapshot`] with copy pacing (rate limit / progress /
+/// cancellation) for online backup. The consistency cut is identical.
+pub fn create_snapshot_opts(
+    engine: &crate::Engine,
+    state: &ReplState,
+    dest_dir: &Path,
+    copy_opts: &SnapshotCopyOptions,
 ) -> Result<SnapshotManifest> {
     let root = engine
         .root()
@@ -641,8 +667,19 @@ pub fn create_snapshot(
     // path also takes.
     drop(_wlock);
     drop(_barrier);
+    // Copy pacing (online backup): planned bytes + rate + progress.
+    let planned_bytes: u64 = plan
+        .iter()
+        .map(|i| match &i.bytes {
+            CopyBytes::Captured(b) => b.len() as u64,
+            CopyBytes::Capped(limit) => *limit,
+        })
+        .sum();
+    let pace_start = std::time::Instant::now();
+    let mut pace_copied: u64 = 0;
     let mut entries = Vec::new();
     for item in plan {
+        crate::sql::cancel::check_token(copy_opts.cancel.as_deref())?;
         let bytes = match item.bytes {
             CopyBytes::Captured(b) => b,
             CopyBytes::Capped(limit) => {
@@ -691,6 +728,25 @@ pub fn create_snapshot(
             fs::create_dir_all(parent)?;
         }
         fs::write(&dest, &bytes)?;
+        pace_copied += bytes.len() as u64;
+        if copy_opts.rate_limit_bytes_per_sec > 0 {
+            let target = Duration::from_secs_f64(
+                pace_copied as f64 / copy_opts.rate_limit_bytes_per_sec as f64,
+            );
+            let elapsed = pace_start.elapsed();
+            if target > elapsed {
+                // Sleep in slices so cancellation stays responsive.
+                let mut remaining = target - elapsed;
+                while remaining > Duration::from_millis(5) {
+                    crate::sql::cancel::check_token(copy_opts.cancel.as_deref())?;
+                    std::thread::sleep(Duration::from_millis(5));
+                    remaining = target.saturating_sub(pace_start.elapsed());
+                }
+            }
+        }
+        if let Some(cb) = &copy_opts.progress {
+            cb(pace_copied, planned_bytes);
+        }
         entries.push(SnapshotEntry {
             path: item.rel_s,
             len: bytes.len() as u64,

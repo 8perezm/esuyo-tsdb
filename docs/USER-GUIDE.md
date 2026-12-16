@@ -2647,26 +2647,61 @@ the cluster as the gateway sees it.
 
 ## Backup, restore and health checks
 
-Backup is **offline**: stop the server first (this is enforced — the
-data-directory lock makes `backup`/`restore` refuse a directory a
-running server holds, and a raw file copy of a live directory can tear).
-There is no online file-copy backup on this branch.
+There are two backup paths. **Offline** (stop the server first; this is
+enforced — the data-directory lock makes offline `backup`/`restore`
+refuse a directory a running server holds, and a raw file copy of a
+live directory can tear). And **online**: the server keeps running
+while a consistent copy is cut at a recorded WAL sequence.
 
 ```sh
+# Offline (server stopped):
 ./target/release/esuyo-server admin backup  ./db /var/backups/esuyo-2026-12-13
+
+# Online (server running; dest is a server-side path):
+./target/release/esuyo-server admin backup --online /var/backups/esuyo-2026-12-14 \
+  --addr 127.0.0.1:5432 --user esuyo        # password via --password-file or $ESUYO_PASSWORD
+#   add --incremental-from <previous backup> and/or --rate-limit-mb-s <n>
+
 ./target/release/esuyo-server admin verify  /var/backups/esuyo-2026-12-13
+./target/release/esuyo-server admin verify  --deep /var/backups/esuyo-2026-12-14
 ./target/release/esuyo-server admin restore /var/backups/esuyo-2026-12-13 ./db-restored
 ```
+
+The same online backup is available in SQL, restricted to the admin
+(superuser) account:
+
+```sql
+BACKUP TO '/var/backups/esuyo-2026-12-14';
+BACKUP TO '/var/backups/esuyo-2026-12-15' INCREMENTAL FROM '/var/backups/esuyo-2026-12-14' RATE LIMIT 50;
+```
+
+It returns one row `(dest, wal_seq, term, files, bytes)`: the backup
+is the exact state at that WAL seq, even though writers ran
+throughout. Incremental backups reference unchanged files in their
+parent instead of copying them; verify/restore resolve the chain
+and refuse a broken one loudly (keep the chain together). With the
+server run under `--archive-wal <dir>`, `admin restore <backup>
+<dir> --until <wal_seq> --wal-dir <archive>` additionally replays
+archived WAL to a point in time (numeric seq; WAL records carry no
+commit timestamps, so no timestamp form). `verify --deep` also
+opens a scratch restore and compares per-table row counts and
+content CRCs with the manifest.
 
 `backup` copies then verifies its own copy (sizes + CRC32C manifest);
 `restore` verifies the whole backup before touching the target;
 destinations/targets must not exist, or must be empty directories.
-`verify` is read-only and safe to run any time. For a Raft cluster,
-back up/restore the whole cluster while stopped — restoring one node
-beside its live original duplicates identity/state lineage; to rejoin a
-*live* cluster, start from a fresh data directory and let catch-up
-populate it. The full runbook (manifest format, guarantees, metrics
-endpoint) is in [`docs/OPERATIONS.md`](OPERATIONS.md).
+`verify` is read-only and safe to run any time. A backup killed
+mid-run has no manifest (it is written last) and is refused as
+incomplete. For a whole Raft cluster, back up/restore all nodes
+while stopped — restoring one node beside its live original
+duplicates identity/state lineage. To rebuild *one* member of a
+live cluster from an online backup, restore it into that node's
+directory while it is stopped and start it with its normal
+replication flags; its persisted applied seq is the backup's
+`wal_seq` and normal catch-up takes it from there (runbook in
+[`docs/OPERATIONS.md`](OPERATIONS.md) §2). The full runbook
+(manifest format, guarantees, metrics endpoint) is in
+[`docs/OPERATIONS.md`](OPERATIONS.md).
 
 With `--metrics-listen <addr>` (off by default, loopback only unless
 `--metrics-allow-non-loopback` is given — there is no authentication on
