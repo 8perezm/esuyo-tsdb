@@ -164,19 +164,19 @@ fn assert_patched_cluster_image(e: &Engine, expect_broken_row_gone: bool) {
     // Parted SAMPLE BY (per-symbol buckets in one hour bucket).
     let mut sample = vec![
         vec![
-            "2026-12-11 10:00:00.000000".to_string(),
+            "2026-12-11 10:00:00".to_string(),
             "A".to_string(),
             "1".to_string(),
             "3".to_string(),
         ],
         vec![
-            "2026-12-11 10:00:00.000000".to_string(),
+            "2026-12-11 10:00:00".to_string(),
             "B".to_string(),
             if expect_broken_row_gone { "1" } else { "2" }.to_string(),
             if expect_broken_row_gone { "2" } else { "6" }.to_string(),
         ],
         vec![
-            "2026-12-11 10:00:00.000000".to_string(),
+            "2026-12-11 10:00:00".to_string(),
             "Z".to_string(),
             "1".to_string(),
             "1".to_string(),
@@ -363,10 +363,10 @@ fn patched_secondary_timestamp_read_shapes() {
     assert_eq!(
         text_of(&e, "SELECT n, lts FROM t ORDER BY lts, n"),
         vec![
-            vec!["4".to_string(), "2026-12-11 09:00:00.000000".to_string()],
-            vec!["1".to_string(), "2026-12-11 10:00:00.000000".to_string()],
-            vec!["2".to_string(), "2026-12-11 10:01:00.000000".to_string()],
-            vec!["3".to_string(), "2026-12-11 10:02:00.000000".to_string()],
+            vec!["4".to_string(), "2026-12-11 09:00:00".to_string()],
+            vec!["1".to_string(), "2026-12-11 10:00:00".to_string()],
+            vec!["2".to_string(), "2026-12-11 10:01:00".to_string()],
+            vec!["3".to_string(), "2026-12-11 10:02:00".to_string()],
         ]
     );
     // WINDOW JOIN with TIME on the patched column: only row 4
@@ -818,7 +818,12 @@ fn update_racing_parked_vacuum_build_settles() {
     seed_many(&e, 100);
     ok(&e, "DELETE FROM t WHERE n < 50");
 
-    esuyo_tsdb::bg_vacuum::set_pause(2);
+    // Scope the pause to this engine's partitions: the hook state is
+    // process-global, and other tests in this binary run their own
+    // vacuums. Unscoped, those foreign vacuums park at the hook and
+    // satisfy `wait_pause` before this test's vacuum is parked, so the
+    // UPDATE barrier check below races with them.
+    esuyo_tsdb::bg_vacuum::set_pause_for_root(2, e.root());
     let vac = {
         let e = Arc::clone(&e);
         std::thread::spawn(move || {

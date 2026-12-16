@@ -120,6 +120,15 @@ pub const KIND_CREATE_FUNCTION: u8 = 29;
 /// where `signature` is the comma-joined declared argument type
 /// names of the one overload to remove.
 pub const KIND_DROP_FUNCTION: u8 = 30;
+/// CREATE INDEX (kind 31): payload `[name][definition]` where
+/// `definition` is the canonical `CREATE [UNIQUE] INDEX ...`
+/// statement text. Older binaries reject this kind as
+/// `CorruptLog` and fence cleanly — see docs/USER-GUIDE.md
+/// ("Indexes").
+pub const KIND_CREATE_INDEX: u8 = 31;
+/// DROP INDEX (kind 32): payload `[name]`. Same older-binary
+/// behaviour as `KIND_CREATE_INDEX`.
+pub const KIND_DROP_INDEX: u8 = 32;
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -575,6 +584,20 @@ pub enum RecordKind {
         name: String,
         signature: String,
     },
+    /// CREATE INDEX (kind 31): `definition` is the canonical
+    /// CREATE INDEX statement text. Applied by storing it in the
+    /// node's index registry and (disk)
+    /// `<root>/.indexes/<name>.sql`; derived structures build
+    /// lazily from partition data. Older binaries reject kind 31
+    /// as `CorruptLog` (fence).
+    CreateIndex {
+        name: String,
+        definition: String,
+    },
+    /// DROP INDEX (kind 32): remove `name` from the index registry.
+    DropIndex {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -625,6 +648,8 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::DropView { .. } => KIND_DROP_VIEW,
         RecordKind::CreateFunction { .. } => KIND_CREATE_FUNCTION,
         RecordKind::DropFunction { .. } => KIND_DROP_FUNCTION,
+        RecordKind::CreateIndex { .. } => KIND_CREATE_INDEX,
+        RecordKind::DropIndex { .. } => KIND_DROP_INDEX,
     }
 }
 
@@ -777,8 +802,8 @@ fn encode_columns(out: &mut Vec<u8>, columns: &[ColumnData]) -> Result<usize> {
             ColumnData::Bool(v) => {
                 w_u8(out, TAG_BOOL);
                 for &b in v {
-                    if b > 1 {
-                        return Err(corrupt("bool value > 1"));
+                    if b > crate::types::BOOL_NULL {
+                        return Err(corrupt("bool value > 2"));
                     }
                     w_u8(out, b);
                 }
@@ -1684,6 +1709,21 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_str(&mut out, name);
             w_str(&mut out, signature);
         }
+        RecordKind::CreateIndex { name, definition } => {
+            check_name(name)?;
+            if definition.is_empty() || definition.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "CreateIndex definition length {} out of range",
+                    definition.len()
+                )));
+            }
+            w_str(&mut out, name);
+            w_str(&mut out, definition);
+        }
+        RecordKind::DropIndex { name } => {
+            check_name(name)?;
+            w_str(&mut out, name);
+        }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
@@ -1840,8 +1880,8 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
                 let mut v = Vec::with_capacity(rows);
                 for _ in 0..rows {
                     let b = r.u8()?;
-                    if b > 1 {
-                        return Err(corrupt("bool value > 1 in log"));
+                    if b > crate::types::BOOL_NULL {
+                        return Err(corrupt("bool value > 2 in log"));
                     }
                     v.push(b);
                 }
@@ -2683,6 +2723,23 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 )));
             }
             RecordKind::DropFunction { name, signature }
+        }
+        KIND_CREATE_INDEX => {
+            let name = r.string()?;
+            check_name(&name)?;
+            let definition = r.string()?;
+            if definition.is_empty() || definition.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "CreateIndex definition length {} out of range",
+                    definition.len()
+                )));
+            }
+            RecordKind::CreateIndex { name, definition }
+        }
+        KIND_DROP_INDEX => {
+            let name = r.string()?;
+            check_name(&name)?;
+            RecordKind::DropIndex { name }
         }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,

@@ -34,13 +34,10 @@ fn row(cells: &[Option<&str>]) -> Vec<Option<String>> {
 fn time_literals_casts_and_extract() {
     let e = Engine::in_memory();
     for (sql, want) in [
-        ("SELECT TIME '06:30:15'", "06:30:15.000000"),
-        ("SELECT TIME '6:30'", "06:30:00.000000"),
-        ("SELECT '06:30:15'::time", "06:30:15.000000"),
-        (
-            "SELECT TIMESTAMP '2024-01-15 06:30:15'::time",
-            "06:30:15.000000",
-        ),
+        ("SELECT TIME '06:30:15'", "06:30:15"),
+        ("SELECT TIME '6:30'", "06:30:00"),
+        ("SELECT '06:30:15'::time", "06:30:15"),
+        ("SELECT TIMESTAMP '2024-01-15 06:30:15'::time", "06:30:15"),
         ("SELECT extract(hour FROM TIME '06:30:15')", "6"),
         ("SELECT extract(minute FROM TIME '06:30:15')", "30"),
         // date_part is the function form of extract.
@@ -61,14 +58,8 @@ fn time_literals_casts_and_extract() {
 fn time_arithmetic_and_differences() {
     let e = Engine::in_memory();
     for (sql, want) in [
-        (
-            "SELECT TIME '23:00:00' + interval '2 hours'",
-            "01:00:00.000000",
-        ),
-        (
-            "SELECT TIME '00:30:00' - interval '1 hour'",
-            "23:30:00.000000",
-        ),
+        ("SELECT TIME '23:00:00' + interval '2 hours'", "01:00:00"),
+        ("SELECT TIME '00:30:00' - interval '1 hour'", "23:30:00"),
         ("SELECT TIME '06:30:00' - TIME '05:30:00'", "01:00:00"),
         ("SELECT TIME '05:30:00' - TIME '06:30:00'", "-01:00:00"),
     ] {
@@ -95,9 +86,9 @@ fn time_column_queries() {
     assert_eq!(
         rows(&e, "SELECT t FROM tt ORDER BY v"),
         vec![
-            row(&[Some("06:30:00.000000")]),
-            row(&[Some("12:00:00.000000")]),
-            row(&[Some("23:59:59.000000")]),
+            row(&[Some("06:30:00")]),
+            row(&[Some("12:00:00")]),
+            row(&[Some("23:59:59")]),
             row(&[None]),
         ]
     );
@@ -116,18 +107,18 @@ fn time_column_queries() {
     // timestamp::time projection over the column.
     assert_eq!(
         rows(&e, "SELECT ts::time FROM tt WHERE v = 1"),
-        vec![row(&[Some("00:00:00.000000")])]
+        vec![row(&[Some("00:00:00")])]
     );
     // Aggregates over time.
-    assert_eq!(one(&e, "SELECT min(t) FROM tt"), "06:30:00.000000");
-    assert_eq!(one(&e, "SELECT max(t) FROM tt"), "23:59:59.000000");
+    assert_eq!(one(&e, "SELECT min(t) FROM tt"), "06:30:00");
+    assert_eq!(one(&e, "SELECT max(t) FROM tt"), "23:59:59");
     // GROUP BY a time value: NULL forms its own group.
     assert_eq!(
         rows(&e, "SELECT t, COUNT(*) FROM tt GROUP BY t ORDER BY t"),
         vec![
-            row(&[Some("06:30:00.000000"), Some("1")]),
-            row(&[Some("12:00:00.000000"), Some("1")]),
-            row(&[Some("23:59:59.000000"), Some("1")]),
+            row(&[Some("06:30:00"), Some("1")]),
+            row(&[Some("12:00:00"), Some("1")]),
+            row(&[Some("23:59:59"), Some("1")]),
             row(&[None, Some("1")]),
         ]
     );
@@ -158,9 +149,9 @@ fn time_column_persists_on_disk() {
     assert_eq!(
         rows(&e2, "SELECT t FROM tt ORDER BY v"),
         vec![
-            row(&[Some("06:30:00.000000")]),
-            row(&[Some("12:00:00.000000")]),
-            row(&[Some("23:59:59.000000")]),
+            row(&[Some("06:30:00")]),
+            row(&[Some("12:00:00")]),
+            row(&[Some("23:59:59")]),
             row(&[None]),
         ]
     );
@@ -174,7 +165,7 @@ fn time_column_persists_on_disk() {
         &e2,
         "INSERT INTO tt VALUES ('2024-01-03 00:00:00', '01:02:03', 5)",
     );
-    assert_eq!(one(&e2, "SELECT t FROM tt WHERE v = 5"), "01:02:03.000000");
+    assert_eq!(one(&e2, "SELECT t FROM tt WHERE v = 5"), "01:02:03");
 }
 
 #[test]
@@ -188,9 +179,9 @@ fn time_column_updates_and_patch_overlay() {
             &e,
             "UPDATE tt SET t = t + interval '1 hour' WHERE v = 1 RETURNING t"
         ),
-        vec![row(&[Some("07:30:00.000000")])]
+        vec![row(&[Some("07:30:00")])]
     );
-    assert_eq!(one(&e, "SELECT t FROM tt WHERE v = 1"), "07:30:00.000000");
+    assert_eq!(one(&e, "SELECT t FROM tt WHERE v = 1"), "07:30:00");
 
     // Disk: a second UPDATE must read the first update's patch overlay
     // (raw patch cells are re-tagged by the column typmod), and the
@@ -203,9 +194,9 @@ fn time_column_updates_and_patch_overlay() {
         &d,
         "UPDATE tt SET t = t + interval '30 minutes' WHERE v = 2",
     );
-    assert_eq!(one(&d, "SELECT t FROM tt WHERE v = 2"), "08:15:00.000000");
+    assert_eq!(one(&d, "SELECT t FROM tt WHERE v = 2"), "08:15:00");
     // Untouched rows and NULLs are preserved across patch merges.
-    assert_eq!(one(&d, "SELECT t FROM tt WHERE v = 1"), "06:30:00.000000");
+    assert_eq!(one(&d, "SELECT t FROM tt WHERE v = 1"), "06:30:00");
     match ok(&d, "SELECT t FROM tt WHERE v = 4") {
         QueryResult::Rows(rs) => {
             assert_eq!(rs.to_text_rows(), vec![row(&[None])]);
@@ -214,7 +205,7 @@ fn time_column_updates_and_patch_overlay() {
     }
     drop(d);
     let d2 = Engine::open(dir.path()).expect("reopen disk engine");
-    assert_eq!(one(&d2, "SELECT t FROM tt WHERE v = 2"), "08:15:00.000000");
+    assert_eq!(one(&d2, "SELECT t FROM tt WHERE v = 2"), "08:15:00");
 }
 
 #[test]
@@ -224,34 +215,22 @@ fn time_240000_is_distinct_maximum_value() {
     // wraps modulo 24h, as in PG.
     let e = Engine::in_memory();
     for (sql, want) in [
-        ("SELECT TIME '24:00:00'", "24:00:00.000000"),
-        ("SELECT '24:00:00'::time", "24:00:00.000000"),
-        ("SELECT DISTINCT '24:00:00'::time", "24:00:00.000000"),
+        ("SELECT TIME '24:00:00'", "24:00:00"),
+        ("SELECT '24:00:00'::time", "24:00:00"),
+        ("SELECT DISTINCT '24:00:00'::time", "24:00:00"),
         ("SELECT extract(hour FROM '24:00:00'::time)", "24"),
         // A genuine timestamp at midnight still casts to 00:00:00;
         // only the parsed TIME maximum is distinct.
-        (
-            "SELECT '1970-01-02 00:00:00'::timestamp::time",
-            "00:00:00.000000",
-        ),
+        ("SELECT '1970-01-02 00:00:00'::timestamp::time", "00:00:00"),
         ("SELECT extract(hour FROM TIME '24:00:00')", "24"),
         ("SELECT extract(minute FROM TIME '24:00:00')", "0"),
         ("SELECT TIME '24:00:00' > TIME '23:59:59'", "t"),
         ("SELECT TIME '24:00:00' = TIME '00:00:00'", "f"),
         ("SELECT TIME '24:00:00' >= TIME '24:00:00'", "t"),
         // Arithmetic wraps at parse-distinct maximum, PG-style.
-        (
-            "SELECT TIME '24:00:00' + interval '0 seconds'",
-            "00:00:00.000000",
-        ),
-        (
-            "SELECT TIME '24:00:00' + interval '1 second'",
-            "00:00:01.000000",
-        ),
-        (
-            "SELECT TIME '23:59:59' + interval '1 second'",
-            "00:00:00.000000",
-        ),
+        ("SELECT TIME '24:00:00' + interval '0 seconds'", "00:00:00"),
+        ("SELECT TIME '24:00:00' + interval '1 second'", "00:00:01"),
+        ("SELECT TIME '23:59:59' + interval '1 second'", "00:00:00"),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");
     }
@@ -271,7 +250,7 @@ fn time_240000_is_distinct_maximum_value() {
          ('2024-01-01 00:00:00', '24:00:00', 1), \
          ('2024-02-01 00:00:00', '24:00:00', 2)",
     );
-    assert_eq!(one(&d, "SELECT t FROM t24 WHERE v = 1"), "24:00:00.000000");
+    assert_eq!(one(&d, "SELECT t FROM t24 WHERE v = 1"), "24:00:00");
     assert_eq!(
         one(&d, "SELECT extract(hour FROM t) FROM t24 WHERE v = 2"),
         "24"
@@ -282,7 +261,7 @@ fn time_240000_is_distinct_maximum_value() {
     );
     drop(d);
     let d2 = Engine::open(dir.path()).expect("reopen disk engine");
-    assert_eq!(one(&d2, "SELECT t FROM t24 WHERE v = 1"), "24:00:00.000000");
+    assert_eq!(one(&d2, "SELECT t FROM t24 WHERE v = 1"), "24:00:00");
     assert_eq!(
         one(&d2, "SELECT extract(hour FROM t) FROM t24 WHERE v = 2"),
         "24"

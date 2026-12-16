@@ -238,7 +238,7 @@ fn time_construction_and_formatting() {
             &e,
             "SELECT to_timestamp('2026-12-11 10:20:30', 'YYYY-MM-DD HH24:MI:SS')"
         ),
-        "2026-12-11 10:20:30.000000"
+        "2026-12-11 10:20:30"
     );
     assert_eq!(
         one(
@@ -257,7 +257,7 @@ fn time_construction_and_formatting() {
             &e,
             "SELECT make_timestamp(2026, 12, 31, 23, 59, 59.9999999996)"
         ),
-        "2027-01-01 00:00:00.000000"
+        "2027-01-01 00:00:00"
     );
     // The one-argument epoch form remains unchanged.
     assert_eq!(
@@ -275,11 +275,11 @@ fn bucketing_and_datediff() {
     let ts = "'2026-12-11 10:23:00'::TIMESTAMP";
     assert_eq!(
         one(&e, &format!("SELECT time_bucket('5 minutes', {ts})")),
-        "2026-12-11 10:20:00.000000"
+        "2026-12-11 10:20:00"
     );
     assert_eq!(
         one(&e, &format!("SELECT xbar('5 minutes', {ts})")),
-        "2026-12-11 10:20:00.000000"
+        "2026-12-11 10:20:00"
     );
     // 10:23 is 21 minutes after 10:02 -> 4 whole 5-minute buckets.
     assert_eq!(
@@ -287,7 +287,7 @@ fn bucketing_and_datediff() {
             &e,
             &format!("SELECT date_bin('5 minutes', {ts}, '2026-12-11 10:02:00'::TIMESTAMP)")
         ),
-        "2026-12-11 10:22:00.000000"
+        "2026-12-11 10:22:00"
     );
     assert_eq!(
         one(
@@ -318,7 +318,8 @@ fn bad_units_and_format_codes_are_refused() {
     let ts = "'2026-12-11 10:20:30'::TIMESTAMP";
     assert!(err(&e, &format!("SELECT time_bucket('5 fortnights', {ts})")).contains("unit"));
     assert!(err(&e, &format!("SELECT date_bin('', {ts}, {ts})")).contains("interval"));
-    assert!(err(&e, &format!("SELECT to_char({ts}, 'Q')")).contains("format code"));
+    // `Q` (quarter) is a valid to_char code since time zones round 3.
+    assert!(err(&e, &format!("SELECT to_char({ts}, 'YYYY-ZZZZ')")).contains("format code"));
     assert!(err(&e, "SELECT to_date('2026-12-11', 'YYYY-MM-Q')").contains("format code"));
     let bad_fmt = err(&e, "SELECT to_timestamp('2026-12-11', 'YYYY-QY-MM-DD')");
     assert!(
@@ -370,7 +371,7 @@ fn disk_partitions_seal_delete_update_and_nulls() {
                 Some("12"),
                 Some("10"),
                 Some("10"),
-                Some("2026-12-10 10:00:00.000000"),
+                Some("2026-12-10 10:00:00"),
                 Some("2026-12-10 10:00"),
                 Some("A"),
                 Some("A"),
@@ -384,7 +385,7 @@ fn disk_partitions_seal_delete_update_and_nulls() {
                 Some("12"),
                 Some("11"),
                 Some("10"),
-                Some("2026-12-11 10:00:00.000000"),
+                Some("2026-12-11 10:00:00"),
                 Some("2026-12-11 10:23"),
                 Some("B"),
                 Some("B"),
@@ -408,7 +409,7 @@ fn disk_partitions_seal_delete_update_and_nulls() {
             None,
             Some("C"),
             Some("2026"),
-            Some("2026-12-12 10:00:00.000000")
+            Some("2026-12-12 10:00:00")
         ])]
     );
 
@@ -506,11 +507,11 @@ async fn simple_and_extended_protocol_describe_types() {
         vec![
             Type::FLOAT8.oid(),
             Type::INT8.oid(),
-            Type::VARCHAR.oid(),
+            Type::TEXT.oid(),
             Type::INT8.oid(),
             Type::BOOL.oid(),
             Type::FLOAT8.oid(),
-            Type::VARCHAR.oid(),
+            Type::TEXT.oid(),
         ]
     );
     let rows = client.query(&stmt, &[]).await.expect("query");

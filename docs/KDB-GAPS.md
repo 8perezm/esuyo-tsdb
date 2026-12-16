@@ -34,9 +34,42 @@ and is not ranked as a fresh gap.
 
 ---
 
+## Re-verification note (2026-12-15, follow-up pass)
+
+The body below is a historical probe and is **partly stale**. The
+following entries are no longer accurate; they were confirmed against
+the current source and tests (a fresh binary re-probe of every row was
+out of scope for this pass):
+
+- **0.1 "Transactions are not transactions" — IMPLEMENTED.** Explicit
+  transactions stage `INSERT`s invisibly and `ROLLBACK` discards them.
+  `UPDATE`/`DELETE`/DDL inside a block deliberately run immediately
+  after a loud *publish-first* `WARNING` and a *not covered by this
+  transaction* `WARNING` (design: `docs/design/TRANSACTIONS.md` §1.5);
+  `ROLLBACK` then recaps the immediate changes. Wire tests pin this:
+  `tests/transactions_pg.rs`, `tests/transactions_repl.rs`; unit tests:
+  `src/sql/explicit_tx.rs`. See also
+  `docs/reviews/DELETE-IN-TRANSACTION.md`. The original two-connection
+  "uncommitted writes are visible" claim does not hold for staged
+  INSERTs.
+- **Window functions** (listed under "Exclusions" as missing) are
+  IMPLEMENTED: `OVER (…)` frames, ranking, named windows, moving/
+  financial functions and typed fast kernels. See `docs/USER-GUIDE.md`,
+  `tests/window_fast.rs`, `tests/q11_window.rs`,
+  `tests/financial_aggregates.rs`, `tests/financial_moments.rs`.
+- **0.3 `SELECT … FOR UPDATE`** is IMPLEMENTED (the inline
+  "Status: implemented" note below is correct): table-granularity locks
+  with `NOWAIT`/`SKIP LOCKED`/deadlock semantics and `pg_locks` rows;
+  `tests/notify_lock_wire.rs`.
+
+Priority/severity rankings in the body were written for the historical
+snapshot and should not be reused without re-probing.
+
+---
+
 ## Priority 0 — WRONG ANSWERS and CRASH-level correctness
 
-### 0.1 Transactions are not transactions: ROLLBACK is a no-op, uncommitted writes are visible
+### 0.1 Transactions are not transactions: ROLLBACK is a no-op, uncommitted writes are visible (STALE — see re-verification note above)
 
 **Evidence.** Default psycopg connection (autocommit=False):
 
@@ -110,6 +143,13 @@ success, so downstream systems ingest corrupt dates silently.
 regression tests; leave timestamp±interval untouched. Otherwise NO.**
 
 ### 0.3 `SELECT ... FOR UPDATE` / locking clauses rejected (silently inconsistent with transactional claims)
+
+> **Status: implemented** — table-granularity locks with
+> `NOWAIT` (55P03) / `SKIP LOCKED` / deadlock (40P01) semantics and
+> `pg_locks` rows; `FOR NO KEY UPDATE`/`FOR KEY SHARE` collapse to
+> the stronger modes (documented). See `docs/USER-GUIDE.md`
+> ("LISTEN/NOTIFY and SELECT locking clauses") and
+> `tests/notify_lock_wire.rs`. The rejection below is historical.
 
 ```sql
 SELECT * FROM trades FOR UPDATE;
@@ -204,7 +244,8 @@ SELECT pg_typeof(1);                 -- function pg_typeof not supported
 Whole `information_schema` view family absent: `table_constraints`,
 `key_column_usage`, `constraint_column_usage`, `referential_constraints`,
 `statistics`, `views`, `sequences`, `domains`, `routines`, `parameters`,
-`element_types`. `pg_locks` also absent. `pg_catalog.pg_get_expr`,
+`element_types`. (`pg_locks` now lists held locking-clause locks —
+see §0.3 status note.) `pg_catalog.pg_get_expr`,
 `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_userbyid`,
 `pg_get_serial_sequence`, `obj_description`, `has_table_privilege`,
 `pg_size_pretty`/`pg_relation_size`/`pg_total_relation_size` all work.

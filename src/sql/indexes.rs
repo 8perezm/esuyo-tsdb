@@ -1,0 +1,2029 @@
+//! Secondary indexes (`CREATE [UNIQUE] INDEX`, see
+//! `docs/USER-GUIDE.md`, "Indexes").
+//!
+//! An index definition is a small immutable record ([`IndexDef`])
+//! kept in the engine registry, persisted as canonical SQL text in
+//! `<root>/.indexes/<name>.sql` (atomic temp-file + rename + fsync,
+//! like `.views/`), and replicated as WAL kinds 31/32
+//! (`crate::repl::record`). The definition is the only durable
+//! state: every derived structure is rebuilt or validated from the
+//! partition data itself, so a stale or torn derived file can never
+//! produce wrong answers — in doubt, the planner falls back to a
+//! scan.
+//!
+//! Two acceleration mechanisms share one definition:
+//!
+//! * A single-column SYMBOL index reuses the existing grouped
+//!   (`g#`) machinery: `CREATE INDEX` eagerly calls
+//!   [`crate::Partition::group_index`] per disk partition (which
+//!   builds and persists `.gidx`, validating positions on load),
+//!   and the executor's grouped-symbol branch in `attr_selection`
+//!   seeks through it. This path also serves LATEST ON /
+//!   GROUP BY candidates on unclustered tables.
+//! * Every other index (non-symbol single-column and all
+//!   multi-column indexes) is served by sorted `(encoded_key,
+//!   position)` entries per partition. Keys use an
+//!   order-preserving encoding (NULL first, sign-flipped integers
+//!   BE, total-order floats BE, length-prefixed text), so equality
+//!   and IN resolve as prefix ranges and single-column ranges on
+//!   orderable types resolve as byte intervals — both by binary
+//!   search. Entries persist in a per-partition sidecar file
+//!   (`<index>.sidx` beside the partition data: magic + generation
+//!   + row count + FNV-1a checksum header, atomic tmp+rename+
+//!     fsync like `.gidx`) and are cached in memory as a sorted main
+//!     run plus an unsorted append tail (reads materialize the tail
+//!     by merge; writes never touch the cache). Cache validity is a
+//!     fingerprint of the partition snapshot (row count +
+//!     generation/overlay identity), never blind trust: unchanged
+//!     fingerprints reuse, pure-append fingerprints extend by tail,
+//!     anything else rebuilds from the live column slices (which
+//!     already reflect UPDATE overlays). The executor always
+//!     re-evaluates the full WHERE over candidates (the selection's
+//!     enforced-mask stays all-false), and a ≤10% selectivity gate
+//!     declines unselective seeks, so the cache can only ever be a
+//!     superset hint — never a correctness input.
+//!
+//! Builds run on background threads (per partition): after CREATE
+//! INDEX, at engine open for partitions whose sidecar is missing
+//! or stale, and lazily when a query first meets an unbuilt
+//! partition. Until a partition's index is ready, queries fall
+//! back to scans for it and EXPLAIN says "building"; the table
+//! stays readable and writable throughout — appends landing
+//! during a build are picked up by the tail/extend path.
+//!
+//! UNIQUE indexes are enforced at the write seams (INSERT in
+//! `exec::append_partitioned`, COPY accumulation in
+//! `CopyTxState`, UPDATE old/new key multisets) by binary-search
+//! membership in the index (O(log n) per proposed key, batch-aware
+//! via one tail hash-set per statement), under the same
+//! delete+commit guards that serialize writers on the table, so
+//! check + WAL append are atomic w.r.t. other writers. While an
+//! index is not yet ready the check falls back to the older
+//! scan-based canonical-key comparison (correct, slower) — never
+//! to skipping. Rows with a NULL key component are exempt
+//! (PostgreSQL NULLS DISTINCT semantics). Enforcement runs on the
+//! leader before anything is logged; followers apply rows
+//! identically and the index definition replicates, so every node
+//! converges on the same constraint.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::decimal::Decimal;
+use crate::error::{Error, Result};
+use crate::types::{
+    ColumnDef, ColumnSlice, ColumnType, Date, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL,
+    SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+};
+
+use super::catalog::{PartitionSource, SymSnapshot, TableHandle};
+use super::expr::{BinaryOp, Expr};
+use super::keyed::quote_ident;
+use super::value::Value;
+
+// ---------------------------------------------------------------------------
+// Definition
+// ---------------------------------------------------------------------------
+
+/// One `CREATE [UNIQUE] INDEX` definition. Names are normalized
+/// (unquoted folds to lowercase) exactly like table/view names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexDef {
+    /// Index name (normalized).
+    pub name: String,
+    /// Owning table name (normalized).
+    pub table: String,
+    /// Indexed column names (canonical schema names), in key order.
+    pub columns: Vec<String>,
+    /// `UNIQUE` was given.
+    pub unique: bool,
+}
+
+impl IndexDef {
+    /// Canonical definition SQL: the text persisted to
+    /// `<root>/.indexes/<name>.sql` and shipped in WAL kind 31.
+    pub(crate) fn definition_sql(&self) -> String {
+        format!(
+            "CREATE {}INDEX {} ON {} ({})",
+            if self.unique { "UNIQUE " } else { "" },
+            quote_ident(&self.name),
+            quote_ident(&self.table),
+            self.columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    /// Parse a canonical definition (see [`Self::definition_sql`])
+    /// back into a definition. Used at engine open (`.indexes/`
+    /// load) and when applying a replicated CREATE INDEX record.
+    pub(crate) fn parse_definition(sql: &str) -> Result<Self> {
+        use sqlparser::ast as sast;
+        let dialect = sqlparser::dialect::GenericDialect {};
+        let mut stmts = sqlparser::parser::Parser::parse_sql(&dialect, sql)
+            .map_err(|e| Error::TypeError(format!("invalid index definition {sql:?}: {e}")))?;
+        if stmts.len() != 1 {
+            return Err(Error::TypeError(format!(
+                "invalid index definition {sql:?}: expected one statement"
+            )));
+        }
+        let stmt = stmts.pop().expect("len checked");
+        let sast::Statement::CreateIndex(ci) = stmt else {
+            return Err(Error::TypeError(format!(
+                "invalid index definition {sql:?}: not a CREATE INDEX"
+            )));
+        };
+        if ci.concurrently || ci.predicate.is_some() || !ci.include.is_empty() {
+            return Err(Error::TypeError(format!(
+                "invalid index definition {sql:?}: unsupported modifiers"
+            )));
+        }
+        let name = match &ci.name {
+            Some(n) => super::plan::object_name_last(n)?,
+            None => return Err(Error::TypeError("index definition has no name".into())),
+        };
+        let table = super::plan::object_name_last(&ci.table_name)?;
+        let mut columns = Vec::with_capacity(ci.columns.len());
+        for ic in &ci.columns {
+            match &ic.column.expr {
+                sast::Expr::Identifier(id) => columns.push(super::plan::norm_ident(id)),
+                other => {
+                    return Err(Error::TypeError(format!(
+                        "invalid index definition {sql:?}: non-identifier column {other}"
+                    )))
+                }
+            }
+        }
+        if columns.is_empty() {
+            return Err(Error::TypeError(format!(
+                "invalid index definition {sql:?}: no columns"
+            )));
+        }
+        Ok(IndexDef {
+            name,
+            table,
+            columns,
+            unique: ci.unique,
+        })
+    }
+
+    /// Schema column indexes for `self.columns` (canonical names
+    /// matched case-insensitively), or `None` when any column no
+    /// longer exists (e.g. dropped by ALTER — the definition then
+    /// stays inert; see USER-GUIDE limitations).
+    pub(crate) fn column_indexes(&self, schema: &[ColumnDef]) -> Option<Vec<usize>> {
+        let mut out = Vec::with_capacity(self.columns.len());
+        for col in &self.columns {
+            let pos = schema
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(col))?;
+            out.push(pos);
+        }
+        Some(out)
+    }
+}
+
+/// The `UniqueViolation` error for an index, PostgreSQL-shaped:
+/// `duplicate key value violates unique constraint "<index>"`.
+pub(crate) fn unique_violation_index(def: &IndexDef) -> Error {
+    let detail = if def.columns.len() == 1 {
+        format!(" ({}) already exists", def.columns[0])
+    } else {
+        format!(" ({}) already exists", def.columns.join(", "))
+    };
+    Error::UniqueViolation(format!("{:?}{detail}", def.name))
+}
+
+/// Whether any of `idxs` in `row` is NULL (NULLS DISTINCT: such a
+/// row is exempt from a unique index).
+pub(crate) fn has_null_component(row: &[Value], idxs: &[usize]) -> bool {
+    idxs.iter()
+        .any(|&i| matches!(row.get(i), Some(Value::Null) | None))
+}
+
+/// Canonical (equality) keys of `rows` over `idxs`, skipping
+/// NULL-component rows.
+pub(crate) fn canonical_keys(rows: &[Vec<Value>], idxs: &[usize]) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if has_null_component(row, idxs) {
+            continue;
+        }
+        out.push(super::keyed::encode_key(row, idxs));
+    }
+    out
+}
+
+/// Live canonical keys of `def`'s columns in `handle`'s table,
+/// scanned through the SELECT executor (tombstones/UPDATE patches
+/// already applied), skipping NULL-component rows.
+pub(crate) fn existing_canonical_keys(
+    engine: &crate::Engine,
+    table: &str,
+    def: &IndexDef,
+) -> Result<HashSet<Vec<u8>>> {
+    let schema_cols = def.columns.to_vec();
+    let rows = super::keyed::scan_rows(engine, table, &schema_cols)?;
+    // `scan_rows` returns rows in `def.columns` order; re-encode with
+    // positional indexes over that projection.
+    let idxs: Vec<usize> = (0..def.columns.len()).collect();
+    Ok(canonical_keys(&rows, &idxs).into_iter().collect())
+}
+
+/// Validate that the live data of `def.table` satisfies the unique
+/// index (CREATE UNIQUE INDEX over existing data). NULL-component
+/// rows are exempt.
+pub(crate) fn validate_existing_unique(engine: &crate::Engine, def: &IndexDef) -> Result<()> {
+    let schema_cols = def.columns.clone();
+    let rows = super::keyed::scan_rows(engine, &def.table, &schema_cols)?;
+    let idxs: Vec<usize> = (0..def.columns.len()).collect();
+    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(rows.len());
+    for row in &rows {
+        if has_null_component(row, &idxs) {
+            continue;
+        }
+        if !seen.insert(super::keyed::encode_key(row, &idxs)) {
+            return Err(unique_violation_index(def));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Order-preserving key encoding (secondary cache)
+// ---------------------------------------------------------------------------
+
+/// Append one component's order-preserving encoding to `out`.
+/// Layout: NULL `[0]`; bool `[1, b]`; integers/timestamps
+/// `[2, sign-flipped BE]`; floats `[3, total-order BE]`; text
+/// `[4, len BE, bytes]`; numeric `[5, len BE, canonical text]`;
+/// uuid `[6, bytes]`; interval `[7, len BE, text]`. Every component
+/// is prefix-free, so equality on a leading column is a byte-prefix
+/// range and multi-column keys concatenate unambiguously.
+fn encode_ordered_component(out: &mut Vec<u8>, v: &Value) {
+    fn push_len_prefixed(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+        out.push(tag);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    fn push_i64(out: &mut Vec<u8>, n: i64) {
+        out.push(2);
+        out.extend_from_slice(&((n as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
+    }
+    match v {
+        Value::Null => out.push(0),
+        Value::Bool(b) => {
+            out.push(1);
+            out.push(u8::from(*b));
+        }
+        Value::Long(n)
+        | Value::Timestamp(n)
+        | Value::Date(n)
+        | Value::Time(n)
+        | Value::TimestampTz(n) => push_i64(out, *n),
+        Value::Float(f) => {
+            if f.is_nan() {
+                // Storage NaN is the float NULL sentinel; a NaN
+                // constant in a predicate simply matches those NULL
+                // rows as candidates, and the executor's WHERE
+                // re-evaluation (unknown for NaN) drops them.
+                out.push(0);
+            } else {
+                let f = if *f == 0.0 { 0.0 } else { *f }; // -0.0 == 0.0
+                let bits = f.to_bits();
+                let ordered = if bits >> 63 == 1 {
+                    !bits
+                } else {
+                    bits | (1u64 << 63)
+                };
+                out.push(3);
+                out.extend_from_slice(&ordered.to_be_bytes());
+            }
+        }
+        Value::Text(s) => push_len_prefixed(out, 4, s.as_bytes()),
+        Value::Numeric(d) => {
+            push_len_prefixed(out, 5, super::keyed::decimal_key_string(d).as_bytes())
+        }
+        Value::Uuid(u) => {
+            out.push(6);
+            out.extend_from_slice(u.as_bytes());
+        }
+        Value::Interval(iv) => {
+            push_len_prefixed(out, 7, super::tz::format_interval_pg(*iv).as_bytes())
+        }
+    }
+}
+
+/// Order-preserving encoding of `values` (one index key, in column
+/// order) — the cache entry key form.
+fn encode_ordered_key(values: &[Value]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 8);
+    for v in values {
+        encode_ordered_component(&mut out, v);
+    }
+    out
+}
+
+/// Whether a range bound on this constant is meaningful in the
+/// order-preserving encoding: only orderable scalar types (text
+/// length-prefixing and numeric text are equality-only), and never
+/// NaN (its encoding is the NULL bucket).
+fn range_usable(v: &Value) -> bool {
+    match v {
+        Value::Bool(_)
+        | Value::Long(_)
+        | Value::Timestamp(_)
+        | Value::Date(_)
+        | Value::Time(_)
+        | Value::TimestampTz(_)
+        | Value::Uuid(_) => true,
+        Value::Float(f) => !f.is_nan(),
+        _ => false,
+    }
+}
+
+/// Value at `pos` of `slice`, or `None` when the slice cannot
+/// answer faithfully (symbol id missing from the dictionary
+/// snapshot, out-of-range position) — cache builds abort on `None`
+/// and the planner falls back to a scan. Mirrors the executor's
+/// `slice_value_at`, including typmod re-tagging for timestamps.
+fn slice_value_checked(
+    slice: ColumnSlice<'_>,
+    pos: usize,
+    dict: &SymSnapshot,
+    def: &ColumnDef,
+) -> Option<Value> {
+    Some(match slice {
+        ColumnSlice::Bool(v) => Value::Bool(*v.get(pos)? != 0),
+        ColumnSlice::Short(v) => match v.get(pos) {
+            Some(x) if *x != SHORT_NULL => Value::Long(i64::from(*x)),
+            Some(_) => Value::Null,
+            None => return None,
+        },
+        ColumnSlice::Int(v) => match v.get(pos) {
+            Some(x) if *x != INT_NULL => Value::Long(i64::from(*x)),
+            Some(_) => Value::Null,
+            None => return None,
+        },
+        ColumnSlice::Long(v) => match v.get(pos) {
+            Some(x) if *x != LONG_NULL => Value::Long(*x),
+            Some(_) => Value::Null,
+            None => return None,
+        },
+        ColumnSlice::Real(v) => match v.get(pos) {
+            Some(x) if !x.is_nan() => Value::Float(f64::from(*x)),
+            Some(_) => Value::Null,
+            None => return None,
+        },
+        ColumnSlice::Float(v) => match v.get(pos) {
+            Some(x) if !x.is_nan() => Value::Float(*x),
+            Some(_) => Value::Null,
+            None => return None,
+        },
+        ColumnSlice::Symbol(v) => match v.get(pos) {
+            Some(x) if *x != SYMBOL_NULL => Value::Text(dict.get(*x)?),
+            Some(_) => Value::Null,
+            None => return None,
+        },
+        ColumnSlice::Timestamp(v) => match v.get(pos) {
+            Some(x) if *x != TIMESTAMP_NULL => {
+                if def.is_time() {
+                    Value::Time(*x)
+                } else if def.is_timestamptz() {
+                    Value::TimestampTz(*x)
+                } else if def.is_date() {
+                    Value::Date(*x)
+                } else {
+                    Value::Timestamp(*x)
+                }
+            }
+            Some(_) => Value::Null,
+            None => return None,
+        },
+        ColumnSlice::Numeric8 { coeff, scale } => match coeff.get(pos) {
+            Some(c) if *c != NUMERIC8_NULL => Value::Numeric(Decimal::from_coeff8(*c, scale)),
+            Some(_) => Value::Null,
+            None => return None,
+        },
+        ColumnSlice::Numeric16 { coeff, scale } => match coeff.get(pos) {
+            Some(c) if *c != NUMERIC16_NULL => Value::Numeric(Decimal::from_coeff16(*c, scale)),
+            Some(_) => Value::Null,
+            None => return None,
+        },
+        ColumnSlice::NumericVar { offsets, blob } => {
+            match super::exec::var_decimal_at(offsets, blob, pos) {
+                Some(d) => Value::Numeric(d),
+                None => Value::Null,
+            }
+        }
+        ColumnSlice::Uuid(v) => match v.get(pos) {
+            Some(u) if !u.is_null() => Value::Uuid(*u),
+            Some(_) => Value::Null,
+            None => return None,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-partition cache
+// ---------------------------------------------------------------------------
+
+/// Fingerprint base identifying the exact partition data a cache
+/// was built from. Disk: generation name plus the `Arc` identities
+/// of the pinned tombstone/UPDATE overlays (immutable snapshots —
+/// a pointer change means the data changed). Mem: the table's
+/// rewrite generation (appends do not move it; UPDATE/DELETE/seal
+/// do). Combined with the row count this decides reuse / extend /
+/// rebuild; anything unrecognized rebuilds.
+#[derive(PartialEq, Eq)]
+enum FpBase {
+    Disk {
+        generation: String,
+        deleted_ptr: usize,
+        updated_ptr: usize,
+    },
+    Mem {
+        rewrite_gen: u64,
+    },
+}
+
+/// Sorted `(encoded_key, position)` entries for one partition,
+/// plus the fingerprint and row count they cover. `entries` is the
+/// sorted main run covering rows `[0, rows - tail.len())`; `tail`
+/// holds unsorted entries for rows appended after the main run was
+/// built. Reads materialize the tail (merge into `entries`) before
+/// searching; the UNIQUE membership check searches both without
+/// merging, and a long tail (> [`TAIL_MERGE_THRESHOLD`]) merges
+/// amortized so single-row inserts stay cheap.
+struct PartitionCache {
+    base: FpBase,
+    rows: usize,
+    entries: Vec<(Vec<u8>, u32)>,
+    tail: Vec<(Vec<u8>, u32)>,
+}
+
+/// Tail length that forces an amortized merge on the write path.
+const TAIL_MERGE_THRESHOLD: usize = 8192;
+
+/// Owned build input captured at schedule time (no `&TableHandle`
+/// or `&Engine` crosses the thread boundary).
+enum BuildTarget {
+    Disk(super::catalog::DiskSnapshot),
+    Mem(Arc<super::catalog::MemTable>),
+}
+
+/// Partition dates currently present in `handle`'s table.
+fn dates_of(handle: &TableHandle) -> Vec<Date> {
+    if handle.is_in_memory() {
+        match handle.mem_guard() {
+            Some(guard) => guard.keys().copied().collect(),
+            None => Vec::new(),
+        }
+    } else {
+        handle.list_dates().unwrap_or_default()
+    }
+}
+
+/// A registered secondary index: its definition plus the
+/// per-partition entry caches (keyed by partition date), build
+/// bookkeeping, and `pg_stat_user_indexes`-style counters.
+pub(crate) struct SecondaryIndex {
+    pub(crate) def: IndexDef,
+    cache: Mutex<BTreeMap<Date, PartitionCache>>,
+    /// Partition dates whose entries are built (in `cache`, or —
+    /// for single-column SYMBOL indexes — whose `.gidx` exists).
+    ready: Mutex<HashSet<Date>>,
+    /// Partition dates with a background build currently running.
+    building: Mutex<HashSet<Date>>,
+    /// Index scans served (per partition seek), cumulative.
+    idx_scans: AtomicU64,
+    /// Candidate tuples returned by seeks, cumulative.
+    idx_tup_read: AtomicU64,
+}
+
+impl SecondaryIndex {
+    pub(crate) fn new(def: IndexDef) -> Self {
+        SecondaryIndex {
+            def,
+            cache: Mutex::new(BTreeMap::new()),
+            ready: Mutex::new(HashSet::new()),
+            building: Mutex::new(HashSet::new()),
+            idx_scans: AtomicU64::new(0),
+            idx_tup_read: AtomicU64::new(0),
+        }
+    }
+
+    /// Cumulative `(idx_scan, idx_tup_read)` for `pg_stat_user_indexes`.
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        (
+            self.idx_scans.load(Ordering::Relaxed),
+            self.idx_tup_read.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Whether `col_indexes` is the single-column SYMBOL shape
+    /// served by the `.gidx` grouped machinery instead of entry
+    /// caches/sidecars.
+    fn is_grouped_symbol(&self, schema: &[ColumnDef]) -> bool {
+        match self.def.column_indexes(schema) {
+            Some(idxs) => idxs.len() == 1 && schema[idxs[0]].ty == ColumnType::Symbol,
+            None => false,
+        }
+    }
+
+    /// Fingerprint base of `source` under `handle`, or `None` when
+    /// the source kind cannot be fingerprinted (empty pseudo-row).
+    fn fingerprint(handle: &TableHandle, source: &PartitionSource<'_>) -> Option<FpBase> {
+        match source {
+            PartitionSource::Disk {
+                partition, deleted, ..
+            } => {
+                let deleted_ptr = deleted.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
+                let updated_ptr = partition
+                    .updated_state()
+                    .map_or(0, |a| Arc::as_ptr(a) as usize);
+                Some(FpBase::Disk {
+                    generation: partition.generation_name(),
+                    deleted_ptr,
+                    updated_ptr,
+                })
+            }
+            PartitionSource::Mem { .. } => {
+                let mem = handle.mem_table_arc()?;
+                Some(FpBase::Mem {
+                    rewrite_gen: mem.rewrite_generation(),
+                })
+            }
+            PartitionSource::Empty { .. } => None,
+        }
+    }
+
+    /// Encode entries for rows `[start, rows)` of `source`.
+    /// `None` on any unfaithful slice (caller falls back to scan).
+    fn encode_range(
+        schema: &[ColumnDef],
+        source: &PartitionSource<'_>,
+        col_indexes: &[usize],
+        dict: &SymSnapshot,
+        start: usize,
+        rows: usize,
+    ) -> Option<Vec<(Vec<u8>, u32)>> {
+        let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(col_indexes.len());
+        for &idx in col_indexes {
+            slices.push(source.column_slice(schema, idx).ok()?);
+        }
+        let mut out: Vec<(Vec<u8>, u32)> = Vec::with_capacity(rows.saturating_sub(start));
+        let mut values: Vec<Value> = Vec::with_capacity(col_indexes.len());
+        for pos in start..rows {
+            values.clear();
+            for (slot, &idx) in col_indexes.iter().enumerate() {
+                values.push(slice_value_checked(slices[slot], pos, dict, &schema[idx])?);
+            }
+            out.push((encode_ordered_key(&values), pos as u32));
+        }
+        Some(out)
+    }
+
+    // -- sidecar persistence -------------------------------------
+    //
+    // `<partition-dir>/<index>.sidx`, mirroring `.gidx`: atomic
+    // temp-file + rename + fsync-file + fsync-dir publish. Layout
+    // (little-endian): magic `ESUYOIX1` (8) | version u32 (=1) |
+    // header_len u32 (=44+gen_len) | rows_covered u64 |
+    // gen_len u32 | checksum u64 | payload_len u64 | generation
+    // bytes | payload (per entry: key_len u32, key bytes, pos u32;
+    // entries sorted by (key, pos)). Checksum is FNV-1a-64 over
+    // generation bytes + payload. A file whose magic, lengths,
+    // generation, row coverage, or checksum do not validate is
+    // treated as absent (rebuilt in background, never trusted).
+
+    fn sidecar_path(dir: &std::path::Path, index_name: &str) -> std::path::PathBuf {
+        dir.join(format!("{index_name}.sidx"))
+    }
+
+    fn fnv1a64(parts: &[&[u8]]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in parts {
+            for &b in part.iter() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash
+    }
+
+    /// Persist `entries` (must be sorted by (key, pos)) for
+    /// generation `generation` covering `rows` rows into `dir`.
+    /// Best-effort durability ordering mirrors `.gidx` save.
+    fn write_sidecar(
+        dir: &std::path::Path,
+        index_name: &str,
+        generation: &str,
+        rows: usize,
+        entries: &[(Vec<u8>, u32)],
+    ) -> Result<()> {
+        let mut payload: Vec<u8> = Vec::new();
+        for (key, pos) in entries {
+            payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            payload.extend_from_slice(key);
+            payload.extend_from_slice(&pos.to_le_bytes());
+        }
+        let checksum = Self::fnv1a64(&[generation.as_bytes(), &payload]);
+        let header_len = 44u32 + generation.len() as u32;
+        let mut bytes: Vec<u8> = Vec::with_capacity(header_len as usize + payload.len());
+        bytes.extend_from_slice(b"ESUYOIX1");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&header_len.to_le_bytes());
+        bytes.extend_from_slice(&(rows as u64).to_le_bytes());
+        bytes.extend_from_slice(&(generation.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(generation.as_bytes());
+        bytes.extend_from_slice(&payload);
+        let tmp = dir.join(format!("{index_name}.sidx.tmp"));
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, Self::sidecar_path(dir, index_name))?;
+        crate::partition::sync_dir(dir)?;
+        Ok(())
+    }
+
+    /// Load and fully validate the sidecar for `generation`
+    /// covering at most `avail_rows` rows. `None` on any mismatch
+    /// (missing file, bad magic/lengths/checksum, generation or
+    /// coverage mismatch, unsorted or out-of-range entries).
+    #[allow(clippy::type_complexity)]
+    fn load_sidecar(
+        dir: &std::path::Path,
+        index_name: &str,
+        generation: &str,
+        avail_rows: usize,
+    ) -> Option<(usize, Vec<(Vec<u8>, u32)>)> {
+        let bytes = std::fs::read(Self::sidecar_path(dir, index_name)).ok()?;
+        if bytes.len() < 44 || bytes.get(0..8)? != b"ESUYOIX1" {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
+        let header_len = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) as usize;
+        let rows = u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?) as usize;
+        let gen_len = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?) as usize;
+        let checksum = u64::from_le_bytes(bytes.get(28..36)?.try_into().ok()?);
+        let payload_len = u64::from_le_bytes(bytes.get(36..44)?.try_into().ok()?) as usize;
+        if version != 1 || header_len != 44 + gen_len {
+            return None;
+        }
+        let gen_end = header_len;
+        let payload_end = gen_end.checked_add(payload_len)?;
+        if bytes.len() != payload_end || rows > avail_rows {
+            return None;
+        }
+        let gen_bytes = bytes.get(44..gen_end)?;
+        if gen_bytes != generation.as_bytes() {
+            return None;
+        }
+        let payload = bytes.get(gen_end..payload_end)?;
+        if Self::fnv1a64(&[gen_bytes, payload]) != checksum {
+            return None;
+        }
+        let mut entries: Vec<(Vec<u8>, u32)> = Vec::with_capacity(rows);
+        let mut at = 0usize;
+        while at < payload.len() {
+            let klen = u32::from_le_bytes(payload.get(at..at + 4)?.try_into().ok()?) as usize;
+            at += 4;
+            let key = payload.get(at..at + klen)?.to_vec();
+            at += klen;
+            let pos = u32::from_le_bytes(payload.get(at..at + 4)?.try_into().ok()?);
+            at += 4;
+            if pos as usize >= rows {
+                return None;
+            }
+            // Entries must be strictly sorted by (key, pos).
+            if let Some((pk, pp)) = entries.last() {
+                if key.as_slice() < pk.as_slice() || (key == *pk && pos <= *pp) {
+                    return None;
+                }
+            }
+            entries.push((key, pos));
+        }
+        if entries.len() != rows {
+            return None;
+        }
+        Some((rows, entries))
+    }
+
+    /// Total on-disk bytes of this index's sidecars (and `.gidx`
+    /// for grouped-symbol indexes) across `handle`'s partitions —
+    /// the `pg_indexes_size`/`pg_relation_size` answer. Bytes that
+    /// exist but are stale still count (they occupy disk); missing
+    /// files count 0.
+    pub(crate) fn disk_bytes(&self, handle: &TableHandle) -> u64 {
+        let schema = handle.schema();
+        let mut total: u64 = 0;
+        if self.is_grouped_symbol(schema) {
+            let col = &self.def.columns[0];
+            if let Ok(dates) = handle.list_dates() {
+                for date in dates {
+                    if let Ok(snap) = handle.disk_snapshot(date) {
+                        let p =
+                            crate::attributes::GroupIndex::file_path(snap.partition.path(), col);
+                        total += std::fs::metadata(&p).map_or(0, |m| m.len());
+                    }
+                }
+            }
+            return total;
+        }
+        if let Ok(dates) = handle.list_dates() {
+            for date in dates {
+                if let Ok(snap) = handle.disk_snapshot(date) {
+                    let p = Self::sidecar_path(snap.partition.path(), &self.def.name);
+                    total += std::fs::metadata(&p).map_or(0, |m| m.len());
+                }
+            }
+        }
+        total
+    }
+
+    // -- background builds ----------------------------------------
+
+    /// Schedule a background build of `date`'s partition if one is
+    /// not already running or done. The thread captures owned
+    /// snapshots only (`DiskSnapshot`/`MemTable` arcs via the
+    /// handle at schedule time) plus the schema/dictionary taken
+    /// now; appends landing after the snapshot are covered by the
+    /// tail/extend path on the next read.
+    pub(crate) fn spawn_build_date(
+        self: &Arc<Self>,
+        handle: &TableHandle,
+        date: Date,
+        dict: Arc<SymSnapshot>,
+    ) {
+        {
+            if self
+                .ready
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&date)
+            {
+                return;
+            }
+            let mut building = self.building.lock().unwrap_or_else(|p| p.into_inner());
+            if !building.insert(date) {
+                return;
+            }
+        }
+        let index = Arc::clone(self);
+        let schema = handle.schema().to_vec();
+        // Re-resolve the handle inside the thread is impossible
+        // (no Arc<Engine> here), so capture what the build needs:
+        // for disk, the pinned snapshot; for mem, the MemTable arc
+        // plus a stand-in handle-free build (see build_mem_date).
+        let target: BuildTarget = if handle.is_in_memory() {
+            match handle.mem_table_arc() {
+                Some(mem) => BuildTarget::Mem(mem),
+                None => {
+                    index
+                        .building
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&date);
+                    return;
+                }
+            }
+        } else {
+            match handle.disk_snapshot(date) {
+                Ok(snap) => BuildTarget::Disk(snap),
+                Err(_) => {
+                    index
+                        .building
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&date);
+                    return;
+                }
+            }
+        };
+        std::thread::spawn(move || {
+            let built = index.build_from_target(&target, date, &schema, &dict);
+            if !built {
+                // Leave the partition unready; the next query
+                // re-schedules. (build_from_target marks ready.)
+            }
+            index
+                .building
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&date);
+        });
+    }
+
+    /// Schedule background builds for every current partition.
+    pub(crate) fn spawn_build_all(self: &Arc<Self>, handle: &TableHandle, dict: Arc<SymSnapshot>) {
+        for date in dates_of(handle) {
+            self.spawn_build_date(handle, date, Arc::clone(&dict));
+        }
+    }
+
+    /// Thread body for [`Self::spawn_build_date`]: build from the
+    /// captured target without a &TableHandle.
+    fn build_from_target(
+        &self,
+        target: &BuildTarget,
+        date: Date,
+        schema: &[ColumnDef],
+        dict: &SymSnapshot,
+    ) -> bool {
+        let Some(col_indexes) = self.def.column_indexes(schema) else {
+            return false;
+        };
+        match target {
+            BuildTarget::Disk(snap) => {
+                if self.is_grouped_symbol(schema) {
+                    let ok = snap
+                        .partition
+                        .group_index(&schema[col_indexes[0]].name)
+                        .is_ok();
+                    if ok {
+                        self.ready
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(date);
+                    }
+                    return ok;
+                }
+                let source = PartitionSource::Disk {
+                    partition: &snap.partition,
+                    row_count: snap.row_count,
+                    deleted: snap.deleted.clone(),
+                };
+                let Some(base) = Self::fingerprint_disk(&source) else {
+                    return false;
+                };
+                let free = snap.deleted.is_none() && snap.updated.is_none();
+                if free {
+                    if let Some((covered, entries)) = Self::load_sidecar(
+                        snap.partition.path(),
+                        &self.def.name,
+                        &snap.partition.generation_name(),
+                        snap.row_count,
+                    ) {
+                        self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                            date,
+                            PartitionCache {
+                                base,
+                                rows: covered,
+                                entries,
+                                tail: Vec::new(),
+                            },
+                        );
+                        self.ready
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(date);
+                        return true;
+                    }
+                }
+                let Some(mut entries) =
+                    Self::encode_range(schema, &source, &col_indexes, dict, 0, snap.row_count)
+                else {
+                    return false;
+                };
+                entries.sort();
+                if free {
+                    let _ = Self::write_sidecar(
+                        snap.partition.path(),
+                        &self.def.name,
+                        &snap.partition.generation_name(),
+                        snap.row_count,
+                        &entries,
+                    );
+                }
+                self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                    date,
+                    PartitionCache {
+                        base,
+                        rows: snap.row_count,
+                        entries,
+                        tail: Vec::new(),
+                    },
+                );
+                self.ready
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(date);
+                true
+            }
+            BuildTarget::Mem(mem) => {
+                if self.is_grouped_symbol(schema) {
+                    // Mem grouped indexes (`mem_group_index`) cache
+                    // per (handle, col_idx) inside the handle and
+                    // build lazily on the query path; there is no
+                    // entry cache to fill here. Marking ready is
+                    // honest for the query path: the grouped branch
+                    // serves (and builds) synchronously.
+                    self.ready
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(date);
+                    return true;
+                }
+                let guard = mem.read();
+                let Some(cols) = guard.get(&date) else {
+                    return false;
+                };
+                let rows = cols.first().map_or(0, |c| c.len());
+                let source = PartitionSource::Mem {
+                    columns: cols,
+                    row_count: rows,
+                };
+                let base = FpBase::Mem {
+                    rewrite_gen: mem.rewrite_generation(),
+                };
+                let Some(mut entries) =
+                    Self::encode_range(schema, &source, &col_indexes, dict, 0, rows)
+                else {
+                    return false;
+                };
+                entries.sort();
+                self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                    date,
+                    PartitionCache {
+                        base,
+                        rows,
+                        entries,
+                        tail: Vec::new(),
+                    },
+                );
+                self.ready
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(date);
+                true
+            }
+        }
+    }
+
+    /// Disk fingerprint of `source` (see [`Self::fingerprint`]).
+    fn fingerprint_disk(source: &PartitionSource<'_>) -> Option<FpBase> {
+        match source {
+            PartitionSource::Disk {
+                partition, deleted, ..
+            } => {
+                let deleted_ptr = deleted.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
+                let updated_ptr = partition
+                    .updated_state()
+                    .map_or(0, |a| Arc::as_ptr(a) as usize);
+                Some(FpBase::Disk {
+                    generation: partition.generation_name(),
+                    deleted_ptr,
+                    updated_ptr,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Merge `c.tail` into the sorted main run (tail emptied).
+    /// Caller holds the cache lock.
+    fn merge_tail(c: &mut PartitionCache) {
+        if c.tail.is_empty() {
+            return;
+        }
+        let mut tail = std::mem::take(&mut c.tail);
+        tail.sort();
+        if c.entries.is_empty() {
+            c.entries = tail;
+            return;
+        }
+        let mut merged = Vec::with_capacity(c.entries.len() + tail.len());
+        let mut fif = tail.into_iter().peekable();
+        let mut old = std::mem::take(&mut c.entries).into_iter().peekable();
+        loop {
+            match (old.peek(), fif.peek()) {
+                (Some(o), Some(f)) if f.0 < o.0 || (f.0 == o.0 && f.1 < o.1) => {
+                    merged.push(fif.next().expect("peeked"));
+                }
+                (Some(_), _) => merged.push(old.next().expect("peeked")),
+                (None, Some(_)) => merged.push(fif.next().expect("peeked")),
+                (None, None) => break,
+            }
+        }
+        c.entries = merged;
+    }
+
+    /// Try to populate the cache for `date` from a valid sidecar
+    /// (disk sources without overlays only). Returns whether an
+    /// entry is now present. No cache lock is held during file IO.
+    #[allow(clippy::too_many_arguments)]
+    fn try_load_sidecar(
+        &self,
+        handle: &TableHandle,
+        date: Date,
+        schema: &[ColumnDef],
+        source: &PartitionSource<'_>,
+        dict: &SymSnapshot,
+    ) -> bool {
+        let _ = (handle, schema, dict);
+        let PartitionSource::Disk {
+            partition, deleted, ..
+        } = source
+        else {
+            return false;
+        };
+        if deleted.is_some() || partition.updated_state().is_some() {
+            return false;
+        }
+        let Some(base) = Self::fingerprint_disk(source) else {
+            return false;
+        };
+        let Some((covered, entries)) = Self::load_sidecar(
+            partition.path(),
+            &self.def.name,
+            &partition.generation_name(),
+            source.row_count(),
+        ) else {
+            return false;
+        };
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.entry(date).or_insert(PartitionCache {
+            base,
+            rows: covered,
+            entries,
+            tail: Vec::new(),
+        });
+        self.ready
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(date);
+        true
+    }
+
+    /// Ensure the cache entry for `date` covers `source` (tail
+    /// extension for pure appends; stale entries dropped; sidecar
+    /// load attempted when absent), then run `search` under the
+    /// cache lock. When `materialize` is set the tail is merged
+    /// into the sorted run first (query path); otherwise the tail
+    /// is left in place (write-path membership checks merge only
+    /// past [`TAIL_MERGE_THRESHOLD`]). Returns `None` when no
+    /// faithful entries are available (not built yet — the caller
+    /// schedules a background build and falls back to a scan).
+    #[allow(clippy::too_many_arguments)]
+    fn with_entries<R>(
+        &self,
+        handle: &TableHandle,
+        date: Date,
+        schema: &[ColumnDef],
+        source: &PartitionSource<'_>,
+        col_indexes: &[usize],
+        dict: &SymSnapshot,
+        materialize: bool,
+        search: impl FnOnce(&PartitionCache) -> R,
+    ) -> Option<R> {
+        let base = Self::fingerprint(handle, source)?;
+        let rows = source.row_count();
+        // Fast path + stale-drop under the lock; absent/stale
+        // falls through to a lock-free sidecar load attempt.
+        let have = {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            match cache.get_mut(&date) {
+                Some(c) if c.base == base && c.rows <= rows => true,
+                Some(_) => {
+                    cache.remove(&date);
+                    self.ready
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&date);
+                    false
+                }
+                None => false,
+            }
+        };
+        // The sidecar load inserts under the cache lock; the
+        // fingerprint could in principle differ if a concurrent
+        // publish raced us — re-validate below via base check.
+        if !have && !self.try_load_sidecar(handle, date, schema, source, dict) {
+            return None;
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let c = cache.get_mut(&date)?;
+        if c.base != base || c.rows > rows {
+            // Raced stale entry (or a sidecar for another base):
+            // drop and report not-ready; the background builder
+            // (scheduled by the caller) will rebuild faithfully.
+            cache.remove(&date);
+            return None;
+        }
+        if c.rows < rows {
+            // Pure append under an unchanged base: encode only the
+            // new segment into the unsorted tail (cheap; writes
+            // never merge).
+            let fresh = Self::encode_range(schema, source, col_indexes, dict, c.rows, rows)
+                .unwrap_or_default();
+            // A failed encode (unfaithful slice) must not silently
+            // truncate coverage: `fresh` shorter than the segment
+            // means the snapshot cannot be indexed faithfully.
+            if fresh.len() != rows - c.rows {
+                cache.remove(&date);
+                return None;
+            }
+            c.tail.extend(fresh);
+            c.rows = rows;
+        }
+        if materialize || c.tail.len() > TAIL_MERGE_THRESHOLD {
+            Self::merge_tail(c);
+        }
+        Some(search(c))
+    }
+
+    /// Whether any of `keys` (order-encoded full index keys) is
+    /// present in `date`'s partition, or `None` when the partition
+    /// is not ready (caller falls back to a scan-based check or
+    /// schedules a build). Batch-aware: one tail hash-set serves
+    /// the whole key slice.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn contains_keys(
+        &self,
+        handle: &TableHandle,
+        date: Date,
+        schema: &[ColumnDef],
+        source: &PartitionSource<'_>,
+        col_indexes: &[usize],
+        dict: &SymSnapshot,
+        keys: &[Vec<u8>],
+    ) -> Option<bool> {
+        if keys.is_empty() {
+            return Some(false);
+        }
+        let found = self.with_entries(
+            handle,
+            date,
+            schema,
+            source,
+            col_indexes,
+            dict,
+            false,
+            |c: &PartitionCache| {
+                let tail_set: HashSet<&[u8]> = if c.tail.is_empty() {
+                    HashSet::new()
+                } else {
+                    c.tail.iter().map(|(k, _)| k.as_slice()).collect()
+                };
+                keys.iter().any(|key| {
+                    let at = lower_bound(&c.entries, key);
+                    (at < c.entries.len() && c.entries[at].0 == *key)
+                        || tail_set.contains(key.as_slice())
+                })
+            },
+        )?;
+        Some(found)
+    }
+}
+
+/// First index whose key is `>= bound`.
+fn lower_bound(entries: &[(Vec<u8>, u32)], bound: &[u8]) -> usize {
+    entries.partition_point(|(k, _)| k.as_slice() < bound)
+}
+
+/// First index whose key is `> bound`.
+fn upper_bound(entries: &[(Vec<u8>, u32)], bound: &[u8]) -> usize {
+    entries.partition_point(|(k, _)| k.as_slice() <= bound)
+}
+
+/// First index whose key is neither `< bound` nor prefixed by it
+/// (the end of a prefix-equality window).
+fn prefix_end(entries: &[(Vec<u8>, u32)], prefix: &[u8]) -> usize {
+    entries.partition_point(|(k, _)| k.as_slice() < prefix || k.starts_with(prefix))
+}
+
+// ---------------------------------------------------------------------------
+// Conjunct parsing → candidate positions
+// ---------------------------------------------------------------------------
+
+/// Per-column predicate facts extracted from WHERE conjuncts.
+#[derive(Default)]
+struct ColBounds {
+    eq: Option<Value>,
+    in_list: Option<Vec<Value>>,
+    lo: Option<(Value, bool)>, // (value, inclusive)
+    hi: Option<(Value, bool)>,
+    impossible: bool,
+}
+
+/// Normalized `column <op> const` for one binary conjunct, with the
+/// operator flipped when the constant is on the left. `None` when
+/// neither side is the plain column or the other side is not a
+/// constant.
+fn normalized_cmp(
+    op: &BinaryOp,
+    left: &Expr,
+    right: &Expr,
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Option<(usize, BinaryOp, Value)> {
+    let col = |e: &Expr| match e {
+        Expr::Column { idx, .. } => Some(*idx),
+        _ => None,
+    };
+    if let Some(idx) = col(left) {
+        if let Some(v) = super::exec::const_value(right, dict, now_ns) {
+            return Some((idx, *op, v));
+        }
+    }
+    if let Some(idx) = col(right) {
+        if let Some(v) = super::exec::const_value(left, dict, now_ns) {
+            let flipped = match op {
+                BinaryOp::Gt => BinaryOp::Lt,
+                BinaryOp::Lt => BinaryOp::Gt,
+                BinaryOp::GtEq => BinaryOp::LtEq,
+                BinaryOp::LtEq => BinaryOp::GtEq,
+                other => *other,
+            };
+            return Some((idx, flipped, v));
+        }
+    }
+    None
+}
+
+/// Normalize a predicate constant to the storage representation of
+/// `def`'s column, or `None` when the constant's type cannot take
+/// part in an exact bound (the caller then drops the bound and the
+/// planner falls back to a scan — never a wrong answer). The
+/// planner coerces text literals and numeric-vs-float pairs, but
+/// not e.g. an integer literal against a DOUBLE column
+/// (`px = 7`), whose storage encoding (`[3]…`) differs from the
+/// literal's (`[2]…`); without this step the seek would miss rows.
+/// Conversions are accepted only when lossless, so range bounds
+/// stay exact. The timestamp family (Timestamp/Date/Time/
+/// TimestampTz) shares one encoding, so only the nanoseconds —
+/// and, for DATE/TIME columns, the variant — are pinned.
+fn normalize_const(val: Value, def: &ColumnDef) -> Option<Value> {
+    use crate::types::ColumnType as CT;
+    match def.ty {
+        CT::Bool => match val {
+            Value::Bool(_) => Some(val),
+            _ => None,
+        },
+        CT::Short | CT::Int | CT::Long => match val {
+            Value::Long(_) => Some(val),
+            Value::Float(f)
+                if f.fract() == 0.0 && f >= i64::MIN as f64 && f < -(i64::MIN as f64) =>
+            {
+                Some(Value::Long(f as i64))
+            }
+            _ => None,
+        },
+        CT::Real | CT::Float => match val {
+            Value::Float(_) => Some(val),
+            Value::Long(n) if n.abs() < (1i64 << 53) => Some(Value::Float(n as f64)),
+            _ => None,
+        },
+        CT::Symbol => match val {
+            Value::Text(_) => Some(val),
+            _ => None,
+        },
+        CT::Timestamp => {
+            if def.is_date() {
+                match val {
+                    Value::Date(_) => Some(val),
+                    Value::Text(s) => super::value::parse_date_ns(&s).ok().map(Value::Date),
+                    _ => None,
+                }
+            } else if def.is_time() {
+                match val {
+                    Value::Time(_) => Some(val),
+                    Value::Text(s) => super::value::parse_time_ns(&s).ok().map(Value::Time),
+                    _ => None,
+                }
+            } else if def.is_timestamptz() {
+                match val {
+                    Value::TimestampTz(_) | Value::Timestamp(_) | Value::Date(_) => Some(val),
+                    Value::Text(s) => {
+                        super::value::parse_timestamptz_ns(&s, super::tz::current_zone())
+                            .ok()
+                            .map(Value::TimestampTz)
+                    }
+                    _ => None,
+                }
+            } else {
+                match val {
+                    Value::Timestamp(_) | Value::Date(_) | Value::TimestampTz(_) => Some(val),
+                    Value::Text(s) => super::value::parse_timestamp_ns(&s)
+                        .ok()
+                        .map(Value::Timestamp),
+                    _ => None,
+                }
+            }
+        }
+        CT::Numeric => match val {
+            Value::Numeric(_) => Some(val),
+            Value::Long(n) => Some(Value::Numeric(Decimal::from_i64(n))),
+            Value::Text(s) => Decimal::parse(&s).ok().map(Value::Numeric),
+            _ => None,
+        },
+        CT::Uuid => match val {
+            Value::Uuid(_) => Some(val),
+            _ => None,
+        },
+    }
+}
+
+/// Extract per-schema-column bounds from `conjuncts`. Non-constant
+/// or NULL comparisons are ignored (they simply do not bound the
+/// search); contradictory equalities mark the column impossible.
+/// Constants are normalized to each column's storage type (see
+/// [`normalize_const`]); a conjunct whose constant cannot be
+/// normalized exactly drops its bound.
+fn collect_bounds(
+    conjuncts: &[Expr],
+    schema: &[ColumnDef],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Vec<ColBounds> {
+    let mut bounds: Vec<ColBounds> = schema.iter().map(|_| ColBounds::default()).collect();
+    for conjunct in conjuncts {
+        match conjunct {
+            Expr::Binary {
+                op, left, right, ..
+            } => {
+                let Some((idx, op, val)) = normalized_cmp(op, left, right, dict, now_ns) else {
+                    continue;
+                };
+                if val.is_null() {
+                    continue; // UNKNOWN for every row: never a bound
+                }
+                let Some(val) = bounds
+                    .get(idx)
+                    .and_then(|_| normalize_const(val, &schema[idx]))
+                else {
+                    continue; // type cannot bound exactly — scan instead
+                };
+                let Some(b) = bounds.get_mut(idx) else {
+                    continue;
+                };
+                match op {
+                    BinaryOp::Eq => match &b.eq {
+                        None => b.eq = Some(val),
+                        Some(prev) => {
+                            if encode_ordered_key(std::slice::from_ref(prev))
+                                != encode_ordered_key(std::slice::from_ref(&val))
+                            {
+                                b.impossible = true;
+                            }
+                        }
+                    },
+                    BinaryOp::Gt => {
+                        let cand = (val, false);
+                        if b.lo.as_ref().is_none_or(|_| {
+                            encode_ordered_key(std::slice::from_ref(&cand.0))
+                                >= encode_ordered_key(std::slice::from_ref(
+                                    &b.lo.as_ref().unwrap().0,
+                                ))
+                        }) {
+                            b.lo = Some(cand);
+                        }
+                    }
+                    BinaryOp::GtEq => {
+                        let cand = (val, true);
+                        if b.lo.as_ref().is_none_or(|_| {
+                            encode_ordered_key(std::slice::from_ref(&cand.0))
+                                >= encode_ordered_key(std::slice::from_ref(
+                                    &b.lo.as_ref().unwrap().0,
+                                ))
+                        }) {
+                            b.lo = Some(cand);
+                        }
+                    }
+                    BinaryOp::Lt => {
+                        let cand = (val, false);
+                        if b.hi.as_ref().is_none_or(|_| {
+                            encode_ordered_key(std::slice::from_ref(&cand.0))
+                                <= encode_ordered_key(std::slice::from_ref(
+                                    &b.hi.as_ref().unwrap().0,
+                                ))
+                        }) {
+                            b.hi = Some(cand);
+                        }
+                    }
+                    BinaryOp::LtEq => {
+                        let cand = (val, true);
+                        if b.hi.as_ref().is_none_or(|_| {
+                            encode_ordered_key(std::slice::from_ref(&cand.0))
+                                <= encode_ordered_key(std::slice::from_ref(
+                                    &b.hi.as_ref().unwrap().0,
+                                ))
+                        }) {
+                            b.hi = Some(cand);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Expr::InList {
+                expr,
+                list,
+                negated: false,
+            } => {
+                let Expr::Column { idx, .. } = expr.as_ref() else {
+                    continue;
+                };
+                let mut values: Vec<Value> = Vec::new();
+                let mut usable = true;
+                for elem in list {
+                    match super::exec::const_value(elem, dict, now_ns) {
+                        Some(v) if !v.is_null() => match normalize_const(v, &schema[*idx]) {
+                            Some(v) => values.push(v),
+                            None => {
+                                usable = false;
+                                break;
+                            }
+                        },
+                        Some(_) => {}
+                        None => {
+                            usable = false;
+                            break;
+                        }
+                    }
+                }
+                if usable {
+                    if let Some(b) = bounds.get_mut(*idx) {
+                        b.in_list = Some(values);
+                    }
+                }
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => {
+                let Expr::Column { idx, .. } = expr.as_ref() else {
+                    continue;
+                };
+                let (Some(lo), Some(hi)) = (
+                    super::exec::const_value(low, dict, now_ns),
+                    super::exec::const_value(high, dict, now_ns),
+                ) else {
+                    continue;
+                };
+                if lo.is_null() || hi.is_null() {
+                    continue;
+                }
+                let (Some(lo), Some(hi)) = (
+                    normalize_const(lo, &schema[*idx]),
+                    normalize_const(hi, &schema[*idx]),
+                ) else {
+                    continue;
+                };
+                if let Some(b) = bounds.get_mut(*idx) {
+                    b.lo = Some((lo, true));
+                    b.hi = Some((hi, true));
+                }
+            }
+            _ => {}
+        }
+    }
+    bounds
+}
+
+/// Cartesian product of per-column candidate values (eq is a
+/// singleton, IN its list), capped — returns `None` past the cap
+/// so pathological IN lists decline to a scan.
+fn value_combinations(per_col: &[Vec<Value>], cap: usize) -> Option<Vec<Vec<Value>>> {
+    let mut combos: Vec<Vec<Value>> = vec![Vec::new()];
+    for col in per_col {
+        if col.is_empty() {
+            return Some(Vec::new());
+        }
+        if combos.len().saturating_mul(col.len()) > cap {
+            return None;
+        }
+        let mut next: Vec<Vec<Value>> = Vec::with_capacity(combos.len() * col.len());
+        for combo in &combos {
+            for v in col {
+                let mut c = combo.clone();
+                c.push(v.clone());
+                next.push(c);
+            }
+        }
+        combos = next;
+    }
+    Some(combos)
+}
+
+/// Candidate positions for one index under `bounds` (aligned with
+/// the schema), or `None` when the conjuncts cannot bound it.
+/// On success the positions are a superset of the matching rows
+/// (the executor re-evaluates the full WHERE), sorted, deduplicated,
+/// and already gate-checked by the caller.
+fn def_positions(
+    col_indexes: &[usize],
+    bounds: &[ColBounds],
+    entries: &[(Vec<u8>, u32)],
+) -> Option<Vec<u32>> {
+    let cols_bounds: Vec<&ColBounds> = col_indexes.iter().map(|&i| &bounds[i]).collect();
+    if cols_bounds.iter().any(|b| b.impossible) {
+        return Some(Vec::new());
+    }
+    // Longest eq/IN prefix.
+    let mut prefix_len = 0usize;
+    for b in &cols_bounds {
+        if b.eq.is_some() || b.in_list.is_some() {
+            prefix_len += 1;
+        } else {
+            break;
+        }
+    }
+    let range_col = if prefix_len < cols_bounds.len() {
+        let b = cols_bounds[prefix_len];
+        (b.lo.is_some() || b.hi.is_some()).then_some(prefix_len)
+    } else {
+        None
+    };
+    if prefix_len == 0 && range_col.is_none() {
+        return None;
+    }
+    // A standalone range (no prefix) is only sound on a
+    // single-column index: on a multi-column index the leading
+    // column is unconstrained, so its interval is meaningless.
+    if prefix_len == 0 && cols_bounds.len() != 1 {
+        return None;
+    }
+    if let Some(rc) = range_col {
+        let b = cols_bounds[rc];
+        let bad = [&b.lo, &b.hi]
+            .iter()
+            .filter_map(|o| o.as_ref())
+            .any(|(v, _)| !range_usable(v));
+        if bad {
+            return None;
+        }
+    }
+    // Prefix value combinations (eq = singleton).
+    let per_col: Vec<Vec<Value>> = (0..prefix_len)
+        .map(|i| match (&cols_bounds[i].eq, &cols_bounds[i].in_list) {
+            (Some(v), _) => vec![v.clone()],
+            (None, Some(list)) => list.clone(),
+            (None, None) => Vec::new(),
+        })
+        .collect();
+    let combos = value_combinations(&per_col, 8192)?;
+    let mut positions: Vec<u32> = Vec::new();
+    let push_window = |positions: &mut Vec<u32>, start: usize, end: usize| {
+        for &(_, pos) in entries.get(start..end).unwrap_or(&[]) {
+            positions.push(pos);
+        }
+    };
+    for combo in &combos {
+        let prefix = encode_ordered_key(combo);
+        match range_col {
+            None => {
+                let (s, e) = (lower_bound(entries, &prefix), prefix_end(entries, &prefix));
+                push_window(&mut positions, s, e);
+            }
+            Some(rc) => {
+                let b = &cols_bounds[rc];
+                let (start, end) = match (&b.lo, &b.hi) {
+                    (Some((lo, lo_inc)), Some((hi, hi_inc))) => {
+                        let mut lo_bytes = prefix.clone();
+                        encode_ordered_component(&mut lo_bytes, lo);
+                        let mut hi_bytes = prefix.clone();
+                        encode_ordered_component(&mut hi_bytes, hi);
+                        let s = if *lo_inc {
+                            lower_bound(entries, &lo_bytes)
+                        } else {
+                            upper_bound(entries, &lo_bytes)
+                        };
+                        let e = if *hi_inc {
+                            prefix_end(entries, &hi_bytes)
+                        } else {
+                            lower_bound(entries, &hi_bytes)
+                        };
+                        (s, e)
+                    }
+                    (Some((lo, lo_inc)), None) => {
+                        let mut lo_bytes = prefix.clone();
+                        encode_ordered_component(&mut lo_bytes, lo);
+                        let s = if *lo_inc {
+                            lower_bound(entries, &lo_bytes)
+                        } else {
+                            upper_bound(entries, &lo_bytes)
+                        };
+                        // Stop at the end of the equality-prefix block
+                        // (for a single-column index the prefix is empty
+                        // and this is the whole run).
+                        (s, prefix_end(entries, &prefix))
+                    }
+                    (None, Some((hi, hi_inc))) => {
+                        let mut hi_bytes = prefix.clone();
+                        encode_ordered_component(&mut hi_bytes, hi);
+                        let e = if *hi_inc {
+                            prefix_end(entries, &hi_bytes)
+                        } else {
+                            lower_bound(entries, &hi_bytes)
+                        };
+                        (lower_bound(entries, &prefix), e)
+                    }
+                    (None, None) => unreachable!("range_col implies a bound"),
+                };
+                if end > start {
+                    push_window(&mut positions, start, end);
+                }
+            }
+        }
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    Some(positions)
+}
+
+/// The index access path EXPLAIN reports. Derived from the *same*
+/// decision the executor makes ([`secondary_seek_decision`]), so a plan
+/// can never name an index whose selectivity gate declined and always
+/// names the index execution will actually seek through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExplainIndex {
+    /// Plain sequential scan: no index will be used.
+    None,
+    /// A usable index is not built yet: `(index … building)`.
+    Building(String),
+    /// The index whose gate passed: `Index Scan using … (ready)`.
+    Scan(String),
+}
+
+/// Read-only outcome of probing the registered secondary indexes for
+/// one partition. `seek` is the first index (in registration order)
+/// whose candidate positions pass the ≤10% selectivity gate — exactly
+/// the index the executor seeks through. `misses` are the indexes
+/// probed before a seek was found whose entries were not ready *or*
+/// could not bound the conjuncts: the executor has always scheduled a
+/// background build for either case. `building` is the subset of
+/// misses that are genuinely usable (leading column bounded), which is
+/// the only case EXPLAIN should annotate with `(index … building)`.
+pub(crate) struct SeekDecision {
+    pub seek: Option<(Arc<SecondaryIndex>, Vec<u32>)>,
+    pub misses: Vec<Arc<SecondaryIndex>>,
+    pub building: Vec<Arc<SecondaryIndex>>,
+}
+
+/// The single decision shared by EXPLAIN and the executor: which
+/// registered non-symbol index (if any) will actually be sought for
+/// `conjuncts` on partition `date`, using the very same cheap
+/// binary-search probe over the index cache that execution uses (never
+/// a separate heuristic). No counters and no background builds are
+/// touched here — the executor's wrapper records the seek and schedules
+/// any missing builds; EXPLAIN calls this read-only to name the access
+/// path. Single-column SYMBOL indexes are skipped: the grouped-symbol
+/// branch (`.gidx`) serves those with positions in storage order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn secondary_seek_decision(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    date: Date,
+    schema: &[ColumnDef],
+    source: &PartitionSource<'_>,
+    conjuncts: &[Expr],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> SeekDecision {
+    let mut out = SeekDecision {
+        seek: None,
+        misses: Vec::new(),
+        building: Vec::new(),
+    };
+    let indexes = engine.indexes_for_table(handle.name());
+    if indexes.is_empty() || conjuncts.is_empty() {
+        return out;
+    }
+    let rows = source.row_count();
+    if rows == 0 {
+        return out;
+    }
+    let mut bounds = collect_bounds(conjuncts, schema, dict, now_ns);
+    // Distinct encodings per IN list so duplicate literals do not
+    // produce duplicate windows (positions are deduped anyway; this
+    // only bounds work).
+    for b in &mut bounds {
+        if let Some(list) = &mut b.in_list {
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            list.retain(|v| seen.insert(encode_ordered_key(std::slice::from_ref(v))));
+            if list.len() > 8192 {
+                b.in_list = None;
+            }
+        }
+    }
+    for index in &indexes {
+        let def = &index.def;
+        let Some(col_indexes) = def.column_indexes(schema) else {
+            continue;
+        };
+        if col_indexes.len() == 1 && schema[col_indexes[0]].ty == ColumnType::Symbol {
+            continue; // grouped-symbol branch serves these
+        }
+        let found = index.with_entries(
+            handle,
+            date,
+            schema,
+            source,
+            &col_indexes,
+            dict,
+            true,
+            |c: &PartitionCache| def_positions(&col_indexes, &bounds, &c.entries),
+        );
+        let Some(positions) = found.flatten() else {
+            // Not built yet (or stale), or no bound on this index's
+            // columns. The executor schedules a build for either case;
+            // EXPLAIN only reports "building" for a usable index. Keep
+            // the usability check off the successful-seek path so seeks
+            // do no extra work.
+            out.misses.push(Arc::clone(index));
+            if def_usable_for_explain(def, schema, conjuncts, dict, now_ns) {
+                out.building.push(Arc::clone(index));
+            }
+            continue;
+        };
+        // Selectivity gate (same 10% rule as the grouped branch).
+        if positions.len().saturating_mul(10) <= rows {
+            out.seek = Some((Arc::clone(index), positions));
+            return out;
+        }
+    }
+    out
+}
+
+/// Executor wrapper around the shared decision: replay the build side
+/// effects execution has always performed, record the seek in
+/// `pg_stat_user_indexes`, and hand the candidate positions back. The
+/// query decision itself lives in [`secondary_seek_decision`] so EXPLAIN
+/// and execution can never disagree.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn secondary_positions(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    date: Date,
+    schema: &[ColumnDef],
+    source: &PartitionSource<'_>,
+    conjuncts: &[Expr],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Option<Vec<u32>> {
+    let decision = secondary_seek_decision(
+        engine, handle, date, schema, source, conjuncts, dict, now_ns,
+    );
+    for index in &decision.misses {
+        index.spawn_build_date(handle, date, engine.symbol_snapshot());
+    }
+    match decision.seek {
+        Some((index, positions)) => {
+            index.idx_scans.fetch_add(1, Ordering::Relaxed);
+            index
+                .idx_tup_read
+                .fetch_add(positions.len() as u64, Ordering::Relaxed);
+            Some(positions)
+        }
+        None => None,
+    }
+}
+
+/// Whether any conjunct can bound `def`'s leading column — the
+/// EXPLAIN-time usability test (no data access).
+pub(crate) fn def_usable_for_explain(
+    def: &IndexDef,
+    schema: &[ColumnDef],
+    conjuncts: &[Expr],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> bool {
+    let Some(col_indexes) = def.column_indexes(schema) else {
+        return false;
+    };
+    let Some(&first) = col_indexes.first() else {
+        return false;
+    };
+    let bounds = collect_bounds(conjuncts, schema, dict, now_ns);
+    let b = &bounds[first];
+    if b.eq.is_some() || b.in_list.is_some() {
+        return true;
+    }
+    // A standalone range bounds the search only on a single-column
+    // index (mirrors `def_positions`), and only on orderable types.
+    col_indexes.len() == 1
+        && (b.lo.is_some() || b.hi.is_some())
+        && [&b.lo, &b.hi]
+            .iter()
+            .filter_map(|o| o.as_ref())
+            .all(|(v, _)| range_usable(v))
+}
+
+/// EXPLAIN's view of the executor's index choice. Probes the same
+/// partitions through the same cheap index cache the executor uses, so
+/// the plan can never claim an index whose selectivity gate declined,
+/// and names the same index that execution seeks through. Read-only:
+/// no counters are touched and no background builds are scheduled.
+pub(crate) fn explain_index_decision(
+    engine: &crate::Engine,
+    table: &str,
+    schema: &[ColumnDef],
+    conjuncts: &[Expr],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> ExplainIndex {
+    let Ok(handle) = engine.lookup_table(table) else {
+        return ExplainIndex::None;
+    };
+    let mut scan: Option<String> = None;
+    let mut building: Option<String> = None;
+    let mut probe = |date: Date, source: &PartitionSource<'_>| {
+        if scan.is_some() {
+            return;
+        }
+        let decision = secondary_seek_decision(
+            engine, &handle, date, schema, source, conjuncts, dict, now_ns,
+        );
+        if let Some((index, _)) = decision.seek {
+            scan = Some(index.def.name.clone());
+            return;
+        }
+        if building.is_none() {
+            building = decision.building.first().map(|i| i.def.name.clone());
+        }
+    };
+    if handle.is_in_memory() {
+        if let Some(guard) = handle.mem_guard() {
+            for date in dates_of(&handle) {
+                let Some(cols) = guard.get(&date) else {
+                    continue;
+                };
+                let rows = cols.first().map_or(0, |c| c.len());
+                if rows == 0 {
+                    continue;
+                }
+                probe(
+                    date,
+                    &PartitionSource::Mem {
+                        columns: cols,
+                        row_count: rows,
+                    },
+                );
+            }
+        }
+    } else if let Ok(dates) = handle.list_dates() {
+        for date in dates {
+            let Ok(snap) = handle.disk_snapshot(date) else {
+                continue;
+            };
+            if snap.row_count == 0 {
+                continue;
+            }
+            probe(
+                date,
+                &PartitionSource::Disk {
+                    partition: &snap.partition,
+                    row_count: snap.row_count,
+                    deleted: snap.deleted.clone(),
+                },
+            );
+        }
+    }
+    if let Some(name) = scan {
+        ExplainIndex::Scan(name)
+    } else if let Some(name) = building {
+        ExplainIndex::Building(name)
+    } else {
+        ExplainIndex::None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Index-accelerated UNIQUE membership
+// ---------------------------------------------------------------------------
+
+/// Order-encoded index key of the `idxs` components of a
+/// schema-aligned `row`, or `None` when any component is NULL
+/// (exempt from UNIQUE) or missing.
+pub(crate) fn ordered_key_of(row: &[Value], idxs: &[usize]) -> Option<Vec<u8>> {
+    if has_null_component(row, idxs) {
+        return None;
+    }
+    let vals: Vec<Value> = idxs.iter().map(|&i| row[i].clone()).collect();
+    Some(encode_ordered_key(&vals))
+}
+
+/// Whether any of `keys` (order-encoded full index keys for `def`)
+/// already exists in `handle`'s table, answered from the built
+/// index entries (binary search per partition + one tail hash-set
+/// per partition). `None` when any partition is not ready yet —
+/// the caller re-schedules the background build and falls back to
+/// the scan-based canonical-key check (never to skipping).
+pub(crate) fn index_contains_any(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    def: &IndexDef,
+    keys: &[Vec<u8>],
+) -> Option<bool> {
+    if keys.is_empty() {
+        return Some(false);
+    }
+    let arc = engine
+        .indexes_for_table(handle.name())
+        .into_iter()
+        .find(|i| i.def.name == def.name)?;
+    let schema = handle.schema();
+    let col_indexes = def.column_indexes(schema)?;
+    // Grouped-symbol indexes have no entry cache: membership goes
+    // through the `.gidx` path in the caller (scan fallback there
+    // is the grouped branch's own seek for queries; for UNIQUE we
+    // keep the canonical scan fallback by returning None).
+    if arc.is_grouped_symbol(schema) {
+        return None;
+    }
+    let dict = engine.symbol_snapshot();
+    if handle.is_in_memory() {
+        let guard = handle.mem_guard()?;
+        for date in dates_of(handle) {
+            let Some(cols) = guard.get(&date) else {
+                continue;
+            };
+            let rows = cols.first().map_or(0, |c| c.len());
+            let source = PartitionSource::Mem {
+                columns: cols,
+                row_count: rows,
+            };
+            match arc.contains_keys(handle, date, schema, &source, &col_indexes, &dict, keys) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => return None,
+            }
+        }
+        return Some(false);
+    }
+    for date in handle.list_dates().ok()? {
+        let snap = handle.disk_snapshot(date).ok()?;
+        let source = PartitionSource::Disk {
+            partition: &snap.partition,
+            row_count: snap.row_count,
+            deleted: snap.deleted.clone(),
+        };
+        match arc.contains_keys(handle, date, schema, &source, &col_indexes, &dict, keys) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => {
+                arc.spawn_build_date(handle, date, Arc::clone(&dict));
+                return None;
+            }
+        }
+    }
+    Some(false)
+}
+
+/// UNIQUE check of one UPDATE statement against the built index
+/// (see `exec::enforce_unique_update` for the semantics): `pairs`
+/// holds per matched row the old/new values of `def`'s columns.
+/// Returns `None` when the index is not ready (caller falls back
+/// to the scan-based multiset check).
+pub(crate) fn update_unique_via_index(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    def: &IndexDef,
+    pairs: &[(Vec<Value>, Vec<Value>)],
+) -> Option<Result<()>> {
+    let key_of = |vals: &[Value]| -> Option<Vec<u8>> {
+        if vals.iter().any(|v| v.is_null()) {
+            None
+        } else {
+            Some(encode_ordered_key(vals))
+        }
+    };
+    let mut old_counts: std::collections::HashMap<Vec<u8>, usize> =
+        std::collections::HashMap::new();
+    for (old, _) in pairs {
+        if let Some(k) = key_of(old) {
+            *old_counts.entry(k).or_insert(0) += 1;
+        }
+    }
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut to_check: Vec<Vec<u8>> = Vec::new();
+    for (_, new) in pairs {
+        let Some(k) = key_of(new) else { continue };
+        if let Some(c) = old_counts.get_mut(&k) {
+            if *c > 0 {
+                *c -= 1;
+                continue;
+            }
+        }
+        if !seen.insert(k.clone()) {
+            return Some(Err(unique_violation_index(def)));
+        }
+        to_check.push(k);
+    }
+    match index_contains_any(engine, handle, def, &to_check) {
+        Some(true) => Some(Err(unique_violation_index(def))),
+        Some(false) => Some(Ok(())),
+        None => None,
+    }
+}

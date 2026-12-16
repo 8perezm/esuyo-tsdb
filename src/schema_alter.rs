@@ -803,7 +803,7 @@ enum Scalar {
 
 fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
     match tc {
-        TypedChunk::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(0)),
+        TypedChunk::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(crate::types::BOOL_NULL)),
         TypedChunk::Short(v) => Scalar::Short(v.get(i).copied().unwrap_or(SHORT_NULL)),
         TypedChunk::Int(v) => Scalar::Int(v.get(i).copied().unwrap_or(INT_NULL)),
         TypedChunk::Long(v) => Scalar::Long(v.get(i).copied().unwrap_or(LONG_NULL)),
@@ -828,7 +828,7 @@ fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
 
 fn scalar_at_mem(mc: &MemColumn, i: usize) -> Scalar {
     match mc {
-        MemColumn::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(0)),
+        MemColumn::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(crate::types::BOOL_NULL)),
         MemColumn::Short(v) => Scalar::Short(v.get(i).copied().unwrap_or(SHORT_NULL)),
         MemColumn::Int(v) => Scalar::Int(v.get(i).copied().unwrap_or(INT_NULL)),
         MemColumn::Long(v) => Scalar::Long(v.get(i).copied().unwrap_or(LONG_NULL)),
@@ -923,11 +923,11 @@ fn scalar_to_decimal_opt(s: &Scalar) -> Result<Option<Decimal>> {
 }
 
 /// Implicit-matrix conversion of one scalar to bool (§4.4):
-/// NULL→false (bool has no NULL), integer→bool 0=false else true,
+/// NULL→false (ALTER's implicit matrix), integer→bool 0=false else true,
 /// float/real→bool likewise (NaN→false).
 fn scalar_to_bool(s: &Scalar) -> Result<u8> {
     Ok(match s {
-        Scalar::Bool(b) => *b,
+        Scalar::Bool(b) => u8::from(crate::types::bool_from_stored(*b).unwrap_or(false)),
         Scalar::Short(n) => u8::from(*n != SHORT_NULL && *n != 0),
         Scalar::Int(n) => u8::from(*n != INT_NULL && *n != 0),
         Scalar::Long(n) => u8::from(*n != LONG_NULL && *n != 0),
@@ -1324,7 +1324,7 @@ fn mem_column_from_scalars(def: &ColumnDef, scalars: &[Scalar]) -> Result<MemCol
 /// NULL-sentinel bytes of one value of `def`'s type.
 fn null_bytes(def: &ColumnDef) -> Result<Vec<u8>> {
     Ok(match def.ty {
-        ColumnType::Bool => vec![0],
+        ColumnType::Bool => vec![crate::types::BOOL_NULL],
         ColumnType::Short => SHORT_NULL.to_le_bytes().to_vec(),
         ColumnType::Int => INT_NULL.to_le_bytes().to_vec(),
         ColumnType::Long => LONG_NULL.to_le_bytes().to_vec(),
@@ -3868,8 +3868,22 @@ pub(crate) fn apply_alter_table_record(
     };
     let cur = handle.schema_version();
     let new_version = expected_version + 1;
+    // Index definitions follow the alter (DROP/RENAME/RETYPE
+    // COLUMN): reconciled by column id before any handle swap
+    // publishes, and re-run idempotently on complete replay, so
+    // catalog, persisted `.indexes/` files, and the registry agree
+    // on every node and a reopen never meets a stale definition.
+    let retyped_ids: Vec<u32> = ops
+        .iter()
+        .filter_map(|op| match op {
+            AlterOp::RetypeColumn { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
     if cur == new_version {
         if handle.schema() == final_schema && handle.cluster_by() == final_cluster_by {
+            let mut old_schema = handle.schema().to_vec();
+            engine.adjust_indexes_for_alter(table, &mut old_schema, final_schema, &retyped_ids);
             // Idempotent-complete replay. A crash may have landed the
             // final `.schema` and generation flip before the tombstone
             // pointer was rebound (§22.2); finish that from this
@@ -3910,6 +3924,10 @@ pub(crate) fn apply_alter_table_record(
         final_cluster_by: final_cluster_by.map(str::to_string),
         ops: ops.to_vec(),
     };
+    {
+        let mut old_schema = handle.schema().to_vec();
+        engine.adjust_indexes_for_alter(table, &mut old_schema, final_schema, &retyped_ids);
+    }
     if handle.is_in_memory() {
         let ctx = AlterCtx::for_engine(engine);
         let mem = handle.mem_table_arc().expect("mem handle");

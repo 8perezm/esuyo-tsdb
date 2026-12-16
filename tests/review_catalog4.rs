@@ -315,3 +315,264 @@ fn r2_regclass_cast_parameter_resolves_relation_name() {
         )
         .is_ok());
 }
+
+/// R10: a nullable BOOLEAN column must accept an omitted column, an
+/// explicit NULL literal and a NULL parameter, and read them back as NULL
+/// (not false). This is also the root cause of catalog virtual definitions
+/// with nullable bool columns (e.g. `pg_index.indnullsnotdistinct`)
+/// failing to build, which broke `M2`/`M4` introspection queries.
+#[tokio::test]
+async fn r10_nullable_boolean_accepts_null_and_omitted() {
+    let (client, _srv) =
+        start(&["CREATE TABLE r10b (id INT PRIMARY KEY, flag BOOLEAN, note TEXT)"]).await;
+    client
+        .simple_query("INSERT INTO r10b (id, note) VALUES (1, 'a')")
+        .await
+        .expect("omitted flag column");
+    client
+        .simple_query("INSERT INTO r10b (id, flag, note) VALUES (2, NULL, 'b')")
+        .await
+        .expect("explicit NULL flag");
+    client
+        .execute(
+            "INSERT INTO r10b (id, flag, note) VALUES (3, $1, 'c')",
+            &[&Option::<bool>::None],
+        )
+        .await
+        .expect("NULL flag parameter");
+    client
+        .simple_query("INSERT INTO r10b (id, flag, note) VALUES (4, TRUE, 'd')")
+        .await
+        .expect("TRUE flag");
+    client
+        .simple_query("INSERT INTO r10b (id, flag, note) VALUES (5, FALSE, 'e')")
+        .await
+        .expect("FALSE flag");
+
+    let got = client
+        .query("SELECT id, flag FROM r10b ORDER BY id", &[])
+        .await
+        .expect("select flags");
+    let vals: Vec<(i32, Option<bool>)> = got.iter().map(|r| (r.get(0), r.get(1))).collect();
+    assert_eq!(
+        vals,
+        vec![
+            (1, None),
+            (2, None),
+            (3, None),
+            (4, Some(true)),
+            (5, Some(false)),
+        ],
+        "nullable bool round-trip: {vals:?}"
+    );
+
+    // NULL flags must not be mistaken for true/false by predicates.
+    let null_ids: Vec<i32> = client
+        .query("SELECT id FROM r10b WHERE flag IS NULL ORDER BY id", &[])
+        .await
+        .expect("IS NULL filter")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(null_ids, vec![1, 2, 3], "IS NULL flags: {null_ids:?}");
+
+    // Catalog virtual defs with nullable bool columns build again.
+    let r = client
+        .query("SELECT indnullsnotdistinct FROM pg_index LIMIT 1", &[])
+        .await;
+    assert!(r.is_ok(), "pg_index must be readable: {r:?}");
+}
+
+// ---------------------------------------------------------------------------
+// R9 — pg_dump / pg_dumpall catalog compatibility.
+//
+// Real pg_dump 18.7 issues a fixed sequence of catalog queries. Each test
+// below replays one of the exact shapes that previously failed, so a
+// regression in the rewrites (tableoid naming/OID, quoted "char",
+// array_remove, LOCK TABLE, acldefault, correlated unnest, pg_seclabels)
+// breaks a test even though the harness itself cannot spawn pg_dump.
+// ---------------------------------------------------------------------------
+
+/// `tableoid` must keep its PostgreSQL system-column name on the wire and
+/// carry the real relation OID (pg_dump hashes catalog objects by constants
+/// such as NamespaceRelationId=2615 / TypeRelationId=1247), for both the
+/// qualified (`n.tableoid`) and bare (`FROM pg_type`) spellings.
+#[tokio::test]
+async fn r9_tableoid_name_and_real_relation_oid() {
+    let (client, _srv) = start(&[]).await;
+
+    let stmt = client
+        .prepare("SELECT n.tableoid, n.nspname FROM pg_namespace n WHERE n.nspname = 'public'")
+        .await
+        .expect("prepare qualified tableoid");
+    assert_eq!(stmt.columns()[0].name(), "tableoid");
+    let r = client
+        .query(&stmt, &[])
+        .await
+        .expect("qualified tableoid rows");
+    let got: Vec<i32> = r.iter().map(|row| row.get::<_, i32>(0)).collect();
+    assert_eq!(got, vec![2615], "pg_namespace.tableoid: {got:?}");
+
+    let stmt = client
+        .prepare("SELECT tableoid, typname FROM pg_type")
+        .await
+        .expect("prepare bare tableoid");
+    assert_eq!(
+        stmt.columns()[0].name(),
+        "tableoid",
+        "bare tableoid must stay named"
+    );
+    let r = client.query(&stmt, &[]).await.expect("bare tableoid rows");
+    assert!(!r.is_empty(), "pg_type must have rows");
+    let oids: Vec<i32> = r.iter().map(|row| row.get(0)).collect();
+    assert!(
+        oids.iter().all(|&o| o == 1247),
+        "every pg_type.tableoid must be TypeRelationId 1247: {oids:?}"
+    );
+}
+
+/// pg_dump casts relkind literals to the quoted `"char"` type and uses
+/// `array_remove` on reloptions (including NULL / empty inputs).
+#[tokio::test]
+async fn r9_quoted_char_and_array_remove_nulls() {
+    let (client, _srv) = start(&[]).await;
+    let r = rows(&client, "SELECT ' '::\"char\"").await;
+    assert_eq!(flat(&r), vec![" "], "quoted \"char\" cast: {r:?}");
+    // Edge: a multi-character literal is accepted as text (our PG-compatible
+    // representation of the single-byte `"char"` type) rather than erroring.
+    let r = rows(&client, "SELECT 'ab'::\"char\"").await;
+    assert_eq!(flat(&r), vec!["ab"], "multi-char \"char\" cast: {r:?}");
+
+    let r = rows(
+        &client,
+        "SELECT array_remove(NULL, 'x'), array_remove('{}', 'x'), \
+         array_remove('{a,b,a}', 'a')",
+    )
+    .await;
+    assert_eq!(
+        flat(&r),
+        vec!["", "{}", "{b}"],
+        "array_remove NULL/empty/populated: {r:?}"
+    );
+}
+
+/// `acldefault` is dereferenced as an aclitem[] string by pg_dump; it must
+/// return a non-NULL array literal rather than crashing the client.
+#[tokio::test]
+async fn r9_acldefault_returns_aclitem_array() {
+    let (client, _srv) = start(&[]).await;
+    // pg_dump calls acldefault with several object-type chars ('n' schema,
+    // 'r' relation, 'T' type). All must yield a non-NULL aclitem[] string.
+    let r = rows(
+        &client,
+        "SELECT acldefault('T', 10::oid), acldefault('n', 10::oid), \
+         acldefault('r', 10::oid)",
+    )
+    .await;
+    assert_eq!(
+        flat(&r),
+        vec!["{esuyo=UC/esuyo}", "{esuyo=UC/esuyo}", "{esuyo=UC/esuyo}"],
+        "acldefault: {r:?}"
+    );
+}
+
+/// `LOCK TABLE ... IN ACCESS SHARE MODE` is how pg_dump takes its snapshot
+/// lock; with single-writer DML it is a safe no-op that must acknowledge,
+/// both in autocommit and inside an explicit transaction block.
+#[tokio::test]
+async fn r9_lock_table_access_share_is_noop() {
+    let (client, _srv) = start(&["CREATE TABLE r9lock (id INT PRIMARY KEY)"]).await;
+    client
+        .simple_query("LOCK TABLE public.r9lock IN ACCESS SHARE MODE")
+        .await
+        .expect("LOCK TABLE ACCESS SHARE");
+
+    // Edge case: pg_dump wraps its snapshot lock in BEGIN/COMMIT.
+    for sql in [
+        "BEGIN",
+        "LOCK TABLE public.r9lock IN ACCESS SHARE MODE",
+        "COMMIT",
+    ] {
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // The no-op lock must not disturb the transaction or later DML.
+    client
+        .simple_query("INSERT INTO r9lock VALUES (7)")
+        .await
+        .expect("DML after LOCK TABLE in a transaction");
+    let r = rows(&client, "SELECT id FROM r9lock").await;
+    assert_eq!(flat(&r), vec!["7"], "row after lock: {r:?}");
+}
+
+/// Replay the exact pg_dump catalog query shapes that previously failed in
+/// sequence, asserting each describes and executes cleanly.
+#[tokio::test]
+async fn r9_pg_dump_catalog_queries_execute() {
+    let (client, _srv) = start(&["CREATE TABLE r9dt (id BIGINT PRIMARY KEY, n INT, t TEXT)"]).await;
+
+    // getNamespaces — qualified tableoid + acldefault.
+    let r = rows(
+        &client,
+        "SELECT n.tableoid, n.oid, n.nspname, n.nspowner, n.nspacl, \
+         acldefault('n', n.nspowner) AS acldefault FROM pg_namespace n",
+    )
+    .await;
+    assert!(!r.is_empty(), "getNamespaces returned no rows");
+
+    // getTypes — bare tableoid, quoted "char", relkind CASE, typname[0]
+    // subscript and a correlated typarray subquery.
+    let r = rows(
+        &client,
+        r#"SELECT tableoid, oid, typname, typnamespace, typacl,
+             acldefault('T', typowner) AS acldefault, typowner, typelem,
+             typrelid, typarray,
+             CASE WHEN typrelid = 0 THEN ' '::"char"
+                  ELSE (SELECT relkind FROM pg_class WHERE oid = typrelid)
+             END AS typrelkind, typtype, typisdefined,
+             typname[0] = '_' AND typelem != 0 AND
+                 (SELECT typarray FROM pg_type te WHERE oid = pg_type.typelem) = oid
+                 AS isarray
+           FROM pg_type"#,
+    )
+    .await;
+    assert!(!r.is_empty(), "getTypes returned no rows");
+
+    // getAttributes — correlated unnest(a.attoptions) in both an ARRAY
+    // subquery and a scalar subquery (attoptions / attversion).
+    let r = rows(
+        &client,
+        r#"SELECT a.attrelid, a.attnum, a.attname,
+             array_to_string(ARRAY(
+               SELECT o FROM unnest(a.attoptions) o
+               WHERE substr(o, 1, 10) <> 'pg_attver='
+             ), ', ') AS attoptions,
+             (SELECT substr(o, 10 + 1) FROM unnest(a.attoptions) o
+               WHERE substr(o, 1, 10) = 'pg_attver=') AS attversion
+           FROM pg_attribute a WHERE a.attnum > 0
+           ORDER BY a.attrelid, a.attnum"#,
+    )
+    .await;
+    assert!(!r.is_empty(), "getAttributes returned no rows");
+
+    // getTriggers — empty oid[] unnest in FROM (TableFactor::UNNEST).
+    let r = rows(
+        &client,
+        "SELECT t.tgrelid, t.tgname, t.tableoid, t.oid \
+         FROM unnest('{}'::pg_catalog.oid[]) AS src(tbloid) \
+         JOIN pg_catalog.pg_trigger t ON (src.tbloid = t.tgrelid)",
+    )
+    .await;
+    assert!(r.is_empty(), "no triggers expected for an empty oid[] feed");
+
+    // getSecLabels — pg_seclabels view stub.
+    let r = rows(
+        &client,
+        "SELECT label, provider, classoid, objoid, objsubid \
+         FROM pg_catalog.pg_seclabels ORDER BY classoid, objoid, objsubid",
+    )
+    .await;
+    assert!(r.is_empty(), "no security labels expected");
+}

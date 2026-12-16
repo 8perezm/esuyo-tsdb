@@ -35,10 +35,13 @@ pub(crate) mod explicit_tx;
 pub(crate) mod expr;
 pub(crate) mod ext_agg;
 pub(crate) mod financial;
+pub(crate) mod indexes;
 pub(crate) mod json_agg;
 pub(crate) mod json_value;
 pub(crate) mod keyed;
+pub(crate) mod locks;
 pub(crate) mod mem_budget;
+pub(crate) mod notify;
 pub(crate) mod pg_catalog_schema;
 pub mod pg_compat;
 pub(crate) mod pg_funcs;
@@ -134,6 +137,18 @@ use crate::database::Database;
 use crate::error::{Error, Result};
 
 use catalog::{Backend, MemSymbols};
+
+/// Test-only: make the next statement fail once with the pre-write
+/// stale-handle `SchemaChanged` that a catalog swap can produce, so the
+/// engine's transparent re-resolution can be exercised deterministically.
+#[cfg(any(test, feature = "fault-inject"))]
+static STALE_HANDLE_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Arm one stale-handle failure for the next `Engine::execute` (test-only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_stale_handle_once() {
+    STALE_HANDLE_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Options for an [`Engine`].
 #[derive(Debug, Clone)]
@@ -239,6 +254,11 @@ pub struct Engine {
     /// and replicated via WAL kinds 29/30 (`repl::record`); see
     /// `super::udf`.
     functions: RwLock<BTreeMap<String, Vec<udf::UserFunction>>>,
+    /// Secondary indexes (`CREATE [UNIQUE] INDEX`): normalized name
+    /// -> definition + lazy per-partition caches. Persisted to
+    /// `<root>/.indexes/<name>.sql` on disk engines and replicated
+    /// via WAL kinds 31/32 (`repl::record`); see `indexes`.
+    indexes: RwLock<BTreeMap<String, Arc<indexes::SecondaryIndex>>>,
     backend: Backend,
     options: EngineOptions,
     /// Serializes leader log+apply per statement (and follower apply).
@@ -286,6 +306,12 @@ pub struct Engine {
     pub(crate) explicit_txs:
         std::sync::Mutex<std::collections::HashMap<u64, explicit_tx::ExplicitTxState>>,
     pub(crate) explicit_tx_any_active: std::sync::atomic::AtomicBool,
+    /// `LISTEN`/`NOTIFY` subscription hub (`sql::notify`): node-local,
+    /// never logged or replicated.
+    pub(crate) notify_hub: Arc<notify::NotifyHub>,
+    /// Table-granularity row locks (`sql::locks`) behind
+    /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses.
+    pub(crate) row_locks: Arc<locks::LockManager>,
 }
 
 impl Engine {
@@ -303,6 +329,7 @@ impl Engine {
             catalog: RwLock::new(BTreeMap::new()),
             views: RwLock::new(BTreeMap::new()),
             functions: RwLock::new(BTreeMap::new()),
+            indexes: RwLock::new(BTreeMap::new()),
             backend: Backend::Mem {
                 symbols: Arc::new(MemSymbols::new()),
             },
@@ -321,6 +348,8 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
+            notify_hub: Arc::new(notify::NotifyHub::default()),
+            row_locks: Arc::new(locks::LockManager::default()),
         }
     }
 
@@ -349,6 +378,7 @@ impl Engine {
             catalog: RwLock::new(BTreeMap::new()),
             views: RwLock::new(BTreeMap::new()),
             functions: RwLock::new(BTreeMap::new()),
+            indexes: RwLock::new(BTreeMap::new()),
             backend: Backend::Disk { db },
             options,
             repl_write_lock: parking_lot::Mutex::new(()),
@@ -365,6 +395,8 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
+            notify_hub: Arc::new(notify::NotifyHub::default()),
+            row_locks: Arc::new(locks::LockManager::default()),
         };
         // Load durable sequence high-water before WAL replay: replay's
         // max-set observations can only advance it, never reuse a value.
@@ -372,6 +404,7 @@ impl Engine {
         engine.discover_disk_tables()?;
         engine.load_views();
         engine.load_functions();
+        engine.load_indexes();
         if let Some(state) = engine.replication() {
             // Register before replay: seal jobs scheduled during
             // replay must be able to checkpoint after a vacuum
@@ -604,6 +637,260 @@ impl Engine {
         removed
     }
 
+    /// Directory holding persisted index definitions
+    /// (`<root>/.indexes/`), `None` on in-memory engines.
+    pub(crate) fn indexes_dir(&self) -> Option<std::path::PathBuf> {
+        self.backend().root().map(|r| r.join(".indexes"))
+    }
+
+    /// Load persisted indexes (`<root>/.indexes/<name>.sql`) into
+    /// the registry. Unreadable/unparseable entries are skipped
+    /// with a warning (discovery must not brick on a stray file,
+    /// mirroring table/view discovery); a definition whose table
+    /// no longer exists loads inert (its planner path skips it).
+    pub(crate) fn load_indexes(&self) {
+        let Some(dir) = self.indexes_dir() else {
+            return;
+        };
+        // Clear first (snapshot-swap reload): a tree without an
+        // `.indexes/` dir means zero indexes, not stale ones.
+        self.indexes
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut registry = self.indexes.write().unwrap_or_else(|p| p.into_inner());
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("sql") {
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(sql) => match indexes::IndexDef::parse_definition(&sql) {
+                    Ok(def) => {
+                        registry.insert(
+                            def.name.clone(),
+                            Arc::new(indexes::SecondaryIndex::new(def)),
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: skipping malformed index definition {}: {e}",
+                            path.display()
+                        );
+                    }
+                },
+                Err(e) => {
+                    eprintln!("warning: skipping unreadable index {}: {e}", path.display());
+                }
+            }
+        }
+        drop(registry);
+        // Schedule background (re)builds: partitions with a valid
+        // sidecar load it in the builder thread; missing/stale
+        // sidecars rebuild from partition data. Never blocks open.
+        for arc in self.all_indexes() {
+            if let Ok(handle) = self.lookup_table(&arc.def.table) {
+                arc.spawn_build_all(&handle, self.symbol_snapshot());
+            }
+        }
+    }
+
+    /// Whether an index named `name` (normalized) exists.
+    pub(crate) fn index_exists(&self, name: &str) -> bool {
+        self.indexes
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(name)
+    }
+
+    /// All registered indexes, sorted by name.
+    pub(crate) fn all_indexes(&self) -> Vec<Arc<indexes::SecondaryIndex>> {
+        self.indexes
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Registered indexes on `table` (case-insensitive), sorted by
+    /// name (registry order).
+    pub(crate) fn indexes_for_table(&self, table: &str) -> Vec<Arc<indexes::SecondaryIndex>> {
+        self.indexes
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|i| i.def.table.eq_ignore_ascii_case(table))
+            .cloned()
+            .collect()
+    }
+
+    /// Create or replace the registration of `def`, persisting it
+    /// to `<root>/.indexes/<name>.sql` on disk engines first
+    /// (atomic temp-file + rename + fsync, like views). The
+    /// rename is the durable publish point: a crash before it
+    /// leaves no trace, after it the index exists even if the
+    /// client never saw the acknowledgement. Returns the fresh
+    /// registry entry (empty caches).
+    pub(crate) fn store_index(
+        &self,
+        def: &indexes::IndexDef,
+    ) -> Result<Arc<indexes::SecondaryIndex>> {
+        if let Some(dir) = self.indexes_dir() {
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{}.sql", def.name));
+            let mut tmp_os = path.as_os_str().to_owned();
+            tmp_os.push(".tmp");
+            let tmp = std::path::PathBuf::from(tmp_os);
+            {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&tmp)?;
+                f.write_all(def.definition_sql().as_bytes())?;
+                f.sync_all()?;
+            }
+            std::fs::rename(&tmp, &path)?;
+            crate::partition::sync_dir_best_effort(&dir);
+        }
+        let arc = Arc::new(indexes::SecondaryIndex::new(def.clone()));
+        self.indexes
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(def.name.clone(), Arc::clone(&arc));
+        // Background-build derived structures (sidecars / `.gidx`)
+        // per partition; queries scan individual partitions until
+        // theirs is ready. Best-effort: a missing table (inert
+        // definition) simply never schedules.
+        if let Ok(handle) = self.lookup_table(&def.table) {
+            arc.spawn_build_all(&handle, self.symbol_snapshot());
+        }
+        Ok(arc)
+    }
+
+    /// Drop index `name` (normalized) if present, removing its
+    /// persisted file on disk engines. Returns whether it existed.
+    pub(crate) fn remove_index(&self, name: &str) -> bool {
+        let removed = self
+            .indexes
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name)
+            .is_some();
+        if let Some(dir) = self.indexes_dir() {
+            let path = dir.join(format!("{name}.sql"));
+            let _ = std::fs::remove_file(&path);
+            let mut tmp_os = path.as_os_str().to_owned();
+            tmp_os.push(".tmp");
+            let _ = std::fs::remove_file(std::path::PathBuf::from(tmp_os));
+            crate::partition::sync_dir_best_effort(&dir);
+        }
+        removed
+    }
+
+    /// Drop every index on `table` (DROP TABLE cleanup; the index
+    /// definitions die with their table, PostgreSQL-style).
+    pub(crate) fn remove_indexes_for_table(&self, table: &str) {
+        let names: Vec<String> = self
+            .indexes_for_table(table)
+            .iter()
+            .map(|i| i.def.name.clone())
+            .collect();
+        for name in names {
+            self.remove_index(&name);
+        }
+    }
+
+    /// Retarget every index on `old` to `new` (table RENAME):
+    /// definitions are rewritten (persisted file + fresh registry
+    /// entry with empty caches); index names are unchanged.
+    /// Best-effort on IO failure (the in-memory registry still
+    /// updates; a stale file is rewritten at next rename/create).
+    pub(crate) fn rename_indexes_for_table(&self, old: &str, new: &str) {
+        let arcs = self.indexes_for_table(old);
+        for arc in arcs {
+            let mut def = arc.def.clone();
+            def.table = new.to_string();
+            if let Err(e) = self.store_index(&def) {
+                eprintln!(
+                    "warning: failed to persist renamed index {:?} for table {new:?}: {e}",
+                    def.name
+                );
+                self.indexes
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(
+                        def.name.clone(),
+                        Arc::new(indexes::SecondaryIndex::new(def)),
+                    );
+            }
+        }
+    }
+
+    /// Reconcile index definitions on `table` with an ALTER TABLE
+    /// schema change (DROP COLUMN / RENAME COLUMN / ALTER TYPE),
+    /// driven by stable column ids: a dropped column drops every
+    /// index that references it (PostgreSQL semantics), a retyped
+    /// column (`retyped_ids`) likewise drops its indexes, and a
+    /// renamed column rewrites the definition (persisted file via
+    /// `store_index`, which also schedules a background rebuild).
+    /// Idempotent: safe to re-run on WAL replay of the same alter.
+    /// Called from `schema_alter::apply_alter_table_record` before
+    /// the handle swap publishes, on standalone and replicated
+    /// nodes alike, so definition changes travel with the alter
+    /// record on every node.
+    pub(crate) fn adjust_indexes_for_alter(
+        &self,
+        table: &str,
+        old_schema: &mut [crate::types::ColumnDef],
+        final_schema: &[crate::types::ColumnDef],
+        retyped_ids: &[u32],
+    ) {
+        crate::types::normalize_column_ids(old_schema);
+        for arc in self.indexes_for_table(table) {
+            let def = arc.def.clone();
+            let mut new_columns: Vec<String> = Vec::with_capacity(def.columns.len());
+            let mut drop = false;
+            for col_name in &def.columns {
+                let Some(old) = old_schema
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                else {
+                    drop = true;
+                    break;
+                };
+                if retyped_ids.contains(&old.id) {
+                    drop = true;
+                    break;
+                }
+                match final_schema.iter().find(|c| c.id == old.id) {
+                    Some(fin) => new_columns.push(fin.name.clone()),
+                    None => {
+                        drop = true;
+                        break;
+                    }
+                }
+            }
+            if drop {
+                self.remove_index(&def.name);
+            } else if new_columns != def.columns {
+                let mut new_def = def.clone();
+                new_def.columns = new_columns;
+                if let Err(e) = self.store_index(&new_def) {
+                    eprintln!(
+                        "warning: failed to persist altered index {:?}: {e}",
+                        def.name
+                    );
+                }
+            }
+        }
+    }
+
     /// Replication state, if this engine is a replicated node.
     pub fn replication(&self) -> Option<std::sync::Arc<crate::repl::ReplState>> {
         self.options.replication.clone()
@@ -829,6 +1116,8 @@ impl Engine {
         self.load_views();
         // Same for user-defined functions (`.functions/`).
         self.load_functions();
+        // Same for secondary indexes (`.indexes/`).
+        self.load_indexes();
         Ok(())
     }
 
@@ -960,7 +1249,41 @@ impl Engine {
     ) -> Result<(QueryResult, ExecStats)> {
         let started = std::time::Instant::now();
         let kind = crate::ops::StatementKind::from_sql(sql);
-        match self.execute_with_stats_inner(sql, token) {
+        // A concurrent ALTER/RENAME (notably a Raft follower applying a
+        // schema record) can retire the table handle this statement looked
+        // up between lookup and use. The executor fails with a typed,
+        // pre-write `SchemaChanged`; re-running the statement re-resolves
+        // the handle from the catalog, just as PostgreSQL invalidates and
+        // re-plans a cached plan after a schema change. Without this, a
+        // real client racing an ALTER sees a spurious 40001 (the pgwire
+        // layer retries too, but embedded/engine callers do not). The
+        // bound keeps continuous schema churn finite; explicit
+        // transactions are excluded because staged rows are bound to the
+        // handle they were staged against and cannot be replayed.
+        const SCHEMA_CHANGED_RESOLVE_RETRIES: u32 = 8;
+        let mut attempt = 0u32;
+        let outcome = loop {
+            attempt += 1;
+            match self.execute_with_stats_inner(sql, token.clone()) {
+                // ONLY the catalog stale-handle failure is a plan-cache
+                // miss: the handle was retired before this statement used
+                // it, so no work was done and re-resolving is safe. Every
+                // other `SchemaChanged` (ALTER/SEAL racing a DELETE scan,
+                // commit-time layout changes) is a real abort the caller
+                // must see — retrying it would commit against the wrong
+                // generation and break the race contracts.
+                Err(Error::SchemaChanged(ref msg))
+                    if msg.contains("(stale handle)")
+                        && attempt <= SCHEMA_CHANGED_RESOLVE_RETRIES
+                        && !self.explicit_tx_is_active_current() =>
+                {
+                    std::thread::yield_now();
+                    continue;
+                }
+                other => break other,
+            }
+        };
+        match outcome {
             Ok(v) => {
                 let rows = match &v.0 {
                     QueryResult::Command { tag, rows_affected } if tag == "INSERT" => {
@@ -986,6 +1309,12 @@ impl Engine {
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
         cancel::check_token(token.as_deref())?;
+        #[cfg(any(test, feature = "fault-inject"))]
+        if STALE_HANDLE_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::SchemaChanged(
+                "table \"t\" schema changed (stale handle); retry the statement".to_string(),
+            ));
+        }
         if crate::ops::StatementKind::from_sql(sql).is_write() {
             self.check_writes_allowed()?;
         }
@@ -1121,6 +1450,43 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
+            // SET intervalstyle / datestyle (review tz3/T4): validate
+            // eagerly (22023-style error) instead of accepting bogus
+            // values silently.
+            if w1.eq_ignore_ascii_case("intervalstyle") || w1.eq_ignore_ascii_case("datestyle") {
+                let value = strip_value_prefix(after1);
+                let name = value.trim().trim_matches(|c| c == '\'' || c == '"');
+                if name.eq_ignore_ascii_case("default") {
+                    if w1.eq_ignore_ascii_case("intervalstyle") {
+                        tz::set_current_interval_style(tz::IntervalStyle::Postgres);
+                    } else {
+                        tz::set_current_datestyle("ISO, MDY");
+                    }
+                } else if w1.eq_ignore_ascii_case("intervalstyle") {
+                    match tz::canonical_intervalstyle(name) {
+                        Some(c) => {
+                            tz::set_current_interval_style(
+                                tz::IntervalStyle::parse(&c).unwrap_or(tz::IntervalStyle::Postgres),
+                            );
+                        }
+                        None => {
+                            return Err(crate::error::Error::TypeError(format!(
+                                "invalid value for parameter \"intervalstyle\": \"{name}\""
+                            )))
+                        }
+                    }
+                } else {
+                    match tz::canonical_datestyle(name) {
+                        Some(c) => tz::set_current_datestyle(&c),
+                        None => {
+                            return Err(crate::error::Error::TypeError(format!(
+                                "invalid value for parameter \"datestyle\": \"{name}\""
+                            )))
+                        }
+                    }
+                }
+                return tag("SET");
+            }
             let zone_value: Option<&str> = if w1.eq_ignore_ascii_case("time") {
                 let (w2, after2) = first(after1);
                 if w2.eq_ignore_ascii_case("zone") {
@@ -1156,6 +1522,14 @@ impl Engine {
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")
                     && first(after1).0.eq_ignore_ascii_case("zone"));
+            if w1.eq_ignore_ascii_case("intervalstyle") {
+                tz::set_current_interval_style(tz::IntervalStyle::Postgres);
+                return tag("RESET");
+            }
+            if w1.eq_ignore_ascii_case("datestyle") {
+                tz::set_current_datestyle("ISO, MDY");
+                return tag("RESET");
+            }
             if !is_tz {
                 return Ok(None);
             }
@@ -1167,6 +1541,22 @@ impl Engine {
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")
                     && first(after1).0.eq_ignore_ascii_case("zone"));
+            if w1.eq_ignore_ascii_case("intervalstyle") || w1.eq_ignore_ascii_case("datestyle") {
+                let (label, value) = if w1.eq_ignore_ascii_case("intervalstyle") {
+                    (
+                        "intervalstyle",
+                        tz::current_interval_style().canonical().to_string(),
+                    )
+                } else {
+                    ("datestyle", tz::current_datestyle())
+                };
+                let rs = ResultSet::from_rows(
+                    vec![label.to_string()],
+                    &[SqlType::Text],
+                    vec![vec![Value::Text(value)]],
+                )?;
+                return Ok(Some(QueryResult::Rows(rs)));
+            }
             if !is_tz {
                 return Ok(None);
             }
@@ -1402,7 +1792,16 @@ impl Engine {
         pg_compat::validate_sql_text_shape(sql)?;
         let preparsed = ts_syntax::preparse(sql)?;
         pg_compat::validate_sql_text_shape(&preparsed.sql)?;
-        let statements = Parser::parse_sql(&GenericDialect {}, &preparsed.sql)
+        // Widen `FOR NO KEY UPDATE` / `FOR KEY SHARE` to the
+        // UPDATE/SHARE spellings sqlparser carries (the strength
+        // distinction is documented as collapsed in USER-GUIDE).
+        let lock_sql = pg_compat::rewrite_lock_clause_strengths(&preparsed.sql);
+        // FROM-less locking clauses (`SELECT 1 FOR UPDATE`) are
+        // accepted by PostgreSQL but misparsed by sqlparser
+        // (it eats FOR as a column alias): give them a dummy
+        // FROM source first (see the rewrite's docs).
+        let lock_sql = pg_compat::rewrite_fromless_locking_clause(&lock_sql);
+        let statements = Parser::parse_sql(&GenericDialect {}, &lock_sql)
             .map_err(|e| Error::Parse(e.to_string()))?;
         if statements.len() != 1 {
             return Err(Error::Parse(format!(
@@ -1410,10 +1809,11 @@ impl Engine {
                 statements.len()
             )));
         }
-        let stmt = statements
+        let mut stmt = statements
             .into_iter()
             .next()
             .ok_or_else(|| Error::Parse("expected exactly one SQL statement".into()))?;
+        pg_compat::rewrite_listening_channels(self, &mut stmt);
         pg_compat::validate_expr_depth(&stmt)?;
         Ok((stmt, preparsed.extras))
     }
@@ -1441,6 +1841,7 @@ impl Engine {
             return Ok(plan::LogicalPlan::Vacuum {
                 tables: vacuum.tables,
                 date: vacuum.date,
+                full: vacuum.full,
             });
         }
         if let Some(alter) = extras.alter.take() {
@@ -1469,6 +1870,10 @@ impl Engine {
         dict_override: Option<Arc<SymSnapshot>>,
     ) -> Result<(QueryResult, ExecStats)> {
         let _budget = mem_budget::QueryGuard::enter(self.options.query_memory_limit_bytes);
+        // Scalar evaluation (`pg_notify(...)`) has no engine
+        // handle; install this engine's notify hub for the
+        // statement (see `notify::enter_hub`).
+        let _hub = notify::enter_hub(&self.notify_hub);
         self.execute_parsed_inner(stmt, extras, token, dict_override)
     }
 
@@ -1556,6 +1961,7 @@ impl Engine {
             let plan = plan::LogicalPlan::Vacuum {
                 tables: vacuum.tables,
                 date: vacuum.date,
+                full: vacuum.full,
             };
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
@@ -1649,7 +2055,30 @@ impl Engine {
                         rt.ensure_leader_read_blocking()?;
                     }
                 }
-                let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
+                // Locking clauses (`SELECT ... FOR UPDATE/SHARE/
+                // ...`): acquire before reading (NOWAIT fails
+                // here with 55P03, SKIP LOCKED yields an empty
+                // result at table granularity — see
+                // `sql::locks`). Inside an explicit block the
+                // locks are held to block end; in autocommit they
+                // release with the statement.
+                let lock_guard = self.acquire_select_locks(select, token.as_deref())?;
+                let rs = match lock_guard {
+                    locks::SelectLockOutcome::SkipLocked => {
+                        let names = select.output_names();
+                        let types = select.output_types();
+                        ResultSet::from_rows(names, &types, Vec::new())?
+                    }
+                    locks::SelectLockOutcome::Proceed(guard) => {
+                        // Release on BOTH paths (review N1): an
+                        // execution error (cancel/timeout, runtime
+                        // failure) must not leak this statement's
+                        // autocommit locks until block end.
+                        let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats);
+                        self.release_select_locks(*guard);
+                        rs?
+                    }
+                };
                 // Contract backstop for every SELECT family: never
                 // report success after the deadline/cancel fired,
                 // even if some internal exit (typed-aggregate merge,
@@ -1674,5 +2103,29 @@ impl Engine {
             _ => exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?,
         };
         Ok((result, stats))
+    }
+}
+
+#[cfg(test)]
+mod stale_handle_tests {
+    use super::*;
+
+    #[test]
+    fn execute_re_resolves_a_stale_handle() {
+        let engine = Engine::in_memory();
+        engine.execute("CREATE TABLE t (n LONG)").expect("create");
+        engine
+            .execute("INSERT INTO t VALUES (1), (2)")
+            .expect("insert");
+
+        // Inject exactly one pre-write stale-handle failure. The engine
+        // must re-resolve the catalog handle and complete the statement
+        // instead of surfacing `SchemaChanged` (40001) to the caller.
+        set_stale_handle_once();
+        let rows = match engine.execute("SELECT COUNT(*) FROM t").expect("retry") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(rows[0][0], Value::Long(2));
     }
 }

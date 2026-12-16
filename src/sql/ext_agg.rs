@@ -229,7 +229,7 @@ impl ModeKey {
             Value::Timestamp(ns) | Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
                 ModeKey::Timestamp(*ns)
             }
-            Value::Interval(iv) => ModeKey::Text(crate::sql::tz::format_interval_pg(*iv)),
+            Value::Interval(iv) => ModeKey::Text(crate::sql::tz::format_interval_postgres(*iv)),
             Value::Numeric(d) => ModeKey::Numeric(d.canonical_key()),
             Value::Uuid(u) => ModeKey::Uuid(*u),
         })

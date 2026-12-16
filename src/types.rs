@@ -4,7 +4,7 @@
 //!
 //! | Type      | Null sentinel        |
 //! |-----------|----------------------|
-//! | `Bool`    | *(none — always 0/1)* |
+//! | `Bool`    | `2` (NULL; 0=false, 1=true) |
 //! | `Short`   | [`SHORT_NULL`] (`i16::MIN`) |
 //! | `Int`     | [`INT_NULL`] (`i32::MIN`) |
 //! | `Long`    | [`LONG_NULL`] (`i64::MIN`, q's `0N`) |
@@ -54,6 +54,30 @@ pub const NUMERIC16_NULL: i128 = i128::MIN;
 /// reserves it for NULL and rejects it on value-bearing writes (see
 /// [`docs/design/UUID.md`](../../docs/design/UUID.md)).
 pub const UUID_NULL: crate::uuid::Uuid = crate::uuid::Uuid::from_bytes([0u8; 16]);
+
+/// Storage byte for a NULL boolean. `0`/`1` are false/true; `2` is NULL.
+/// Mirrors the other typed NULL sentinels (SHORT_NULL, LONG_NULL, ...).
+pub const BOOL_NULL: u8 = 2;
+
+/// Decode one stored boolean byte, mapping the NULL sentinel to `None`.
+#[inline]
+pub fn bool_from_stored(v: u8) -> Option<bool> {
+    match v {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Encode an optional boolean into its storage byte.
+#[inline]
+pub fn bool_to_stored(v: Option<bool>) -> u8 {
+    match v {
+        Some(false) => 0,
+        Some(true) => 1,
+        None => BOOL_NULL,
+    }
+}
 /// Suffix separating a variable numeric column's blob file from its
 /// offsets file. `~` cannot appear in a validated column name, so no
 /// column file can collide with a generated blob name (design §5.4).
@@ -1608,7 +1632,7 @@ pub(crate) fn write_schema_file_with_header(
 /// `Symbol` vectors carry raw dictionary indexes and are validated against it.
 #[derive(Debug, Clone)]
 pub enum ColumnData {
-    /// Bool values, each 0 or 1.
+    /// Bool bytes: 0 = false, 1 = true, [`BOOL_NULL`] = NULL.
     Bool(Vec<u8>),
     /// Short values; [`SHORT_NULL`] is null.
     Short(Vec<i16>),

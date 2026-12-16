@@ -11,6 +11,7 @@
 //! shape of the parsed statement.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use sqlparser::ast as sast;
 
@@ -1630,9 +1631,25 @@ fn format_ts_full(ns: i64) -> String {
 pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Statement) -> Result<()> {
     let mut alias_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     collect_table_aliases_stmt(stmt, &mut alias_map);
+    // Preserve the `tableoid` output name on unaliased projections before
+    // the expression walker rewrites the reference into a bare OID literal.
+    // PostgreSQL exposes the system column under that name, and clients such
+    // as pg_dump look it up with `PQfnumber(res, "tableoid")`; a literal name
+    // (e.g. `100000`) makes that lookup fail and crash the client.
+    name_tableoid_projections_stmt(stmt);
     let catalog_only = statement_is_catalog_only(stmt);
+    // The relation an unqualified `tableoid` resolves to (pg_dump's pg_type
+    // query uses a bare `tableoid`, not `<alias>.tableoid`). Resolve it once
+    // from the outermost FROM relation so the expression walker can fold it.
+    let bare_tableoid_oid = first_from_table(stmt).map(|base| {
+        if is_virtual_name(&base) {
+            pg_relation_oid(&base).unwrap_or_else(|| virtual_oid(&base))
+        } else {
+            table_oid(engine, &base)
+        }
+    });
     walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
-        rewrite_expr(engine, expr, &alias_map, catalog_only);
+        rewrite_expr(engine, expr, &alias_map, catalog_only, bare_tableoid_oid);
         Ok(())
     })?;
     // Table-valued functions, SELECT-list SRFs, correlated-subquery
@@ -1643,6 +1660,157 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     rewrite_generate_series(stmt);
     rewrite_correlated(stmt);
     Ok(())
+}
+
+/// Name unaliased `<qual>.tableoid` projections `tableoid` so the
+/// output column keeps the PostgreSQL system-column name after the
+/// expression rewrite replaces the reference with a bare OID literal.
+fn name_tableoid_projections_stmt(stmt: &mut sast::Statement) {
+    match stmt {
+        sast::Statement::Query(q) => name_tableoid_query(q),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = ins.source.as_mut() {
+                name_tableoid_query(src);
+            }
+            if let Some(ret) = ins.returning.as_mut() {
+                name_tableoid_items(ret);
+            }
+        }
+        sast::Statement::Update(upd) => {
+            if let Some(ret) = upd.returning.as_mut() {
+                name_tableoid_items(ret);
+            }
+        }
+        sast::Statement::Delete(del) => {
+            if let Some(ret) = del.returning.as_mut() {
+                name_tableoid_items(ret);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn name_tableoid_query(q: &mut sast::Query) {
+    if let Some(with) = q.with.as_mut() {
+        for cte in with.cte_tables.iter_mut() {
+            name_tableoid_query(&mut cte.query);
+        }
+    }
+    name_tableoid_setexpr(&mut q.body);
+}
+
+fn name_tableoid_setexpr(body: &mut sast::SetExpr) {
+    match body {
+        sast::SetExpr::Select(sel) => name_tableoid_items(&mut sel.projection),
+        sast::SetExpr::Query(q) => name_tableoid_query(q),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            name_tableoid_setexpr(left);
+            name_tableoid_setexpr(right);
+        }
+        _ => {}
+    }
+}
+
+fn is_tableoid_ref(e: &sast::Expr) -> bool {
+    match e {
+        sast::Expr::CompoundIdentifier(parts) => {
+            parts.len() >= 2
+                && parts
+                    .last()
+                    .is_some_and(|p| p.value.eq_ignore_ascii_case("tableoid"))
+        }
+        // pg_dump's pg_type query selects a bare `tableoid` (no alias).
+        sast::Expr::Identifier(id) => id.value.eq_ignore_ascii_case("tableoid"),
+        _ => false,
+    }
+}
+
+fn name_tableoid_items(items: &mut [sast::SelectItem]) {
+    for item in items.iter_mut() {
+        if let sast::SelectItem::UnnamedExpr(e) = item {
+            if is_tableoid_ref(e) {
+                let expr = e.clone();
+                *item = sast::SelectItem::ExprWithAlias {
+                    expr,
+                    alias: sast::Ident::new("tableoid".to_string()),
+                };
+            }
+        }
+    }
+}
+
+/// Base name of the first FROM relation in statement order — the relation
+/// an unqualified `tableoid` system-column reference resolves to (e.g.
+/// `pg_dump`'s `SELECT tableoid, ... FROM pg_type`).
+fn first_from_table(stmt: &sast::Statement) -> Option<String> {
+    match stmt {
+        sast::Statement::Query(q) => first_from_query(q),
+        sast::Statement::Insert(ins) => ins.source.as_ref().and_then(|q| first_from_query(q)),
+        _ => None,
+    }
+}
+
+fn first_from_query(q: &sast::Query) -> Option<String> {
+    first_from_setexpr(&q.body)
+}
+
+fn first_from_setexpr(body: &sast::SetExpr) -> Option<String> {
+    match body {
+        sast::SetExpr::Select(sel) => sel.from.iter().find_map(first_from_twj),
+        sast::SetExpr::Query(q) => first_from_query(q),
+        sast::SetExpr::SetOperation { left, .. } => first_from_setexpr(left),
+        _ => None,
+    }
+}
+
+fn first_from_twj(twj: &sast::TableWithJoins) -> Option<String> {
+    first_from_tf(&twj.relation)
+}
+
+fn first_from_tf(tf: &sast::TableFactor) -> Option<String> {
+    match tf {
+        sast::TableFactor::Table { name, .. } => name.0.last().and_then(|p| match p {
+            sast::ObjectNamePart::Identifier(id) => Some(id.value.to_ascii_lowercase()),
+            _ => None,
+        }),
+        sast::TableFactor::Derived { subquery, .. } => first_from_query(subquery),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => first_from_twj(table_with_joins),
+        _ => None,
+    }
+}
+
+/// Whether a query's outermost SELECT has an `unnest(...)` table function
+/// in its FROM (correlated when its argument references an outer row).
+fn query_from_has_unnest(q: &sast::Query) -> bool {
+    match &*q.body {
+        sast::SetExpr::Select(sel) => sel.from.iter().any(|twj| {
+            tf_has_unnest(&twj.relation) || twj.joins.iter().any(|j| tf_has_unnest(&j.relation))
+        }),
+        _ => false,
+    }
+}
+
+fn tf_has_unnest(tf: &sast::TableFactor) -> bool {
+    match tf {
+        sast::TableFactor::Table { name, .. } => name
+            .0
+            .last()
+            .and_then(|p| match p {
+                sast::ObjectNamePart::Identifier(id) => {
+                    Some(id.value.eq_ignore_ascii_case("unnest"))
+                }
+                _ => None,
+            })
+            .unwrap_or(false),
+        sast::TableFactor::TableFunction { expr, .. } => {
+            matches!(expr, sast::Expr::Function(f) if func_last_name(f).eq_ignore_ascii_case("unnest"))
+        }
+        // `FROM unnest(...)` parses as its own TableFactor variant.
+        sast::TableFactor::UNNEST { .. } => true,
+        _ => false,
+    }
 }
 
 /// Collect `alias -> base table name` (lowercased) for base-table
@@ -1899,6 +2067,541 @@ fn generate_series_values(expr: &sast::Expr) -> Option<sast::Query> {
     }
     let nums = fn_arg_ints(&f.args)?;
     generate_series_values_from_nums(&nums)
+}
+
+/// Widen the PostgreSQL-only locking-clause strengths sqlparser
+/// cannot represent (`FOR NO KEY UPDATE`, `FOR KEY SHARE`) to
+/// the `FOR UPDATE` / `FOR SHARE` spellings it parses. The
+/// strength distinction collapses (documented in USER-GUIDE):
+/// `NO KEY UPDATE` locks as `UPDATE` and `KEY SHARE` as `SHARE`
+/// — strictly stronger, never weaker, so a lock that PostgreSQL
+/// would grant may block here, but never the reverse. Word
+/// sequences inside strings, quoted identifiers, comments and
+/// dollar-quoted literals are left untouched.
+pub(crate) fn rewrite_lock_clause_strengths(sql: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("no key") && !lower.contains("key share") {
+        return sql.to_string();
+    }
+    #[derive(PartialEq)]
+    enum St {
+        Normal,
+        Single,
+        Double,
+        LineComment,
+        BlockComment(usize),
+        Dollar(Vec<u8>),
+    }
+    fn dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut i = start + 1;
+        if bytes.get(i) == Some(&b'$') {
+            return Some(2);
+        }
+        if !matches!(bytes.get(i), Some(b) if b.is_ascii_alphabetic() || *b == b'_') {
+            return None;
+        }
+        while let Some(b) = bytes.get(i) {
+            if b.is_ascii_alphanumeric() || *b == b'_' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if bytes.get(i) == Some(&b'$') {
+            Some(i + 1 - start)
+        } else {
+            None
+        }
+    }
+    let bytes = sql.as_bytes();
+    let mut words: Vec<(usize, usize, String)> = Vec::new();
+    let mut state = St::Normal;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match &state {
+            St::Normal => {
+                let b = bytes[i];
+                if b == b'\'' {
+                    state = St::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    state = St::Double;
+                    i += 1;
+                } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    state = St::LineComment;
+                    i += 2;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(1);
+                    i += 2;
+                } else if b == b'$' {
+                    match dollar_tag(bytes, i) {
+                        Some(tag_len) => {
+                            state = St::Dollar(bytes[i..i + tag_len].to_vec());
+                            i += tag_len;
+                        }
+                        None => i += 1,
+                    }
+                } else if b.is_ascii_alphabetic() || b == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    words.push((start, i, sql[start..i].to_ascii_lowercase()));
+                } else {
+                    i += 1;
+                }
+            }
+            St::Single => {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        state = St::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            St::Double => {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                    } else {
+                        state = St::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            St::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = St::Normal;
+                }
+                i += 1;
+            }
+            St::BlockComment(depth) => {
+                let d = *depth;
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(d + 1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state = if d <= 1 {
+                        St::Normal
+                    } else {
+                        St::BlockComment(d - 1)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            St::Dollar(tag) => {
+                if bytes[i..].starts_with(tag.as_slice()) {
+                    i += tag.len();
+                    state = St::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    // Replace non-overlapping FOR-led sequences.
+    let mut replacements: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut w = 0usize;
+    while w < words.len() {
+        if words[w].2 == "for"
+            && w + 3 < words.len()
+            && words[w + 1].2 == "no"
+            && words[w + 2].2 == "key"
+            && words[w + 3].2 == "update"
+        {
+            replacements.push((words[w].0, words[w + 3].1, "FOR UPDATE"));
+            w += 4;
+        } else if words[w].2 == "for"
+            && w + 2 < words.len()
+            && words[w + 1].2 == "key"
+            && words[w + 2].2 == "share"
+        {
+            replacements.push((words[w].0, words[w + 2].1, "FOR SHARE"));
+            w += 3;
+        } else {
+            w += 1;
+        }
+    }
+    if replacements.is_empty() {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut cursor = 0usize;
+    for (start, end, text) in replacements {
+        out.push_str(&sql[cursor..start]);
+        out.push_str(text);
+        cursor = end;
+    }
+    out.push_str(&sql[cursor..]);
+    out
+}
+
+/// Make a FROM-less locking clause (`SELECT 1 FOR UPDATE`, which
+/// PostgreSQL accepts) parseable by sqlparser: without a FROM
+/// clause sqlparser consumes the `FOR` as a bare column alias
+/// and then chokes on `UPDATE`. For every `SELECT` scope that has
+/// a top-level locking clause and no top-level `FROM` (including
+/// scalar subqueries), insert a dummy one-row FROM source before
+/// the first clause keyword (`SELECT 1 FROM (SELECT 1 AS ...) AS
+/// ... FOR UPDATE`). The dummy source contributes no locked table
+/// (lock acquisition resolves real tables only) and cannot be
+/// referenced by the FROM-less projection. Set operations are left
+/// unchanged (locking clauses on them are rejected at plan time).
+pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
+    #[derive(PartialEq)]
+    enum St {
+        Normal,
+        Single,
+        Double,
+        LineComment,
+        BlockComment(usize),
+        Dollar(Vec<u8>),
+    }
+    fn dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start) == Some(&b'$') {
+            if !matches!(bytes.get(start + 1), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+                && bytes.get(start + 1) != Some(&b'$')
+            {
+                return None;
+            }
+            let mut i = start + 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'$') {
+                Some(i + 1 - start)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum TokKind {
+        Word,
+        LParen,
+        RParen,
+        Semi,
+    }
+    struct Tok {
+        start: usize,
+        kind: TokKind,
+        /// Paren nesting *inside* which this token sits (a closing
+        /// paren is recorded at the outer level).
+        depth: i32,
+        /// Lowercase unquoted word (empty for punctuation).
+        word: String,
+    }
+    let bytes = sql.as_bytes();
+    let mut tokens: Vec<Tok> = Vec::new();
+    let mut state = St::Normal;
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match &state {
+            St::Normal => {
+                let b = bytes[i];
+                if b == b'\'' {
+                    state = St::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    state = St::Double;
+                    i += 1;
+                } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    state = St::LineComment;
+                    i += 2;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(1);
+                    i += 2;
+                } else if b == b'$' {
+                    match dollar_tag(bytes, i) {
+                        Some(tag_len) => {
+                            state = St::Dollar(bytes[i..i + tag_len].to_vec());
+                            i += tag_len;
+                        }
+                        None => i += 1,
+                    }
+                } else if b == b'(' {
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::LParen,
+                        depth,
+                        word: String::new(),
+                    });
+                    depth += 1;
+                    i += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::RParen,
+                        depth,
+                        word: String::new(),
+                    });
+                    i += 1;
+                } else if b == b';' {
+                    tokens.push(Tok {
+                        start: i,
+                        kind: TokKind::Semi,
+                        depth,
+                        word: String::new(),
+                    });
+                    i += 1;
+                } else if b.is_ascii_alphabetic() || b == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    tokens.push(Tok {
+                        start,
+                        kind: TokKind::Word,
+                        depth,
+                        word: sql[start..i].to_ascii_lowercase(),
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+            St::Single => {
+                if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\'' {
+                        state = St::Normal;
+                    }
+                    i += 1;
+                }
+            }
+            St::Double => {
+                if bytes[i] == b'"' && bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                } else {
+                    if bytes[i] == b'"' {
+                        state = St::Normal;
+                    }
+                    i += 1;
+                }
+            }
+            St::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = St::Normal;
+                }
+                i += 1;
+            }
+            St::BlockComment(d) => {
+                let d = *d;
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = St::BlockComment(d + 1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state = if d <= 1 {
+                        St::Normal
+                    } else {
+                        St::BlockComment(d - 1)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            St::Dollar(tag) => {
+                if bytes[i..].starts_with(tag.as_slice()) {
+                    i += tag.len();
+                    state = St::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    let mut inserts: Vec<usize> = Vec::new();
+    for sel_idx in 0..tokens.len() {
+        if tokens[sel_idx].kind != TokKind::Word || tokens[sel_idx].word != "select" {
+            continue;
+        }
+        let base = tokens[sel_idx].depth;
+        // Scope ends at the enclosing `)` or at a top-level `;`.
+        let end = ((sel_idx + 1)..tokens.len())
+            .find(|&j| {
+                tokens[j].depth < base
+                    || (tokens[j].kind == TokKind::Semi && tokens[j].depth == base)
+            })
+            .unwrap_or(tokens.len());
+        let direct: Vec<usize> = (sel_idx..end)
+            .filter(|&k| tokens[k].depth == base)
+            .collect();
+        if direct
+            .iter()
+            .any(|&k| tokens[k].kind == TokKind::Word && tokens[k].word == "from")
+        {
+            continue;
+        }
+        if direct.iter().any(|&k| {
+            tokens[k].kind == TokKind::Word
+                && matches!(tokens[k].word.as_str(), "union" | "intersect" | "except")
+        }) {
+            continue;
+        }
+        let mut has_lock = false;
+        for &k in &direct {
+            if tokens[k].kind == TokKind::Word && tokens[k].word == "for" {
+                if let Some(next) = tokens.get(k + 1) {
+                    if next.kind == TokKind::Word
+                        && next.depth == base
+                        && (next.word == "update" || next.word == "share")
+                    {
+                        has_lock = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !has_lock {
+            continue;
+        }
+        const CLAUSE_WORDS: &[&str] = &[
+            "from",
+            "where",
+            "group",
+            "having",
+            "window",
+            "order",
+            "limit",
+            "offset",
+            "fetch",
+            "for",
+            "union",
+            "intersect",
+            "except",
+        ];
+        let Some(first_clause) = direct.iter().copied().find(|&k| {
+            tokens[k].kind == TokKind::Word && CLAUSE_WORDS.contains(&tokens[k].word.as_str())
+        }) else {
+            continue;
+        };
+        let pos = tokens[first_clause].start;
+        if !inserts.contains(&pos) {
+            inserts.push(pos);
+        }
+    }
+    if inserts.is_empty() {
+        return sql.to_string();
+    }
+    inserts.sort_unstable();
+    let mut out = String::with_capacity(sql.len() + inserts.len() * 64);
+    let mut cursor = 0usize;
+    for pos in inserts {
+        out.push_str(&sql[cursor..pos]);
+        out.push_str(" FROM (SELECT 1 AS _esuyo_lock_one) AS _esuyo_lock_src ");
+        cursor = pos;
+    }
+    out.push_str(&sql[cursor..]);
+    out
+}
+
+/// Rewrite `FROM pg_listening_channels()` table factors to a
+/// derived table over the calling session's current channels
+/// (the function is session state, so the rows must be baked at
+/// parse time for this statement, like `generate_series`).
+pub(crate) fn rewrite_listening_channels(engine: &crate::Engine, stmt: &mut sast::Statement) {
+    let channels = engine.notify_listening_current();
+    let mut sql = String::new();
+    if channels.is_empty() {
+        sql.push_str("SELECT NULL AS pg_listening_channels WHERE false");
+    } else {
+        for (i, ch) in channels.iter().enumerate() {
+            let esc = ch.replace('\'', "''");
+            if i == 0 {
+                sql.push_str(&format!("SELECT '{esc}' AS pg_listening_channels"));
+            } else {
+                sql.push_str(&format!(" UNION ALL SELECT '{esc}'"));
+            }
+        }
+    }
+    let Some(values_q) = parse_query_sql(&sql) else {
+        return;
+    };
+    fn walk_tf(tf: &mut sast::TableFactor, template: &sast::Query) {
+        let hit = match tf {
+            sast::TableFactor::TableFunction {
+                expr: sast::Expr::Function(f),
+                ..
+            } => func_last_name(f) == "pg_listening_channels",
+            sast::TableFactor::Function { name, .. } => {
+                object_name_last_lower(name) == "pg_listening_channels"
+            }
+            // sqlparser 0.64 parses `FROM pg_listening_channels()`
+            // as a Table factor with args (see tf_walk_tf), not
+            // TableFunction — match that shape too.
+            sast::TableFactor::Table { name, args, .. } => {
+                args.is_some() && object_name_last_lower(name) == "pg_listening_channels"
+            }
+            _ => false,
+        };
+        if hit {
+            let alias = match tf {
+                sast::TableFactor::TableFunction { alias, .. } => alias.take(),
+                sast::TableFactor::Function { alias, .. } => alias.take(),
+                sast::TableFactor::Table { alias, .. } => alias.take(),
+                _ => None,
+            };
+            *tf = sast::TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(template.clone()),
+                alias,
+                sample: None,
+            };
+        }
+    }
+    fn walk_twj(tfj: &mut sast::TableWithJoins, template: &sast::Query) {
+        walk_tf(&mut tfj.relation, template);
+        for j in &mut tfj.joins {
+            walk_tf(&mut j.relation, template);
+        }
+    }
+    fn walk_set(body: &mut sast::SetExpr, template: &sast::Query) {
+        match body {
+            sast::SetExpr::Select(sel) => {
+                for tfj in sel.from.iter_mut() {
+                    walk_twj(tfj, template);
+                }
+            }
+            sast::SetExpr::Query(q) => walk_query(q, template),
+            sast::SetExpr::SetOperation { left, right, .. } => {
+                walk_set(left, template);
+                walk_set(right, template);
+            }
+            _ => {}
+        }
+    }
+    fn walk_query(q: &mut sast::Query, template: &sast::Query) {
+        if let Some(with) = &mut q.with {
+            for cte in with.cte_tables.iter_mut() {
+                walk_query(&mut cte.query, template);
+            }
+        }
+        walk_set(&mut q.body, template);
+    }
+    match stmt {
+        sast::Statement::Query(q) => walk_query(q, &values_q),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = &mut ins.source {
+                walk_query(src, &values_q);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn rewrite_generate_series(stmt: &mut sast::Statement) {
@@ -3071,33 +3774,195 @@ fn long_literal_expr(v: i64) -> sast::Expr {
     sast::Expr::Value(sast::Value::Number(v.to_string(), false).into())
 }
 
+/// Format a nanosecond count as seconds with exactly six fractional
+/// digits (the PostgreSQL `extract` scale for epoch/second fields,
+/// which are microsecond-quantized), rounding half away from zero.
+fn format_seconds_scale6(ns: i128) -> String {
+    let us_abs = (ns.unsigned_abs() + 500) / 1_000;
+    let sign = if ns < 0 && us_abs > 0 { "-" } else { "" };
+    format!("{sign}{}.{:06}", us_abs / 1_000_000, us_abs % 1_000_000)
+}
+
+fn numeric_literal_expr(text: String) -> sast::Expr {
+    sast::Expr::Value(sast::Value::Number(text, false).into())
+}
+
+/// `CAST(<v> AS NUMERIC)` over a long literal (the `extract` result
+/// shape for whole-unit fields).
+fn numeric_long_expr(v: i64) -> sast::Expr {
+    sast::Expr::Cast {
+        kind: sast::CastKind::DoubleColon,
+        expr: Box::new(long_literal_expr(v)),
+        data_type: sast::DataType::Numeric(sast::ExactNumberInfo::None),
+        format: None,
+    }
+}
+
 /// `extract(field FROM interval …)` / `date_part(field, interval …)`
 /// rewritten over a known nanosecond length. Returns `None` for
-/// fields this does not cover (left to fail as before).
-fn interval_extract_expr(field: &str, ns: i64) -> Option<sast::Expr> {
+/// fields this does not cover (left to fail as before). `extract`
+/// yields numeric (epoch/second at scale 6); `date_part` yields
+/// double precision, as in PostgreSQL.
+fn interval_extract_expr(field: &str, ns: i64, numeric: bool) -> Option<sast::Expr> {
     const SEC: i128 = 1_000_000_000;
     let total = i128::from(ns);
     let day = 86_400 * SEC;
+    let whole = |v: i64| {
+        if numeric {
+            numeric_long_expr(v)
+        } else {
+            long_literal_expr(v)
+        }
+    };
     Some(match field.to_ascii_lowercase().trim() {
-        "epoch" => interval_seconds_expr(ns),
-        "day" | "days" => long_literal_expr((total / day) as i64),
-        "hour" | "hours" => long_literal_expr(((total % day) / (3_600 * SEC)) as i64),
-        "minute" | "minutes" => long_literal_expr(((total % (3_600 * SEC)) / (60 * SEC)) as i64),
+        "epoch" => {
+            if numeric {
+                numeric_literal_expr(format_seconds_scale6(total))
+            } else {
+                interval_seconds_expr(ns)
+            }
+        }
+        "day" | "days" => whole((total / day) as i64),
+        "hour" | "hours" => whole(((total % day) / (3_600 * SEC)) as i64),
+        "minute" | "minutes" => whole(((total % (3_600 * SEC)) / (60 * SEC)) as i64),
         "second" | "seconds" => {
-            let rem = (total % (60 * SEC)) as f64 / SEC as f64;
-            sast::Expr::Value(
-                sast::Value::Number(
+            if numeric {
+                numeric_literal_expr(format_seconds_scale6(total % (60 * SEC)))
+            } else {
+                let rem = (total % (60 * SEC)) as f64 / SEC as f64;
+                numeric_literal_expr(
                     format!("{rem:.9}")
                         .trim_end_matches('0')
                         .trim_end_matches('.')
                         .to_string(),
-                    false,
                 )
-                .into(),
-            )
+            }
         }
         _ => return None,
     })
+}
+
+/// Literal string / numeric-oid argument of a size-function call
+/// (unwrapping `'x'::regclass` casts). Numeric arguments come back
+/// prefixed `\0oid:` so the caller can resolve synthetic oids.
+fn size_arg_literal(expr: &sast::Expr) -> Option<String> {
+    match expr {
+        sast::Expr::Value(v) => match &v.value {
+            sast::Value::SingleQuotedString(s) | sast::Value::DoubleQuotedString(s) => {
+                Some(s.clone())
+            }
+            sast::Value::Number(n, _) => Some(format!("\0oid:{n}")),
+            _ => None,
+        },
+        sast::Expr::Cast { expr, .. } => size_arg_literal(expr),
+        _ => None,
+    }
+}
+
+/// Total bytes of every file under a partition directory tree.
+fn dir_tree_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => stack.push(path),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// Bytes of `handle`'s on-disk partition data (0 for mem tables).
+fn table_dir_bytes(handle: &super::catalog::TableHandle) -> u64 {
+    if handle.is_in_memory() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(dates) = handle.list_dates() {
+        for date in dates {
+            if let Ok(snap) = handle.disk_snapshot(date) {
+                total += dir_tree_bytes(snap.partition.path());
+            }
+        }
+    }
+    total
+}
+
+/// Measured byte count for a `pg_*_size('<name-or-oid>')` literal
+/// call, or `None` to keep the scalar-stub fallback.
+fn pg_size_literal(engine: &crate::Engine, fname: &str, arg: &sast::Expr) -> Option<u64> {
+    let raw = size_arg_literal(arg)?;
+    // Resolve the argument to (index arc, table handle) — exactly
+    // one of them where the name/oid is known.
+    let (index_arc, table_handle) = if let Some(oid_s) = raw.strip_prefix("\0oid:") {
+        let oid: i64 = oid_s.parse().ok()?;
+        if (600_000..600_000 + engine.all_indexes().len() as i64).contains(&oid) {
+            let arc = engine
+                .all_indexes()
+                .into_iter()
+                .nth((oid - 600_000) as usize)?;
+            let handle = engine.lookup_table(&arc.def.table).ok()?;
+            (Some(arc), Some(handle))
+        } else {
+            return None;
+        }
+    } else {
+        let name = raw.rsplit('.').next().unwrap_or(&raw);
+        match engine
+            .all_indexes()
+            .into_iter()
+            .find(|i| i.def.name.eq_ignore_ascii_case(name))
+        {
+            Some(arc) => {
+                let handle = engine.lookup_table(&arc.def.table).ok()?;
+                (Some(arc), Some(handle))
+            }
+            None => match engine.lookup_table(name) {
+                Ok(handle) => (None, Some(handle)),
+                Err(_) => return None,
+            },
+        }
+    };
+    let index_bytes = |arc: &Arc<super::indexes::SecondaryIndex>,
+                       h: &super::catalog::TableHandle| { arc.disk_bytes(h) };
+    match fname {
+        "pg_relation_size" => match (&index_arc, &table_handle) {
+            (Some(arc), Some(h)) => Some(index_bytes(arc, h)),
+            (None, Some(h)) => Some(table_dir_bytes(h)),
+            _ => None,
+        },
+        "pg_table_size" => match (&index_arc, &table_handle) {
+            (None, Some(h)) => Some(table_dir_bytes(h)),
+            _ => None,
+        },
+        "pg_indexes_size" => {
+            let h = table_handle?;
+            let mut total = 0u64;
+            for arc in engine.indexes_for_table(h.name()) {
+                total += index_bytes(&arc, &h);
+            }
+            Some(total)
+        }
+        "pg_total_relation_size" => match (&index_arc, &table_handle) {
+            (Some(arc), Some(h)) => Some(index_bytes(arc, h)),
+            (None, Some(h)) => {
+                let mut total = table_dir_bytes(h);
+                for arc in engine.indexes_for_table(h.name()) {
+                    total += index_bytes(&arc, h);
+                }
+                Some(total)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn rewrite_expr(
@@ -3105,7 +3970,21 @@ fn rewrite_expr(
     expr: &mut sast::Expr,
     alias_map: &std::collections::HashMap<String, String>,
     catalog_only: bool,
+    bare_tableoid_oid: Option<i64>,
 ) {
+    // Bare `tableoid` (pg_dump's pg_type query): PostgreSQL exposes the
+    // system column without a qualifier when the FROM has a single base
+    // relation. Fold it to that relation's real catalog OID. Only do this
+    // for catalog-only statements so an ordinary user query keeps its
+    // original "unknown column" error.
+    if let sast::Expr::Identifier(id) = expr {
+        if catalog_only && id.value.eq_ignore_ascii_case("tableoid") {
+            if let Some(oid) = bare_tableoid_oid {
+                *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
+                return;
+            }
+        }
+    }
     // `alias.tableoid`: PostgreSQL exposes every relation's own oid as
     // the system column `tableoid`, but our virtual catalogs have no
     // such column. When the qualifier maps to a base table, substitute
@@ -3120,12 +3999,50 @@ fn rewrite_expr(
             let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
             if let Some(base) = alias_map.get(&qual) {
                 let oid = if is_virtual_name(base.as_str()) {
-                    virtual_oid(base)
+                    // pg_dump registers catalog objects under PostgreSQL's
+                    // built-in relation OIDs (e.g. NamespaceRelationId=2615)
+                    // and looks them up with those same constants, so the
+                    // `tableoid` column must carry the real OID, not our
+                    // internal 100000+ virtual OID.
+                    pg_relation_oid(base).unwrap_or_else(|| virtual_oid(base))
                 } else {
                     table_oid(engine, base)
                 };
                 *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
                 return;
+            }
+        }
+    }
+    // Size functions with a literal relation argument fold to the
+    // measured byte count at rewrite time (the scalar stubs in
+    // `expr.rs` have no engine access and return a placeholder):
+    // `pg_relation_size('<index>')` reports the index sidecar /
+    // `.gidx` bytes, `pg_indexes_size('<table>')` the sum over the
+    // table's indexes, table forms report partition-directory
+    // bytes. Non-literal arguments keep the stub behavior.
+    if let sast::Expr::Function(f) = expr {
+        let fname = f
+            .name
+            .0
+            .last()
+            .map(|p| match p {
+                sast::ObjectNamePart::Identifier(i) => i.value.to_ascii_lowercase(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        if matches!(
+            fname.as_str(),
+            "pg_relation_size" | "pg_table_size" | "pg_indexes_size" | "pg_total_relation_size"
+        ) {
+            let first_arg = match &f.args {
+                sast::FunctionArguments::List(list) => list.args.first(),
+                _ => None,
+            };
+            if let Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(arg))) = first_arg {
+                if let Some(bytes) = pg_size_literal(engine, &fname, arg) {
+                    *expr = sast::Expr::Value(sast::Value::Number(bytes.to_string(), false).into());
+                    return;
+                }
             }
         }
     }
@@ -3166,7 +4083,7 @@ fn rewrite_expr(
     } = expr
     {
         if let Some(ns) = interval_literal_ns(inner) {
-            if let Some(replacement) = interval_extract_expr(&field.to_string(), ns) {
+            if let Some(replacement) = interval_extract_expr(&field.to_string(), ns, true) {
                 *expr = replacement;
                 return;
             }
@@ -3199,7 +4116,34 @@ fn rewrite_expr(
     if let sast::Expr::Subquery(q) = expr {
         let text = q.to_string().to_ascii_lowercase();
         if text.contains("relkind") && text.contains("typrelid") && text.contains("pg_class") {
-            *expr = sast::Expr::Value(sast::Value::Boolean(false).into());
+            // pgjdbc selects a boolean comparison (`relkind = 'c'`), while
+            // pg_dump's pg_type query selects the bare `relkind` column
+            // (text) inside a CASE. Preserve each shape's result type so
+            // the surrounding CASE/coalesce branches still unify.
+            let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            let is_bool_cmp = compact.contains("relkind=")
+                || compact.contains("=relkind")
+                || compact.contains("relkind<>")
+                || compact.contains("relkind!=");
+            if is_bool_cmp {
+                *expr = sast::Expr::Value(sast::Value::Boolean(false).into());
+            } else {
+                // Every virtual pg_type row has typrelid = 0, so the CASE
+                // ELSE arm is never reached; a text placeholder keeps the
+                // branches type-compatible without a correlated subquery.
+                *expr = sast::Expr::Value(sast::Value::SingleQuotedString(" ".to_string()).into());
+            }
+            return;
+        }
+    }
+    // pg_dump's pg_attribute query uses correlated scalar subqueries over
+    // `unnest(a.attoptions)` (the attoptions/attversion columns). Our
+    // virtual catalog carries no per-attribute options, so the correct
+    // result is NULL; degrade instead of failing to plan a correlated
+    // table function the executor cannot evaluate.
+    if let sast::Expr::Subquery(q) = expr {
+        if catalog_only && query_from_has_unnest(q) {
+            *expr = sast::Expr::Value(sast::Value::Null.into());
             return;
         }
     }
@@ -3263,17 +4207,40 @@ fn rewrite_expr(
                 sast::AccessExpr::Subscript(sast::Subscript::Index { index }) => {
                     let root_ref: &sast::Expr = root;
                     let idx_ref: &sast::Expr = index;
-                    let elem = match (literal_array_elems(root_ref), literal_int(idx_ref)) {
-                        (Some(elems), Some(pos)) if pos >= 1 => elems
-                            .get((pos - 1) as usize)
-                            .cloned()
-                            .unwrap_or_else(null_expr),
-                        // Non-literal subscript of a catalog array/vector
-                        // column (e.g. `indkey[pos]`): resolve the element at
-                        // runtime instead of collapsing to NULL (review R4).
-                        _ => make_call("__array_elem", vec![root_ref.clone(), idx_ref.clone()]),
-                    };
-                    Some(elem)
+                    // pg_dump's `typname[0] = '_'` uses PostgreSQL's 0-based
+                    // subscript on the `name` type, yielding the first
+                    // character as text. `__array_elem` is 1-based and typed
+                    // Long, which would wrongly coerce `'_'` to bigint.
+                    let is_typname = matches!(
+                        root_ref,
+                        sast::Expr::Identifier(id) if id.value.eq_ignore_ascii_case("typname")
+                    );
+                    if is_typname && literal_int(idx_ref) == Some(0) {
+                        Some(make_call(
+                            "substring",
+                            vec![
+                                root_ref.clone(),
+                                sast::Expr::Value(
+                                    sast::Value::Number("1".to_string(), false).into(),
+                                ),
+                                sast::Expr::Value(
+                                    sast::Value::Number("1".to_string(), false).into(),
+                                ),
+                            ],
+                        ))
+                    } else {
+                        let elem = match (literal_array_elems(root_ref), literal_int(idx_ref)) {
+                            (Some(elems), Some(pos)) if pos >= 1 => elems
+                                .get((pos - 1) as usize)
+                                .cloned()
+                                .unwrap_or_else(null_expr),
+                            // Non-literal subscript of a catalog array/vector
+                            // column (e.g. `indkey[pos]`): resolve the element at
+                            // runtime instead of collapsing to NULL (review R4).
+                            _ => make_call("__array_elem", vec![root_ref.clone(), idx_ref.clone()]),
+                        };
+                        Some(elem)
+                    }
                 }
                 sast::AccessExpr::Dot(field) => {
                     let fname = dot_field_name(field);
@@ -3338,7 +4305,7 @@ fn rewrite_expr(
                 if arg_exprs.len() == 2 {
                     if let Some(field) = literal_string(arg_exprs[0]) {
                         if let Some(ns) = interval_literal_ns(arg_exprs[1]) {
-                            if let Some(replacement) = interval_extract_expr(&field, ns) {
+                            if let Some(replacement) = interval_extract_expr(&field, ns, false) {
                                 *expr = replacement;
                                 return;
                             }
@@ -3481,6 +4448,9 @@ fn rewrite_expr(
         }
     }
     // `x = ANY(ARRAY[...])` / `x = ANY('{..}'::text[])` -> IN list.
+    // Other comparison operators fold to an OR chain, which carries
+    // PostgreSQL's three-valued ANY semantics (TRUE if any comparison
+    // is true, else NULL if any is NULL, else FALSE; empty -> FALSE).
     if let sast::Expr::AnyOp {
         left,
         compare_op,
@@ -3499,10 +4469,17 @@ fn rewrite_expr(
                 };
                 return;
             }
+        } else if let Some(elems) = any_array_elems(right) {
+            let taken_left = (**left).clone();
+            let cmp = compare_op.clone();
+            *expr = fold_any_all_literal(taken_left, cmp, elems, false);
+            return;
         }
     }
     // `x <> ALL(ARRAY[...])` / `x <> ALL('{..}'::text[])` -> NOT IN
     // (pgjdbc `getSQLKeywords` filters the keyword stub this way).
+    // Other operators fold to an AND chain (FALSE if any comparison
+    // is false, else NULL if any is NULL, else TRUE; empty -> TRUE).
     if let sast::Expr::AllOp {
         left,
         compare_op,
@@ -3520,6 +4497,11 @@ fn rewrite_expr(
                 };
                 return;
             }
+        } else if let Some(elems) = any_array_elems(right) {
+            let taken_left = (**left).clone();
+            let cmp = compare_op.clone();
+            *expr = fold_any_all_literal(taken_left, cmp, elems, true);
+            return;
         }
     }
     // current_user / session_user / user / current_schema keywords.
@@ -3625,6 +4607,45 @@ fn literal_array_elems(expr: &sast::Expr) -> Option<Vec<sast::Expr>> {
         }
         _ => None,
     }
+}
+
+/// Fold `left <op> ANY/ALL(literal elems)` into an OR/AND chain of the
+/// comparison (see the call sites for the 3VL identities; the planner
+/// and executor already implement SQL AND/OR three-valued logic).
+fn fold_any_all_literal(
+    left: sast::Expr,
+    compare_op: sast::BinaryOperator,
+    elems: Vec<sast::Expr>,
+    all: bool,
+) -> sast::Expr {
+    let joiner = if all {
+        sast::BinaryOperator::And
+    } else {
+        sast::BinaryOperator::Or
+    };
+    let mut iter = elems.into_iter();
+    let Some(first) = iter.next() else {
+        // Empty set identities: ANY -> FALSE, ALL -> TRUE.
+        return sast::Expr::Value(sast::Value::Boolean(all).into());
+    };
+    let mut acc = sast::Expr::BinaryOp {
+        left: Box::new(left.clone()),
+        op: compare_op.clone(),
+        right: Box::new(first),
+    };
+    for elem in iter {
+        let cmp = sast::Expr::BinaryOp {
+            left: Box::new(left.clone()),
+            op: compare_op.clone(),
+            right: Box::new(elem),
+        };
+        acc = sast::Expr::BinaryOp {
+            left: Box::new(acc),
+            op: joiner.clone(),
+            right: Box::new(cmp),
+        };
+    }
+    acc
 }
 
 fn any_array_elems(right: &sast::Expr) -> Option<Vec<sast::Expr>> {
@@ -6030,6 +7051,12 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Internal: key-ordinal rows backing LATERAL unnest(indkey/conkey)
     // reflection queries (appended last so all other oids stay stable).
     "_key_columns",
+    // Secondary-index statistics (appended after `_key_columns` so
+    // every oid above stays stable).
+    "pg_stat_user_indexes",
+    // pg_dump reads security labels from this view; we have none to emit
+    // (appended last so every oid above stays stable).
+    "pg_seclabels",
 ];
 
 /// Information-schema relation names present in [`VIRTUAL_NAMES`].
@@ -6130,7 +7157,9 @@ fn tf_is_catalog_only(tf: &sast::TableFactor) -> bool {
         sast::TableFactor::Table { name, args, .. } => {
             args.is_some() || is_virtual_name(&object_name_last_lower(name))
         }
-        sast::TableFactor::TableFunction { .. } | sast::TableFactor::Function { .. } => true,
+        sast::TableFactor::TableFunction { .. }
+        | sast::TableFactor::Function { .. }
+        | sast::TableFactor::UNNEST { .. } => true,
         sast::TableFactor::Derived { subquery, .. } => query_is_catalog_only(subquery),
         sast::TableFactor::NestedJoin {
             table_with_joins, ..
@@ -6463,6 +7492,100 @@ fn view_oid(name: &str) -> i64 {
     700_000 + (h % 100_000) as i64
 }
 
+/// PostgreSQL's built-in relation OIDs for the catalogs we model. pg_dump
+/// keys its dumpable-object hash by these constants (`NamespaceRelationId`,
+/// `RelationRelationId`, ...), so `tableoid` results for catalog queries must
+/// use them rather than the engine's internal 100000+ virtual OIDs.
+fn pg_relation_oid(name: &str) -> Option<i64> {
+    let oid = match name {
+        "pg_default_acl" => 826,
+        "pg_tablespace" => 1213,
+        "pg_shdepend" => 1214,
+        "pg_type" => 1247,
+        "pg_attribute" => 1249,
+        "pg_proc" => 1255,
+        "pg_class" => 1259,
+        "pg_authid" => 1260,
+        "pg_auth_members" => 1261,
+        "pg_database" => 1262,
+        "pg_foreign_server" => 1417,
+        "pg_user_mapping" => 1418,
+        "pg_sequence" => 2224,
+        "pg_foreign_data_wrapper" => 2328,
+        "pg_shdescription" => 2396,
+        "pg_aggregate" => 2600,
+        "pg_am" => 2601,
+        "pg_amop" => 2602,
+        "pg_amproc" => 2603,
+        "pg_attrdef" => 2604,
+        "pg_cast" => 2605,
+        "pg_constraint" => 2606,
+        "pg_conversion" => 2607,
+        "pg_depend" => 2608,
+        "pg_description" => 2609,
+        "pg_index" => 2610,
+        "pg_inherits" => 2611,
+        "pg_language" => 2612,
+        "pg_largeobject" => 2613,
+        "pg_namespace" => 2615,
+        "pg_opclass" => 2616,
+        "pg_operator" => 2617,
+        "pg_rewrite" => 2618,
+        "pg_statistic" => 2619,
+        "pg_trigger" => 2620,
+        "pg_opfamily" => 2753,
+        "pg_db_role_setting" => 2964,
+        "pg_largeobject_metadata" => 2995,
+        "pg_extension" => 3079,
+        "pg_foreign_table" => 3118,
+        "pg_policy" => 3256,
+        "pg_partitioned_table" => 3350,
+        "pg_statistic_ext" => 3381,
+        "pg_init_privs" => 3394,
+        "pg_statistic_ext_data" => 3429,
+        "pg_collation" => 3456,
+        "pg_event_trigger" => 3466,
+        "pg_enum" => 3501,
+        "pg_range" => 3541,
+        "pg_transform" => 3576,
+        "pg_shseclabel" => 3592,
+        "pg_seclabel" => 3596,
+        "pg_ts_dict" => 3600,
+        "pg_ts_parser" => 3601,
+        "pg_ts_config" => 3602,
+        "pg_ts_config_map" => 3603,
+        "pg_ts_template" => 3764,
+        "pg_replication_origin" => 6000,
+        "pg_subscription" => 6100,
+        "pg_subscription_rel" => 6102,
+        "pg_publication" => 6104,
+        "pg_publication_rel" => 6106,
+        "pg_publication_namespace" => 6237,
+        "pg_parameter_acl" => 6243,
+        "pg_roles" => 12000,
+        "pg_shadow" => 12005,
+        "pg_group" => 12010,
+        "pg_user" => 12014,
+        "pg_policies" => 12018,
+        "pg_rules" => 12023,
+        "pg_views" => 12028,
+        "pg_tables" => 12033,
+        "pg_matviews" => 12038,
+        "pg_indexes" => 12043,
+        "pg_sequences" => 12048,
+        "pg_stats" => 12053,
+        "pg_stats_ext" => 12058,
+        "pg_stats_ext_exprs" => 12063,
+        "pg_publication_tables" => 12068,
+        "pg_locks" => 12073,
+        "pg_cursors" => 12077,
+        "pg_settings" => 12104,
+        "pg_stat_activity" => 12226,
+        _ => return None,
+    };
+    Some(oid)
+}
+
 fn virtual_oid(name: &str) -> i64 {
     if let Some(pos) = VIRTUAL_NAMES.iter().position(|v| *v == name) {
         return 100_000 + pos as i64;
@@ -6596,6 +7719,13 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
     let text = ColumnType::Symbol;
     let long = ColumnType::Long;
     match name {
+        "pg_seclabels" => s(&[
+            ("label", text),
+            ("provider", text),
+            ("classoid", long),
+            ("objoid", long),
+            ("objsubid", long),
+        ]),
         "table_constraints" => s(&[
             ("constraint_catalog", text),
             ("constraint_schema", text),
@@ -6759,6 +7889,16 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("autovacuum_count", long),
             ("analyze_count", long),
             ("autoanalyze_count", long),
+        ]),
+        "pg_stat_user_indexes" => s(&[
+            ("relid", long),
+            ("indexrelid", long),
+            ("schemaname", text),
+            ("relname", text),
+            ("indexrelname", text),
+            ("idx_scan", long),
+            ("idx_tup_read", long),
+            ("idx_tup_fetch", long),
         ]),
         "pg_stat_statements" => s(&[
             ("userid", long),
@@ -7093,11 +8233,42 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         Vec::new(),
     ));
 
-    // --- pg_locks: no user-visible lock manager ---
+    // --- pg_locks: live table-granularity row locks ---
+    // One row per held lock (granted) plus one per blocked waiter
+    // (not granted). `relation`/`objid` carry the table's catalog
+    // oid — the same stable oid `pg_class` reports via
+    // `table_oid` (review N6: never 0 for an existing table).
+    // tuple/page are NULL because locks are table-granular in
+    // this engine (see sql::locks).
+    let lock_rows: Vec<Vec<Value>> = engine
+        .lock_rows()
+        .into_iter()
+        .map(|r| {
+            let oid = table_oid(engine, &r.table);
+            vec![
+                txt("tuple"),
+                lng(0),
+                lng(oid),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+                lng(0),
+                lng(oid),
+                lng(0),
+                nul(),
+                lng(r.pid as i64),
+                txt(r.mode.pg_name()),
+                Value::Bool(r.granted),
+                Value::Bool(false),
+                nul(),
+            ]
+        })
+        .collect();
     defs.push((
         "pg_locks".into(),
         compat_view_schema("pg_locks").expect("schema"),
-        Vec::new(),
+        lock_rows,
     ));
 
     // --- pg_stat_user_tables ---
@@ -7303,6 +8474,14 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 .map_or(0, |p| p as i64)
     };
 
+    // Secondary indexes (CREATE INDEX): synthetic oids
+    // 600_000 + registry position (sorted by name), disjoint from
+    // constraint-index oids (500_000+) and constraint oids
+    // (400_000+). Shared by pg_class / pg_index / pg_indexes below
+    // so every reflection join agrees.
+    let sec_indexes = engine.all_indexes();
+    let sec_oid_of = |pos: usize| -> i64 { 600_000 + pos as i64 };
+
     // --- pg_namespace ---
     defs.push((
         "pg_namespace".into(),
@@ -7338,8 +8517,11 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         .collect();
     // Tables with a backing index (PK / UNIQUE): used by
     // pg_class.relhasindex (N15), which psql `\d+` relies on.
-    let indexed_tables: HashSet<String> =
+    let mut indexed_tables: HashSet<String> =
         index_constraints.iter().map(|c| c.table.clone()).collect();
+    for index in &sec_indexes {
+        indexed_tables.insert(index.def.table.clone());
+    }
 
     // All relations (users + virtuals) for pg_class / pg_attribute.
     #[derive(Clone)]
@@ -7389,6 +8571,23 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         rels.push(RelInfo {
             name: c.name.clone(),
             oid: index_oid_of(c),
+            namespace: NS_PUBLIC,
+            kind: "i",
+            schema,
+            rows: 0,
+        });
+    }
+    // Secondary indexes (CREATE INDEX, relkind 'i'): psql `\di`,
+    // `\d <table>` and pg_get_indexdef resolve through
+    // pg_index.indexrelid, which is exactly `sec_oid_of(pos)`.
+    for (pos, index) in sec_indexes.iter().enumerate() {
+        let schema = users
+            .iter()
+            .find(|u| u.name.eq_ignore_ascii_case(&index.def.table))
+            .map_or_else(Vec::new, |u| u.schema.clone());
+        rels.push(RelInfo {
+            name: index.def.name.clone(),
+            oid: sec_oid_of(pos),
             namespace: NS_PUBLIC,
             kind: "i",
             schema,
@@ -8124,6 +9323,60 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             })
             .collect(),
     ));
+    // Secondary-index pg_index rows (appended to the def above):
+    // indisunique from the definition; PRIMARY KEY bit always
+    // false (a unique index is not a constraint — pg_constraint
+    // gains no row). pg_get_indexdef resolves via the side-channel
+    // definition registry keyed by the same synthetic oid.
+    if let Some(def) = defs.iter_mut().find(|(n, _, _)| n == "pg_index") {
+        for (pos, index) in sec_indexes.iter().enumerate() {
+            let table = &index.def.table;
+            let owner = users.iter().find(|u| u.name.eq_ignore_ascii_case(table));
+            let relid = owner.map_or(0, |u| u.oid);
+            let col_positions: Vec<i64> = owner
+                .map(|u| {
+                    index
+                        .def
+                        .columns
+                        .iter()
+                        .map(|name| {
+                            u.schema
+                                .iter()
+                                .position(|d| d.name.eq_ignore_ascii_case(name))
+                                .map_or(0, |p| p as i64 + 1)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let indkey = col_positions
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            super::catalog_meta::set_definition(sec_oid_of(pos), index.def.definition_sql());
+            def.2.push(vec![
+                lng(sec_oid_of(pos)),
+                lng(relid),
+                lng(col_positions.len() as i64),
+                lng(col_positions.len() as i64),
+                boolean(index.def.unique),
+                boolean(false),
+                boolean(false),
+                boolean(true),
+                boolean(false),
+                boolean(true),
+                boolean(false),
+                boolean(true),
+                boolean(true),
+                boolean(false),
+                txt(&indkey),
+                nul(),
+                nul(),
+                nul(),
+                nul(),
+            ]);
+        }
+    }
     defs.push((
         "pg_constraint".into(),
         vec![
@@ -8825,6 +10078,76 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             ]],
         };
         defs.push(("esuyo_replication".into(), schema, rows));
+    }
+
+    // --- pg_indexes ---------------------------------------------------
+    // One row per index: constraint backing indexes (PK/UNIQUE)
+    // plus every secondary CREATE INDEX definition. Pushed before
+    // the empty-stub sweep below so the view carries real rows.
+    {
+        let mut pg_indexes_rows: Vec<Vec<Value>> = Vec::new();
+        for c in &index_constraints {
+            pg_indexes_rows.push(vec![
+                txt("public"),
+                txt(&c.table),
+                txt(&c.name),
+                nul(),
+                txt(&format!(
+                    "CREATE UNIQUE INDEX {} ON public.{} USING btree ({})",
+                    c.name,
+                    c.table,
+                    c.columns.join(", ")
+                )),
+            ]);
+        }
+        for index in &sec_indexes {
+            pg_indexes_rows.push(vec![
+                txt("public"),
+                txt(&index.def.table),
+                txt(&index.def.name),
+                nul(),
+                txt(&index.def.definition_sql()),
+            ]);
+        }
+        defs.push((
+            "pg_indexes".into(),
+            vec![
+                col("schemaname", ColumnType::Symbol),
+                col("tablename", ColumnType::Symbol),
+                col("indexname", ColumnType::Symbol),
+                col("tablespace", ColumnType::Symbol),
+                col("indexdef", ColumnType::Symbol),
+            ],
+            pg_indexes_rows,
+        ));
+    }
+
+    // --- pg_stat_user_indexes -------------------------------------------
+    // One row per secondary CREATE INDEX: cumulative seek counts
+    // served by the entry-cache path (grouped-symbol `.gidx` seeks
+    // are not counted here — no per-index counter exists on that
+    // path — so those rows read 0 until a seek goes through the
+    // secondary cache).
+    {
+        let mut stat_rows: Vec<Vec<Value>> = Vec::new();
+        for (pos, index) in sec_indexes.iter().enumerate() {
+            let (idx_scan, idx_tup_read) = index.stats();
+            stat_rows.push(vec![
+                lng(table_oid(engine, &index.def.table)),
+                lng(sec_oid_of(pos)),
+                txt("public"),
+                txt(&index.def.table),
+                txt(&index.def.name),
+                lng(idx_scan as i64),
+                lng(idx_tup_read as i64),
+                nul(), // idx_tup_fetch: heap fetches not tracked separately
+            ]);
+        }
+        defs.push((
+            "pg_stat_user_indexes".into(),
+            compat_view_schema("pg_stat_user_indexes").expect("schema"),
+            stat_rows,
+        ));
     }
 
     // --- empty catalog/view stubs -------------------------------------
@@ -9566,6 +10889,84 @@ mod tests {
     }
 
     #[test]
+    fn fromless_locking_clause_rewrite() {
+        // `SELECT 1 FOR UPDATE` is accepted by PostgreSQL but
+        // sqlparser eats FOR as a bare alias without a FROM:
+        // the rewrite inserts a dummy FROM source.
+        let rewritten = rewrite_fromless_locking_clause("SELECT 1 FOR UPDATE");
+        assert!(
+            rewritten.contains("FROM (SELECT 1 AS _esuyo_lock_one)"),
+            "rewritten: {rewritten}"
+        );
+        assert!(rewritten.trim_end().ends_with("FOR UPDATE"), "{rewritten}");
+        // Variants: NOWAIT / SKIP LOCKED / OF / multiple clauses.
+        for sql in [
+            "SELECT 1 FOR UPDATE NOWAIT",
+            "select 1 for share skip locked",
+            "SELECT 1 FOR UPDATE OF t",
+            "SELECT 1 FOR UPDATE OF \"x\"",
+            "SELECT 42 FOR UPDATE; -- trailing comment",
+            "SELECT 1 FOR UPDATE LIMIT 1",
+            "SELECT 1 LIMIT 1 FOR UPDATE",
+            "SELECT (SELECT 1 FOR UPDATE)",
+        ] {
+            let out = rewrite_fromless_locking_clause(sql);
+            assert!(out.contains("_esuyo_lock_src"), "{sql} -> {out}");
+        }
+        // LIMIT before the locking clause: the dummy FROM goes before
+        // LIMIT, not before FOR (review round 2).
+        let lim = rewrite_fromless_locking_clause("SELECT 1 LIMIT 1 FOR UPDATE");
+        assert!(
+            lim.contains("_esuyo_lock_src LIMIT 1 FOR UPDATE"),
+            "LIMIT-before-FOR rewrite: {lim}"
+        );
+        // Multi-clause: only the first FOR gets the dummy FROM.
+        let multi = rewrite_fromless_locking_clause("SELECT 1 FOR UPDATE FOR SHARE");
+        assert_eq!(multi.matches("_esuyo_lock_src").count(), 1, "{multi}");
+
+        // Unchanged shapes: with FROM, no locking clause, string
+        // literals, and non-SELECT statements.
+        for sql in [
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT 1",
+            "SELECT 'for update'",
+            "SELECT 'x' FOR UPDATE FROM t",
+            "UPDATE t SET x = 1 FOR UPDATE",
+        ] {
+            assert_eq!(rewrite_fromless_locking_clause(sql), sql, "{sql}");
+        }
+        // Nested FROM-less scalar/derived subqueries are rewritten in
+        // place (review round 2: `SELECT (SELECT 1 FOR UPDATE)`).
+        let nested = rewrite_fromless_locking_clause("SELECT * FROM (SELECT 1 FOR UPDATE) AS s");
+        assert_eq!(nested.matches("_esuyo_lock_src").count(), 1, "{nested}");
+
+        // End to end: the rewritten FROM-less form executes and
+        // the plain FROM form still locks (covered on the wire
+        // in tests/notify_lock_wire.rs).
+        let e = crate::Engine::in_memory();
+        for sql in [
+            "SELECT 1 FOR UPDATE",
+            "SELECT 1 FOR SHARE NOWAIT",
+            "SELECT 1 FOR UPDATE LIMIT 1",
+            "SELECT 1 LIMIT 1 FOR UPDATE",
+            "SELECT (SELECT 1 FOR UPDATE)",
+        ] {
+            match e.execute(sql).expect("executes") {
+                QueryResult::Rows(rs) => assert_eq!(rs.row_count(), 1, "{sql}"),
+                other => panic!("{sql}: expected rows, got {other:?}"),
+            }
+        }
+        // Unknown `OF` relation is PostgreSQL's 42P01 (review round
+        // 2: was 42804).
+        for sql in ["SELECT 1 FOR UPDATE OF x", "SELECT 1 FOR UPDATE OF \"x\""] {
+            match e.execute(sql) {
+                Err(crate::Error::TableNotFound(name)) => assert_eq!(name, "x", "{sql}"),
+                other => panic!("{sql}: expected TableNotFound(x), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn delete_returning_describes_projected_columns() {
         // Describe (extended protocol) derives RowDescription from
         // `prepare_typed`'s result columns. A DELETE RETURNING must
@@ -10018,7 +11419,7 @@ mod tests {
                 assert_eq!(rs.column_types, vec![SqlType::TimestampTz]);
                 assert_eq!(
                     rs.to_text_rows(),
-                    vec![vec![Some("2024-01-15 06:30:00.000000+00".into())]]
+                    vec![vec![Some("2024-01-15 06:30:00+00".into())]]
                 );
             }
             other => panic!("expected rows, got {other:?}"),
@@ -10320,8 +11721,9 @@ mod tests {
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '60 seconds') FROM t"
-            )[0][0],
-            Value::Float(60.0)
+            )[0][0]
+                .to_text(),
+            Some("60.000000".to_string())
         );
         assert_eq!(
             rows_of(&e, "SELECT date_part('epoch', interval '1 hour') FROM t")[0][0],
@@ -10331,8 +11733,9 @@ mod tests {
             rows_of(
                 &e,
                 "SELECT extract(day from interval '2 days 3 hours') FROM t"
-            )[0][0],
-            Value::Long(2)
+            )[0][0]
+                .to_text(),
+            Some("2".to_string())
         );
         assert_eq!(
             rows_of(&e, "SELECT ts + interval '1 day' FROM t")[0][0],
@@ -10352,28 +11755,31 @@ mod tests {
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '-1 day 2 hours') FROM t"
-            )[0][0],
-            Value::Float(-79_200.0)
+            )[0][0]
+                .to_text(),
+            Some("-79200.000000".to_string())
         );
         assert_eq!(
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '-1 day -2 hours') FROM t"
-            )[0][0],
-            Value::Float(-93_600.0)
+            )[0][0]
+                .to_text(),
+            Some("-93600.000000".to_string())
         );
         assert_eq!(
             rows_of(
                 &e,
                 "SELECT extract(epoch from interval '1 day -2 hours') FROM t"
-            )[0][0],
-            Value::Float(79_200.0)
+            )[0][0]
+                .to_text(),
+            Some("79200.000000".to_string())
         );
         // Calendar units in `epoch` follow PostgreSQL's convention
         // (1 month = 30 days) via PgInterval::total_ns_pg.
         assert_eq!(
-            rows_of(&e, "SELECT extract(epoch from interval '1 month') FROM t")[0][0],
-            Value::Float(2_592_000.0)
+            rows_of(&e, "SELECT extract(epoch from interval '1 month') FROM t")[0][0].to_text(),
+            Some("2592000.000000".to_string())
         );
     }
 

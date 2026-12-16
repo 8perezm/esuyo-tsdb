@@ -131,7 +131,9 @@ class Cluster:
     def wait_pg(self, port, name, proc=None):
         # Fail fast if the process died (e.g. refused to open its data
         # dir) instead of polling a dead port for minutes.
-        for _ in range(150):
+        # 600 polls (~2 min): a restarted node recovers its log while the
+        # shared test host may be running other builds.
+        for _ in range(600):
             if proc is not None and proc.poll() is not None:
                 tail = ""
                 try:
@@ -313,7 +315,10 @@ def files_digest(base):
             continue
         rel = p.relative_to(base).as_posix()
         top = rel.split("/")[0]
-        if top == "wal" or rel.startswith(".") or rel.endswith((".attrs", ".gidx", ".closed")) or "/." in rel:
+        # `snapshot.manifest` is bootstrap bookkeeping: a node that catches up by
+        # snapshot install (instead of log replay) has one, its peers may not.
+        # The sibling chaos scripts (combo_chaos, raft_chaos) ignore it too.
+        if top == "wal" or rel == "snapshot.manifest" or rel.startswith(".") or rel.endswith((".attrs", ".gidx", ".closed")) or "/." in rel:
             continue
         out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
     return out
@@ -355,6 +360,9 @@ def main():
                     c.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
                 break
             except Exception as e:
+                if "already exists" in str(e):
+                    # An earlier attempt timed out client-side but was applied.
+                    break
                 print(f"  create retry ({e})")
                 time.sleep(0.5)
         else:

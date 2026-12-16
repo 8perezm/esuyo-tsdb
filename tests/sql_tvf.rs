@@ -190,10 +190,10 @@ fn timestamp_series_spines() {
     assert_eq!(
         got,
         vec![
-            Some("2026-12-10 00:00:00.000000".to_string()),
-            Some("2026-12-10 01:00:00.000000".to_string()),
-            Some("2026-12-10 02:00:00.000000".to_string()),
-            Some("2026-12-10 03:00:00.000000".to_string()),
+            Some("2026-12-10 00:00:00".to_string()),
+            Some("2026-12-10 01:00:00".to_string()),
+            Some("2026-12-10 02:00:00".to_string()),
+            Some("2026-12-10 03:00:00".to_string()),
         ]
     );
     // PostgreSQL calendar addition is iterative: Jan 31 + 1mo = Feb 29
@@ -207,10 +207,10 @@ fn timestamp_series_spines() {
     assert_eq!(
         got,
         vec![
-            "2024-01-31 00:00:00.000000",
-            "2024-02-29 00:00:00.000000",
-            "2024-03-29 00:00:00.000000",
-            "2024-04-29 00:00:00.000000",
+            "2024-01-31 00:00:00",
+            "2024-02-29 00:00:00",
+            "2024-03-29 00:00:00",
+            "2024-04-29 00:00:00",
         ]
     );
     // Date bounds cast to timestamp, as in PostgreSQL.
@@ -219,7 +219,7 @@ fn timestamp_series_spines() {
         "SELECT r FROM generate_series(DATE '2026-12-10', DATE '2026-12-12', INTERVAL '1 day') s(r) ORDER BY r",
     );
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 00:00:00.000000"));
+    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 00:00:00"));
     // Descending timestamp spine.
     let rows = text_rows(
         &e,
@@ -227,7 +227,7 @@ fn timestamp_series_spines() {
          '2026-12-10 00:00:00'::timestamp, '-1 hour'::interval) s(r) ORDER BY r DESC",
     );
     assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 03:00:00.000000"));
+    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 03:00:00"));
 }
 
 #[test]
@@ -624,15 +624,15 @@ fn count_distinct_tuple_matches_model_and_hand_cases() {
 fn refused_correlated_shapes_stay_errors() {
     let e = Engine::in_memory();
     setup_model(&e);
-    // Non-aggregate correlated scalar subquery: PostgreSQL would raise
-    // a cardinality error on multiple rows; a join cannot reproduce
-    // that, so it stays refused.
+    // Non-aggregate correlated scalar subquery: PostgreSQL raises a
+    // cardinality error (21000) on multiple rows; decorrelation
+    // reproduces it exactly (see `plan_scalar_cardinality`).
     let err = e
         .execute("SELECT t.id, (SELECT q.bid FROM quotes q WHERE q.sym = t.sym) FROM trades t")
-        .expect_err("non-aggregate correlated scalar must be refused");
+        .expect_err("non-aggregate correlated scalar must raise cardinality error");
     assert!(
-        matches!(err, Error::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
+        matches!(&err, Error::TypeError(m) if m.contains("more than one row returned by a subquery")),
+        "expected cardinality TypeError, got {err:?}"
     );
     // Correlated = ANY in the projection is supported (exact
     // three-valued membership via per-key joins); covered by

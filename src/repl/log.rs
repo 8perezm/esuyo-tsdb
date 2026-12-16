@@ -353,6 +353,17 @@ struct SegmentInfo {
     last_seq: u64, // 0 when empty
 }
 
+/// Exponential backoff after a failed standby prefill: at least one
+/// second (never more than one attempt per second), doubling each time,
+/// capped at an hour (review N1).
+fn next_standby_backoff(prev_secs: u64) -> u64 {
+    prev_secs.saturating_mul(2).clamp(1, 3600)
+}
+
+fn standby_retry_delay(backoff_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(backoff_secs.clamp(1, 3600))
+}
+
 /// A pre-sized, fsynced segment staged under a temporary name. Renaming
 /// it into place at rotation is cheap; the 8/64 MiB zero-fill happens in
 /// a background thread once the active segment is half full, off the
@@ -361,6 +372,18 @@ struct SegmentInfo {
 struct StandbyState {
     busy: bool,
     path: Option<PathBuf>,
+    /// Bumped by truncate/reset/close so a worker that finishes after
+    /// those operations discards its staged file instead of leaving a
+    /// `.wal-new-standby-*.tmp` orphan or reusing a stale path.
+    generation: u64,
+    /// Exponential backoff after a failed prefill (ENOSPC/EFBIG): wait
+    /// at least `1 << n` seconds before the next attempt, so a failing
+    /// disk does not spawn one thread per append (review N1).
+    backoff_secs: u64,
+    last_failure: Option<std::time::Instant>,
+    /// Set by close(); the worker must not stage a new file and drops
+    /// any staged file before exiting (review N3).
+    closed: bool,
 }
 
 struct WalInner {
@@ -441,6 +464,11 @@ pub struct Wal {
     /// wave releases potentially all of its committers at once.
     synced_wake: Arc<Condvar>,
     flusher: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The at-most-one background zero-fill worker (F8). Tracked so
+    /// close/truncate/reset can join it and cancel its staged file
+    /// instead of leaving a detached thread and a temp file behind
+    /// (review N3).
+    standby_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub dir: PathBuf,
     #[cfg(feature = "server")]
     notify: Arc<tokio::sync::Notify>,
@@ -740,6 +768,7 @@ impl Wal {
             flusher_wake: Arc::new(Condvar::new()),
             synced_wake: Arc::new(Condvar::new()),
             flusher: Mutex::new(None),
+            standby_thread: Mutex::new(None),
             dir,
             #[cfg(feature = "server")]
             notify: Arc::new(tokio::sync::Notify::new()),
@@ -913,21 +942,35 @@ impl Wal {
     /// once the active segment is half full. Rotation then only renames
     /// the prepared file (plus a directory fsync), removing the ~80 ms
     /// zero-fill from the WAL-lock critical path (F8).
-    fn maybe_prepare_standby(g: &WalInner) {
+    ///
+    /// Physical footprint bound (review N2): the worker keeps at most
+    /// one staged file, so the *idle* footprint of the active+standby
+    /// pair is bounded by ~2x `segment_bytes`. A sealed segment stays
+    /// until retention compacts it; that is bounded by the retention
+    /// setting, not by this worker.
+    fn maybe_prepare_standby(&self, g: &WalInner) {
         if !g.presized || g.active_len.saturating_mul(2) < g.config.segment_bytes {
             return;
         }
         let st = g.standby.clone();
-        {
+        let (dir, seg_bytes, generation) = {
             let mut s = st.lock().unwrap_or_else(|p| p.into_inner());
-            if s.busy || s.path.is_some() {
+            if s.busy || s.path.is_some() || s.closed {
                 return;
             }
+            // N1: after a failed prefill (ENOSPC/EFBIG), never attempt
+            // more than once per second, and back off exponentially
+            // (1, 2, 4, ... seconds, capped at an hour). Without this,
+            // every append respawns a worker and the counter runs away.
+            if let Some(last) = s.last_failure {
+                if last.elapsed() < standby_retry_delay(s.backoff_secs) {
+                    return;
+                }
+            }
             s.busy = true;
-        }
-        let dir = g.dir.clone();
-        let seg_bytes = g.config.segment_bytes;
-        std::thread::spawn(move || {
+            (g.dir.clone(), g.config.segment_bytes, s.generation)
+        };
+        let handle = std::thread::spawn(move || {
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let temp = dir.join(format!(
                 ".wal-new-standby-{}-{}.tmp",
@@ -945,14 +988,61 @@ impl Wal {
             })();
             let mut s = st.lock().unwrap_or_else(|p| p.into_inner());
             s.busy = false;
+            // N3: a truncate/reset/close that ran while we were filling
+            // invalidates this generation; drop the temp file rather
+            // than staging a stale segment or leaving an orphan.
+            let cancelled = s.closed || s.generation != generation;
             match res {
-                Ok(()) => s.path = Some(temp),
+                Ok(()) if !cancelled => {
+                    s.path = Some(temp);
+                    s.backoff_secs = 0;
+                    s.last_failure = None;
+                }
+                Ok(()) => {
+                    let _ = fs::remove_file(&temp);
+                }
                 Err(_) => {
                     note_prealloc_failure();
+                    s.last_failure = Some(std::time::Instant::now());
+                    s.backoff_secs = next_standby_backoff(s.backoff_secs);
                     let _ = fs::remove_file(&temp);
                 }
             }
         });
+        // Keep at most one tracked worker: the `busy` flag above already
+        // prevents a second live one, so any previous handle is finished
+        // and joining it is immediate.
+        if let Ok(mut slot) = self.standby_thread.lock() {
+            if let Some(old) = slot.take() {
+                let _ = old.join();
+            }
+            *slot = Some(handle);
+        }
+    }
+
+    /// Cancel any in-flight standby worker and drop its staged file.
+    /// Callers hold the WAL inner lock, which serialises this with
+    /// `maybe_prepare_standby` (so no handle is stored after we join).
+    fn cancel_standby(&self, g: &mut WalInner, close: bool) {
+        {
+            let mut s = g.standby.lock().unwrap_or_else(|p| p.into_inner());
+            s.generation = s.generation.wrapping_add(1);
+            if let Some(p) = s.path.take() {
+                let _ = fs::remove_file(&p);
+            }
+            if close {
+                s.closed = true;
+            }
+            // Clear backoff so a reopened/truncated WAL can try again
+            // immediately rather than inheriting an old failure streak.
+            s.backoff_secs = 0;
+            s.last_failure = None;
+        }
+        if let Ok(mut slot) = self.standby_thread.lock() {
+            if let Some(h) = slot.take() {
+                let _ = h.join();
+            }
+        }
     }
 
     fn open_segment_locked(g: &mut WalInner, first_seq: u64) -> Result<()> {
@@ -1344,6 +1434,21 @@ impl Wal {
                         // its preallocated zero slack to the logical end
                         // and fsync BEFORE the successor becomes active.
                         // Only the active segment keeps a zero tail.
+                        //
+                        // N4 durability argument (why both rotation
+                        // fsyncs are kept): the `wal_sync_mode` above
+                        // makes the sealed record *bytes* durable before
+                        // the successor opens (F-01: otherwise a crash
+                        // could acknowledge a record that only lived in
+                        // the page cache). This `sync_all` after
+                        // `set_len` makes the truncate *metadata*
+                        // durable; skipping it can resurrect the zero
+                        // slack after a crash, breaking the sealed-format
+                        // invariant. They cover different things, so
+                        // neither is redundant. The `insert_fsync_count`
+                        // counter records the first sync; the metadata
+                        // sync is deliberately not counted (it is not an
+                        // INSERT data sync). No fsync removed.
                         if g.presized {
                             let sealed = g.dir.join(segment_name(g.active_first));
                             let logical_len = g.active_len;
@@ -1466,7 +1571,7 @@ impl Wal {
         }
         g.dirty = true;
         g.dirty_seq = record.seq;
-        Self::maybe_prepare_standby(g);
+        self.maybe_prepare_standby(g);
         match g.config.sync {
             WalSync::Always => {
                 if g.fault_fsync {
@@ -1786,9 +1891,14 @@ impl Wal {
         if seq >= g.last_seq {
             // Still sweep orphans: an earlier failed segment creation
             // may have left one even when there is nothing to truncate.
+            // A no-op truncate must not reset the standby backoff (N1).
             sweep_orphans(&g.dir, &g.segments);
             return Ok(());
         }
+        // N3: cancel any background zero-fill and drop its staged file
+        // before rewriting segments (a stale rename could resurrect a
+        // segment that truncate just deleted).
+        self.cancel_standby(&mut g, false);
         g.writer.take();
         let keep_seg = g.index.get(&seq).map(|e| e.segment_first);
         let new_len_in_keep: Option<u64> = g.index.get(&seq).map(|e| e.offset + e.total_len);
@@ -1966,6 +2076,7 @@ impl Wal {
     /// Drop all segments; next appended seq will be `base_seq + 1`.
     pub fn reset_to(&self, base_seq: u64) -> Result<()> {
         let mut g = self.lock();
+        self.cancel_standby(&mut g, false);
         g.writer.take();
         let files: Vec<PathBuf> = g.segments.values().map(|s| s.path.clone()).collect();
         for p in files {
@@ -2016,6 +2127,9 @@ impl Wal {
             if g.closed {
                 return Ok(());
             }
+            // N3: join the standby worker and remove its staged file so
+            // close() leaves no thread or .wal-new-standby-*.tmp behind.
+            self.cancel_standby(&mut g, true);
             if g.fault_fsync {
                 first_err = Some(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::StorageFull,
@@ -2075,9 +2189,23 @@ impl Drop for Wal {
         // thread holding... keep it simple and non-blocking).
         if let Ok(mut g) = self.inner.lock() {
             g.closed = true;
+            // Cancel the standby worker too: it holds no reference to
+            // self, so joining it here cannot deadlock.
+            if let Ok(mut s) = g.standby.lock() {
+                s.closed = true;
+                s.generation = s.generation.wrapping_add(1);
+                if let Some(p) = s.path.take() {
+                    let _ = fs::remove_file(&p);
+                }
+            }
         }
         self.flusher_wake.notify_all();
         self.synced_wake.notify_all();
+        if let Ok(mut slot) = self.standby_thread.lock() {
+            if let Some(h) = slot.take() {
+                let _ = h.join();
+            }
+        }
     }
 }
 
@@ -2134,6 +2262,21 @@ fn decode_frame(buf: &[u8]) -> Result<Option<LogRecord>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standby_backoff_is_exponential_and_never_below_one_second() {
+        // First failure waits at least 1s; each further failure doubles,
+        // capped at an hour. A retry can therefore never happen more
+        // than once per second (review N1).
+        assert_eq!(next_standby_backoff(0), 1);
+        assert_eq!(next_standby_backoff(1), 2);
+        assert_eq!(next_standby_backoff(2), 4);
+        assert_eq!(next_standby_backoff(16), 32);
+        assert_eq!(next_standby_backoff(3600), 3600);
+        assert_eq!(standby_retry_delay(0), std::time::Duration::from_secs(1));
+        assert_eq!(standby_retry_delay(8), std::time::Duration::from_secs(8));
+    }
+
     #[test]
     fn crc32c_known_vector() {
         // CRC32C("123456789") = 0xE3069283
@@ -2366,7 +2509,13 @@ mod tests {
             .filter(|e| {
                 let n = e.file_name();
                 let n = n.to_string_lossy();
-                n.ends_with(".seg") || (n.starts_with(".wal-new-") && n.ends_with(".tmp"))
+                // A staged standby segment (background zero-fill of the
+                // next segment, F8) is a legitimate temporary file, not
+                // an orphan of the failed creation.
+                n.ends_with(".seg")
+                    || (n.starts_with(".wal-new-")
+                        && !n.starts_with(".wal-new-standby-")
+                        && n.ends_with(".tmp"))
             })
             .count();
         assert_eq!(

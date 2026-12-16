@@ -166,7 +166,7 @@ fn push_tagged(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
 /// Canonical decimal spelling for keys: `Decimal` equality is by
 /// value, but `to_display_string` keeps the declared scale's trailing
 /// zeros (`1.0` vs `1.00`), so trim them (and normalise `-0` to `0`).
-fn decimal_key_string(d: &Decimal) -> String {
+pub(crate) fn decimal_key_string(d: &Decimal) -> String {
     let s = d.to_display_string();
     if !s.contains('.') {
         return if s == "-0" { "0".to_string() } else { s };
@@ -202,9 +202,11 @@ fn encode_component(out: &mut Vec<u8>, v: &Value) {
         Value::Date(ns) => push_tagged(out, 8, &ns.to_le_bytes()),
         Value::Time(ns) => push_tagged(out, 9, &ns.to_le_bytes()),
         Value::TimestampTz(ns) => push_tagged(out, 10, &ns.to_le_bytes()),
-        Value::Interval(iv) => {
-            push_tagged(out, 11, crate::sql::tz::format_interval_pg(*iv).as_bytes())
-        }
+        Value::Interval(iv) => push_tagged(
+            out,
+            11,
+            crate::sql::tz::format_interval_postgres(*iv).as_bytes(),
+        ),
         Value::Numeric(d) => push_tagged(out, 6, decimal_key_string(d).as_bytes()),
         Value::Uuid(u) => push_tagged(out, 7, u.as_bytes()),
     }
@@ -309,7 +311,9 @@ pub(crate) fn column_data_rows(
             (ColumnType::Bool, ColumnData::Bool(v)) => {
                 for (r, row) in rows.iter_mut().enumerate() {
                     row.push(match v.get(r) {
-                        Some(b) => Value::Bool(*b != 0),
+                        Some(b) => crate::types::bool_from_stored(*b)
+                            .map(Value::Bool)
+                            .unwrap_or(Value::Null),
                         None => Value::Null,
                     });
                 }
@@ -596,6 +600,19 @@ pub(crate) fn substitute_excluded(expr: &Expr, offset: usize, replacement: &[Val
             expr: Box::new(substitute_excluded(expr, offset, replacement)),
             plan: plan.clone(),
             negated: *negated,
+        },
+        Expr::AnyAllSubquery {
+            expr,
+            op,
+            all,
+            plan,
+            elem_ty,
+        } => Expr::AnyAllSubquery {
+            expr: Box::new(substitute_excluded(expr, offset, replacement)),
+            op: *op,
+            all: *all,
+            plan: plan.clone(),
+            elem_ty: *elem_ty,
         },
     }
 }
@@ -922,10 +939,44 @@ pub(crate) fn value_sql_literal(v: &Value) -> String {
             "TIMESTAMPTZ '{}'",
             crate::sql::value::format_timestamptz_ns_precision(*ns, crate::sql::tz::Zone::utc(), 9)
         ),
-        Value::Interval(iv) => format!("INTERVAL '{}'", crate::sql::tz::format_interval_pg(*iv)),
+        Value::Interval(iv) => format!(
+            "INTERVAL '{}'",
+            crate::sql::tz::format_interval_postgres(*iv)
+        ),
         Value::Numeric(d) => d.to_display_string(),
         Value::Uuid(u) => format!("'{u}'"),
     }
+}
+
+/// SQL literal for a PK lookup value, typed by the target column.
+/// `column_data_rows` materialises every temporal column as
+/// `Value::Timestamp`, whose plain literal `'<wall>'` would re-parse
+/// offset-less in the *session* zone and miss the stored instant in
+/// any non-UTC session (review tz3/T2). TIMESTAMPTZ keys render with
+/// their UTC offset; DATE/TIME keys keep their type keywords.
+fn value_sql_literal_for(def: &ColumnDef, v: &Value) -> String {
+    if let Value::Timestamp(ns) = v {
+        if def.is_timestamptz() {
+            return format!(
+                "TIMESTAMPTZ '{}'",
+                crate::sql::value::format_timestamptz_ns_precision(
+                    *ns,
+                    crate::sql::tz::Zone::utc(),
+                    9
+                )
+            );
+        }
+        if def.is_date() {
+            return format!("DATE '{}'", crate::sql::value::format_date_ns(*ns));
+        }
+        if def.is_time() {
+            return format!(
+                "TIME '{}'",
+                crate::sql::value::format_time_ns_precision(*ns, 9)
+            );
+        }
+    }
+    value_sql_literal(v)
 }
 
 /// `SELECT <all cols> FROM <table> WHERE <pk col> = <literal> AND …`
@@ -943,7 +994,7 @@ pub(crate) fn pk_lookup_sql(
             format!(
                 "{} = {}",
                 quote_ident(&schema[idx].name),
-                value_sql_literal(key_row.get(idx).unwrap_or(&Value::Null))
+                value_sql_literal_for(&schema[idx], key_row.get(idx).unwrap_or(&Value::Null))
             )
         })
         .collect();

@@ -443,7 +443,7 @@ impl MemColumn {
     /// ALTER ADD COLUMN / missing-column fill for mem tables (§4.6).
     pub(crate) fn filled(def: &ColumnDef, n: usize, symbol_idx: Option<u32>) -> Self {
         match def.ty {
-            ColumnType::Bool => MemColumn::Bool(vec![0; n]),
+            ColumnType::Bool => MemColumn::Bool(vec![crate::types::BOOL_NULL; n]),
             ColumnType::Short => MemColumn::Short(vec![crate::types::SHORT_NULL; n]),
             ColumnType::Int => MemColumn::Int(vec![crate::types::INT_NULL; n]),
             ColumnType::Long => MemColumn::Long(vec![crate::types::LONG_NULL; n]),
@@ -1987,6 +1987,13 @@ pub struct TableHandle {
     /// generation under the new schema (or vice versa). In-flight
     /// snapshots already acquired keep reading the old generation.
     retired: std::sync::atomic::AtomicBool,
+    /// In-place layout generation (review round 2 N2): bumped by
+    /// operations that replace the table's row contents without
+    /// swapping the handle (TRUNCATE). Explicit transactions record
+    /// this at statement/staging time and reject a COMMIT with
+    /// `SchemaChanged` (40001) if it changed, rather than silently
+    /// committing writes that no longer match the table contents.
+    layout_generation: std::sync::atomic::AtomicU64,
     /// Publish gate for the visible-row watermark (design §3.6):
     /// snapshot acquisition takes it read-shared (grouped, once per
     /// query, so a multi-partition query cannot straddle a publish);
@@ -2764,6 +2771,18 @@ impl TableHandle {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Monotonic layout generation for in-place rewrites (TRUNCATE).
+    pub(crate) fn layout_generation(&self) -> u64 {
+        self.layout_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Record an in-place rewrite of the table's contents (TRUNCATE).
+    pub(crate) fn bump_layout_generation(&self) {
+        self.layout_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Snapshot-acquisition guard for the retired-handle rule:
     /// retired handles fail `SchemaChanged` (40001) so a reader
     /// holding a pre-swap handle never mixes schemas.
@@ -3355,6 +3374,7 @@ impl TableHandle {
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
             delete_lock: parking_lot::ReentrantMutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
+            layout_generation: std::sync::atomic::AtomicU64::new(0),
             publish_gate: PublishGate::new(),
             publish_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "server")]
@@ -3959,11 +3979,8 @@ pub(crate) fn build_disk_columns(
             ColumnType::Bool => ColumnData::Bool(
                 rows.iter()
                     .map(|row| match &row[idx] {
-                        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
-                        Value::Null => Err(Error::TypeError(format!(
-                            "cannot insert NULL into BOOLEAN column {:?}",
-                            def.name
-                        ))),
+                        Value::Bool(b) => Ok(crate::types::bool_to_stored(Some(*b))),
+                        Value::Null => Ok(crate::types::BOOL_NULL),
                         other => Err(Error::TypeError(format!(
                             "cannot insert {} into BOOLEAN column {:?}",
                             value_desc(other),
@@ -4148,11 +4165,8 @@ fn build_mem_columns_interner(
             ColumnType::Bool => MemColumn::Bool(
                 rows.iter()
                     .map(|row| match &row[idx] {
-                        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
-                        Value::Null => Err(Error::TypeError(format!(
-                            "cannot insert NULL into BOOLEAN column {:?}",
-                            def.name
-                        ))),
+                        Value::Bool(b) => Ok(crate::types::bool_to_stored(Some(*b))),
+                        Value::Null => Ok(crate::types::BOOL_NULL),
                         other => Err(Error::TypeError(format!(
                             "cannot insert {} into BOOLEAN column {:?}",
                             value_desc(other),
@@ -4535,9 +4549,23 @@ impl crate::Engine {
             };
             catalog.remove(&key)
         };
-        #[cfg(feature = "server")]
         if let Some(h) = &removed {
+            // A removed table is gone for new snapshot acquisitions
+            // (review round 2 N2): in-flight statements racing DROP /
+            // CREATE OR REPLACE see a retired handle and fail with
+            // retryable SchemaChanged (40001) instead of a schema or
+            // lookup error.
+            h.mark_retired();
+            #[cfg(feature = "server")]
             h.publish_invalidated_live();
+        }
+        // Secondary indexes die with their table (PostgreSQL
+        // semantics): definitions, persisted files and caches go.
+        // RENAME paths retarget definitions to the new name BEFORE
+        // their handle swap reaches this function, so a rename never
+        // trips this cleanup.
+        if removed.is_some() {
+            self.remove_indexes_for_table(name);
         }
         removed
     }
@@ -4657,6 +4685,7 @@ impl crate::Engine {
                     commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
                     delete_lock: parking_lot::ReentrantMutex::new(()),
                     retired: std::sync::atomic::AtomicBool::new(false),
+                    layout_generation: std::sync::atomic::AtomicU64::new(0),
                     publish_gate: PublishGate::new(),
                     publish_seq: std::sync::atomic::AtomicU64::new(0),
                     #[cfg(feature = "server")]
@@ -4973,6 +5002,7 @@ impl crate::Engine {
             commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
             delete_lock: parking_lot::ReentrantMutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
+            layout_generation: std::sync::atomic::AtomicU64::new(0),
             publish_gate: PublishGate::new(),
             publish_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "server")]

@@ -226,6 +226,14 @@ pub fn explain_lines(plan: &LogicalPlan) -> Vec<String> {
                 out.push(format!("Drop table {n}"));
             }
         }
+        LogicalPlan::CreateIndex { def, .. } => {
+            out.push(format!("Create index {} on {}", def.name, def.table))
+        }
+        LogicalPlan::DropIndex { names, .. } => {
+            for n in names {
+                out.push(format!("Drop index {n}"));
+            }
+        }
         other => {
             // Honest fallback: name the plan kind without inventing
             // structure we did not describe above.

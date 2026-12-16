@@ -301,9 +301,15 @@ other fields are `bigint`. The short forms `year(ts)`, `month(ts)`,
 is no separate SQL `date` column type yet). `make_date(y, m, d)` and
 `make_timestamp(y, m, d, h, mi, s)` build one; `to_char(ts, fmt)`,
 `to_date(text, fmt)` and `to_timestamp(text, fmt)` understand the common
-codes `YYYY`, `YY`, `MM`, `DD`, `HH24`, `HH`/`HH12`, `MI`, `SS`, `MS`,
-`US` and double-quoted literals; `to_timestamp(epoch_seconds)` keeps its
-original one-argument form. Unknown codes are refused with an error.
+codes `YYYY`, `IYYY`, `YY`, `MM`, `DD`, `DDD`, `D`, `HH24`, `HH`/`HH12`,
+`MI`, `SS`, `MS`, `US`, `AM`/`PM`, `TZ`, `OF`, `TZH`, `TZM`, `Day`, `Dy`,
+`Month`, `Mon`, `Q`, `W`, `WW`, `IW`, `RM` and `SSSS`, the `FM` prefix
+(fill mode) and the `TH` ordinal suffix, and double-quoted literals.
+Pattern matching is case-insensitive, and the output case of textual
+codes follows the pattern's case. A `TIMESTAMPTZ` argument is formatted
+in the session zone (with its abbreviation/offset for `TZ`/`OF`/`TZH`/
+`TZM`); `to_timestamp(epoch_seconds)` keeps its original one-argument
+form. Unknown codes are refused with an error.
 
 Intervals for `time_bucket(interval, ts)`, `date_bin(interval, ts,
 origin)` and `xbar(interval, ts)` are text such as `'5 minutes'`,
@@ -330,16 +336,20 @@ Plain `TIMESTAMP` values remain UTC wall-clock nanoseconds. On top of
 that, the engine understands PostgreSQL time zones and the
 `timestamptz`/`time`/`interval` types:
 
-- **Zones are compiled in.** IANA zone data (2025b, via the pure-Rust
-  `chrono-tz` crate) ships inside the binary — there is no dependency on
+- **Zones are compiled in.** IANA zone data (tzdata **2026f**, embedded
+  as a generated table — see `scripts/gen_tzdata.py`, which regenerates
+  `src/sql/tzdata.bin` from a host zoneinfo tree when the pin is bumped;
+  `chrono-tz` is only a fallback for zones absent from the table) ships
+  inside the binary — there is no dependency on
   the host OS tz database, and an unknown zone is refused with
   `time zone "X" not recognized` (SQLSTATE `22023`). Zone names are
   accepted case-insensitively (`america/new_york`), plus `UTC`/`GMT`,
   POSIX names such as `EST5EDT`, `Etc/GMT+5`, and fixed offsets such as
   `+05:30`, `-0500` or `+05`. Names with surrounding whitespace are
-  refused (`22023`), as in PostgreSQL. The classic abbreviations are
-  resolved as fixed offsets before any IANA lookup, again as in
-  PostgreSQL (`CET` is always `+01`, `EDT` is `-04`, even in July);
+  refused (`22023`), as in PostgreSQL. IANA zone names are tried
+  before the classic abbreviations, again as in PostgreSQL: `CET`
+  (also a zone name) follows DST rules, while pure abbreviations
+  with no zone file (`EDT` is `-04`, even in July) are fixed offsets;
   `Factory` is the fixed-zero zone. One deliberate deviation:
   `localtime` is **not** mapped to the host zone (there is no host
   tzdata by design) and is refused with `22023` like any unknown name.
@@ -391,8 +401,9 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   a distinct schema token (`time`). `TIME '06:30:15'`, `'06:30:15'::time`
   and `ts::time` work; comparisons, `BETWEEN`, `GROUP BY`, `min`/`max`,
   `extract` and `time ± interval` (wrapping modulo 24 h) behave as in
-  PostgreSQL, and `time - time` returns an `interval`. There is no
-  separate `TIMETZ` type: an offset suffix on `TIME` input is ignored.
+  PostgreSQL, and `time - time` returns an `interval`. `TIMETZ` is
+  **refused** (`0A000`, at DDL, literal and cast alike) rather than
+  silently storing the time with its UTC offset discarded.
 - **`date_trunc(unit, ts, zone)`** (three-argument form) truncates in
   the named zone and returns a `TIMESTAMPTZ`; on a plain `TIMESTAMP`
   the zone is validated (an unknown zone is refused with `22023`, as
@@ -450,6 +461,29 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   Binary `COPY` uses the PostgreSQL wire widths: `DATE` is a 4-byte
   day count since 2000-01-01 (both directions) and `INTERVAL` COPY TO
   emits the 16-byte (time, days, months) triple.
+
+- **Round-3 temporal details.** A connection's startup timezone is
+  honoured: `options=-c timezone=…`, a direct `timezone`/`TimeZone`
+  startup parameter and `PGTZ` all seed the session zone, and the zone
+  and styles are reported as `ParameterStatus` (`timezone` and
+  `TimeZone`, `intervalstyle`, `datestyle`) at connect and on `SET`.
+  `SET intervalstyle` accepts `postgres`, `postgres_verbose`,
+  `sql_standard` and `iso_8601` and changes interval `::text`
+  rendering accordingly; invalid `intervalstyle`/`datestyle` values are
+  refused with `22023` (`datestyle` is validated and canonicalised in
+  `SHOW`, but date/timestamp rendering stays ISO). `DATE ± interval`
+  yields a `timestamp` with the time part kept. `percentile_cont`
+  interpolates temporal and interval inputs in their own type (a
+  `DATE` input yields `timestamp`). Interval input accepts `HH:MM`
+  times (`'12:34'`), compact SQL-standard signs are per-component
+  (`'1-2 -3 -04:05:06'`), and `interval / interval` is the PostgreSQL
+  `double precision` ratio. A plain `SET` in the same transaction as a
+  `SET LOCAL` survives `COMMIT`. `time_bucket`/`xbar` day and week
+  buckets on a `TIMESTAMPTZ` anchor to the session zone.
+  `ALTER DATABASE`/`ALTER ROLE`/`ALTER USER … SET timezone` and the
+  `pg_timezone_names`/`pg_timezone_abbrevs` catalogs are not supported
+  (there is no per-database/role settings store); set the zone per
+  session or at connect.
 
 See [Limits](#limits-and-differences-from-postgresql) for the remaining
 small deviations (for example `timezone(zone, time)` returning the
@@ -1014,6 +1048,123 @@ vectorised exactly as if inlined (the arguments are moved, not
 cloned). Only when some argument rows are NULL does it mask the
 body vector (falling back to per-row evaluation on the non-NULL
 rows if the body itself errors).
+
+## Indexes: CREATE INDEX, UNIQUE, DROP INDEX
+
+`CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (col [, …])`
+registers a secondary index; an omitted name gets the PostgreSQL
+default (`{table}_{cols}_idx`). `DROP INDEX [IF EXISTS] name`
+removes it. Definitions persist in `<root>/.indexes/{name}.sql`,
+travel with snapshots, and replicate as WAL kinds 31/32 — **older
+binaries refuse them as `CorruptLog`**, same upgrade rule as
+keyed tables and views. Dropping a table drops its indexes;
+renaming a table retargets them.
+
+Rolling upgrades: upgrade every node before issuing index DDL
+through a leader. An old binary that meets a kind-31/32 record
+stops with `CorruptLog` (it does not silently skip the DDL);
+restart it on the new binary and it catches up normally — by
+snapshot (definitions ride the snapshot payload tree) or by WAL
+replay. Index DDL issued while a follower is down is not lost:
+the follower receives the definition on catch-up and builds its
+sidecars in the background before serving index-accelerated /
+unique-checked paths for the affected partitions (scans and the
+scan-based uniqueness fallback cover the gap).
+
+What an index accelerates (the planner still falls back to a scan
+whenever an index does not look selective enough — results are
+always identical either way; `EXPLAIN` shows an
+`Index Scan using … (ready)` line when a built index bounds the
+query, an `Index Name` in `FORMAT JSON` plans, and a
+`(index … building)` note while a background build is still
+running):
+
+- **SYMBOL columns** reuse the grouped per-partition slices
+  (`WHERE sym = 'AAA'`, `sym IN (…)`, per-symbol `GROUP BY` /
+  `LATEST ON … PARTITION BY` candidates) — on clustered tables
+  these already existed without `CREATE INDEX`.
+- **Other single columns** (integer, timestamp, float, boolean,
+  UUID, text): equality/`IN` point lookups and range filters
+  (`col >= a AND col < b`) on unclustered tables, via sorted
+  per-partition entry files (below). A timestamp range combined
+  with an indexed equality intersects the index candidates with
+  the ts window instead of scanning the window.
+- **Composite indexes**: equality/`IN` on a leading prefix of the
+  columns, plus a range on the next column after an equality
+  prefix.
+
+Entry structures are **persisted sidecar files**
+(`<partition-dir>/<index>.sidx`, written atomically with a
+generation + row-count + checksum header, like `.gidx`): a stale
+or damaged sidecar is detected and rebuilt, never trusted.
+Builds run on **background threads** — after `CREATE INDEX`, at
+engine open for partitions whose sidecar is missing or stale,
+and lazily when a query first meets a new partition. The table
+stays readable and writable throughout; until a partition's
+index is ready its queries scan (and `EXPLAIN` says so). Appends
+to the active partition extend the index through an unsorted
+tail segment (writes never rebuild or merge the sorted run), and
+caches are fingerprint-validated against partition state
+(generation, overlays, row count), rebuilt from live rows
+whenever anything is in doubt — including after `UPDATE`/
+`DELETE` overlays and `TRUNCATE`.
+
+**`CREATE UNIQUE INDEX`** enforces uniqueness on every write
+path — `INSERT` (including multi-row batches, which are atomic:
+nothing lands on violation), `COPY`, and `UPDATE` — with
+violations reported as SQLSTATE `23505` naming the index.
+Checks run against the built index entries (O(log n) per
+proposed key; one tail hash-set per statement covers rows
+appended since the last merge) under the same table write locks
+that serialize the append itself, so the check and the WAL
+append are atomic with respect to other writers: two concurrent
+sessions inserting the same key produce exactly one winner and
+one `23505` (also across explicit transactions, whose check runs
+at `COMMIT` under the commit lock, and on a Raft leader, whose
+check precedes proposal under the same locks). While an index
+is still building, enforcement falls back to a scan of live
+keys — correct at any moment, just slower. Semantics are
+PostgreSQL's: **NULLS DISTINCT** (a row with any NULL indexed
+component is exempt), key swaps within one `UPDATE` statement
+are legal, and creating the index over data that already
+contains duplicates fails with `23505` without registering
+anything. A unique index is *not* a constraint: no
+`pg_constraint` row appears, and `ON CONFLICT` does not target
+it.
+
+`ALTER TABLE` keeps definitions consistent everywhere (catalog,
+persisted files, replication): `DROP COLUMN` drops dependent
+indexes, `ALTER COLUMN … TYPE` (retype) drops them, and
+`RENAME COLUMN` rewrites the definition to the new name.
+`TRUNCATE` empties the table; indexes stay registered and stay
+correct (stale entries are fingerprint-invalidated and rebuilt).
+
+Limitations:
+
+- Only plain `btree` indexes on named columns: `USING` other
+  methods, expressions, `INCLUDE`, predicates (`WHERE`), index
+  parameters, `NULLS NOT DISTINCT`, and `CONCURRENTLY` are
+  refused rather than approximated.
+- `ORDER BY <indexed column> LIMIT n`, `MIN`/`MAX` over an
+  indexed column, and equality joins do not yet seek through
+  secondary entry files (except the existing grouped-symbol
+  paths); they execute as before.
+- Replication fixed point: a follower applies index definitions
+  from the WAL before the rows they cover, so enforcement on the
+  follower follows the leader's ordering.
+
+Secondary indexes appear in the catalogs like PostgreSQL's:
+a `pg_class` row with `relkind = 'i'`, a `pg_index` row
+(`indisunique` from the definition; `pg_get_indexdef` resolves),
+and rows in `pg_indexes` (which also lists PRIMARY KEY / UNIQUE
+constraint backing indexes). psql `\di` and `\d <table>` see
+them through those catalogs. `pg_stat_user_indexes` reports
+cumulative `idx_scan`/`idx_tup_read` per index (grouped-symbol
+`.gidx` seeks are not counted there), and the size functions
+measure real bytes: `pg_relation_size('<index>')` (sidecar /
+`.gidx` bytes), `pg_indexes_size('<table>')`, `pg_table_size`
+and `pg_total_relation_size('<table>')` (partition-directory
+bytes, folded at plan time for literal arguments).
 
 ## Loading data with COPY
 
@@ -2121,6 +2272,88 @@ by the transaction — a `WARNING` notice says so, and a later
 failed block discards all staged rows and reports `ROLLBACK`, as in
 PostgreSQL. See [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
 
+## LISTEN/NOTIFY and SELECT locking clauses
+
+`LISTEN`, `UNLISTEN`, `NOTIFY` and the functions `pg_notify()`,
+`pg_listening_channels()` and `pg_notification_queue_usage()` follow
+PostgreSQL semantics over both the simple and extended protocols:
+
+```sql
+LISTEN trades;
+NOTIFY trades, 'tick-1';                    -- payload optional (empty)
+SELECT pg_notify('trades', 'tick-2');       -- function form, same rules
+SELECT * FROM pg_listening_channels();      -- channels this session hears
+SELECT pg_notification_queue_usage();       -- 0.0..=1.0 queue pressure
+UNLISTEN trades;                            -- or UNLISTEN * for all
+```
+
+Delivery rules (all as in PostgreSQL):
+
+- A notification is delivered only when the notifying transaction
+  **commits** — never before; `ROLLBACK` drops it. In autocommit it
+  goes out immediately.
+- Within one transaction, duplicate (`channel`, payload) pairs
+  collapse into a single delivery.
+- Payloads are limited to **8000 bytes**; longer is SQLSTATE `54000`.
+  A `NULL` payload is the empty string; a `NULL` or empty channel is
+  an error. Channel names from statements fold like identifiers
+  (unquoted → lower case, `"Quoted"` keeps its case) and truncate at
+  63 bytes.
+- Listeners receive notifications while idle, and after each query
+  completes — always at a protocol sync point, never in the middle
+  of an extended-protocol exchange. Disconnecting drops the
+  session's subscriptions (as does `DISCARD ALL`).
+- Notifications are **node-local**: they reach sessions connected to
+  the same server node only. They are not written to the WAL and are
+  not replayed to replicas or followers — in a replicated cluster a
+  `NOTIFY` issued on the leader is not delivered to listeners on a
+  replica. (The durable live feed is the
+  `COPY … WITH (SUBSCRIBE)` mechanism, covered separately.) Through
+  the read gateway, `LISTEN` pins the session to the leader backend
+  that registered it; the gateway relays backend frames only while
+  executing a client batch, so a gateway listener receives its
+  notifications at its next sync point rather than as an unsolicited
+  idle push. The pin lasts for the session (until `UNLISTEN *` or a
+  backend failure) and does not survive a leader failover: if the
+  pinned backend dies or stops being a healthy leader (e.g. it is
+  demoted to follower), the subscription is **lost** and every
+  subsequent statement on that gateway connection fails with SQLSTATE
+  `08006` until the client issues `UNLISTEN` (any channel or `*`),
+  which acknowledges the loss and lets the session continue; re-issue
+  `LISTEN` afterwards to subscribe again.
+
+`SELECT … FOR UPDATE / FOR NO KEY UPDATE / FOR SHARE / FOR KEY SHARE
+[OF table] [NOWAIT | SKIP LOCKED]` takes real locks in this engine —
+a locking clause is never silently ignored:
+
+- Locks are held until the end of the explicit transaction block
+  (or the end of the statement in autocommit, where the clause is
+  effectively a plain read). `ROLLBACK`, disconnect and rolling back
+  to a savepoint release them (savepoint rollback releases only
+  locks taken after the savepoint).
+- **Granularity is the table, not the row.** The lock covers every
+  table the query reads, so conflicts are broader than PostgreSQL
+  row locks: another session's `UPDATE`/`DELETE` waits behind your
+  `FOR UPDATE`/`FOR SHARE`, and vice-versa. Plain reads and
+  `INSERT`s are never blocked by these locks. Documented conflict
+  matrix (tracked per holder): `Update` conflicts with every mode,
+  `NoKeyUpdate` with `Share`/`NoKeyUpdate`/`Update`, `Share` only
+  with `NoKeyUpdate`/`Update`, `KeyShare` only with `Update`.
+- `NOWAIT` fails immediately with SQLSTATE `55P03` when a conflicting
+  lock is held. `SKIP LOCKED` skips at table granularity: a locked
+  table contributes no rows to the result. Plain waits are bounded
+  by the statement timeout/cancellation (SQLSTATE `57014`); a lock
+  cycle between sessions fails with `40P01` (deadlock detected).
+- Two parser caveats (documented, deliberately conservative):
+  `FOR NO KEY UPDATE` is taken as `FOR UPDATE` and `FOR KEY SHARE`
+  as `FOR SHARE` (the strengths are collapsed, never weakened), and
+  locking clauses on set operations (`UNION`/`INTERSECT`/`EXCEPT`)
+  are refused with `0A000`.
+- Held locks are visible in `pg_locks` (`locktype = 'tuple'`,
+  `mode` one of `UpdateLock`/`NoKeyUpdateLock`/`ShareLock`/
+  `KeyShareLock`, `granted = true`; `relation` is the table's oid —
+  tuple/page columns are `NULL` because locks are table-granular).
+
 ## Catalog and monitoring views for clients
 
 ORMs, Grafana, DBeaver, pgAdmin and pgjdbc discover schema and activity
@@ -2176,7 +2409,7 @@ SELECT pid, usename, application_name, client_addr, state, query,
 SELECT * FROM pg_stat_database;
 SELECT * FROM pg_stat_user_tables;
 SELECT * FROM pg_stat_statements;   -- statement *kinds*, never raw SQL text
-SELECT * FROM pg_locks;             -- empty: no user-visible lock manager
+SELECT * FROM pg_locks;             -- held locking-clause locks (see LISTEN/NOTIFY and locking clauses)
 ```
 
 `pg_stat_activity` lists the **real** pgwire connections: their pid, the
@@ -2237,9 +2470,11 @@ SELECT table_name, designated_timestamp, cluster_by, row_count,
 
 `designated_timestamp` is the ordinary `TIMESTAMP` column that keys the
 daily partitions (`DATE` columns never do); it is `NULL` for an unpartitioned
-table. (`routines`, `parameters`, `statistics` and `pg_locks` are truthfully
-empty: this branch has no user-defined routines, no ANALYZE data and no
-user-visible lock manager.) User views created with `CREATE VIEW` are queryable
+table. (`routines`, `parameters` and `statistics` are truthfully
+empty: this branch has no user-defined routines and no ANALYZE data;
+`pg_locks` lists held locking-clause locks — see
+[LISTEN/NOTIFY and SELECT locking clauses](#listennotify-and-select-locking-clauses).)
+User views created with `CREATE VIEW` are queryable
 and are reported in `information_schema.views`, `information_schema.tables`
 (as `VIEW`) and `pg_class` (`relkind = 'v'`).
 
@@ -2585,18 +2820,33 @@ rows:
   over many `unnest` columns, and SRFs depending on row columns are
   refused rather than expanded incorrectly. `LATERAL` is accepted
   (and behaves as a cross join) only for constant-argument TVFs;
-  row-dependent `LATERAL` TVFs are refused.
+  row-dependent `LATERAL` TVFs are refused. `LATERAL` *derived
+  tables* are supported by decorrelation (below): a comma, `JOIN` or
+  `LEFT JOIN ... ON true` lateral is rewritten to a join against a
+  derived table carrying the correlation keys, including a per-row
+  `ORDER BY ... LIMIT` inside the lateral subquery (via a window
+  ranking partitioned by the keys). An ungrouped aggregate projection
+  is the exception: an aggregate subquery always produces one row, so
+  a comma/CROSS lateral keeps the outer row when the inner group is
+  empty (`count` gives `0`, other aggregates `NULL`), just as
+  PostgreSQL does; a bare `count(...)` is coalesced to `0` on the
+  null-extended row.
 
   ```sql
   SELECT g, ord FROM generate_series(10, 12)
     WITH ORDINALITY AS t(g, ord) ORDER BY ord;
+  SELECT t.sym, s.bid FROM trades t, LATERAL
+    (SELECT q.bid FROM quotes q WHERE q.sym = t.sym
+     ORDER BY q.ts DESC LIMIT 2) s;
   ```
 - **Correlated scalar and `EXISTS` subqueries, `ANY`/`ALL`** — the
   exactly-equivalent decorrelations below run as joins/aggregates,
   so results match PostgreSQL three-valued logic including `NULL`s,
   empty inputs and duplicates, on disk and in memory. The correlated
   conjuncts must be equalities between an inner expression and an
-  outer expression (plus inner-only / outer-only conjuncts):
+  outer expression (plus inner-only / outer-only conjuncts, and — for
+  `EXISTS` and the `LIMIT 1` scalar shapes — at most one mixed
+  comparison such as `q.bid > t.px` or the as-of bound `q.ts <= t.ts`):
 
   ```sql
   SELECT t.sym,
@@ -2609,26 +2859,72 @@ rows:
   ```
 
   Supported: `EXISTS`/`NOT EXISTS` (any position in an ungrouped
-  outer select); scalar subqueries whose projection is an aggregate
+  outer select, including a *single* mixed comparison like
+  `EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.bid > t.px)`
+  or `q.bid <> t.px`, decided by per-key `MIN`/`MAX` summaries.
+  Two or more mixed conjuncts are refused with `0A000`: independent
+  per-column extrema could be satisfied by different inner rows, so
+  combining them would silently return a wrong answer);
+  scalar subqueries whose projection is an aggregate
   (`max`, `count`, … — a bare `count(...)` coalesces to `0` on the
-  empty set, as in PostgreSQL); correlated `IN`/`NOT IN` and the
+  empty set, as in PostgreSQL); non-aggregate scalar subqueries
+  with `LIMIT` — `LIMIT 1` (any `OFFSET`) takes the first row in the
+  given order (or the as-of row). `LIMIT n > 1` is NOT a first-row
+  shortcut: as in PostgreSQL it raises `21000` exactly when more
+  than one row would come back (with or without ORDER BY), and
+  returns the value when zero or one row qualifies. The latest-row-per-key
+  shape is a hash join over a `row_number()` window partitioned by
+  the correlation keys, and the as-of shapes
+
+  ```sql
+  SELECT t.ts, (SELECT q.bid FROM quotes q
+                WHERE q.sym = t.sym AND q.ts <= t.ts
+                ORDER BY q.ts DESC LIMIT 1)
+  FROM trades t;
+  ```
+
+  (preceding as-of, and the reverse/following as-of
+  `q.ts >= t.ts ORDER BY q.ts ASC LIMIT 1`) run as genuine ASOF
+  joins (sorted per-key lookup, not a nested loop of scans). If two
+  inner rows tie on the as-of key but project different values the
+  two engines may pick different tied rows: SQL leaves tie order
+  unspecified (review O1). A second, unique ORDER BY key is refused
+  rather than guessed, and ties projecting the same value agree.
+  Non-aggregate scalar subqueries *without* `LIMIT` over equality
+  correlation keys are also rewritten, with a per-key row-count
+  guard that reproduces PostgreSQL exactly: zero rows yield `NULL`,
+  one row its value, and more than one row raises the cardinality
+  error (`21000`, "more than one row returned by a subquery
+  used as an expression"). Correlated `IN`/`NOT IN` and the
   equivalent `= ANY`/`<> ALL` in `WHERE`, the SELECT list and other
   general expression positions (including under `NOT (…)` and inside
-  `CASE`) of an ungrouped outer select — but not in a grouped outer
-  `HAVING`, which stays refused; and the ordering comparisons `>`,
+  `CASE`) of an ungrouped outer select; correlated subqueries in
+  `HAVING`, `ORDER BY` and inner `JOIN ... ON` (the decorrelated
+  conjunct moves to `WHERE`, exact for inner joins; in a grouped
+  outer `HAVING`/`ORDER BY` the correlation keys must be `GROUP BY`
+  expressions, as in PostgreSQL); and the ordering comparisons `>`,
   `>=`, `<`, `<=` with `ANY`/`ALL` anywhere an expression is allowed,
-  plus `<> ANY` and `= ALL`. The empty-set identity is applied
+  plus `<> ANY` and `= ALL`, over subquery *and* array right sides
+  (`x > ANY(ARRAY[1, 2])`, `x op ANY(array_column)`) for every
+  operator. The empty-set identity is applied
   exactly: `NULL IN (empty)` is `FALSE`, `NULL NOT IN (empty)` is
   `TRUE`, likewise for `= ANY`/`<> ALL`, correlated or not.
   Uncorrelated `= ANY (SELECT …)` is `IN`, `<> ALL (SELECT …)` is
   `NOT IN`, and the other operators reduce to the same
   min/max/count summaries. Everything else stays refused with
   `0A000` rather than risking a silently wrong result: correlated
-  subqueries with non-equality outer references, inner
-  `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate shape),
-  non-aggregate scalar subqueries (PostgreSQL raises a cardinality
-  error there, which a join cannot reproduce), and wildcards in the
-  outer projection. A scalar subquery nested two levels deep may
+  subqueries with non-equality outer references beyond the shapes
+  above, inner
+  `GROUP BY`/`HAVING`/`LIMIT` (outside the scalar-aggregate and
+  `LIMIT` shapes above, and `LIMIT` inside `LATERAL`),
+  non-aggregate scalar subqueries without `LIMIT` over
+  non-equality correlation, two or more mixed (non-equality)
+  conjuncts in an `EXISTS` subquery, correlated subqueries in
+  outer-join `ON`
+  conditions, correlated subqueries in `UPDATE`/`DELETE`
+  (still refused), row-dependent `LATERAL` table functions such as
+  `generate_series(t.lo, t.hi)` (still refused), and
+  wildcards in the outer projection. A scalar subquery nested two levels deep may
   correlate directly to the outermost alias when it is an aggregate
   over equality conjuncts that do not reference the middle query
   (the innermost aggregate is decorrelated against the outer query
@@ -2923,8 +3219,7 @@ each verified against the code/tests on this branch:
   recursive CTEs, temporary tables, table constraints other than
   `PRIMARY KEY` and column options other than `PRIMARY KEY`
   (`NOT NULL`, `DEFAULT`, … in `CREATE TABLE`; use `ALTER` for
-  defaults), locking clauses (`FOR UPDATE`), `LISTEN`/`NOTIFY`,
-  server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  defaults), server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
   `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
   `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
@@ -2968,7 +3263,7 @@ each verified against the code/tests on this branch:
   `date_trunc(unit, plain_timestamp, zone)` validates the zone but
   otherwise ignores it, `localtime` is refused (no host tzdata by
   design), `timezone(zone, time)` returns the time-of-day unchanged, `TIMETZ`
-  input offsets are ignored, and inserting a `TIMESTAMPTZ` value into a
+  is refused outright (see above), and inserting a `TIMESTAMPTZ` value into a
   plain `TIMESTAMP` column stores the instant nanoseconds unchanged on
   some paths instead of converting to the session wall reading.
 
@@ -3061,6 +3356,13 @@ one place.
 | 7 | `TINYINT`/`MEDIUMINT`/`HUGEINT` accepted as `bigint`; `UNSIGNED` stripped | Imported DDL keeps working; PG rejects these spellings |
 | 8 | `bigint`-vs-`double` comparison follows the engine's exact total order | Can differ from PG's lossy convert-to-float8 above 2^53 |
 | 9 | Variable-tier NULL is a zero-length offset span, not a `u64::MAX` / kind-0 sentinel | Unambiguous because no value encodes to zero bytes; torn/corrupt offsets are hard errors |
+| 10 | `WITH RECURSIVE` is not implemented (`0A000`); plain `WITH` is supported | Recursive CTEs must be rewritten iteratively by the application |
+| 11 | Row order where PostgreSQL leaves it unspecified may differ | `string_agg`/`array_agg` without `ORDER BY`, `GROUP BY` output order, `GROUPING SETS`/`ROLLUP` row order and ties under `ORDER BY` follow storage order here; add an explicit `ORDER BY` for portable output |
+| 12 | `stddev`/`variance` families return `double precision` for integer and numeric inputs alike | PG returns exact `numeric` for integer/numeric arguments (see also #5) |
+| 13 | Table columns declared `TEXT` report the `varchar` OID (1043) on the wire | `TEXT`/`VARCHAR`/`SYMBOL` share one dictionary-encoded storage type; plain text *expressions* (literals, `lower`, `concat`, `to_char`, …) correctly report `text` (25) |
+| 14 | `upper`/`lower` apply Unicode case mapping regardless of database locale | Under a C-locale PostgreSQL, non-ASCII letters stay unchanged (`'café'` → `'CAFé'`); here they fold (`'CAFÉ'`) |
+| 15 | `date ± interval` is a `timestamp` bounded by the nanosecond timestamp range (1678–2262) | Intervals pushing a date outside that range error instead of producing a wider-range timestamp |
+| 16 | Textual `'NaN'`/`'Infinity'` float input: `Infinity` is preserved, `NaN` becomes NULL on storage | Same kdb+ NULL-sentinel semantics as #2; cast results computed in-flight still render as `NaN` |
 
 The fixed-tier scan path (§9.3) compares and sums same-scale
 `NUMERIC(p,s)` coefficients directly (`examples/n8_bench.rs` measures this

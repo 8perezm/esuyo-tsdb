@@ -942,7 +942,7 @@ impl Table {
     }
 
     /// Validate a raw batch against the schema without side effects: column
-    /// count, per-column type, equal lengths, bool values in {0,1}, raw symbol
+    /// count, per-column type, equal lengths, bool values in {0,1,2} (2=NULL), raw symbol
     /// indexes known, symbol strings free of newlines.
     fn validate_batch(&self, columns: &[ColumnData]) -> Result<()> {
         if columns.len() != self.schema.len() {
@@ -969,7 +969,7 @@ impl Table {
             }
             match data {
                 ColumnData::Bool(values) => {
-                    if let Some(&bad) = values.iter().find(|&&v| v > 1) {
+                    if let Some(&bad) = values.iter().find(|&&v| v > crate::types::BOOL_NULL) {
                         return Err(Error::InvalidBoolValue(bad));
                     }
                 }

@@ -1683,11 +1683,12 @@ fn check_planned_inner(expr: &Expr, allow_columns: bool, count: &mut usize) -> R
             }
             check_planned_inner(body, allow_columns, count)
         }
-        Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {
-            Err(Error::Unsupported(
-                "subqueries are not allowed in a scalar user-defined function body".to_string(),
-            ))
-        }
+        Expr::ScalarSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::AnyAllSubquery { .. } => Err(Error::Unsupported(
+            "subqueries are not allowed in a scalar user-defined function body".to_string(),
+        )),
     }
 }
 
@@ -1747,6 +1748,7 @@ fn planned_children<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
             out.push(body);
         }
         Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {}
+        Expr::AnyAllSubquery { expr, .. } => out.push(expr),
     }
 }
 
@@ -2018,7 +2020,10 @@ fn substitute_inner(expr: Expr, args: &[Expr], count: &mut usize) -> Result<Expr
                 ty,
             }
         }
-        Expr::ScalarSubquery { .. } | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+        Expr::ScalarSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::AnyAllSubquery { .. } => {
             return Err(Error::Unsupported(
                 "subqueries are not allowed in a scalar user-defined function body".to_string(),
             ));
