@@ -75,6 +75,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
+use crate::partition::{DeletedState, UpdatedState};
 use crate::types::{
     numeric_scale, ColumnData, ColumnDef, ColumnSlice, ColumnType, Date, INT_NULL, LONG_NULL,
     NUMERIC16_NULL, NUMERIC8_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL, UUID_NULL,
@@ -416,17 +417,50 @@ fn slice_value_checked(
 /// rewrite generation (appends do not move it; UPDATE/DELETE/seal
 /// do). Combined with the row count this decides reuse / extend /
 /// rebuild; anything unrecognized rebuilds.
-#[derive(PartialEq, Eq)]
 enum FpBase {
     Disk {
         generation: String,
-        deleted_ptr: usize,
-        updated_ptr: usize,
+        /// Strong refs keep the pinned overlay states alive while the
+        /// cache entry exists: address-only fingerprints could ABA
+        /// when a freed Arc is reused by a newer state (HIGH-2).
+        deleted: Option<Arc<DeletedState>>,
+        updated: Option<Arc<UpdatedState>>,
     },
     Mem {
         rewrite_gen: u64,
     },
 }
+
+fn same_state<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+impl PartialEq for FpBase {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                FpBase::Disk {
+                    generation: g1,
+                    deleted: d1,
+                    updated: u1,
+                },
+                FpBase::Disk {
+                    generation: g2,
+                    deleted: d2,
+                    updated: u2,
+                },
+            ) => g1 == g2 && same_state(d1, d2) && same_state(u1, u2),
+            (FpBase::Mem { rewrite_gen: a }, FpBase::Mem { rewrite_gen: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FpBase {}
 
 /// Sorted `(encoded_key, position)` entries for one partition,
 /// plus the fingerprint and row count they cover. `entries` is the
@@ -532,14 +566,12 @@ impl SecondaryIndex {
             PartitionSource::Disk {
                 partition, deleted, ..
             } => {
-                let deleted_ptr = deleted.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
-                let updated_ptr = partition
-                    .updated_state()
-                    .map_or(0, |a| Arc::as_ptr(a) as usize);
+                let deleted = deleted.clone();
+                let updated = partition.updated_state().cloned();
                 Some(FpBase::Disk {
                     generation: partition.generation_name(),
-                    deleted_ptr,
-                    updated_ptr,
+                    deleted,
+                    updated,
                 })
             }
             PartitionSource::Mem { .. } => {
@@ -568,7 +600,14 @@ impl SecondaryIndex {
         }
         let mut out: Vec<(Vec<u8>, u32)> = Vec::with_capacity(rows.saturating_sub(start));
         let mut values: Vec<Value> = Vec::with_capacity(col_indexes.len());
+        let deleted = source.deleted_state();
         for pos in start..rows {
+            // Tombstoned rows are absent from queries: leave them out
+            // of the cache so a deleted key does not block a later
+            // re-insert as a false 23505 (HIGH-2).
+            if deleted.is_some_and(|state| state.is_deleted(pos)) {
+                continue;
+            }
             values.clear();
             for (slot, &idx) in col_indexes.iter().enumerate() {
                 values.push(slice_value_checked(slices[slot], pos, dict, &schema[idx])?);
@@ -969,14 +1008,12 @@ impl SecondaryIndex {
             PartitionSource::Disk {
                 partition, deleted, ..
             } => {
-                let deleted_ptr = deleted.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
-                let updated_ptr = partition
-                    .updated_state()
-                    .map_or(0, |a| Arc::as_ptr(a) as usize);
+                let deleted = deleted.clone();
+                let updated = partition.updated_state().cloned();
                 Some(FpBase::Disk {
                     generation: partition.generation_name(),
-                    deleted_ptr,
-                    updated_ptr,
+                    deleted,
+                    updated,
                 })
             }
             _ => None,
@@ -1120,15 +1157,14 @@ impl SecondaryIndex {
             // Pure append under an unchanged base: encode only the
             // new segment into the unsorted tail (cheap; writes
             // never merge).
-            let fresh = Self::encode_range(schema, source, col_indexes, dict, c.rows, rows)
-                .unwrap_or_default();
-            // A failed encode (unfaithful slice) must not silently
-            // truncate coverage: `fresh` shorter than the segment
-            // means the snapshot cannot be indexed faithfully.
-            if fresh.len() != rows - c.rows {
+            let Some(fresh) = Self::encode_range(schema, source, col_indexes, dict, c.rows, rows)
+            else {
+                // A failed encode (unfaithful slice) must not
+                // silently truncate coverage: the snapshot cannot be
+                // indexed faithfully.
                 cache.remove(&date);
                 return None;
-            }
+            };
             c.tail.extend(fresh);
             c.rows = rows;
         }

@@ -10603,9 +10603,23 @@ fn raft_abort_tx(engine: &crate::Engine, txid: u64) -> Result<()> {
     let rt = engine
         .raft_runtime()
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
-    let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin(&state)?;
-    raft_propose_one(&rt, &state, vec![RecordKind::TxAbort { txid }])?;
+    let idx = {
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        let rx = rt.pipeline_submit(vec![RecordKind::TxAbort { txid }])?;
+        rt.await_pipeline_reply(rx)?
+    };
+    // Log-assigned: release the write gate + barrier BEFORE waiting
+    // for SM apply (same rule as `commit_raft`). The SM apply of
+    // TX_ABORT (`tx_discard_registered`) takes the table commit
+    // guard, which a concurrent COPY commit / unique INSERT can hold
+    // while waiting for the write gate or barrier submit lock.
+    if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+        return Err(Error::OutcomeUnknown(format!(
+            "raft TX_ABORT entry {idx} committed but not yet applied on this leader; \
+             outcome unknown - re-read the row count before retrying"
+        )));
+    }
     Ok(())
 }
 
@@ -10768,6 +10782,24 @@ fn copy_commit_pause_checkpoint() {
 
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn copy_commit_pause_checkpoint() {}
+
+/// Best-effort manual-mode COPY abort: log+apply `TX_ABORT` in the
+/// global lock order (HIGH-1): the table's delete -> commit guards
+/// FIRST, then the pipeline barrier + repl write lock that
+/// `log_and_apply` takes. `apply_tx_abort` -> `tx_discard_registered`
+/// re-locks the table's commit guard (reentrant on this thread) to
+/// discard landed bytes, so taking barrier/repl first ABBA-deadlocks
+/// against a concurrent COPY commit or unique INSERT holding
+/// delete+commit while waiting for the submit lock / repl write lock.
+/// The handle is resolved by table name exactly as
+/// `tx_discard_registered` resolves it, so the guards are the ones
+/// apply takes (a missing table needs none).
+fn manual_abort_tx(engine: &crate::Engine, table: &str, txid: u64) {
+    let handle = engine.lookup_table(table).ok();
+    let _delete = handle.as_ref().and_then(|h| h.delete_guard(None).ok());
+    let _commit = handle.as_ref().map(|h| h.commit_guard());
+    let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
+}
 
 impl CopyTxState {
     /// `memory_limit`: the resolved per-statement query-memory
@@ -12159,7 +12191,7 @@ impl CopyTxState {
                     let _ = engine.tx_abort_local(self.txid);
                 }
                 CopyTxMode::Manual => {
-                    let _ = engine.log_and_apply(RecordKind::TxAbort { txid: self.txid });
+                    manual_abort_tx(engine, &self.table, self.txid);
                 }
                 CopyTxMode::Raft => {
                     #[cfg(feature = "server")]
@@ -12202,15 +12234,19 @@ impl CopyTxState {
                     let engine = Arc::clone(engine);
                     let txid = self.txid;
                     let mode = self.mode;
+                    let table = self.table.clone();
                     let _ = std::thread::spawn(move || match mode {
                         CopyTxMode::Manual => {
-                            let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
+                            manual_abort_tx(&engine, &table, txid);
                         }
                         #[cfg(feature = "server")]
                         CopyTxMode::Raft => {
+                            let _ = &table;
                             let _ = raft_abort_tx(&engine, txid);
                         }
-                        _ => {}
+                        _ => {
+                            let _ = &table;
+                        }
                     });
                 }
             }
@@ -49548,6 +49584,156 @@ mod tests {
                         seen.push(row[0].clone());
                     }
                 }
+                other => panic!("round {round}: unexpected result {other:?}"),
+            }
+        }
+    }
+
+    /// HIGH-1 deadlock regression (review-perf5, Manual/local-WAL
+    /// path): a COPY abort must take the table delete -> commit
+    /// guards before the pipeline barrier + repl write lock
+    /// (`manual_abort_tx`), the same order COPY commits and unique
+    /// INSERTs use. Run barrier-started concurrent COPY commits,
+    /// a landed COPY abort, and multi-row INSERTs against a local
+    /// WAL leader (CopyTxMode::Manual). Every worker result is
+    /// awaited with a timeout so an old-order ABBA fails the test
+    /// instead of wedging the suite; the aborted COPY's disjoint
+    /// keys never become visible and the table holds exactly one
+    /// copy of the contested key set.
+    #[test]
+    fn concurrent_manual_copy_abort_vs_insert_no_deadlock() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const ROUNDS: usize = 8;
+        const N: i64 = 32;
+        for round in 0..ROUNDS {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let rcfg = crate::repl::ReplConfig {
+                node_id: format!("leader-manual-copy-{round}"),
+                initial_role: Some(crate::repl::state::Role::Leader),
+                ack_mode: crate::repl::AckMode::Local,
+                ..Default::default()
+            };
+            let state = crate::repl::state::ReplState::new(dir.path().to_path_buf(), rcfg)
+                .expect("repl state");
+            let _ = state.set_role(crate::repl::state::Role::Leader);
+            let engine = Arc::new(
+                crate::Engine::open_with_options(
+                    dir.path(),
+                    crate::EngineOptions {
+                        replication: Some(state),
+                        ..crate::EngineOptions::default()
+                    },
+                )
+                .expect("manual engine"),
+            );
+            engine
+                .execute("CREATE TABLE ct (ts TIMESTAMP, k LONG, v LONG)")
+                .expect("create ct");
+            engine
+                .execute("CREATE UNIQUE INDEX uq_ct_k ON ct (k)")
+                .expect("unique index");
+            let handle = engine.lookup_table("ct").expect("ct handle");
+            assert!(
+                matches!(copy_tx_mode(&engine), Ok(CopyTxMode::Manual)),
+                "round {round}: test engine must use manual COPY mode"
+            );
+            let keys: Vec<i64> = (0..N).collect();
+            let txs: Vec<CopyTxState> = (0..2)
+                .map(|w| copytx_test_make(&engine, &handle, &keys, w * 10_000, w))
+                .collect();
+            let abort_keys: Vec<i64> = (1000..1000 + N).collect();
+            let mut abort_tx = copytx_test_make(&engine, &handle, &abort_keys, 500_000, 3);
+            let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let mut joins = Vec::new();
+            for mut ctx in txs {
+                let (engine, handle, barrier, tx) = (
+                    Arc::clone(&engine),
+                    Arc::clone(&handle),
+                    Arc::clone(&barrier),
+                    tx.clone(),
+                );
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let r = ctx.commit(&engine, &handle, None);
+                    if r.is_err() {
+                        ctx.abort(&engine, &handle);
+                    }
+                    tx.send(if r.is_ok() { "copy-ok" } else { "copy-err" })
+                        .expect("send result");
+                }));
+            }
+            {
+                let (engine, handle, barrier, tx) = (
+                    Arc::clone(&engine),
+                    Arc::clone(&handle),
+                    Arc::clone(&barrier),
+                    tx.clone(),
+                );
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    abort_tx.abort(&engine, &handle);
+                    tx.send("abort-ok").expect("send result");
+                }));
+            }
+            for w in 0..2i64 {
+                let keys = keys.clone();
+                let (engine, barrier, tx) = (Arc::clone(&engine), Arc::clone(&barrier), tx.clone());
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut ok = true;
+                    for chunk in keys.chunks(16) {
+                        let vals: Vec<String> = chunk
+                            .iter()
+                            .map(|&k| {
+                                format!(
+                                    "('2024-01-{:02} 00:{:02}:{:02}', {}, {})",
+                                    10 + w,
+                                    (k / 60) % 60,
+                                    k % 60,
+                                    k,
+                                    100_000 + w * 10_000 + k
+                                )
+                            })
+                            .collect();
+                        if engine
+                            .execute(&format!("INSERT INTO ct VALUES {}", vals.join(", ")))
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    tx.send(if ok { "insert-ok" } else { "insert-err" })
+                        .expect("send result");
+                }));
+            }
+            drop(tx);
+            for _ in 0..5 {
+                rx.recv_timeout(Duration::from_secs(45))
+                    .unwrap_or_else(|e| {
+                        panic!("round {round}: worker never finished ({e}) - deadlock");
+                    });
+            }
+            for j in joins {
+                j.join().expect("worker join");
+            }
+            assert_eq!(
+                copytx_test_count(&engine),
+                N,
+                "round {round}: exactly one copy of the contested key set must be live"
+            );
+            // The aborted COPY's disjoint keys never became visible.
+            match engine
+                .execute("SELECT count(*) FROM ct WHERE k >= 1000")
+                .expect("aborted keys count")
+            {
+                QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                    Value::Long(0) => {}
+                    other => panic!("round {round}: aborted COPY keys visible: {other:?}"),
+                },
                 other => panic!("round {round}: unexpected result {other:?}"),
             }
         }

@@ -632,6 +632,55 @@ fn unique_delete_then_reinsert_allowed() {
     });
 }
 
+/// HIGH-2 regression: a deleted row must not remain in the built
+/// index entry cache (neither the sorted main run nor the append
+/// tail). Insert a key, let the index build, delete the row(s),
+/// delete everything, reseed, then re-insert the old key: this used
+/// to fail with a false 23505 until the stale cache was invalidated.
+#[test]
+fn deleted_keys_do_not_survive_unique_index_rebuild() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE t (id LONG PRIMARY KEY, a LONG, v LONG)",
+        );
+        ok(engine, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        let seed = "INSERT INTO t VALUES (1,10,100),(2,20,200),(3,30,300)";
+        for cycle in 0..10 {
+            ok(engine, "DELETE FROM t");
+            wait_index_ready(engine, "SELECT v FROM t WHERE a = 10", "uq_t_a");
+            ok(engine, seed);
+            // Build over the reseeded rows, then add a tail key.
+            wait_index_ready(engine, "SELECT v FROM t WHERE a = 10", "uq_t_a");
+            ok(engine, "INSERT INTO t VALUES (7, 80, 999)");
+            wait_index_ready(engine, "SELECT v FROM t WHERE a = 80", "uq_t_a");
+            // Delete the tail key and everything else, then rebuild.
+            ok(engine, "DELETE FROM t WHERE id = 7");
+            ok(engine, "DELETE FROM t");
+            wait_index_ready(engine, "SELECT v FROM t WHERE a = 10", "uq_t_a");
+            ok(engine, seed);
+            wait_index_ready(engine, "SELECT v FROM t WHERE a = 10", "uq_t_a");
+            // The previously deleted key is free again; live keys
+            // are still enforced.
+            ok(engine, "INSERT INTO t VALUES (7, 80, 999)");
+            let _ = unique_err(engine, "INSERT INTO t VALUES (8, 80, 1000)");
+            let _ = unique_err(engine, "INSERT INTO t VALUES (8, 10, 1000)");
+            assert_eq!(
+                scalar_count(engine, "t"),
+                4,
+                "cycle {cycle}: unexpected row count"
+            );
+        }
+    });
+}
+
+fn scalar_count(engine: &Engine, table: &str) -> i64 {
+    match &value_rows(engine, &format!("SELECT COUNT(*) FROM {table}"))[0][0] {
+        Value::Long(n) => *n,
+        other => panic!("count not Long: {other:?}"),
+    }
+}
+
 /// Batch UNIQUE check across types and key orderings: keys are
 /// encoded once, sorted, and merge-checked — every type's ordered
 /// encoding must agree with the values the scan fallback and the
