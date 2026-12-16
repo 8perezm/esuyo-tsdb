@@ -115,3 +115,5 @@ as the one proposed addition.
 2. Is the first target user one regulated firm (compliance first) or many
    small teams (ecosystem first)? The order of sections 3 and 6 depends on it.
 3. Is sharding (section 4) in scope, or is a bigger single cluster enough?
+
+Things beyond version 3 are proposed in `ROADMAP-V4.md`.
