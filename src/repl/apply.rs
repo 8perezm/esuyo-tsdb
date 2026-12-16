@@ -5,6 +5,21 @@
 //! when fully overlapping, and fails with [`crate::Error::LogGap`] when
 //! `start_row` is ahead of the store (a gap is never guessed across).
 
+// --- Lock order (must never be inverted) ------------------------------
+// `delete_guard -> commit_guard -> seal_publish_guard ->
+//  publish_write_gate -> table.writers`.
+//
+// Apply runs under the transport serialization (manual:
+// `repl_write_lock`; Raft: the state machine's serial apply) and
+// waits for in-flight background seal/vacuum publishes at the top of
+// `apply_log_record_inner_impl` BEFORE taking any table publish
+// guard. A background publish takes `commit_guard`, then
+// `seal_publish_guard`, `publish_write_gate` and `writers`; it never
+// takes the replication write lock or transport write gate, so
+// waiting here cannot deadlock. `prevalidate_batch_layouts` only
+// reads partition descriptors under that same serialization.
+// ----------------------------------------------------------------------
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1033,6 +1048,10 @@ impl crate::Engine {
         record_seq: u64,
         publishes: &mut Vec<PublishTarget>,
     ) -> Result<()> {
+        // Validate every layout-fenced entry BEFORE any entry applies:
+        // a mismatch on a later entry must not leave an earlier entry's
+        // effects behind (leader rollback depends on zero side effects).
+        self.prevalidate_batch_layouts(entries, record_seq)?;
         let mut i = 0;
         while i < entries.len() {
             if let RecordKind::Append {
@@ -1850,6 +1869,113 @@ impl crate::Engine {
             }
         }
         Error::CorruptLog(reason.to_string())
+    }
+
+    /// Prevalidate every layout-fenced entry of a `Batch` before any
+    /// entry applies. Mirrors the layout fence of
+    /// `apply_delete_commit` / `apply_update_commit`: positions
+    /// computed under a different partition layout are refused. Running
+    /// the check up front guarantees a mismatch leaves ZERO side
+    /// effects from earlier batch entries (for example an already
+    /// applied Append or a staged deletion), so the leader rollback can
+    /// truncate the record and report a retryable `SchemaChanged`
+    /// instead of poisoning the node.
+    ///
+    /// Missing tables, schema-version mismatches and in-memory handles
+    /// are skipped: the per-entry apply paths already treat those as
+    /// idempotent no-ops, and mem tables have no partition layouts.
+    /// `DeleteCommitMarker` is only checked while its staging exists
+    /// (duplicate markers are no-ops).
+    fn prevalidate_batch_layouts(&self, entries: &[RecordKind], record_seq: u64) -> Result<()> {
+        use crate::partition::current_layout_desc;
+        let Some(root) = self.root() else {
+            return Ok(());
+        };
+        let check_layout = |table: &str,
+                            schema_version: u64,
+                            date: Date,
+                            expected: &crate::partition::LayoutDesc,
+                            kind: &str|
+         -> Result<()> {
+            let Ok(handle) = self.lookup_table(table) else {
+                return Ok(());
+            };
+            if handle.is_in_memory() || handle.schema_version() != schema_version {
+                return Ok(());
+            }
+            let part_root = root.join(date.to_string()).join(table);
+            let live = current_layout_desc(&part_root)?;
+            if live != *expected {
+                let reason = format!(
+                    "{kind} layout mismatch on table {table:?} date {date}: \
+                     expected {expected:?}, found {live:?}; refusing to apply positions from a \
+                     different layout (snapshot resync required)"
+                );
+                return Err(self.layout_mismatch(record_seq, &reason));
+            }
+            Ok(())
+        };
+        for entry in entries {
+            match entry {
+                RecordKind::UpdateCommit {
+                    table,
+                    schema_version,
+                    partitions,
+                    ..
+                } => {
+                    for part in partitions {
+                        check_layout(
+                            table,
+                            *schema_version,
+                            part.date,
+                            &part.layout,
+                            "UpdateCommit",
+                        )?;
+                    }
+                }
+                RecordKind::DeleteCommit {
+                    table,
+                    schema_version,
+                    partitions,
+                    ..
+                } => {
+                    for part in partitions {
+                        check_layout(
+                            table,
+                            *schema_version,
+                            part.date,
+                            &part.layout,
+                            "DeleteCommit",
+                        )?;
+                    }
+                }
+                RecordKind::DeleteCommitMarker {
+                    txid,
+                    table,
+                    schema_version,
+                    partitions,
+                    ..
+                } => {
+                    let Some(staging) = self.peek_delete_staging(*txid) else {
+                        continue;
+                    };
+                    if staging.table != *table || staging.schema_version != *schema_version {
+                        continue;
+                    }
+                    for part in partitions {
+                        check_layout(
+                            table,
+                            *schema_version,
+                            part.date,
+                            &part.layout,
+                            "DeleteCommit",
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Apply one chunked `DeleteCommitMarker`: assemble each
@@ -3598,6 +3724,63 @@ impl crate::Engine {
                 ),
             };
         }
+        // Layout-fenced generated commits (leader rollback): a Batch /
+        // UpdateCommit / DeleteCommit(Marker) whose layout prevalidation
+        // failed raced a seal/vacuum publish before logging. The
+        // prevalidation runs before ANY batch entry applies, so nothing
+        // from this record touched disk or memory; drop any chunked
+        // DELETE staging named by the marker, truncate the WAL record,
+        // and report a retryable SchemaChanged — never poison the
+        // leader (and never retain an unrollback-able kind 22 whose
+        // replay at restart would fence).
+        let layout_fence = matches!(
+            &orig,
+            Error::CorruptLog(msg)
+                if msg.starts_with("UpdateCommit layout mismatch")
+                    || msg.starts_with("DeleteCommit layout mismatch")
+        );
+        if layout_fence {
+            let retry_msg = match &orig {
+                Error::CorruptLog(msg) => msg.clone(),
+                _ => "captured statement layout mismatch".to_string(),
+            };
+            match wal.truncate_after(record.seq - 1) {
+                Ok(()) => {
+                    match &record.kind {
+                        RecordKind::DeleteCommitMarker { txid, .. } => {
+                            if self.peek_delete_staging(*txid).is_some() {
+                                self.finish_delete_staging(*txid);
+                            }
+                        }
+                        RecordKind::Batch { entries } => {
+                            for entry in entries {
+                                if let RecordKind::DeleteCommitMarker { txid, .. } = entry {
+                                    if self.peek_delete_staging(*txid).is_some() {
+                                        self.finish_delete_staging(*txid);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Err(Error::SchemaChanged(format!(
+                        "{retry_msg}; retry the statement"
+                    )));
+                }
+                Err(rb) => {
+                    return poison(
+                        state,
+                        format!("apply failed ({orig}); wal rollback truncate failed ({rb})"),
+                        format!(
+                            "apply failed ({orig}); outcome unknown: WAL rollback truncate \
+                             failed ({rb}); record seq {} retained unshipped; node poisoned \
+                             until restart",
+                            record.seq
+                        ),
+                    );
+                }
+            }
+        }
         if let RecordKind::CreateTable { name, .. } = &record.kind {
             // Single-table create: remove the half-created table,
             // then drop the WAL record.
@@ -4568,5 +4751,147 @@ mod tests {
             state.applied_seq() >= *seqs.last().expect("last seq"),
             "all tickets applied"
         );
+    }
+
+    #[test]
+    fn leader_layout_mismatch_rolls_back_wal_and_staging_without_poison() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "leader-layout-rollback-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let handle = engine.lookup_table("cap").expect("handle");
+        let date = Date::new(2026, 1, 5).expect("date");
+        let live = handle.current_layout_desc_for_date(date).expect("layout");
+        let mut stale = live;
+        stale.epoch += 1;
+        let schema_version = handle.schema_version();
+        let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+        let wal = state.wal().expect("wal");
+
+        let _lock = engine.repl_write_lock().lock();
+
+        let prev_seq = wal.last_seq();
+        let update = crate::repl::RecordKind::UpdateCommit {
+            txid: 601,
+            table: "cap".to_string(),
+            schema_version,
+            now_ns: 0,
+            partitions: vec![crate::repl::UpdatePartitionCommit {
+                date,
+                layout: stale,
+                snapshot_end: physical,
+                patches: vec![crate::repl::UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![1],
+                    values: crate::types::ColumnData::Float(vec![9.0]),
+                }],
+            }],
+        };
+        let err = engine
+            .log_and_apply_batch_locked(vec![crate::repl::RecordKind::Noop, update])
+            .expect_err("stale UpdateCommit must fail");
+        assert!(
+            matches!(err, Error::SchemaChanged(_)),
+            "expected SchemaChanged, got {err:?}"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "leader poisoned: {:?}",
+            state.apply_poison()
+        );
+        assert_eq!(
+            wal.last_seq(),
+            prev_seq,
+            "failed UpdateCommit must be truncated"
+        );
+
+        let meta = crate::repl::DeletePartitionMeta {
+            date,
+            layout: stale,
+            snapshot_end: physical,
+            deleted_count: 0,
+            bitmap_len: 0,
+        };
+        engine
+            .log_and_apply_locked(crate::repl::RecordKind::DeleteBegin {
+                txid: 77,
+                table: "cap".to_string(),
+                schema_version,
+                now_ns: 0,
+                partitions: vec![meta.clone()],
+            })
+            .expect("DeleteBegin");
+        assert!(
+            engine.peek_delete_staging(77).is_some(),
+            "DeleteBegin must stage tx 77"
+        );
+        let seq_after_begin = wal.last_seq();
+        let marker = crate::repl::RecordKind::DeleteCommitMarker {
+            txid: 77,
+            table: "cap".to_string(),
+            schema_version,
+            now_ns: 0,
+            partitions: vec![meta],
+        };
+        let err = engine
+            .log_and_apply_batch_locked(vec![crate::repl::RecordKind::Noop, marker])
+            .expect_err("stale DeleteCommitMarker must fail");
+        assert!(
+            matches!(err, Error::SchemaChanged(_)),
+            "expected SchemaChanged, got {err:?}"
+        );
+        assert!(
+            engine.peek_delete_staging(77).is_none(),
+            "marker rollback must drop staging"
+        );
+        assert_eq!(
+            wal.last_seq(),
+            seq_after_begin,
+            "failed marker must be truncated"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "leader poisoned after marker: {:?}",
+            state.apply_poison()
+        );
+
+        drop(_lock);
+
+        engine
+            .execute("INSERT INTO cap VALUES ('2026-01-05 11:00:00', 'CCC', 3.0)")
+            .expect("insert after rollback");
+        assert_eq!(handle.physical_row_count_for_date(date).expect("rows"), 3);
     }
 }
