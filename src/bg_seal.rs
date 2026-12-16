@@ -1125,6 +1125,11 @@ fn heal_torn_publish_at(
     }
     match derived.write_atomic(root) {
         Ok(()) => {
+            // Completing the layout write also makes any overlay
+            // pointer bound to the pre-heal generation/layout stale;
+            // GC it here (no staging-temp cleanup: this path does not
+            // hold the writers guard).
+            crate::partition::gc_inert_overlay_artifacts(root, false);
             eprintln!(
                 "[repl] healed torn seal publish at {}: completed .layout \
                  epoch {expected} for generation {gen_number}",

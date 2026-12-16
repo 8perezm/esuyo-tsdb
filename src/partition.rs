@@ -4700,6 +4700,137 @@ pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDe
     Ok(())
 }
 
+/// Runtime inert-overlay GC after a generation/layout publish (seal,
+/// vacuum, or a torn-publish heal).
+///
+/// [`recover_deleted_pointers`] / [`recover_updated_pointers`] are
+/// recovery-only: they validate live pointers and hard-error on
+/// corruption. The publish paths run on live partitions and must
+/// never fail here; they only need to make sure a pointer bound to
+/// the pre-publish generation/layout (inert after the flip) cannot
+/// stay on disk as a stale overlay. An ALTER-carry marker rebinds
+/// such a pointer instead of dropping it; anything else stale is
+/// removed together with the bitmap/patch file it names, and every
+/// unreferenced `.del-*` / `.upd-*` artifact is GC'd. A read/parse
+/// failure of a pointer leaves that overlay family untouched for
+/// recovery to report; `clean_temps` controls removal of staging
+/// `.tmp` files independently of pointer GC.
+pub(crate) fn gc_inert_overlay_artifacts(partition_root: &Path, clean_temps: bool) {
+    let mut gc_deleted = true;
+    let mut gc_updated = true;
+    let mut keep_deleted: Option<u64> = None;
+    let mut keep_updated: Option<u64> = None;
+    let mut removed_any = false;
+
+    let live = current_layout_desc(partition_root)
+        .ok()
+        .map(|layout| (live_generation_name(partition_root), layout));
+    if let Some((live_gen, layout)) = &live {
+        // `.deleted` family.
+        match DeletedPointer::read_from(partition_root) {
+            Ok(Some(mut ptr)) => {
+                if ptr.gen_name != *live_gen || ptr.layout != *layout {
+                    if alter_keeps_deleted(partition_root) {
+                        ptr.gen_name = live_gen.clone();
+                        ptr.layout = *layout;
+                        if ptr.write_atomic(partition_root).is_ok() {
+                            keep_deleted = Some(ptr.txid);
+                        } else {
+                            gc_deleted = false;
+                        }
+                    } else if fs::remove_file(partition_root.join(DELETED_POINTER_FILE)).is_ok() {
+                        removed_any = true;
+                        if ptr.bitmap_len != 0
+                            && fs::remove_file(ptr.bitmap_path(partition_root)).is_ok()
+                        {
+                            removed_any = true;
+                        }
+                    } else {
+                        // Pointer removal failed: never delete its bitmap
+                        // while the pointer still names it (a pointer must
+                        // never outlive its artifact). Protect it from the
+                        // orphan sweep and leave recovery to report.
+                        gc_deleted = false;
+                        keep_deleted = Some(ptr.txid);
+                    }
+                } else {
+                    keep_deleted = Some(ptr.txid);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => gc_deleted = false,
+        }
+        // `.updated` family.
+        match UpdatedPointer::read_from(partition_root) {
+            Ok(Some(mut ptr)) => {
+                if ptr.gen_name != *live_gen || ptr.layout != *layout {
+                    if alter_keeps_updated(partition_root) {
+                        ptr.gen_name = live_gen.clone();
+                        ptr.layout = *layout;
+                        if ptr.write_atomic(partition_root).is_ok() {
+                            keep_updated = Some(ptr.txid);
+                        } else {
+                            gc_updated = false;
+                        }
+                    } else if fs::remove_file(partition_root.join(UPDATED_POINTER_FILE)).is_ok() {
+                        removed_any = true;
+                        if fs::remove_file(ptr.patch_path(partition_root)).is_ok() {
+                            removed_any = true;
+                        }
+                    } else {
+                        gc_updated = false;
+                        keep_updated = Some(ptr.txid);
+                    }
+                } else {
+                    keep_updated = Some(ptr.txid);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => gc_updated = false,
+        }
+    } else {
+        // No readable live descriptor: do not judge pointers inert.
+        gc_deleted = false;
+        gc_updated = false;
+    }
+
+    let Ok(entries) = fs::read_dir(partition_root) else {
+        if removed_any {
+            sync_dir_best_effort(partition_root);
+        }
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let mut remove = clean_temps && (name == ".deleted.tmp" || name == ".updated.tmp");
+        if let Some(rest) = name.strip_prefix(".del-") {
+            if let Some(txid_s) = rest.strip_suffix(".bm.tmp") {
+                remove |= clean_temps && txid_s.parse::<u64>().is_ok();
+            } else if let Some(txid_s) = rest.strip_suffix(".bm") {
+                if let Ok(txid) = txid_s.parse::<u64>() {
+                    remove |= gc_deleted && keep_deleted != Some(txid);
+                }
+            }
+        } else if let Some(rest) = name.strip_prefix(".upd-") {
+            if let Some(txid_s) = rest.strip_suffix(".bin.tmp") {
+                remove |= clean_temps && txid_s.parse::<u64>().is_ok();
+            } else if let Some(txid_s) = rest.strip_suffix(".bin") {
+                if let Ok(txid) = txid_s.parse::<u64>() {
+                    remove |= gc_updated && keep_updated != Some(txid);
+                }
+            }
+        }
+        if remove && fs::remove_file(entry.path()).is_ok() {
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        sync_dir_best_effort(partition_root);
+    }
+}
+
 /// Generation-directory cleanup under a partition root, with F-10
 /// orphan adoption. Called by recovery only (no live mmaps are
 /// held then by contract); deletion failures are ignored —
@@ -8677,6 +8808,135 @@ mod tests {
             Err(Error::CorruptColumnFile(_))
         ));
         assert!(dir.path().join(DELETED_POINTER_FILE).exists());
+    }
+
+    fn write_live_updated(dir: &std::path::Path, txid: u64) -> UpdatedPointer {
+        let gen_name = live_generation_name(dir);
+        let layout = current_layout_desc(dir).expect("layout");
+        write_updated_patch_file(dir, txid, &[]).expect("write patch");
+        let ptr = UpdatedPointer::from_patches(txid, gen_name, layout, 0, &[], &[]);
+        ptr.write_atomic(dir).expect("write pointer");
+        ptr
+    }
+
+    #[test]
+    fn gc_inert_overlay_artifacts_drops_stale_keeps_live_and_respects_temps() {
+        // Live pointers + artifacts survive; orphans and staging temps go.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 71, 10, &[1, 4]);
+        let updated = write_live_updated(dir.path(), 72);
+        assert_eq!(
+            UpdatedPointer::read_from(dir.path())
+                .expect("read")
+                .as_ref(),
+            Some(&updated)
+        );
+        fs::write(dir.path().join(".deleted.tmp"), b"junk").expect("tmp");
+        fs::write(dir.path().join(".updated.tmp"), b"junk").expect("tmp");
+        fs::write(dir.path().join(".del-71.bm.tmp"), b"partial").expect("tmp");
+        fs::write(dir.path().join(".upd-72.bin.tmp"), b"partial").expect("tmp");
+        fs::write(dir.path().join(".del-999.bm"), b"orphan").expect("orphan");
+        fs::write(dir.path().join(".upd-999.bin"), b"orphan").expect("orphan");
+        gc_inert_overlay_artifacts(dir.path(), true);
+        assert!(dir.path().join(DELETED_POINTER_FILE).exists());
+        assert!(dir.path().join(UPDATED_POINTER_FILE).exists());
+        assert!(dir.path().join(deleted_bitmap_file_name(71)).exists());
+        assert!(dir.path().join(updated_patch_file_name(72)).exists());
+        assert!(!dir.path().join(".deleted.tmp").exists());
+        assert!(!dir.path().join(".updated.tmp").exists());
+        assert!(!dir.path().join(".del-71.bm.tmp").exists());
+        assert!(!dir.path().join(".upd-72.bin.tmp").exists());
+        assert!(!dir.path().join(".del-999.bm").exists());
+        assert!(!dir.path().join(".upd-999.bin").exists());
+
+        // Stale generation/layout pointers are inert: pointer + artifact
+        // go, while `clean_temps = false` leaves staging temps alone.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        let bm = DeletedBitmap::new(10);
+        write_deleted_bitmap(dir.path(), 73, bm.as_bytes()).expect("bitmap");
+        DeletedPointer::from_bitmap(73, "gen-000001".into(), LayoutDesc::default(), &bm)
+            .write_atomic(dir.path())
+            .expect("pointer");
+        let mut stale_layout = current_layout_desc(dir.path()).expect("layout");
+        stale_layout.epoch += 7;
+        write_updated_patch_file(dir.path(), 74, &[]).expect("patch");
+        UpdatedPointer::from_patches(
+            74,
+            live_generation_name(dir.path()),
+            stale_layout,
+            0,
+            &[],
+            &[],
+        )
+        .write_atomic(dir.path())
+        .expect("pointer");
+        fs::write(dir.path().join(".deleted.tmp"), b"junk").expect("tmp");
+        fs::write(dir.path().join(".del-74.bm.tmp"), b"partial").expect("tmp");
+        gc_inert_overlay_artifacts(dir.path(), false);
+        assert!(!dir.path().join(DELETED_POINTER_FILE).exists());
+        assert!(!dir.path().join(deleted_bitmap_file_name(73)).exists());
+        assert!(!dir.path().join(UPDATED_POINTER_FILE).exists());
+        assert!(!dir.path().join(updated_patch_file_name(74)).exists());
+        assert!(dir.path().join(".deleted.tmp").exists());
+        assert!(dir.path().join(".del-74.bm.tmp").exists());
+        gc_inert_overlay_artifacts(dir.path(), true);
+        assert!(!dir.path().join(".deleted.tmp").exists());
+        assert!(!dir.path().join(".del-74.bm.tmp").exists());
+
+        // ALTER-carry marker rebinds stale pointers instead of dropping.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 75, 10, &[2]);
+        write_live_updated(dir.path(), 78);
+        fs::write(
+            dir.path().join(".alter-complete"),
+            "carry_deleted=1\ncarry_updated=1\n",
+        )
+        .expect("marker");
+        let live_layout = current_layout_desc(dir.path()).expect("layout");
+        let mut stale_layout = live_layout;
+        stale_layout.epoch += 3;
+        let mut dptr = DeletedPointer::read_from(dir.path())
+            .expect("read")
+            .expect("ptr");
+        dptr.layout = stale_layout;
+        dptr.write_atomic(dir.path()).expect("stale pointer");
+        let mut uptr = UpdatedPointer::read_from(dir.path())
+            .expect("read")
+            .expect("ptr");
+        uptr.layout = stale_layout;
+        uptr.write_atomic(dir.path()).expect("stale pointer");
+        gc_inert_overlay_artifacts(dir.path(), true);
+        let drebound = DeletedPointer::read_from(dir.path())
+            .expect("read")
+            .expect("kept");
+        assert_eq!(drebound.txid, 75);
+        assert_eq!(drebound.layout, live_layout);
+        assert!(dir.path().join(deleted_bitmap_file_name(75)).exists());
+        let urebound = UpdatedPointer::read_from(dir.path())
+            .expect("read")
+            .expect("kept");
+        assert_eq!(urebound.txid, 78);
+        assert_eq!(urebound.layout, live_layout);
+        assert!(dir.path().join(updated_patch_file_name(78)).exists());
+
+        // Unparseable pointer: family is left for recovery, but temps still
+        // clean; the other family's orphan GC still runs.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        fs::write(dir.path().join(DELETED_POINTER_FILE), b"v1 not a pointer\n").expect("corrupt");
+        fs::write(dir.path().join(deleted_bitmap_file_name(76)), b"keep").expect("orphan");
+        fs::write(dir.path().join(".deleted.tmp"), b"junk").expect("tmp");
+        fs::write(dir.path().join(".del-77.bm"), b"orphan").expect("orphan");
+        fs::write(dir.path().join(".upd-77.bin"), b"orphan").expect("orphan");
+        gc_inert_overlay_artifacts(dir.path(), true);
+        assert!(dir.path().join(DELETED_POINTER_FILE).exists());
+        assert!(dir.path().join(deleted_bitmap_file_name(76)).exists());
+        assert!(dir.path().join(".del-77.bm").exists());
+        assert!(!dir.path().join(".deleted.tmp").exists());
+        assert!(!dir.path().join(".upd-77.bin").exists());
     }
 
     fn write_delete_journal(

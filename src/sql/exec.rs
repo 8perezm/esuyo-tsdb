@@ -19,6 +19,27 @@
 //! exotic multi-key grouping) fall back to the generic per-row
 //! accumulator path, which shares the same merge/finalize pipeline.
 
+// --- Lock order (must never be inverted) ------------------------------
+// `delete_guard -> commit_guard -> seal_publish_guard ->
+//  publish_write_gate -> table.writers`.
+//
+// Background seal/vacuum publishes take `commit_guard`,
+// `seal_publish_guard`, `publish_write_gate` and `writers`, never
+// `delete_guard`, the replication write lock/gate, or the pipeline
+// barriers. Leader commit paths that must wait for in-flight
+// layout publishes to settle (`bg_seal::wait_all_settled` /
+// `bg_vacuum::wait_all_settled`) therefore never hold
+// `commit_guard` while waiting (an upsert releases/reacquires it
+// around inner calls and drops it before the append/flush). After
+// settling, the layout recheck + log write run under the transport
+// serialization (manual: pipeline barrier + repl write lock; Raft:
+// write gate + pipeline barrier + applied-through-log), so no new
+// seal/vacuum can be logged and applied between the recheck and the
+// record becoming durable. `commit_update_replicated`,
+// `commit_delete_chunked` and `flush_record_capture` follow this
+// discipline — keep new leader paths on it.
+// ----------------------------------------------------------------------
+
 use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -1081,26 +1102,16 @@ pub fn execute_plan<'a>(
             source_table,
             where_expr,
             returning,
-        } => {
-            let result = execute_delete_using(
-                engine,
-                table,
-                source_table,
-                where_expr.as_ref(),
-                returning,
-                dict,
-                now_ns,
-                stats,
-            );
-            // Standalone deletes maintain the PRIMARY KEY index by
-            // rebuild (replicated deletes rebuild in apply).
-            if result.is_ok() && !repl_wal_ready(engine).unwrap_or(false) {
-                if let Ok(h) = engine.lookup_table(table) {
-                    super::keyed::rebuild_pk_index(engine, &h);
-                }
-            }
-            result
-        }
+        } => execute_delete_using(
+            engine,
+            table,
+            source_table,
+            where_expr.as_ref(),
+            returning,
+            dict,
+            now_ns,
+            stats,
+        ),
         LogicalPlan::Seal { table, date } => {
             if repl_wal_ready(engine)? {
                 repl_seal(engine, table, *date, stats.cancel_token())
@@ -1156,19 +1167,13 @@ pub fn execute_plan<'a>(
                 dict,
                 now_ns,
                 stats,
+                true,
             );
             // Auto-vacuum sweep trigger (DELETE design §9.6): a
             // successful DELETE may have pushed partitions over the
             // waste thresholds. Best-effort — never fails the DELETE.
             if result.is_ok() {
                 run_auto_vacuum_sweep_table(engine, table);
-                // Standalone deletes maintain the PRIMARY KEY index
-                // by rebuild (replicated deletes rebuild in apply).
-                if !repl_wal_ready(engine).unwrap_or(false) {
-                    if let Ok(h) = engine.lookup_table(table) {
-                        super::keyed::rebuild_pk_index(engine, &h);
-                    }
-                }
             }
             result
         }
@@ -2011,6 +2016,22 @@ fn raft_post_append_auto_seal(
     let _barrier = rt.pipeline_barrier_begin(&state)?;
     rt.wait_applied_through_log(&state)?;
     raft_seal_targets_now(engine, handle, newest, &[], cancel)
+}
+
+/// Wait for every in-flight background partition-shape publish
+/// (seal and vacuum) on this engine's data root to settle.
+///
+/// Must be called WITHOUT holding `commit_guard` (a publish needs
+/// that guard) and BEFORE revalidating a statement's layout-dependent
+/// plan under the transport write gate / repl write lock. Once all
+/// pending publishes have settled, newly logged layout records
+/// cannot apply while the caller holds the same gate/lock, so the
+/// recheck that follows remains valid through the log write.
+fn wait_layout_settled(engine: &crate::Engine) {
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_all_settled(root);
+        crate::bg_vacuum::wait_all_settled(root);
+    }
 }
 
 /// Wait for the background builds that `SealPartition` apply scheduled.
@@ -2860,6 +2881,67 @@ fn delete_pause_after_snapshot(cancel: Option<&CancelToken>, table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn delete_pause_after_snapshot(_cancel: Option<&CancelToken>, _table: &str) {}
 
+// Deterministic pause point for the unit regression proving the
+// standalone DELETE rebuilds the PRIMARY KEY index while still
+// holding the delete lock (before the rebuild scan swaps its set in).
+#[cfg(test)]
+static DELETE_PK_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DELETE_PK_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DELETE_PK_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DELETE_PK_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn arm_delete_pk_pause_for(table: &str) {
+    DELETE_PK_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    DELETE_PK_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    *crate::lock(&DELETE_PK_PAUSE_TABLE) = Some(table.to_string());
+    DELETE_PK_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn delete_pk_pause_reached() -> bool {
+    DELETE_PK_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn release_delete_pk_pause() {
+    DELETE_PK_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn delete_pause_before_pk_rebuild(table: &str) {
+    if !DELETE_PK_PAUSE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&DELETE_PK_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !DELETE_PK_PAUSE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    DELETE_PK_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !DELETE_PK_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    DELETE_PK_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(test))]
+fn delete_pause_before_pk_rebuild(_table: &str) {}
+
 // UPDATE deterministic pause point (mirrors the DELETE pause above):
 // snapshot + holds in place, scan not started.
 #[cfg(any(test, feature = "fault-inject"))]
@@ -3124,6 +3206,396 @@ pub(crate) fn batch_fault_after_log() -> Result<()> {
     })
 }
 
+/// Whether `values` is a wire-valid representation for a column of
+/// `def` shape (mirrors the apply path's variant acceptance).
+/// `allow_raw_symbol` is true for UPDATE patch columns (apply accepts
+/// raw dictionary indexes there); Append records only carry
+/// `SymbolStr` (raw indexes are node-local and rejected).
+fn column_data_variant_matches_def(
+    def: &ColumnDef,
+    values: &ColumnData,
+    allow_raw_symbol: bool,
+) -> bool {
+    if def.is_variable_numeric() {
+        return matches!(values, ColumnData::NumericVar(_));
+    }
+    match (def.ty, values) {
+        (ColumnType::Bool, ColumnData::Bool(_))
+        | (ColumnType::Short, ColumnData::Short(_))
+        | (ColumnType::Int, ColumnData::Int(_))
+        | (ColumnType::Long, ColumnData::Long(_))
+        | (ColumnType::Real, ColumnData::Real(_))
+        | (ColumnType::Float, ColumnData::Float(_))
+        | (ColumnType::Timestamp, ColumnData::Timestamp(_))
+        | (ColumnType::Numeric, ColumnData::Numeric8(_) | ColumnData::Numeric16(_))
+        | (ColumnType::Uuid, ColumnData::Uuid(_)) => true,
+        (ColumnType::Symbol, ColumnData::SymbolStr(_)) => true,
+        (ColumnType::Symbol, ColumnData::Symbol(_)) => allow_raw_symbol,
+        _ => false,
+    }
+}
+
+/// Validate one captured UPDATE patch against the live schema and its
+/// partition's `snapshot_end`/layout contract.
+fn validate_captured_update_patch(
+    table: &str,
+    date: Date,
+    schema: &[ColumnDef],
+    patch: &crate::repl::record::UpdateColumnPatch,
+    snapshot_end: u64,
+) -> Result<()> {
+    let Some(def) = schema.iter().find(|d| d.name == patch.column) else {
+        return Err(Error::SchemaChanged(format!(
+            "captured UPDATE on table {table:?} date {date} names unknown column {:?} \
+             (schema changed); retry the statement",
+            patch.column
+        )));
+    };
+    if patch.values.len() != patch.positions.len() {
+        return Err(Error::SchemaChanged(format!(
+            "captured UPDATE on table {table:?} column {:?} has {} values vs {} positions; \
+             retry the statement",
+            patch.column,
+            patch.values.len(),
+            patch.positions.len()
+        )));
+    }
+    if !column_data_variant_matches_def(def, &patch.values, true) {
+        return Err(Error::SchemaChanged(format!(
+            "captured UPDATE on table {table:?} column {:?} value variant does not match \
+             the live schema; retry the statement",
+            patch.column
+        )));
+    }
+    let mut prev: Option<u32> = None;
+    for &pos in &patch.positions {
+        if u64::from(pos) >= snapshot_end {
+            return Err(Error::SchemaChanged(format!(
+                "captured UPDATE on table {table:?} column {:?} position {pos} is outside \
+                 snapshot_end {snapshot_end}; retry the statement",
+                patch.column
+            )));
+        }
+        if prev.is_some_and(|p| pos <= p) {
+            return Err(Error::SchemaChanged(format!(
+                "captured UPDATE on table {table:?} column {:?} positions are not \
+                 strictly increasing; retry the statement",
+                patch.column
+            )));
+        }
+        prev = Some(pos);
+    }
+    Ok(())
+}
+
+/// Revalidate the records buffered by a statement under capture before
+/// they are logged/applied as one `Batch` frame.
+///
+/// The captured plan (layout descriptors, `snapshot_end`s, reserved
+/// `start_row`s and auto-seal epochs) was computed while other threads
+/// could still publish a background seal/vacuum. Callers invoke this
+/// after `wait_layout_settled` under the transport's write gate/repl
+/// write lock, so any mismatch here means a layout event raced the
+/// plan before the settle: abort pre-log with a retryable
+/// `SchemaChanged` (the capture undo restores local-only successor
+/// overlays) instead of logging positions computed under a stale
+/// layout — which would fence or poison the node at apply.
+fn validate_captured_records(
+    engine: &crate::Engine,
+    entries: &[crate::repl::record::RecordKind],
+    undo: &[super::keyed::CaptureUndo],
+) -> Result<()> {
+    use crate::partition::{current_layout_desc, LayoutDesc, UpdatedPointer};
+    use crate::repl::record::RecordKind;
+
+    // Expected predecessor txid per `(table, date)` before the first
+    // captured update published its local-only successor overlay.
+    // `CaptureUndo::Updated.prev` has the shape returned by
+    // `TableHandle::updated_entry`: `None` means the map had no entry
+    // (mem tables / unseeded) and the check is skipped; `Some(entry)`
+    // yields `entry.map(|st| st.txid)`.
+    let mut expected_prev: HashMap<(String, Date), Option<u64>> = HashMap::new();
+    for undo in undo {
+        match undo {
+            super::keyed::CaptureUndo::Updated { handle, date, prev } => {
+                let Some(entry) = prev else { continue };
+                expected_prev
+                    .entry((handle.name().to_string(), *date))
+                    .or_insert_with(|| entry.as_ref().map(|st| st.txid));
+            }
+        }
+    }
+    let root = engine_disk_root(engine);
+
+    // Captured SealPartition + Append targeting the same partition
+    // cannot apply together: the seal is ordered first (it was pushed
+    // during the append preflight), yet the Append's `start_row` was
+    // reserved against the pre-seal layout/count.
+    let mut sealed_targets: HashSet<(String, Date)> = HashSet::new();
+    for entry in entries {
+        if let RecordKind::SealPartition { table, date, .. } = entry {
+            sealed_targets.insert((table.clone(), *date));
+        }
+    }
+    for entry in entries {
+        if let RecordKind::Append { table, date, .. } = entry {
+            if sealed_targets.contains(&(table.clone(), *date)) {
+                return Err(Error::SchemaChanged(format!(
+                    "captured statement holds a SealPartition and an Append for table \
+                     {table:?} date {date}; retry the statement"
+                )));
+            }
+        }
+    }
+
+    // UpdateCommit schema-version consistency within one captured batch.
+    let mut update_versions: HashMap<String, u64> = HashMap::new();
+    for entry in entries {
+        if let RecordKind::UpdateCommit {
+            table,
+            schema_version,
+            ..
+        } = entry
+        {
+            update_versions
+                .entry(table.clone())
+                .and_modify(|v| {
+                    if *v != *schema_version {
+                        *v = u64::MAX;
+                    }
+                })
+                .or_insert(*schema_version);
+        }
+    }
+
+    let mut prev_checked: HashSet<(String, Date)> = HashSet::new();
+    let mut appends_seen: HashMap<(String, Date), u64> = HashMap::new();
+    for entry in entries {
+        match entry {
+            RecordKind::UpdateCommit {
+                table,
+                schema_version,
+                partitions,
+                ..
+            } => {
+                if update_versions.get(table).copied() == Some(u64::MAX) {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured statement mixes UpdateCommit schema versions for table \
+                         {table:?}; retry the statement"
+                    )));
+                }
+                let Ok(handle) = engine.lookup_table(table) else {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} disappeared during captured statement; \
+                         retry the statement"
+                    )));
+                };
+                if handle.is_retired() {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during captured statement; retry the statement"
+                    )));
+                }
+                if handle.schema_version() != *schema_version {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} is at schema version {} (captured UPDATE planned \
+                         against {schema_version}); retry the statement",
+                        handle.schema_version()
+                    )));
+                }
+                let schema = handle.schema().to_vec();
+                for part in partitions {
+                    if handle.is_in_memory() {
+                        if part.layout != LayoutDesc::default() {
+                            return Err(Error::SchemaChanged(format!(
+                                "captured UPDATE on table {table:?} date {} carries a disk \
+                                 layout for an in-memory table; retry the statement",
+                                part.date
+                            )));
+                        }
+                        let physical = handle.row_count_for_date(part.date)? as u64;
+                        if part.snapshot_end > physical {
+                            return Err(Error::SchemaChanged(format!(
+                                "captured UPDATE on table {table:?} date {} snapshot_end {} \
+                                 > rows {physical}; retry the statement",
+                                part.date, part.snapshot_end
+                            )));
+                        }
+                    } else {
+                        let Some(root) = &root else {
+                            return Err(Error::SchemaChanged(format!(
+                                "table {table:?} lost its data root during captured statement; \
+                                 retry the statement"
+                            )));
+                        };
+                        let part_root = root.join(part.date.to_string()).join(table);
+                        let live_layout = current_layout_desc(&part_root).map_err(|e| {
+                            Error::SchemaChanged(format!(
+                                "table {table:?} partition {} layout unreadable during \
+                                 captured statement ({e}); retry the statement",
+                                part.date
+                            ))
+                        })?;
+                        if live_layout != part.layout {
+                            return Err(Error::SchemaChanged(format!(
+                                "table {table:?} partition {} changed layout during captured \
+                                 UPDATE (seal/ALTER/VACUUM raced the statement); retry the \
+                                 statement",
+                                part.date
+                            )));
+                        }
+                        let physical = handle.row_count_for_date(part.date)? as u64;
+                        if part.snapshot_end > physical {
+                            return Err(Error::SchemaChanged(format!(
+                                "captured UPDATE on table {table:?} date {} snapshot_end {} \
+                                 > visible rows {physical}; retry the statement",
+                                part.date, part.snapshot_end
+                            )));
+                        }
+                        if prev_checked.insert((table.clone(), part.date)) {
+                            if let Some(expected) = expected_prev.get(&(table.clone(), part.date)) {
+                                let current = UpdatedPointer::read_from(&part_root)
+                                    .map_err(|e| {
+                                        Error::SchemaChanged(format!(
+                                            "table {table:?} partition {} `.updated` \
+                                             unreadable during captured statement ({e}); \
+                                             retry the statement",
+                                            part.date
+                                        ))
+                                    })?
+                                    .map(|p| p.txid);
+                                if current != *expected {
+                                    return Err(Error::SchemaChanged(format!(
+                                        "table {table:?} partition {} changed during captured \
+                                         UPDATE (predecessor txid moved); retry the statement",
+                                        part.date
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    for patch in &part.patches {
+                        validate_captured_update_patch(
+                            table,
+                            part.date,
+                            &schema,
+                            patch,
+                            part.snapshot_end,
+                        )?;
+                    }
+                }
+            }
+            RecordKind::Append {
+                table,
+                date,
+                start_row,
+                columns,
+            } => {
+                let Ok(handle) = engine.lookup_table(table) else {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} disappeared during captured statement; \
+                         retry the statement"
+                    )));
+                };
+                if handle.is_retired() {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during captured statement; retry the statement"
+                    )));
+                }
+                let schema = handle.schema();
+                if columns.len() != schema.len() {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured Append to table {table:?} has {} columns, schema has {}; \
+                         retry the statement",
+                        columns.len(),
+                        schema.len()
+                    )));
+                }
+                let rows = columns.first().map_or(0usize, ColumnData::len) as u64;
+                for (def, col) in schema.iter().zip(columns.iter()) {
+                    if col.len() as u64 != rows {
+                        return Err(Error::SchemaChanged(format!(
+                            "captured Append to table {table:?} column {:?} has {} rows, \
+                             expected {rows}; retry the statement",
+                            def.name,
+                            col.len()
+                        )));
+                    }
+                    if matches!(col, ColumnData::Symbol(_)) {
+                        return Err(Error::SchemaChanged(format!(
+                            "captured Append to table {table:?} carries raw symbol indexes; \
+                             retry the statement"
+                        )));
+                    }
+                    if col.column_type() != def.ty
+                        || !column_data_variant_matches_def(def, col, false)
+                    {
+                        return Err(Error::SchemaChanged(format!(
+                            "captured Append to table {table:?} column {:?} type does not \
+                             match schema; retry the statement",
+                            def.name
+                        )));
+                    }
+                }
+                if handle.is_closed(*date) {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured Append to table {table:?} partition {date} is closed; \
+                         retry the statement"
+                    )));
+                }
+                let key = (table.clone(), *date);
+                let physical = handle.physical_row_count_for_date(*date)? as u64;
+                let prior = appends_seen.get(&key).copied().unwrap_or(0);
+                let expected = physical + prior;
+                if *start_row != expected {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured Append to table {table:?} partition {date} start_row \
+                         {start_row} != expected physical start {expected}; retry the statement"
+                    )));
+                }
+                appends_seen.insert(key, prior + rows);
+            }
+            RecordKind::SealPartition {
+                table,
+                date,
+                expected_epoch,
+                ..
+            } => {
+                let Ok(handle) = engine.lookup_table(table) else {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} disappeared during captured statement; \
+                         retry the statement"
+                    )));
+                };
+                if handle.is_retired() {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during captured statement; retry the statement"
+                    )));
+                }
+                if let Some(expected) = expected_epoch {
+                    let live_epoch = handle
+                        .current_layout_desc_for_date(*date)
+                        .map_err(|e| {
+                            Error::SchemaChanged(format!(
+                                "table {table:?} partition {date} layout unreadable during \
+                                 captured statement ({e}); retry the statement"
+                            ))
+                        })?
+                        .epoch;
+                    if live_epoch < *expected && live_epoch + 1 != *expected {
+                        return Err(Error::SchemaChanged(format!(
+                            "table {table:?} partition {date} layout epoch {live_epoch} \
+                             cannot accept captured SealPartition expected epoch {expected}; \
+                             retry the statement"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Flush the thread-local record capture (see
 /// `keyed::capture_begin`) as ONE atomic `Batch` frame (manual WAL)
 /// or one Raft entry. Caller must have begun capture and pushed the
@@ -3156,7 +3628,9 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
+            wait_layout_settled(engine);
             check_token(cancel)?;
+            validate_captured_records(engine, &entries, &undo)?;
             rt.propose_blocking(entries)?;
             committed = true;
             batch_fault_after_log()?;
@@ -3167,7 +3641,9 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        wait_layout_settled(engine);
         check_token(cancel)?;
+        validate_captured_records(engine, &entries, &undo)?;
         let rec = engine.log_and_apply_batch_locked(entries)?;
         committed = true;
         engine.wait_ack_mode(rec.seq)?;
@@ -3933,6 +4409,7 @@ fn execute_delete(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &mut ExecStats,
+    maintain_pk_index: bool,
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, deleted_bitmap_file_name, live_generation_name, write_deleted_bitmap,
@@ -3972,6 +4449,7 @@ fn execute_delete(
             dict,
             now_ns,
             stats,
+            maintain_pk_index,
         );
     }
     // Own the token so `stats` can be updated with pruning counters
@@ -4510,6 +4988,17 @@ fn execute_delete(
         }
     }
 
+    // Standalone DELETE maintains the PRIMARY KEY index by rebuilding
+    // from the post-commit live rows. Keep the rebuild under the
+    // statement's delete lock (still held here): keyed appends take
+    // that same guard across their PK check and append, so a rebuild
+    // running after the guard drops could replace the index with a
+    // scan snapshot that missed a concurrent append's newly inserted
+    // key, letting a later INSERT duplicate that key.
+    if maintain_pk_index {
+        delete_pause_before_pk_rebuild(table);
+        super::keyed::rebuild_pk_index(engine, &handle);
+    }
     Ok(delete_final_result(delete_returning_rows, total_newly))
 }
 
@@ -4536,6 +5025,7 @@ fn execute_delete_mem(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &ExecStats,
+    maintain_pk_index: bool,
 ) -> Result<QueryResult> {
     use crate::partition::DeletedBitmap;
     use crate::sql::catalog::MemColumn;
@@ -4739,6 +5229,12 @@ fn execute_delete_mem(
     if mem.publish_delete(schema, Some(gen), 0, &changes, verify)? {
         #[cfg(feature = "server")]
         handle.publish_live_kind(crate::sql::subscription::TickKind::Delete, Vec::new());
+        // Maintain the PK index under the delete lock (still held), for
+        // the same reason as the disk standalone path above.
+        if maintain_pk_index {
+            delete_pause_before_pk_rebuild(table);
+            super::keyed::rebuild_pk_index(engine, handle);
+        }
         Ok(delete_final_result(delete_returning_rows, total_newly))
     } else {
         Err(Error::SchemaChanged(format!(
@@ -5157,6 +5653,7 @@ where
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
+            wait_layout_settled(engine);
             match recheck() {
                 Ok(()) => match check_token(cancel) {
                     Ok(()) => {
@@ -5201,6 +5698,7 @@ where
     let marker_record = {
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        wait_layout_settled(engine);
         let precheck = (|| -> Result<()> {
             recheck()?;
             check_token(cancel)?;
@@ -7362,6 +7860,7 @@ fn commit_update_replicated(
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         rt.wait_applied_through_log(&state)?;
+        wait_layout_settled(engine);
         recheck()?;
         check_token(cancel)?;
         update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
@@ -7381,6 +7880,7 @@ fn commit_update_replicated(
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    wait_layout_settled(engine);
     recheck()?;
     check_token(cancel)?;
     update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
@@ -8155,17 +8655,21 @@ fn execute_truncate(
             dict,
             now_ns,
             stats,
+            true,
         )?;
         if let QueryResult::Command { rows_affected, .. } = result {
             total += rows_affected;
         }
-        // The keyed index must forget every key TRUNCATE removed.
-        // (Replicated applies rebuild it too; on the leader this
-        // clear is exact because the delete just committed.)
-        handle.pk_index().clear();
+        // The keyed index was rebuilt from the post-delete rows under
+        // the delete lock inside execute_delete (standalone) or by the
+        // delete apply path (replicated); no post-return clear is
+        // needed and clearing here would race concurrent keyed appends.
         // In-place content replacement (review round 2 N2): an
         // explicit block that wrote this table before the TRUNCATE
-        // must not COMMIT silently against the truncated state.
+        // must not COMMIT silently against the truncated state, so the
+        // layout generation is bumped again now that the contents have
+        // really been replaced (merge of fix/owndata2 with main: main's
+        // post-delete bump kept, main's pk_index().clear() dropped).
         handle.bump_layout_generation();
         if restart_identity {
             for def in &schema {
@@ -8547,6 +9051,12 @@ fn execute_create_index(
         super::indexes::validate_existing_unique(engine, def)?;
     }
     if repl_wal_ready(engine)? {
+        // The apply of CreateIndex is non-append and therefore waits
+        // for background seals to settle; the seal worker's publish
+        // needs this commit guard, so holding it across the log apply
+        // (or Raft proposal) would deadlock (seal publish <-> settle
+        // wait). The delete guard stays held, fencing writers.
+        drop(_commit_guard);
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
@@ -8884,12 +9394,21 @@ fn execute_delete_using(
             dict,
             now_ns,
             stats,
+            false,
         );
         _commit_guard = Some(handle.commit_guard());
         let result = result?;
         let (affected, rows) = rows_affected_and_rows(result)?;
         total += affected;
         returning_rows.extend(rows);
+    }
+    // Rebuild once for the whole statement while the delete guard is
+    // still held (inner execute_delete calls above skipped their own
+    // rebuild): a concurrent keyed append can then neither interleave
+    // with the scan nor have its key lost when the rebuilt set is
+    // swapped in. Replicated deletes rebuild in apply instead.
+    if !repl_wal_ready(engine).unwrap_or(false) {
+        super::keyed::rebuild_pk_index(engine, &handle);
     }
     if returning.is_empty() {
         Ok(QueryResult::Command {
@@ -9891,24 +10410,28 @@ pub(crate) fn append_partitioned(
     }
     // PRIMARY KEY enforcement (keyed tables only; unkeyed tables pay
     // one empty-vec check and take no new locks — inserts stay at
-    // full speed). The table's delete+commit locks are held across
-    // the check and the whole append below (lock order always
-    // delete -> commit, matching UPDATE/DELETE) so no concurrent
-    // writer can slip a duplicate key between the check and the
-    // append. The check consults the in-memory live-key index
-    // (O(batch), independent of table size); only an overflowed
-    // index (bound exceeded at rebuild) falls back to scanning the
-    // live keys through the SELECT executor. NULL keys are 23502,
-    // duplicates 23505, bound overflow 53400 — all before anything
-    // is logged. On success the batch keys join the index (the
-    // replicated apply path maintains it too; insertion is
-    // idempotent per key).
+    // full speed). The table's delete lock is held across the check
+    // and the whole append below (lock order always delete ->
+    // commit, matching UPDATE/DELETE) so no concurrent SQL writer
+    // can slip a duplicate key between the check and the append.
+    // The commit guard is NOT held here: the replicated/standalone
+    // paths below may log and apply a SealPartition record or wait
+    // for a background seal to settle, and the seal worker's
+    // publish needs that same commit guard (seal publish <-> settle
+    // wait deadlock). Standalone whole-statement serialization
+    // takes the guard at the append itself; DELETE/UPDATE/keyed
+    // writers are already serialized by the delete lock. The check
+    // consults the in-memory live-key index (O(batch), independent
+    // of table size); only an overflowed index (bound exceeded at
+    // rebuild) falls back to scanning the live keys through the
+    // SELECT executor. NULL keys are 23502, duplicates 23505, bound
+    // overflow 53400 — all before anything is logged. On success
+    // the batch keys join the index (the replicated apply path
+    // maintains it too; insertion is idempotent per key).
     let mut _pk_delete_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
-    let mut _pk_commit_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
     let mut pk_new_keys: Vec<Vec<u8>> = Vec::new();
     if handle.is_keyed() {
         _pk_delete_guard = Some(handle.delete_guard(cancel)?);
-        _pk_commit_guard = Some(handle.commit_guard());
         check_token(cancel)?;
         let pk_names = handle.primary_key().to_vec();
         let pk_indexes = handle.primary_key_indexes();
@@ -9944,10 +10467,10 @@ pub(crate) fn append_partitioned(
     }
     // UNIQUE secondary-index enforcement (keyed and unkeyed tables
     // alike; tables without one pay one registry read). The
-    // table's delete+commit locks join the PK guards above (taken
-    // when absent — lock order delete -> commit) and stay held
-    // across the check and the append below, so no concurrent
-    // writer can slip a duplicate key between check and append.
+    // table's delete lock joins the PK guard above (taken when
+    // absent) and stays held across the check and the append below,
+    // so no concurrent SQL writer can slip a duplicate key between
+    // check and append.
     // Scan-based (v1): live keys are scanned through the SELECT
     // executor once per unique index; each proposed
     // non-NULL-component key is compared against them and against
@@ -9962,9 +10485,6 @@ pub(crate) fn append_partitioned(
     if !unique_index_defs.is_empty() {
         if _pk_delete_guard.is_none() {
             _pk_delete_guard = Some(handle.delete_guard(cancel)?);
-        }
-        if _pk_commit_guard.is_none() {
-            _pk_commit_guard = Some(handle.commit_guard());
         }
         check_token(cancel)?;
         let schema = handle.schema();
@@ -12705,6 +13225,15 @@ fn execute_insert_on_conflict(
         .collect();
     let mut inserted_returning_rows: Vec<Vec<Value>> = Vec::new();
     let mut inserted_count: u64 = 0;
+    // Release the commit guard before the append / capture flush:
+    // append_partitioned may log and apply auto-seal records (whose
+    // apply waits for background seals to settle) and the capture
+    // flush applies UpdateCommit/Append records (same settle wait);
+    // the seal worker's publish needs this guard, so holding it
+    // across those waits deadlocks. delete_guard stays held,
+    // fencing same-table writers; a seal landing in the gap surfaces
+    // as a retryable SchemaChanged from the statement's layout check.
+    _commit_guard = None;
     if !inserted_idxs.is_empty() {
         let append_step = (|| -> Result<()> {
             let full_indexes: Vec<usize> = (0..n).collect();
@@ -31314,6 +31843,45 @@ fn parted_direct_agg(
     fn sub<'a, T>(v: &'a [T], range: &std::ops::Range<usize>) -> &'a [T] {
         v.get(range.start..range.end).unwrap_or(&[])
     }
+    // Variable-tier numeric has no zero-copy RunView: decode the run
+    // and drive the shared exact-Decimal accumulator so COUNT/SUM
+    // (the shapes the direct kernel admits) match the generic path.
+    if let Some(ColumnSlice::NumericVar { offsets, blob }) = slice {
+        let len = offsets.len().saturating_sub(1);
+        let vals: Vec<Option<Decimal>> = (range.start.min(len)..range.end.min(len))
+            .map(|i| var_decimal_at(offsets, blob, i))
+            .collect();
+        return match def.func {
+            AggFunc::First | AggFunc::Last => {
+                let pick = if def.func == AggFunc::First {
+                    vals.iter().find(|v| v.is_some())
+                } else {
+                    vals.iter().rev().find(|v| v.is_some())
+                };
+                Ok(pick
+                    .and_then(|v| v.clone())
+                    .map_or(Value::Null, Value::Numeric))
+            }
+            _ => {
+                let mut acc = match (def.func, def.ty) {
+                    (AggFunc::Sum, _) => Acc::SumNum(NumSumState::new(0)),
+                    (AggFunc::Avg, _) => Acc::AvgNum(NumSumState::new(0)),
+                    (AggFunc::Min | AggFunc::Max, _) => Acc::MinMaxNum {
+                        scale: 0,
+                        locked: false,
+                        best: None,
+                        is_max: def.func == AggFunc::Max,
+                    },
+                    _ => fresh_acc(def),
+                };
+                let arg = ArgCol::NumDec(&vals);
+                for i in 0..vals.len() {
+                    fused_acc_update(&mut acc, def, Some(&arg), i)?;
+                }
+                finalize_acc(&acc, def)
+            }
+        };
+    }
     let view = match slice {
         None => RunView::None,
         Some(ColumnSlice::Float(v)) => RunView::F(sub(v, range)),
@@ -36456,6 +37024,9 @@ enum JoinKey {
     S(u32),
     /// Resolved text (cross-dictionary symbol/text joins).
     T(String),
+    /// Canonical exact decimal (`Decimal::canonical_key`), so NUMERIC
+    /// equality is by value (`1.5 == 1.50`) and never through `f64`.
+    N(String),
     /// UUID/GUID (16 bytes; hashed to a word for join probing).
     Uuid(crate::uuid::Uuid),
 }
@@ -36601,6 +37172,14 @@ fn extract_col_keys(
                         .map(|o| o.as_ref().map(|s| JoinKey::T(s.clone())))
                         .collect(),
                 ),
+                // `key_mode_for_cols` maps NUMERIC pairs to `KeyMode::Str`;
+                // hash by canonical decimal value so the materialised
+                // join never drops every row or compares through `f64`.
+                (RelCol::Numeric(v), KeyMode::Str) => Some(
+                    v.iter()
+                        .map(|o| o.as_ref().map(|d| JoinKey::N(d.canonical_key())))
+                        .collect(),
+                ),
                 (RelCol::Uuid(v), KeyMode::Uuid) => Some(
                     v.iter()
                         .map(|o| (*o).and_then(|u| (!u.is_null()).then_some(JoinKey::Uuid(u))))
@@ -36642,6 +37221,15 @@ fn extract_col_keys(
                     (idx != SYMBOL_NULL).then_some(JoinKey::S(idx))
                 }
                 (KeyMode::Uuid, super::expr::ScalarRef::Uuid(u)) => Some(JoinKey::Uuid(u)),
+                (KeyMode::Str, super::expr::ScalarRef::Numeric8(c, scale)) => {
+                    Some(JoinKey::N(Decimal::from_coeff8(c, scale).canonical_key()))
+                }
+                (KeyMode::Str, super::expr::ScalarRef::Numeric16(c, scale)) => {
+                    Some(JoinKey::N(Decimal::from_coeff16(c, scale).canonical_key()))
+                }
+                (KeyMode::Str, super::expr::ScalarRef::Decimal(d)) => {
+                    Some(JoinKey::N(d.canonical_key()))
+                }
                 (KeyMode::Str, super::expr::ScalarRef::Text(s)) => Some(JoinKey::T(s.to_string())),
                 (KeyMode::Str, super::expr::ScalarRef::Symbol(idx)) => {
                     if idx == SYMBOL_NULL {
@@ -37237,6 +37825,14 @@ struct StreamKey {
 }
 
 fn stream_key_mode(probe_ty: SqlType, build_col: &RelCol) -> Option<KeyMode> {
+    // F3 guard: only the modes listed here can reach the streaming
+    // probe path. NUMERIC keys (`SqlType::Numeric(_)` probe side or
+    // `RelCol::Numeric(_)` build side) match no arm and return None,
+    // so the join falls back to the fully materialised executor
+    // (which handles NUMERIC equality with exact decimals). Keeping
+    // this refusal here — and having no numeric `KeyMode` variant — is
+    // what makes `probe_col_for`'s lack of a `ColumnSlice::Numeric*`
+    // arm unreachable rather than a silent row drop.
     Some(match (probe_ty, build_col) {
         (SqlType::Symbol, RelCol::Symbol(_)) => KeyMode::SymRaw,
         (SqlType::Symbol | SqlType::Text, RelCol::Text(_)) => KeyMode::Str,
@@ -37958,6 +38554,13 @@ impl ProbeCol<'_> {
 }
 
 fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> ProbeCol<'a> {
+    // Numeric probe slices never reach here: `stream_key_mode` maps
+    // only Symbol/Text/Bool/Float/Long/Timestamp/Uuid columns to a
+    // `KeyMode`, and `KeyMode` has no numeric variant (F3 guard —
+    // NUMERIC-key joins use the materialised fallback). Do not add a
+    // numeric `KeyMode` without also handling `ColumnSlice::Numeric*`
+    // here (a mismatch would silently return `ProbeCol::None` and drop
+    // every probe row).
     let slice = match chunk.slices.get(leaf).and_then(|s| s.as_ref()) {
         Some(ChunkCol::Storage(s)) => s,
         _ => return ProbeCol::None,
@@ -38415,6 +39018,9 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
                 .get(pos)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        (RelCol::Numeric(out), ColumnSlice::NumericVar { offsets, blob }) => {
+            out.push(var_decimal_at(offsets, blob, pos))
+        }
         (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => out.push(
             v.get(pos)
                 .copied()
@@ -43598,6 +44204,9 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
                 Some(ColumnSlice::Numeric16 { coeff, scale }) => coeff
                     .get(pos)
                     .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
+                Some(ColumnSlice::NumericVar { offsets, blob }) => {
+                    var_decimal_at(offsets, blob, pos)
+                }
                 _ => None,
             };
             out.push(v);
@@ -47526,6 +48135,101 @@ mod tests {
         );
     }
 
+    /// Regression: standalone DELETE rebuilt the PRIMARY KEY index in
+    /// the LogicalPlan caller after the delete lock had been released.
+    /// A keyed INSERT that slipped into that gap could append and index
+    /// its key before the rebuild scan's stale snapshot replaced the
+    /// index, losing the key and allowing a later duplicate INSERT.
+    /// The rebuild must run while the delete lock is still held.
+    #[test]
+    fn delete_pk_index_rebuilds_under_delete_lock() {
+        let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engines: [(&str, Arc<crate::Engine>); 2] = [
+            ("mem", Arc::new(crate::Engine::in_memory())),
+            (
+                "disk",
+                Arc::new(crate::Engine::open(dir.path()).expect("open disk engine")),
+            ),
+        ];
+        for (label, engine) in engines {
+            tomb_ok(
+                &engine,
+                "CREATE TABLE pk_rebuild_t (ts TIMESTAMP, sym SYMBOL, k LONG, v LONG, \
+                 PRIMARY KEY (k)) CLUSTER BY (sym)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO pk_rebuild_t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1, 10), \
+                 ('2026-12-11 10:00:01', 'B', 2, 20)",
+            );
+            super::arm_delete_pk_pause_for("pk_rebuild_t");
+            let del_engine = engine.clone();
+            let del = std::thread::spawn(move || {
+                del_engine.execute("DELETE FROM pk_rebuild_t WHERE k = 1")
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !super::delete_pk_pause_reached() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{label}: DELETE never reached the pre-rebuild pause"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ins_engine = engine.clone();
+            let ins = std::thread::spawn(move || {
+                let r = ins_engine
+                    .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:02', 'C', 3, 30)");
+                let _ = tx.send(());
+                r
+            });
+            let blocked = rx.recv_timeout(Duration::from_millis(300)).is_err();
+            super::release_delete_pk_pause();
+            del.join().expect("delete thread").expect("DELETE succeeds");
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("INSERT hung behind DELETE");
+            ins.join()
+                .expect("insert thread")
+                .expect("INSERT succeeds once DELETE releases");
+            assert!(
+                blocked,
+                "{label}: keyed INSERT must wait while DELETE holds the delete lock \
+                 across its PK-index rebuild"
+            );
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT k FROM pk_rebuild_t ORDER BY k"),
+                vec![2, 3]
+            );
+
+            // The concurrent insert's key must be in the rebuilt index:
+            // a duplicate is rejected.
+            let dup = engine
+                .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:03', 'C', 3, 31)");
+            assert!(
+                dup.is_err(),
+                "{label}: PRIMARY KEY index lost the concurrent insert key: {dup:?}"
+            );
+            // The deleted key must have been removed from the index:
+            // re-inserting it succeeds and a second copy is rejected.
+            tomb_ok(
+                &engine,
+                "INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:04', 'A', 1, 11)",
+            );
+            let dup1 = engine
+                .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:05', 'A', 1, 12)");
+            assert!(
+                dup1.is_err(),
+                "{label}: reinserted key must be present in the rebuilt index: {dup1:?}"
+            );
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT k FROM pk_rebuild_t ORDER BY k"),
+                vec![1, 2, 3]
+            );
+        }
+    }
+
     #[test]
     fn delete_cancel_mid_scan_deletes_zero() {
         let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
@@ -48150,5 +48854,296 @@ mod tests {
             );
             assert_eq!(stream_rows, mat_rows, "{name}: streamed row count differs");
         }
+    }
+
+    fn assert_schema_changed(res: Result<()>, what: &str) {
+        match res {
+            Err(Error::SchemaChanged(_)) => {}
+            other => panic!("{what}: expected SchemaChanged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn captured_records_validation_accepts_live_and_rejects_stale_or_bad() {
+        use crate::partition::LayoutDesc;
+        use crate::repl::record::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
+        use crate::types::ColumnData;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let handle = engine.lookup_table("cap").expect("cap handle");
+        let date = crate::types::Date::new(2026, 1, 5).expect("date");
+        let live = handle.current_layout_desc_for_date(date).expect("layout");
+        let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+        let schema_version = handle.schema_version();
+        let patch = UpdateColumnPatch {
+            column: "px".to_string(),
+            positions: vec![1],
+            values: ColumnData::Float(vec![9.0]),
+        };
+        let commit = |layout: LayoutDesc, patches: Vec<UpdateColumnPatch>, snapshot_end: u64| {
+            RecordKind::UpdateCommit {
+                txid: 501,
+                table: "cap".to_string(),
+                schema_version,
+                now_ns: 0,
+                partitions: vec![UpdatePartitionCommit {
+                    date,
+                    layout,
+                    snapshot_end,
+                    patches,
+                }],
+            }
+        };
+
+        validate_captured_records(&engine, &[commit(live, vec![patch.clone()], physical)], &[])
+            .expect("live UpdateCommit accepted");
+
+        let mut stale = live;
+        stale.epoch += 1;
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(stale, vec![patch.clone()], physical)],
+                &[],
+            ),
+            "stale layout",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![physical as u32],
+                        values: ColumnData::Float(vec![9.0]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "position outside snapshot_end",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![1, 0],
+                        values: ColumnData::Float(vec![9.0, 8.0]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "unsorted positions",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![0],
+                        values: ColumnData::Long(vec![5]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "wrong patch variant",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "nope".to_string(),
+                        positions: vec![0],
+                        values: ColumnData::Float(vec![5.0]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "unknown patch column",
+        );
+
+        let ts = crate::sql::value::parse_timestamp_ns("2026-01-05 11:00:00").expect("ts");
+        let append_cols = || {
+            vec![
+                ColumnData::Timestamp(vec![ts]),
+                ColumnData::SymbolStr(vec![Some("CCC".to_string())]),
+                ColumnData::Float(vec![3.0]),
+            ]
+        };
+        let append = |start_row: u64, columns: Vec<ColumnData>| RecordKind::Append {
+            table: "cap".to_string(),
+            date,
+            start_row,
+            columns,
+        };
+        validate_captured_records(&engine, &[append(physical, append_cols())], &[])
+            .expect("live Append accepted");
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical + 1, append_cols())], &[]),
+            "Append stale start_row",
+        );
+        let mut bad_type = append_cols();
+        bad_type[2] = ColumnData::Long(vec![3]);
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical, bad_type)], &[]),
+            "Append wrong column type",
+        );
+        let mut raw_sym = append_cols();
+        raw_sym[1] = ColumnData::Symbol(vec![0]);
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical, raw_sym)], &[]),
+            "Append raw symbol indexes",
+        );
+
+        let seal = RecordKind::SealPartition {
+            table: "cap".to_string(),
+            date,
+            target_rows: Some(physical),
+            expected_epoch: Some(live.epoch + 1),
+        };
+        validate_captured_records(&engine, std::slice::from_ref(&seal), &[])
+            .expect("live SealPartition expected epoch accepted");
+        assert_schema_changed(
+            validate_captured_records(&engine, &[seal, append(physical, append_cols())], &[]),
+            "SealPartition + Append same partition",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[RecordKind::SealPartition {
+                    table: "cap".to_string(),
+                    date,
+                    target_rows: Some(physical),
+                    expected_epoch: Some(live.epoch + 2),
+                }],
+                &[],
+            ),
+            "SealPartition stale expected epoch",
+        );
+
+        let part_root = root.join(date.to_string()).join("cap");
+        std::fs::write(part_root.join(".closed"), b"1").expect("write closed marker");
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical, append_cols())], &[]),
+            "Append to closed partition",
+        );
+    }
+
+    #[test]
+    fn flush_capture_restores_undo_and_aborts_on_stale_layout() {
+        use crate::partition::UpdatedState;
+        use crate::repl::record::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
+        use crate::types::ColumnData;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let handle = engine.lookup_table("cap").expect("cap handle");
+        let date = crate::types::Date::new(2026, 1, 5).expect("date");
+        let live = handle.current_layout_desc_for_date(date).expect("layout");
+        let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+        let schema_version = handle.schema_version();
+        let mut stale = live;
+        stale.epoch += 1;
+
+        let state = engine.replication().expect("replication");
+        let wal = state.wal().expect("wal");
+        let seq_before = wal.last_seq();
+        let prev = handle.updated_entry(date);
+        let fake = Arc::new(UpdatedState {
+            txid: 999,
+            gen_name: "gen-000000".to_string(),
+            layout: live,
+            snapshot_end: physical as usize,
+            file_len: 0,
+            file_crc32c: 0,
+            patches: Vec::new(),
+        });
+
+        crate::sql::keyed::capture_begin();
+        crate::sql::keyed::capture_push(RecordKind::UpdateCommit {
+            txid: 502,
+            table: "cap".to_string(),
+            schema_version,
+            now_ns: 0,
+            partitions: vec![UpdatePartitionCommit {
+                date,
+                layout: stale,
+                snapshot_end: physical,
+                patches: vec![UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![0],
+                    values: ColumnData::Float(vec![7.0]),
+                }],
+            }],
+        });
+        crate::sql::keyed::capture_note_undo(crate::sql::keyed::CaptureUndo::Updated {
+            handle: Arc::clone(&handle),
+            date,
+            prev: prev.clone(),
+        });
+        handle.publish_updated_batch(&[(date, Arc::clone(&fake))]);
+        assert_eq!(
+            handle.updated_entry(date).flatten().map(|st| st.txid),
+            Some(999),
+            "captured successor overlay published locally"
+        );
+
+        let err = flush_record_capture(&engine, None).expect_err("stale layout must abort");
+        assert!(
+            matches!(err, Error::SchemaChanged(_)),
+            "expected SchemaChanged, got {err:?}"
+        );
+        assert_eq!(
+            handle.updated_entry(date),
+            prev,
+            "undo must restore the overlay map"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "leader must not be poisoned"
+        );
+        assert_eq!(wal.last_seq(), seq_before, "aborted flush must log nothing");
+        assert!(
+            !crate::sql::keyed::capture_active(),
+            "capture frame consumed"
+        );
     }
 }
