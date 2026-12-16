@@ -4,7 +4,8 @@ What version 1 is, what is already on `main`, what is built but not yet
 merged, and what stands between today and a release. Work deliberately left
 for later is in `ROADMAP-V2.md`.
 
-Status as of 2026-12-16. Update this file whenever a branch merges.
+Status as of 2026-12-16 03:30. Update this file whenever a branch merges.
+Section 8 is the list of open bugs and findings: add every new one there.
 
 ## 1. What version 1 is
 
@@ -79,8 +80,8 @@ Protocol and clients
 
 - PostgreSQL wire protocol (simple and extended), catalogs for psql, pgjdbc,
   SQLAlchemy and Grafana.
-- `LISTEN`/`NOTIFY` and `SELECT … FOR UPDATE`. **Known flaws:** the first
-  version is on `main`; the fix round is in review (section 4).
+- `LISTEN`/`NOTIFY` and `SELECT … FOR UPDATE` (fix round 3 merged). Two
+  accepted limits are listed in section 8.1.
 
 Documentation
 
@@ -95,15 +96,22 @@ stated.
 
 | Feature | Branch | State |
 |---|---|---|
-| Roles, privileges, authentication (SCRAM, SASLprep) | `feat/roles`, `fix/roles2` | Three review rounds so far; fourth running. New dependency `stringprep` to be accepted by the owner. |
-| Materialized views | `feat/matviews`, `fix/matviews2` | Review found incremental refresh going stale and ten other high findings; fix round running. |
-| Table constraints (`NOT NULL`, `DEFAULT`, `CHECK`, generated columns) | `feat/constraints`, `fix/constraints2` | Review found a race that lets a violating row commit and eleven more; fix round running. `FOREIGN KEY` is refused. |
-| Storage tiering (hot, warm, cold) | `feat/tiering`, `fix/tiering`, `fix/tiering2` | Full gate and end-to-end run green on the first fix round. Second review found a stale schema after `ADD COLUMN` on a moved partition and unprotected transactions; second fix round running. |
-| `LISTEN`/`NOTIFY` and row locks, fix round 3 | `fix/notify3` | Fix round done, full suite green; independent re-review running. |
-| Time zones, round 5 | `fix/tz5` | Fix round done; merge with `main` being resolved, then gate and re-review. |
-| Keyed and clustered tables, numeric paths | `fix/own-data-bugs`, `fix/owndata2` | Review found a duplicate-key race in the hang fix; fix running. |
-| Real-client catalog fixes | `fix/catalog-review` | Review running with the real client programs. |
-| Performance round 3 (`UNIQUE` write path, slow read queries) | `perf/round3` | Running. Target: `COPY` with a `UNIQUE` index at 1.5M rows per second. |
+| Roles, privileges, authentication (SCRAM, SASLprep) | `feat/roles`, `fix/roles2`, `fix/roles3`, `fix/roles4` | Four review rounds done; round 5 found a high column-privilege bypass (8.2); fix round 4 queued, then review round 6. New dependency `stringprep` to be accepted by the owner. |
+| Materialized views | `feat/matviews`, `fix/matviews2` | Round 1 found ten high findings; fix round 2 done; independent re-review running. |
+| Table constraints (`NOT NULL`, `DEFAULT`, `CHECK`, generated columns) | `feat/constraints`, `fix/constraints2`, `fix/constraints3` | The concurrent-write race is fixed and verified (300 rounds in three modes, 140 kills). Round 2 review found smaller problems (8.2); fix round 3 queued. `FOREIGN KEY` is refused. |
+| Storage tiering (hot, warm, cold) | `feat/tiering`, `fix/tiering`, `fix/tiering2` | Gate and end-to-end run green on round 1. Second review found two high problems (8.2); fix round 2 running. |
+| Time zones and date/time | `fix/tz5`, `fix/tz6` | Round 6 review found 13 findings (8.2); fix running. |
+| Keyed and clustered tables, numeric paths | `fix/own-data-bugs`, `fix/owndata2` | Review found a duplicate-key race (8.2); fix running. |
+| Real-client catalog fixes | `fix/catalog-review`, `fix/catalog4` | Round 4 fixed R0 to R8; `main` merged in with conflicts being resolved; the rest of the findings are being done (8.1). |
+| Performance round 3 (`UNIQUE` write path, slow read queries) | `perf/round3`, `fix/perf4` | Independent review found a high `COPY` uniqueness race (8.2); fix running. `COPY` with a `UNIQUE` index reached 1.48M rows/s against the 1.5M target. |
+| Online backup, incremental backup, point-in-time restore | `feat/online-backup`, `review/backup` | Implemented and merged with `main`; independent review running (the proofs the author did not run). New optional runtime dependency `tokio-postgres`. |
+| Rolling upgrades (cluster feature level negotiated in the log) | `feat/version-gate` | Implemented; rolling proof passed (5,278 acknowledged rows, none lost); final gate running; then independent review. |
+| Follower wedge fix | `fix/raft-wedge` | Root-cause hunt and fix running (8.1). |
+| Durability fixes | `fix/durability` | Fix running (8.1). |
+| Network security fixes | `fix/wirefuzz` | Fix running (8.1). |
+| SQL wrong-answer fixes found by differential fuzzing | `feat/fuzz-sql`, `fix/fuzz-sql` | 40,942 queries compared with PostgreSQL 18.7; fix running (8.1). |
+| Cluster-mode speed | `perf/cluster` | Measuring and tuning, best effort; touches Raft code, so it merges after the wedge and durability fixes. |
+| Trading-workload acceptance suite | `feat/finance-accept` | Running: 160 queries, correctness against independent oracles, timings at 1M, 20M and 100M rows. |
 
 ## 5. In progress: transactional `UPDATE`, `DELETE` and DDL
 
@@ -141,7 +149,8 @@ Replaces the publish-first behaviour in `design/TRANSACTIONS.md` section 1.5.
 ## 7. Known limits that stay in version 1
 
 - Linux only; no TLS on client, gateway or replication connections.
-- Offline backup only; no rolling upgrades; the gateway does not split one
+- Offline backup and no rolling upgrades, unless the online backup and
+  rolling-upgrade branches in section 4 merge; the gateway does not split one
   query over several nodes.
 - Values are stored in nanosecond timestamps, so dates outside roughly
   1677 to 2262 are refused.
@@ -149,3 +158,95 @@ Replaces the publish-first behaviour in `design/TRANSACTIONS.md` section 1.5.
 - `FOREIGN KEY` is not supported.
 
 Everything else deliberately left out is listed in `ROADMAP-V2.md`.
+
+## 8. Open bugs and findings
+
+Everything known and not yet fixed, so nothing is forgotten. Severity: H =
+wrong answer, data loss, crash or security hole; M = wrong behaviour with a
+workaround or a narrow trigger; L = cosmetic or rare. Add new findings here as
+they appear and move them out when the fix merges. The evidence for each lives
+in the named document on its branch.
+
+### 8.1 On `main` today
+
+| Sev | Problem | Fix | Evidence |
+|---|---|---|---|
+| H | A Raft follower stops answering under sustained mixed load: alive, no log error, connections accepted but never answered, restart cures it. Reproduced on two nodes. | `fix/raft-wedge` running | `docs/soak3.md` finding 1 |
+| H | A 1,000-term `UNION ALL` overflows the stack and aborts the whole server process. | `fix/wirefuzz` running | `docs/review-wirefuzz.md` H-1 |
+| H | A replica acknowledges a write under `--wal-sync batch` before syncing it, and keeps acknowledging after a log sync error, so `--ack-mode replicas=N` rests on page-cache copies. | `fix/durability` running | `docs/review-durability.md` F1 |
+| H | Seven wrong answers found by comparing 40,942 queries with PostgreSQL 18.7: `LIKE '%_'` against `'%'`; `age()` gives `-1 day` across a month end; `stddev`/`variance` over infinite floats; window and moving aggregates return NULL after an infinite value; `ARRAY || ARRAY` returns text; binary-format `array_agg` cannot be decoded by psycopg; a computed `NaN` becomes NULL. | `fix/fuzz-sql` running | `docs/fuzz-sql.md` H1 to H7 |
+| M | Also from the fuzzing: float division by zero and `sqrt(-1)` raise no error; invalid casts are accepted; `EXCLUDE` and `GROUPS` window frames missing; jsonb `?` operators do not parse; `FROM generate_series(...) g` alias form rejected; `initcap` missing; `sign`, `floor`, `ceil` return the wrong integer type; float text output format differs from PostgreSQL; float-to-int of infinity gives the wrong SQLSTATE. | `fix/fuzz-sql` | `docs/fuzz-sql.md` |
+| M | Standalone `COPY` returns an error when its deferred sync fails but the rows survive; the journal discard result is ignored, so a discarded `COMMIT` could return after a power loss. | `fix/durability` | `review-durability.md` F2 |
+| M | A flipped bit in a checkpointed column file or deletion file is served as a wrong value, persistently, with no read-time check. | `fix/durability` | F3 |
+| M | Recovery refuses to start when a column file has a torn tail (12 of 50 simulated tears). | `fix/durability` | F4 |
+| M | Directory syncs are best effort at some publish points. | `fix/durability` | F5 |
+| M | Library mode with no log acknowledges an insert without syncing the column files. | `fix/durability`, documentation | F6 |
+| L | One simulated Raft power-loss cut did not converge in 45 seconds; probably a model artifact, needs an ordering-aware rerun. | `fix/durability` | F7 |
+| M | `CSV` `COPY` rejects timestamps containing a space ("missing data for column ts"). | `fix/durability` | review-durability.md |
+| M | Replication without a secret gives any local process full replication read and cluster admin (promote, demote, add and remove node). | `fix/wirefuzz` | `review-wirefuzz.md` M-1 |
+| M | Replication frames allocate up to 256 MiB before the message check. Post-login frames can also pin large buffers. | `fix/wirefuzz` | M-2, M-5 |
+| M | Login oracles: SCRAM refuses an unknown user before the challenge and about 8 times faster; the gateway answers `28000` for an unknown role but `28P01` for a wrong password. | `fix/wirefuzz` | M-3 |
+| M | No login throttling: 177 to 2,700 password guesses per second. | `fix/wirefuzz` | M-4 |
+| M | `pg_backend_pid()` disagrees with the session registry, so `pg_cancel_backend(pg_backend_pid())` is always false. | `fix/tz6` | `review-tz6.md` F10 |
+| M | Catalogs and clients: wrong column type OIDs; unknown parameter types; `FOREIGN KEY` accepted and silently dropped on the catalog branch (check whether `main` does the same); `pg_dump` and `pg_dumpall` fail (`acldefault`, `set_config`); a nullable `BOOLEAN` rejects NULL; `DECLARE`, `FETCH` and `CLOSE` cursors refused; named cursors unsupported; `WITH RECURSIVE` unsupported. | `fix/catalog4` | `review-catalog3.md` |
+| M | `ON CONFLICT DO NOTHING` without a target ignores conflicts on secondary unique indexes; `ON CONFLICT (a)` using a secondary index is rejected. Loud errors, older than this work. | `fix/perf4` | `review-perf3.md` MED-2 |
+| M | An autocommit `INSERT ... SELECT` racing a DDL statement can fail with 42804 or 42P01, and a retry after a `DROP` and `CREATE` of the same shape inserts into the replacement table. Accepted for now. | none yet | `review-notify3.md` |
+| L | `TRUNCATE` bumps the layout generation early, so a timed-out `TRUNCATE` can give a spurious 40001. Accepted for now. | none yet | `review-notify3.md` |
+| ? | The soak has not yet produced a verdict on exact-once and byte-identical contents across nodes: it ran 40 minutes, not 2.5 hours, and the wedge blocked the checkpoints. | rerun after the wedge fix | `docs/soak3.md` |
+| ? | The acceptance suite found one wrong answer in 160 queries (details when it reports) and the missing named cursors. | `feat/finance-accept` | `docs/finance-acceptance.md` |
+
+### 8.2 On unmerged branches (open while their fix rounds run)
+
+| Sev | Branch | Problem |
+|---|---|---|
+| H | roles | A role with `SELECT` on one column can read other columns through a subquery in the select list (seven variants). PostgreSQL gives 42501. |
+| M | roles | The global lock on role changes: 2 of 10 race rounds ran past 90 seconds. `ALTER VIEW ... OWNER TO` unsupported. View column lists, correlated subqueries in views, SQL `PREPARE`/`EXECUTE` and cursors unsupported (L). |
+| H | tiering | `ADD COLUMN` on a moved partition leaves a stale schema in the tier and the server refuses to restart. Explicit transactions are not covered by the move guard, so a move can fail and poison log replay. |
+| M | tiering | The writer fence is held for the whole copy, so inserts stall for the whole move. The rate limiter floor and a raw permission error need fixing (L). |
+| H | own-data | Duplicate primary key on a replicated, keyed, clustered table with a unique index under 24 sessions plus `SEAL` and DDL. One run poisoned the node (`UpdateCommit layout mismatch`). Also stale test expectations, a flaky `repl_process` test and `NUMERIC` probe handling (M, L). |
+| H | perf round 3 | Two concurrent `COPY`s of the same keys can both commit (1 in 22 rounds): the uniqueness check runs outside the commit guard. |
+| M | perf round 3 | Memory limits are not charged for the unique-index build or the dense `SAMPLE BY` buffers. The window "already ordered" skip lacks the row-id tiebreak the parallel path has: correct today, fragile (L). |
+| H | time zones | `date_trunc('millennium')` returns NULL before 2000; `extract(epoch FROM interval)` uses a 360-day year; `date_part` and `extract` accept combinations PostgreSQL rejects; temporal casts are too permissive; `infinity` literals are rejected. |
+| M | time zones | `make_time` missing; SQLSTATE classes; `justify_*` form; `AT TIME ZONE 'localtime'`; boundary timestamps; pgjdbc `getObject()` on an interval; untyped parameter inferred as `timestamptz`. |
+| M | constraints | `INSERT` without a column list fails on a table with a generated column; retyping a column used by a generated column is allowed (PostgreSQL gives 0A000); `DROP COLUMN ... CASCADE` that empties a table fails; `NULL` into a timestamp column gives 42804; `pg_dump` blocked by `set_config`. Catalog gaps (L): named not-null constraints, `getPrimaryKeys`, system columns. |
+| M | matviews | Round 1 had ten high findings, all claimed fixed; the full run showed two failures to classify (`clustered_delete_probe`, `fuzz_garbage_connections`). Re-review running. |
+| ? | online backup | The author did not run the proofs: kill during backup, disk full, insert latency during a backup, 100-round consistency under load, a 3-node restore. Review running. |
+| ? | transactional DML | Phase 1 and 2 not finished; independent review and the 2,000-scenario PostgreSQL comparison still to come. |
+| ? | version gate | Needs independent review. |
+
+### 8.3 Decisions waiting for the owner
+
+- Accept the `stringprep` dependency (roles).
+- Accept `tokio-postgres` as an optional runtime dependency (online backup).
+- `NaN` stored as `NULL` for floats: kept as the documented kdb+-parity choice;
+  computed `NaN` results in queries must still be `NaN`.
+- `NOT VALID` and `VALIDATE CONSTRAINT`, `LONG` to `TEXT` retype, timestamp-form
+  point-in-time restore, `WITH RECURSIVE`: unsupported in version 1 unless you say
+  otherwise.
+- A larger replacement drive for the benchmark server (see 8.5).
+
+### 8.4 Flaky tests
+
+- `tests/pg_stat_activity.rs::activity_lists_real_sessions_and_backends_can_be_terminated`
+- `repl::log::tests::failed_segment_creation_leaves_no_orphan_and_recovers_after_truncate`
+- `tests/pg_protocol.rs::fuzz_garbage_connections_do_not_panic_server`
+- `drop_recreate_generation_guard`
+- `tests/clustered_delete_probe.rs::clustered_mutation_differential_subset`
+- `indexes::drop_table_removes_its_indexes` ("Directory not empty" under load)
+
+Each passes alone and fails occasionally under heavy load. Decide for each
+whether it is a real race before release.
+
+### 8.5 Not yet tested, and environment risks
+
+- Not run: Raft failover during role DDL; 200 concurrent logins during role
+  DDL; SCRAM client spoofing; coverage-guided fuzzing of the parser and decoders;
+  scalar-versus-vectorised time-zone equality over 10 million instants;
+  `ENOSPC` and compressed or index bit rot; the online-backup proofs in 8.2;
+  performance comparisons on a quiet machine for several branches (the laptop
+  was overloaded, so the numbers are noisy).
+- The benchmark server drive (256 GB) is about 19% worn after 16.4 TB written,
+  was writing about 1.6 TB a day during the heavy phase and runs at 80 °C. The
+  server disk fell below the 20 GB floor five times. A larger drive and merging
+  the 190 test programs into about ten (after the branches in flight merge)
+  would remove both problems.
