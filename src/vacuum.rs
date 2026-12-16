@@ -391,6 +391,7 @@ fn build_vacuum_generation_inner(
                 &tmp_dir.join(&def.name),
                 &mut body_crc_stream,
                 patch,
+                body_survivors,
             )?;
         } else {
             // Throttled permuted writes: pace the rewrite in
@@ -410,6 +411,7 @@ fn build_vacuum_generation_inner(
                 &tmp_dir.join(&def.name),
                 &mut body_crc_stream,
                 patch,
+                body_survivors,
                 64 * 1024,
                 std::time::Duration::from_millis(2),
             )?;
@@ -566,6 +568,10 @@ pub(crate) fn publish_built_vacuum(
     if honor_fault {
         fault_checkpoint(5)?;
     }
+    // GC any overlay pointer/artifact whose layout binding went stale
+    // across the flip (including one published after the fence was
+    // captured, so `built.fence.deleted`/`updated` are `None`).
+    crate::partition::gc_inert_overlay_artifacts(root, true);
     // GC tombstone pointer + bitmap (the flip made them inert; drop
     // them now so recovery never sees a stale live pointer).
     if let Some(state) = &built.fence.deleted {
@@ -776,6 +782,7 @@ pub(crate) fn predict_vacuum_desc(
                         &staging.join(&def.name),
                         &mut crate::partition::Crc32cStream::new(),
                         patch,
+                        body_survivors,
                     )?;
                 } else {
                     crate::cluster::write_permuted_column(
@@ -785,6 +792,7 @@ pub(crate) fn predict_vacuum_desc(
                         &staging.join(&def.name),
                         &mut crate::partition::Crc32cStream::new(),
                         patch,
+                        body_survivors,
                     )?;
                 }
             }
@@ -821,6 +829,7 @@ pub(crate) fn predict_vacuum_desc(
                         &staging.join(&def.name),
                         &mut stream,
                         patch,
+                        body_survivors,
                     )?;
                 } else {
                     crate::cluster::write_permuted_column(
@@ -830,6 +839,7 @@ pub(crate) fn predict_vacuum_desc(
                         &staging.join(&def.name),
                         &mut stream,
                         patch,
+                        body_survivors,
                     )?;
                 }
             }
@@ -1031,5 +1041,98 @@ mod tests {
         // Old generation untouched: pointer live, all 4 rows present.
         assert!(root.join(DELETED_POINTER_FILE).exists());
         assert_eq!(fs::metadata(root.join("ts")).expect("ts").len(), 32);
+    }
+
+    #[test]
+    fn vacuum_tail_rows_publish_only_body_prefix_crc() {
+        let _g = vacuum_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.01.01").join("kc");
+        fs::create_dir_all(&root).expect("mkdir");
+        let schema = schema_ts_sym();
+        crate::types::write_schema_file(&root.join(".schema"), &schema).expect("schema");
+        let write_cols = |target: &Path, ts: &[i64], sym: &[u32], append: bool| {
+            use std::io::Write;
+            let mut ts_opts = fs::OpenOptions::new();
+            let mut sym_opts = fs::OpenOptions::new();
+            for opts in [&mut ts_opts, &mut sym_opts] {
+                if append {
+                    opts.append(true);
+                } else {
+                    opts.write(true).create(true).truncate(true);
+                }
+            }
+            let ts_bytes: Vec<u8> = ts.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let sym_bytes: Vec<u8> = sym.iter().flat_map(|v| v.to_le_bytes()).collect();
+            ts_opts
+                .open(target.join("ts"))
+                .expect("open ts")
+                .write_all(&ts_bytes)
+                .expect("write ts");
+            sym_opts
+                .open(target.join("sym"))
+                .expect("open sym")
+                .write_all(&sym_bytes)
+                .expect("write sym");
+        };
+        // Sealed body: sym 0 rows ts 10,20 then sym 1 rows ts 40,50.
+        write_cols(&root, &[50, 10, 40, 20], &[1, 0, 1, 0], false);
+        crate::cluster::seal_partition_dir(&root, &schema, "sym").expect("seal");
+        assert_eq!(current_layout_desc(&root).expect("layout").body_rows, 4);
+        // Post-seal tail rows: same columns appended past the sealed body.
+        let live = resolve_storage_dir(&root);
+        write_cols(&live, &[90, 95], &[0, 1], true);
+        // Tombstone body row 2 (ts 40), leaving body_survivors=3 while the
+        // full survivor permutation has 5 rows (3 body + 2 tail).
+        let layout = current_layout_desc(&root).expect("layout");
+        let gen_name = live_generation_name(&root);
+        let mut bitmap = vec![0u8; 1];
+        bitmap[0] = 0b0000_0100;
+        let crc = crate::repl::log::crc32c(&bitmap);
+        fs::write(root.join(".del-21.bm"), &bitmap).expect("bitmap");
+        DeletedPointer {
+            txid: 21,
+            gen_name,
+            layout,
+            snapshot_end: 6,
+            deleted_count: 1,
+            bitmap_len: 1,
+            crc32c: crc,
+        }
+        .write_atomic(&root)
+        .expect("pointer");
+        let (source, expected, below) = predict_vacuum_desc(&root, &schema).expect("predict");
+        assert_eq!(source, layout);
+        assert_eq!(below, 1);
+        assert_eq!(expected.epoch, layout.epoch + 1);
+        assert_eq!(expected.body_rows, 3);
+
+        let out = vacuum_partition_dir(&root, &schema, 1).expect("vacuum");
+        assert_eq!(out.rows, 5);
+        let published = current_layout_desc(&root).expect("published layout");
+        assert_eq!(
+            published, expected,
+            "published descriptor must match prediction"
+        );
+        let live = resolve_storage_dir(&root);
+        assert_eq!(
+            published.body_crc,
+            crate::partition::body_content_crc(&live, &schema, published.body_rows)
+                .expect("body crc"),
+            "body-crc must hash only the published body prefix, not tail rows"
+        );
+        let derived = crate::partition::derive_layout_desc(&root).expect("derived layout");
+        assert_eq!(derived.body_rows, published.body_rows);
+        assert_eq!(derived.body_crc, published.body_crc);
+        assert_eq!(derived.parted_crc, published.parted_crc);
+        assert!(!root.join(DELETED_POINTER_FILE).exists());
+        let ts_bytes = fs::read(live.join("ts")).expect("ts");
+        let vals: Vec<i64> = ts_bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
+            .collect();
+        assert_eq!(vals, vec![10, 20, 50, 90, 95]);
     }
 }
