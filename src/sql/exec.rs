@@ -11735,6 +11735,17 @@ impl CopyTxState {
         // wait out only this window — never streaming, which held
         // no token at all.
         let t_lock_wait = std::time::Instant::now();
+        // Global lock order (HIGH-1 deadlock fix, review-perf4): the
+        // table delete -> commit guards ALWAYS come before any
+        // pipeline barrier / repl write lock / Raft gate. INSERT
+        // takes delete -> commit first and holds them across its
+        // unique check and its pipeline submit/finish, while the
+        // TxCommit apply below needs the commit guard
+        // (`apply_tx_commit_inner`): taking barrier/repl first and
+        // commit second (the old order) is an ABBA cycle against a
+        // concurrent unique INSERT (COPY holds barrier+repl, wants
+        // commit; INSERT holds commit, wants barrier/submit/repl).
+        let _delete = handle.delete_guard(cancel)?;
         let _commit = handle.commit_guard();
         self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
         drop(prepared);
@@ -11955,6 +11966,16 @@ impl CopyTxState {
         // (HIGH-1).
         let prepared = self.prepare_unique_sorted(handle, cancel)?;
         let t_lock_wait = std::time::Instant::now();
+        // Global lock order (HIGH-1 deadlock fix): table delete ->
+        // commit guards FIRST (the INSERT guard order), only then
+        // the pipeline barrier + repl write lock. The old order
+        // (barrier -> repl -> verify -> TxCommit apply wants the
+        // commit guard) wedges against a concurrent unique INSERT
+        // holding delete+commit while waiting for the submit lock /
+        // repl write lock this path holds. Locks are reentrant for
+        // the same-thread apply below.
+        let _delete = handle.delete_guard(cancel)?;
+        let _commit = handle.commit_guard();
         // Barrier first: no INSERT record may sit
         // appended-but-unapplied ahead of the commit marker (its
         // Segment starts allocate against the visible counts here).
@@ -12046,6 +12067,17 @@ impl CopyTxState {
             let prepared = self.prepare_unique_sorted(handle, cancel)?;
             let timing = crate::sql::tx::commit_timing_enabled();
             let t_gate = std::time::Instant::now();
+            // Global lock order (HIGH-1 deadlock fix): table
+            // delete -> commit guards FIRST (the INSERT guard
+            // order), then write gate + pipeline barrier. The
+            // guards are dropped as soon as the TxCommit is
+            // submitted to the log (below): the SM apply of
+            // TxCommit needs the commit guard on ITS thread, so
+            // holding it across the apply wait would deadlock
+            // proposer <-> SM. Submit-before-drop makes log order
+            // the serialization point.
+            let _delete = handle.delete_guard(cancel)?;
+            let _commit = handle.commit_guard();
             let _gate = rt.lock_write_gate();
             let t_barrier = std::time::Instant::now();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
@@ -12060,16 +12092,25 @@ impl CopyTxState {
             self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
             drop(prepared);
             let t_prop = std::time::Instant::now();
-            raft_propose_one(
-                &rt,
-                &state,
-                vec![RecordKind::TxCommit {
-                    txid: self.txid,
-                    table: self.table.clone(),
-                    schema_version: self.schema_version,
-                    partitions: self.commit_parts(handle)?,
-                }],
-            )?;
+            let rx = rt.pipeline_submit(vec![RecordKind::TxCommit {
+                txid: self.txid,
+                table: self.table.clone(),
+                schema_version: self.schema_version,
+                partitions: self.commit_parts(handle)?,
+            }])?;
+            let idx = rt.await_pipeline_reply(rx)?;
+            // Log-assigned: release every lock BEFORE waiting for
+            // SM apply (see above), then wait off-lock.
+            drop(_barrier);
+            drop(_gate);
+            drop(_commit);
+            drop(_delete);
+            if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+                return Err(Error::OutcomeUnknown(format!(
+                    "raft entry {idx} committed but not yet applied on this leader; \
+                     outcome unknown — re-read the row count before retrying"
+                )));
+            }
             if timing {
                 eprintln!(
                     "[commit-timing] raft tx {} proposal+apply {:?}",
@@ -12080,24 +12121,19 @@ impl CopyTxState {
             let outcome = engine.take_tx_outcome(self.txid);
             self.resolved = true;
             Self::map_outcome(outcome)?;
-            // Post-commit seal round, still under the write gate +
-            // pipeline barrier that serialised the commit: a
-            // multi-date COPY created its own older partition(s) —
+            // Post-commit seal round (takes gate + barrier itself):
+            // a multi-date COPY created its own older partition(s) —
             // seal them now that their rows are live, through the
-            // log, before the gate releases. The transaction
-            // already committed, so a seal failure is
-            // outcome-unknown.
+            // log. The transaction already committed, so a seal
+            // failure is outcome-unknown.
             let touched: Vec<Date> = self.tracks.keys().copied().collect();
-            if spans_multiple_dates(&touched) {
-                let newest = *touched.iter().max().expect("non-empty touched");
-                raft_seal_targets_now(engine, handle, newest, &[], cancel).map_err(|e| {
-                    Error::OutcomeUnknown(format!(
-                        "COPY tx {} committed but the multi-date auto-seal of \
-                         older partitions failed: {e}",
-                        self.txid
-                    ))
-                })?;
-            }
+            raft_post_append_auto_seal(engine, handle, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "COPY tx {} committed but the multi-date auto-seal of \
+                     older partitions failed: {e}",
+                    self.txid
+                ))
+            })?;
             Ok(())
         }
         #[cfg(not(feature = "server"))]
@@ -12291,7 +12327,11 @@ fn commit_txs_group_standalone(
     let mut order: Vec<usize> = (0..txs.len()).collect();
     order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
     let mut _guards = Vec::with_capacity(handles.len());
+    let mut _delete_guards = Vec::with_capacity(handles.len());
     for &idx in &order {
+        // Global lock order (HIGH-1 deadlock fix): delete -> commit
+        // per table, tables in name order, before any other lock.
+        _delete_guards.push(handles[idx].delete_guard(cancel)?);
         _guards.push(handles[idx].commit_guard());
     }
     for (tx, handle) in txs.iter() {
@@ -12471,6 +12511,17 @@ fn commit_txs_group_manual(
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    // Global lock order (HIGH-1 deadlock fix): per-table
+    // delete -> commit guards (name order) BEFORE barrier + repl
+    // write lock, matching the INSERT guard order.
+    let mut order: Vec<usize> = (0..txs.len()).collect();
+    order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
+    let mut _delete_guards = Vec::with_capacity(txs.len());
+    let mut _commit_guards = Vec::with_capacity(txs.len());
+    for &idx in &order {
+        _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
+        _commit_guards.push(txs[idx].1.commit_guard());
+    }
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     check_token(cancel)?;
@@ -12491,6 +12542,10 @@ fn commit_txs_group_manual(
     }
     let rec = engine.log_and_apply_batch_locked(entries)?;
     let ack = engine.wait_ack_mode(rec.seq);
+    // Decision logged + applied: release the table guards (they
+    // borrow `txs`) before taking the outcomes out mutably.
+    drop(_commit_guards);
+    drop(_delete_guards);
     let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
     for (tx, _) in txs.iter_mut() {
         tx.resolved = true;
@@ -12532,6 +12587,18 @@ fn commit_txs_group_raft(
             .raft_runtime()
             .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
         rt.ensure_leader_for_write()?;
+        // Global lock order (HIGH-1 deadlock fix): per-table
+        // delete -> commit guards (name order) before gate +
+        // barrier; dropped after log assignment, before the SM
+        // apply wait (SM TxCommit apply needs the commit guard).
+        let mut order: Vec<usize> = (0..txs.len()).collect();
+        order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
+        let mut _delete_guards = Vec::with_capacity(txs.len());
+        let mut _commit_guards = Vec::with_capacity(txs.len());
+        for &idx in &order {
+            _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
+            _commit_guards.push(txs[idx].1.commit_guard());
+        }
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         for (tx, handle) in txs.iter() {
@@ -12546,7 +12613,18 @@ fn commit_txs_group_raft(
                 partitions: tx.commit_parts(handle)?,
             });
         }
-        raft_propose_one(&rt, &state, entries)?;
+        let rx = rt.pipeline_submit(entries)?;
+        let idx = rt.await_pipeline_reply(rx)?;
+        drop(_barrier);
+        drop(_gate);
+        drop(_commit_guards);
+        drop(_delete_guards);
+        if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+            return Err(Error::OutcomeUnknown(format!(
+                "raft entry {idx} committed but not yet applied on this leader; \
+                 outcome unknown — re-read the row count before retrying"
+            )));
+        }
         let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
         for (tx, _) in txs.iter_mut() {
             tx.resolved = true;
@@ -12558,16 +12636,13 @@ fn commit_txs_group_raft(
         }
         for (tx, handle) in txs.iter() {
             let touched: Vec<Date> = tx.tracks.keys().copied().collect();
-            if spans_multiple_dates(&touched) {
-                let newest = *touched.iter().max().expect("non-empty touched");
-                raft_seal_targets_now(engine, handle, newest, &[], cancel).map_err(|e| {
-                    Error::OutcomeUnknown(format!(
-                        "COPY tx {} committed but the multi-date auto-seal of \
-                         older partitions failed: {e}",
-                        tx.txid
-                    ))
-                })?;
-            }
+            raft_post_append_auto_seal(engine, handle, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "COPY tx {} committed but the multi-date auto-seal of \
+                     older partitions failed: {e}",
+                    tx.txid
+                ))
+            })?;
         }
         Ok(())
     }
@@ -49372,6 +49447,109 @@ mod tests {
                 keys.len() as i64,
                 "round {round}"
             );
+        }
+    }
+
+    /// HIGH-1 deadlock regression (review-perf4): concurrent COPY
+    /// commits vs multi-row INSERTs into a UNIQUE-indexed table must
+    /// all terminate (the pre-fix ABBA — COPY held pipeline
+    /// barrier/repl write lock wanting the table commit guard that
+    /// INSERT held while waiting for the submit/repl locks — wedged
+    /// with every writer futex-idle). Every worker result is awaited
+    /// with a timeout, so a deadlock fails the test instead of
+    /// hanging the suite; contents must hold exactly one copy of
+    /// the key set. 40 rounds.
+    #[test]
+    fn concurrent_copy_vs_insert_unique_no_deadlock() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const ROUNDS: usize = 40;
+        const N: i64 = 64;
+        for round in 0..ROUNDS {
+            let (engine, handle) = copytx_test_engine();
+            let engine = Arc::new(engine);
+            let keys: Vec<i64> = (0..N).collect();
+            let txs: Vec<CopyTxState> = (0..2)
+                .map(|w| copytx_test_make(&engine, &handle, &keys, w * 10_000, w))
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let mut joins = Vec::new();
+            for mut ctx in txs {
+                let (engine, handle, barrier, tx) = (
+                    Arc::clone(&engine),
+                    Arc::clone(&handle),
+                    Arc::clone(&barrier),
+                    tx.clone(),
+                );
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let r = ctx.commit(&engine, &handle, None);
+                    if r.is_err() {
+                        ctx.abort(&engine, &handle);
+                    }
+                    tx.send(if r.is_ok() { "copy-ok" } else { "copy-err" })
+                        .expect("send result");
+                }));
+            }
+            for w in 0..2i64 {
+                let keys = keys.clone();
+                let (engine, barrier, tx) = (Arc::clone(&engine), Arc::clone(&barrier), tx.clone());
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut ok = true;
+                    for chunk in keys.chunks(16) {
+                        let vals: Vec<String> = chunk
+                            .iter()
+                            .map(|&k| {
+                                format!(
+                                    "('2024-01-{:02} 00:{:02}:{:02}', {}, {})",
+                                    10 + w,
+                                    (k / 60) % 60,
+                                    k % 60,
+                                    k,
+                                    100_000 + w * 10_000 + k
+                                )
+                            })
+                            .collect();
+                        if engine
+                            .execute(&format!("INSERT INTO ct VALUES {}", vals.join(", ")))
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    tx.send(if ok { "insert-ok" } else { "insert-err" })
+                        .expect("send result");
+                }));
+            }
+            drop(tx);
+            for _ in 0..4 {
+                rx.recv_timeout(Duration::from_secs(30))
+                    .unwrap_or_else(|e| {
+                        panic!("round {round}: worker never finished ({e}) — deadlock");
+                    });
+            }
+            for j in joins {
+                j.join().expect("worker join");
+            }
+            assert_eq!(
+                copytx_test_count(&engine),
+                N,
+                "round {round}: exactly one copy of the key set must be live"
+            );
+            match engine.execute("SELECT k FROM ct").expect("keys") {
+                QueryResult::Rows(rs) => {
+                    let mut seen: Vec<Value> = Vec::new();
+                    for row in rs.rows() {
+                        assert!(!seen.contains(&row[0]), "round {round}: duplicate key");
+                        seen.push(row[0].clone());
+                    }
+                }
+                other => panic!("round {round}: unexpected result {other:?}"),
+            }
         }
     }
 
