@@ -171,8 +171,10 @@ class EsServer:
         if self.mode == "mem":
             data = ":memory:"
         else:
-            self.datadir = tempfile.mkdtemp(
-                prefix="fuzzsql-", dir=os.path.expanduser("~/bench/wt-fuzz-sql-srv"))
+            base = os.environ.get("FUZZSQL_DATADIR",
+                                  os.path.expanduser("~/bench/wt-review-fuzz-sql2-srv"))
+            os.makedirs(base, exist_ok=True)
+            self.datadir = tempfile.mkdtemp(prefix="fuzzsql-", dir=base)
             data = self.datadir
         logpath = os.path.join(tempfile.gettempdir(), f"esuyo-{self.port}.log")
         self.log = open(logpath, "ab")
