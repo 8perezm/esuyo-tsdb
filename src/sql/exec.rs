@@ -9886,6 +9886,12 @@ pub(crate) struct PartitionedColumns {
     /// Dictionary snapshot + statement `now()` for expression evaluation.
     eval_dict: Option<Arc<super::SymSnapshot>>,
     eval_now_ns: i64,
+    /// True for INSERTs with no explicit column list. PostgreSQL lets
+    /// such a statement supply fewer values than the table has columns:
+    /// the values map to the first N columns and the rest take their
+    /// defaults (a trailing GENERATED column is recomputed). COPY and
+    /// explicit column lists keep the exact-count rule (F2).
+    allow_fewer_values: bool,
 }
 
 impl PartitionedColumns {
@@ -9916,7 +9922,15 @@ impl PartitionedColumns {
             has_generated: false,
             eval_dict: None,
             eval_now_ns: 0,
+            allow_fewer_values: false,
         }
+    }
+
+    /// Permit a value tuple shorter than the target list (PostgreSQL's
+    /// no-column-list INSERT rule). Only the INSERT builders set this;
+    /// COPY and explicit column lists remain exact-count.
+    pub(crate) fn allow_fewer_values(&mut self) {
+        self.allow_fewer_values = true;
     }
 
     /// Attach compiled constraint expressions from `handle`. On a
@@ -10051,7 +10065,12 @@ impl PartitionedColumns {
     }
 
     pub(crate) fn push_row(&mut self, row: &[RawScalar<'_>]) -> Result<()> {
-        if row.len() != self.target_count {
+        // With no explicit column list PostgreSQL maps the supplied
+        // values to the first N columns and defaults the rest (F2);
+        // an explicit list and COPY keep the exact-count rule.
+        if row.len() > self.target_count
+            || (!self.allow_fewer_values && row.len() != self.target_count)
+        {
             return Err(Error::TypeError(format!(
                 "INSERT supplies {} values for {} target columns",
                 row.len(),
@@ -10101,14 +10120,16 @@ impl PartitionedColumns {
                 }
             }
             let target_pos = self.target_map[idx];
-            let explicit_default = target_pos
-                .and_then(|pos| row.get(pos))
-                .is_some_and(|v| matches!(v, RawScalar::Default));
+            // A missing cell means a trailing column of a no-column-list
+            // INSERT with fewer values than columns: treat it exactly
+            // like an explicit DEFAULT (F2).
+            let cell = target_pos.and_then(|pos| row.get(pos));
+            let explicit_default = matches!(cell, Some(RawScalar::Default));
             // GENERATED ALWAYS AS (...) STORED columns are computed by
             // the post-pass below. An explicit non-DEFAULT value is
             // refused with 428C9 (DEFAULT is allowed and recomputed).
             if self.has_generated && self.generated.get(idx).is_some_and(|g| g.is_some()) {
-                if target_pos.is_some() && !explicit_default {
+                if cell.is_some() && !explicit_default {
                     push_result = Err(Error::GeneratedColumn(format!(
                         "cannot insert a non-DEFAULT value into generated column \"{}\"",
                         def.name
@@ -10126,7 +10147,7 @@ impl PartitionedColumns {
             // (design §10.3). An explicit NULL into a serial column is
             // rejected at ingest (decision D9, SQLSTATE 23502).
             let is_serial = matches!(def.default, Some(ColumnDefault::NextVal(_)));
-            let (default_owned, use_row) = if target_pos.is_some() && !explicit_default {
+            let (default_owned, use_row) = if cell.is_some() && !explicit_default {
                 (None, true)
             } else {
                 // Untargeted column or explicit `DEFAULT`: one shared
@@ -10154,15 +10175,15 @@ impl PartitionedColumns {
                 }
             };
             let scalar: &RawScalar<'_> = if use_row {
-                let pos = target_pos.expect("use_row");
-                if is_serial && matches!(row[pos], RawScalar::Null) {
+                let cell = cell.expect("use_row implies a present cell");
+                if is_serial && matches!(cell, RawScalar::Null) {
                     push_result = Err(Error::NotNull(format!(
                         "null value in column {:?} violates not-null constraint",
                         def.name
                     )));
                     break;
                 }
-                &row[pos]
+                cell
             } else {
                 default_owned.as_ref().unwrap_or(&RawScalar::Null)
             };
@@ -12831,6 +12852,13 @@ pub(crate) fn build_insert_partitions(
         Some(engine.sequences()),
     );
     builder.attach_enforcement(engine, &handle, dict, now_ns)?;
+    // F2: PostgreSQL maps a value tuple with no column list onto the first
+    // N columns and defaults the trailing ones. Restrict the relaxation to
+    // tables that actually have GENERATED columns: ordinary tables keep the
+    // engine's exact-count rule (relied on by the SQL compatibility suites).
+    if insert.target_columns.is_none() && builder.has_generated {
+        builder.allow_fewer_values();
+    }
     // RETURNING capture: the builder records each row's *materialised*
     // values (including defaults such as serial nextval) in schema order.
     // ON CONFLICT on a keyed table also captures (it needs the
@@ -14517,6 +14545,11 @@ fn fast_builder(
     );
     let dict = engine.symbol_snapshot();
     builder.attach_enforcement(engine, &handle, &dict, wall_now_ns())?;
+    // F2: only relax the exact-count rule when the table has a GENERATED
+    // column whose value can be omitted (see build_insert_partitions).
+    if parsed.target_columns.is_none() && builder.has_generated {
+        builder.allow_fewer_values();
+    }
     Ok((handle, builder, target_types))
 }
 

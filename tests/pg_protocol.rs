@@ -1632,7 +1632,19 @@ async fn idle_timeout_closes_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fuzz_garbage_connections_do_not_panic_server() {
-    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    // 200 garbage connections are opened at once. The default
+    // `max_connections` (100) rejects the overflow with 53300, and the
+    // final verification connect can race the release of those permits
+    // (the test is about garbage robustness, not the connection cap).
+    // Raise the cap above the connection count so the server actually
+    // parses every payload instead of rejecting half of them.
+    let listen: SocketAddr = "127.0.0.1:0".parse().expect("listen");
+    let cfg = PgConfig {
+        max_connections: 512,
+        ..base_config(listen, AuthMode::Trust, None)
+    };
+    let handle = start(seeded_engine(), cfg).await.expect("server starts");
+    let addr = handle.local_addr();
 
     // Deterministic pseudo-random garbage (LCG) so the test is stable.
     let mut state = 0x853c_49e6_748f_ea9bu64;

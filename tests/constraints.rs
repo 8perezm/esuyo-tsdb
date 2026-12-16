@@ -543,6 +543,96 @@ fn drop_column_cascade_drops_dependent_generated_and_checks() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Round-3 reviewer findings F2–F5 (fail before, pass after)
+// ---------------------------------------------------------------------------
+
+/// F2 (MED): `INSERT` with no column list on a table with a GENERATED
+/// column must feed the value tuple to the non-generated columns in
+/// declaration order and compute the generated column (PostgreSQL).
+#[test]
+fn insert_without_column_list_skips_generated_columns() {
+    let e = Engine::in_memory();
+    run(
+        &e,
+        "CREATE TABLE nc (id LONG, v LONG, \
+         g LONG GENERATED ALWAYS AS (v * 2) STORED)",
+    );
+    // Fast literal path.
+    run(&e, "INSERT INTO nc VALUES (1, 3)");
+    assert_eq!(first(&e, "SELECT g FROM nc WHERE id = 1"), "6");
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM nc"), "1");
+    // Planned INSERT..SELECT path.
+    run(&e, "CREATE TABLE nc_src (id LONG, v LONG)");
+    run(&e, "INSERT INTO nc_src VALUES (2, 5)");
+    run(&e, "INSERT INTO nc SELECT id, v FROM nc_src");
+    assert_eq!(first(&e, "SELECT g FROM nc WHERE id = 2"), "10");
+    // A value tuple covering every column is still accepted when the
+    // generated column's cell is DEFAULT (it is recomputed). This is
+    // the shape the existing wire SQLSTATE test relies on.
+    run(&e, "INSERT INTO nc VALUES (3, 7, DEFAULT)");
+    assert_eq!(first(&e, "SELECT g FROM nc WHERE id = 3"), "14");
+    // Explicit column list is unaffected.
+    run(&e, "INSERT INTO nc (id, v) VALUES (4, 9)");
+    assert_eq!(first(&e, "SELECT g FROM nc WHERE id = 4"), "18");
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM nc"), "4");
+
+    // The relaxation is scoped to GENERATED tables: an ordinary table
+    // keeps the exact-count rule (regression for suite_ddl / ddl.test).
+    run(&e, "CREATE TABLE plain2 (ts TIMESTAMP, px DOUBLE)");
+    assert!(e
+        .execute("INSERT INTO plain2 VALUES ('2026-12-11 10:00:00')")
+        .is_err());
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM plain2"), "0");
+}
+
+/// F3 (MED): ALTER COLUMN TYPE of a column referenced by a GENERATED
+/// expression is refused with 0A000 (`Error::Unsupported`); the table
+/// and its generated data stay intact.
+#[test]
+fn alter_type_of_column_used_by_generated_is_refused() {
+    let e = Engine::in_memory();
+    run(
+        &e,
+        "CREATE TABLE rtg (id LONG, a LONG, g LONG GENERATED ALWAYS AS (a * 2) STORED)",
+    );
+    run(&e, "INSERT INTO rtg (id, a) VALUES (1, 3)");
+    assert_eq!(first(&e, "SELECT g FROM rtg"), "6");
+    assert!(matches!(
+        e.execute("ALTER TABLE rtg ALTER COLUMN a SET DATA TYPE DOUBLE"),
+        Err(Error::Unsupported(_))
+    ));
+    // No catalog corruption: column + generated value still readable.
+    assert_eq!(first(&e, "SELECT a FROM rtg"), "3");
+    assert_eq!(first(&e, "SELECT g FROM rtg"), "6");
+    // A column not used by a generated expression can still be retyped.
+    run(&e, "ALTER TABLE rtg ALTER COLUMN id SET DATA TYPE DOUBLE");
+}
+
+/// F4 (MED): DROP COLUMN ... CASCADE that would remove every column is
+/// refused cleanly (0A000) rather than leaving a zero-column/XX000
+/// catalog. The table, all columns and all data remain intact.
+#[test]
+fn drop_all_columns_is_refused_cleanly() {
+    let e = Engine::in_memory();
+    run(
+        &e,
+        "CREATE TABLE da (a LONG, b LONG GENERATED ALWAYS AS (a * 2) STORED)",
+    );
+    run(&e, "INSERT INTO da (a) VALUES (3)");
+    assert!(matches!(
+        e.execute("ALTER TABLE da DROP COLUMN a CASCADE"),
+        Err(Error::Unsupported(_))
+    ));
+    // Both columns and the row survive; the schema is not corrupted.
+    assert_eq!(first(&e, "SELECT a FROM da"), "3");
+    assert_eq!(first(&e, "SELECT b FROM da"), "6");
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM da"), "1");
+    // A later INSERT still works (no "empty schema" on next use).
+    run(&e, "INSERT INTO da (a) VALUES (4)");
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM da"), "2");
+}
+
 /// H9: catalog views reflect NOT NULL as named constraints, generated
 /// columns, defaults and expression defaults.
 #[test]

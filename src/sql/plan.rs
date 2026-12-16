@@ -4962,6 +4962,28 @@ fn plan_alter_actions(
                         "cannot retype GENERATED column {col_name:?} (drop and re-add the column instead)"
                     )));
                 }
+                // PostgreSQL refuses to change the type of a column that
+                // a GENERATED expression depends on (0A000): the stored
+                // expression's result type would otherwise go stale.
+                // Resolve each generated expression against the working
+                // schema and test whether it reads this column id (F3).
+                for (_, expr_sql) in &enforcement.generated {
+                    if let Ok(ast) = parse_alter_using_text(expr_sql) {
+                        if let Ok(planned) = plan_generated_expr(engine, &working, &ast) {
+                            let reads_this = super::constraints::distinct_column_exprs(&planned)
+                                .iter()
+                                .any(|c| {
+                                    matches!(c, Expr::Column { idx, .. }
+                                        if working.get(*idx).is_some_and(|d| d.id == id))
+                                });
+                            if reads_this {
+                                return unsupported(format!(
+                                    "cannot alter type of a column used by a generated column: {col_name:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
                 if cluster_id == Some(id) && new_ty != ColumnType::Symbol {
                     return Err(Error::DependentColumn(format!(
                         "cannot retype clustered column {col_name:?} away from SYMBOL"
@@ -5244,6 +5266,17 @@ fn plan_alter_actions(
         }
     }
 
+    // A DROP COLUMN ... CASCADE that removes every column would leave a
+    // zero-column table. The columnar partitioned storage requires at
+    // least one column, so refuse cleanly at plan time (0A000) instead
+    // of letting `validate_schema` fail late with XX000 "empty schema"
+    // and risking a torn catalog (F4). No op has been applied at this
+    // point, so the existing table and its data stay intact.
+    if working.is_empty() {
+        return unsupported(
+            "cannot drop all columns of a table: zero-column tables are unsupported",
+        );
+    }
     validate_schema(&working)?;
     // Final designated sanity (defensive; the per-action checks
     // should already guarantee it).
