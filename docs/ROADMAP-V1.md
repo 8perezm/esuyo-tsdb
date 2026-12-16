@@ -109,7 +109,7 @@ stated.
 | Rolling upgrades (cluster feature level negotiated in the log) | `feat/version-gate` | Implemented; rolling proof passed (5,278 acknowledged rows, none lost); final gate running; then independent review. |
 | Raft node wedge fix | `fix/raft-wedge`, `review/wedge` | Fix done (lock released across the Raft wait) plus a liveness watchdog; independent review and 2.5-hour soak running (8.1). |
 | Durability fixes | `fix/durability` | Fix running (8.1). |
-| Network security fixes | `fix/wirefuzz` | Fix running (8.1). |
+| Network security fixes | `fix/wirefuzz`, `review/wirefuzz2` | Fixes done for the stack overflow, no-secret replication, frame allocations, login oracles and throttling; independent review (with coverage-guided fuzzing) running (8.1). |
 | SQL wrong-answer fixes found by differential fuzzing | `feat/fuzz-sql`, `fix/fuzz-sql` | 40,942 queries compared with PostgreSQL 18.7; fix running (8.1). |
 | Cluster-mode speed | `perf/cluster` | Three safe changes done (concurrent leader reads, raw WAL frame streaming, tunable append-entries bounds); baselines in `docs/cluster-performance.md`. Needs independent review, `raft_chaos` and a quiet A/B before it merges, after the wedge and durability fixes. Best effort. |
 | Trading-workload acceptance suite | `feat/finance-accept` | Running: 160 queries, correctness against independent oracles, timings at 1M, 20M and 100M rows. |
@@ -174,7 +174,7 @@ in the named document on its branch.
 |---|---|---|---|
 | H | A Raft node stops answering under sustained mixed load: alive, no log error, connections accepted but never answered, restart cures it. Reproduced on two nodes. Probable cause (from code, no live thread dump): a keyed `INSERT` holds the table commit lock across the Raft wait while applying a seal needs the same lock. Fix written and tested by a fault-injection test; independent review plus a 2.5-hour soak running. | `fix/raft-wedge` | `docs/soak3.md` finding 1 |
 | M | Other paths still hold the table commit lock across a Raft proposal (`CREATE INDEX`, some `ALTER` and `DROP` paths): the same kind of lock cycle may be possible. The review audits them. | `review/wedge` | wedge fix report |
-| H | A 1,000-term `UNION ALL` overflows the stack and aborts the whole server process. | `fix/wirefuzz` running | `docs/review-wirefuzz.md` H-1 |
+| H | A 1,000-term `UNION ALL` overflows the stack and aborts the whole server process. | fixed on `fix/wirefuzz` (limit 128 set legs, `54001`); under review | `docs/review-wirefuzz.md` H-1 |
 | H | A replica acknowledges a write under `--wal-sync batch` before syncing it, and keeps acknowledging after a log sync error, so `--ack-mode replicas=N` rests on page-cache copies. | `fix/durability` running | `docs/review-durability.md` F1 |
 | H | Seven wrong answers found by comparing 40,942 queries with PostgreSQL 18.7: `LIKE '%_'` against `'%'`; `age()` gives `-1 day` across a month end; `stddev`/`variance` over infinite floats; window and moving aggregates return NULL after an infinite value; `ARRAY || ARRAY` returns text; binary-format `array_agg` cannot be decoded by psycopg; a computed `NaN` becomes NULL. | `fix/fuzz-sql` running | `docs/fuzz-sql.md` H1 to H7 |
 | M | Also from the fuzzing: float division by zero and `sqrt(-1)` raise no error; invalid casts are accepted; `EXCLUDE` and `GROUPS` window frames missing; jsonb `?` operators do not parse; `FROM generate_series(...) g` alias form rejected; `initcap` missing; `sign`, `floor`, `ceil` return the wrong integer type; float text output format differs from PostgreSQL; float-to-int of infinity gives the wrong SQLSTATE. | `fix/fuzz-sql` | `docs/fuzz-sql.md` |
@@ -185,10 +185,10 @@ in the named document on its branch.
 | M | Library mode with no log acknowledges an insert without syncing the column files. | `fix/durability`, documentation | F6 |
 | L | One simulated Raft power-loss cut did not converge in 45 seconds; probably a model artifact, needs an ordering-aware rerun. | `fix/durability` | F7 |
 | M | `CSV` `COPY` rejects timestamps containing a space ("missing data for column ts"). | `fix/durability` | review-durability.md |
-| M | Replication without a secret gives any local process full replication read and cluster admin (promote, demote, add and remove node). | `fix/wirefuzz` | `review-wirefuzz.md` M-1 |
+| M | Replication without a secret gives any local process full replication read and cluster admin (promote, demote, add and remove node). Fixed on `fix/wirefuzz` (refused unless `--repl-insecure-loopback`); under review. | `fix/wirefuzz` | `review-wirefuzz.md` M-1 |
 | M | Replication frames allocate up to 256 MiB before the message check. Post-login frames can also pin large buffers. | `fix/wirefuzz` | M-2, M-5 |
-| M | Login oracles: SCRAM refuses an unknown user before the challenge and about 8 times faster; the gateway answers `28000` for an unknown role but `28P01` for a wrong password. | `fix/wirefuzz` | M-3 |
-| M | No login throttling: 177 to 2,700 password guesses per second. | `fix/wirefuzz` | M-4 |
+| M | Fixed on `fix/wirefuzz`, under review: login oracles: SCRAM refuses an unknown user before the challenge and about 8 times faster; the gateway answers `28000` for an unknown role but `28P01` for a wrong password. | `fix/wirefuzz` | M-3 |
+| M | No login throttling: 177 to 2,700 password guesses per second. Fixed on `fix/wirefuzz` (0.3 per second per address); under review. | `fix/wirefuzz` | M-4 |
 | M | `pg_backend_pid()` disagrees with the session registry, so `pg_cancel_backend(pg_backend_pid())` is always false. | `fix/tz6` | `review-tz6.md` F10 |
 | M | Catalogs and clients: wrong column type OIDs; unknown parameter types; `FOREIGN KEY` accepted and silently dropped on the catalog branch (check whether `main` does the same); `pg_dump` and `pg_dumpall` fail (`acldefault`, `set_config`); a nullable `BOOLEAN` rejects NULL; `DECLARE`, `FETCH` and `CLOSE` cursors refused; named cursors unsupported; `WITH RECURSIVE` unsupported. | `fix/catalog4` | `review-catalog3.md` |
 | M | `ON CONFLICT DO NOTHING` without a target ignores conflicts on secondary unique indexes; `ON CONFLICT (a)` using a secondary index is rejected. Loud errors, older than this work. | `fix/perf4` | `review-perf3.md` MED-2 |
@@ -250,6 +250,8 @@ Each passes alone and fails occasionally under heavy load. Decide for each
 whether it is a real race before release.
 
 ### 8.5 Not yet tested, and environment risks
+
+- The round-1 network audit document is truncated at its low-severity section in the tree; the round-2 review redoes those items. Coverage-guided fuzzing (`cargo fuzz`) has never run: the round-2 review installs it and writes targets for the SQL parser, the wire decoder, the replication frame decoder and the WAL decoder.
 
 - Not run: Raft failover during role DDL; 200 concurrent logins during role
   DDL; SCRAM client spoofing; coverage-guided fuzzing of the parser and decoders;
