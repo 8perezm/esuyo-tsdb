@@ -880,6 +880,16 @@ impl Table {
             .map(|w| w.rows as usize)
     }
 
+    /// Whether a writer for `date` is currently cached. The catalog
+    /// snapshots the negation before an append to learn whether this
+    /// batch is "first for date" — the only appends that can trigger
+    /// an auto-seal of older partitions (see `append_inner`), and
+    /// therefore the only ones that need the post-append watermark
+    /// reconciliation sweep.
+    pub(crate) fn has_writer(&self, date: Date) -> bool {
+        crate::lock(&self.writers).contains(date)
+    }
+
     /// Whether the live generation for `date` is column-compressed
     /// (carries a `.compression` manifest). Independent of `.closed`:
     /// a compressed generation must refuse writers even if its

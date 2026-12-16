@@ -890,15 +890,28 @@ impl crate::Engine {
     /// Throttled form of [`Self::checkpoint_applied`] for the leader
     /// write paths: at most one claim per interval (and only after
     /// enough applied progress — see
-    /// `ReplState::claim_checkpoint_due`), run under the repl write
-    /// lock so `applied_seq` is stable across the filesystem sync,
-    /// exactly like the apply-time checkpoints. Without it a
+    /// `ReplState::claim_checkpoint_due`). Without it a
     /// plain-INSERT workload never checkpoints at all and a restart
     /// replays the entire WAL from a stale watermark; with it the
     /// replay tail is bounded to roughly one interval of writes.
     /// Best-effort: a failed sync is dropped here (the next claim
     /// retries) because the statement has already applied durably
     /// through the WAL.
+    ///
+    /// The sync itself runs on a detached thread, never on the
+    /// writer thread and never under the repl write lock: a
+    /// `syncfs` after a large COPY has dirtied hundreds of MB of
+    /// page cache can take hundreds of ms, and stalling the writer
+    /// (which holds the write lock queued INSERTs wait behind) on
+    /// it is exactly the single-row-INSERT latency cliff seen under
+    /// load. This is safe without the lock because the thread
+    /// samples `applied_seq` BEFORE the sync and certifies only
+    /// that prefix via `mark_synced_to` (the same discipline as
+    /// `bg_seal::checkpoint_after_vacuum`): the watermark is a
+    /// replay floor, never a durability boundary — statements are
+    /// durable through the WAL before they apply. The apply-time
+    /// checkpoints in [`Self::checkpoint_applied`] stay synchronous
+    /// under the lock, as durability boundaries require.
     pub(crate) fn maybe_checkpoint_applied_locked(&self) {
         let Some(state) = self.replication() else {
             return;
@@ -906,12 +919,12 @@ impl crate::Engine {
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
-        let _ = self.checkpoint_applied();
+        self.spawn_periodic_checkpoint(state);
     }
 
     /// [`Self::maybe_checkpoint_applied_locked`] for callers holding
-    /// no locks (pipeline finishers): claim first, then take the
-    /// write lock for the checkpoint proper.
+    /// no locks (pipeline finishers). The checkpoint proper runs on
+    /// a detached thread either way, so no lock is taken here.
     pub(crate) fn maybe_checkpoint_applied(&self) {
         let Some(state) = self.replication() else {
             return;
@@ -919,8 +932,28 @@ impl crate::Engine {
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
-        let _lock = self.repl_write_lock().lock();
-        let _ = self.checkpoint_applied();
+        self.spawn_periodic_checkpoint(state);
+    }
+
+    /// Run one claimed periodic checkpoint on a detached thread:
+    /// sample the applied sequence, sync the filesystem, then
+    /// certify exactly that prefix. A failed spawn or sync drops
+    /// this checkpoint silently — the next claim retries, and the
+    /// watermark simply lags (it is a replay optimisation, not a
+    /// durability record). The epoch-marker fault gate mirrors
+    /// [`Self::checkpoint_applied`]: while armed, nothing is marked.
+    fn spawn_periodic_checkpoint(&self, state: std::sync::Arc<crate::repl::state::ReplState>) {
+        let Some(root) = self.root().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("ckpt-sync".to_string())
+            .spawn(move || {
+                let upto = state.applied_seq_now();
+                if sync_filesystem(&root).is_ok() && !epoch_marker_fault_armed() {
+                    let _ = state.mark_synced_to(upto);
+                }
+            });
     }
 
     /// Work out, before anything is replayed or re-applied, which
@@ -4567,6 +4600,73 @@ mod tests {
         assert!(
             state.applied_seq() >= *seqs.last().expect("last seq"),
             "all tickets applied"
+        );
+    }
+
+    /// W3/syncfs regression: a claimed periodic checkpoint must not
+    /// run the filesystem sync on the writer thread — it used to
+    /// block INSERTs queued behind the repl write lock for the
+    /// whole `syncfs` (hundreds of ms after a COPY dirties the page
+    /// cache). The sync now runs on a detached thread that samples
+    /// `applied_seq` first and certifies exactly that prefix, so
+    /// the persisted watermark advances with no further statement.
+    /// While the epoch-marker fault is armed the watermark must
+    /// not advance (the gate mirrors the synchronous checkpoint).
+    #[test]
+    fn periodic_checkpoint_marks_sampled_prefix_off_writer_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(
+            dir.path().to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-async-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                dir.path(),
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let synced = |state: &ReplState| -> u64 {
+            let txt = std::fs::read_to_string(state.state_path()).unwrap_or_default();
+            txt.lines()
+                .find_map(|l| l.strip_prefix("synced_seq="))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        // Enough applied progress for a claim (1024 seqs), then arm
+        // the fault: the claimed checkpoint syncs on its thread but
+        // must mark nothing.
+        state.set_applied_for_test(2048).expect("set applied");
+        set_epoch_marker_fault(true);
+        engine.maybe_checkpoint_applied();
+        std::thread::sleep(Duration::from_millis(500));
+        let synced_while_armed = synced(&state);
+        set_epoch_marker_fault(false);
+        assert_eq!(synced_while_armed, 0, "armed fault must suppress marking");
+        // A fresh claim (more progress + interval elapsed) marks
+        // the sampled prefix from the detached thread.
+        state.set_applied_for_test(3072).expect("set applied");
+        std::thread::sleep(Duration::from_millis(2_100));
+        engine.maybe_checkpoint_applied();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut marked = synced(&state);
+        while marked == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            marked = synced(&state);
+        }
+        assert_eq!(
+            marked, 3072,
+            "detached checkpoint must certify the sampled prefix"
         );
     }
 }

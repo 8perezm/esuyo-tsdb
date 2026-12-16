@@ -266,17 +266,6 @@ enum Fill {
     Const(f64),
 }
 
-fn div_round(n: i128, d: i128) -> i128 {
-    if d <= 0 {
-        return 0;
-    }
-    if n >= 0 {
-        (n + d / 2) / d
-    } else {
-        -((-n + d / 2) / d)
-    }
-}
-
 /// SAMPLE BY <interval> with AVG(px), COUNT(*), SUM(qty), grouped by
 /// (bucket, sym).  Returns rows [ts, sym, avg, count, sum].
 fn ref_sample(
@@ -358,6 +347,11 @@ fn ref_sample(
                     .iter()
                     .filter_map(|&b| {
                         let v = agg(&groups[&(b, sym.clone())])[j].clone();
+                        // W1: integral columns are float8 under LINEAR.
+                        let v = match v {
+                            Value::Long(x) if fill == Fill::Linear => Value::Float(x as f64),
+                            v => v,
+                        };
                         let numeric = matches!(v, Value::Long(_))
                             || matches!(v, Value::Float(f) if !f.is_nan());
                         numeric.then_some((b, v))
@@ -373,8 +367,8 @@ fn ref_sample(
                     let step = (bucket - pb) / interval;
                     let total = (nb - pb) / interval;
                     match (pv, nv) {
-                        (Value::Long(a), Value::Long(b)) => Value::Long(
-                            a + div_round((b - a) as i128 * step as i128, total as i128) as i64,
+                        (Value::Long(a), Value::Long(b)) => Value::Float(
+                            *a as f64 + (*b as f64 - *a as f64) * step as f64 / total as f64,
                         ),
                         _ => match (as_f64(pv), as_f64(nv)) {
                             (Some(x), Some(y)) => {
@@ -399,6 +393,13 @@ fn ref_sample(
                 let pb = buckets[k - 1];
                 let steps = (b - pb) / interval;
                 let prev_agg = agg(&groups[&(pb, sym.clone())]);
+                let prev_agg: Vec<Value> = prev_agg
+                    .into_iter()
+                    .map(|v| match v {
+                        Value::Long(x) if fill == Fill::Linear => Value::Float(x as f64),
+                        v => v,
+                    })
+                    .collect();
                 for s in 1..steps {
                     let fb = pb + s * interval;
                     let av: Vec<Value> = match fill {
@@ -415,7 +416,15 @@ fn ref_sample(
                     out.push(make(fb, av));
                 }
             }
-            out.push(make(b, agg(&groups[&(b, sym.clone())])));
+            let observed = agg(&groups[&(b, sym.clone())]);
+            let observed: Vec<Value> = observed
+                .into_iter()
+                .map(|v| match v {
+                    Value::Long(x) if fill == Fill::Linear => Value::Float(x as f64),
+                    v => v,
+                })
+                .collect();
+            out.push(make(b, observed));
         }
     }
     out

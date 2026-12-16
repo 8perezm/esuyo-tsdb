@@ -3440,18 +3440,25 @@ impl TableHandle {
                 let _commit = self.commit_guard();
                 let visible_before = disk.ensure_visible_entry(date)?;
                 let columns = build_disk_columns(&self.schema, rows)?;
-                let appended = {
+                let (appended, first_for_date) = {
                     let mut table = disk.lock();
+                    let first_for_date = !table.has_writer(date);
                     let appended = table.append(date, Batch::new(columns))?;
                     table.flush_partition_buffers_and_symbols(date)?;
-                    appended
+                    (appended, first_for_date)
                 };
                 self.publish_visible(date, visible_before + appended);
                 // The append may have triggered a Table-level
                 // auto-seal of older partitions (below the
                 // catalog): reconcile any watermark a
-                // vacuum-filtering seal left above physical.
-                self.reconcile_auto_sealed_visible(date);
+                // vacuum-filtering seal left above physical. Only
+                // a first-for-date append can trigger that seal
+                // (`append_inner` gates on the same test), so the
+                // sweep over every older partition runs at most
+                // once per writer open instead of per INSERT.
+                if first_for_date {
+                    self.reconcile_auto_sealed_visible(date);
+                }
                 appended
             }
             TableKind::Mem(mem) => {
@@ -3570,18 +3577,24 @@ impl TableHandle {
                 // partition landed (`append_partitioned` standalone,
                 // `apply_log_record_inner` in replication).
                 disk.ensure_visible_entry(date)?;
-                let appended = {
+                let (appended, first_for_date) = {
                     let mut table = disk.lock();
+                    let first_for_date = !table.has_writer(date);
                     let a = table.append(date, Batch::new(columns))?;
                     table.flush_partition_buffers_and_symbols(date)?;
-                    a
+                    (a, first_for_date)
                 };
                 // `Table::append` may have auto-sealed older
                 // partitions below the catalog; a vacuum-filtering
                 // seal leaves `visible > physical` stale there.
                 // Unpublished statement tails have physical >=
-                // visible, so reconcile is a no-op for them.
-                self.reconcile_auto_sealed_visible(date);
+                // visible, so reconcile is a no-op for them. Only a
+                // first-for-date append can trigger the seal, so
+                // skip the sweep on every subsequent append (the
+                // single-row INSERT hot path under load).
+                if first_for_date {
+                    self.reconcile_auto_sealed_visible(date);
+                }
                 appended
             }
             TableKind::Mem(mem) => {
@@ -3624,13 +3637,16 @@ impl TableHandle {
         let appended = match &self.kind {
             TableKind::Disk(disk) => {
                 disk.ensure_visible_entry(date)?;
-                let appended = {
+                let (appended, first_for_date) = {
                     let mut table = disk.lock();
+                    let first_for_date = !table.has_writer(date);
                     let a = table.append_borrowed(date, columns)?;
                     table.flush_partition_buffers_and_symbols(date)?;
-                    a
+                    (a, first_for_date)
                 };
-                self.reconcile_auto_sealed_visible(date);
+                if first_for_date {
+                    self.reconcile_auto_sealed_visible(date);
+                }
                 appended
             }
             TableKind::Mem(mem) => {
