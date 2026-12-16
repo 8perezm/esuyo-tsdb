@@ -1,0 +1,3935 @@
+{
+ "entries": {
+  "A01": {
+   "cat": "aggregates",
+   "desc": "trade count and volume per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, count(*), sum(qty) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0068,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.008,
+    "warm": 0.003
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1163.77734375,
+   "20m": {
+    "warm": 0.407,
+    "cold": 0.187
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.186,
+    "warm": 0.183
+   },
+   "100m_rows": 200
+  },
+  "A02": {
+   "cat": "aggregates",
+   "desc": "average trade price per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0027,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.005,
+    "warm": 0.003
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1163.19921875,
+   "20m": {
+    "warm": 0.188,
+    "cold": 0.206
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.26,
+    "warm": 0.253
+   },
+   "100m_rows": 200
+  },
+  "A03": {
+   "cat": "aggregates",
+   "desc": "VWAP per symbol (vwap aggregate)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, vwap(px, qty) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0056,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.007,
+    "warm": 0.006
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1907.70703125,
+   "20m": {
+    "warm": 0.341,
+    "cold": 0.346
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.462,
+    "warm": 0.484
+   },
+   "100m_rows": 200
+  },
+  "A04": {
+   "cat": "aggregates",
+   "desc": "VWAP via wavg(weight,value) argument order",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, wavg(qty, px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0032,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.005,
+    "warm": 0.007
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1906.1875,
+   "20m": {
+    "warm": 0.334,
+    "cold": 0.374
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.48,
+    "warm": 0.597
+   },
+   "100m_rows": 200
+  },
+  "A05": {
+   "cat": "aggregates",
+   "desc": "weighted sum (notional) per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, weighted_sum(qty, px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0033,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.006,
+    "warm": 0.007
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1909.390625,
+   "20m": {
+    "warm": 0.381,
+    "cold": 0.341
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.467,
+    "warm": 0.47
+   },
+   "100m_rows": 200
+  },
+  "A06": {
+   "cat": "aggregates",
+   "desc": "min/max trade price per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, min(px), max(px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0033,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.005,
+    "warm": 0.006
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1163.30859375,
+   "20m": {
+    "warm": 0.245,
+    "cold": 0.275
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.359,
+    "warm": 0.365
+   },
+   "100m_rows": 200
+  },
+  "A07": {
+   "cat": "aggregates",
+   "desc": "price stddev and population variance per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, stddev_samp(px), var_pop(px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0035,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.008,
+    "warm": 0.008
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1907.76171875,
+   "20m": {
+    "warm": 0.351,
+    "cold": 0.374
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.503,
+    "warm": 0.498
+   },
+   "100m_rows": 200
+  },
+  "A08": {
+   "cat": "aggregates",
+   "desc": "trades and volume by venue and side",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT venue, side, count(*), sum(qty) FROM trades GROUP BY venue, side ORDER BY venue, side",
+   "small_secs": 0.0044,
+   "small_rows": 10,
+   "1m": {
+    "cold": 0.009,
+    "warm": 0.01
+   },
+   "1m_rows": 10,
+   "rss_max_mb": 2653.484375,
+   "20m": {
+    "warm": 0.564,
+    "cold": 0.578
+   },
+   "20m_rows": 10,
+   "100m": {
+    "cold": 0.809,
+    "warm": 0.813
+   },
+   "100m_rows": 10
+  },
+  "A09": {
+   "cat": "aggregates",
+   "desc": "daily trade count (all symbols)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT date_trunc('day', ts) AS d, count(*) FROM trades GROUP BY d ORDER BY d",
+   "small_secs": 0.0042,
+   "small_rows": 20,
+   "1m": {
+    "cold": 0.013,
+    "warm": 0.015
+   },
+   "1m_rows": 20,
+   "rss_max_mb": 2654.37109375,
+   "20m": {
+    "warm": 0.798,
+    "cold": 0.825
+   },
+   "20m_rows": 20,
+   "100m": {
+    "cold": 1.225,
+    "warm": 1.213
+   },
+   "100m_rows": 20
+  },
+  "A10": {
+   "cat": "aggregates",
+   "desc": "count of distinct venues used per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, count(DISTINCT venue) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0309,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.27,
+    "warm": 0.292
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1535.71875,
+   "20m": {
+    "warm": 8.014,
+    "cold": 7.853
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 31.104,
+    "warm": 30.229
+   },
+   "100m_rows": 200
+  },
+  "A11": {
+   "cat": "aggregates",
+   "desc": "VWAP on one day only (WHERE before aggregate)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, vwap(px, qty) FROM trades WHERE ts >= '2026-03-09' AND ts < '2026-03-13' GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0025,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 2062.69921875,
+   "20m": {
+    "warm": 0.074,
+    "cold": 0.074
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.098,
+    "warm": 0.104
+   },
+   "100m_rows": 200
+  },
+  "A12": {
+   "cat": "aggregates",
+   "desc": "HAVING: symbols with > N trades on day 1",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' GROUP BY sym HAVING count(*) > 20 ORDER BY count(*) DESC, sym",
+   "small_secs": 0.0017,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 2700.42578125,
+   "20m": {
+    "warm": 0.013,
+    "cold": 0.013
+   },
+   "20m_rows": 199,
+   "100m": {
+    "cold": 0.01,
+    "warm": 0.034
+   },
+   "100m_rows": 199
+  },
+  "B-1s": {
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 1s",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 1s ORDER BY ts, sym",
+   "small_secs": 0.3152,
+   "small_rows": 58225,
+   "1m": {
+    "cold": 2.402,
+    "warm": 2.181
+   },
+   "1m_rows": 956791,
+   "rss_max_mb": 1191.46484375,
+   "20m": {
+    "cold": 22.234,
+    "warm": 20.926
+   }
+  },
+  "B-1m": {
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 1m",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 1m ORDER BY ts, sym",
+   "small_secs": 0.197,
+   "small_rows": 50166,
+   "1m": {
+    "cold": 1.056,
+    "warm": 1.033
+   },
+   "1m_rows": 443406,
+   "rss_max_mb": 1191.53125,
+   "20m": {
+    "cold": 2.421,
+    "warm": 2.4
+   }
+  },
+  "B-5m": {
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 5m",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 5m ORDER BY ts, sym",
+   "small_secs": 0.1103,
+   "small_rows": 34074,
+   "1m": {
+    "cold": 0.312,
+    "warm": 0.309
+   },
+   "1m_rows": 146102,
+   "rss_max_mb": 2813.1640625,
+   "20m": {
+    "warm": 2.555,
+    "cold": 2.939
+   },
+   "20m_rows": 305682,
+   "100m": {
+    "cold": 0.991,
+    "warm": 0.984
+   },
+   "100m_rows": 305682
+  },
+  "B-15m": {
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 15m",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 15m ORDER BY ts, sym",
+   "small_secs": 0.0643,
+   "small_rows": 19516,
+   "1m": {
+    "cold": 0.109,
+    "warm": 0.11
+   },
+   "1m_rows": 50878,
+   "rss_max_mb": 3106.78125,
+   "20m": {
+    "warm": 1.031,
+    "cold": 1.238
+   },
+   "20m_rows": 101894,
+   "100m": {
+    "cold": 0.565,
+    "warm": 0.579
+   },
+   "100m_rows": 101894
+  },
+  "B-1h": {
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 1h",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 1h ORDER BY ts, sym",
+   "small_secs": 0.0282,
+   "small_rows": 6792,
+   "1m": {
+    "cold": 0.03,
+    "warm": 0.031
+   },
+   "1m_rows": 13706,
+   "rss_max_mb": 2724.0859375,
+   "20m": {
+    "warm": 0.406,
+    "cold": 0.447
+   },
+   "20m_rows": 27433,
+   "100m": {
+    "cold": 0.372,
+    "warm": 0.366
+   },
+   "100m_rows": 27433
+  },
+  "B-1d": {
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 1d",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 1d ORDER BY ts, sym",
+   "small_secs": 0.0073,
+   "small_rows": 983,
+   "1m": {
+    "cold": 0.011,
+    "warm": 0.01
+   },
+   "1m_rows": 1958,
+   "rss_max_mb": 3419.953125,
+   "20m": {
+    "warm": 0.214,
+    "cold": 0.249
+   },
+   "20m_rows": 3919,
+   "100m": {
+    "cold": 0.318,
+    "warm": 0.469
+   },
+   "100m_rows": 3919
+  },
+  "B-vwap-5m": {
+   "cat": "bars_sample_by",
+   "desc": "VWAP inside each 5m bar",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 5m ORDER BY ts, sym",
+   "small_secs": 0.1669,
+   "small_rows": 34074,
+   "1m": {
+    "cold": 0.56,
+    "warm": 0.548
+   },
+   "1m_rows": 146102,
+   "rss_max_mb": 2926.83203125,
+   "20m": {
+    "warm": 4.269,
+    "cold": 5.047
+   },
+   "20m_rows": 305682,
+   "100m": {
+    "cold": 4.429,
+    "warm": 4.469
+   },
+   "100m_rows": 305682
+  },
+  "B-fill-null-15m": {
+   "cat": "bars_sample_by",
+   "desc": "FILL(NULL): empty 15m bars day 1",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 15m FILL(NULL) ORDER BY ts, sym",
+   "small_secs": 0.0062,
+   "small_rows": 1295,
+   "1m": {
+    "cold": 0.02,
+    "warm": 0.018
+   },
+   "1m_rows": 2600,
+   "rss_max_mb": 1191.53125,
+   "20m": {
+    "cold": 0.071,
+    "warm": 0.086
+   }
+  },
+  "B-fill-prev-15m": {
+   "cat": "bars_sample_by",
+   "desc": "FILL(PREV): carry last bar avg px",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 15m FILL(PREV) ORDER BY ts, sym",
+   "small_secs": 0.0055,
+   "small_rows": 1295,
+   "1m": {
+    "cold": 0.012,
+    "warm": 0.012
+   },
+   "1m_rows": 2600,
+   "rss_max_mb": 1191.53125,
+   "20m": {
+    "cold": 0.054,
+    "warm": 0.042
+   }
+  },
+  "B-fill-linear-15m": {
+   "cat": "bars_sample_by",
+   "desc": "FILL(LINEAR): interpolated avg px",
+   "expect": "rows",
+   "verdict": "wrong",
+   "detail": "row 79 col 3: expected 1.6666666666666665 got 2 (e=(datetime.datetime(2026, 3, 2, 14, 45), 'GOOG', 111.75555555555556, 1.6666666666666665) a=(datetime.datetime(2026, 3, 2, 14, 45), 'GOOG', 111.75555555555556, 2))",
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 15m FILL(LINEAR) ORDER BY ts, sym",
+   "small_secs": 0.0052,
+   "small_rows": 1295,
+   "1m": {
+    "cold": 0.011,
+    "warm": 0.011
+   },
+   "1m_rows": 2600,
+   "rss_max_mb": 1191.53125,
+   "20m": {
+    "cold": 0.035,
+    "warm": 0.035
+   }
+  },
+  "B-fill-const-15m": {
+   "cat": "bars_sample_by",
+   "desc": "FILL(0): zero-filled avg px",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 15m FILL(0) ORDER BY ts, sym",
+   "small_secs": 0.0049,
+   "small_rows": 1295,
+   "1m": {
+    "cold": 0.011,
+    "warm": 0.012
+   },
+   "1m_rows": 2600,
+   "rss_max_mb": 1191.53125,
+   "20m": {
+    "cold": 0.036,
+    "warm": 0.036
+   }
+  },
+  "B-align-first-5m": {
+   "cat": "bars_sample_by",
+   "desc": "ALIGN TO FIRST OBSERVATION 5m bars",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades SAMPLE BY 5m ALIGN TO FIRST OBSERVATION ORDER BY ts, sym",
+   "small_secs": 0.1493,
+   "small_rows": 34158,
+   "1m": {
+    "cold": 0.78,
+    "warm": 0.772
+   },
+   "1m_rows": 146771,
+   "rss_max_mb": 1191.53125,
+   "20m": {
+    "cold": 5.166,
+    "warm": 5.106
+   }
+  },
+  "B-day1-30m": {
+   "cat": "bars_sample_by",
+   "desc": "30m bars for day 1 only",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, avg(px), count(*), sum(qty) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' SAMPLE BY 30m ORDER BY ts, sym",
+   "small_secs": 0.0028,
+   "small_rows": 616,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.006
+   },
+   "1m_rows": 1300,
+   "rss_max_mb": 1191.53125,
+   "20m": {
+    "cold": 0.004,
+    "warm": 0.005
+   }
+  },
+  "B-bars1m-daily": {
+   "cat": "bars_tables",
+   "desc": "daily close/volume from stored 1m bars",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, date_trunc('day', ts) AS d, last(close), sum(volume) FROM bars_1m GROUP BY sym, d ORDER BY sym, d",
+   "small_secs": 0.0082,
+   "small_rows": 983,
+   "1m": {
+    "cold": 0.008,
+    "warm": 0.007
+   },
+   "1m_rows": 1958,
+   "rss_max_mb": 3142.359375,
+   "20m": {
+    "warm": 0.039,
+    "cold": 0.059
+   },
+   "20m_rows": 3919,
+   "100m": {
+    "cold": 0.016,
+    "warm": 0.017
+   },
+   "100m_rows": 3919
+  },
+  "B-bars1s-count": {
+   "cat": "bars_tables",
+   "desc": "count of stored 1s bars per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, count(*) FROM bars_1s GROUP BY sym ORDER BY sym",
+   "small_secs": 0.004,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.003
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 2724.0859375,
+   "20m": {
+    "warm": 0.002,
+    "cold": 0.001
+   },
+   "20m_rows": 0,
+   "100m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "100m_rows": 0
+  },
+  "C01": {
+   "cat": "latest_on",
+   "desc": "last trade per symbol (LATEST ON)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, ts, px, qty FROM trades LATEST ON ts PARTITION BY sym ORDER BY sym",
+   "small_secs": 0.0019,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 3420.03125,
+   "20m": {
+    "warm": 0.008,
+    "cold": 0.021
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.017,
+    "warm": 0.017
+   },
+   "100m_rows": 200
+  },
+  "C02": {
+   "cat": "latest_on",
+   "desc": "last quote (bid/ask) per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, ts, bid, ask FROM quotes LATEST ON ts PARTITION BY sym ORDER BY sym",
+   "small_secs": 0.004,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.001
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 3183.1015625,
+   "20m": {
+    "warm": 0.006,
+    "cold": 0.11
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.021,
+    "warm": 0.026
+   },
+   "100m_rows": 200
+  },
+  "C03": {
+   "cat": "latest_on",
+   "desc": "last trade per symbol before day 10 (WHERE after)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, ts, px FROM trades LATEST ON ts PARTITION BY sym WHERE ts < '2026-03-09' ORDER BY sym",
+   "small_secs": 0.0017,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 3142.421875,
+   "20m": {
+    "warm": 0.012,
+    "cold": 0.014
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "100m_rows": 200
+  },
+  "C04": {
+   "cat": "latest_on",
+   "desc": "LATEST ON repeated with fewer columns (px DOUBLE path)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, ts, px FROM trades LATEST ON ts PARTITION BY sym ORDER BY sym",
+   "small_secs": 0.002,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1191.53125,
+   "20m": {
+    "cold": 0.005,
+    "warm": 0.002
+   }
+  },
+  "D01": {
+   "cat": "asof_join",
+   "desc": "prevailing bid/ask/mid at each trade (ASOF JOIN)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, t.px, q.bid, q.ask FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) ORDER BY t.ts, t.sym",
+   "small_secs": 0.1291,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 1.76,
+    "warm": 1.57
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1254.421875,
+   "20m": {
+    "cold": 23.868,
+    "warm": 24.017
+   }
+  },
+  "D02": {
+   "cat": "asof_join",
+   "desc": "trade spread at arrival (ask-bid of prevailing quote)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, q.ask - q.bid FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) ORDER BY t.ts, t.sym",
+   "small_secs": 0.0985,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 1.525,
+    "warm": 1.373
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1275.48828125,
+   "20m": {
+    "cold": 21.124,
+    "warm": 21.223
+   }
+  },
+  "D03": {
+   "cat": "asof_join",
+   "desc": "ASOF with TOLERANCE 1m (stale quotes dropped)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, t.px, q.bid FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) TOLERANCE 1m ORDER BY t.ts, t.sym",
+   "small_secs": 0.0933,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 1.631,
+    "warm": 1.547
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1275.578125,
+   "20m": {
+    "cold": 24.058,
+    "warm": 23.913
+   }
+  },
+  "D04": {
+   "cat": "asof_join",
+   "desc": "LT JOIN: strictly-before quote",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, t.px, q.bid FROM trades t LT JOIN quotes q ON (t.sym = q.sym) ORDER BY t.ts, t.sym",
+   "small_secs": 0.1105,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 1.583,
+    "warm": 1.489
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1265.78125,
+   "20m": {
+    "cold": 23.19,
+    "warm": 23.023
+   }
+  },
+  "D05": {
+   "cat": "asof_join",
+   "desc": "fills joined to prevailing quote (arrival spread)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT f.sym, f.ts, f.px, q.bid, q.ask FROM fills f ASOF JOIN quotes q ON (f.sym = q.sym) ORDER BY f.ts, f.sym",
+   "small_secs": 0.0039,
+   "small_rows": 1272,
+   "1m": {
+    "cold": 0.049,
+    "warm": 0.06
+   },
+   "1m_rows": 15532,
+   "rss_max_mb": 1265.78125,
+   "20m": {
+    "cold": 0.44,
+    "warm": 0.468
+   }
+  },
+  "D06": {
+   "cat": "asof_join",
+   "desc": "avg prevailing spread per symbol (as-of then group)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, avg(q.ask - q.bid) FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) GROUP BY t.sym ORDER BY t.sym",
+   "small_secs": 0.0059,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.026,
+    "warm": 0.028
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 5129.3515625,
+   "20m": {
+    "warm": 1.507,
+    "cold": 1.654
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 2.935,
+    "warm": 2.701
+   },
+   "100m_rows": 200
+  },
+  "E01": {
+   "cat": "window_join",
+   "desc": "quote count in +-1m around each trade",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, count(q.bid) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING ORDER BY t.ts, t.sym",
+   "small_secs": 0.0816,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 1.357,
+    "warm": 1.345
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1276.63671875,
+   "20m": {
+    "cold": 22.545
+   }
+  },
+  "E02": {
+   "cat": "window_join",
+   "desc": "average mid quote in the preceding 1m",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, avg((q.bid + q.ask) / 2) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND CURRENT ROW ORDER BY t.ts, t.sym",
+   "small_secs": 0.1704,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 2.24,
+    "warm": 2.081
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1276.63671875,
+   "20m": {
+    "cold": 33.071
+   }
+  },
+  "E03": {
+   "cat": "window_join",
+   "desc": "WJ1: window-only (no prevailing row) avg mid",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, avg((q.bid + q.ask) / 2) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ1 ORDER BY t.ts, t.sym",
+   "small_secs": 0.2114,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 2.184,
+    "warm": 2.137
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1276.87890625,
+   "20m": {
+    "cold": 32.918
+   }
+  },
+  "E04": {
+   "cat": "window_join",
+   "desc": "size-weighted mid in +-100ms window (count probe)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, count(q.bid) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 100ms PRECEDING AND 100ms FOLLOWING ORDER BY t.ts, t.sym",
+   "small_secs": 0.1769,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 1.381,
+    "warm": 1.386
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 24.077
+   }
+  },
+  "F01": {
+   "cat": "moving_windows",
+   "desc": "20-trade moving average price",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, mavg(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0041,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.014,
+    "warm": 0.007
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.271
+   }
+  },
+  "F02": {
+   "cat": "moving_windows",
+   "desc": "20-trade moving sum of qty",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, msum(qty, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0045,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.007,
+    "warm": 0.008
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.035
+   }
+  },
+  "F03": {
+   "cat": "moving_windows",
+   "desc": "moving count(20)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, mcount(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0026,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.008
+   }
+  },
+  "F04": {
+   "cat": "moving_windows",
+   "desc": "moving min price(20)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, mmin(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0031,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.009
+   }
+  },
+  "F05": {
+   "cat": "moving_windows",
+   "desc": "moving max price(20)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, mmax(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0029,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.009
+   }
+  },
+  "F06": {
+   "cat": "moving_windows",
+   "desc": "moving stddev(20) of price",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, mdev(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0036,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.008
+   }
+  },
+  "F07": {
+   "cat": "moving_windows",
+   "desc": "EMA(20) of price",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, ema(px, 20) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.004,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.006,
+    "warm": 0.007
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.018
+   }
+  },
+  "F08": {
+   "cat": "moving_windows",
+   "desc": "deltas: price change vs previous trade",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, deltas(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0032,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.008
+   }
+  },
+  "F09": {
+   "cat": "moving_windows",
+   "desc": "ratios: price / previous price",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, ratios(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0021,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.005
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.008
+   }
+  },
+  "F10": {
+   "cat": "moving_windows",
+   "desc": "fills: forward-filled price (no NULLs in px)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, fills(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0018,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.008
+   }
+  },
+  "F11": {
+   "cat": "moving_windows",
+   "desc": "lag/lead: previous and next trade price",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, lag(px) OVER (PARTITION BY sym ORDER BY ts), lead(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0021,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.007,
+    "warm": 0.004
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.007
+   }
+  },
+  "F12": {
+   "cat": "moving_windows",
+   "desc": "running (cumulative) volume per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, sum(qty) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0021,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.012
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.01
+   }
+  },
+  "F13": {
+   "cat": "moving_windows",
+   "desc": "running average price per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, avg(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0021,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.005
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.01
+   }
+  },
+  "F14": {
+   "cat": "moving_windows",
+   "desc": "ROWS frame: 10-trade rolling sum via window frame",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, sum(qty) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0021,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.009
+   }
+  },
+  "F15": {
+   "cat": "moving_windows",
+   "desc": "row_number within symbol (trade sequence)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, row_number() OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0016,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.008
+   }
+  },
+  "F16": {
+   "cat": "moving_windows",
+   "desc": "cross-sectional rank of 1m-bar close per bucket",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, close, rank() OVER (PARTITION BY ts ORDER BY close DESC) FROM bars_1m ORDER BY ts, close DESC, sym",
+   "small_secs": 0.0767,
+   "small_rows": 50166,
+   "1m": {
+    "cold": 0.519,
+    "warm": 0.51
+   },
+   "1m_rows": 443406,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 1.167
+   }
+  },
+  "G01": {
+   "cat": "returns_vol",
+   "desc": "per-symbol mean/stddev of intraday log returns",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(lr), stddev_samp(lr) FROM (SELECT sym, ts, ln(px) - lag(ln(px)) OVER (PARTITION BY sym ORDER BY ts) AS lr FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03') s WHERE lr IS NOT NULL GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0073,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.031,
+    "warm": 0.031
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 4042.1328125,
+   "20m": {
+    "warm": 1.908,
+    "cold": 2.126
+   },
+   "20m_rows": 199,
+   "100m": {
+    "cold": 3.678,
+    "warm": 3.704
+   },
+   "100m_rows": 199
+  },
+  "G02": {
+   "cat": "returns_vol",
+   "desc": "realized vol (1m bars, one symbol, one day)",
+   "expect": "probe",
+   "verdict": "unsupported",
+   "detail": "FeatureNotSupported: unsupported SQL: window functions over GROUP BY / aggregates are not supported (compute windows in an outer SELECT over a derived table)",
+   "sql": "SELECT stddev_samp(ln(close / lag(close) OVER (ORDER BY ts))) FROM bars_1m WHERE sym = 'AAA' AND ts >= '2026-03-02' AND ts < '2026-03-03'",
+   "small_secs": null,
+   "small_rows": null,
+   "1m": {},
+   "1m_error": "FeatureNotSupported: unsupported SQL: window functions over GROUP BY / aggregates are not supported (compute windows in an outer SELECT over a derived table)",
+   "rss_max_mb": 1277.46484375
+  },
+  "G03": {
+   "cat": "returns_vol",
+   "desc": "daily return from first to last trade per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, date_trunc('day', ts) AS d, last(px) / first(px) - 1 FROM trades GROUP BY sym, d ORDER BY sym, d",
+   "small_secs": 0.0066,
+   "small_rows": 983,
+   "1m": {
+    "cold": 0.007,
+    "warm": 0.007
+   },
+   "1m_rows": 1958,
+   "rss_max_mb": 3185.22265625,
+   "20m": {
+    "warm": 0.147,
+    "cold": 0.182
+   },
+   "20m_rows": 3919,
+   "100m": {
+    "cold": 0.229,
+    "warm": 0.255
+   },
+   "100m_rows": 3919
+  },
+  "G04": {
+   "cat": "returns_vol",
+   "desc": "rolling stddev of log returns (derived table)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, stddev_samp(lr) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) FROM (SELECT sym, ts, ln(px) - lag(ln(px)) OVER (PARTITION BY sym ORDER BY ts) AS lr FROM trades WHERE sym = 'AAA') s ORDER BY ts, sym",
+   "small_secs": 0.0061,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.008,
+    "warm": 0.013
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.042
+   }
+  },
+  "G05": {
+   "cat": "returns_vol",
+   "desc": "correlation of trade px and qty per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, corr(px, qty) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0169,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.14,
+    "warm": 0.141
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 3142.421875,
+   "20m": {
+    "warm": 3.918,
+    "cold": 4.185
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 16.406,
+    "warm": 15.983
+   },
+   "100m_rows": 200
+  },
+  "G06": {
+   "cat": "returns_vol",
+   "desc": "covar_samp(px,qty) per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, covar_samp(px, qty) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0132,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.139,
+    "warm": 0.143
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 5129.3515625,
+   "20m": {
+    "warm": 3.899,
+    "cold": 4.165
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 16.221,
+    "warm": 14.382
+   },
+   "100m_rows": 200
+  },
+  "H-pc50": {
+   "cat": "percentiles",
+   "desc": "percentile_cont(0.5) trade px per sym",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, percentile_cont(0.5) WITHIN GROUP (ORDER BY px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.012,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.009,
+    "warm": 0.015
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 4375.27734375,
+   "20m": {
+    "warm": 0.611,
+    "cold": 0.626
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 1.081,
+    "warm": 1.025
+   },
+   "100m_rows": 200
+  },
+  "H-pc95": {
+   "cat": "percentiles",
+   "desc": "percentile_cont(0.95) trade px per sym",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, percentile_cont(0.95) WITHIN GROUP (ORDER BY px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0036,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.009,
+    "warm": 0.011
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 3486.7421875,
+   "20m": {
+    "warm": 0.512,
+    "cold": 0.66
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 1.026,
+    "warm": 1.058
+   },
+   "100m_rows": 200
+  },
+  "H-pc99": {
+   "cat": "percentiles",
+   "desc": "percentile_cont(0.99) trade px per sym",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, percentile_cont(0.99) WITHIN GROUP (ORDER BY px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0045,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.009,
+    "warm": 0.01
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 3176.3671875,
+   "20m": {
+    "warm": 0.573,
+    "cold": 0.49
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 1.15,
+    "warm": 1.129
+   },
+   "100m_rows": 200
+  },
+  "H-pd95": {
+   "cat": "percentiles",
+   "desc": "percentile_disc(0.95) per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, percentile_disc(0.95) WITHIN GROUP (ORDER BY px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0045,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.009,
+    "warm": 0.01
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 5130.05859375,
+   "20m": {
+    "warm": 0.555,
+    "cold": 0.678
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 1.144,
+    "warm": 1.148
+   },
+   "100m_rows": 200
+  },
+  "H-median": {
+   "cat": "percentiles",
+   "desc": "median aggregate per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, median(px) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0038,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.009,
+    "warm": 0.011
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 4419.44140625,
+   "20m": {
+    "warm": 0.628,
+    "cold": 0.568
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.949,
+    "warm": 1.081
+   },
+   "100m_rows": 200
+  },
+  "H-spread": {
+   "cat": "percentiles",
+   "desc": "mean/median quoted spread (ask-bid) per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(ask - bid), median(ask - bid) FROM quotes GROUP BY sym ORDER BY sym",
+   "small_secs": 0.027,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.166,
+    "warm": 0.162
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 9248.78515625,
+   "20m": {
+    "warm": 5.402,
+    "cold": 5.579
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 17.767,
+    "warm": 17.905
+   },
+   "100m_rows": 200
+  },
+  "H-spread-p95": {
+   "cat": "percentiles",
+   "desc": "p95 quoted spread per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, percentile_cont(0.95) WITHIN GROUP (ORDER BY ask - bid) FROM quotes GROUP BY sym ORDER BY sym",
+   "small_secs": 0.033,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.197,
+    "warm": 0.221
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 8750.1484375,
+   "20m": {
+    "warm": 6.608,
+    "cold": 7.082
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 23.825,
+    "warm": 22.105
+   },
+   "100m_rows": 200
+  },
+  "I01": {
+   "cat": "topn",
+   "desc": "top 10 symbols by volume",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, sum(qty) AS v FROM trades GROUP BY sym ORDER BY v DESC, sym LIMIT 10",
+   "small_secs": 0.0036,
+   "small_rows": 10,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "1m_rows": 10,
+   "rss_max_mb": 5130.13671875,
+   "20m": {
+    "warm": 0.123,
+    "cold": 0.133
+   },
+   "20m_rows": 10,
+   "100m": {
+    "cold": 0.163,
+    "warm": 0.169
+   },
+   "100m_rows": 10
+  },
+  "I02": {
+   "cat": "topn",
+   "desc": "top 10 symbols by trade count",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, count(*) AS n FROM trades GROUP BY sym ORDER BY n DESC, sym LIMIT 10",
+   "small_secs": 0.0023,
+   "small_rows": 10,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.003
+   },
+   "1m_rows": 10,
+   "rss_max_mb": 4302.37890625,
+   "20m": {
+    "warm": 0.089,
+    "cold": 0.121
+   },
+   "20m_rows": 10,
+   "100m": {
+    "cold": 0.137,
+    "warm": 0.147
+   },
+   "100m_rows": 10
+  },
+  "I03": {
+   "cat": "topn",
+   "desc": "10 largest single trades",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, px, qty FROM trades ORDER BY qty DESC, ts, sym LIMIT 10",
+   "small_secs": 0.0061,
+   "small_rows": 10,
+   "1m": {
+    "cold": 0.02,
+    "warm": 0.018
+   },
+   "1m_rows": 10,
+   "rss_max_mb": 9017.51953125,
+   "20m": {
+    "warm": 0.927,
+    "cold": 0.923
+   },
+   "20m_rows": 10,
+   "100m": {
+    "cold": 1.74,
+    "warm": 1.658
+   },
+   "100m_rows": 10
+  },
+  "I04": {
+   "cat": "topn",
+   "desc": "highest-priced trades",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, px, qty FROM trades ORDER BY px DESC, ts, sym LIMIT 10",
+   "small_secs": 0.0057,
+   "small_rows": 10,
+   "1m": {
+    "cold": 0.02,
+    "warm": 0.018
+   },
+   "1m_rows": 10,
+   "rss_max_mb": 8834.0859375,
+   "20m": {
+    "warm": 1.003,
+    "cold": 0.81
+   },
+   "20m_rows": 10,
+   "100m": {
+    "cold": 2.01,
+    "warm": 1.637
+   },
+   "100m_rows": 10
+  },
+  "I05": {
+   "cat": "topn",
+   "desc": "widest quoted spreads",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, ask - bid AS sp FROM quotes ORDER BY sp DESC, ts, sym LIMIT 10",
+   "small_secs": 0.0079,
+   "small_rows": 10,
+   "1m": {
+    "cold": 0.021,
+    "warm": 0.02
+   },
+   "1m_rows": 10,
+   "rss_max_mb": 5681.38671875,
+   "20m": {
+    "warm": 1.145,
+    "cold": 1.11
+   },
+   "20m_rows": 10,
+   "100m": {
+    "cold": 1.922,
+    "warm": 1.977
+   },
+   "100m_rows": 10
+  },
+  "I06": {
+   "cat": "topn",
+   "desc": "top venue by volume",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT venue, sum(qty) AS v FROM trades GROUP BY venue ORDER BY v DESC, venue LIMIT 1",
+   "small_secs": 0.0026,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 4302.98828125,
+   "20m": {
+    "warm": 0.146,
+    "cold": 0.147
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.218,
+    "warm": 0.223
+   },
+   "100m_rows": 1
+  },
+  "I07": {
+   "cat": "topn",
+   "desc": "OFFSET: symbols ranked 11-15 by volume",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, sum(qty) AS v FROM trades GROUP BY sym ORDER BY v DESC, sym LIMIT 5 OFFSET 10",
+   "small_secs": 0.003,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 9017.60546875,
+   "20m": {
+    "warm": 0.145,
+    "cold": 0.132
+   },
+   "20m_rows": 5,
+   "100m": {
+    "cold": 0.19,
+    "warm": 0.191
+   },
+   "100m_rows": 5
+  },
+  "J01": {
+   "cat": "orders_fills",
+   "desc": "order count by status",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT status, count(*) FROM orders GROUP BY status ORDER BY status",
+   "small_secs": 0.0015,
+   "small_rows": 3,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.001
+   },
+   "1m_rows": 3,
+   "rss_max_mb": 8838.41015625,
+   "20m": {
+    "warm": 0.007,
+    "cold": 0.02
+   },
+   "20m_rows": 3,
+   "100m": {
+    "cold": 0.007,
+    "warm": 0.005
+   },
+   "100m_rows": 3
+  },
+  "J02": {
+   "cat": "orders_fills",
+   "desc": "fill count and filled qty by venue",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT venue, count(*), sum(qty) FROM fills GROUP BY venue ORDER BY venue",
+   "small_secs": 0.0023,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.001
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 5698.9296875,
+   "20m": {
+    "warm": 0.011,
+    "cold": 0.016
+   },
+   "20m_rows": 5,
+   "100m": {
+    "cold": 0.009,
+    "warm": 0.014
+   },
+   "100m_rows": 5
+  },
+  "J03": {
+   "cat": "orders_fills",
+   "desc": "avg children per parent order (self join)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT count(*) FROM orders WHERE parent_id <> order_id",
+   "small_secs": 0.0017,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 4320.2265625,
+   "20m": {
+    "warm": 0.008,
+    "cold": 0.015
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "100m_rows": 1
+  },
+  "J04": {
+   "cat": "orders_fills",
+   "desc": "slippage vs limit price by side (fills joined orders)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT o.side, avg(f.px - o.px) FROM fills f JOIN orders o ON f.order_id = o.order_id GROUP BY o.side ORDER BY o.side",
+   "small_secs": 0.0029,
+   "small_rows": 2,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 2,
+   "rss_max_mb": 9062.98828125,
+   "20m": {
+    "warm": 0.044,
+    "cold": 0.078
+   },
+   "20m_rows": 2,
+   "100m": {
+    "cold": 0.121,
+    "warm": 0.122
+   },
+   "100m_rows": 2
+  },
+  "J05": {
+   "cat": "orders_fills",
+   "desc": "fill ratio by venue (filled qty / child qty)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT o.venue, sum(f.qty) / sum(o.qty) FROM orders o LEFT JOIN fills f ON f.order_id = o.order_id GROUP BY o.venue ORDER BY o.venue",
+   "small_secs": 0.0025,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 8877.0625,
+   "20m": {
+    "warm": 0.071,
+    "cold": 0.076
+   },
+   "20m_rows": 5,
+   "100m": {
+    "cold": 0.18,
+    "warm": 0.158
+   },
+   "100m_rows": 5
+  },
+  "J06": {
+   "cat": "orders_fills",
+   "desc": "order-to-fill count within 60s (epoch diff probe)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT count(*) FROM fills f JOIN orders o ON f.order_id = o.order_id WHERE extract(epoch from f.ts) - extract(epoch from o.ts) <= 60",
+   "small_secs": 0.0069,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.01,
+    "warm": 0.01
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 5782.41796875,
+   "20m": {
+    "warm": 0.594,
+    "cold": 0.627
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 1.084,
+    "warm": 1.135
+   },
+   "100m_rows": 1
+  },
+  "J07": {
+   "cat": "orders_fills",
+   "desc": "parents with no fills (LEFT JOIN ... IS NULL)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT count(*) FROM orders o LEFT JOIN fills f ON f.order_id = o.order_id WHERE f.order_id IS NULL AND o.parent_id = o.order_id",
+   "small_secs": 0.0023,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 3985.87109375,
+   "20m": {
+    "warm": 0.057,
+    "cold": 0.04
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.117,
+    "warm": 0.094
+   },
+   "100m_rows": 1
+  },
+  "J08": {
+   "cat": "orders_fills",
+   "desc": "avg parent order qty by venue",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT venue, avg(qty) FROM orders WHERE parent_id = order_id GROUP BY venue ORDER BY venue",
+   "small_secs": 0.0021,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 9084.57421875,
+   "20m": {
+    "warm": 0.008,
+    "cold": 0.013
+   },
+   "20m_rows": 5,
+   "100m": {
+    "cold": 0.007,
+    "warm": 0.007
+   },
+   "100m_rows": 5
+  },
+  "K01": {
+   "cat": "calendar_corp_tz",
+   "desc": "open days in window from calendar table",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT count(*) FROM calendar WHERE ts >= '2026-03-02' AND ts < '2026-03-28' AND is_open",
+   "small_secs": 0.0017,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.001
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 8706.16015625,
+   "20m": {
+    "warm": 0.005,
+    "cold": 0.017
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.002,
+    "warm": 0.047
+   },
+   "100m_rows": 1
+  },
+  "K02": {
+   "cat": "calendar_corp_tz",
+   "desc": "trades per calendar day incl. weekends (0 rows)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT c.ts, count(t.sym) FROM calendar c LEFT JOIN trades t ON t.ts >= c.ts AND t.ts < c.ts + INTERVAL '1 day' GROUP BY c.ts ORDER BY c.ts",
+   "small_secs": 0.1412,
+   "small_rows": 28,
+   "1m": {
+    "cold": 1.488,
+    "warm": 1.429
+   },
+   "1m_rows": 28,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 29.812
+   }
+  },
+  "K03": {
+   "cat": "calendar_corp_tz",
+   "desc": "corporate actions joined to symbol sector",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT s.sym, s.sector, a.kind, a.factor, a.ts FROM corp_actions a JOIN symbols s ON a.sym = s.sym ORDER BY a.ts, s.sym",
+   "small_secs": 0.0014,
+   "small_rows": 15,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 29,
+   "rss_max_mb": 5782.64453125,
+   "20m": {
+    "warm": 0.005,
+    "cold": 0.013
+   },
+   "20m_rows": 52,
+   "100m": {
+    "cold": 0.002,
+    "warm": 0.003
+   },
+   "100m_rows": 52
+  },
+  "K04": {
+   "cat": "calendar_corp_tz",
+   "desc": "trades by UTC hour (extract)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT extract(hour from ts) AS h, count(*) FROM trades GROUP BY h ORDER BY h",
+   "small_secs": 0.0343,
+   "small_rows": 8,
+   "1m": {
+    "cold": 0.107,
+    "warm": 0.096
+   },
+   "1m_rows": 8,
+   "rss_max_mb": 4036.98828125,
+   "20m": {
+    "warm": 5.295,
+    "cold": 5.919
+   },
+   "20m_rows": 8,
+   "100m": {
+    "cold": 10.278,
+    "warm": 10.252
+   },
+   "100m_rows": 8
+  },
+  "K05": {
+   "cat": "calendar_corp_tz",
+   "desc": "trades by America/New_York hour (AT TIME ZONE)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT extract(hour from ((ts::timestamptz) AT TIME ZONE 'America/New_York')) AS h, count(*) FROM trades GROUP BY h ORDER BY h",
+   "small_secs": 0.0363,
+   "small_rows": 7,
+   "1m": {
+    "cold": 0.304,
+    "warm": 0.37
+   },
+   "1m_rows": 7,
+   "rss_max_mb": 9089.2734375,
+   "20m": {
+    "warm": 11.915,
+    "cold": 12.127
+   },
+   "20m_rows": 7,
+   "100m": {
+    "cold": 35.775,
+    "warm": 35.874
+   },
+   "100m_rows": 7
+  },
+  "K06": {
+   "cat": "calendar_corp_tz",
+   "desc": "9:30 ET open on DST days: literal conversions",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT TIMESTAMP '2026-03-06 09:30:00' AT TIME ZONE 'America/New_York', TIMESTAMP '2026-03-09 09:30:00' AT TIME ZONE 'America/New_York'",
+   "small_secs": 0.0009,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.0,
+    "warm": 0.001
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 8706.35546875,
+   "20m": {
+    "warm": 0.002,
+    "cold": 0.001
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "100m_rows": 1
+  },
+  "K07": {
+   "cat": "calendar_corp_tz",
+   "desc": "session-open minutes by day (EST vs EDT shift)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT date_trunc('day', ts) AS d, min(ts) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-28' GROUP BY d ORDER BY d",
+   "small_secs": 0.0127,
+   "small_rows": 20,
+   "1m": {
+    "cold": 0.059,
+    "warm": 0.062
+   },
+   "1m_rows": 20,
+   "rss_max_mb": 5782.64453125,
+   "20m": {
+    "warm": 2.848,
+    "cold": 2.924
+   },
+   "20m_rows": 20,
+   "100m": {
+    "cold": 5.962,
+    "warm": 5.926
+   },
+   "100m_rows": 20
+  },
+  "K08": {
+   "cat": "calendar_corp_tz",
+   "desc": "weekend trades (should be none)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT count(*) FROM trades WHERE extract(dow from ts) IN (0, 6)",
+   "small_secs": 0.0175,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.086,
+    "warm": 0.107
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 4037.07421875,
+   "20m": {
+    "warm": 4.171,
+    "cold": 4.387
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 9.74,
+    "warm": 9.667
+   },
+   "100m_rows": 1
+  },
+  "K09": {
+   "cat": "calendar_corp_tz",
+   "desc": "split-adjusted VWAP trick: exp(sum(ln(factor)))",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT sym, exp(sum(ln(factor))) FROM corp_actions WHERE kind = 'SPLIT' GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0014,
+   "small_rows": 10,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 19,
+   "rss_max_mb": 9089.4375,
+   "20m": {
+    "warm": 0.004,
+    "cold": 0.002
+   },
+   "20m_rows": 30,
+   "100m": {
+    "cold": 0.002,
+    "warm": 0.016
+   },
+   "100m_rows": 30
+  },
+  "K10": {
+   "cat": "calendar_corp_tz",
+   "desc": "to_char day formatting on calendar",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT to_char(ts, 'YYYY-MM-DD') AS d FROM calendar WHERE is_open AND ts >= '2026-03-02' AND ts < '2026-03-06' ORDER BY d",
+   "small_secs": 0.0015,
+   "small_rows": 4,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 4,
+   "rss_max_mb": 8706.35546875,
+   "20m": {
+    "warm": 0.003,
+    "cold": 0.003
+   },
+   "20m_rows": 4,
+   "100m": {
+    "cold": 0.0,
+    "warm": 0.0
+   },
+   "100m_rows": 4
+  },
+  "L01": {
+   "cat": "scalars",
+   "desc": "avg log price per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(ln(px)) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0052,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.021,
+    "warm": 0.02
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 5782.71875,
+   "20m": {
+    "warm": 0.942,
+    "cold": 1.012
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 1.962,
+    "warm": 1.942
+   },
+   "100m_rows": 200
+  },
+  "L02": {
+   "cat": "scalars",
+   "desc": "case: large-trade share by symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(CASE WHEN qty >= 10000 THEN 1.0 ELSE 0.0 END) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0169,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.155,
+    "warm": 0.196
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 4037.07421875,
+   "20m": {
+    "warm": 5.157,
+    "cold": 5.533
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 17.889,
+    "warm": 18.018
+   },
+   "100m_rows": 200
+  },
+  "L03": {
+   "cat": "scalars",
+   "desc": "extract dow/month/minute buckets",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT extract(dow from ts) AS dow, count(*) FROM trades GROUP BY dow ORDER BY dow",
+   "small_secs": 0.0183,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.129,
+    "warm": 0.111
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 9091.34765625,
+   "20m": {
+    "warm": 5.677,
+    "cold": 5.41
+   },
+   "20m_rows": 5,
+   "100m": {
+    "cold": 11.186,
+    "warm": 11.249
+   },
+   "100m_rows": 5
+  },
+  "L04": {
+   "cat": "scalars",
+   "desc": "xbar(5, qty): rounded-down size buckets",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT xbar(5, qty) AS b, count(*) FROM trades GROUP BY b ORDER BY b LIMIT 5",
+   "small_secs": 0.0137,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.061,
+    "warm": 0.063
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 8713.3046875,
+   "20m": {
+    "warm": 2.914,
+    "cold": 2.511
+   },
+   "20m_rows": 5,
+   "100m": {
+    "cold": 6.027,
+    "warm": 5.266
+   },
+   "100m_rows": 5
+  },
+  "L05": {
+   "cat": "scalars",
+   "desc": "time_bucket('5 minutes', ts) 5m counts",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT time_bucket('5 minutes', ts) AS b, count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' GROUP BY b ORDER BY b LIMIT 6",
+   "small_secs": 0.0034,
+   "small_rows": 6,
+   "1m": {
+    "cold": 0.008,
+    "warm": 0.01
+   },
+   "1m_rows": 6,
+   "rss_max_mb": 5782.78125,
+   "20m": {
+    "warm": 0.383,
+    "cold": 0.31
+   },
+   "20m_rows": 6,
+   "100m": {
+    "cold": 0.6,
+    "warm": 0.632
+   },
+   "100m_rows": 6
+  },
+  "L06": {
+   "cat": "scalars",
+   "desc": "upper(sym) grouping + substr sector prefix",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT upper(sym) AS s, count(*) FROM trades GROUP BY s ORDER BY s LIMIT 3",
+   "small_secs": 0.016,
+   "small_rows": 3,
+   "1m": {
+    "cold": 0.158,
+    "warm": 0.19
+   },
+   "1m_rows": 3,
+   "rss_max_mb": 4047.8125,
+   "20m": {
+    "warm": 3.802,
+    "cold": 3.819
+   },
+   "20m_rows": 3,
+   "100m": {
+    "cold": 16.546,
+    "warm": 16.473
+   },
+   "100m_rows": 3
+  },
+  "L07": {
+   "cat": "scalars",
+   "desc": "round(px) distribution (price rounding probe)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT round(avg(px)) FROM trades WHERE sym = 'AAA'",
+   "small_secs": 0.0028,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 9091.45703125,
+   "20m": {
+    "warm": 0.003,
+    "cold": 0.003
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.023,
+    "warm": 0.025
+   },
+   "100m_rows": 1
+  },
+  "L08": {
+   "cat": "scalars",
+   "desc": "power/sqrt: avg sqrt(px) per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(sqrt(px)) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.008,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.019,
+    "warm": 0.018
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 8713.31640625,
+   "20m": {
+    "warm": 0.93,
+    "cold": 0.869
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 2.043,
+    "warm": 1.774
+   },
+   "100m_rows": 200
+  },
+  "L09": {
+   "cat": "scalars",
+   "desc": "coalesce on ASOF-missing spreads",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, avg(coalesce(q.bid, 0.0)) FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) GROUP BY t.sym ORDER BY t.sym",
+   "small_secs": 0.0225,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.062,
+    "warm": 0.052
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 5740.03125,
+   "20m": {
+    "warm": 2.411,
+    "cold": 1.92
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 4.156,
+    "warm": 4.194
+   },
+   "100m_rows": 200
+  },
+  "M01": {
+   "cat": "cte_subquery",
+   "desc": "CTE: symbols whose VWAP beats their own avg px",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "WITH v AS (SELECT sym, vwap(px, qty) AS w, avg(px) AS a FROM trades GROUP BY sym) SELECT sym FROM v WHERE w > a ORDER BY sym",
+   "small_secs": 0.0059,
+   "small_rows": 20,
+   "1m": {
+    "cold": 0.009,
+    "warm": 0.008
+   },
+   "1m_rows": 40,
+   "rss_max_mb": 4047.8125,
+   "20m": {
+    "warm": 0.331,
+    "cold": 0.282
+   },
+   "20m_rows": 78,
+   "100m": {
+    "cold": 0.619,
+    "warm": 0.596
+   },
+   "100m_rows": 82
+  },
+  "M02": {
+   "cat": "cte_subquery",
+   "desc": "IN subquery: symbols traded on day 1 at XNYS",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym FROM symbols WHERE sym IN (SELECT sym FROM trades WHERE venue = 'XNYS' AND ts >= '2026-03-02' AND ts < '2026-03-03') ORDER BY sym",
+   "small_secs": 0.0038,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.011,
+    "warm": 0.01
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 9251.86328125,
+   "20m": {
+    "warm": 0.429,
+    "cold": 0.414
+   },
+   "20m_rows": 199,
+   "100m": {
+    "cold": 0.982,
+    "warm": 0.982
+   },
+   "100m_rows": 199
+  },
+  "M03": {
+   "cat": "cte_subquery",
+   "desc": "scalar subquery: symbols priced above global max/2",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym FROM symbols WHERE sym IN (SELECT sym FROM trades WHERE px > (SELECT max(px) / 2 FROM trades)) ORDER BY sym",
+   "small_secs": 0.0093,
+   "small_rows": 6,
+   "1m": {
+    "cold": 0.019,
+    "warm": 0.017
+   },
+   "1m_rows": 10,
+   "rss_max_mb": 8867.1953125,
+   "20m": {
+    "warm": 0.632,
+    "cold": 0.428
+   },
+   "20m_rows": 8,
+   "100m": {
+    "cold": 1.085,
+    "warm": 0.966
+   },
+   "100m_rows": 8
+  },
+  "M04": {
+   "cat": "cte_subquery",
+   "desc": "UNION ALL of venue trade counts (2 branches)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT 'XNYS' AS v, count(*) FROM trades WHERE venue = 'XNYS' UNION ALL SELECT 'IEX', count(*) FROM trades WHERE venue = 'IEX'",
+   "small_secs": 0.0028,
+   "small_rows": 2,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.002
+   },
+   "1m_rows": 2,
+   "rss_max_mb": 6247.09765625,
+   "20m": {
+    "warm": 0.154,
+    "cold": 0.133
+   },
+   "20m_rows": 2,
+   "100m": {
+    "cold": 0.176,
+    "warm": 0.173
+   },
+   "100m_rows": 2
+  },
+  "M05": {
+   "cat": "cte_subquery",
+   "desc": "derived bars then daily VWAP-of-VWAPs",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT d, avg(vw) FROM (SELECT date_trunc('day', ts) AS d, sym, vwap(px, qty) AS vw FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-03' GROUP BY d, sym) s GROUP BY d ORDER BY d",
+   "small_secs": 0.0018,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.005,
+    "warm": 0.005
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 4047.8125,
+   "20m": {
+    "warm": 0.182,
+    "cold": 0.093
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.262,
+    "warm": 0.283
+   },
+   "100m_rows": 1
+  },
+  "M06": {
+   "cat": "cte_subquery",
+   "desc": "EXISTS: symbols with a split",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT sym FROM symbols s WHERE EXISTS (SELECT 1 FROM corp_actions a WHERE a.sym = s.sym AND a.kind = 'SPLIT') ORDER BY sym",
+   "small_secs": 0.0019,
+   "small_rows": 10,
+   "1m": {
+    "cold": 0.005,
+    "warm": 0.001
+   },
+   "1m_rows": 19,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.02
+   }
+  },
+  "M07": {
+   "cat": "cte_subquery",
+   "desc": "self-join pairs: trades within same minute, one sym",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT count(*) FROM trades a JOIN trades b ON a.sym = b.sym AND b.ts >= a.ts AND b.ts < a.ts + INTERVAL '1 minute' WHERE a.sym = 'AAA' AND a.ts >= '2026-03-02' AND a.ts < '2026-03-03'",
+   "small_secs": 0.0049,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.048,
+    "warm": 0.041
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 4.697
+   }
+  },
+  "N01": {
+   "cat": "unsupported",
+   "desc": "RIGHT JOIN (docs say unsupported; works)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT count(*) FROM symbols s RIGHT JOIN trades t ON t.sym = s.sym",
+   "small_secs": 0.017,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.126,
+    "warm": 0.124
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 3.78
+   }
+  },
+  "N02": {
+   "cat": "unsupported",
+   "desc": "FULL JOIN (docs say unsupported; works)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT count(*) FROM symbols s FULL JOIN trades t ON t.sym = s.sym",
+   "small_secs": 0.0145,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.125,
+    "warm": 0.137
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 3.593
+   }
+  },
+  "N03": {
+   "cat": "unsupported",
+   "desc": "recursive CTE (expected unsupported)",
+   "expect": "error",
+   "verdict": "unsupported",
+   "detail": "unsupported SQL: WITH RECURSIVE",
+   "sql": "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT sum(n) FROM r",
+   "small_secs": null,
+   "small_rows": null
+  },
+  "N04": {
+   "cat": "unsupported",
+   "desc": "correlated scalar subquery (docs say unsupported; works)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT sym, (SELECT max(px) FROM trades t2 WHERE t2.sym = t.sym) FROM (SELECT DISTINCT sym FROM trades) t ORDER BY sym LIMIT 1",
+   "small_secs": 0.0057,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.008,
+    "warm": 0.009
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.123
+   }
+  },
+  "N05": {
+   "cat": "unsupported",
+   "desc": "last() as window aggregate (documented unsupported)",
+   "expect": "error",
+   "verdict": "unsupported",
+   "detail": "unsupported SQL: window aggregate last (only sum/avg/min/max/count/stddev/variance/median are supported)",
+   "sql": "SELECT ts, last(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts LIMIT 3",
+   "small_secs": null,
+   "small_rows": null
+  },
+  "N06": {
+   "cat": "unsupported",
+   "desc": "corr() OVER window (docs: no OVER form)",
+   "expect": "error",
+   "verdict": "unsupported",
+   "detail": "unsupported SQL: window aggregate corr (only sum/avg/min/max/count/stddev/variance/median are supported)",
+   "sql": "SELECT ts, corr(px, qty) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts LIMIT 3",
+   "small_secs": null,
+   "small_rows": null
+  },
+  "N07": {
+   "cat": "unsupported",
+   "desc": "INTERSECT (works; undocumented)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT sym FROM trades INTERSECT SELECT sym FROM quotes ORDER BY sym",
+   "small_secs": 0.124,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.735,
+    "warm": 0.729
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 12.879
+   }
+  },
+  "N08": {
+   "cat": "unsupported",
+   "desc": "RANGE frame with interval offset (works)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT ts, sum(qty) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 minute' PRECEDING AND CURRENT ROW) FROM trades WHERE sym = 'AAA' ORDER BY ts LIMIT 5",
+   "small_secs": 0.0023,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.018
+   }
+  },
+  "N09": {
+   "cat": "unsupported",
+   "desc": "QUALIFY clause (expected unsupported)",
+   "expect": "error",
+   "verdict": "unexpectedly_supported",
+   "detail": "",
+   "sql": "SELECT ts, px FROM trades QUALIFY row_number() OVER (PARTITION BY sym ORDER BY ts) = 1 LIMIT 1",
+   "small_secs": 0.0061,
+   "small_rows": 1
+  },
+  "N10": {
+   "cat": "unsupported",
+   "desc": "timestamp + integer (PG refuses; probe)",
+   "expect": "error",
+   "verdict": "unsupported",
+   "detail": "operator does not exist: operator Plus is not defined for timestamp and integer",
+   "sql": "SELECT ts + 1 FROM trades LIMIT 1",
+   "small_secs": null,
+   "small_rows": null
+  },
+  "N11": {
+   "cat": "unsupported",
+   "desc": "PIVOT operator (works; undocumented)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT * FROM (SELECT venue, side, count(*) AS n FROM trades GROUP BY venue, side) PIVOT (sum(n) FOR side IN ('BUY', 'SELL')) ORDER BY venue",
+   "small_secs": 0.0031,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.012,
+    "warm": 0.009
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 1277.46484375,
+   "20m": {
+    "cold": 0.161
+   }
+  },
+  "N12": {
+   "cat": "unsupported",
+   "desc": "month interval arithmetic (calendar months work)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT ts + INTERVAL '1 month' FROM trades ORDER BY ts LIMIT 2",
+   "small_secs": 0.0034,
+   "small_rows": 2,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "1m_rows": 2,
+   "rss_max_mb": 1249.109375,
+   "20m": {
+    "cold": 0.005
+   }
+  },
+  "N13": {
+   "cat": "unsupported",
+   "desc": "LATERAL join (works; undocumented)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT sym, m FROM symbols s, LATERAL (SELECT max(px) AS m FROM trades t WHERE t.sym = s.sym) x ORDER BY sym",
+   "small_secs": 0.0042,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 1249.109375,
+   "20m": {
+    "cold": 0.051
+   }
+  },
+  "N14": {
+   "cat": "unsupported",
+   "desc": "TABLESAMPLE (expected unsupported)",
+   "expect": "error",
+   "verdict": "unsupported",
+   "detail": "unsupported SQL: TABLESAMPLE (BERNOULLI/SYSTEM, with or without REPEATABLE) is not implemented; remove the TABLESAMPLE clause or use WHERE with a deterministic predicate",
+   "sql": "SELECT count(*) FROM trades TABLESAMPLE (10)",
+   "small_secs": null,
+   "small_rows": null
+  },
+  "N15": {
+   "cat": "unsupported",
+   "desc": "DECLARE CURSOR (named cursors unsupported on wire)",
+   "expect": "error",
+   "verdict": "unsupported",
+   "detail": "unsupported SQL: statement starting DECLARE fa_cur CURSOR FOR SELECT sym, px FROM trades",
+   "sql": "DECLARE fa_cur CURSOR FOR SELECT sym, px FROM trades",
+   "small_secs": null,
+   "small_rows": null
+  },
+  "O01": {
+   "cat": "edges",
+   "desc": "empty result: trades above any price (filter)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, count(*) FROM trades WHERE px > 100000 GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0016,
+   "small_rows": 0,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.004
+   },
+   "1m_rows": 0,
+   "rss_max_mb": 9251.86328125,
+   "20m": {
+    "warm": 0.196,
+    "cold": 0.157
+   },
+   "20m_rows": 0,
+   "100m": {
+    "cold": 0.279,
+    "warm": 0.269
+   },
+   "100m_rows": 0
+  },
+  "O02": {
+   "cat": "edges",
+   "desc": "single-symbol day slice with ORDER BY ts DESC LIMIT",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, px, qty FROM trades WHERE sym = 'AAA' AND ts >= '2026-03-02' AND ts < '2026-03-03' ORDER BY ts DESC LIMIT 5",
+   "small_secs": 0.0006,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.0,
+    "warm": 0.0
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 8867.1953125,
+   "20m": {
+    "warm": 0.002,
+    "cold": 0.002
+   },
+   "20m_rows": 5,
+   "100m": {
+    "cold": 0.051,
+    "warm": 0.044
+   },
+   "100m_rows": 5
+  },
+  "O03": {
+   "cat": "edges",
+   "desc": "DISTINCT venues in trades",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT DISTINCT venue FROM trades ORDER BY venue",
+   "small_secs": 0.0013,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 6247.09765625,
+   "20m": {
+    "warm": 0.094,
+    "cold": 0.067
+   },
+   "20m_rows": 5,
+   "100m": {
+    "cold": 0.14,
+    "warm": 0.153
+   },
+   "100m_rows": 5
+  },
+  "O04": {
+   "cat": "edges",
+   "desc": "count(*) overall and sum(qty) overall (scalar row)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT count(*), sum(qty) FROM trades",
+   "small_secs": 0.0015,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 4047.8125,
+   "20m": {
+    "warm": 0.041,
+    "cold": 0.018
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.024,
+    "warm": 0.024
+   },
+   "100m_rows": 1
+  },
+  "O05": {
+   "cat": "edges",
+   "desc": "group by sector via symbols join",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT s.sector, count(*) FROM trades t JOIN symbols s ON t.sym = s.sym WHERE t.ts >= '2026-03-02' AND t.ts < '2026-03-03' GROUP BY s.sector ORDER BY s.sector",
+   "small_secs": 0.0011,
+   "small_rows": 8,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 8,
+   "rss_max_mb": 9251.8671875,
+   "20m": {
+    "warm": 0.072,
+    "cold": 0.036
+   },
+   "20m_rows": 8,
+   "100m": {
+    "cold": 0.045,
+    "warm": 0.045
+   },
+   "100m_rows": 8
+  },
+  "O06": {
+   "cat": "edges",
+   "desc": "quote staleness: avg seconds since previous quote per sym",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(deltas_sec) FROM (SELECT sym, extract(epoch from ts) - lag(extract(epoch from ts)) OVER (PARTITION BY sym ORDER BY ts) AS deltas_sec FROM quotes) s GROUP BY sym ORDER BY sym",
+   "small_secs": 0.2249,
+   "small_rows": 50,
+   "1m": {
+    "cold": 1.125,
+    "warm": 1.041
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 16301.2890625,
+   "20m": {
+    "warm": 62.427,
+    "cold": 58.792
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 163.444,
+    "warm": 130.082
+   },
+   "100m_rows": 200
+  },
+  "O07": {
+   "cat": "edges",
+   "desc": "biggest trade per symbol (derived max join)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, t.px, t.qty FROM trades t JOIN (SELECT sym, max(qty) AS mq FROM trades GROUP BY sym) m ON t.sym = m.sym AND t.qty = m.mq ORDER BY t.sym, t.ts",
+   "small_secs": 0.0162,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.283,
+    "warm": 0.292
+   },
+   "1m_rows": 101,
+   "rss_max_mb": 6247.171875,
+   "20m": {
+    "warm": 6.345,
+    "cold": 6.65
+   },
+   "20m_rows": 383,
+   "100m": {
+    "cold": 30.235,
+    "warm": 29.201
+   },
+   "100m_rows": 1416
+  },
+  "O08": {
+   "cat": "edges",
+   "desc": "all aggregates on empty-input subquery",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT count(*), sum(qty), avg(px) FROM trades WHERE ts < '1970-01-01'",
+   "small_secs": 0.001,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 4047.84765625,
+   "20m": {
+    "warm": 0.003,
+    "cold": 0.004
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.001,
+    "warm": 0.003
+   },
+   "100m_rows": 1
+  },
+  "P-vwapb-1s": {
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 1s bar",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 1s ORDER BY ts, sym",
+   "small_secs": 0.274,
+   "small_rows": 58225,
+   "1m": {
+    "cold": 4.106,
+    "warm": 4.039
+   },
+   "1m_rows": 956791,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 79.089
+   }
+  },
+  "P-vwapb-1m": {
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 1m bar",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 1m ORDER BY ts, sym",
+   "small_secs": 0.1929,
+   "small_rows": 50166,
+   "1m": {
+    "cold": 1.806,
+    "warm": 1.796
+   },
+   "1m_rows": 443406,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 6.739
+   }
+  },
+  "P-vwapb-5m": {
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 5m bar",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 5m ORDER BY ts, sym",
+   "small_secs": 0.1477,
+   "small_rows": 34074,
+   "1m": {
+    "cold": 0.609,
+    "warm": 0.583
+   },
+   "1m_rows": 146102,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 1.743
+   }
+  },
+  "P-vwapb-15m": {
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 15m bar",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 15m ORDER BY ts, sym",
+   "small_secs": 0.103,
+   "small_rows": 19516,
+   "1m": {
+    "cold": 0.158,
+    "warm": 0.156
+   },
+   "1m_rows": 50878,
+   "rss_max_mb": 9252.11328125,
+   "20m": {
+    "warm": 2.73,
+    "cold": 2.843
+   },
+   "20m_rows": 101894,
+   "100m": {
+    "cold": 3.589,
+    "warm": 3.629
+   },
+   "100m_rows": 101894
+  },
+  "P-vwapb-1h": {
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 1h bar",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 1h ORDER BY ts, sym",
+   "small_secs": 0.0322,
+   "small_rows": 6792,
+   "1m": {
+    "cold": 0.053,
+    "warm": 0.058
+   },
+   "1m_rows": 13706,
+   "rss_max_mb": 13267.96875,
+   "20m": {
+    "warm": 2.121,
+    "cold": 1.997
+   },
+   "20m_rows": 27433,
+   "100m": {
+    "cold": 4.074,
+    "warm": 3.965
+   },
+   "100m_rows": 27433
+  },
+  "P-vwapb-1d": {
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 1d bar",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 1d ORDER BY ts, sym",
+   "small_secs": 0.0092,
+   "small_rows": 983,
+   "1m": {
+    "cold": 0.031,
+    "warm": 0.031
+   },
+   "1m_rows": 1958,
+   "rss_max_mb": 6247.28125,
+   "20m": {
+    "warm": 1.9,
+    "cold": 2.051
+   },
+   "20m_rows": 3919,
+   "100m": {
+    "cold": 4.102,
+    "warm": 3.323
+   },
+   "100m_rows": 3919
+  },
+  "P-daily-count": {
+   "cat": "aggregates",
+   "desc": "trade count per symbol per day",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, date_trunc('day', ts) AS d, count(*) FROM trades GROUP BY sym, d ORDER BY sym, d",
+   "small_secs": 0.0049,
+   "small_rows": 983,
+   "1m": {
+    "cold": 0.006,
+    "warm": 0.006
+   },
+   "1m_rows": 1958,
+   "rss_max_mb": 4047.9375,
+   "20m": {
+    "warm": 0.178,
+    "cold": 0.096
+   },
+   "20m_rows": 3919,
+   "100m": {
+    "cold": 0.179,
+    "warm": 0.189
+   },
+   "100m_rows": 3919
+  },
+  "P-daily-vwap": {
+   "cat": "aggregates",
+   "desc": "daily VWAP per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, date_trunc('day', ts) AS d, vwap(px, qty) FROM trades GROUP BY sym, d ORDER BY sym, d",
+   "small_secs": 0.0094,
+   "small_rows": 983,
+   "1m": {
+    "cold": 0.029,
+    "warm": 0.03
+   },
+   "1m_rows": 1958,
+   "rss_max_mb": 9252.11328125,
+   "20m": {
+    "warm": 2.217,
+    "cold": 1.768
+   },
+   "20m_rows": 3919,
+   "100m": {
+    "cold": 3.222,
+    "warm": 3.242
+   },
+   "100m_rows": 3919
+  },
+  "P-quote-imbalance": {
+   "cat": "quotes_stats",
+   "desc": "avg L1 size imbalance bsz/(bsz+asz)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(bsz * 1.0 / (bsz + asz)) FROM quotes GROUP BY sym ORDER BY sym",
+   "small_secs": 0.1907,
+   "small_rows": 50,
+   "1m": {
+    "cold": 1.354,
+    "warm": 1.333
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 14794.22265625,
+   "20m": {
+    "warm": 71.134,
+    "cold": 65.597
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 134.112,
+    "warm": 186.445
+   },
+   "100m_rows": 200
+  },
+  "P-quote-count-day": {
+   "cat": "quotes_stats",
+   "desc": "quote updates per symbol per day",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, date_trunc('day', ts) AS d, count(*) FROM quotes GROUP BY sym, d ORDER BY sym, d",
+   "small_secs": 0.0051,
+   "small_rows": 1000,
+   "1m": {
+    "cold": 0.007,
+    "warm": 0.007
+   },
+   "1m_rows": 2000,
+   "rss_max_mb": 6247.359375,
+   "20m": {
+    "warm": 0.115,
+    "cold": 0.157
+   },
+   "20m_rows": 4000,
+   "100m": {
+    "cold": 0.258,
+    "warm": 0.199
+   },
+   "100m_rows": 4000
+  },
+  "P-bars-mavg": {
+   "cat": "moving_windows",
+   "desc": "20-bar moving avg close on bars_1m",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, mavg(close, 20) OVER (PARTITION BY sym ORDER BY ts) FROM bars_1m WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0029,
+   "small_rows": 819,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.003
+   },
+   "1m_rows": 3323,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 0.024
+   }
+  },
+  "P-bars-ema": {
+   "cat": "moving_windows",
+   "desc": "EMA(10) close on 1m bars, one symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, ema(close, 10) OVER (PARTITION BY sym ORDER BY ts) FROM bars_1m WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0036,
+   "small_rows": 819,
+   "1m": {
+    "cold": 0.004,
+    "warm": 0.004
+   },
+   "1m_rows": 3323,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 0.004
+   }
+  },
+  "P-bars-deltas": {
+   "cat": "moving_windows",
+   "desc": "bar-to-bar close deltas, one symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, deltas(close) OVER (PARTITION BY sym ORDER BY ts) FROM bars_1m WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0033,
+   "small_rows": 819,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "1m_rows": 3323,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 0.002
+   }
+  },
+  "P-runmax": {
+   "cat": "moving_windows",
+   "desc": "running maximum price per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, max(px) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0022,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 0.009
+   }
+  },
+  "P-share": {
+   "cat": "moving_windows",
+   "desc": "each trade qty as share of symbol total volume",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, qty * 1.0 / sum(qty) OVER (PARTITION BY sym) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0103,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.021,
+    "warm": 0.021
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 0.132
+   }
+  },
+  "P-rank-day": {
+   "cat": "moving_windows",
+   "desc": "rank of trade price within its day (one sym)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, px, rank() OVER (PARTITION BY sym, date_trunc('day', ts) ORDER BY px DESC) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0028,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.006,
+    "warm": 0.005
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 0.025
+   }
+  },
+  "P-firstval": {
+   "cat": "moving_windows",
+   "desc": "first_value: first price of the day per trade",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, first_value(px) OVER (PARTITION BY sym, date_trunc('day', ts) ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0027,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.005,
+    "warm": 0.005
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1286.39453125,
+   "20m": {
+    "cold": 0.023
+   }
+  },
+  "P-sector-vwap": {
+   "cat": "joins_ref",
+   "desc": "VWAP by sector (symbols join)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT s.sector, vwap(t.px, t.qty) FROM trades t JOIN symbols s ON t.sym = s.sym GROUP BY s.sector ORDER BY s.sector",
+   "small_secs": 0.0024,
+   "small_rows": 8,
+   "1m": {
+    "cold": 0.009,
+    "warm": 0.01
+   },
+   "1m_rows": 8,
+   "rss_max_mb": 4047.9453125,
+   "20m": {
+    "warm": 0.344,
+    "cold": 0.412
+   },
+   "20m_rows": 8,
+   "100m": {
+    "cold": 0.764,
+    "warm": 0.781
+   },
+   "100m_rows": 8
+  },
+  "P-cal-join": {
+   "cat": "calendar_corp_tz",
+   "desc": "trades per open calendar day (day join)",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT c.ts, count(t.sym) FROM calendar c LEFT JOIN trades t ON date_trunc('day', t.ts) = c.ts WHERE c.is_open GROUP BY c.ts ORDER BY c.ts",
+   "small_secs": 0.0247,
+   "small_rows": 20,
+   "1m": {
+    "cold": 0.283,
+    "warm": 0.263
+   },
+   "1m_rows": 20,
+   "rss_max_mb": 12112.7421875,
+   "20m": {
+    "warm": 14.54,
+    "cold": 14.408
+   },
+   "20m_rows": 20,
+   "100m": {
+    "cold": 26.591,
+    "warm": 26.653
+   },
+   "100m_rows": 20
+  },
+  "P-tz-literal-hours": {
+   "cat": "calendar_corp_tz",
+   "desc": "extract hour of 09:30 ET literals",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT extract(hour from (TIMESTAMP '2026-03-06 09:30:00' AT TIME ZONE 'America/New_York')), extract(hour from (TIMESTAMP '2026-03-09 09:30:00' AT TIME ZONE 'America/New_York'))",
+   "small_secs": 0.0008,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.0,
+    "warm": 0.001
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 14794.28125,
+   "20m": {
+    "warm": 0.001,
+    "cold": 0.001
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.001,
+    "warm": 0.001
+   },
+   "100m_rows": 1
+  },
+  "P-log10": {
+   "cat": "scalars",
+   "desc": "avg log10(px) per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(log10(px)) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0041,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.023,
+    "warm": 0.021
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 6284.98828125,
+   "20m": {
+    "warm": 1.195,
+    "cold": 1.189
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 2.817,
+    "warm": 2.173
+   },
+   "100m_rows": 200
+  },
+  "P-greatest": {
+   "cat": "scalars",
+   "desc": "greatest(px, 100) capped-price average",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, avg(greatest(px, 100.0)) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0039,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.023,
+    "warm": 0.024
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 4047.9453125,
+   "20m": {
+    "warm": 1.392,
+    "cold": 1.295
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 2.419,
+    "warm": 2.4
+   },
+   "100m_rows": 200
+  },
+  "P-concat": {
+   "cat": "scalars",
+   "desc": "concatenated sym||sector labels (one row/sym)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT DISTINCT t.sym || ':' || s.sector FROM trades t JOIN symbols s ON t.sym = s.sym ORDER BY 1 LIMIT 3",
+   "small_secs": 0.0604,
+   "small_rows": 3,
+   "1m": {
+    "cold": 0.779,
+    "warm": 0.778
+   },
+   "1m_rows": 3,
+   "rss_max_mb": 27524.4296875,
+   "20m": {
+    "warm": 25.618,
+    "cold": 25.279
+   },
+   "20m_rows": 3,
+   "100m": {
+    "cold": 78.883,
+    "warm": 78.735
+   },
+   "100m_rows": 3
+  },
+  "P-median-qty": {
+   "cat": "percentiles",
+   "desc": "median trade size per symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, median(qty) FROM trades GROUP BY sym ORDER BY sym",
+   "small_secs": 0.0029,
+   "small_rows": 50,
+   "1m": {
+    "cold": 0.016,
+    "warm": 0.011
+   },
+   "1m_rows": 100,
+   "rss_max_mb": 14794.28125,
+   "20m": {
+    "warm": 0.459,
+    "cold": 0.479
+   },
+   "20m_rows": 200,
+   "100m": {
+    "cold": 0.897,
+    "warm": 2.405
+   },
+   "100m_rows": 200
+  },
+  "P-top-parent": {
+   "cat": "orders_fills",
+   "desc": "5 symbols with most parent orders",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, count(*) AS n FROM orders WHERE parent_id = order_id GROUP BY sym ORDER BY n DESC, sym LIMIT 5",
+   "small_secs": 0.0031,
+   "small_rows": 5,
+   "1m": {
+    "cold": 0.016,
+    "warm": 0.017
+   },
+   "1m_rows": 5,
+   "rss_max_mb": 6297.921875,
+   "20m": {
+    "warm": 0.671,
+    "cold": 0.556
+   },
+   "20m_rows": 5,
+   "100m": {
+    "cold": 0.01,
+    "warm": 0.008
+   },
+   "100m_rows": 5
+  },
+  "P-bottom-vol": {
+   "cat": "topn",
+   "desc": "lowest-volume symbol",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT sym, sum(qty) AS v FROM trades GROUP BY sym ORDER BY v ASC, sym LIMIT 1",
+   "small_secs": 0.0025,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.003,
+    "warm": 0.003
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 5948.85546875,
+   "20m": {
+    "warm": 0.156,
+    "cold": 0.191
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 0.189,
+    "warm": 0.178
+   },
+   "100m_rows": 1
+  },
+  "P-fillpx-status": {
+   "cat": "orders_fills",
+   "desc": "avg fill px vs order px by order status",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT o.status, avg(f.px - o.px) FROM fills f JOIN orders o ON f.order_id = o.order_id GROUP BY o.status ORDER BY o.status",
+   "small_secs": 0.0031,
+   "small_rows": 2,
+   "1m": {
+    "cold": 0.002,
+    "warm": 0.002
+   },
+   "1m_rows": 2,
+   "rss_max_mb": 26888.88671875,
+   "20m": {
+    "warm": 0.138,
+    "cold": 0.072
+   },
+   "20m_rows": 2,
+   "100m": {
+    "cold": 2.012,
+    "warm": 1.665
+   },
+   "100m_rows": 2
+  },
+  "P-asof-tol100": {
+   "cat": "asof_join",
+   "desc": "ASOF with TOLERANCE 100ms (most unmatched)",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT count(q.bid) FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) TOLERANCE 100ms",
+   "small_secs": 0.0069,
+   "small_rows": 1,
+   "1m": {
+    "cold": 0.023,
+    "warm": 0.018
+   },
+   "1m_rows": 1,
+   "rss_max_mb": 14794.28125,
+   "20m": {
+    "warm": 1.199,
+    "cold": 1.198
+   },
+   "20m_rows": 1,
+   "100m": {
+    "cold": 2.289,
+    "warm": 5.03
+   },
+   "100m_rows": 1
+  },
+  "P-wj-5m-count": {
+   "cat": "window_join",
+   "desc": "quote count in preceding 5m",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, count(q.bid) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 5m PRECEDING AND CURRENT ROW ORDER BY t.ts, t.sym",
+   "small_secs": 0.1073,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 1.342,
+    "warm": 1.32
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1286.515625,
+   "20m": {
+    "cold": 22.67
+   }
+  },
+  "P-wj-first": {
+   "cat": "window_join",
+   "desc": "FIRST quote bid in +-1m window",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT t.sym, t.ts, first(q.bid) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING ORDER BY t.ts, t.sym",
+   "small_secs": 0.096,
+   "small_rows": 58389,
+   "1m": {
+    "cold": 1.411,
+    "warm": 1.376
+   },
+   "1m_rows": 985482,
+   "rss_max_mb": 1286.515625,
+   "20m": {
+    "cold": 22.958
+   }
+  },
+  "P-sample-having": {
+   "cat": "bars_sample_by",
+   "desc": "SAMPLE BY 1d with HAVING count>0 probe",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, count(*) FROM trades SAMPLE BY 1d HAVING count(*) > 50 ORDER BY ts, sym",
+   "small_secs": 0.0039,
+   "small_rows": 328,
+   "1m": {
+    "cold": 0.023,
+    "warm": 0.027
+   },
+   "1m_rows": 1958,
+   "rss_max_mb": 1286.515625,
+   "20m": {
+    "cold": 0.541
+   }
+  },
+  "P-fill-1h": {
+   "cat": "bars_sample_by",
+   "desc": "FILL(NULL) 1h bars over two days",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, avg(px), count(*) FROM trades WHERE ts >= '2026-03-02' AND ts < '2026-03-04' SAMPLE BY 1h FILL(NULL) ORDER BY ts, sym",
+   "small_secs": 0.0064,
+   "small_rows": 1550,
+   "1m": {
+    "cold": 0.012,
+    "warm": 0.021
+   },
+   "1m_rows": 3076,
+   "rss_max_mb": 1286.515625,
+   "20m": {
+    "cold": 0.184
+   }
+  },
+  "P-notional-run": {
+   "cat": "moving_windows",
+   "desc": "running notional sum(px*qty) one sym",
+   "expect": "rows",
+   "verdict": "pass",
+   "detail": "",
+   "sql": "SELECT ts, sym, sum(px * qty) OVER (PARTITION BY sym ORDER BY ts) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "small_secs": 0.0021,
+   "small_rows": 868,
+   "1m": {
+    "cold": 0.005,
+    "warm": 0.005
+   },
+   "1m_rows": 4677,
+   "rss_max_mb": 1286.515625,
+   "20m": {
+    "cold": 0.02
+   }
+  },
+  "P-daily-vol-bars": {
+   "cat": "returns_vol",
+   "desc": "realized vol from 1m bars per sym-day",
+   "expect": "probe",
+   "verdict": "probe_pass",
+   "detail": "",
+   "sql": "SELECT sym, d, stddev_samp(lr) FROM (SELECT sym, date_trunc('day', ts) AS d, ln(close) - lag(ln(close)) OVER (PARTITION BY sym, date_trunc('day', ts) ORDER BY ts) AS lr FROM bars_1m) s WHERE lr IS NOT NULL GROUP BY sym, d ORDER BY sym, d",
+   "small_secs": 0.0644,
+   "small_rows": 983,
+   "1m": {
+    "cold": 0.343,
+    "warm": 0.346
+   },
+   "1m_rows": 1958,
+   "rss_max_mb": 6393.5,
+   "20m": {
+    "warm": 2.906,
+    "cold": 3.188
+   },
+   "20m_rows": 3919,
+   "100m": {
+    "cold": 1.593,
+    "warm": 1.283
+   },
+   "100m_rows": 3919
+  }
+ },
+ "pg": {
+  "A01": {
+   "id": "A01",
+   "pg_sql": "SELECT sym, count(*), sum(qty) FROM trades GROUP BY sym ORDER BY sym",
+   "secs": 0.069,
+   "rows": 100,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.003
+  },
+  "A02": {
+   "id": "A02",
+   "pg_sql": "SELECT sym, avg(px) FROM trades GROUP BY sym ORDER BY sym",
+   "secs": 0.067,
+   "rows": 100,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.003
+  },
+  "A03": {
+   "id": "A03",
+   "pg_sql": "SELECT sym, sum(px*qty)/sum(qty) FROM trades GROUP BY sym ORDER BY sym",
+   "secs": 0.073,
+   "rows": 100,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.006
+  },
+  "B-5m": {
+   "id": "B-5m",
+   "pg_sql": "SELECT date_bin('5min', ts, '2026-01-01') AS ts, sym, (array_agg(px ORDER BY ts))[1], max(px), min(px), (array_agg(px ORDER BY ts DESC))[1], sum(qty), count(*) FROM trades GROUP BY 1, sym ORDER BY 1, sym",
+   "secs": 1.498,
+   "rows": 146102,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.309
+  },
+  "B-1h": {
+   "id": "B-1h",
+   "pg_sql": "SELECT date_bin('1h', ts, '2026-01-01') AS ts, sym, (array_agg(px ORDER BY ts))[1], max(px), min(px), (array_agg(px ORDER BY ts DESC))[1], sum(qty), count(*) FROM trades GROUP BY 1, sym ORDER BY 1, sym",
+   "secs": 1.346,
+   "rows": 13706,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.031
+  },
+  "B-1d": {
+   "id": "B-1d",
+   "pg_sql": "SELECT date_bin('1d', ts, '2026-01-01') AS ts, sym, (array_agg(px ORDER BY ts))[1], max(px), min(px), (array_agg(px ORDER BY ts DESC))[1], sum(qty), count(*) FROM trades GROUP BY 1, sym ORDER BY 1, sym",
+   "secs": 1.428,
+   "rows": 1958,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.01
+  },
+  "C01": {
+   "id": "C01",
+   "pg_sql": "SELECT DISTINCT ON (sym) sym, ts, px, qty FROM trades ORDER BY sym, ts DESC",
+   "secs": 0.489,
+   "rows": 100,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.002
+  },
+  "J04": {
+   "id": "J04",
+   "pg_sql": "SELECT o.side, avg(f.px - o.px) FROM fills f JOIN orders o ON f.order_id=o.order_id GROUP BY o.side ORDER BY o.side",
+   "secs": 0.006,
+   "rows": 2,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": 0.002
+  },
+  "B-1m": {
+   "id": "B-1m",
+   "pg_sql": "SELECT date_bin('1 minute', ts, '2026-01-01') AS ts, sym, (array_agg(px ORDER BY ts))[1], max(px), min(px), (array_agg(px ORDER BY ts DESC))[1], sum(qty), count(*) FROM trades GROUP BY 1, sym ORDER BY 1, sym",
+   "secs": 2.0,
+   "rows": 443406,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": null
+  },
+  "D01": {
+   "id": "D01",
+   "pg_sql": "SELECT t.sym, t.ts, t.px, q.bid, q.ask FROM trades t LEFT JOIN LATERAL (SELECT bid, ask FROM quotes q WHERE q.sym = t.sym AND q.ts <= t.ts ORDER BY q.ts DESC LIMIT 1) q ON true ORDER BY t.ts, t.sym",
+   "secs": 6.53,
+   "rows": 985482,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": null
+  },
+  "F01": {
+   "id": "F01",
+   "pg_sql": "SELECT ts, sym, avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) FROM trades WHERE sym = 'AAA' ORDER BY ts, sym",
+   "secs": 0.091,
+   "rows": 6788,
+   "vs_pandas_oracle": true,
+   "detail": "",
+   "esuyo_1m_warm_s": null
+  }
+ }
+}
