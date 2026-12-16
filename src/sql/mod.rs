@@ -413,6 +413,8 @@ impl Engine {
         }
         if engine.replication().is_some() {
             engine.init_replication()?;
+        } else {
+            engine.recover_txdml_journals()?;
         }
         // Auto-vacuum sweep (DELETE design §9.6): reclaim partitions
         // whose tombstone waste clears the configured thresholds.
@@ -1878,6 +1880,10 @@ impl Engine {
         token: Option<Arc<CancelToken>>,
         dict_override: Option<Arc<SymSnapshot>>,
     ) -> Result<(QueryResult, ExecStats)> {
+        // Install the calling session's explicit-transaction shadow
+        // table view (no-op outside a block; cheap thread-local swap).
+        let sid = sequences::current_session_id();
+        let _tx_view = self.explicit_tx_enter_view(sid);
         // Parameter-substituted path (PG extended protocol) reaches here
         // directly; intercept esuyo_wait_for_seq. Detect it by scanning
         // the AST instead of rendering the whole statement: `Display`
@@ -1981,20 +1987,96 @@ impl Engine {
         // after a publish-first + WARNING (never silently out of
         // order, never refused). Autocommit never enters here: the
         // atomic is false and this block is skipped.
+        let mut shadow_stmt_table: Option<String> = None;
         if self.explicit_tx_is_active_current() {
-            let sid = sequences::current_session_id();
+            // UPDATE/DELETE/INSERT on an in-memory table run against a
+            // private session shadow copy (transactional DML).
+            let mem_target = match &plan {
+                plan::LogicalPlan::Insert(insert) => Some(insert.table.as_str()),
+                plan::LogicalPlan::Update { table, .. } => Some(table.as_str()),
+                plan::LogicalPlan::Delete { table, .. } => Some(table.as_str()),
+                plan::LogicalPlan::UpdateFrom { table, .. } => Some(table.as_str()),
+                plan::LogicalPlan::DeleteUsing { table, .. } => Some(table.as_str()),
+                _ => None,
+            };
+            if let Some(t) = mem_target {
+                if self.explicit_tx_ensure_shadow(sid, t)? {
+                    shadow_stmt_table = Some(t.to_ascii_lowercase());
+                }
+            }
             match &plan {
                 plan::LogicalPlan::Select(_) => {}
-                // Keyed tables (PRIMARY KEY) enforce uniqueness at the
-                // append seam, which a staged block cannot do before
-                // COMMIT: INSERT into a keyed table runs immediately
-                // (publish-first + WARNING, like UPDATE/DELETE).
+                // In-memory tables write into the session shadow: execute
+                // the statement normally (it resolves the shadow).
                 plan::LogicalPlan::Insert(insert)
-                    if !self
+                    if self
                         .lookup_table(&insert.table)
-                        .map(|h| h.is_keyed())
+                        .map(|h| h.is_in_memory())
+                        .unwrap_or(false) => {}
+                plan::LogicalPlan::Update { table, .. }
+                    if self
+                        .lookup_table(table)
+                        .map(|h| h.is_in_memory())
+                        .unwrap_or(false) => {}
+                plan::LogicalPlan::Delete { table, .. }
+                    if self
+                        .lookup_table(table)
+                        .map(|h| h.is_in_memory())
+                        .unwrap_or(false) => {}
+                plan::LogicalPlan::UpdateFrom { table, .. }
+                    if self
+                        .lookup_table(table)
+                        .map(|h| h.is_in_memory())
+                        .unwrap_or(false) => {}
+                plan::LogicalPlan::DeleteUsing { table, .. }
+                    if self
+                        .lookup_table(table)
+                        .map(|h| h.is_in_memory())
+                        .unwrap_or(false) => {}
+                // Disk UPDATE/DELETE stage into the session's disk
+                // overlay inside execute_update/execute_delete; run
+                // them normally so scans see the overlaid snapshots.
+                plan::LogicalPlan::Update { table, .. }
+                    if self
+                        .lookup_table(table)
+                        .map(|h| !h.is_in_memory())
+                        .unwrap_or(false) => {}
+                plan::LogicalPlan::Delete { table, .. }
+                    if self
+                        .lookup_table(table)
+                        .map(|h| !h.is_in_memory())
+                        .unwrap_or(false) => {}
+                plan::LogicalPlan::UpdateFrom { table, .. }
+                    if self
+                        .lookup_table(table)
+                        .map(|h| !h.is_in_memory())
+                        .unwrap_or(false) => {}
+                plan::LogicalPlan::DeleteUsing { table, .. }
+                    if self
+                        .lookup_table(table)
+                        .map(|h| !h.is_in_memory())
+                        .unwrap_or(false) => {}
+                // Disk INSERT stages in memory (read-your-own-writes),
+                // including keyed tables: uniqueness is enforced at
+                // COMMIT before the single atomic publish.
+                plan::LogicalPlan::Insert(insert)
+                    if self
+                        .lookup_table(&insert.table)
+                        .map(|h| !h.is_in_memory())
                         .unwrap_or(false) =>
                 {
+                    if self
+                        .lookup_table(&insert.table)
+                        .is_ok_and(|h| h.is_keyed() && insert.on_conflict.is_some())
+                    {
+                        self.explicit_tx_non_tx_statement(
+                            sid,
+                            "INSERT ... ON CONFLICT",
+                            token.as_deref(),
+                        )?;
+                        let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
+                        return Ok((result, stats));
+                    }
                     let built = exec::build_insert_partitions(
                         self, insert, &dict, now_ns, &mut stats, true,
                     )?;
@@ -2017,6 +2099,17 @@ impl Engine {
                     };
                     return Ok((result, stats));
                 }
+                // Disk-table TRUNCATE runs through the ordinary
+                // whole-table DELETE staging path, so it commits and
+                // rolls back with the transaction. (In-memory tables
+                // keep the publish-first compatibility fallback.)
+                plan::LogicalPlan::Truncate { tables, .. }
+                    if !tables.is_empty()
+                        && tables.iter().all(|t| {
+                            self.lookup_table(t)
+                                .map(|h| !h.is_in_memory())
+                                .unwrap_or(false)
+                        }) => {}
                 other => {
                     let what = match other {
                         plan::LogicalPlan::Create { .. } => "CREATE TABLE",
@@ -2035,61 +2128,81 @@ impl Engine {
                 }
             }
         }
-        let result = match &plan {
-            plan::LogicalPlan::Select(select) => {
-                stats.check_cancel()?;
-                #[cfg(feature = "server")]
-                if !raft_read_gate_skip_active() {
+        let shadow_snap = shadow_stmt_table
+            .as_deref()
+            .and_then(|t| self.explicit_tx_shadow_stmt_begin(sid, t));
+        let result = (|| -> Result<QueryResult> {
+            let result = match &plan {
+                plan::LogicalPlan::Select(select) => {
+                    stats.check_cancel()?;
+                    #[cfg(feature = "server")]
+                    if !raft_read_gate_skip_active() {
+                        if let Some(rt) = self.raft_runtime() {
+                            // Raft mode leader reads must be linearizable: a
+                            // deposed leader that does not know it was deposed
+                            // must not serve stale data (ReadIndex / lease per
+                            // --raft-read-mode; `none` skips the check).
+                            rt.ensure_leader_read_blocking()?;
+                        }
+                    }
+                    // Locking clauses (`SELECT ... FOR UPDATE/SHARE/
+                    // ...`): acquire before reading (NOWAIT fails
+                    // here with 55P03, SKIP LOCKED yields an empty
+                    // result at table granularity — see
+                    // `sql::locks`). Inside an explicit block the
+                    // locks are held to block end; in autocommit they
+                    // release with the statement.
+                    let lock_guard = self.acquire_select_locks(select, token.as_deref())?;
+                    let rs = match lock_guard {
+                        locks::SelectLockOutcome::SkipLocked => {
+                            let names = select.output_names();
+                            let types = select.output_types();
+                            ResultSet::from_rows(names, &types, Vec::new())?
+                        }
+                        locks::SelectLockOutcome::Proceed(guard) => {
+                            let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
+                            self.release_select_locks(*guard);
+                            rs
+                        }
+                    };
+                    // Contract backstop for every SELECT family: never
+                    // report success after the deadline/cancel fired,
+                    // even if some internal exit (typed-aggregate merge,
+                    // finalize/symbol materialisation, a fast path)
+                    // last checked before expiry. Writes do not pass
+                    // through here: past their point of no return they
+                    // complete despite a later cancel by design.
+                    stats.check_cancel()?;
+                    QueryResult::Rows(rs)
+                }
+                plan::LogicalPlan::Explain { inner, analyze, .. }
+                    if *analyze && matches!(**inner, plan::LogicalPlan::Select(_)) =>
+                {
+                    // EXPLAIN ANALYZE of a SELECT reads data: apply the
+                    // same raft leader-read gate as a plain SELECT.
+                    #[cfg(feature = "server")]
                     if let Some(rt) = self.raft_runtime() {
-                        // Raft mode leader reads must be linearizable: a
-                        // deposed leader that does not know it was deposed
-                        // must not serve stale data (ReadIndex / lease per
-                        // --raft-read-mode; `none` skips the check).
                         rt.ensure_leader_read_blocking()?;
                     }
+                    exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?
                 }
-                // Locking clauses (`SELECT ... FOR UPDATE/SHARE/
-                // ...`): acquire before reading (NOWAIT fails
-                // here with 55P03, SKIP LOCKED yields an empty
-                // result at table granularity — see
-                // `sql::locks`). Inside an explicit block the
-                // locks are held to block end; in autocommit they
-                // release with the statement.
-                let lock_guard = self.acquire_select_locks(select, token.as_deref())?;
-                let rs = match lock_guard {
-                    locks::SelectLockOutcome::SkipLocked => {
-                        let names = select.output_names();
-                        let types = select.output_types();
-                        ResultSet::from_rows(names, &types, Vec::new())?
-                    }
-                    locks::SelectLockOutcome::Proceed(guard) => {
-                        let rs = exec::execute_query(self, select, &dict, now_ns, &mut stats)?;
-                        self.release_select_locks(*guard);
-                        rs
-                    }
-                };
-                // Contract backstop for every SELECT family: never
-                // report success after the deadline/cancel fired,
-                // even if some internal exit (typed-aggregate merge,
-                // finalize/symbol materialisation, a fast path)
-                // last checked before expiry. Writes do not pass
-                // through here: past their point of no return they
-                // complete despite a later cancel by design.
-                stats.check_cancel()?;
-                QueryResult::Rows(rs)
-            }
-            plan::LogicalPlan::Explain { inner, analyze, .. }
-                if *analyze && matches!(**inner, plan::LogicalPlan::Select(_)) =>
-            {
-                // EXPLAIN ANALYZE of a SELECT reads data: apply the
-                // same raft leader-read gate as a plain SELECT.
-                #[cfg(feature = "server")]
-                if let Some(rt) = self.raft_runtime() {
-                    rt.ensure_leader_read_blocking()?;
+                _ => exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?,
+            };
+            Ok(result)
+        })();
+        let result = match result {
+            Ok(r) => {
+                if let Some(snap) = shadow_snap {
+                    self.explicit_tx_shadow_stmt_finish(sid, snap)?;
                 }
-                exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?
+                r
             }
-            _ => exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?,
+            Err(e) => {
+                if let Some(snap) = shadow_snap {
+                    self.explicit_tx_shadow_stmt_abort(snap);
+                }
+                return Err(e);
+            }
         };
         Ok((result, stats))
     }

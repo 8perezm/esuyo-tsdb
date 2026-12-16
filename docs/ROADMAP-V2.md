@@ -25,7 +25,7 @@ These are the gaps most likely to be noticed by a financial user.
 
 | Item | Detail | Source |
 |---|---|---|
-| Real transactions | **Delivered (re-verified 2026-12-15):** staged `INSERT`s are invisible until `COMMIT` and discarded by `ROLLBACK`; `UPDATE`/`DELETE`/DDL inside a block deliberately run immediately after a loud *publish-first* / *not covered* `WARNING` (design `docs/design/TRANSACTIONS.md` §1.5; tests `tests/transactions_pg.rs`, `tests/transactions_repl.rs`). | Delivered (Limit: publish-first DML) |
+| Real transactions | **Delivered for DML (in-memory and disk, 2026-12-16):** staged `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`COPY FROM` are invisible until `COMMIT` and discarded by `ROLLBACK`; disk DML uses a sparse per-session overlay and publishes as ONE atomic `TxDmlCommit` WAL record (kind 38) across standalone, manual replication, Raft and crash recovery (design `docs/design/TRANSACTIONS.md`; tests `tests/transactions_pg.rs`, `tests/transactions_repl.rs`, `scripts/txdml/`). DDL (`CREATE`/`DROP`/`ALTER`/`SEAL`/`COMPRESS`/`VACUUM`) inside a block deliberately still runs immediately after a loud *publish-first* / *not covered* `WARNING` (design §1.5) — **transactional DDL (Phase 2) remains open**. | Delivered (Limit: immediate DDL; node-local in-memory shadow commit) |
 | User accounts and privileges | One configured user, no per-table permissions, no separate admin credential. | Gap |
 | Online backup | Backup needs the server stopped. Also no backup encryption. | Gap |
 | Rolling upgrades | A cluster must be stopped and upgraded together. New record types have no version gate. | Limit |

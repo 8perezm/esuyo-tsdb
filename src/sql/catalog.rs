@@ -657,6 +657,61 @@ impl MemTable {
         mt
     }
 
+    /// Replace every in-memory partition with `partitions`
+    /// (transactional shadow publish / savepoint restore). Resets
+    /// positional caches and recomputes the designated-timestamp
+    /// sorted attribute and append-tail state so later appends stay
+    /// incremental and exact.
+    pub(crate) fn replace_partitions(
+        &self,
+        schema: &[ColumnDef],
+        partitions: BTreeMap<Date, Vec<MemColumn>>,
+    ) {
+        let _m = crate::lock(&self.mut_lock);
+        let ts_idx = schema.iter().position(|c| c.is_timestamp_column());
+        {
+            let mut sorted = match self.sorted.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut last_ts = match self.last_ts.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            sorted.clear();
+            last_ts.clear();
+            for (date, cols) in &partitions {
+                if let Some(idx) = ts_idx {
+                    if let Some(MemColumn::Timestamp(v)) = cols.get(idx) {
+                        sorted.insert(*date, crate::attributes::is_sorted(v));
+                        if let Some(&last) = v.last() {
+                            last_ts.insert(*date, last);
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut gidx = match self.gidx_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            gidx.clear();
+            let mut parted = match self.parted_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            parted.clear();
+        }
+        *self.write() = partitions;
+        self.bump_rewrite_generation();
+    }
+
+    /// Clone every partition (shadow table construction / savepoint).
+    pub(crate) fn snapshot_partitions(&self) -> BTreeMap<Date, Vec<MemColumn>> {
+        self.read().clone()
+    }
+
     /// Overwrite the maintained `sorted` attribute for every
     /// partition (ALTER `DROP SORTED` on a mem table: the recomputed
     /// flag from `from_partitions` must yield to the explicit clear,
@@ -2158,6 +2213,96 @@ impl TableHandle {
         }
     }
 
+    /// Clone this in-memory table into a private session shadow
+    /// (explicit-transaction staging for UPDATE/DELETE/INSERT).
+    /// `None` for disk tables.
+    pub(crate) fn clone_mem_shadow(&self) -> Option<Arc<TableHandle>> {
+        let TableKind::Mem(mem) = &self.kind else {
+            return None;
+        };
+        let partitions = mem.snapshot_partitions();
+        let shadow_mem = Arc::new(MemTable::from_partitions(&self.schema, partitions));
+        let stats = Arc::clone(shadow_mem.stats());
+        Some(Arc::new(TableHandle {
+            name: self.name.clone(),
+            schema: self.schema.clone(),
+            kind: TableKind::Mem(shadow_mem),
+            cluster_by: self.cluster_by.clone(),
+            primary_key: self.primary_key.clone(),
+            pk_index: super::keyed::PkIndex::new(),
+            schema_version: self.schema_version,
+            table_id: self.table_id,
+            commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
+            delete_lock: parking_lot::ReentrantMutex::new(()),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            publish_gate: PublishGate::new(),
+            publish_seq: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "server")]
+            subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
+            constraints: self.constraints.clone(),
+            stats,
+        }))
+    }
+
+    /// Snapshot every partition of an in-memory table (savepoints).
+    pub(crate) fn mem_partitions_snapshot(&self) -> Option<BTreeMap<Date, Vec<MemColumn>>> {
+        match &self.kind {
+            TableKind::Mem(mem) => Some(mem.snapshot_partitions()),
+            TableKind::Disk(_) => None,
+        }
+    }
+
+    /// Structural rewrite generation of an in-memory table (conflict
+    /// detection at COMMIT); `None` for disk tables.
+    pub(crate) fn mem_rewrite_generation(&self) -> Option<u64> {
+        match &self.kind {
+            TableKind::Mem(mem) => Some(mem.rewrite_generation()),
+            TableKind::Disk(_) => None,
+        }
+    }
+
+    /// Published row count per date of an in-memory table.
+    pub(crate) fn mem_row_counts(&self) -> Option<BTreeMap<Date, usize>> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                Some(
+                    guard
+                        .iter()
+                        .map(|(d, cols)| (*d, cols.first().map_or(0, MemColumn::len)))
+                        .collect(),
+                )
+            }
+            TableKind::Disk(_) => None,
+        }
+    }
+
+    /// Restore an in-memory table's partitions (savepoint rollback).
+    pub(crate) fn replace_mem_partitions(
+        &self,
+        partitions: BTreeMap<Date, Vec<MemColumn>>,
+    ) -> bool {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                mem.replace_partitions(&self.schema, partitions);
+                true
+            }
+            TableKind::Disk(_) => false,
+        }
+    }
+
+    /// Copy a shadow's partition image into this live in-memory handle
+    /// (explicit-transaction COMMIT).
+    pub(crate) fn publish_mem_shadow(&self, shadow: &TableHandle) -> Result<()> {
+        let (TableKind::Mem(dst), TableKind::Mem(src)) = (&self.kind, &shadow.kind) else {
+            return Err(Error::Unsupported(
+                "publish_mem_shadow on a non-memory table".to_string(),
+            ));
+        };
+        dst.replace_partitions(&self.schema, src.snapshot_partitions());
+        Ok(())
+    }
+
     /// The `CLUSTER BY` symbol column, when configured.
     pub fn cluster_by(&self) -> Option<&str> {
         self.cluster_by.as_deref()
@@ -2844,6 +2989,58 @@ impl TableHandle {
         }
     }
 
+    /// Publish one explicit transaction's disk-DML effects on this
+    /// table under ONE publish-write hold: new visible row counts for
+    /// staged inserts plus tombstone and update overlay successors.
+    /// Readers see either the pre-transaction table or the whole
+    /// transaction's effect for this table, never a prefix.
+    pub(crate) fn publish_tx_dml_batch_at(
+        &self,
+        visible: &[(Date, usize)],
+        deleted: &[(Date, Arc<DeletedState>)],
+        updated: &[(Date, Arc<UpdatedState>)],
+        seq: u64,
+    ) {
+        if !deleted.is_empty() {
+            let n: usize = deleted.iter().map(|(_, s)| s.deleted_count).sum();
+            let txid = deleted.first().map_or(0, |(_, s)| s.txid);
+            self.stats.record_deletes(n, txid);
+        }
+        if !updated.is_empty() {
+            let n: usize = updated
+                .iter()
+                .map(|(_, s)| s.patches.first().map_or(0, |p| p.positions.len()))
+                .sum();
+            let txid = updated.first().map_or(0, |(_, s)| s.txid);
+            self.stats.record_updates(n, txid);
+        }
+        if let TableKind::Disk(disk) = &self.kind {
+            {
+                let _gate = self.publish_gate.write();
+                for &(date, rows) in visible {
+                    disk.publish_visible_inner(date, rows);
+                }
+                for (date, state) in deleted {
+                    crate::lock(&disk.deleted).insert(*date, Some(Arc::clone(state)));
+                }
+                for (date, state) in updated {
+                    crate::lock(&disk.updated).insert(*date, Some(Arc::clone(state)));
+                }
+                if seq != 0 {
+                    self.advance_publish_seq(seq);
+                }
+            }
+            #[cfg(feature = "server")]
+            if seq != 0 {
+                self.subscription_hub.publish(seq);
+            }
+        } else if seq != 0 {
+            self.advance_publish_seq(seq);
+            #[cfg(feature = "server")]
+            self.subscription_hub.publish(seq);
+        }
+    }
+
     /// Advance the subscription cursor to at least `seq` (monotonic).
     /// Data publishes call this under the publish gate write hold to
     /// stay coherent with a grouped baseline snapshot; meta-record
@@ -3188,12 +3385,39 @@ impl TableHandle {
                 // so a snapshot starting after the swap fails loud
                 // instead of opening the old generation.
                 self.check_not_retired()?;
-                disk.snapshot_inner(date, false)
+                let mut snap = disk.snapshot_inner(date, false)?;
+                self.apply_disk_tx_overlay(date, &mut snap);
+                Ok(snap)
             }
             TableKind::Mem(_) => Err(Error::Unsupported(
                 "in-memory table has no disk partition".into(),
             )),
         }
+    }
+
+    /// Merge the calling session's uncommitted disk DML overlay for
+    /// (`self.name`, `date`) into a committed snapshot. Tombstone
+    /// successors replace the committed deleted state; sparse update
+    /// patches replace the committed updated state. The partition
+    /// template is cloned so the shared cached template is never
+    /// mutated. No-op outside an explicit transaction or when the
+    /// session staged nothing for this partition.
+    fn apply_disk_tx_overlay(&self, date: Date, snap: &mut DiskSnapshot) {
+        let Some((deleted, updated)) =
+            crate::sql::explicit_tx::disk_overlay_lookup(&self.name, date)
+        else {
+            return;
+        };
+        if let Some(d) = deleted {
+            snap.deleted = Some(d);
+        }
+        if let Some(u) = updated {
+            snap.updated = Some(u);
+        }
+        let mut part = snap.partition.snapshot_clone(snap.row_count);
+        part.set_deleted_state(snap.deleted.clone());
+        part.set_updated_state(snap.updated.clone());
+        snap.partition = Arc::new(part);
     }
 
     /// Snapshots for `dates` acquired under ONE publish-read hold, so
@@ -3219,7 +3443,11 @@ impl TableHandle {
                 } else {
                     dates
                         .iter()
-                        .map(|date| disk.snapshot_inner(*date, false))
+                        .map(|date| {
+                            let mut snap = disk.snapshot_inner(*date, false)?;
+                            self.apply_disk_tx_overlay(*date, &mut snap);
+                            Ok(snap)
+                        })
                         .collect()
                 }
             }
@@ -4491,6 +4719,15 @@ impl Backend {
 
 impl crate::Engine {
     pub(crate) fn lookup_table(&self, name: &str) -> Result<Arc<TableHandle>> {
+        if let Some(shadow) = super::explicit_tx::shadow_table_lookup(name) {
+            return Ok(shadow);
+        }
+        self.lookup_table_real(name)
+    }
+
+    /// Resolve the catalog handle, bypassing the calling session's
+    /// explicit-transaction shadow (used by commit/rollback internals).
+    pub(crate) fn lookup_table_real(&self, name: &str) -> Result<Arc<TableHandle>> {
         let key = name.to_ascii_lowercase();
         let catalog = match self.catalog().read() {
             Ok(g) => g,

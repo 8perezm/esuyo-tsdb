@@ -109,6 +109,15 @@ pub struct ConstraintStore {
     constraints: RwLock<Vec<TableConstraint>>,
 }
 
+impl Clone for ConstraintStore {
+    fn clone(&self) -> Self {
+        let guard = self.constraints.read().unwrap_or_else(|p| p.into_inner());
+        ConstraintStore {
+            constraints: RwLock::new(guard.clone()),
+        }
+    }
+}
+
 impl ConstraintStore {
     /// Replace this table's declared constraints. Called by the
     /// keyed-table branch at CREATE time (one small change there).

@@ -3738,6 +3738,29 @@ pub(crate) fn journal_append_record(file: &mut File, payload: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Read the first complete framed journal record's payload (the
+/// standalone `TxDmlCommit` journal uses one self-contained frame).
+/// Torn/bad or CRC-mismatched frames return `None`.
+pub(crate) fn journal_first_payload(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let crc = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if len > JOURNAL_FRAME_MAX {
+        return None;
+    }
+    let end = 8usize.checked_add(len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let payload = &bytes[8..end];
+    if crc32c_fast(payload) != crc {
+        return None;
+    }
+    Some(payload)
+}
+
 /// Parse framed journal bytes, stopping at the first torn/bad frame
 /// (a torn COMMIT parses as absent — design §2.2 rule).
 pub(crate) fn journal_parse(bytes: &[u8]) -> Vec<CopyJournalRecord> {

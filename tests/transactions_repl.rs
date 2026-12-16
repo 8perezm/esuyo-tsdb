@@ -57,6 +57,13 @@ fn engine_count_table(engine: &Engine, table: &str) -> i64 {
     }
 }
 
+fn engine_text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+    match engine.execute(sql) {
+        Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+        other => panic!("query {sql:?} returned {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------
 // Manual WAL replication (leader + replica), pg server on the leader.
 // ---------------------------------------------------------------------
@@ -320,6 +327,123 @@ async fn manual_replica_multi_table_block_converges_atomically() {
         engine_count_table(&follower, "trades"),
         3,
         "replica alter-block rows lost or diverged"
+    );
+
+    pg.shutdown().await;
+    leader_node.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_replica_applies_disk_tx_dml_atomically() {
+    let secret = b"tx-repl-secret".to_vec();
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    leader.execute(CREATE_TRADES).expect("create");
+    leader
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+             ('2026-12-11 10:00:01', 'BBB', 2.0, 2)",
+        )
+        .expect("seed");
+    let seed_seq = lstate.applied_seq();
+    let leader_node = serve(Arc::clone(&leader), Arc::clone(&lstate), &secret, None).await;
+    let laddr = leader_node.repl_addr().unwrap().to_string();
+
+    let (follower, fstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    assert!(fstate.set_leader_addr(Some(laddr.clone())).is_ok());
+    let _fnode = serve(
+        Arc::clone(&follower),
+        Arc::clone(&fstate),
+        &secret,
+        Some(laddr.clone()),
+    )
+    .await;
+    wait_seq(&fstate, seed_seq, "follower (disk seed)");
+    let base_rows = vec![
+        vec![Some("AAA".to_string()), Some("1".to_string())],
+        vec![Some("BBB".to_string()), Some("2".to_string())],
+    ];
+    assert_eq!(
+        engine_text_rows(&follower, "SELECT sym, px FROM trades ORDER BY sym"),
+        base_rows
+    );
+
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&leader), pg_cfg)
+        .await
+        .expect("pg start");
+    let writer = connect(pg.local_addr()).await;
+
+    // Stage disk UPDATE + DELETE + INSERT: no WAL record until COMMIT.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE trades SET px = 9.0 WHERE sym = 'AAA'").await;
+    exec_ok(&writer, "DELETE FROM trades WHERE sym = 'BBB'").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'CCC', 3.0, 3)",
+    )
+    .await;
+    let seq_before_commit = lstate.applied_seq();
+    assert_eq!(
+        seq_before_commit, seed_seq,
+        "staged disk DML must not log before COMMIT"
+    );
+    assert_eq!(engine_count(&follower), 2, "follower saw staged disk DML");
+    assert_eq!(
+        engine_text_rows(&follower, "SELECT sym, px FROM trades ORDER BY sym"),
+        base_rows
+    );
+    assert_eq!(
+        engine_text_rows(&leader, "SELECT sym, px FROM trades ORDER BY sym"),
+        base_rows
+    );
+
+    exec_ok(&writer, "COMMIT").await;
+    let seq_after_commit = lstate.applied_seq();
+    assert!(
+        seq_after_commit > seq_before_commit,
+        "disk tx COMMIT must write one WAL record"
+    );
+    wait_seq(&fstate, seq_after_commit, "follower (disk tx commit)");
+    let committed_rows = vec![
+        vec![Some("AAA".to_string()), Some("9".to_string())],
+        vec![Some("CCC".to_string()), Some("3".to_string())],
+    ];
+    assert_eq!(
+        engine_text_rows(&leader, "SELECT sym, px FROM trades ORDER BY sym"),
+        committed_rows
+    );
+    assert_eq!(
+        engine_text_rows(&follower, "SELECT sym, px FROM trades ORDER BY sym"),
+        committed_rows,
+        "follower did not apply disk TxDmlCommit"
+    );
+
+    // Rollback writes no WAL records and leaves both nodes untouched.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE trades SET px = 77.0 WHERE sym = 'AAA'").await;
+    exec_ok(&writer, "DELETE FROM trades WHERE sym = 'CCC'").await;
+    exec_ok(&writer, "ROLLBACK").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        lstate.applied_seq(),
+        seq_after_commit,
+        "ROLLBACK logged disk tx DML"
+    );
+    assert_eq!(
+        engine_text_rows(&leader, "SELECT sym, px FROM trades ORDER BY sym"),
+        committed_rows
+    );
+    assert_eq!(
+        engine_text_rows(&follower, "SELECT sym, px FROM trades ORDER BY sym"),
+        committed_rows
     );
 
     pg.shutdown().await;
@@ -650,6 +774,125 @@ async fn raft_cluster_converges_on_committed_block_only() {
             engine_count_table(&node.eng(), "trades"),
             6,
             "node {} trades after alter-block",
+            node.id
+        );
+    }
+
+    pg.shutdown().await;
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_cluster_applies_disk_tx_dml_atomically() {
+    let mut cluster = Cluster::start(3).await;
+    let leader_idx = cluster.wait_leader(Duration::from_secs(20)).await;
+    let leader = cluster.nodes[leader_idx].eng();
+
+    leader.execute(CREATE_TRADES).expect("create on leader");
+    let created_seq = cluster.nodes[leader_idx].st().applied_seq();
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), created_seq, "create table");
+    }
+    leader
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+             ('2026-12-11 10:00:01', 'BBB', 2.0, 2)",
+        )
+        .expect("seed on leader");
+    let seed_seq = cluster.nodes[leader_idx].st().applied_seq();
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), seed_seq, "seed rows");
+    }
+    wait_all_counts(&cluster, 2, "seed").await;
+    let base_rows = vec![
+        vec![Some("AAA".to_string()), Some("1".to_string())],
+        vec![Some("BBB".to_string()), Some("2".to_string())],
+    ];
+    for node in &cluster.nodes {
+        assert_eq!(
+            engine_text_rows(&node.eng(), "SELECT sym, px FROM trades ORDER BY sym"),
+            base_rows,
+            "node {} seed rows",
+            node.id
+        );
+    }
+
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&leader), pg_cfg)
+        .await
+        .expect("pg start");
+    let writer = connect(pg.local_addr()).await;
+
+    // One Raft decision covers disk UPDATE + DELETE + INSERT; no node
+    // sees any effect before COMMIT.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE trades SET px = 9.0 WHERE sym = 'AAA'").await;
+    exec_ok(&writer, "DELETE FROM trades WHERE sym = 'BBB'").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'CCC', 3.0, 3)",
+    )
+    .await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-12 10:00:01', 'DDD', 4.0, 4)",
+    )
+    .await;
+    wait_all_counts(&cluster, 2, "staged disk dml (pre-commit)").await;
+    for node in &cluster.nodes {
+        assert_eq!(
+            engine_text_rows(&node.eng(), "SELECT sym, px FROM trades ORDER BY sym"),
+            base_rows,
+            "node {} saw staged disk DML before COMMIT",
+            node.id
+        );
+    }
+    assert_eq!(
+        cluster.nodes[leader_idx].st().applied_seq(),
+        seed_seq,
+        "staged disk DML logged before COMMIT"
+    );
+
+    exec_ok(&writer, "COMMIT").await;
+    wait_all_counts(&cluster, 3, "disk tx DML after commit").await;
+    let commit_seq = cluster.nodes[leader_idx].st().applied_seq();
+    assert!(commit_seq > seed_seq, "disk tx DML COMMIT must propose");
+    let expected = vec![
+        vec![Some("AAA".to_string()), Some("9".to_string())],
+        vec![Some("CCC".to_string()), Some("3".to_string())],
+        vec![Some("DDD".to_string()), Some("4".to_string())],
+    ];
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), commit_seq, "disk tx DML commit applied");
+        assert_eq!(
+            engine_text_rows(&node.eng(), "SELECT sym, px FROM trades ORDER BY sym"),
+            expected,
+            "node {} disk tx DML result",
+            node.id
+        );
+    }
+
+    // Rollback proposes nothing and leaves every node's rows intact.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE trades SET px = 77.0 WHERE sym = 'AAA'").await;
+    exec_ok(&writer, "DELETE FROM trades WHERE sym = 'CCC'").await;
+    exec_ok(&writer, "ROLLBACK").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        cluster.nodes[leader_idx].st().applied_seq(),
+        commit_seq,
+        "ROLLBACK proposed disk tx DML"
+    );
+    for node in &cluster.nodes {
+        assert_eq!(
+            engine_text_rows(&node.eng(), "SELECT sym, px FROM trades ORDER BY sym"),
+            expected,
+            "node {} changed by rolled-back disk DML",
             node.id
         );
     }

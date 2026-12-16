@@ -724,6 +724,19 @@ fn entry_row_count(entry: &RecordKind, plan: &Plan, seq: u64) -> u64 {
         RecordKind::DeleteCommit { table, .. } if plan.matches(table, seq) => 1,
         RecordKind::DeleteCommitMarker { table, .. } if plan.matches(table, seq) => 1,
         RecordKind::UpdateCommit { table, .. } if plan.matches(table, seq) => 1,
+        RecordKind::TxDmlCommit(commit) => commit
+            .tables
+            .iter()
+            .filter(|t| plan.matches(&t.table, seq))
+            .map(|t| {
+                let inserted: u64 = t
+                    .inserts
+                    .iter()
+                    .map(|ins| ins.columns.first().map_or(0, |c| c.len() as u64))
+                    .sum();
+                inserted + u64::from(!t.deletes.is_empty() || !t.updates.is_empty())
+            })
+            .sum(),
         RecordKind::AlterTable { table, .. } | RecordKind::DropTable { name: table }
             if event_matches(plan, table, seq) =>
         {
@@ -789,6 +802,29 @@ fn decode_entry(
                     skip_below,
                     out,
                 );
+            }
+        }
+        RecordKind::TxDmlCommit(commit) => {
+            for t in &commit.tables {
+                if !plan.matches(&t.table, seq) {
+                    continue;
+                }
+                for ins in &t.inserts {
+                    for row in columns_to_rows_defs(&ins.columns, Some(&plan.full_defs)) {
+                        emit_one(row, plan, seq, ordinal, skip_below, out)?;
+                    }
+                }
+                if !t.deletes.is_empty() || !t.updates.is_empty() {
+                    emit_control(
+                        'D',
+                        format!("rebase:{}:{seq}", t.table),
+                        plan,
+                        seq,
+                        ordinal,
+                        skip_below,
+                        out,
+                    );
+                }
             }
         }
         RecordKind::AlterTable { table, .. } | RecordKind::DropTable { name: table }
