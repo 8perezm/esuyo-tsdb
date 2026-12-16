@@ -2408,7 +2408,19 @@ Delivery rules (all as in PostgreSQL):
   not replayed to replicas or followers — in a replicated cluster a
   `NOTIFY` issued on the leader is not delivered to listeners on a
   replica. (The durable live feed is the
-  `COPY … WITH (SUBSCRIBE)` mechanism, covered separately.)
+  `COPY … WITH (SUBSCRIBE)` mechanism, covered separately.) Through
+  the read gateway, `LISTEN` pins the session to the leader backend
+  that registered it; the gateway relays backend frames only while
+  executing a client batch, so a gateway listener receives its
+  notifications at its next sync point rather than as an unsolicited
+  idle push. The pin lasts for the session (until `UNLISTEN *` or a
+  backend failure) and does not survive a leader failover: if the
+  pinned backend dies or stops being a healthy leader (e.g. it is
+  demoted to follower), the subscription is **lost** and every
+  subsequent statement on that gateway connection fails with SQLSTATE
+  `08006` until the client issues `UNLISTEN` (any channel or `*`),
+  which acknowledges the loss and lets the session continue; re-issue
+  `LISTEN` afterwards to subscribe again.
 
 `SELECT … FOR UPDATE / FOR NO KEY UPDATE / FOR SHARE / FOR KEY SHARE
 [OF table] [NOWAIT | SKIP LOCKED]` takes real locks in this engine —
