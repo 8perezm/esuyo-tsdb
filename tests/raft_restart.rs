@@ -198,6 +198,7 @@ impl Cluster {
                 node.eng(),
                 node.st(),
                 NodeConfig {
+                    allow_insecure_loopback: false,
                     secret: secret.clone(),
                     listen_addr: Some(raft_addr.clone()),
                     follow_addr: None,

@@ -578,6 +578,7 @@ async fn follower_copy_to_file_is_refused_before_touching_copy_dir() {
         Arc::clone(&leader),
         Arc::clone(&lstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: None,
@@ -595,6 +596,7 @@ async fn follower_copy_to_file_is_refused_before_touching_copy_dir() {
         Arc::clone(&follower),
         Arc::clone(&fstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: Some(laddr),

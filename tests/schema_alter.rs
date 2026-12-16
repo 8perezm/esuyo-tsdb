@@ -3183,6 +3183,7 @@ async fn n7_manual_follower_byte_comparison_variable_retype() {
         Arc::clone(&leader),
         Arc::clone(&lstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: None,
@@ -3200,6 +3201,7 @@ async fn n7_manual_follower_byte_comparison_variable_retype() {
         Arc::clone(&follower),
         Arc::clone(&fstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: Some(addr),

@@ -131,6 +131,7 @@ fn main() {
             Arc::clone(&leader),
             Arc::clone(&leader_state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: None,
@@ -157,6 +158,7 @@ fn main() {
             Arc::clone(&replica),
             Arc::clone(&replica_state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: Some(leader_addr),
@@ -183,6 +185,7 @@ fn main() {
             Arc::clone(&leader),
             Arc::clone(&leader_state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: None,
@@ -207,6 +210,7 @@ fn main() {
             Arc::clone(&replica),
             Arc::clone(&replica_state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: Some(leader_addr),
