@@ -1631,6 +1631,7 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Json => Type::JSON,
         SqlType::Jsonb => Type::JSONB,
         SqlType::Array(oid) => Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY),
+        SqlType::TypedText(oid, _) => Type::from_oid(oid).unwrap_or(Type::VARCHAR),
         SqlType::Null => Type::UNKNOWN,
     }
 }
@@ -1653,6 +1654,15 @@ fn pg_type_size(ty: SqlType) -> i16 {
         SqlType::Interval => 16,
         SqlType::Uuid => 16,
         SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => -1,
+        SqlType::TypedText(oid, _) => {
+            if oid == 19 {
+                64
+            } else if oid == 22 || oid == 30 {
+                -2
+            } else {
+                -1
+            }
+        }
     }
 }
 
@@ -1669,16 +1679,55 @@ fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
     }
 }
 
-/// `jsonb` and PostgreSQL arrays have real binary wire encodings that this
-/// engine does not produce: the cells hold the *text-format* representation.
-/// Reporting such a field as binary would send text bytes under a binary
-/// format code, which clients (e.g. psycopg's jsonb/array loaders) cannot
-/// decode. Report and encode them as text instead so the client's text
-/// loader is used. `json`'s binary representation is its raw text bytes,
-/// so it is safe to leave as binary.
+/// PostgreSQL `jsonb` binary is a version byte (1) followed by UTF-8 JSON
+/// text; arrays have the ndim/hasnull/elemtype/dims/elements binary layout
+/// (review M1). Only array/vector values whose element type we can encode
+/// honour a binary request; vectors (int2vector/oidvector) stay text-only
+/// because their binary layout is distinct and not produced here.
+fn array_elem_oid(array_oid: u32) -> Option<u32> {
+    Some(match array_oid {
+        1000 => 16,
+        1005 => 21,
+        1007 => 23,
+        1016 => 20,
+        1021 => 700,
+        1022 => 701,
+        1009 => 25,
+        1014 => 1042,
+        1015 => 1043,
+        1003 => 19,
+        1002 => 18,
+        1028 => 26,
+        1006 => 22,
+        1013 => 30,
+        2951 => 2950,
+        199 => 114,
+        3807 => 3802,
+        1231 => 1700,
+        1182 => 1082,
+        1183 => 1083,
+        1115 => 1114,
+        1185 => 1184,
+        1187 => 1186,
+        1270 => 1266,
+        1041 => 869,
+        2210 => 2205,
+        _ => return None,
+    })
+}
+
+fn array_binary_supported(array_oid: u32) -> bool {
+    matches!(
+        array_elem_oid(array_oid),
+        Some(16 | 21 | 23 | 20 | 26 | 700 | 701 | 25 | 1042 | 1043 | 19 | 18 | 114 | 3802 | 2950)
+    )
+}
+
 fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> FieldFormat {
     match ty {
-        SqlType::Jsonb | SqlType::Array(_) => FieldFormat::Text,
+        // Vectors keep their historical text representation.
+        SqlType::TypedText(oid, _) if oid == 22 || oid == 30 => FieldFormat::Text,
+        SqlType::Array(oid) if !array_binary_supported(oid) => FieldFormat::Text,
         _ => field_format(format, idx),
     }
 }
@@ -1730,6 +1779,16 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 SqlType::Json => (Type::JSON, -1),
                 SqlType::Jsonb => (Type::JSONB, -1),
                 SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
+                SqlType::TypedText(oid, _) => (
+                    Type::from_oid(oid).unwrap_or(Type::VARCHAR),
+                    if oid == 19 {
+                        64
+                    } else if oid == 22 || oid == 30 {
+                        -2
+                    } else {
+                        -1
+                    },
+                ),
                 _ => match col {
                     crate::ResultColumn::Bool(_) => (Type::BOOL, 1),
                     crate::ResultColumn::Short(_) => (Type::INT2, 2),
@@ -1755,6 +1814,7 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 .unwrap_or_else(|| format!("column{i}"));
             let typmod = match rs.column_types.get(i) {
                 Some(&SqlType::Numeric(tm)) => tm,
+                Some(&SqlType::TypedText(_, tm)) => tm,
                 _ => -1,
             };
             FieldInfo::new(
@@ -1973,6 +2033,124 @@ struct DataRowOwned {
     data: BytesMut,
 }
 
+/// Encode one binary element of a PostgreSQL array into `out`.
+fn encode_binary_elem(out: &mut BytesMut, s: &str, elem_oid: u32) -> bool {
+    match elem_oid {
+        16 => match s.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" | "1" => out.put_u8(1),
+            "f" | "false" | "0" => out.put_u8(0),
+            _ => return false,
+        },
+        21 => match s.trim().parse::<i16>() {
+            Ok(v) => out.put_i16(v),
+            Err(_) => return false,
+        },
+        23 => match s.trim().parse::<i32>() {
+            Ok(v) => out.put_i32(v),
+            Err(_) => return false,
+        },
+        20 => match s.trim().parse::<i64>() {
+            Ok(v) => out.put_i64(v),
+            Err(_) => return false,
+        },
+        26 => match s.trim().parse::<u32>() {
+            Ok(v) => out.put_u32(v),
+            Err(_) => return false,
+        },
+        700 => match s.trim().parse::<f32>() {
+            Ok(v) => out.put_f32(v),
+            Err(_) => return false,
+        },
+        701 => match s.trim().parse::<f64>() {
+            Ok(v) => out.put_f64(v),
+            Err(_) => return false,
+        },
+        2950 => {
+            let hex: Vec<u8> = s
+                .chars()
+                .filter(|c| *c != '-')
+                .collect::<String>()
+                .into_bytes();
+            if hex.len() != 32 {
+                return false;
+            }
+            for pair in hex.chunks(2) {
+                let hi = (pair[0] as char).to_digit(16);
+                let lo = (pair[1] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => out.put_u8(((h << 4) | l) as u8),
+                    _ => return false,
+                }
+            }
+        }
+        25 | 1042 | 1043 | 19 | 18 | 114 => out.put_slice(s.as_bytes()),
+        3802 => {
+            out.put_u8(1);
+            out.put_slice(s.as_bytes());
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Encode PostgreSQL binary array (1-dimension; empty input -> ndim 0).
+fn encode_binary_array_into(out: &mut BytesMut, text: &str, elem_oid: u32) -> bool {
+    let elems = match crate::sql::expr::parse_pg_array_literal(text) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    let ndim: i32 = if elems.is_empty() { 0 } else { 1 };
+    let hasnull: i32 = if elems.iter().any(|e| e.is_none()) {
+        1
+    } else {
+        0
+    };
+    out.put_i32(ndim);
+    out.put_i32(hasnull);
+    out.put_u32(elem_oid);
+    if ndim == 0 {
+        return true;
+    }
+    out.put_i32(elems.len() as i32);
+    out.put_i32(1);
+    for e in elems {
+        match e {
+            None => out.put_i32(-1),
+            Some(s) => {
+                let mut elem = BytesMut::new();
+                if !encode_binary_elem(&mut elem, &s, elem_oid) {
+                    return false;
+                }
+                out.put_i32(elem.len() as i32);
+                out.put_slice(&elem);
+            }
+        }
+    }
+    true
+}
+
+/// Encode a text-held value in binary according to the field OID: jsonb gets
+/// its version byte, arrays get the array binary layout, everything else is
+/// raw UTF-8 bytes. Returns false when the value cannot be encoded (the
+/// caller then emits NULL rather than malformed bytes).
+fn encode_binary_text_value(buf: &mut BytesMut, s: &str, oid: u32) -> bool {
+    if oid == 3802 {
+        buf.put_u8(1);
+        buf.put_slice(s.as_bytes());
+        return true;
+    }
+    if let Some(elem_oid) = array_elem_oid(oid) {
+        let mut tmp = BytesMut::new();
+        if !encode_binary_array_into(&mut tmp, s, elem_oid) {
+            return false;
+        }
+        buf.put_slice(&tmp);
+        return true;
+    }
+    buf.put_slice(s.as_bytes());
+    true
+}
+
 fn encode_field(
     buf: &mut BytesMut,
     value: &Value,
@@ -2001,7 +2179,11 @@ fn encode_field(
                 Type::FLOAT4 => buf.put_f32(*v as f32),
                 _ => buf.put_f64(*v),
             },
-            Value::Text(s) => buf.put_slice(s.as_bytes()),
+            Value::Text(s) => {
+                if !encode_binary_text_value(buf, s, field.datatype().oid()) {
+                    is_null = true;
+                }
+            }
             Value::Timestamp(ns) | Value::TimestampTz(ns) => {
                 let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                 buf.put_i64(us);
@@ -2218,7 +2400,10 @@ fn encode_field_from_column(
             crate::ResultColumn::Long(v) => match v.get(row_idx).copied().flatten() {
                 Some(x) => match field.datatype().oid() {
                     // D7 oid/xid/cid catalog columns are 4-byte uints in
-                    // PostgreSQL binary; asyncpg-style clients request them.
+                    // PostgreSQL binary; int2/int4 catalog columns encode at
+                    // their real width too (review M1/R6).
+                    21 => buf.put_i16(x as i16),
+                    23 => buf.put_i32(x as i32),
                     26..=28 => buf.put_u32(x as u32),
                     _ => buf.put_i64(x),
                 },
@@ -2268,7 +2453,11 @@ fn encode_field_from_column(
             },
             crate::ResultColumn::Text(_) | crate::ResultColumn::Symbol { .. } => {
                 match col.as_text_at(row_idx) {
-                    Some(Some(s)) => buf.put_slice(s.as_bytes()),
+                    Some(Some(s)) => {
+                        if !encode_binary_text_value(buf, s, field.datatype().oid()) {
+                            is_null = true;
+                        }
+                    }
                     _ => is_null = true,
                 }
             }
@@ -3342,9 +3531,20 @@ fn fields_from_select_plan(
                 SqlType::Json => (Type::JSON, -1),
                 SqlType::Jsonb => (Type::JSONB, -1),
                 SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
+                SqlType::TypedText(oid, _) => (
+                    Type::from_oid(oid).unwrap_or(Type::VARCHAR),
+                    if oid == 19 {
+                        64
+                    } else if oid == 22 || oid == 30 {
+                        -2
+                    } else {
+                        -1
+                    },
+                ),
             };
             let typmod = match ty {
                 SqlType::Numeric(tm) => tm,
+                SqlType::TypedText(_, tm) => tm,
                 _ => -1,
             };
             FieldInfo::new(
@@ -5449,6 +5649,10 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Real => (ColumnType::Real, -1),
                 SqlType::Float => (ColumnType::Float, -1),
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (ColumnType::Symbol, -1),
+                SqlType::TypedText(oid, tm) => (
+                    ColumnType::Symbol,
+                    crate::types::symbol_typmod_from_pg(oid, tm),
+                ),
                 SqlType::Timestamp => (ColumnType::Timestamp, -1),
                 SqlType::Date => (ColumnType::Timestamp, crate::types::DATE_TYPMOD),
                 SqlType::Time => (ColumnType::Timestamp, crate::types::TIME_TYPMOD),
@@ -9108,7 +9312,40 @@ mod tests {
     }
 
     #[test]
-    fn jsonb_and_array_fields_are_text_even_when_binary_is_requested() {
+    fn binary_jsonb_and_int2_array_wire_bytes() {
+        let mut b = BytesMut::new();
+        assert!(encode_binary_text_value(&mut b, "{\"a\":1}", 3802));
+        assert_eq!(&b[..], b"\x01{\"a\":1}");
+        let mut b = BytesMut::new();
+        assert!(encode_binary_text_value(&mut b, "{1,NULL,3}", 1005));
+        let mut exp = BytesMut::new();
+        exp.put_i32(1); // ndim
+        exp.put_i32(1); // hasnull
+        exp.put_u32(21); // elem type int2
+        exp.put_i32(3); // dim length
+        exp.put_i32(1); // lower bound
+        exp.put_i32(2);
+        exp.put_i16(1);
+        exp.put_i32(-1); // NULL element
+        exp.put_i32(2);
+        exp.put_i16(3);
+        assert_eq!(&b[..], &exp[..]);
+        // Empty array: ndim 0 header only.
+        let mut b = BytesMut::new();
+        assert!(encode_binary_text_value(&mut b, "{}", 1005));
+        let mut exp = BytesMut::new();
+        exp.put_i32(0);
+        exp.put_i32(0);
+        exp.put_u32(21);
+        assert_eq!(&b[..], &exp[..]);
+        // Unsupported element type is refused (no malformed bytes).
+        let mut b = BytesMut::new();
+        assert!(!encode_binary_text_value(&mut b, "{abc}", 1041));
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn jsonb_and_array_fields_honour_binary_requests() {
         // jsonb and PostgreSQL arrays have real binary encodings that this
         // engine does not produce: the cells hold text-format bytes. If a
         // client asks for binary format, the field must be reported (and
@@ -9137,8 +9374,8 @@ mod tests {
         };
         let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
         assert_eq!(fields[0].format(), FieldFormat::Binary); // json binary == raw text
-        assert_eq!(fields[1].format(), FieldFormat::Text); // jsonb
-        assert_eq!(fields[2].format(), FieldFormat::Text); // array
+        assert_eq!(fields[1].format(), FieldFormat::Binary); // jsonb: 0x01 + text
+        assert_eq!(fields[2].format(), FieldFormat::Binary); // int8[] binary layout
         assert_eq!(fields[3].format(), FieldFormat::Binary); // control
                                                              // And text mode is unchanged for every field.
         let fields = fields_from_result_set(&rs, None);

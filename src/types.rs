@@ -163,6 +163,242 @@ pub const TIME_TYPMOD: i32 = -1_083;
 /// (display in the session zone, OID 1184) differs.
 pub const TIMESTAMPTZ_TYPMOD: i32 = -1_184;
 
+/// Declared SQL type markers for columns physically stored as
+/// [`ColumnType::Symbol`].  The engine dictionary-encodes every string
+/// column, but PostgreSQL clients read `pg_attribute.atttypid` /
+/// `atttypmod` and the wire RowDescription to distinguish TEXT, VARCHAR(n),
+/// CHAR(n), JSON, JSONB, NAME and array columns.  Keeping the declared
+/// type in `ColumnDef.typmod` preserves the storage layout while making
+/// the catalog faithful (review finding R1).
+pub const SYMBOL_TEXT_TYPMOD: i32 = -2_000_001;
+pub const SYMBOL_VARCHAR_TYPMOD: i32 = -2_000_002;
+pub const SYMBOL_BPCHAR_TYPMOD: i32 = -2_000_003;
+pub const SYMBOL_JSON_TYPMOD: i32 = -2_000_004;
+pub const SYMBOL_JSONB_TYPMOD: i32 = -2_000_005;
+pub const SYMBOL_NAME_TYPMOD: i32 = -2_000_006;
+pub const SYMBOL_INT2VECTOR_TYPMOD: i32 = -2_000_007;
+pub const SYMBOL_OIDVECTOR_TYPMOD: i32 = -2_000_008;
+pub const SYMBOL_INT2ARRAY_TYPMOD: i32 = -2_000_009;
+
+const SYMBOL_VARCHAR_LEN_BASE: i32 = -2_100_000;
+const SYMBOL_BPCHAR_LEN_BASE: i32 = -2_200_000;
+const SYMBOL_ARRAY_OID_BASE: i32 = -3_000_000;
+const MAX_DECLARED_LEN: i32 = 100_000;
+
+/// Reverse of [`ColumnDef::pg_type_typmod`] for Symbol-backed columns.
+pub fn symbol_typmod_from_pg(oid: u32, tm: i32) -> i32 {
+    match oid {
+        25 => SYMBOL_TEXT_TYPMOD,
+        114 => SYMBOL_JSON_TYPMOD,
+        3802 => SYMBOL_JSONB_TYPMOD,
+        19 => SYMBOL_NAME_TYPMOD,
+        22 => SYMBOL_INT2VECTOR_TYPMOD,
+        30 => SYMBOL_OIDVECTOR_TYPMOD,
+        1042 => {
+            if tm >= 4 {
+                symbol_bpchar_typmod((tm - 4) as u32)
+            } else {
+                SYMBOL_BPCHAR_TYPMOD
+            }
+        }
+        1043 => {
+            if tm >= 4 {
+                symbol_varchar_typmod((tm - 4) as u32)
+            } else {
+                SYMBOL_VARCHAR_TYPMOD
+            }
+        }
+        1005 => SYMBOL_INT2ARRAY_TYPMOD,
+        other => symbol_array_typmod(other),
+    }
+}
+
+/// Typmod marker for a declared `VARCHAR(n)` column (stored as Symbol).
+pub fn symbol_varchar_typmod(len: u32) -> i32 {
+    SYMBOL_VARCHAR_LEN_BASE - len as i32
+}
+
+/// Typmod marker for a declared `CHAR(n)`/`BPCHAR(n)` column.
+pub fn symbol_bpchar_typmod(len: u32) -> i32 {
+    SYMBOL_BPCHAR_LEN_BASE - len as i32
+}
+
+/// Typmod marker for a declared array column, carrying its PostgreSQL
+/// array type OID (e.g. 1009 for `text[]`, 1016 for `bigint[]`).
+pub fn symbol_array_typmod(oid: u32) -> i32 {
+    SYMBOL_ARRAY_OID_BASE - oid as i32
+}
+
+/// Decoded declared type of a Symbol-backed column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredSymbolType {
+    Legacy,
+    Text,
+    Varchar(Option<u32>),
+    Bpchar(u32),
+    Json,
+    Jsonb,
+    Name,
+    Int2Vector,
+    OidVector,
+    Int2Array,
+    Array(u32),
+}
+
+/// Decode a `ColumnDef.typmod` on a Symbol column.
+pub fn decode_symbol_typmod(typmod: i32) -> DeclaredSymbolType {
+    match typmod {
+        SYMBOL_TEXT_TYPMOD => return DeclaredSymbolType::Text,
+        SYMBOL_VARCHAR_TYPMOD => return DeclaredSymbolType::Varchar(None),
+        SYMBOL_BPCHAR_TYPMOD => return DeclaredSymbolType::Bpchar(1),
+        SYMBOL_JSON_TYPMOD => return DeclaredSymbolType::Json,
+        SYMBOL_JSONB_TYPMOD => return DeclaredSymbolType::Jsonb,
+        SYMBOL_NAME_TYPMOD => return DeclaredSymbolType::Name,
+        SYMBOL_INT2VECTOR_TYPMOD => return DeclaredSymbolType::Int2Vector,
+        SYMBOL_OIDVECTOR_TYPMOD => return DeclaredSymbolType::OidVector,
+        SYMBOL_INT2ARRAY_TYPMOD => return DeclaredSymbolType::Int2Array,
+        _ => {}
+    }
+    if (SYMBOL_ARRAY_OID_BASE - 1_000_000..SYMBOL_ARRAY_OID_BASE).contains(&typmod) {
+        return DeclaredSymbolType::Array((SYMBOL_ARRAY_OID_BASE - typmod) as u32);
+    }
+    if (SYMBOL_BPCHAR_LEN_BASE - MAX_DECLARED_LEN..SYMBOL_BPCHAR_LEN_BASE).contains(&typmod) {
+        return DeclaredSymbolType::Bpchar((SYMBOL_BPCHAR_LEN_BASE - typmod) as u32);
+    }
+    if (SYMBOL_VARCHAR_LEN_BASE - MAX_DECLARED_LEN..SYMBOL_VARCHAR_LEN_BASE).contains(&typmod) {
+        return DeclaredSymbolType::Varchar(Some((SYMBOL_VARCHAR_LEN_BASE - typmod) as u32));
+    }
+    DeclaredSymbolType::Legacy
+}
+
+/// Whether a typmod is a valid Symbol declared-type marker.
+pub fn is_valid_symbol_typmod(typmod: i32) -> bool {
+    typmod == NUMERIC_UNCONSTRAINED || decode_symbol_typmod(typmod) != DeclaredSymbolType::Legacy
+}
+
+/// PostgreSQL type OID / typmod for a declared array OID derived from a
+/// base PostgreSQL type name. Used by `.schema` parsing.
+pub fn array_oid_for_elem_oid(elem: u32) -> Option<u32> {
+    Some(match elem {
+        16 => 1000,
+        21 => 1005,
+        23 => 1007,
+        20 => 1016,
+        700 => 1021,
+        701 => 1022,
+        25 | 1043 | 1042 | 19 => 1009,
+        1700 => 1231,
+        1082 => 1182,
+        1083 => 1183,
+        1114 => 1115,
+        1184 => 1185,
+        1186 => 1187,
+        1266 => 1270,
+        2950 => 2951,
+        114 => 199,
+        3802 => 3807,
+        _ => return None,
+    })
+}
+
+/// PostgreSQL element type OID for a common scalar type name; used for
+/// parsing `.schema` array tokens.
+fn scalar_oid_by_name(head: &str) -> Option<u32> {
+    Some(match head {
+        "bool" | "boolean" => 16,
+        "smallint" | "int2" => 21,
+        "integer" | "int" | "int4" => 23,
+        "bigint" | "long" | "int8" => 20,
+        "real" | "float4" => 700,
+        "double precision" | "double" | "float" | "float8" => 701,
+        "text" => 25,
+        "varchar" | "character varying" => 1043,
+        "bpchar" | "char" | "character" => 1042,
+        "name" => 19,
+        "json" => 114,
+        "jsonb" => 3802,
+        "numeric" | "decimal" => 1700,
+        "date" => 1082,
+        "time" => 1083,
+        "timestamp" => 1114,
+        "timestamptz" => 1184,
+        "interval" => 1186,
+        "uuid" => 2950,
+        "oid" => 26,
+        _ => return None,
+    })
+}
+
+/// Canonical PostgreSQL element type name for a common array type OID.
+pub fn pg_array_elem_name(array_oid: u32) -> Option<&'static str> {
+    Some(match array_oid {
+        1000 => "boolean",
+        1005 => "smallint",
+        1007 => "integer",
+        1016 => "bigint",
+        1021 => "real",
+        1022 => "double precision",
+        1009 => "text",
+        1014 => "character",
+        1015 => "character varying",
+        1231 => "numeric",
+        1182 => "date",
+        1183 => "time without time zone",
+        1115 => "timestamp without time zone",
+        1185 => "timestamp with time zone",
+        1187 => "interval",
+        1270 => "time with time zone",
+        2951 => "uuid",
+        199 => "json",
+        3807 => "jsonb",
+        1028 => "oid",
+        1003 => "name",
+        _ => return None,
+    })
+}
+
+/// Canonical `.schema` token for a declared Symbol type marker.
+fn symbol_typmod_token(kind: DeclaredSymbolType) -> Option<String> {
+    Some(match kind {
+        DeclaredSymbolType::Legacy => return None,
+        DeclaredSymbolType::Text => "text".to_string(),
+        DeclaredSymbolType::Varchar(None) => "varchar".to_string(),
+        DeclaredSymbolType::Varchar(Some(n)) => format!("varchar({n})"),
+        DeclaredSymbolType::Bpchar(n) => format!("char({n})"),
+        DeclaredSymbolType::Json => "json".to_string(),
+        DeclaredSymbolType::Jsonb => "jsonb".to_string(),
+        DeclaredSymbolType::Name => "name".to_string(),
+        DeclaredSymbolType::Int2Vector => "int2vector".to_string(),
+        DeclaredSymbolType::OidVector => "oidvector".to_string(),
+        DeclaredSymbolType::Int2Array => "int2[]".to_string(),
+        DeclaredSymbolType::Array(oid) => {
+            let base = match oid {
+                1000 => "bool",
+                1005 => "int2",
+                1007 => "integer",
+                1016 => "bigint",
+                1021 => "real",
+                1022 => "double precision",
+                1009 => "text",
+                1014 => "char",
+                1015 => "varchar",
+                1231 => "numeric",
+                1182 => "date",
+                1183 => "time",
+                1115 => "timestamp",
+                1185 => "timestamptz",
+                1187 => "interval",
+                1270 => "timetz",
+                2951 => "uuid",
+                199 => "json",
+                3807 => "jsonb",
+                other => return Some(format!("_oid_{other}")),
+            };
+            format!("{base}[]")
+        }
+    })
+}
+
 /// Encode a `numeric(p,s)` typmod the PostgreSQL way. Callers must
 /// have validated `p` in `1..=1000` and `s` in `-1000..=1000`
 /// (see [`validate_numeric_typmod`]).
@@ -278,7 +514,33 @@ impl ColumnType {
             Some(i) => (s[..i].trim(), s[i..].trim()),
             None => (s, ""),
         };
-        match head {
+        // Declared array tokens (`.schema` round-trip of Symbol-backed arrays).
+        if let Some(base) = s.strip_suffix("[]") {
+            let base = base.trim();
+            let (bhead, bparams) = match base.find('(') {
+                Some(i) => (base[..i].trim(), base[i..].trim()),
+                None => (base, ""),
+            };
+            if !bparams.is_empty() {
+                return Err(Error::InvalidColumnType(s.to_string()));
+            }
+            if bhead.eq_ignore_ascii_case("int2vector") {
+                return Ok((ColumnType::Symbol, SYMBOL_INT2ARRAY_TYPMOD));
+            }
+            if let Some(elem) = scalar_oid_by_name(&bhead.to_ascii_lowercase()) {
+                if let Some(array_oid) = array_oid_for_elem_oid(elem) {
+                    return Ok((ColumnType::Symbol, symbol_array_typmod(array_oid)));
+                }
+            }
+            if let Some(oid) = bhead.to_ascii_lowercase().strip_prefix("_oid_") {
+                if let Ok(oid) = oid.parse::<u32>() {
+                    return Ok((ColumnType::Symbol, symbol_array_typmod(oid)));
+                }
+            }
+            return Err(Error::InvalidColumnType(s.to_string()));
+        }
+        let lower_head = head.to_ascii_lowercase();
+        match lower_head.as_str() {
             "numeric" => Ok((ColumnType::Numeric, parse_numeric_params(params)?)),
             "date" if params.is_empty() => Ok((ColumnType::Timestamp, DATE_TYPMOD)),
             "time" if params.is_empty() => Ok((ColumnType::Timestamp, TIME_TYPMOD)),
@@ -289,6 +551,31 @@ impl ColumnType {
             "timestamp" if params.eq_ignore_ascii_case("(date)") => {
                 Ok((ColumnType::Timestamp, DATE_TYPMOD))
             }
+            "varchar" | "character varying" | "character" if params.is_empty() => {
+                Ok((ColumnType::Symbol, SYMBOL_VARCHAR_TYPMOD))
+            }
+            "varchar" | "character varying" | "character" | "bpchar" | "char"
+                if params.starts_with('(') && params.ends_with(')') =>
+            {
+                let n: u32 = params[1..params.len() - 1]
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::InvalidColumnType(s.to_string()))?;
+                if n == 0 || n > u32::MAX / 2 {
+                    return Err(Error::InvalidColumnType(s.to_string()));
+                }
+                if matches!(lower_head.as_str(), "bpchar" | "char" | "character") {
+                    Ok((ColumnType::Symbol, symbol_bpchar_typmod(n)))
+                } else {
+                    Ok((ColumnType::Symbol, symbol_varchar_typmod(n)))
+                }
+            }
+            "text" if params.is_empty() => Ok((ColumnType::Symbol, SYMBOL_TEXT_TYPMOD)),
+            "json" if params.is_empty() => Ok((ColumnType::Symbol, SYMBOL_JSON_TYPMOD)),
+            "jsonb" if params.is_empty() => Ok((ColumnType::Symbol, SYMBOL_JSONB_TYPMOD)),
+            "name" if params.is_empty() => Ok((ColumnType::Symbol, SYMBOL_NAME_TYPMOD)),
+            "int2vector" if params.is_empty() => Ok((ColumnType::Symbol, SYMBOL_INT2VECTOR_TYPMOD)),
+            "oidvector" if params.is_empty() => Ok((ColumnType::Symbol, SYMBOL_OIDVECTOR_TYPMOD)),
             _ if !params.is_empty() => Err(Error::InvalidColumnType(s.to_string())),
             "bool" => Ok((ColumnType::Bool, NUMERIC_UNCONSTRAINED)),
             "smallint" => Ok((ColumnType::Short, NUMERIC_UNCONSTRAINED)),
@@ -580,6 +867,100 @@ impl ColumnDef {
         self.ty == ColumnType::Timestamp && self.typmod != DATE_TYPMOD && self.typmod != TIME_TYPMOD
     }
 
+    /// Declared SQL type of a Symbol-backed column (TEXT, VARCHAR(n),
+    /// CHAR(n), JSON, JSONB, NAME, arrays, ...). Non-Symbol columns are
+    /// [`DeclaredSymbolType::Legacy`].
+    pub fn declared_symbol_type(&self) -> DeclaredSymbolType {
+        if self.ty == ColumnType::Symbol {
+            decode_symbol_typmod(self.typmod)
+        } else {
+            DeclaredSymbolType::Legacy
+        }
+    }
+
+    /// PostgreSQL `(atttypid, atttypmod)` for this column. Matches what
+    /// PostgreSQL reports for the equivalent declared DDL, including
+    /// `VARCHAR(n)`/`CHAR(n)` typmod `n + 4` and array type OIDs.
+    pub fn pg_type_typmod(&self) -> (u32, i32) {
+        if self.is_date() {
+            return (1082, -1);
+        }
+        if self.is_time() {
+            return (1083, -1);
+        }
+        if self.is_timestamptz() {
+            return (1184, -1);
+        }
+        match self.ty {
+            ColumnType::Bool => (16, -1),
+            ColumnType::Short => (21, -1),
+            ColumnType::Int => (23, -1),
+            ColumnType::Long => (20, -1),
+            ColumnType::Real => (700, -1),
+            ColumnType::Float => (701, -1),
+            ColumnType::Numeric => (1700, self.typmod),
+            ColumnType::Timestamp => (1114, -1),
+            ColumnType::Uuid => (2950, -1),
+            ColumnType::Symbol => match decode_symbol_typmod(self.typmod) {
+                DeclaredSymbolType::Legacy => (1043, -1),
+                DeclaredSymbolType::Text => (25, -1),
+                DeclaredSymbolType::Varchar(None) => (1043, -1),
+                DeclaredSymbolType::Varchar(Some(n)) => (1043, n as i32 + 4),
+                DeclaredSymbolType::Bpchar(n) => (1042, n as i32 + 4),
+                DeclaredSymbolType::Json => (114, -1),
+                DeclaredSymbolType::Jsonb => (3802, -1),
+                DeclaredSymbolType::Name => (19, -1),
+                DeclaredSymbolType::Int2Vector => (22, -1),
+                DeclaredSymbolType::OidVector => (30, -1),
+                DeclaredSymbolType::Int2Array => (1005, -1),
+                DeclaredSymbolType::Array(oid) => (oid, -1),
+            },
+        }
+    }
+
+    /// PostgreSQL canonical type name (`format_type` without typmod
+    /// decoration), e.g. `text`, `character varying`, `time without time
+    /// zone`, `text[]`.
+    pub fn pg_type_name(&self) -> String {
+        let (_, _) = self.pg_type_typmod();
+        if self.is_date() {
+            return "date".into();
+        }
+        if self.is_time() {
+            return "time without time zone".into();
+        }
+        if self.is_timestamptz() {
+            return "timestamp with time zone".into();
+        }
+        match self.ty {
+            ColumnType::Bool => "boolean".into(),
+            ColumnType::Short => "smallint".into(),
+            ColumnType::Int => "integer".into(),
+            ColumnType::Long => "bigint".into(),
+            ColumnType::Real => "real".into(),
+            ColumnType::Float => "double precision".into(),
+            ColumnType::Numeric => "numeric".into(),
+            ColumnType::Timestamp => "timestamp without time zone".into(),
+            ColumnType::Uuid => "uuid".into(),
+            ColumnType::Symbol => match decode_symbol_typmod(self.typmod) {
+                DeclaredSymbolType::Legacy => "varchar".into(),
+                DeclaredSymbolType::Text => "text".into(),
+                DeclaredSymbolType::Varchar(None) => "character varying".into(),
+                DeclaredSymbolType::Varchar(Some(n)) => format!("character varying({n})"),
+                DeclaredSymbolType::Bpchar(n) => format!("character({n})"),
+                DeclaredSymbolType::Json => "json".into(),
+                DeclaredSymbolType::Jsonb => "jsonb".into(),
+                DeclaredSymbolType::Name => "name".into(),
+                DeclaredSymbolType::Int2Vector => "int2vector".into(),
+                DeclaredSymbolType::OidVector => "oidvector".into(),
+                DeclaredSymbolType::Int2Array => "smallint[]".into(),
+                DeclaredSymbolType::Array(oid) => {
+                    format!("{}[]", pg_array_elem_name(oid).unwrap_or("text"))
+                }
+            },
+        }
+    }
+
     /// Precision of a constrained `numeric(p,s)` column; `None` for
     /// unconstrained numeric and all other types.
     pub fn precision(&self) -> Option<u16> {
@@ -727,6 +1108,7 @@ pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
                 column.typmod,
                 DATE_TYPMOD | TIME_TYPMOD | TIMESTAMPTZ_TYPMOD
             ) && column.ty == ColumnType::Timestamp => {}
+            ColumnType::Symbol if is_valid_symbol_typmod(column.typmod) => {}
             _ if column.typmod != NUMERIC_UNCONSTRAINED => {
                 return Err(Error::InvalidSchemaFile(format!(
                     "typmod {} on non-numeric column {:?}",
@@ -949,6 +1331,11 @@ fn format_column(column: &ColumnDef, v2: bool) -> String {
         out.push_str("time");
     } else if column.ty == ColumnType::Timestamp && column.typmod == TIMESTAMPTZ_TYPMOD {
         out.push_str("timestamptz");
+    } else if column.ty == ColumnType::Symbol {
+        match symbol_typmod_token(decode_symbol_typmod(column.typmod)) {
+            Some(token) => out.push_str(&token),
+            None => out.push_str(column.ty.as_str()),
+        }
     } else {
         out.push_str(column.ty.as_str());
     }
@@ -1496,7 +1883,18 @@ mod tests {
             assert_eq!(def.precision(), None);
             assert_eq!(def.scale(), 0);
         }
-        assert!(ColumnType::parse("varchar").is_err());
+        // review-catalog3 R1: declared Symbol types (varchar/text/json/...)
+        // round-trip through the .schema parser with their typmod marker,
+        // while genuinely unknown type names still error.
+        assert_eq!(
+            ColumnType::parse_with_typmod("varchar").expect("declared varchar"),
+            (ColumnType::Symbol, SYMBOL_VARCHAR_TYPMOD)
+        );
+        assert_eq!(
+            ColumnType::parse_with_typmod("text").expect("declared text"),
+            (ColumnType::Symbol, SYMBOL_TEXT_TYPMOD)
+        );
+        assert!(ColumnType::parse("no_such_type").is_err());
         // `guid` is an accepted type-name alias that normalises to `uuid`.
         assert_eq!(
             ColumnType::parse("guid").expect("guid alias"),

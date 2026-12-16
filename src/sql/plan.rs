@@ -2327,6 +2327,45 @@ fn checked_numeric_typmod(ty: ColumnType, typmod: i32) -> Result<i32> {
     })
 }
 
+/// Declared Symbol-column typmod marker for a CREATE/ALTER column
+/// definition (review finding R1). Returns `None` for legacy SYMBOL
+/// columns and non-Symbol types.
+fn declared_symbol_typmod(dt: &sast::DataType) -> Option<i32> {
+    use crate::types::*;
+    let printed = dt.to_string().to_ascii_uppercase();
+    let trimmed = printed.trim();
+    if let Ok(SqlType::Array(oid)) = sql_type_from_data_type(dt) {
+        return Some(symbol_array_typmod(oid));
+    }
+    let (head_raw, params) = match trimmed.find('(') {
+        Some(i) => (trimmed[..i].trim(), Some(trimmed[i..].trim())),
+        None => (trimmed, None),
+    };
+    let head = head_raw.rsplit('.').next().unwrap_or(head_raw).trim();
+    let length = || -> Option<u32> {
+        let p = params?;
+        if !p.starts_with('(') || !p.ends_with(')') {
+            return None;
+        }
+        p[1..p.len() - 1].trim().parse::<u32>().ok()
+    };
+    match (head, params.is_some()) {
+        ("TEXT", false) => Some(SYMBOL_TEXT_TYPMOD),
+        ("JSON", false) => Some(SYMBOL_JSON_TYPMOD),
+        ("JSONB", false) => Some(SYMBOL_JSONB_TYPMOD),
+        ("NAME", false) => Some(SYMBOL_NAME_TYPMOD),
+        ("INT2VECTOR", false) => Some(SYMBOL_INT2VECTOR_TYPMOD),
+        ("OIDVECTOR", false) => Some(SYMBOL_OIDVECTOR_TYPMOD),
+        ("VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING", false) => Some(SYMBOL_VARCHAR_TYPMOD),
+        ("VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING", true) => {
+            Some(symbol_varchar_typmod(length()?))
+        }
+        ("CHAR" | "CHARACTER" | "BPCHAR", false) => Some(SYMBOL_BPCHAR_TYPMOD),
+        ("CHAR" | "CHARACTER" | "BPCHAR", true) => Some(symbol_bpchar_typmod(length()?)),
+        _ => None,
+    }
+}
+
 fn plan_create(
     engine: &crate::Engine,
     ct: &sast::CreateTable,
@@ -2418,17 +2457,22 @@ fn plan_create(
                     // NOT NULL by the catalog views (see pg_compat.rs).
                 }
                 _ => {
-                    // `REFERENCES <table>(<cols>)` (and other metadata-only
-                    // column options clients emit in DDL) are accepted as
-                    // no-ops so CREATE TABLE succeeds (N13). They are not
-                    // enforced and do not yet produce FK catalog metadata.
+                    // REFERENCES / FOREIGN KEY constraints are refused loudly
+                    // (review R3): this engine has no FK enforcement or FK
+                    // catalog metadata, so accepting them silently would let
+                    // a schema diverge from PostgreSQL. SQLSTATE 0A000
+                    // (feature_not_supported) matches `Error::Unsupported`.
                     let text = opt.option.to_string().to_ascii_uppercase();
-                    if !text.contains("REFERENCES") && !text.contains("FOREIGN KEY") {
+                    if text.contains("REFERENCES") || text.contains("FOREIGN KEY") {
                         return unsupported(format!(
-                            "column options on {:?} in CREATE TABLE",
+                            "REFERENCES/FOREIGN KEY constraint on column {:?} (foreign keys are not supported)",
                             col.name.value
                         ));
                     }
+                    return unsupported(format!(
+                        "column options on {:?} in CREATE TABLE",
+                        col.name.value
+                    ));
                 }
             }
         }
@@ -2438,6 +2482,11 @@ fn plan_create(
             .ok_or_else(|| Error::Unsupported(format!("column type {}", col.data_type)))?;
         let typmod =
             checked_numeric_typmod(storage_ty, sql_ty.typmod().unwrap_or(NUMERIC_UNCONSTRAINED))?;
+        let typmod = if storage_ty == ColumnType::Symbol {
+            declared_symbol_typmod(&col.data_type).unwrap_or(typmod)
+        } else {
+            typmod
+        };
         // Serial pseudo-types (design §10.1): the column is the integer
         // storage type plus an owned sequence default. The seq id is
         // derived from the stable table id + column id, so it survives
@@ -2700,6 +2749,8 @@ fn rewrite_scalar_placeholders(
 /// builtin arm lands here too; the registry-enumeration test in
 /// this module's tests refuses CREATE for every name.
 pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
+    "__array_elem",
+    "__expandarray_record",
     "__json_get",
     "__json_get_text",
     "abs",
@@ -2902,6 +2953,7 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "second",
     "seconds",
     "session_user",
+    "set_config",
     "setval",
     "shobj_description",
     "sign",
@@ -2967,6 +3019,8 @@ fn is_builtin_function_name(name: &str) -> bool {
         name,
         "abs"
             | "acos"
+            | "__array_elem"
+            | "__expandarray_record"
             | "array_length"
             | "array_to_string"
             | "array_upper"
@@ -3141,6 +3195,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "second"
             | "seconds"
             | "session_user"
+            | "set_config"
             | "setval"
             | "shobj_description"
             | "sign"
@@ -3771,6 +3826,11 @@ fn alter_storage_ty(dt: &sast::DataType) -> Result<(ColumnType, i32)> {
         .ok_or_else(|| Error::Unsupported(format!("column type {dt}")))?;
     let typmod =
         checked_numeric_typmod(storage_ty, sql_ty.typmod().unwrap_or(NUMERIC_UNCONSTRAINED))?;
+    let typmod = if storage_ty == ColumnType::Symbol {
+        declared_symbol_typmod(dt).unwrap_or(typmod)
+    } else {
+        typmod
+    };
     Ok((storage_ty, typmod))
 }
 
@@ -9549,6 +9609,42 @@ fn expand_wildcard(
 
 /// Default output name for an unaliased projection item.
 fn default_output_name(ast: &AstExpr, planned: &Expr) -> String {
+    // PostgreSQL labels an unaliased cast projection with the canonical
+    // type alias (`SELECT 1::integer` -> `int4`, `'x'::text` -> `text`),
+    // not the source spelling (review M3).
+    if let AstExpr::Cast { data_type, .. } = ast {
+        let printed = data_type.to_string().to_ascii_lowercase();
+        let head_full = printed.split('(').next().unwrap_or("").trim();
+        let head = head_full.rsplit('.').next().unwrap_or(head_full).trim();
+        let label = match head {
+            "boolean" | "bool" => "bool",
+            "smallint" | "int2" => "int2",
+            "integer" | "int" | "int4" => "int4",
+            "bigint" | "int8" => "int8",
+            "real" | "float4" => "float4",
+            "double precision" | "float8" | "double" | "float" => "float8",
+            "text" => "text",
+            "character varying" | "varchar" => "varchar",
+            "character" | "char" | "bpchar" => "bpchar",
+            "timestamp without time zone" | "timestamp" => "timestamp",
+            "timestamp with time zone" | "timestamptz" => "timestamptz",
+            "time without time zone" | "time" => "time",
+            "time with time zone" | "timetz" => "timetz",
+            "date" => "date",
+            "numeric" | "decimal" => "numeric",
+            "interval" => "interval",
+            "uuid" => "uuid",
+            "json" => "json",
+            "jsonb" => "jsonb",
+            "name" => "name",
+            "oid" => "oid",
+            "regclass" => "regclass",
+            "regtype" => "regtype",
+            "regproc" => "regproc",
+            other => other,
+        };
+        return label.to_string();
+    }
     match planned {
         Expr::Column { name, .. } => name.clone(),
         Expr::Aggregate { .. } => {
@@ -10228,7 +10324,11 @@ fn is_textish(ty: SqlType) -> bool {
     // functions accept them wherever a text argument is expected.
     matches!(
         ty,
-        SqlType::Text | SqlType::Symbol | SqlType::Null | SqlType::Array(_)
+        SqlType::Text
+            | SqlType::Symbol
+            | SqlType::TypedText(_, _)
+            | SqlType::Null
+            | SqlType::Array(_)
     )
 }
 
@@ -14710,6 +14810,10 @@ impl<'a> ExprPlanner<'a> {
                 arity((1, 2))?;
                 SqlType::Text
             }
+            "set_config" => {
+                arity((3, 3))?;
+                SqlType::Text
+            }
             "pg_get_userbyid" => {
                 arity((1, 1))?;
                 SqlType::Text
@@ -14793,6 +14897,14 @@ impl<'a> ExprPlanner<'a> {
             }
             "pg_get_indexdef" => {
                 arity((1, 3))?;
+                SqlType::Text
+            }
+            "__array_elem" => {
+                arity((2, 2))?;
+                SqlType::Long
+            }
+            "__expandarray_record" => {
+                arity((2, 2))?;
                 SqlType::Text
             }
             "pg_get_function_result"

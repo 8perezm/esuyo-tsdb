@@ -184,14 +184,27 @@ async fn n10_unnest_ordinality_order() {
     );
 }
 
-/// N13: standard column constraints in DDL are accepted.
+/// N13: standard column constraints in DDL are accepted; REFERENCES is
+/// refused loudly (review-catalog3 R3: no FK enforcement/metadata).
 #[tokio::test(flavor = "multi_thread")]
 async fn n13_column_constraints_accepted() {
     let (client, _server) = start(&[]).await;
-    client
+    // References must fail with feature_not_supported rather than being
+    // silently accepted and ignored.
+    let err = client
         .simple_query("CREATE TABLE px (ts TIMESTAMP NOT NULL, id LONG REFERENCES px(id))")
         .await
-        .expect("CREATE TABLE with NOT NULL and REFERENCES");
+        .expect_err("REFERENCES must be refused");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.to_ascii_lowercase().contains("not supported")
+            || msg.to_ascii_lowercase().contains("references"),
+        "REFERENCES error should be explicit: {msg}"
+    );
+    client
+        .simple_query("CREATE TABLE px (ts TIMESTAMP NOT NULL, id LONG)")
+        .await
+        .expect("CREATE TABLE with NOT NULL");
     client
         .simple_query("ALTER TABLE px ALTER COLUMN ts SET NOT NULL")
         .await
@@ -568,9 +581,9 @@ async fn asyncpg_pg_type_rows_present() {
     let cases = [
         ("char", 18, 0),
         ("int2vector", 22, 21),
-        ("int2[]", 1005, 21),
+        ("_int2", 1005, 21),
         ("oidvector", 30, 26),
-        ("oid[]", 1028, 26),
+        ("_oid", 1028, 26),
         ("inet", 869, 0),
     ];
     for (name, oid, elem) in cases {
@@ -713,18 +726,22 @@ async fn tz_n9_parameter_type_inference() {
             .unwrap_or_else(|e| panic!("prepare {sql}: {e}"));
         assert_eq!(p.param_types, vec![want], "{sql}: {p:?}");
     }
-    // Edge: no inferrable context stays unknown. Non-temporal column
-    // comparisons keep the historical untyped-text behaviour.
-    for sql in [
-        "SELECT $1",
-        "SELECT sym FROM tzp WHERE d = $1",
-        "SELECT sym FROM tzp WHERE tm = $1",
+    // review-catalog3 R2: DATE/TIME column comparisons now infer their real
+    // declared OIDs (1082/1083) instead of leaving the parameter unknown.
+    for (sql, want) in [
+        ("SELECT sym FROM tzp WHERE d = $1", Some(1082)),
+        ("SELECT sym FROM tzp WHERE tm = $1", Some(1083)),
     ] {
         let p = engine
             .prepare(sql)
             .unwrap_or_else(|e| panic!("prepare {sql}: {e}"));
-        assert_eq!(p.param_types, vec![None], "{sql}: {p:?}");
+        assert_eq!(p.param_types, vec![want], "{sql}: {p:?}");
     }
+    // Edge: no inferrable context stays unknown.
+    let p = engine
+        .prepare("SELECT $1")
+        .unwrap_or_else(|e| panic!("prepare $1: {e}"));
+    assert_eq!(p.param_types, vec![None], "SELECT $1: {p:?}");
     // Edge: an explicit client hint wins over inference.
     let p = engine
         .prepare_typed("SELECT sym FROM tzp WHERE ts >= $1", &[Some(1114)])

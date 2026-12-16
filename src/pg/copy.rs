@@ -4185,6 +4185,7 @@ mod tests {
                                     crate::SqlType::Uuid => ColumnType::Uuid,
                                     crate::SqlType::Json
                                     | crate::SqlType::Jsonb
+                                    | crate::SqlType::TypedText(_, _)
                                     | crate::SqlType::Array(_) => ColumnType::Symbol,
                                 },
                             )

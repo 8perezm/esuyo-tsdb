@@ -563,6 +563,19 @@ pub fn sql_type_name(ty: SqlType) -> String {
         SqlType::Float => "double precision".to_string(),
         SqlType::Symbol => "text".to_string(),
         SqlType::Text => "text".to_string(),
+        SqlType::TypedText(oid, _) => match oid {
+            25 => "text".to_string(),
+            1043 => "character varying".to_string(),
+            1042 => "character".to_string(),
+            19 => "name".to_string(),
+            114 => "json".to_string(),
+            3802 => "jsonb".to_string(),
+            22 => "int2vector".to_string(),
+            30 => "oidvector".to_string(),
+            other => crate::types::pg_array_elem_name(other)
+                .map(|e| format!("{e}[]"))
+                .unwrap_or_else(|| "text".to_string()),
+        },
         SqlType::Timestamp => "timestamp".to_string(),
         SqlType::Date => "date".to_string(),
         SqlType::Time => "time".to_string(),
@@ -595,7 +608,9 @@ pub fn dummy_literal_sql(ty: SqlType) -> String {
         SqlType::Bool => "false".to_string(),
         SqlType::Short | SqlType::Int | SqlType::Long => "0".to_string(),
         SqlType::Real | SqlType::Float => "0.0".to_string(),
-        SqlType::Symbol | SqlType::Text | SqlType::Null => "''".to_string(),
+        SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null => {
+            "''".to_string()
+        }
         SqlType::Timestamp => "'1970-01-01'::timestamp".to_string(),
         SqlType::Date => "'1970-01-01'::date".to_string(),
         SqlType::Time => "'00:00:00'::time".to_string(),
@@ -625,6 +640,7 @@ pub fn sql_type_oid(ty: SqlType) -> i64 {
         SqlType::Real => 700,
         SqlType::Float => 701,
         SqlType::Text | SqlType::Symbol => 25,
+        SqlType::TypedText(oid, _) => i64::from(oid),
         SqlType::Timestamp => 1114,
         SqlType::Date => 1082,
         SqlType::Time => 1083,

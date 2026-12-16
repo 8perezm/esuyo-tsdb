@@ -168,6 +168,26 @@ fn compound(qual: &str, col: &str) -> sast::Expr {
     sast::Expr::CompoundIdentifier(vec![ident(qual), ident(col)])
 }
 
+fn mk_call(fname: &str, args: Vec<sast::Expr>) -> sast::Expr {
+    sast::Expr::Function(sast::Function {
+        name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(ident(fname))]),
+        args: sast::FunctionArguments::List(sast::FunctionArgumentList {
+            args: args
+                .into_iter()
+                .map(|a| sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(a)))
+                .collect(),
+            clauses: Vec::new(),
+            duplicate_treatment: None,
+        }),
+        over: None,
+        filter: None,
+        within_group: Vec::new(),
+        null_treatment: None,
+        parameters: sast::FunctionArguments::None,
+        uses_odbc_syntax: false,
+    })
+}
+
 fn binop(l: sast::Expr, op: sast::BinaryOperator, r: sast::Expr) -> sast::Expr {
     sast::Expr::BinaryOp {
         left: Box::new(l),
@@ -3410,7 +3430,17 @@ impl Rewriter {
                     if let Some((_, a)) = call_args(x) {
                         if a.len() == 1 {
                             if let Some(pos) = args.iter().position(|(old, _, _)| *old == a[0]) {
-                                *x = compound(&aliases[pos], "attnum");
+                                // Bare `_pg_expandarray(key)` projection
+                                // (pgjdbc's KEYS column): render the
+                                // `(attnum, ordinality)` record text rather
+                                // than a bare integer (review R4).
+                                *x = mk_call(
+                                    "__expandarray_record",
+                                    vec![
+                                        compound(&aliases[pos], "attnum"),
+                                        compound(&aliases[pos], "ordinality"),
+                                    ],
+                                );
                             }
                         }
                     }

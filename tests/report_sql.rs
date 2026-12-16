@@ -86,10 +86,10 @@ fn pivot_standard_explicit_list() {
                     vec![
                         SqlType::Date,
                         SqlType::Float,
-                        // String GROUP BY keys are inferred as SYMBOL by
-                        // the aggregate planner; both are VARCHAR (1043)
-                        // on the wire, so Describe types match PostgreSQL.
-                        SqlType::Symbol,
+                        // review-catalog3 R1: a TEXT-declared GROUP BY key
+                        // preserves its declared type (OID 25) instead of
+                        // flattening to legacy Symbol.
+                        SqlType::TypedText(25, -1),
                         SqlType::Long,
                         SqlType::Long
                     ]

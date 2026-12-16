@@ -19735,7 +19735,10 @@ fn compute_gids(
 
         // Single text-ish key over a materialized text vector or a
         // constant: probe with `&str`, clone the string only on miss.
-        let textish = matches!(plan.group_by[0].ty(), SqlType::Text | SqlType::Symbol);
+        let textish = matches!(
+            plan.group_by[0].ty(),
+            SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+        );
         if textish {
             match &keycols[0] {
                 KeyCol::Text(values) => {
@@ -20036,7 +20039,10 @@ enum AggMode {
 }
 
 fn is_textish_key(e: &Expr) -> bool {
-    matches!(e.ty(), SqlType::Text | SqlType::Symbol)
+    matches!(
+        e.ty(),
+        SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+    )
         && !matches!(
             e,
             Expr::Column {
@@ -20077,7 +20083,10 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     }
     if plan.aggregates.iter().any(|d| {
         matches!(d.func, AggFunc::Min | AggFunc::Max)
-            && matches!(d.ty, SqlType::Text | SqlType::Symbol)
+            && matches!(
+                d.ty,
+                SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+            )
     }) {
         return AggMode::Generic;
     }
@@ -21742,6 +21751,15 @@ impl SymRank {
 /// Symbol ids -> dictionary-carrying result column: copies the
 /// `u32` ids only (no per-row string allocation, no dictionary
 /// locks); text resolves on demand from the snapshot arena.
+/// Resolve one symbol id into owned text (`SYMBOL_NULL` -> NULL).
+fn decode_symbol_text(id: u32, dict: &SymSnapshot) -> Option<String> {
+    if id == SYMBOL_NULL {
+        None
+    } else {
+        dict.get_str(id).map(|s| s.to_string())
+    }
+}
+
 fn symbol_slice_to_column(s: &[u32], dict: &SymSnapshot) -> ResultColumn {
     ResultColumn::from_symbol_ids(
         s.iter()
@@ -21757,7 +21775,10 @@ fn vector_to_result_column(
     len: usize,
     dict: &SymSnapshot,
 ) -> ResultColumn {
-    let expected_text = matches!(ty, SqlType::Symbol | SqlType::Text | SqlType::Null);
+    let expected_text = matches!(
+        ty,
+        SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null
+    );
     let col = match v {
         Vector::Const(value) => {
             let mut col = ResultColumn::empty_for_type(ty);
@@ -24919,11 +24940,11 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
             | (RelCol::Timestamp(_), SqlType::Timestamp)
             | (
                 RelCol::Symbol(_),
-                SqlType::Symbol | SqlType::Text | SqlType::Null
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null
             )
             | (
                 RelCol::Text(_),
-                SqlType::Symbol | SqlType::Text | SqlType::Null
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null
             )
             | (RelCol::Numeric(_), SqlType::Numeric(_))
             | (RelCol::Uuid(_), SqlType::Uuid)
@@ -25010,12 +25031,14 @@ fn relcol_to_result_column(
                 .map(|&x| if x == i64::MIN { None } else { Some(x) })
                 .collect(),
         ),
-        (RelCol::Symbol(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
-            symbol_slice_to_column(&v[..n.min(v.len())], dict)
-        }
-        (RelCol::Text(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
-            ResultColumn::Text(v[..n.min(v.len())].to_vec())
-        }
+        (
+            RelCol::Symbol(v),
+            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null,
+        ) => symbol_slice_to_column(&v[..n.min(v.len())], dict),
+        (
+            RelCol::Text(v),
+            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null,
+        ) => ResultColumn::Text(v[..n.min(v.len())].to_vec()),
         (RelCol::Numeric(v), SqlType::Numeric(_)) => {
             ResultColumn::Numeric(v[..n.min(v.len())].to_vec())
         }
@@ -25662,17 +25685,20 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
-        SqlType::Symbol | SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-            RelCol::Text(
-                vals.iter()
-                    .map(|v| match v {
-                        Value::Text(s) => Some(s.clone()),
-                        Value::Null => None,
-                        other => other.to_text(),
-                    })
-                    .collect(),
-            )
-        }
+        SqlType::Symbol
+        | SqlType::Text
+        | SqlType::TypedText(_, _)
+        | SqlType::Json
+        | SqlType::Jsonb
+        | SqlType::Array(_) => RelCol::Text(
+            vals.iter()
+                .map(|v| match v {
+                    Value::Text(s) => Some(s.clone()),
+                    Value::Null => None,
+                    other => other.to_text(),
+                })
+                .collect(),
+        ),
         SqlType::Numeric(_) => RelCol::Numeric(
             vals.iter()
                 .map(|v| match v {
@@ -28432,7 +28458,9 @@ fn compute_window_columns_generic(
                                     }
                                     let vals: Vec<Value> =
                                         items.into_iter().map(|(v, _)| v).collect();
-                                    Value::Text(format_pg_array_literal(&vals))
+                                    let elem_ty =
+                                        def.arg.as_ref().map_or(SqlType::Null, |a| a.ty());
+                                    Value::Text(format_pg_array_literal(&vals, elem_ty))
                                 }
                                 None => Value::Null,
                             };
@@ -29174,6 +29202,7 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .map(ResultColumn::Interval),
         SqlType::Symbol
         | SqlType::Text
+        | SqlType::TypedText(_, _)
         | SqlType::Null
         | SqlType::Json
         | SqlType::Jsonb
@@ -32631,6 +32660,7 @@ fn literal_for_type(value: Value, ty: SqlType) -> Expr {
             | (SqlType::Float, Value::Float(_))
             | (SqlType::Text, Value::Text(_))
             | (SqlType::Symbol, Value::Text(_))
+            | (SqlType::TypedText(_, _), Value::Text(_))
             | (SqlType::Timestamp, Value::Timestamp(_))
             | (SqlType::Null, _)
     );
@@ -33006,9 +33036,11 @@ impl RelCol {
             // Materialised INTERVAL results travel as PG text (the
             // scalar evaluator parses it back where compared).
             SqlType::Interval => RelCol::Text(Vec::new()),
-            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-                RelCol::Text(Vec::new())
-            }
+            SqlType::Text
+            | SqlType::TypedText(_, _)
+            | SqlType::Json
+            | SqlType::Jsonb
+            | SqlType::Array(_) => RelCol::Text(Vec::new()),
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
             SqlType::Uuid => RelCol::Uuid(Vec::new()),
         }
@@ -33321,7 +33353,12 @@ fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Decimal> {
 }
 
 /// Append the kept rows of one storage slice to a relation column.
-fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[bool]>) {
+fn append_slice_rows(
+    col: &mut RelCol,
+    slice: &ColumnSlice<'_>,
+    mask: Option<&[bool]>,
+    dict: &SymSnapshot,
+) {
     let n = match slice {
         ColumnSlice::Bool(v) => v.len(),
         ColumnSlice::Short(v) => v.len(),
@@ -33433,6 +33470,22 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
                 for (i, &x) in v.iter().enumerate() {
                     if m.get(i).copied().unwrap_or(false) {
                         out.push(x);
+                    }
+                }
+            }
+        }
+        // Declared TEXT/VARCHAR columns are physically stored as
+        // symbol ids (review-catalog3 R1 keeps their declared type on
+        // the plan while storage stays Symbol). Resolve ids through the
+        // query dictionary when materialising into a text relation.
+        (RelCol::Text(out), ColumnSlice::Symbol(v)) => {
+            if keep_all {
+                out.extend(v.iter().map(|&x| decode_symbol_text(x, dict)));
+            } else {
+                let m = mask.unwrap_or(&[]);
+                for (i, &x) in v.iter().enumerate() {
+                    if m.get(i).copied().unwrap_or(false) {
+                        out.push(decode_symbol_text(x, dict));
                     }
                 }
             }
@@ -33677,7 +33730,7 @@ fn materialize_table(
                     match gathered.get(idx).and_then(|g| g.as_ref()) {
                         Some(g) => {
                             if kept_count == pos_chunk.len() {
-                                append_gathered_all(col, g);
+                                append_gathered_all(col, g, dict_ref);
                             } else {
                                 for i in 0..pos_chunk.len() {
                                     let keep = match &mask {
@@ -33685,7 +33738,7 @@ fn materialize_table(
                                         Some(m) => m.get(i).copied().unwrap_or(false),
                                     };
                                     if keep {
-                                        push_gathered_at(col, g, i);
+                                        push_gathered_at(col, g, i, dict_ref);
                                     }
                                 }
                             }
@@ -33796,7 +33849,7 @@ fn materialize_table(
                 };
                 for (idx, col) in out.cols.iter_mut().enumerate() {
                     match slice_map.get(&idx) {
-                        Some(slice) => append_slice_rows(col, slice, append_mask),
+                        Some(slice) => append_slice_rows(col, slice, append_mask, dict_ref),
                         None => col.extend_nulls(kept_count),
                     }
                 }
@@ -34238,8 +34291,12 @@ fn key_mode_for_tys(l: SqlType, r: SqlType) -> KeyMode {
         KeyMode::BoolK
     } else if l == SqlType::Uuid && r == SqlType::Uuid {
         KeyMode::Uuid
-    } else if (l == SqlType::Symbol || l == SqlType::Text)
-        && (r == SqlType::Symbol || r == SqlType::Text)
+    } else if (l == SqlType::Symbol
+        || l == SqlType::Text
+        || matches!(l, SqlType::TypedText(_, _)))
+        && (r == SqlType::Symbol
+            || r == SqlType::Text
+            || matches!(r, SqlType::TypedText(_, _)))
     {
         KeyMode::Str
     } else if numeric(l) && numeric(r) {
@@ -34985,7 +35042,9 @@ struct StreamKey {
 fn stream_key_mode(probe_ty: SqlType, build_col: &RelCol) -> Option<KeyMode> {
     Some(match (probe_ty, build_col) {
         (SqlType::Symbol, RelCol::Symbol(_)) => KeyMode::SymRaw,
-        (SqlType::Symbol | SqlType::Text, RelCol::Text(_)) => KeyMode::Str,
+        (SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _), RelCol::Text(_)) => {
+            KeyMode::Str
+        }
         (SqlType::Bool, RelCol::Bool(_)) => KeyMode::BoolK,
         (SqlType::Float, RelCol::Float(_)) => KeyMode::F64,
         (SqlType::Long | SqlType::Timestamp, RelCol::Long(_) | RelCol::Timestamp(_)) => {
@@ -35277,9 +35336,11 @@ impl GatheredCol {
                 GatheredCol::Timestamp(vec![i64::MIN; n])
             }
             SqlType::Interval => GatheredCol::Text(vec![None; n]),
-            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-                GatheredCol::Text(vec![None; n])
-            }
+            SqlType::Text
+            | SqlType::TypedText(_, _)
+            | SqlType::Json
+            | SqlType::Jsonb
+            | SqlType::Array(_) => GatheredCol::Text(vec![None; n]),
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
             SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).
@@ -36175,7 +36236,7 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
 /// positions selection passes the predicate mask unchanged, the
 /// per-row `push_gathered_at` loop over 100k+ rows was pure overhead
 /// next to `extend_from_slice`).
-fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
+fn append_gathered_all(col: &mut RelCol, g: &GatheredCol, dict: &SymSnapshot) {
     match (&mut *col, g) {
         (RelCol::Bool(out), GatheredCol::Bool(v)) => {
             out.extend(v.iter().map(|&b| Some(b != 0)));
@@ -36188,6 +36249,10 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
         (RelCol::Symbol(out), GatheredCol::Symbol(v)) => out.extend_from_slice(v),
         (RelCol::Timestamp(out), GatheredCol::Timestamp(v)) => out.extend_from_slice(v),
         (RelCol::Text(out), GatheredCol::Text(v)) => out.extend(v.iter().cloned()),
+        // Declared TEXT columns stored as symbol ids (review-catalog3 R1).
+        (RelCol::Text(out), GatheredCol::Symbol(v)) => {
+            out.extend(v.iter().map(|&x| decode_symbol_text(x, dict)));
+        }
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.extend(v.iter().cloned()),
         (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.extend(v.iter().copied()),
         _ => {
@@ -36207,7 +36272,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
     }
 }
 
-fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
+fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize, dict: &SymSnapshot) {
     match (&mut *col, g) {
         (RelCol::Bool(out), GatheredCol::Bool(v)) => {
             out.push(v.get(i).map(|&b| Some(b != 0)).unwrap_or(None))
@@ -36226,6 +36291,10 @@ fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
             out.push(v.get(i).copied().unwrap_or(i64::MIN))
         }
         (RelCol::Text(out), GatheredCol::Text(v)) => out.push(v.get(i).cloned().flatten()),
+        // Declared TEXT columns stored as symbol ids (review-catalog3 R1).
+        (RelCol::Text(out), GatheredCol::Symbol(v)) => {
+            out.push(v.get(i).and_then(|&x| decode_symbol_text(x, dict)));
+        }
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.push(v.get(i).cloned().flatten()),
         (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.push(v.get(i).copied().flatten()),
         _ => col.extend_nulls(1),
@@ -36798,7 +36867,9 @@ fn eval_warg(
         SqlType::Float | SqlType::Real => WArg::Float(Vec::with_capacity(rel.len)),
         SqlType::Timestamp => WArg::Ts(Vec::with_capacity(rel.len)),
         SqlType::Bool => WArg::Bool(Vec::with_capacity(rel.len)),
-        SqlType::Symbol | SqlType::Text | SqlType::Null => WArg::Text(Vec::with_capacity(rel.len)),
+        SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null => {
+            WArg::Text(Vec::with_capacity(rel.len))
+        }
         SqlType::Numeric(_) => WArg::Num(Vec::with_capacity(rel.len)),
         _ => WArg::Long(Vec::with_capacity(rel.len)),
     };
@@ -40551,7 +40622,7 @@ fn try_asof_direct(
                         .and_then(|cols| cols.get(j))
                         .and_then(|g| g.as_ref())
                     {
-                        Some(g) => push_gathered_at(&mut right_cols[j], g, k),
+                        Some(g) => push_gathered_at(&mut right_cols[j], g, k, dict),
                         None => right_cols[j].extend_nulls(1),
                     }
                 }
