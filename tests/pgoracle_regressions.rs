@@ -434,7 +434,7 @@ fn any_all_over_subqueries() {
 }
 
 #[test]
-fn timestamp_text_trims_fraction_and_negative_zero_is_zero() {
+fn timestamp_text_trims_fraction_and_negative_zero_sign() {
     let e = Engine::in_memory();
     assert_eq!(
         one(&e, "SELECT timestamp '2024-01-02 03:04:05.123400'"),
@@ -444,8 +444,10 @@ fn timestamp_text_trims_fraction_and_negative_zero_is_zero() {
         one(&e, "SELECT timestamp '2024-01-02 03:04:05'"),
         vec![some("2024-01-02 03:04:05")]
     );
-    assert_eq!(one(&e, "SELECT (-0.0)::double precision"), vec![some("0")]);
-    assert_eq!(one(&e, "SELECT (-0.0)::real"), vec![some("0")]);
+    // PG 18.7 renders negative zero with its sign (`-0`) for both
+    // float8 and real (oracle-verified; earlier `0` expectation was wrong).
+    assert_eq!(one(&e, "SELECT (-0.0)::double precision"), vec![some("-0")]);
+    assert_eq!(one(&e, "SELECT (-0.0)::real"), vec![some("-0")]);
 }
 
 #[test]

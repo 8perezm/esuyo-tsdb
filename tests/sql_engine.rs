@@ -231,11 +231,14 @@ fn expressions_and_scalar_functions() {
         assert_eq!(&text_rows(&engine, sql), expected, "SQL: {sql}");
     }
 
-    // Float8 division by zero is IEEE infinity, not an error. N5 makes
-    // bare `1.0` numeric (where division by zero is an error), so cast
-    // explicitly to keep testing the float path.
-    let rows = value_rows(&engine, "SELECT 1.0::double / 0.0::double");
-    assert!(matches!(rows[0][0], Value::Float(f) if f.is_infinite() && f > 0.0));
+    // Float8 division by zero errors 22012 in PostgreSQL (only NaN/0
+    // is NaN). Cast explicitly to keep testing the float path.
+    assert!(matches!(
+        engine.execute("SELECT 1.0::double / 0.0::double"),
+        Err(Error::DivisionByZero)
+    ));
+    let rows = value_rows(&engine, "SELECT 'NaN'::double / 0.0::double");
+    assert!(matches!(rows[0][0], Value::Float(f) if f.is_nan()));
     // Numeric division by zero errors, as in PostgreSQL.
     assert!(matches!(
         engine.execute("SELECT 1.0 / 0.0"),

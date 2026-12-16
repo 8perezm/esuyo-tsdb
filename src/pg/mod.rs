@@ -1751,6 +1751,8 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::UnknownColumn(_) => "42703",
         EngineError::TableExists(_) => "42P07",
         EngineError::DivisionByZero => "22012",
+        EngineError::FloatDomain(msg) if msg.starts_with("cannot take logarithm") => "2201E",
+        EngineError::FloatDomain(_) => "2201F",
         EngineError::Overflow(_) => "22003",
         EngineError::Unsupported(_) => "0A000",
         EngineError::UndefinedFunction(_) => "42883",
@@ -1809,6 +1811,11 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             "22008"
         }
+        // PostgreSQL: `cannot cast type X to Y` is 42846
+        // (cannot_coerce); float domain errors are 2201E/2201F.
+        EngineError::TypeError(msg) if msg.starts_with("cannot cast") => "42846",
+        EngineError::TypeError(msg) if msg.starts_with("cannot take logarithm") => "2201E",
+        EngineError::TypeError(msg) if msg.starts_with("cannot take square root") => "2201F",
         EngineError::TypeError(msg) => {
             if msg.contains("overflow") {
                 "22003"
@@ -1943,16 +1950,159 @@ fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
     }
 }
 
-/// `jsonb` and PostgreSQL arrays have real binary wire encodings that this
-/// engine does not produce: the cells hold the *text-format* representation.
-/// Reporting such a field as binary would send text bytes under a binary
-/// format code, which clients (e.g. psycopg's jsonb/array loaders) cannot
-/// decode. Report and encode them as text instead so the client's text
-/// loader is used. `json`'s binary representation is its raw text bytes,
-/// so it is safe to leave as binary.
+/// PostgreSQL element OID for an array type OID this engine models
+/// (`1007` -> 23 for `_int4`, ...); `None` for non-encodable arrays.
+fn pg_array_elem_oid(array_oid: u32) -> Option<u32> {
+    Some(match array_oid {
+        1000 => 16,        // _bool
+        1005 => 21,        // _int2
+        1007 => 23,        // _int4
+        1009 => 25,        // _text
+        1015 => 1043,      // _varchar
+        1016 | 1020 => 20, // _int8 (1020 is the legacy alias)
+        1021 => 700,       // _float4
+        1022 => 701,       // _float8
+        1115 => 1114,      // _timestamp
+        1182 => 1082,      // _date
+        1183 => 1083,      // _time
+        1185 => 1184,      // _timestamptz
+        1187 => 1186,      // _interval
+        1231 => 1700,      // _numeric
+        2951 => 2950,      // _uuid
+        _ => return None,
+    })
+}
+
+/// Whether this engine can produce the real PostgreSQL binary wire
+/// encoding for arrays of this type (element types with a text ->
+/// binary element encoder below). `jsonb[]` (3807) is excluded: its
+/// binary form is PostgreSQL's internal jsonb representation.
+fn array_binary_encodable(array_oid: u32) -> bool {
+    pg_array_elem_oid(array_oid).is_some()
+}
+
+/// Encode one array element's text leaf in the element type's binary
+/// format (the bytes after the per-element length prefix).
+fn put_pg_binary_array_elem(
+    buf: &mut BytesMut,
+    array_oid: u32,
+    leaf: &str,
+    zone: crate::sql::tz::Zone,
+) {
+    match array_oid {
+        1000 => buf.put_u8(u8::from(
+            leaf.eq_ignore_ascii_case("t") || leaf.eq_ignore_ascii_case("true"),
+        )),
+        1005 => buf.put_i16(leaf.parse::<i64>().unwrap_or(0) as i16),
+        1007 => buf.put_i32(leaf.parse::<i64>().unwrap_or(0) as i32),
+        1016 | 1020 => buf.put_i64(leaf.parse::<i64>().unwrap_or(0)),
+        1021 => buf.put_f32(leaf.parse::<f32>().unwrap_or(0.0)),
+        1022 => buf.put_f64(leaf.parse::<f64>().unwrap_or(0.0)),
+        1009 | 1015 => buf.put_slice(leaf.as_bytes()),
+        1115 => {
+            let us = crate::sql::value::parse_timestamp_ns(leaf)
+                .map(|ns| ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US))
+                .unwrap_or(0);
+            buf.put_i64(us);
+        }
+        1182 => {
+            let days = crate::sql::value::parse_date_ns(leaf)
+                .map(crate::sql::value::date_to_pg_days)
+                .unwrap_or(0);
+            buf.put_i32(days);
+        }
+        1183 => {
+            let us = crate::sql::value::parse_time_ns(leaf)
+                .map(|ns| ns.div_euclid(1_000))
+                .unwrap_or(0);
+            buf.put_i64(us);
+        }
+        1185 => {
+            let us = crate::sql::value::parse_timestamptz_ns(leaf, zone)
+                .map(|ns| ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US))
+                .unwrap_or(0);
+            buf.put_i64(us);
+        }
+        1187 => {
+            let (us, days, months) = match crate::sql::tz::parse_interval_full(leaf) {
+                Some(v) => (v.ns.div_euclid(1_000), v.days as i32, v.months as i32),
+                None => (0, 0, 0),
+            };
+            buf.put_i64(us);
+            buf.put_i32(days);
+            buf.put_i32(months);
+        }
+        1231 => {
+            if let Ok(d) = crate::decimal::Decimal::parse(leaf) {
+                buf.put_slice(&d.to_pg_binary());
+            }
+        }
+        2951 => match crate::uuid::Uuid::parse(leaf) {
+            Ok(u) => buf.put_slice(u.as_bytes()),
+            Err(_) => buf.put_slice(&[0u8; 16]),
+        },
+        _ => buf.put_slice(leaf.as_bytes()),
+    }
+}
+
+/// Encode a PostgreSQL array-literal text value in the binary array
+/// wire format: dimension count, has-nulls flag, element type OID,
+/// per-dimension size and lower bound (1), then per element a length
+/// prefix (`-1` for NULL) and the element's binary representation.
+/// Falls back to the raw text bytes for unparseable input (defensive;
+/// the engine only ever stores canonical array-literal text here).
+fn put_pg_binary_array(buf: &mut BytesMut, array_oid: u32, text: &str, zone: crate::sql::tz::Zone) {
+    let Some(elem_oid) = pg_array_elem_oid(array_oid) else {
+        buf.put_slice(text.as_bytes());
+        return;
+    };
+    let Some(node) = crate::sql::array_value::parse_nested(text) else {
+        buf.put_slice(text.as_bytes());
+        return;
+    };
+    let shape = crate::sql::array_value::uniform_shape(&node).unwrap_or_default();
+    let leaves = crate::sql::array_value::leaves(&node);
+    if shape.is_empty() || shape.as_slice() == [0] {
+        buf.put_i32(0); // ndims
+        buf.put_i32(0); // has-nulls
+        buf.put_i32(elem_oid as i32);
+        return;
+    }
+    buf.put_i32(shape.len() as i32);
+    buf.put_i32(i32::from(leaves.iter().any(|l| l.is_none())));
+    buf.put_i32(elem_oid as i32);
+    for dim in &shape {
+        buf.put_i32(*dim as i32);
+        buf.put_i32(1); // lower bound
+    }
+    for leaf in leaves {
+        match leaf {
+            None => buf.put_i32(-1),
+            Some(s) => {
+                let mut elem = BytesMut::new();
+                put_pg_binary_array_elem(&mut elem, array_oid, &s, zone);
+                buf.put_i32(elem.len() as i32);
+                buf.put_slice(&elem);
+            }
+        }
+    }
+}
+
+/// `jsonb` has a real binary wire encoding this engine does not
+/// produce: the cells hold the *text-format* representation.
+/// Reporting such a field as binary would send text bytes under a
+/// binary format code, which clients (e.g. psycopg's jsonb loader)
+/// cannot decode. Report and encode it as text instead so the
+/// client's text loader is used. Arrays of encodable element types
+/// honour the client's requested format with the real binary array
+/// encoding (`put_pg_binary_array`, H6); `json`'s binary
+/// representation is its raw text bytes, so it is safe to leave as
+/// binary.
 fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> FieldFormat {
     match ty {
-        SqlType::Jsonb | SqlType::Array(_) => FieldFormat::Text,
+        SqlType::Jsonb => FieldFormat::Text,
+        SqlType::Array(oid) if array_binary_encodable(oid) => field_format(format, idx),
+        SqlType::Array(_) => FieldFormat::Text,
         _ => field_format(format, idx),
     }
 }
@@ -2203,17 +2353,9 @@ fn put_timestamp_text(buf: &mut BytesMut, ns: i64, digits: usize) {
 /// follow `Value::to_text` semantics treat NaN as NULL before
 /// calling (see `encode_field` / `encode_field_from_column`).
 fn put_f64_text(buf: &mut BytesMut, v: f64) {
-    if v.is_infinite() {
-        buf.put_slice(if v > 0.0 { b"Infinity" } else { b"-Infinity" });
-    } else if v.is_nan() {
-        buf.put_slice(b"NaN");
-    } else if v == 0.0 {
-        // PG renders negative zero as `0`, matching `format_float`.
-        buf.put_u8(b'0');
-    } else {
-        use std::fmt::Write as _;
-        let _ = write!(BytesMutWriter(buf), "{v}");
-    }
+    // Single source of truth: PostgreSQL float8 text rendering
+    // (scientific thresholds, `NaN`/`Infinity` spellings, `-0` -> `0`).
+    let _ = crate::sql::value::write_float(v, &mut BytesMutWriter(buf));
 }
 
 /// Initial per-row buffer capacity: 4 bytes of length prefix plus a
@@ -2294,7 +2436,17 @@ fn encode_field(
                 Type::FLOAT4 => buf.put_f32(*v as f32),
                 _ => buf.put_f64(*v),
             },
-            Value::Text(s) => buf.put_slice(s.as_bytes()),
+            // Array-typed fields carry PG array-literal text; in
+            // binary format they must be re-encoded as real PG
+            // binary arrays, not sent as raw text bytes (H6).
+            Value::Text(s) => {
+                let oid = field.datatype().oid();
+                if array_binary_encodable(oid) {
+                    put_pg_binary_array(buf, oid, s, zone);
+                } else {
+                    buf.put_slice(s.as_bytes());
+                }
+            }
             Value::Timestamp(ns) | Value::TimestampTz(ns) => {
                 let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                 buf.put_i64(us);
@@ -2316,13 +2468,13 @@ fn encode_field(
             Value::Uuid(u) => buf.put_slice(u.as_bytes()),
         }
     } else {
-        // Byte-identical to the old `value.to_text()` route (NaN float
-        // is NULL there), but with no per-cell String allocation.
+        // Byte-identical to the old `value.to_text()` route, but with
+        // no per-cell String allocation. A computed float NaN is a
+        // genuine value (`NaN` text / NaN bits), not NULL (H7).
         match value {
             Value::Null => is_null = true,
             Value::Bool(b) => buf.put_u8(if *b { b't' } else { b'f' }),
             Value::Long(v) => put_i64_text(buf, *v),
-            Value::Float(v) if v.is_nan() => is_null = true,
             Value::Float(v) => put_f64_text(buf, *v),
             Value::Text(s) => buf.put_slice(s.as_bytes()),
             Value::Timestamp(ns) => put_timestamp_text(buf, *ns, digits),
@@ -2561,7 +2713,17 @@ fn encode_field_from_column(
             },
             crate::ResultColumn::Text(_) | crate::ResultColumn::Symbol { .. } => {
                 match col.as_text_at(row_idx) {
-                    Some(Some(s)) => buf.put_slice(s.as_bytes()),
+                    Some(Some(s)) => {
+                        // Array-typed fields carry PG array-literal
+                        // text; binary format needs the real PG
+                        // binary array encoding (H6).
+                        let oid = field.datatype().oid();
+                        if array_binary_encodable(oid) {
+                            put_pg_binary_array(buf, oid, s, zone);
+                        } else {
+                            buf.put_slice(s.as_bytes());
+                        }
+                    }
                     _ => is_null = true,
                 }
             }
@@ -2600,8 +2762,8 @@ fn encode_field_from_column(
                 None => is_null = true,
             },
             crate::ResultColumn::Float(v) => match v.get(row_idx).copied().flatten() {
-                // Old route: Value::Float(NaN).to_text() is None (NULL).
-                Some(x) if x.is_nan() => is_null = true,
+                // Computed NaN is a genuine value (H7); storage NULLs
+                // already arrive as `None`.
                 Some(x) => put_f64_text(buf, x),
                 None => is_null = true,
             },
@@ -10081,13 +10243,91 @@ mod tests {
         let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
         assert_eq!(fields[0].format(), FieldFormat::Binary); // json binary == raw text
         assert_eq!(fields[1].format(), FieldFormat::Text); // jsonb
-        assert_eq!(fields[2].format(), FieldFormat::Text); // array
+        assert_eq!(fields[2].format(), FieldFormat::Binary); // array (H6)
         assert_eq!(fields[3].format(), FieldFormat::Binary); // control
                                                              // And text mode is unchanged for every field.
         let fields = fields_from_result_set(&rs, None);
         for field in &fields {
             assert_eq!(field.format(), FieldFormat::Text);
         }
+    }
+
+    #[test]
+    fn binary_array_encoding_matches_pg_layout() {
+        // H6: binary-format array results must be real PG binary
+        // arrays (ndims, has-nulls flag, element OID, dims+lower
+        // bounds, per-element length+bytes), not array-literal text
+        // bytes. Layout verified against PG 18.7 raw wire bytes.
+        fn encode(oid: u32, text: &str) -> Vec<u8> {
+            let rs = ResultSet {
+                column_names: vec!["a".to_string()],
+                columns: vec![crate::ResultColumn::Text(vec![Some(text.to_string())])],
+                column_types: vec![SqlType::Array(oid)],
+                column_oids: Vec::new(),
+            };
+            let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
+            assert_eq!(fields[0].format(), FieldFormat::Binary, "oid {oid}");
+            let mut buf = BytesMut::new();
+            encode_field_from_column(
+                &mut buf,
+                &rs.columns[0],
+                0,
+                &fields[0],
+                6,
+                crate::sql::tz::Zone::utc(),
+            );
+            // Strip the per-field length prefix.
+            let _ = buf.split_to(4);
+            buf.to_vec()
+        }
+        fn hdr(out: &mut Vec<u8>, vals: &[i32]) {
+            for v in vals {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        // int4[] {1,-2,NULL}
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[1, 1, 23, 3, 1, 4, 1, 4, -2, -1]);
+        assert_eq!(encode(1007, "{1,-2,NULL}"), exp);
+        // int4[][] {{1,2},{3,4}}
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[2, 0, 23, 2, 1, 2, 1]);
+        for v in [1, 2, 3, 4] {
+            hdr(&mut exp, &[4, v]);
+        }
+        assert_eq!(encode(1007, "{{1,2},{3,4}}"), exp);
+        // Empty int4[]: ndim 0 + element OID only.
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[0, 0, 23]);
+        assert_eq!(encode(1007, "{}"), exp);
+        // text[] {"a,b",NULL,c}
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[1, 1, 25, 3, 1, 3]);
+        exp.extend_from_slice(b"a,b");
+        hdr(&mut exp, &[-1, 1]);
+        exp.push(b'c');
+        assert_eq!(encode(1009, "{\"a,b\",NULL,c}"), exp);
+        // float8[] {1.5,Infinity}
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[1, 0, 701, 2, 1, 8]);
+        exp.extend_from_slice(&1.5f64.to_be_bytes());
+        hdr(&mut exp, &[8]);
+        exp.extend_from_slice(&f64::INFINITY.to_be_bytes());
+        assert_eq!(encode(1022, "{1.5,Infinity}"), exp);
+        // bigint[] (1016)
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[1, 0, 20, 1, 1, 8]);
+        exp.extend_from_slice(&(-5i64).to_be_bytes());
+        assert_eq!(encode(1016, "{-5}"), exp);
+        // jsonb[] (3807) has no binary encoder here: stays text.
+        let rs = ResultSet {
+            column_names: vec!["a".to_string()],
+            columns: vec![crate::ResultColumn::Text(vec![Some("{}".to_string())])],
+            column_types: vec![SqlType::Array(3807)],
+            column_oids: Vec::new(),
+        };
+        let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
+        assert_eq!(fields[0].format(), FieldFormat::Text);
     }
 
     #[tokio::test]

@@ -327,3 +327,179 @@ algorithm for month-end/leap cases before landing).
   6 datasets per state — storage-state sampling is thin.
 - Timings/loads from the shared machines were not used for any
   conclusion.
+
+---
+
+## 8. Fix round (2026-12-16) — before/after
+
+All H/M/L clusters above were fixed in `src/` (regression tests in
+`tests/fuzz_regressions.rs`, 22 tests, plus updated stale expectations
+in `sql_differential`, `sql_engine`, `expr_agg_differential*`,
+`scalar_probe`, `sql_timezones`, `uuid_and_bool_cast_diff`,
+`pgoracle_regressions`, `window_join` and the `tests/sql/*.test`
+suite files), except the residuals listed below. The campaign was
+re-run with the same seeds/generator (450 datasets; disk/storage
+phase inline this time, hence more queries):
+
+| Class | Baseline (§intro) | After fix round |
+|---|---:|---:|
+| Queries (pairs) | 40,942 | 44,775 |
+| OK | 26,618 | 35,208 |
+| A (wrong answer) | 2,396 | 745 |
+| B (esuyo errors, PG ok) | 2,376 | 212 |
+| C (missing error) | 635 | **0** |
+| D (OID/raw-text only) | 937 | 23 |
+| KNOWN (documented) | 8,445 | 8,910 |
+| CRASH | 0 | 0 |
+| Raw-text-only diffs | 139 | 23 |
+| Binary-only diffs | 26 | **0** |
+
+Caveat: the re-run binary was built just before three small trailing
+fixes (bool→int4/text casts, `-0` float text, coalesce numeric
+typmod; each oracle-probed and unit-tested, full suite green after
+them). Those remove the remaining cast2-B (9), cast0-A (8) and most
+`-0` D rows, so a re-run of the same command (below) is expected to
+land near A≈737 / B≈203 / D≈13; the exact post-fix counts are **not
+yet re-measured**.
+
+Per-cluster disposition:
+
+- **H1** `like_match`: `%` wildcard tested before literal equality. Fixed.
+- **H2** `age_interval`: borrows the earlier date's month length (PG
+  `timestamp_age` semantics). Fixed.
+- **H3** stddev/var over ±Inf: Welford poisoning + finite-only
+  variance clamps at every finalize site; corr/reg explodes now
+  propagate NaN like PG. Fixed.
+- **H4** window/moving aggregates: `CompensatedSum` tracks
+  ±Inf/NaN counters separately from finite tiers (+ `remove(x)` for
+  sliding frames); finite frames after Inf pairs compute correctly.
+  Fixed, except residual 1 below for NaN *results*.
+- **H5** array `||`: planned as internal `__array_cat_op` /
+  `__array_append_op` / `__array_prepend_op` with a nested-array
+  codec (`array_value::Node`), PG graft/empty rules and 2202E on
+  incompatible shapes; `cardinality`/`array_upper`/`array_length`/
+  `array_position` multidim-correct. Fixed.
+- **H6** binary arrays: real PG binary encoding. The first cut had
+  the header layout wrong (OID after dims, no has-nulls flag),
+  which crashed psycopg decoders during this re-run; corrected to
+  `ndims, has-nulls, elem-OID, dims…` after verifying raw wire
+  bytes against the PG oracle and decoding every element type
+  (ints, floats, bool, text, numeric, date/time/timestamp(tz),
+  interval, uuid) with psycopg binary cursors. Fixed; binary-only
+  diffs now 0.
+- **H7** computed float NaN is a genuine value end-to-end (scalar,
+  vector, aggregate, window-kernel, wire text/binary). Storage
+  slices keep NaN=NULL by design (residual 8).
+- **M1/M2/L4** float division/modulo by zero → `22012` (NaN/0 = NaN
+  is the one PG exception); finite float overflow → `22003`;
+  `sqrt`/`ln`/`log10`/`power` domain errors → `2201E`/`2201F`;
+  float→int cast of Inf/NaN → `22003`. PG float comparison
+  semantics (NaN = NaN, NaN greatest) and `sign(NaN)=0` included.
+- **M3** cast matrix validation (42846): bool→numeric (except int4,
+  see below), →bool, time↔timestamp/date, float-text range,
+  float8→real overflow, Inf→`numeric(p,s)`. Campaign re-run then
+  showed PG *does* allow `bool→int4` (1/0) and renders
+  `bool::text` as `true`/`false`; both now allowed/rendered.
+- **M4/M5** window `GROUPS` frames and `EXCLUDE` implemented.
+  sqlparser 0.64 has no EXCLUDE syntax, so a textual pre-parse
+  rewrite (`rewrite_window_exclude`) wraps inline `EXCLUDE …` into
+  a planner-unwrapped marker, mirroring the M7 rewrite. EXCLUDE
+  outside an explicit inline frame errors as in PG (42601 class).
+- **M6** bare alias on a single-output TVF renames its column.
+- **M7** jsonb `?`/`?|`/`?&` (plus `<@`, `#>`/`#>>` op-key lowering)
+  via textual rewrite to `OPERATOR(pg_catalog.…)`; sqlparser cannot
+  parse `?|`/`?&` even inside `OPERATOR(…)`, so sentinels
+  `@@@`/`@@@@` are rewritten back in the planner (error text maps
+  back to `?|`/`?&`). Plain `json` returns TypeError (PG 42883
+  approximation).
+- **M8** `to_char(float)` renders PG specials for Inf/NaN.
+- **M9** `initcap` implemented with PG's C-locale ASCII rule.
+- **L1** `floor`/`ceil`/`sign`/`trunc`/`round` of int/real → float8
+  (1-arg), `abs` width overflow, `cardinality`/`array_length`/
+  `array_upper`/`array_position` → int (OID 23). Two-argument
+  `round`/`trunc` now follow PG overloads exactly: no
+  float8/real 2-arg form (42883), integer 2-arg → numeric.
+- **L2** PG float text: shortest round-trip digits, scientific iff
+  decimal exp < −4 or ≥ 15 (f64) / ≥ 6 (f32), `e±XX` ≥ 2 digits;
+  negative zero renders `-0`.
+- **L3** `least`/`greatest` preserve the winning argument's numeric
+  scale (no typmod forcing).
+- **L5** not fixed (residual 4).
+
+Also fixed en route: parallel chunk error precedence is now
+deterministic (earliest scan-order segment wins; rayon collect was
+scheduling-dependent), via `collect_first_error` at all five
+parallel collect sites.
+
+### Residual deviations (explained, not fixed)
+
+1. **Window/subquery float NaN materializes as NULL** (~637 A
+   occurrences: mavg 525 + window `avg(f8) OVER …` ~112). Computed
+   NaN is correct inside kernels, but `RelCol::Float(Vec<f64>)`
+   uses NaN as its NULL sentinel (38 sites), so a materialized NaN
+   window column reads back NULL. Proper fix = `Vec<Option<f64>>`
+   refactor; deferred as too invasive for this round.
+2. **Date overflow** (197 B): `date '2262-04-11' + interval` exceeds
+   the i64-nanosecond range (documented deviation #15). PG
+   (also ns-based internally far wider) succeeds.
+3. **`upper`/`lower` Unicode folding** (45 A): esuyo folds
+   non-ASCII (`CAFÉ`), C-locale PG leaves it (`CAFé`). Documented
+   #14; `initcap` was made ASCII to match PG.
+4. **Real widening (L5)** (~61 A): `real`→`double` values differ at
+   ~1.5e-8 relative between shortest-text (PG text decode) and
+   exact-f32 (binary) representations; semantically the same f32.
+5. **Last-ulp float text** (23 D): avg/stddev summation order vs PG
+   (compensated vs naive) and one mixed numeric-literal typing
+   case; typed values agree within 1e-9.
+6. **CASE branch eagerness** (~6 B): the vector evaluator computes
+   all CASE arms, so an overflowing untaken arm (e.g. `least(i4,-1)-1`
+   at i4-min in a dead branch) errors where PG's lazy per-row
+   evaluation succeeds.
+7. **`sum(float8)` finite overflow** (F1): PG errors `22003` on
+   `sum(1e308, 1e308)`; esuyo's compensated tiers return Inf.
+   Documented, not implemented. Non-PG float operator extensions
+   (`%`, `div(float)`, `log(float8,float8)`) also retained.
+8. **Storage NaN sentinel (by design)**: NaN inserted into a float
+   column stores as the NULL sentinel and reads back NULL. Only
+   *computed* NaN (expressions/aggregates/casts) is genuine.
+9. **Binary edge cases**: `jsonb[]` fields stay text-format (no
+   jsonb binary encoder); binary `COPY` array encoding untouched.
+10. **Window-frame edges**: `EXCLUDE` in named `WINDOW w AS (…)
+    EXCLUDE …` definitions is not rewritten (inline `OVER (…)
+    EXCLUDE …` works); fractional ROWS/GROUPS offsets error
+    (PG floors them).
+11. **Perf-only**: `ArithPred` fusion is declined when an expression
+    can error (float div/overflow checks), avoiding wrong-error
+    short-circuiting at some scan speed.
+
+### Not done in this round (exact follow-up commands)
+
+- **Generator extensions**: `FILL(PREV/LINEAR/const)`,
+  `WINDOW JOIN`, `LATEST ON` with numeric projection,
+  sealed/compressed join-partner tables, and asyncpg/pgjdbc binary
+  clients were not added (time). Extend `scripts/fuzz_sql/gen.py`
+  (SAMPLE BY/FILL translations near the existing `FILL(NULL)` one;
+  WINDOW JOIN needs a PG LATERAL/range-join translation) and
+  `harness.py` clients, add unit tests in
+  `scripts/fuzz_sql/test_fuzz_sql.py`, then re-run:
+  `cd scripts && PYTHONPATH=$HOME/bench/pyclient:$PWD python3 -m
+  fuzz_sql.harness --esuyo-bin <release esuyo-server> --pg-port
+  19752 --esuyo-port 19760 --seeds 450 --phases mem,disk
+  --binary-every 7 --raw-every 5 --dml-every 10 --minimize
+  --minimize-max 30 --out report3.json`
+  (this also re-measures the post-bool-fix counts estimated above).
+- **Perf A/B** (LIKE-heavy scan, 100k INSERT, 5M-row aggregate,
+  window query vs the baseline binary) was not run. Run on the
+  laptop (`agent@192.168.5.56`, `~/bench/run/quiet`, only when
+  1-minute load < 8): build the fixed tree release there and A/B/A/B
+  ×3 against `~/bench/review-int14/esuyo-server`.
+- **Temp probe tests** `tests/zz_debug.rs` and
+  `tests/zz_probe_ops.rs` are still in the tree (debug prints, no
+  assertions); delete them before committing (deletion is
+  blocked for the worker).
+
+Gates for this tree (server `miguel@192.168.5.40`): `cargo fmt
+--check` clean; `cargo clippy --all-features --all-targets --
+-D warnings` clean; `cargo test --all-features --no-fail-fast`
+2184 passed / 0 failed (two full green runs; the first predates
+the trailing bool/`-0`/coalesce fixes, the second includes them).

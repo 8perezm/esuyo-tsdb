@@ -77,8 +77,8 @@ pub(crate) fn note_bars_fastpath_hit() {
 use super::plan::{
     AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
     LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan,
-    SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, WindowDef, WindowFrame, WindowFunc,
-    WindowJoinPlan,
+    SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, WindowDef, WindowExclude, WindowFrame,
+    WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -15645,6 +15645,9 @@ impl KeyVal {
             Value::Long(v) => KeyVal::Long(*v),
             Value::Float(f) => KeyVal::Float(if *f == 0.0 {
                 0.0f64.to_bits()
+            } else if f.is_nan() {
+                // PG grouping: all NaNs are one group.
+                f64::NAN.to_bits()
             } else {
                 f.to_bits()
             }),
@@ -15735,11 +15738,31 @@ fn welford_push(n: &mut u64, mean: &mut f64, m2: &mut f64, shift: &mut f64, x: f
     if *n == 0 {
         *shift = x;
     }
+    if !x.is_finite() {
+        // PG: variance over any non-finite input is NaN (H3), even a
+        // single Infinity where the shifted recurrence would see a
+        // zero deviation.
+        *n += 1;
+        *mean = f64::NAN;
+        *m2 = f64::NAN;
+        return;
+    }
     let y = x - *shift;
     *n += 1;
     let delta = y - *mean;
     *mean += delta / *n as f64;
     *m2 += delta * (y - *mean);
+}
+
+/// Variance clamp: negative round-off becomes 0, but a NaN variance
+/// (non-finite inputs) must propagate as NaN, not collapse to 0.0
+/// (`f64::max` returns the non-NaN operand) — H3.
+fn clamp_var(var: f64) -> f64 {
+    if var.is_finite() {
+        var.max(0.0)
+    } else {
+        var
+    }
 }
 
 /// Chan et al. parallel merge of Welford state `b` into `a`; the two
@@ -15873,11 +15896,9 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
 }
 
 fn float_value(f: f64) -> Value {
-    if f.is_nan() {
-        Value::Null
-    } else {
-        Value::Float(f)
-    }
+    // Computed results carry genuine NaN (PostgreSQL semantics); only
+    // storage slices use NaN as their NULL sentinel.
+    Value::Float(f)
 }
 
 fn update_agg(
@@ -16339,7 +16360,7 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             if *n == 0 || denom == 0 {
                 Value::Null
             } else {
-                let var = (*m2 / denom as f64).max(0.0);
+                let var = clamp_var(*m2 / denom as f64);
                 float_value(if *sqrt { var.sqrt() } else { var })
             }
         }
@@ -17680,7 +17701,7 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
             if *n == 0 || denom == 0 {
                 Value::Null
             } else {
-                let var = (*m2 / denom as f64).max(0.0);
+                let var = clamp_var(*m2 / denom as f64);
                 float_value(if *sqrt { var.sqrt() } else { var })
             }
         }
@@ -17733,14 +17754,14 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
         (Acc::MinMaxI(db, mx), Acc::MinMaxI(sb, _)) => merge_best_i(db, *mx, sb),
         (Acc::MinMaxTS(db, mx), Acc::MinMaxTS(sb, _)) => merge_best_i(db, *mx, sb),
         (Acc::MinMaxF(db, mx), Acc::MinMaxF(sb, _)) => {
-            if let Some(c) = sb.filter(|v| !v.is_nan()) {
+            if let Some(c) = sb {
                 let replace = match db {
                     None => true,
                     Some(cur) => {
                         if *mx {
-                            c > *cur
+                            crate::sql::expr::cmp_f64_pg(c, *cur) == std::cmp::Ordering::Greater
                         } else {
-                            c < *cur
+                            crate::sql::expr::cmp_f64_pg(c, *cur) == std::cmp::Ordering::Less
                         }
                     }
                 };
@@ -18281,7 +18302,7 @@ fn kern_sum_float<F: Fn(usize) -> Option<Result<f64>>>(
 #[inline(always)]
 fn wf_val(col: &ArgCol<'_>, i: usize) -> Option<f64> {
     match col {
-        ArgCol::F(c) => c.get(i).filter(|v| !v.is_nan()),
+        ArgCol::F(c) => c.get(i),
         ArgCol::I(c) => c.get(i).map(|v| v as f64),
         _ => None,
     }
@@ -18313,10 +18334,7 @@ fn kern_wfloat(
                     if !kept(mask, i) {
                         continue;
                     }
-                    if let (Some(w), Some(v)) = (
-                        x.get(i).filter(|v| !v.is_nan()),
-                        y.get(i).filter(|v| !v.is_nan()),
-                    ) {
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i)) {
                         swv.push(w * v);
                         sw.push(w);
                         n += 1;
@@ -18328,7 +18346,7 @@ fn kern_wfloat(
                     if !kept(mask, i) {
                         continue;
                     }
-                    if let (Some(w), Some(v)) = (x.get(i).filter(|v| !v.is_nan()), y.get(i)) {
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i)) {
                         swv.push(w * v as f64);
                         sw.push(w);
                         n += 1;
@@ -18340,7 +18358,7 @@ fn kern_wfloat(
                     if !kept(mask, i) {
                         continue;
                     }
-                    if let (Some(w), Some(v)) = (x.get(i), y.get(i).filter(|v| !v.is_nan())) {
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i)) {
                         swv.push(w as f64 * v);
                         sw.push(w as f64);
                         n += 1;
@@ -18749,25 +18767,25 @@ fn kern_sum_float_opt(
         let lim = len.min(slice.len());
         let (chunks, remainder) = slice[..lim].as_chunks::<4>();
         for &[a, b, c, d] in chunks {
-            if let Some(v) = a.filter(|v| !v.is_nan()) {
+            if let Some(v) = a {
                 s0.push(v);
                 n0 += 1;
             }
-            if let Some(v) = b.filter(|v| !v.is_nan()) {
+            if let Some(v) = b {
                 s1.push(v);
                 n1 += 1;
             }
-            if let Some(v) = c.filter(|v| !v.is_nan()) {
+            if let Some(v) = c {
                 s2.push(v);
                 n2 += 1;
             }
-            if let Some(v) = d.filter(|v| !v.is_nan()) {
+            if let Some(v) = d {
                 s3.push(v);
                 n3 += 1;
             }
         }
         for &o in remainder {
-            if let Some(v) = o.filter(|v| !v.is_nan()) {
+            if let Some(v) = o {
                 s0.push(v);
                 n0 += 1;
             }
@@ -18788,14 +18806,8 @@ fn kern_sum_float_opt(
         let mut sum = CompensatedSum::default();
         let mut count: u64 = 0;
         for i in 0..len {
-            let v = slice
-                .get(i)
-                .copied()
-                .flatten()
-                .filter(|v| !v.is_nan())
-                .unwrap_or(0.0);
-            let valid =
-                mask.test(i) && slice.get(i).copied().flatten().is_some_and(|x| !x.is_nan());
+            let v = slice.get(i).copied().flatten().unwrap_or(0.0);
+            let valid = mask.test(i) && slice.get(i).copied().flatten().is_some();
             sum.push(if valid { v } else { 0.0 });
             count += u64::from(valid);
         }
@@ -18813,7 +18825,7 @@ fn kern_sum_float_opt(
             continue;
         }
         let v = match slice.get(i).copied().flatten() {
-            Some(v) if !v.is_nan() => v,
+            Some(v) => v,
             _ => continue,
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
@@ -18829,9 +18841,9 @@ fn kern_sum_float_opt(
 
 /// Fused float `sum(a * b)` over two zipped slices (the aggregate
 /// argument is a bare `col * col` multiply): reduces in place without
-/// materialising the product vector. NaN operands and NaN products
-/// (`inf * 0`) are NULL, matching the slice×slice path in
-/// `typed_arith`.
+/// materialising the product vector. Storage-NaN operands are NULL;
+/// computed NaN products (`inf * 0`) enter the sum, and finite-input
+/// overflow errors 22003, matching the generic path.
 #[allow(clippy::too_many_arguments)]
 fn kern_sum_float_mul_slice(
     x: &[f64],
@@ -18844,13 +18856,14 @@ fn kern_sum_float_mul_slice(
     len: usize,
 ) -> Result<()> {
     #[inline(always)]
-    fn prod(p: f64, q: f64) -> Option<f64> {
+    fn prod(p: f64, q: f64) -> Result<Option<f64>> {
+        // Storage-slice NaN operands are the NULL sentinel. A computed
+        // NaN product (Inf * 0) is a genuine sum input, and finite
+        // overflow to ±Inf is a 22003 error (PostgreSQL semantics).
         if p.is_nan() || q.is_nan() {
-            None
-        } else {
-            let v = p * q;
-            (!v.is_nan()).then_some(v)
+            return Ok(None);
         }
+        Ok(Some(crate::sql::expr::check_float_overflow(p * q, p, q)?))
     }
     if gids.is_none() && mask.is_all() {
         let (mut s0, mut s1, mut s2, mut s3) = (
@@ -18864,25 +18877,25 @@ fn kern_sum_float_mul_slice(
         let (xc, xr) = x[..lim].as_chunks::<4>();
         let (yc, _) = y[..lim].as_chunks::<4>();
         for (xs, ys) in xc.iter().zip(yc.iter()) {
-            if let Some(v) = prod(xs[0], ys[0]) {
+            if let Some(v) = prod(xs[0], ys[0])? {
                 s0.push(v);
                 n0 += 1;
             }
-            if let Some(v) = prod(xs[1], ys[1]) {
+            if let Some(v) = prod(xs[1], ys[1])? {
                 s1.push(v);
                 n1 += 1;
             }
-            if let Some(v) = prod(xs[2], ys[2]) {
+            if let Some(v) = prod(xs[2], ys[2])? {
                 s2.push(v);
                 n2 += 1;
             }
-            if let Some(v) = prod(xs[3], ys[3]) {
+            if let Some(v) = prod(xs[3], ys[3])? {
                 s3.push(v);
                 n3 += 1;
             }
         }
         for (&p, &q) in xr.iter().zip(y[lim - xr.len()..lim].iter()) {
-            if let Some(v) = prod(p, q) {
+            if let Some(v) = prod(p, q)? {
                 s0.push(v);
                 n0 += 1;
             }
@@ -18904,7 +18917,7 @@ fn kern_sum_float_mul_slice(
             continue;
         }
         let v = match (x.get(i).copied(), y.get(i).copied()) {
-            (Some(p), Some(q)) => match prod(p, q) {
+            (Some(p), Some(q)) => match prod(p, q)? {
                 Some(v) => v,
                 None => continue,
             },
@@ -19779,9 +19792,9 @@ fn kern_minmax_f<F: Fn(usize) -> Option<f64>>(
                         None => true,
                         Some(cur) => {
                             if *is_max {
-                                v > *cur
+                                crate::sql::expr::cmp_f64_pg(v, *cur) == std::cmp::Ordering::Greater
                             } else {
-                                v < *cur
+                                crate::sql::expr::cmp_f64_pg(v, *cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -19863,9 +19876,9 @@ fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
                         None => true,
                         Some(cur) => {
                             if is_max {
-                                v > cur
+                                crate::sql::expr::cmp_f64_pg(v, cur) == std::cmp::Ordering::Greater
                             } else {
-                                v < cur
+                                crate::sql::expr::cmp_f64_pg(v, cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -19884,9 +19897,9 @@ fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
                         None => true,
                         Some(cur) => {
                             if is_max {
-                                v > cur
+                                crate::sql::expr::cmp_f64_pg(v, cur) == std::cmp::Ordering::Greater
                             } else {
-                                v < cur
+                                crate::sql::expr::cmp_f64_pg(v, cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -19896,16 +19909,16 @@ fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
                 }
             }
         }
-        if let Some(c) = best.filter(|v| !v.is_nan()) {
+        if let Some(c) = best {
             match acc_at(accs, di)? {
                 Acc::MinMaxF(cur_best, mx) => {
                     let replace = match cur_best {
                         None => true,
                         Some(cur) => {
                             if *mx {
-                                c > *cur
+                                crate::sql::expr::cmp_f64_pg(c, *cur) == std::cmp::Ordering::Greater
                             } else {
-                                c < *cur
+                                crate::sql::expr::cmp_f64_pg(c, *cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -19929,9 +19942,9 @@ fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
                         None => true,
                         Some(cur) => {
                             if *is_max {
-                                v > *cur
+                                crate::sql::expr::cmp_f64_pg(v, *cur) == std::cmp::Ordering::Greater
                             } else {
-                                v < *cur
+                                crate::sql::expr::cmp_f64_pg(v, *cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -20078,9 +20091,6 @@ fn kern_welford<F: Fn(usize) -> Option<f64>>(
             continue;
         }
         let Some(x) = get(i) else { continue };
-        if !x.is_finite() {
-            continue;
-        }
         let gid = gid_at(gids, i);
         let slot = di + gid * stride;
         let acc = acc_at(accs, slot)?;
@@ -25115,6 +25125,21 @@ fn try_order_stats_direct<'a>(
     Ok(Some(entries_to_result_set(plan, entries)?))
 }
 
+/// Collect parallel per-task results with deterministic error
+/// precedence: when several chunks fail, the error from the
+/// earliest task in scan order wins (matching sequential-scan
+/// semantics), instead of whichever rayon task finished first.
+/// (Rayon's `collect::<Result<Vec<_>>>` error choice across tasks
+/// is scheduling-dependent, which made multi-segment queries with
+/// different per-segment errors return different errors run to run.)
+fn collect_first_error<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
+    let mut out = Vec::with_capacity(results.len());
+    for r in results {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 fn run_select<'a>(
     plan: &'a SelectPlan,
     sources: &[PartitionSource<'a>],
@@ -25341,7 +25366,7 @@ fn run_select<'a>(
     };
 
     let zone = super::tz::current_zone();
-    let outputs: Vec<TaskOutput> = tasks
+    let collected: Vec<Result<TaskOutput>> = tasks
         .par_iter()
         .map(|task| {
             let _zone_guard = super::tz::enter_zone_value(zone);
@@ -25356,7 +25381,8 @@ fn run_select<'a>(
             }
             Ok(out)
         })
-        .collect::<Result<Vec<TaskOutput>>>()?;
+        .collect();
+    let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
 
     // Disk column-pruning evidence (first-open order across partitions).
     if plan.table.is_some() {
@@ -26710,7 +26736,7 @@ fn run_plan_over_relation(
     let prof = exec_profile_enabled();
     let t_chunks = prof.then(std::time::Instant::now);
     let zone = super::tz::current_zone();
-    let outputs: Vec<TaskOutput> = ranges
+    let collected: Vec<Result<TaskOutput>> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
             let _zone_guard = super::tz::enter_zone_value(zone);
@@ -26727,7 +26753,8 @@ fn run_plan_over_relation(
                 Ok(TaskOutput::Rows(run_row_chunk(plan, &chunk)?))
             }
         })
-        .collect::<Result<Vec<TaskOutput>>>()?;
+        .collect();
+    let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
     if prof {
         eprintln!(
             "[exec-profile] relation_chunks ms={:.3} chunks={}",
@@ -27551,7 +27578,7 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                         if pos >= win {
                             let (ov, oc) = arg.num_f64(sorted[pos - win] as usize);
                             if oc > 0 {
-                                acc.push(-ov);
+                                acc.remove(ov);
                                 c -= oc;
                             }
                         }
@@ -27649,7 +27676,7 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                         return None;
                     }
                     let (v, c) = arg.num_f64(srow as usize);
-                    if c > 0 {
+                    if c > 0 && v.is_finite() {
                         shift = v;
                         break;
                     }
@@ -27657,25 +27684,33 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                 let mut s1 = vec![0f64; m + 1];
                 let mut s2 = vec![0f64; m + 1];
                 let mut cnt = vec![0u64; m + 1];
+                let mut nfin = vec![0u64; m + 1];
                 for i in 0..m {
                     if checked(gs + i) {
                         return None;
                     }
                     let (v, c) = arg.num_f64(sorted[i] as usize);
-                    let d = if c == 0 { 0.0 } else { v - shift };
+                    let d = if c == 0 || !v.is_finite() {
+                        0.0
+                    } else {
+                        v - shift
+                    };
                     s1[i + 1] = s1[i] + d;
                     s2[i + 1] = s2[i] + d * d;
                     cnt[i + 1] = cnt[i] + c;
+                    nfin[i + 1] = nfin[i] + u64::from(c > 0 && !v.is_finite());
                 }
                 for pos in 0..m {
                     let l = pos.saturating_sub(win - 1);
                     let c = cnt[pos + 1] - cnt[l];
                     let v = if c < 2 {
                         WVal::Null
+                    } else if nfin[pos + 1] > nfin[l] {
+                        WVal::F(f64::NAN)
                     } else {
                         let a = s1[pos + 1] - s1[l];
                         let b = s2[pos + 1] - s2[l];
-                        let var = ((b - a * a / c as f64) / (c - 1) as f64).max(0.0);
+                        let var = clamp_var((b - a * a / c as f64) / (c - 1) as f64);
                         WVal::F(var.sqrt())
                     };
                     emit(pos, v);
@@ -27852,6 +27887,15 @@ fn compute_window_column_fast(
             FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_)
         )
     }) {
+        return None;
+    }
+    // GROUPS frames and EXCLUDE clauses are evaluated only by the
+    // generic Value path (peer-group bounds / direct aggregation).
+    if def
+        .frame
+        .as_ref()
+        .is_some_and(|fr| fr.groups || fr.exclude != WindowExclude::None)
+    {
         return None;
     }
     // Function-specific coverage.
@@ -28104,7 +28148,7 @@ fn compute_window_column_fast(
                                     if i > k {
                                         let old = vals[gs + i - k - 1];
                                         if !old.is_nan() {
-                                            acc.push(-old);
+                                            acc.remove(old);
                                             cnt -= 1;
                                         }
                                     }
@@ -29581,6 +29625,133 @@ fn window_range_frames(
     Ok(frames)
 }
 
+/// Direct per-row evaluation for window frames carrying an
+/// `EXCLUDE` clause (generic path only): for every sorted position,
+/// the frame positions left after removing the excluded rows are
+/// aggregated with the scalar-aggregate machinery (`AggState`),
+/// which is definitionally PostgreSQL's semantics. Returns `false`
+/// when the function is not covered here (the caller then falls
+/// through to the regular frame kernels).
+#[allow(clippy::too_many_arguments)]
+fn window_exclude_direct(
+    def: &WindowDef,
+    exclude: WindowExclude,
+    sorted: &[usize],
+    arg_vals: &[Value],
+    result: &mut [Value],
+    frame_range: &dyn Fn(usize) -> Option<(usize, usize)>,
+    peer_start: &[usize],
+    peer_end: &[usize],
+    dict: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+) -> Result<bool> {
+    let first_last_nth = matches!(
+        def.func,
+        WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue
+    );
+    let agg_func = match &def.func {
+        WindowFunc::Agg(f)
+            if matches!(
+                f,
+                AggFunc::Count
+                    | AggFunc::Sum
+                    | AggFunc::Avg
+                    | AggFunc::Min
+                    | AggFunc::Max
+                    | AggFunc::StddevSamp
+                    | AggFunc::StddevPop
+                    | AggFunc::VarSamp
+                    | AggFunc::VarPop
+                    | AggFunc::Median
+            ) =>
+        {
+            Some(*f)
+        }
+        _ => None,
+    };
+    if !first_last_nth && agg_func.is_none() {
+        return Ok(false);
+    }
+    let aggdef = agg_func.map(|func| AggregateDef {
+        func,
+        arg: def.arg.clone(),
+        extra_args: Vec::new(),
+        delim: None,
+        order_by: Vec::new(),
+        distinct: false,
+        star: def.star,
+        ty: def.ty,
+    });
+    for pos in 0..sorted.len() {
+        if pos & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
+        let row = sorted[pos];
+        let Some((l, r)) = frame_range(pos) else {
+            result[row] = match &aggdef {
+                Some(a) => finalize_agg(&fresh_agg_state(a), a, dict)?,
+                None => Value::Null,
+            };
+            continue;
+        };
+        let ps = peer_start.get(pos).copied().unwrap_or(pos);
+        let pe = peer_end.get(pos).copied().unwrap_or(pos);
+        let is_excluded = |p: usize| match exclude {
+            WindowExclude::None => false,
+            WindowExclude::CurrentRow => p == pos,
+            WindowExclude::Group => (ps..=pe).contains(&p),
+            WindowExclude::Ties => p != pos && (ps..=pe).contains(&p),
+        };
+        if let Some(a) = &aggdef {
+            let mut st = fresh_agg_state(a);
+            for p in l..=r {
+                if is_excluded(p) {
+                    continue;
+                }
+                let v = &arg_vals[sorted[p]];
+                // Mirror the regular median kernel: computed NaN
+                // floats do not participate.
+                if a.func == AggFunc::Median && matches!(v, Value::Float(f) if f.is_nan()) {
+                    continue;
+                }
+                update_agg(&mut st, a, &[Some(v)], &[], dict)?;
+            }
+            result[row] = finalize_agg(&st, a, dict)?;
+            continue;
+        }
+        result[row] = match def.func {
+            WindowFunc::FirstValue => (l..=r)
+                .find(|&p| !is_excluded(p))
+                .map(|p| arg_vals[sorted[p]].clone())
+                .unwrap_or(Value::Null),
+            WindowFunc::LastValue => (l..=r)
+                .rev()
+                .find(|&p| !is_excluded(p))
+                .map(|p| arg_vals[sorted[p]].clone())
+                .unwrap_or(Value::Null),
+            WindowFunc::NthValue => {
+                // 1-based over the included rows (NULL-valued rows
+                // count, as in the regular kernel).
+                let mut seen = 0u64;
+                let mut v = Value::Null;
+                for p in l..=r {
+                    if is_excluded(p) {
+                        continue;
+                    }
+                    seen += 1;
+                    if seen == def.offset {
+                        v = arg_vals[sorted[p]].clone();
+                        break;
+                    }
+                }
+                v
+            }
+            _ => Value::Null,
+        };
+    }
+    Ok(true)
+}
+
 fn compute_window_columns_generic(
     plan: &SelectPlan,
     rel: &Relation,
@@ -29704,6 +29875,22 @@ fn compute_window_columns_generic(
                     s = e;
                 }
             }
+            // Peer-group index per sorted position and each group's
+            // first position (GROUPS frame bounds count groups).
+            let mut group_starts: Vec<usize> = Vec::new();
+            let mut group_id = vec![0usize; m];
+            {
+                let mut p = 0usize;
+                while p < m {
+                    let gid = group_starts.len();
+                    group_starts.push(p);
+                    let e = peer_end[p];
+                    for slot in &mut group_id[p..=e] {
+                        *slot = gid;
+                    }
+                    p = e + 1;
+                }
+            }
             // RANGE frames with offset bounds: value-based bounds for
             // this segment (see `window_range_frames`). The planner
             // guarantees exactly one ORDER BY key for such frames.
@@ -29775,6 +29962,68 @@ fn compute_window_columns_generic(
                         };
                         (start, end)
                     }
+                    Some(fr) if fr.groups => {
+                        // Bounds count peer groups: resolve the
+                        // target group index, then map it to the
+                        // first (start) or last (end) row of that
+                        // group; a target group past either end of
+                        // the partition clamps to the partition edge.
+                        let ngroups = group_starts.len() as i64;
+                        let gi = group_id.get(i).copied().unwrap_or(0) as i64;
+                        let start = match fr.start {
+                            FrameBound::UnboundedPreceding => 0,
+                            FrameBound::Preceding(k) => {
+                                let t = gi - k as i64;
+                                if t <= 0 {
+                                    0
+                                } else if t < ngroups {
+                                    group_starts[t as usize] as i64
+                                } else {
+                                    mi
+                                }
+                            }
+                            FrameBound::CurrentRow => {
+                                peer_start.get(i).copied().unwrap_or(0) as i64
+                            }
+                            FrameBound::Following(k) => {
+                                let t = gi + k as i64;
+                                if t < ngroups {
+                                    group_starts[t as usize] as i64
+                                } else {
+                                    mi
+                                }
+                            }
+                            FrameBound::UnboundedFollowing => mi,
+                            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_) => 0,
+                        };
+                        let end = match fr.end {
+                            FrameBound::UnboundedPreceding => -1,
+                            FrameBound::Preceding(k) => {
+                                let t = gi - k as i64;
+                                if t < 0 {
+                                    -1
+                                } else if t < ngroups {
+                                    peer_end[group_starts[t as usize]] as i64
+                                } else {
+                                    mi - 1
+                                }
+                            }
+                            FrameBound::CurrentRow => {
+                                peer_end.get(i).copied().unwrap_or(m - 1) as i64
+                            }
+                            FrameBound::Following(k) => {
+                                let t = gi + k as i64;
+                                if t < ngroups {
+                                    peer_end[group_starts[t as usize]] as i64
+                                } else {
+                                    mi - 1
+                                }
+                            }
+                            FrameBound::UnboundedFollowing => mi - 1,
+                            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_) => -1,
+                        };
+                        (start, end)
+                    }
                     Some(fr) => {
                         let start = match fr.start {
                             FrameBound::UnboundedPreceding => 0,
@@ -29802,217 +30051,301 @@ fn compute_window_columns_generic(
                 Some((l.max(0) as usize, r.min(m as i64 - 1) as usize))
             };
 
-            match &def.func {
-                WindowFunc::Moving(_)
-                | WindowFunc::Deltas
-                | WindowFunc::Ratios
-                | WindowFunc::Fills
-                | WindowFunc::Prds
-                | WindowFunc::Differ
-                | WindowFunc::Ema => {
-                    compute_window_generic(def, &arg_vals, &sorted, &mut result, dict, cancel, 0)?;
-                }
-                WindowFunc::RowNumber => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = Value::Long(pos as i64 + 1);
+            // EXCLUDE frames are aggregated directly (see
+            // `window_exclude_direct`); functions it does not cover
+            // fall through to the regular frame kernels below.
+            let exclude_mode = def
+                .frame
+                .map(|fr| fr.exclude)
+                .unwrap_or(WindowExclude::None);
+            let exclude_handled = exclude_mode != WindowExclude::None
+                && window_exclude_direct(
+                    def,
+                    exclude_mode,
+                    &sorted,
+                    &arg_vals,
+                    &mut result,
+                    &frame_range,
+                    &peer_start,
+                    &peer_end,
+                    dict,
+                    cancel,
+                )?;
+            if !exclude_handled {
+                match &def.func {
+                    WindowFunc::Moving(_)
+                    | WindowFunc::Deltas
+                    | WindowFunc::Ratios
+                    | WindowFunc::Fills
+                    | WindowFunc::Prds
+                    | WindowFunc::Differ
+                    | WindowFunc::Ema => {
+                        compute_window_generic(
+                            def,
+                            &arg_vals,
+                            &sorted,
+                            &mut result,
+                            dict,
+                            cancel,
+                            0,
+                        )?;
                     }
-                }
-                WindowFunc::Rank | WindowFunc::DenseRank => {
-                    let mut dense: i64 = 0;
-                    let mut s = 0usize;
-                    while s < m {
-                        if s & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        dense += 1;
-                        let v = if matches!(def.func, WindowFunc::Rank) {
-                            Value::Long(s as i64 + 1)
-                        } else {
-                            Value::Long(dense)
-                        };
-                        let e = peer_end.get(s).copied().unwrap_or(m - 1);
-                        for k in s..=e {
-                            result[sorted[k]] = v.clone();
-                        }
-                        s = e + 1;
-                    }
-                }
-                WindowFunc::PercentRank => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        // (rank - 1) / (rows - 1); rank is the peer
-                        // group's first position + 1. A single-row
-                        // partition is defined as 0 by PostgreSQL.
-                        result[row] = Value::Float(if m <= 1 {
-                            0.0
-                        } else {
-                            peer_start.get(pos).copied().unwrap_or(pos) as f64 / (m - 1) as f64
-                        });
-                    }
-                }
-                WindowFunc::CumeDist => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        // (rows preceding or peer) / partition rows.
-                        let upto = peer_end.get(pos).copied().unwrap_or(pos);
-                        result[row] = Value::Float((upto + 1) as f64 / m as f64);
-                    }
-                }
-                WindowFunc::Ntile => {
-                    let buckets = def.offset.max(1) as usize;
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = Value::Long(ntile_bucket(pos, m, buckets) as i64);
-                    }
-                }
-                WindowFunc::NthValue => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = match frame_range(pos) {
-                            Some((l, r)) => {
-                                // `offset` is the 1-based n from the
-                                // frame's first row; compare in i128 so
-                                // a huge literal cannot wrap.
-                                let target = l as i128 + def.offset as i128 - 1;
-                                if target >= l as i128 && target <= r as i128 {
-                                    arg_vals[sorted[target as usize]].clone()
-                                } else {
-                                    Value::Null
-                                }
-                            }
-                            None => Value::Null,
-                        };
-                    }
-                }
-                WindowFunc::Lag | WindowFunc::Lead => {
-                    let is_lag = matches!(def.func, WindowFunc::Lag);
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        // i128: see the identity-path lag/lead note.
-                        let target: i128 = if is_lag {
-                            pos as i128 - def.offset as i128
-                        } else {
-                            pos as i128 + def.offset as i128
-                        };
-                        if target >= 0 && target < m as i128 {
-                            result[row] = arg_vals[sorted[target as usize]].clone();
-                        } else if let Some(dv) = &default_vals {
-                            result[row] = dv[row].clone();
-                        } else {
-                            result[row] = Value::Null;
-                        }
-                    }
-                }
-                WindowFunc::FirstValue => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = match frame_range(pos) {
-                            Some((l, _)) => arg_vals[sorted[l]].clone(),
-                            None => Value::Null,
-                        };
-                    }
-                }
-                WindowFunc::LastValue => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = match frame_range(pos) {
-                            Some((_, r)) => arg_vals[sorted[r]].clone(),
-                            None => Value::Null,
-                        };
-                    }
-                }
-                WindowFunc::Agg(func) => match func {
-                    AggFunc::Count => {
-                        if def.star {
-                            for (pos, &row) in sorted.iter().enumerate() {
-                                if pos & (CHUNK_ROWS - 1) == 0 {
-                                    check_token(cancel)?;
-                                }
-                                let len = match frame_range(pos) {
-                                    Some((l, r)) => r - l + 1,
-                                    None => 0,
-                                };
-                                result[row] = Value::Long(len as i64);
-                            }
-                        } else {
-                            let mut pref = vec![0u64; m + 1];
-                            for (i, &row) in sorted.iter().enumerate() {
-                                if i & (CHUNK_ROWS - 1) == 0 {
-                                    check_token(cancel)?;
-                                }
-                                pref[i + 1] = pref[i] + if arg_vals[row].is_null() { 0 } else { 1 };
-                            }
-                            for (pos, &row) in sorted.iter().enumerate() {
-                                if pos & (CHUNK_ROWS - 1) == 0 {
-                                    check_token(cancel)?;
-                                }
-                                let c = match frame_range(pos) {
-                                    Some((l, r)) => pref[r + 1] - pref[l],
-                                    None => 0,
-                                };
-                                result[row] = Value::Long(c as i64);
-                            }
-                        }
-                    }
-                    AggFunc::Sum if matches!(def.ty, SqlType::Float | SqlType::Real) => {
-                        let mut pref = vec![CompensatedSum::default(); m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for (i, &row) in sorted.iter().enumerate() {
-                            if i & (CHUNK_ROWS - 1) == 0 {
+                    WindowFunc::RowNumber => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
                                 check_token(cancel)?;
                             }
-                            let (v, c) = match &arg_vals[row] {
-                                Value::Float(f) => (*f, 1u64),
-                                Value::Long(x) => (*x as f64, 1u64),
-                                _ => (0.0, 0u64),
-                            };
-                            pref[i + 1] = pref[i];
-                            cnt[i + 1] = cnt[i] + c;
-                            if c > 0 {
-                                pref[i + 1].push(v);
-                            }
+                            result[row] = Value::Long(pos as i64 + 1);
                         }
+                    }
+                    WindowFunc::Rank | WindowFunc::DenseRank => {
+                        let mut dense: i64 = 0;
+                        let mut s = 0usize;
+                        while s < m {
+                            if s & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            dense += 1;
+                            let v = if matches!(def.func, WindowFunc::Rank) {
+                                Value::Long(s as i64 + 1)
+                            } else {
+                                Value::Long(dense)
+                            };
+                            let e = peer_end.get(s).copied().unwrap_or(m - 1);
+                            for k in s..=e {
+                                result[sorted[k]] = v.clone();
+                            }
+                            s = e + 1;
+                        }
+                    }
+                    WindowFunc::PercentRank => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            // (rank - 1) / (rows - 1); rank is the peer
+                            // group's first position + 1. A single-row
+                            // partition is defined as 0 by PostgreSQL.
+                            result[row] = Value::Float(if m <= 1 {
+                                0.0
+                            } else {
+                                peer_start.get(pos).copied().unwrap_or(pos) as f64 / (m - 1) as f64
+                            });
+                        }
+                    }
+                    WindowFunc::CumeDist => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            // (rows preceding or peer) / partition rows.
+                            let upto = peer_end.get(pos).copied().unwrap_or(pos);
+                            result[row] = Value::Float((upto + 1) as f64 / m as f64);
+                        }
+                    }
+                    WindowFunc::Ntile => {
+                        let buckets = def.offset.max(1) as usize;
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = Value::Long(ntile_bucket(pos, m, buckets) as i64);
+                        }
+                    }
+                    WindowFunc::NthValue => {
                         for (pos, &row) in sorted.iter().enumerate() {
                             if pos & (CHUNK_ROWS - 1) == 0 {
                                 check_token(cancel)?;
                             }
                             result[row] = match frame_range(pos) {
-                                Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                    Value::Float(CompensatedSum::diff(pref[r + 1], pref[l]))
+                                Some((l, r)) => {
+                                    // `offset` is the 1-based n from the
+                                    // frame's first row; compare in i128 so
+                                    // a huge literal cannot wrap.
+                                    let target = l as i128 + def.offset as i128 - 1;
+                                    if target >= l as i128 && target <= r as i128 {
+                                        arg_vals[sorted[target as usize]].clone()
+                                    } else {
+                                        Value::Null
+                                    }
                                 }
-                                _ => Value::Null,
+                                None => Value::Null,
                             };
                         }
                     }
-                    AggFunc::Sum => {
-                        // Exact-decimal numeric-argument windows; the
-                        // integer-argument branch below widens to i128
-                        // and finalizes to numeric for `sum(bigint)`
-                        // (matching scalar SUM, never i64-clamped).
-                        if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
-                            || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_)))
+                    WindowFunc::Lag | WindowFunc::Lead => {
+                        let is_lag = matches!(def.func, WindowFunc::Lag);
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            // i128: see the identity-path lag/lead note.
+                            let target: i128 = if is_lag {
+                                pos as i128 - def.offset as i128
+                            } else {
+                                pos as i128 + def.offset as i128
+                            };
+                            if target >= 0 && target < m as i128 {
+                                result[row] = arg_vals[sorted[target as usize]].clone();
+                            } else if let Some(dv) = &default_vals {
+                                result[row] = dv[row].clone();
+                            } else {
+                                result[row] = Value::Null;
+                            }
+                        }
+                    }
+                    WindowFunc::FirstValue => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = match frame_range(pos) {
+                                Some((l, _)) => arg_vals[sorted[l]].clone(),
+                                None => Value::Null,
+                            };
+                        }
+                    }
+                    WindowFunc::LastValue => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = match frame_range(pos) {
+                                Some((_, r)) => arg_vals[sorted[r]].clone(),
+                                None => Value::Null,
+                            };
+                        }
+                    }
+                    WindowFunc::Agg(func) => match func {
+                        AggFunc::Count => {
+                            if def.star {
+                                for (pos, &row) in sorted.iter().enumerate() {
+                                    if pos & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    let len = match frame_range(pos) {
+                                        Some((l, r)) => r - l + 1,
+                                        None => 0,
+                                    };
+                                    result[row] = Value::Long(len as i64);
+                                }
+                            } else {
+                                let mut pref = vec![0u64; m + 1];
+                                for (i, &row) in sorted.iter().enumerate() {
+                                    if i & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    pref[i + 1] =
+                                        pref[i] + if arg_vals[row].is_null() { 0 } else { 1 };
+                                }
+                                for (pos, &row) in sorted.iter().enumerate() {
+                                    if pos & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    let c = match frame_range(pos) {
+                                        Some((l, r)) => pref[r + 1] - pref[l],
+                                        None => 0,
+                                    };
+                                    result[row] = Value::Long(c as i64);
+                                }
+                            }
+                        }
+                        AggFunc::Sum if matches!(def.ty, SqlType::Float | SqlType::Real) => {
+                            let mut pref = vec![CompensatedSum::default(); m + 1];
+                            let mut cnt = vec![0u64; m + 1];
+                            for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                let (v, c) = match &arg_vals[row] {
+                                    Value::Float(f) => (*f, 1u64),
+                                    Value::Long(x) => (*x as f64, 1u64),
+                                    _ => (0.0, 0u64),
+                                };
+                                pref[i + 1] = pref[i];
+                                cnt[i + 1] = cnt[i] + c;
+                                if c > 0 {
+                                    pref[i + 1].push(v);
+                                }
+                            }
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
+                                        Value::Float(CompensatedSum::diff(pref[r + 1], pref[l]))
+                                    }
+                                    _ => Value::Null,
+                                };
+                            }
+                        }
+                        AggFunc::Sum => {
+                            // Exact-decimal numeric-argument windows; the
+                            // integer-argument branch below widens to i128
+                            // and finalizes to numeric for `sum(bigint)`
+                            // (matching scalar SUM, never i64-clamped).
+                            if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+                                || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_)))
+                            {
+                                let frames: Vec<Option<(usize, usize)>> =
+                                    (0..m).map(&frame_range).collect();
+                                window_num_sum_avg(
+                                    &mut result,
+                                    &sorted,
+                                    &arg_vals,
+                                    &frames,
+                                    false,
+                                )?;
+                            } else {
+                                let mut pref = vec![0i128; m + 1];
+                                let mut cnt = vec![0u64; m + 1];
+                                for (i, &row) in sorted.iter().enumerate() {
+                                    if i & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    let (v, c) = match &arg_vals[row] {
+                                        Value::Long(x) => (i128::from(*x), 1u64),
+                                        Value::Float(f) => (*f as i128, 1u64),
+                                        _ => (0i128, 0u64),
+                                    };
+                                    pref[i + 1] = pref[i] + v;
+                                    cnt[i + 1] = cnt[i] + c;
+                                }
+                                for (pos, &row) in sorted.iter().enumerate() {
+                                    if pos & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    result[row] =
+                                        match frame_range(pos) {
+                                            Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
+                                                let s = pref[r + 1] - pref[l];
+                                                if matches!(def.ty, SqlType::Numeric(_)) {
+                                                    Value::Numeric(Decimal::from_i128(s))
+                                                } else {
+                                                    Value::Long(i64::try_from(s).unwrap_or(
+                                                        if s > 0 { i64::MAX } else { i64::MIN },
+                                                    ))
+                                                }
+                                            }
+                                            _ => Value::Null,
+                                        };
+                                }
+                            }
+                        }
+                        AggFunc::Avg
+                            if matches!(
+                                def.arg.as_ref().map(|a| a.ty()),
+                                Some(SqlType::Numeric(_))
+                            ) || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_))) =>
                         {
                             let frames: Vec<Option<(usize, usize)>> =
                                 (0..m).map(&frame_range).collect();
-                            window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, false)?;
-                        } else {
+                            window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, true)?;
+                        }
+                        AggFunc::Avg if matches!(def.ty, SqlType::Numeric(_)) => {
+                            // avg(integer) → exact numeric, matching scalar
+                            // AVG (Decimal division, scale 16).
                             let mut pref = vec![0i128; m + 1];
                             let mut cnt = vec![0u64; m + 1];
                             for (i, &row) in sorted.iter().enumerate() {
@@ -30032,241 +30365,206 @@ fn compute_window_columns_generic(
                                     check_token(cancel)?;
                                 }
                                 result[row] = match frame_range(pos) {
-                                    Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                        let s = pref[r + 1] - pref[l];
-                                        if matches!(def.ty, SqlType::Numeric(_)) {
-                                            Value::Numeric(Decimal::from_i128(s))
+                                    Some((l, r)) => {
+                                        let c = cnt[r + 1] - cnt[l];
+                                        if c > 0 {
+                                            Value::Numeric(
+                                                Decimal::from_i128(pref[r + 1] - pref[l])
+                                                    .div(&Decimal::from_u64(c))?,
+                                            )
                                         } else {
-                                            Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
-                                                i64::MAX
-                                            } else {
-                                                i64::MIN
-                                            }))
+                                            Value::Null
                                         }
                                     }
-                                    _ => Value::Null,
+                                    None => Value::Null,
                                 };
                             }
                         }
-                    }
-                    AggFunc::Avg
-                        if matches!(
-                            def.arg.as_ref().map(|a| a.ty()),
-                            Some(SqlType::Numeric(_))
-                        ) || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_))) =>
-                    {
-                        let frames: Vec<Option<(usize, usize)>> =
-                            (0..m).map(&frame_range).collect();
-                        window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, true)?;
-                    }
-                    AggFunc::Avg if matches!(def.ty, SqlType::Numeric(_)) => {
-                        // avg(integer) → exact numeric, matching scalar
-                        // AVG (Decimal division, scale 16).
-                        let mut pref = vec![0i128; m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for (i, &row) in sorted.iter().enumerate() {
-                            if i & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            let (v, c) = match &arg_vals[row] {
-                                Value::Long(x) => (i128::from(*x), 1u64),
-                                Value::Float(f) => (*f as i128, 1u64),
-                                _ => (0i128, 0u64),
-                            };
-                            pref[i + 1] = pref[i] + v;
-                            cnt[i + 1] = cnt[i] + c;
-                        }
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => {
-                                    let c = cnt[r + 1] - cnt[l];
-                                    if c > 0 {
-                                        Value::Numeric(
-                                            Decimal::from_i128(pref[r + 1] - pref[l])
-                                                .div(&Decimal::from_u64(c))?,
-                                        )
-                                    } else {
-                                        Value::Null
-                                    }
+                        AggFunc::Avg => {
+                            let mut pref = vec![CompensatedSum::default(); m + 1];
+                            let mut cnt = vec![0u64; m + 1];
+                            for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
                                 }
-                                None => Value::Null,
-                            };
-                        }
-                    }
-                    AggFunc::Avg => {
-                        let mut pref = vec![CompensatedSum::default(); m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for (i, &row) in sorted.iter().enumerate() {
-                            if i & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            let (v, c) = match &arg_vals[row] {
-                                Value::Float(f) => (*f, 1u64),
-                                Value::Long(x) => (*x as f64, 1u64),
-                                _ => (0.0, 0u64),
-                            };
-                            pref[i + 1] = pref[i];
-                            cnt[i + 1] = cnt[i] + c;
-                            if c > 0 {
-                                pref[i + 1].push(v);
-                            }
-                        }
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => {
-                                    let c = cnt[r + 1] - cnt[l];
-                                    if c > 0 {
-                                        Value::Float(
-                                            CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64,
-                                        )
-                                    } else {
-                                        Value::Null
-                                    }
+                                let (v, c) = match &arg_vals[row] {
+                                    Value::Float(f) => (*f, 1u64),
+                                    Value::Long(x) => (*x as f64, 1u64),
+                                    _ => (0.0, 0u64),
+                                };
+                                pref[i + 1] = pref[i];
+                                cnt[i + 1] = cnt[i] + c;
+                                if c > 0 {
+                                    pref[i + 1].push(v);
                                 }
-                                None => Value::Null,
-                            };
-                        }
-                    }
-                    AggFunc::Min | AggFunc::Max => {
-                        let want_min = matches!(func, AggFunc::Min);
-                        let mut deque: std::collections::VecDeque<usize> =
-                            std::collections::VecDeque::new();
-                        let mut inserted: i64 = 0;
-                        for pos in 0..m {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
                             }
-                            let (_, raw_r) = frame_raw(pos);
-                            let raw_r = raw_r.min(m as i64 - 1);
-                            if raw_r >= inserted {
-                                while inserted <= raw_r {
-                                    let p = inserted as usize;
-                                    let v = &arg_vals[sorted[p]];
-                                    if !v.is_null() {
-                                        while let Some(&back) = deque.back() {
-                                            let bv = &arg_vals[sorted[back]];
-                                            let ord = compare_values(bv, v, dict);
-                                            let worse = if want_min {
-                                                ord == std::cmp::Ordering::Greater
-                                            } else {
-                                                ord == std::cmp::Ordering::Less
-                                            };
-                                            if worse {
-                                                deque.pop_back();
-                                            } else {
-                                                break;
-                                            }
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        let c = cnt[r + 1] - cnt[l];
+                                        if c > 0 {
+                                            Value::Float(
+                                                CompensatedSum::diff(pref[r + 1], pref[l])
+                                                    / c as f64,
+                                            )
+                                        } else {
+                                            Value::Null
                                         }
-                                        deque.push_back(p);
                                     }
-                                    inserted += 1;
-                                }
+                                    None => Value::Null,
+                                };
                             }
-                            let row = sorted[pos];
-                            result[row] = match frame_range(pos) {
-                                Some((l, _)) => {
-                                    while matches!(deque.front(), Some(&f) if f < l) {
-                                        deque.pop_front();
-                                    }
-                                    match deque.front() {
-                                        Some(&f) if f >= l => arg_vals[sorted[f]].clone(),
-                                        _ => Value::Null,
+                        }
+                        AggFunc::Min | AggFunc::Max => {
+                            let want_min = matches!(func, AggFunc::Min);
+                            let mut deque: std::collections::VecDeque<usize> =
+                                std::collections::VecDeque::new();
+                            let mut inserted: i64 = 0;
+                            for pos in 0..m {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                let (_, raw_r) = frame_raw(pos);
+                                let raw_r = raw_r.min(m as i64 - 1);
+                                if raw_r >= inserted {
+                                    while inserted <= raw_r {
+                                        let p = inserted as usize;
+                                        let v = &arg_vals[sorted[p]];
+                                        if !v.is_null() {
+                                            while let Some(&back) = deque.back() {
+                                                let bv = &arg_vals[sorted[back]];
+                                                let ord = compare_values(bv, v, dict);
+                                                let worse = if want_min {
+                                                    ord == std::cmp::Ordering::Greater
+                                                } else {
+                                                    ord == std::cmp::Ordering::Less
+                                                };
+                                                if worse {
+                                                    deque.pop_back();
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            deque.push_back(p);
+                                        }
+                                        inserted += 1;
                                     }
                                 }
-                                None => Value::Null,
+                                let row = sorted[pos];
+                                result[row] = match frame_range(pos) {
+                                    Some((l, _)) => {
+                                        while matches!(deque.front(), Some(&f) if f < l) {
+                                            deque.pop_front();
+                                        }
+                                        match deque.front() {
+                                            Some(&f) if f >= l => arg_vals[sorted[f]].clone(),
+                                            _ => Value::Null,
+                                        }
+                                    }
+                                    None => Value::Null,
+                                };
+                            }
+                        }
+                        AggFunc::StddevSamp
+                        | AggFunc::StddevPop
+                        | AggFunc::VarSamp
+                        | AggFunc::VarPop => {
+                            // Shifted prefix sums (shift = first non-NULL
+                            // value in the partition) over the frame, the
+                            // same kernel shape as `mdev`; denominator is
+                            // n-1 (sample) or n (population) per PostgreSQL,
+                            // NULL below 2 (sample) / 1 (population) values.
+                            let sample = matches!(func, AggFunc::StddevSamp | AggFunc::VarSamp);
+                            let is_stddev =
+                                matches!(func, AggFunc::StddevSamp | AggFunc::StddevPop);
+                            let num_at = |v: &Value| -> Option<f64> {
+                                match v {
+                                    Value::Float(f) => Some(*f),
+                                    Value::Long(x) => Some(*x as f64),
+                                    Value::Numeric(d) if !d.is_special() => Some(d.to_f64()),
+                                    _ => None,
+                                }
                             };
-                        }
-                    }
-                    AggFunc::StddevSamp
-                    | AggFunc::StddevPop
-                    | AggFunc::VarSamp
-                    | AggFunc::VarPop => {
-                        // Shifted prefix sums (shift = first non-NULL
-                        // value in the partition) over the frame, the
-                        // same kernel shape as `mdev`; denominator is
-                        // n-1 (sample) or n (population) per PostgreSQL,
-                        // NULL below 2 (sample) / 1 (population) values.
-                        let sample = matches!(func, AggFunc::StddevSamp | AggFunc::VarSamp);
-                        let is_stddev = matches!(func, AggFunc::StddevSamp | AggFunc::StddevPop);
-                        let num_at = |v: &Value| -> Option<f64> {
-                            match v {
-                                Value::Float(f) if !f.is_nan() => Some(*f),
-                                Value::Long(x) => Some(*x as f64),
-                                Value::Numeric(d) if !d.is_special() => Some(d.to_f64()),
-                                _ => None,
-                            }
-                        };
-                        let shift = sorted
-                            .iter()
-                            .find_map(|&row| num_at(&arg_vals[row]))
-                            .unwrap_or(0.0);
-                        let mut s1 = vec![0f64; m + 1];
-                        let mut s2 = vec![0f64; m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for (i, &row) in sorted.iter().enumerate() {
-                            if i & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            let (v, c) =
-                                num_at(&arg_vals[row]).map_or((0.0, 0), |x| (x - shift, 1));
-                            s1[i + 1] = s1[i] + v;
-                            s2[i + 1] = s2[i] + v * v;
-                            cnt[i + 1] = cnt[i] + c;
-                        }
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => {
-                                    let c = cnt[r + 1] - cnt[l];
-                                    if c == 0 || (sample && c < 2) {
-                                        Value::Null
+                            let shift = sorted
+                                .iter()
+                                .find_map(|&row| num_at(&arg_vals[row]).filter(|x| x.is_finite()))
+                                .unwrap_or(0.0);
+                            let mut s1 = vec![0f64; m + 1];
+                            let mut s2 = vec![0f64; m + 1];
+                            let mut cnt = vec![0u64; m + 1];
+                            let mut nfin = vec![0u64; m + 1];
+                            for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                let raw = num_at(&arg_vals[row]);
+                                let (v, _c) = raw.map_or((0.0, 0), |x| {
+                                    if x.is_finite() {
+                                        (x - shift, 1)
                                     } else {
-                                        let a = s1[r + 1] - s1[l];
-                                        let b = s2[r + 1] - s2[l];
-                                        let denom = if sample { c - 1 } else { c } as f64;
-                                        let var = ((b - a * a / c as f64) / denom).max(0.0);
-                                        Value::Float(if is_stddev { var.sqrt() } else { var })
+                                        (0.0, 0)
                                     }
-                                }
-                                None => Value::Null,
-                            };
-                        }
-                    }
-                    AggFunc::Median => {
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
+                                });
+                                s1[i + 1] = s1[i] + v;
+                                s2[i + 1] = s2[i] + v * v;
+                                cnt[i + 1] = cnt[i] + u64::from(raw.is_some());
+                                nfin[i + 1] =
+                                    nfin[i] + u64::from(raw.is_some_and(|x| !x.is_finite()));
                             }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => {
-                                    let vals: Vec<Value> = (l..=r)
-                                        .map(|p| arg_vals[sorted[p]].clone())
-                                        .filter(|v| {
-                                            !v.is_null()
-                                                && !matches!(v, Value::Float(f) if f.is_nan())
-                                        })
-                                        .collect();
-                                    median_value(&vals, dict)?
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
                                 }
-                                None => Value::Null,
-                            };
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        let c = cnt[r + 1] - cnt[l];
+                                        if c == 0 || (sample && c < 2) {
+                                            Value::Null
+                                        } else if nfin[r + 1] > nfin[l] {
+                                            Value::Float(f64::NAN)
+                                        } else {
+                                            let a = s1[r + 1] - s1[l];
+                                            let b = s2[r + 1] - s2[l];
+                                            let denom = if sample { c - 1 } else { c } as f64;
+                                            let var = clamp_var((b - a * a / c as f64) / denom);
+                                            Value::Float(if is_stddev { var.sqrt() } else { var })
+                                        }
+                                    }
+                                    None => Value::Null,
+                                };
+                            }
                         }
-                    }
-                    other => {
-                        return Err(Error::Unsupported(format!(
-                            "window aggregate {}",
-                            other.as_str()
-                        )));
-                    }
-                },
+                        AggFunc::Median => {
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        let vals: Vec<Value> = (l..=r)
+                                            .map(|p| arg_vals[sorted[p]].clone())
+                                            .filter(|v| {
+                                                !v.is_null()
+                                                    && !matches!(v, Value::Float(f) if f.is_nan())
+                                            })
+                                            .collect();
+                                        median_value(&vals, dict)?
+                                    }
+                                    None => Value::Null,
+                                };
+                            }
+                        }
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "window aggregate {}",
+                                other.as_str()
+                            )));
+                        }
+                    },
+                }
             }
             let _ = &peer_start;
         }
@@ -39368,7 +39666,7 @@ fn wstate_remove(
             if let Some(x) = warg_f64(arg, row) {
                 // Compensated subtraction; a plain `-= x` would lose the
                 // low-order bits the matching `push(x)` retained.
-                sum.push(-x);
+                sum.remove(x);
                 *n = n.saturating_sub(1);
             }
         }
@@ -39388,7 +39686,7 @@ fn wstate_remove(
         }
         WState::AvgFloat(sum, n) => {
             if let Some(x) = warg_f64(arg, row) {
-                sum.push(-x);
+                sum.remove(x);
                 *n = n.saturating_sub(1);
             }
         }
@@ -41343,7 +41641,7 @@ impl WjKernel {
             }
             WjKernel::SumF { slot, sum, n } => {
                 if let Some(WjVal::F(x)) = vals[*slot] {
-                    sum.push(-x);
+                    sum.remove(x);
                     *n = n.saturating_sub(1);
                 }
             }
@@ -41357,7 +41655,7 @@ impl WjKernel {
             }
             WjKernel::AvgF { slot, sum, n } => {
                 if let Some(WjVal::F(x)) = vals[*slot] {
-                    sum.push(-x);
+                    sum.remove(x);
                     *n = n.saturating_sub(1);
                 }
             }
@@ -43241,8 +43539,8 @@ fn try_execute_join_streaming(
                 now_ns,
             )
         })
-        .collect::<Result<Vec<TaskOutput>>>();
-    let outputs = match outputs {
+        .collect::<Vec<Result<TaskOutput>>>();
+    let outputs = match collect_first_error(outputs) {
         Ok(o) => o,
         Err(e) => return Some(Err(e)),
     };
@@ -44222,8 +44520,8 @@ fn try_execute_asof_streaming_agg(
             };
             Ok((out, examined))
         })
-        .collect::<Result<Vec<(TaskOutput, u64)>>>();
-    let pairs = match chunk_out {
+        .collect::<Vec<Result<(TaskOutput, u64)>>>();
+    let pairs = match collect_first_error(chunk_out) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -44316,7 +44614,7 @@ fn execute_select_complex(
     let t_chunks = prof.then(std::time::Instant::now);
     let cancel_token = stats.cancel_token.clone();
     let zone = super::tz::current_zone();
-    let outputs: Vec<TaskOutput> = ranges
+    let collected: Vec<Result<TaskOutput>> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
             let _zone_guard = super::tz::enter_zone_value(zone);
@@ -44331,7 +44629,8 @@ fn execute_select_complex(
                 Ok(TaskOutput::Rows(run_row_chunk(plan, &chunk)?))
             }
         })
-        .collect::<Result<Vec<TaskOutput>>>()?;
+        .collect();
+    let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
     if prof {
         eprintln!(
             "[exec-profile] complex_chunks ms={:.3} rows={}",

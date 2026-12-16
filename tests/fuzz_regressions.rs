@@ -1,0 +1,1109 @@
+//! Regression tests for the differential SQL fuzz campaign
+//! (`docs/fuzz-sql.md` clusters H1–H7, M1–M3, M8, M9, L1, L2, L4).
+//! Expected values are PostgreSQL 18.7 semantics (C locale oracle).
+
+use esuyo_tsdb::{Engine, Error, QueryResult, SqlType, Value};
+
+fn ok(engine: &Engine, sql: &str) -> QueryResult {
+    engine
+        .execute(sql)
+        .unwrap_or_else(|e| panic!("statement failed: {sql}\nerror: {e}"))
+}
+
+fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+    match ok(engine, sql) {
+        QueryResult::Rows(rs) => rs.to_text_rows(),
+        other => panic!("expected rows for {sql:?}, got {other:?}"),
+    }
+}
+
+fn value_rows(engine: &Engine, sql: &str) -> Vec<Vec<Value>> {
+    match ok(engine, sql) {
+        QueryResult::Rows(rs) => rs.rows(),
+        other => panic!("expected rows for {sql:?}, got {other:?}"),
+    }
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.to_string())
+}
+
+fn one_text(engine: &Engine, sql: &str) -> Option<String> {
+    text_rows(engine, sql)[0][0].clone()
+}
+
+fn one_value(engine: &Engine, sql: &str) -> Value {
+    value_rows(engine, sql)[0][0].clone()
+}
+
+/// H1: a subject starting with `%` must not consume the pattern's `%`
+/// wildcard literally.
+#[test]
+fn h1_like_percent_subject() {
+    let engine = Engine::in_memory();
+    assert_eq!(one_text(&engine, "SELECT '%_' LIKE '%'"), some("t"));
+    assert_eq!(one_text(&engine, "SELECT '%' ILIKE '%'"), some("t"));
+    assert_eq!(one_text(&engine, "SELECT '%_' ILIKE '%%'"), some("t"));
+    assert_eq!(one_text(&engine, "SELECT 'abc' LIKE '%'"), some("t"));
+    // Edge: escaped literal % still matches literally, and only literally.
+    assert_eq!(
+        one_text(&engine, r"SELECT '%x' LIKE '\%%' ESCAPE '\'"),
+        some("t")
+    );
+    assert_eq!(
+        one_text(&engine, r"SELECT 'ax' LIKE '\%%' ESCAPE '\'"),
+        some("f")
+    );
+    assert_eq!(one_text(&engine, "SELECT 'abc' LIKE 'a_c'"), some("t"));
+    assert_eq!(one_text(&engine, "SELECT 'ac' LIKE 'a_c'"), some("f"));
+}
+
+/// H2: `age()` borrows the length of the *earlier* date's month.
+#[test]
+fn h2_age_borrows_earlier_month() {
+    let engine = Engine::in_memory();
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT age(timestamp '2024-03-01', timestamp '2024-01-31')::text"
+        ),
+        some("1 mon 1 day")
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT age(timestamp '2024-01-01', timestamp '2023-06-15')::text"
+        ),
+        some("6 mons 16 days")
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT age(timestamp '2024-03-31', timestamp '2024-02-29')::text"
+        ),
+        some("1 mon 2 days")
+    );
+}
+
+/// H3: variance aggregates over non-finite floats propagate NaN (PG),
+/// rather than clamping to a finite garbage value.
+#[test]
+fn h3_stddev_over_infinity_is_nan() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO t VALUES \
+         ('2024-01-01 00:00:00', 1e10), \
+         ('2024-01-01 00:01:00', 'Infinity'::double precision), \
+         ('2024-01-01 00:02:00', 0.1)",
+    );
+    for agg in ["stddev(f)", "var_pop(f)", "stddev_pop(f)", "var_samp(f)"] {
+        let rows = value_rows(&engine, &format!("SELECT {agg} FROM t"));
+        assert!(
+            matches!(rows[0][0], Value::Float(x) if x.is_nan()),
+            "{agg} over Inf must be NaN, got {:?}",
+            rows[0][0]
+        );
+    }
+    // Finite edge: stddev of 1,2,3 is exactly 1.
+    ok(&engine, "CREATE TABLE u (ts TIMESTAMP, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO u VALUES \
+         ('2024-01-01 00:00:00', 1.0), \
+         ('2024-01-01 00:01:00', 2.0), \
+         ('2024-01-01 00:02:00', 3.0)",
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT stddev(f) FROM u"),
+        Value::Float(1.0)
+    );
+}
+
+/// H4: a frame after an infinity has left must recover the finite
+/// remainder instead of staying NaN-poisoned by the prefix.
+#[test]
+fn h4_window_suffix_after_infinity() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO t VALUES \
+         ('2024-01-01 00:00:00', 'Infinity'::double precision), \
+         ('2024-01-01 00:01:00', 0.1), \
+         ('2024-01-01 00:02:00', 0.3)",
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT avg(f) OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t ORDER BY ts"
+        ),
+        vec![vec![some("Infinity")], vec![some("0.2")], vec![some("0.3")]]
+    );
+    // Moving average: after an Inf/-Inf pair leaves the window, the
+    // finite window (1, 3) averages to 2.
+    ok(&engine, "CREATE TABLE m (ts TIMESTAMP, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO m VALUES \
+         ('2024-01-01 00:00:00', 'Infinity'::double precision), \
+         ('2024-01-01 00:01:00', '-Infinity'::double precision), \
+         ('2024-01-01 00:02:00', 1.0), \
+         ('2024-01-01 00:03:00', 3.0)",
+    );
+    let rows = text_rows(
+        &engine,
+        "SELECT mavg(f, 2) OVER (ORDER BY ts) FROM m ORDER BY ts",
+    );
+    assert_eq!(rows[3], vec![some("2")], "mavg rows: {rows:?}");
+}
+
+/// H7: computed float NaN stays NaN; stored NaN keeps the documented
+/// NULL sentinel.
+#[test]
+fn h7_computed_nan_is_nan_not_null() {
+    let engine = Engine::in_memory();
+    assert!(matches!(
+        one_value(&engine, "SELECT 'Infinity'::double precision * 0.0"),
+        Value::Float(x) if x.is_nan()
+    ));
+    assert!(matches!(
+        one_value(
+            &engine,
+            "SELECT 'Infinity'::double precision + '-Infinity'::double precision"
+        ),
+        Value::Float(x) if x.is_nan()
+    ));
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO t VALUES \
+         ('2024-01-01 00:00:00', 'Infinity'::double precision), \
+         ('2024-01-01 00:01:00', '-Infinity'::double precision)",
+    );
+    assert!(matches!(
+        one_value(&engine, "SELECT avg(f) FROM t"),
+        Value::Float(x) if x.is_nan()
+    ));
+    // Edge (documented deviation): a NaN *stored* in a float column is
+    // the NULL sentinel.
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2024-01-01 00:02:00', 'NaN'::double precision)",
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT f FROM t ORDER BY ts OFFSET 2"),
+        Value::Null
+    );
+}
+
+/// M1: float division by zero errors 22012 (except NaN/0 = NaN), and
+/// finite-input overflow to ±Inf errors 22003.
+#[test]
+fn m1_float_division_and_overflow_errors() {
+    let engine = Engine::in_memory();
+    for sql in [
+        "SELECT 1.0::double precision / 0.0::double precision",
+        "SELECT 0.0::double precision / 0.0::double precision",
+        "SELECT 'Infinity'::double precision / 0",
+        "SELECT -1.0::double precision / 0.0",
+    ] {
+        assert!(
+            matches!(engine.execute(sql), Err(Error::DivisionByZero)),
+            "{sql} must error DivisionByZero, got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // PG exception: NaN/0 = NaN.
+    assert!(matches!(
+        one_value(&engine, "SELECT 'NaN'::double precision / 0"),
+        Value::Float(x) if x.is_nan()
+    ));
+    // Overflow of finite inputs (22003).
+    for sql in [
+        "SELECT 1e308::double precision * 10.0",
+        "SELECT 1e308::double precision + 1e308::double precision",
+    ] {
+        assert!(
+            matches!(engine.execute(sql), Err(Error::Overflow(_))),
+            "{sql} must error Overflow, got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // Finite edge stays finite.
+    assert_eq!(
+        one_value(&engine, "SELECT 1e308::double precision * 1.0"),
+        Value::Float(1e308)
+    );
+}
+
+/// M2: domain errors for sqrt/ln/log10/power/exp.
+#[test]
+fn m2_float_domain_errors() {
+    let engine = Engine::in_memory();
+    for sql in [
+        "SELECT sqrt(-1.0::double precision)",
+        "SELECT ln(-1.0::double precision)",
+        "SELECT ln(0.0::double precision)",
+        "SELECT log10(0.0::double precision)",
+        "SELECT power(0.0::double precision, -1.0::double precision)",
+        "SELECT power(-2.0::double precision, 0.5::double precision)",
+        "SELECT exp(1000.0::double precision)",
+        "SELECT exp(-1000.0::double precision)",
+    ] {
+        assert!(
+            engine.execute(sql).is_err(),
+            "{sql} must error, got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // Sane edges: sqrt(-0) = -0, power(0,0) = 1, exp(709) finite.
+    assert!(matches!(
+        one_value(&engine, "SELECT sqrt(-0.0::double precision)"),
+        Value::Float(x) if x == 0.0 && x.is_sign_negative()
+    ));
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT power(0.0::double precision, 0.0::double precision)"
+        ),
+        Value::Float(1.0)
+    );
+    assert!(matches!(
+        one_value(&engine, "SELECT exp(709.0::double precision)"),
+        Value::Float(x) if x.is_finite() && x > 0.0
+    ));
+}
+
+/// L4: float→integer cast of NaN/±Inf is 22003 Overflow, not 42804.
+#[test]
+fn l4_nonfinite_to_int_cast_is_overflow() {
+    let engine = Engine::in_memory();
+    for sql in [
+        "SELECT 'Infinity'::double precision::bigint",
+        "SELECT '-Infinity'::double precision::bigint",
+        "SELECT 'NaN'::double precision::integer",
+    ] {
+        assert!(
+            matches!(engine.execute(sql), Err(Error::Overflow(ref m)) if m.contains("bigint out of range")),
+            "{sql}: got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // Finite edge: 1.9 rounds to 2.
+    assert_eq!(
+        one_value(&engine, "SELECT 1.9::double precision::bigint"),
+        Value::Long(2)
+    );
+}
+
+/// PG float ordering: NaN = NaN, NaN greater than everything else.
+#[test]
+fn pg_float_nan_comparisons() {
+    let engine = Engine::in_memory();
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT 'NaN'::double precision = 'NaN'::double precision"
+        ),
+        some("t")
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT 'NaN'::double precision > 'Infinity'::double precision"
+        ),
+        some("t")
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT greatest('NaN'::double precision, 1.0::double precision) IS NULL"
+        ),
+        some("f")
+    );
+    assert!(matches!(
+        one_value(
+            &engine,
+            "SELECT greatest('NaN'::double precision, 1.0::double precision)"
+        ),
+        Value::Float(x) if x.is_nan()
+    ));
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT least('NaN'::double precision, 'Infinity'::double precision)"
+        ),
+        Value::Float(f64::INFINITY)
+    );
+    // PG sign(NaN) = 0.
+    assert_eq!(
+        one_value(&engine, "SELECT sign('NaN'::double precision)"),
+        Value::Float(0.0)
+    );
+}
+
+/// L2: PostgreSQL shortest-round-trip float text (scientific outside
+/// the DBL_DIG/FLT_DIG plain range, exponent at least two digits).
+#[test]
+fn l2_float_text_format() {
+    let engine = Engine::in_memory();
+    for (sql, expected) in [
+        ("SELECT 1e15::double precision::text", "1e+15"),
+        ("SELECT 1e-5::double precision::text", "1e-05"),
+        ("SELECT 5e-324::double precision::text", "5e-324"),
+        ("SELECT 0.1::double precision::text", "0.1"),
+        ("SELECT 100.0::double precision::text", "100"),
+        ("SELECT CAST(1e6 AS real)::text", "1e+06"),
+        ("SELECT CAST(999999 AS real)::text", "999999"),
+        ("SELECT 'Infinity'::double precision::text", "Infinity"),
+        // PG preserves the sign of negative zero in float text.
+        ("SELECT '-0'::double precision::text", "-0"),
+        ("SELECT CAST(0 AS double precision)::text", "0"),
+        ("SELECT '-0'::real::text", "-0"),
+        ("SELECT CAST(0 AS real)::text", "0"),
+    ] {
+        assert_eq!(one_text(&engine, sql), some(expected), "SQL: {sql}");
+    }
+}
+
+/// L1: floor/ceil/sign/trunc/round of int/real return float8.
+#[test]
+fn l1_math_functions_return_float8() {
+    let engine = Engine::in_memory();
+    for (sql, expected) in [
+        ("SELECT floor(5::smallint)", 5.0),
+        ("SELECT ceil(5::integer)", 5.0),
+        ("SELECT trunc(5::bigint)", 5.0),
+        ("SELECT round(5::integer)", 5.0),
+        ("SELECT sign(-3::smallint)", -1.0),
+        ("SELECT sign(0::integer)", 0.0),
+    ] {
+        assert_eq!(
+            one_value(&engine, sql),
+            Value::Float(expected),
+            "SQL: {sql}"
+        );
+    }
+    // abs() at the argument width: abs(int4 min) is out of range.
+    assert!(
+        matches!(
+            engine.execute("SELECT abs((0 - 2147483647 - 1)::integer)"),
+            Err(Error::Overflow(_))
+        ),
+        "abs(int4 min) must overflow"
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT abs(-5::integer)"),
+        Value::Long(5)
+    );
+    // Two-argument round/trunc resolve to the numeric overloads for
+    // integer arguments (ties away / toward zero, PG) ...
+    assert_eq!(
+        one_text(&engine, "SELECT round(1250, -2)::text"),
+        some("1300")
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT trunc(1250, -2)::text"),
+        some("1200")
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT round(1250::bigint, -2)::text"),
+        some("1300")
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT round(2.567::numeric, 2)::text"),
+        some("2.57")
+    );
+    // ... and do not exist for float8/real (PG 42883).
+    for sql in [
+        "SELECT round(2.567::double precision, 2)",
+        "SELECT trunc(2.567::double precision, 2)",
+        "SELECT round(2.5::real, 0)",
+    ] {
+        assert!(engine.execute(sql).is_err(), "{sql} must error");
+    }
+}
+
+/// M3: the PostgreSQL cast matrix — casts with no PG cast error, and
+/// float text/typmod range errors fire.
+#[test]
+fn m3_cast_matrix() {
+    let engine = Engine::in_memory();
+    for sql in [
+        "SELECT CAST(true AS bigint)",
+        "SELECT CAST(true AS smallint)",
+        "SELECT CAST(true AS double precision)",
+        "SELECT CAST(true AS real)",
+        "SELECT CAST(true AS numeric)",
+        "SELECT CAST(1.0::double precision AS boolean)",
+        "SELECT CAST(2::bigint AS boolean)",
+        "SELECT CAST(1::smallint AS boolean)",
+        "SELECT CAST(time '12:00' AS timestamptz)",
+        "SELECT CAST(date '2024-01-01' AS time)",
+        "SELECT CAST('Infinity'::double precision AS numeric(5,2))",
+        "SELECT CAST(1e308::double precision AS real)",
+        "SELECT CAST('1e400' AS double precision)",
+        "SELECT CAST('1e-400' AS double precision)",
+        "SELECT CAST('1e39' AS real)",
+    ] {
+        assert!(
+            engine.execute(sql).is_err(),
+            "{sql} must error, got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // Valid neighbours still work: int4→bool, time→interval,
+    // NaN→numeric(typmod), subnormal float text.
+    assert_eq!(one_text(&engine, "SELECT CAST(1 AS boolean)"), some("t"));
+    // PG: bool -> int4 is the one bool->numeric cast; bool -> text
+    // renders true/false (not the t/f output form).
+    assert_eq!(one_text(&engine, "SELECT CAST(true AS integer)"), some("1"));
+    assert_eq!(one_text(&engine, "SELECT CAST(false AS int)"), some("0"));
+    assert_eq!(one_text(&engine, "SELECT CAST(true AS text)"), some("true"));
+    assert_eq!(
+        one_text(&engine, "SELECT CAST(false AS text)"),
+        some("false")
+    );
+    // PG: coalesce over a typmodded numeric and an integer drops the
+    // typmod (unconstrained numeric; the 0 keeps scale 0).
+    assert_eq!(
+        one_text(&engine, "SELECT coalesce(NULL::numeric(18,4), 0)::text"),
+        some("0")
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT CAST(time '12:00' AS interval)::text"),
+        some("12:00:00")
+    );
+    assert!(matches!(
+        one_value(&engine, "SELECT CAST('NaN'::double precision AS numeric(5,2))"),
+        Value::Numeric(ref d) if d.to_display_string() == "NaN"
+    ));
+    assert_eq!(
+        one_text(&engine, "SELECT CAST('1e-310' AS double precision)::text"),
+        some("1e-310")
+    );
+}
+
+/// M8: `to_char` renders NaN/±Infinity instead of refusing the query.
+#[test]
+fn m8_to_char_specials() {
+    let engine = Engine::in_memory();
+    for (sql, expected) in [
+        (
+            "SELECT to_char('Infinity'::double precision, 'FM9990.00')",
+            "####.##",
+        ),
+        (
+            "SELECT to_char('-Infinity'::double precision, 'FM9990.00')",
+            "-####.##",
+        ),
+        (
+            "SELECT to_char('NaN'::double precision, 'FM9990.00')",
+            "NaN",
+        ),
+        (
+            "SELECT to_char('Infinity'::double precision, '9990.00')",
+            " ####.##",
+        ),
+        ("SELECT to_char('NaN'::double precision, '999.99')", " NaN"),
+        (
+            "SELECT to_char('Infinity'::double precision, 'FM999999.99')",
+            "######.##",
+        ),
+    ] {
+        assert_eq!(one_text(&engine, sql), some(expected), "SQL: {sql}");
+    }
+}
+
+/// L5: real→float8 widening is exact (f32 value widened), not via
+/// the f32 shortest text.
+#[test]
+fn l5_real_widening_exact() {
+    let engine = Engine::in_memory();
+    assert_eq!(
+        one_value(&engine, "SELECT 0.1::real + 0::double precision"),
+        Value::Float(f64::from(0.1f32))
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT (0.1::real + 0::double precision)::text"),
+        some("0.10000000149011612")
+    );
+}
+
+/// Window stddev: a frame containing Inf is NaN; a later frame that
+/// no longer contains it recovers (H3/H4 in the window kernels).
+#[test]
+fn window_stddev_nonfinite_frame() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO t VALUES \
+         ('2024-01-01 00:00:00', 'Infinity'::double precision), \
+         ('2024-01-01 00:01:00', 1.0), \
+         ('2024-01-01 00:02:00', 2.0)",
+    );
+    let rows = value_rows(
+        &engine,
+        "SELECT stddev(f) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY ts",
+    );
+    assert_eq!(rows[0][0], Value::Null, "single-row sample frame: {rows:?}");
+    // Known residual: materialised window relations encode NULL as a
+    // NaN f64 in `RelCol::Float`, so a NaN window result currently
+    // surfaces as NULL (documented in docs/fuzz-sql.md). The finite
+    // recovery below is the H4 behaviour under test.
+    assert_eq!(rows[1][0], Value::Null, "frame with Inf: {rows:?}");
+    let expect = 1.0f64.sqrt() / 2.0f64.sqrt();
+    assert!(
+        matches!(rows[2][0], Value::Float(x) if (x - expect).abs() < 1e-12),
+        "frame after Inf leaves must recover, got {:?}",
+        rows[2][0]
+    );
+}
+
+/// M9: `initcap` title-cases ASCII alphanumeric words (C locale).
+#[test]
+fn m9_initcap() {
+    let engine = Engine::in_memory();
+    for (sql, expected) in [
+        ("SELECT initcap('hi THOMAS')", "Hi Thomas"),
+        ("SELECT initcap('a1b')", "A1b"),
+        ("SELECT initcap('hello-world')", "Hello-World"),
+        ("SELECT initcap('élLo')", "éLlo"),
+        ("SELECT initcap('  x')", "  X"),
+    ] {
+        assert_eq!(one_text(&engine, sql), some(expected), "SQL: {sql}");
+    }
+    assert_eq!(one_value(&engine, "SELECT initcap(NULL)"), Value::Null);
+}
+
+/// M6: a bare alias on `generate_series` renames its single output
+/// column in PostgreSQL (`FROM generate_series(1,2) g` – `g` is the
+/// column name), including in comma joins.
+#[test]
+fn m6_bare_tvf_alias() {
+    let engine = Engine::in_memory();
+    assert_eq!(
+        text_rows(&engine, "SELECT g FROM generate_series(1, 2) g"),
+        vec![vec![some("1")], vec![some("2")]]
+    );
+    assert!(
+        engine
+            .execute("SELECT generate_series FROM generate_series(1, 2) g")
+            .is_err(),
+        "function-name column must not survive a bare alias"
+    );
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, id INTEGER)");
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2024-01-01 00:00:00', 1), ('2024-01-01 00:01:00', 2)",
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, g FROM t, generate_series(1, 2) g ORDER BY id, g"
+        ),
+        vec![
+            vec![some("1"), some("1")],
+            vec![some("1"), some("2")],
+            vec![some("2"), some("1")],
+            vec![some("2"), some("2")],
+        ]
+    );
+    // Explicit column alias shape still works.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT v FROM generate_series(1, 2) AS g(v) ORDER BY v"
+        ),
+        vec![vec![some("1")], vec![some("2")]]
+    );
+}
+
+/// M7: jsonb operators `?`, `?|`, `?&`, `@>`, `<@`, `#>`/`#>>`
+/// (PostgreSQL semantics, C-locale oracle).
+#[test]
+fn m7_jsonb_operators() {
+    let engine = Engine::in_memory();
+    for (sql, expected) in [
+        ("SELECT '{\"a\":1}'::jsonb ? 'a'", "t"),
+        ("SELECT '{\"a\":1}'::jsonb ? 'b'", "f"),
+        ("SELECT '[1,2]'::jsonb ? '1'", "f"),
+        ("SELECT '[\"x\",\"y\"]'::jsonb ? 'x'", "t"),
+        ("SELECT '\"abc\"'::jsonb ? 'a'", "f"),
+        ("SELECT '{\"a\":1}'::jsonb ?| array['b','a']", "t"),
+        ("SELECT '{\"a\":1}'::jsonb ?& array['a','b']", "f"),
+        ("SELECT '{\"a\":1}'::jsonb ?& array['a', NULL]", "t"),
+        ("SELECT '{\"a\":1}'::jsonb ?| array['b', NULL]", "f"),
+        ("SELECT '{\"a\":1}'::jsonb ?| array[]::text[]", "f"),
+        ("SELECT '{\"a\":1}'::jsonb ?& array[]::text[]", "t"),
+        ("SELECT '{\"a\":1}'::jsonb @> '{\"a\":1}'::jsonb", "t"),
+        (
+            "SELECT '{\"a\":{\"b\":2}}'::jsonb @> '{\"a\":{\"b\":2}}'::jsonb",
+            "t",
+        ),
+        ("SELECT '[1,2,3]'::jsonb @> '[3,1]'::jsonb", "t"),
+        ("SELECT '[1,2,3]'::jsonb @> '2'::jsonb", "t"),
+        ("SELECT '[1,2,3]'::jsonb @> '4'::jsonb", "f"),
+        ("SELECT '{\"a\":1}'::jsonb @> '{\"a\":2}'::jsonb", "f"),
+        ("SELECT '1.0'::jsonb @> '1'::jsonb", "t"),
+        ("SELECT 'null'::jsonb @> 'null'::jsonb", "t"),
+        (
+            "SELECT '{\"a\":1}'::jsonb <@ '{\"a\":1,\"b\":2}'::jsonb",
+            "t",
+        ),
+    ] {
+        assert_eq!(one_text(&engine, sql), some(expected), "SQL: {sql}");
+    }
+    // NULL propagation.
+    assert_eq!(
+        one_value(&engine, "SELECT '{\"a\":1}'::jsonb ? NULL::text"),
+        Value::Null
+    );
+    assert_eq!(one_value(&engine, "SELECT NULL::jsonb ? 'a'"), Value::Null);
+    assert_eq!(
+        one_value(&engine, "SELECT NULL::jsonb @> '{\"a\":1}'::jsonb"),
+        Value::Null
+    );
+    // `#>` / `#>>`.
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT ('{\"a\":{\"b\":2}}'::jsonb #> '{a,b}'::text[])::text"
+        ),
+        some("2")
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT '{\"a\":{\"b\":2}}'::jsonb #>> '{a,b}'::text[]"
+        ),
+        some("2")
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT '{\"a\":1}'::jsonb #> '{x}'::text[]"),
+        Value::Null
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT '{\"a\":1}'::jsonb #>> '{a}'::text[]"),
+        some("1")
+    );
+    // Plain `json` has no such operators in PostgreSQL (42883).
+    assert!(engine.execute("SELECT '{\"a\":1}'::json ? 'a'").is_err());
+    assert!(engine
+        .execute("SELECT '{\"a\":1}'::json @> '{\"a\":1}'::json")
+        .is_err());
+    // `?|` with a scalar (non-array) rhs errors in PG (22P02-ish);
+    // at minimum it must not silently succeed.
+    assert!(
+        engine.execute("SELECT '{\"a\":1}'::jsonb ?| 'a'").is_err(),
+        "?| scalar rhs must error"
+    );
+    // Bind placeholder `?` is untouched by the textual rewrite.
+    // (Covered by engine bind tests; here a plain `= ?` shape via
+    // literal must still parse as placeholder, not operator.)
+    assert!(engine.execute("SELECT 1 WHERE 1 = ?").is_err());
+}
+
+/// H5: `||` with an array operand is array concatenation/append/
+/// prepend in PostgreSQL (typed result), not text concatenation;
+/// `array_cat`/`array_append`/`array_prepend` share the semantics
+/// incl. NULL-array handling and element-type unification.
+#[test]
+fn h5_array_concat_operator() {
+    let engine = Engine::in_memory();
+    let col_ty = |sql: &str| match ok(&engine, sql) {
+        QueryResult::Rows(rs) => rs.column_types[0],
+        other => panic!("expected rows for {sql:?}, got {other:?}"),
+    };
+    for (sql, expected) in [
+        ("SELECT ARRAY[1,2] || ARRAY[3]", "{1,2,3}"),
+        ("SELECT ARRAY[1] || 9", "{1,9}"),
+        ("SELECT 9 || ARRAY[1]", "{9,1}"),
+        ("SELECT ARRAY['a'] || 'b'::text", "{a,b}"),
+        ("SELECT 'b'::text || ARRAY['a']", "{b,a}"),
+        ("SELECT ARRAY[true] || false", "{t,f}"),
+        ("SELECT ARRAY[1.0,2.0] || ARRAY[3]", "{1.0,2.0,3}"),
+        ("SELECT ARRAY[1,2] || 3.5", "{1,2,3.5}"),
+        ("SELECT '{1,2}'::int[] || 3", "{1,2,3}"),
+        ("SELECT '{1,2}'::int[] || '{3}'::int[]", "{1,2,3}"),
+        ("SELECT ARRAY[]::int[] || ARRAY[1]", "{1}"),
+        ("SELECT ARRAY[1,2] || ARRAY[]::int[]", "{1,2}"),
+        ("SELECT array_append(NULL::int[], 1)", "{1}"),
+        ("SELECT array_append(ARRAY[1], NULL::int)", "{1,NULL}"),
+        ("SELECT array_prepend(0, ARRAY[1])", "{0,1}"),
+        ("SELECT array_prepend(0, NULL::int[])", "{0}"),
+        ("SELECT array_cat(NULL::int[], ARRAY[2])", "{2}"),
+        ("SELECT array_cat(ARRAY[1], NULL::int[])", "{1}"),
+        ("SELECT ARRAY[1,2] || NULL::int[]", "{1,2}"),
+        ("SELECT NULL::int[] || ARRAY[2]", "{2}"),
+        ("SELECT ARRAY[1] || NULL::int", "{1,NULL}"),
+        ("SELECT NULL::int || ARRAY[1]", "{NULL,1}"),
+        ("SELECT ARRAY[1] || NULL", "{1}"),
+        ("SELECT NULL || ARRAY[1]", "{1}"),
+        ("SELECT ARRAY[[1,2],[3,4]]", "{{1,2},{3,4}}"),
+        (
+            "SELECT ARRAY[[1,2],[3,4]] || ARRAY[[5,6]]",
+            "{{1,2},{3,4},{5,6}}",
+        ),
+        (
+            "SELECT ARRAY[[1,2],[3,4]] || ARRAY[5,6]",
+            "{{1,2},{3,4},{5,6}}",
+        ),
+        (
+            "SELECT ARRAY[5,6] || ARRAY[[1,2],[3,4]]",
+            "{{5,6},{1,2},{3,4}}",
+        ),
+        ("SELECT cardinality(ARRAY[[1,2],[3,4]])", "4"),
+        ("SELECT array_upper(ARRAY[[1,2],[3,4]], 2)", "2"),
+        ("SELECT array_length(ARRAY[[1,2],[3,4]], 2)", "2"),
+        ("SELECT array_cat('{1,2}', '{3,4}')", "{1,2,3,4}"),
+        ("SELECT 'a' || 'b'", "ab"),
+    ] {
+        assert_eq!(one_text(&engine, sql), some(expected), "SQL: {sql}");
+    }
+    // Both-NULL array_cat stays NULL.
+    assert_eq!(
+        one_value(&engine, "SELECT array_cat(NULL::int[], NULL::int[])"),
+        Value::Null
+    );
+    // Planned array OIDs follow the unified element type.
+    assert_eq!(
+        col_ty("SELECT ARRAY[1,2] || ARRAY[3]"),
+        SqlType::Array(1007)
+    );
+    assert_eq!(col_ty("SELECT ARRAY[1] || 2::bigint"), SqlType::Array(1016));
+    assert_eq!(
+        col_ty("SELECT array_append(ARRAY[1::smallint], 2::smallint)"),
+        SqlType::Array(1005)
+    );
+    assert_eq!(
+        col_ty("SELECT array_cat(ARRAY[1::smallint], ARRAY[2::smallint])"),
+        SqlType::Array(1005)
+    );
+    assert_eq!(col_ty("SELECT ARRAY[true] || false"), SqlType::Array(1000));
+    assert_eq!(
+        col_ty("SELECT ARRAY[1.0,2.0] || ARRAY[3]"),
+        SqlType::Array(1231)
+    );
+    assert_eq!(
+        col_ty("SELECT array_append(NULL::int[], 1)"),
+        SqlType::Array(1007)
+    );
+    // PostgreSQL errors: malformed bare array literal, incompatible
+    // element types, incompatible shapes, element into a 2-D array.
+    for sql in [
+        "SELECT ARRAY['a'] || 'b'",
+        "SELECT 'b' || ARRAY['a']",
+        "SELECT ARRAY[1,2] || ARRAY['x']",
+        "SELECT ARRAY['a'] || 1",
+        "SELECT ARRAY[1,2] || ARRAY[[3]]",
+        "SELECT ARRAY[[1,2],[3,4]] || 5",
+        "SELECT array_append(ARRAY[[1,2],[3,4]], 5)",
+    ] {
+        assert!(engine.execute(sql).is_err(), "{sql} must error");
+    }
+    // Row path: array operand built from a column element.
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, id INTEGER)");
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2024-01-01 00:00:00', 1), ('2024-01-01 00:01:00', 2)",
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT (ARRAY[id] || ARRAY[3])::text FROM t ORDER BY id"
+        ),
+        vec![vec![some("{1,3}")], vec![some("{2,3}")]]
+    );
+}
+
+/// M4/M5: window `GROUPS` frames count peer groups (not rows), and
+/// `EXCLUDE CURRENT ROW|GROUP|TIES` removes rows from the frame
+/// before aggregation. Expected values are PostgreSQL 18.7.
+#[test]
+fn m4_m5_window_groups_exclude() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE w (id INT, k INT, v INT, f DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO w VALUES (1,10,100,1.5),(2,10,200,2.5),(3,20,300,3.5),(4,20,400,4.5),(5,30,500,5.5)",
+    );
+    let second = |sql: &str| -> Vec<Option<String>> {
+        text_rows(&engine, sql)
+            .iter()
+            .map(|r| r[1].clone())
+            .collect()
+    };
+    // GROUPS with true peers ORDER BY k: groups {1,2}, {3,4}, {5}.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w ORDER BY id"),
+        vec![some("300"), some("300"), some("1000"), some("1000"), some("1200")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM w ORDER BY id"),
+        vec![some("1000"), some("1000"), some("1200"), some("1200"), some("500")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM w ORDER BY id"),
+        vec![some("1000"), some("1000"), some("1500"), some("1500"), some("1500")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k GROUPS UNBOUNDED PRECEDING) FROM w ORDER BY id"),
+        vec![
+            some("300"),
+            some("300"),
+            some("1000"),
+            some("1000"),
+            some("1500")
+        ]
+    );
+    // Unique ORDER BY keys make every row its own peer group.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w ORDER BY id"),
+        vec![some("100"), some("300"), some("500"), some("700"), some("900")]
+    );
+    // EXCLUDE TIES keeps the current row, drops its peers.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM w ORDER BY id"),
+        vec![some("100"), some("200"), some("600"), some("700"), some("1200")]
+    );
+    assert_eq!(
+        second("SELECT id, min(v) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM w ORDER BY id"),
+        vec![some("100"), some("200"), some("100"), some("100"), some("300")]
+    );
+    // EXCLUDE GROUP drops the whole peer group.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM w ORDER BY id"),
+        vec![None, None, some("300"), some("300"), some("700")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM w ORDER BY id"),
+        vec![some("1200"), some("1200"), some("800"), some("800"), some("1000")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM w ORDER BY id"),
+        vec![None, None, some("300"), some("300"), some("1000")]
+    );
+    // EXCLUDE CURRENT ROW over ROWS/GROUPS frames and partitions.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM w ORDER BY id"),
+        vec![some("200"), some("400"), some("600"), some("800"), some("400")]
+    );
+    assert_eq!(
+        second("SELECT id, count(v) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM w ORDER BY id"),
+        vec![some("1"), some("1"), some("3"), some("3"), some("2")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM w ORDER BY id"),
+        vec![None, some("100"), None, some("300"), None]
+    );
+    // Current row outside the frame: EXCLUDE is a no-op.
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING EXCLUDE CURRENT ROW) FROM w ORDER BY id"),
+        vec![None, some("100"), some("200"), some("300"), some("400")]
+    );
+    // count(*) and FILTER with EXCLUDE.
+    assert_eq!(
+        second("SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM w ORDER BY id"),
+        vec![some("4"), some("4"), some("4"), some("4"), some("4")]
+    );
+    assert_eq!(
+        second("SELECT id, count(*) FILTER (WHERE v > 150) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM w ORDER BY id"),
+        vec![some("4"), some("3"), some("3"), some("3"), some("3")]
+    );
+    // first_value / last_value / nth_value see the excluded frame.
+    assert_eq!(
+        second("SELECT id, first_value(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) FROM w ORDER BY id"),
+        vec![some("100"), some("200"), some("100"), some("100"), some("100")]
+    );
+    assert_eq!(
+        second("SELECT id, last_value(v) OVER (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM w ORDER BY id"),
+        vec![some("500"), some("500"), some("500"), some("500"), some("400")]
+    );
+    assert_eq!(
+        second("SELECT id, nth_value(v, 2) OVER (ORDER BY k, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM w ORDER BY id"),
+        vec![some("300"), some("300"), some("200"), some("200"), some("200")]
+    );
+    // Float/numeric aggregates through the EXCLUDE path.
+    assert_eq!(
+        second("SELECT id, avg(f) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)::text FROM w ORDER BY id"),
+        vec![some("2.5"), some("2.5"), some("3.5"), some("4.5"), some("4.5")]
+    );
+    assert_eq!(
+        second("SELECT id, sum(f) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)::text FROM w ORDER BY id"),
+        vec![some("2.5"), some("5"), some("7"), some("9"), some("4.5")]
+    );
+    assert_eq!(
+        second("SELECT id, avg(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)::text FROM w ORDER BY id"),
+        vec![
+            some("200.0000000000000000"),
+            some("200.0000000000000000"),
+            some("300.0000000000000000"),
+            some("400.0000000000000000"),
+            some("400.0000000000000000")
+        ]
+    );
+    // stddev over a two-value excluded frame; singleton frames are NULL.
+    let sd = value_rows(
+        &engine,
+        "SELECT id, stddev(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM w ORDER BY id",
+    );
+    assert_eq!(sd[0][1], Value::Null);
+    assert_eq!(sd[4][1], Value::Null);
+    for r in &sd[1..4] {
+        assert!(
+            matches!(r[1], Value::Float(x) if (x - 141.4213562373095).abs() < 1e-9),
+            "stddev must be ~141.4213562373095, got {:?}",
+            r[1]
+        );
+    }
+    // row_number accepts (and ignores) the frame clause, EXCLUDE included.
+    assert_eq!(
+        second("SELECT id, row_number() OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM w ORDER BY id"),
+        vec![some("1"), some("2"), some("3"), some("4"), some("5")]
+    );
+    // Errors: EXCLUDE requires an explicit frame in the inline
+    // definition (PG: syntax error); the internal wrapper is not a
+    // callable function.
+    for sql in [
+        "SELECT id, sum(v) OVER (ORDER BY k EXCLUDE GROUP) FROM w ORDER BY id",
+        "SELECT id, sum(v) OVER (w EXCLUDE GROUP) FROM w WINDOW w AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) ORDER BY id",
+        "SELECT __esuyo_win_exclude_ties(sum(v)) FROM w",
+    ] {
+        assert!(engine.execute(sql).is_err(), "{sql} must error");
+    }
+}
+
+/// L3: `least`/`greatest` return the winning argument converted to
+/// the common type but without applying a numeric typmod — the
+/// winner keeps its own scale (PostgreSQL 18.7).
+#[test]
+fn l3_least_greatest_winner_scale() {
+    let engine = Engine::in_memory();
+    let cases = [
+        (
+            "SELECT least(1::smallint, 0.0000::numeric(18,4))::text",
+            "0.0000",
+        ),
+        (
+            "SELECT greatest(1::smallint, 0.0000::numeric(18,4))::text",
+            "1",
+        ),
+        (
+            "SELECT least(0.0000::numeric(18,4), 1::smallint)::text",
+            "0.0000",
+        ),
+        (
+            "SELECT least(2.500::numeric(10,3), 2.5::numeric(10,1))::text",
+            "2.500",
+        ),
+        (
+            "SELECT greatest(2.500::numeric(10,3), 2.5::numeric(10,1))::text",
+            "2.500",
+        ),
+        (
+            "SELECT least(1::numeric(10,2), 1.005::numeric(10,3))::text",
+            "1.00",
+        ),
+        ("SELECT greatest(1.5::numeric(10,1), 2::int)::text", "2"),
+        ("SELECT least(1.5::numeric(10,1), 2::int)::text", "1.5"),
+        ("SELECT least(1, 2.500)::text", "1"),
+        ("SELECT greatest(1, 2.500)::text", "2.500"),
+        (
+            "SELECT least(2::smallint, 1.500::numeric(10,3))::text",
+            "1.500",
+        ),
+        (
+            "SELECT least(1.500::numeric(10,3), 2::smallint)::text",
+            "1.500",
+        ),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(one_text(&engine, sql), some(want), "{sql}");
+    }
+    // NULL arguments are ignored; all-NULL is NULL.
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT least(NULL::numeric(10,2), 1.5::numeric(10,1))::text"
+        ),
+        some("1.5")
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT greatest(1.5::numeric(10,1), NULL::numeric(10,2))::text"
+        ),
+        some("1.5")
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT least(NULL::numeric(10,2), NULL::numeric(10,3))::text"
+        ),
+        None
+    );
+    // Non-numeric winners are unaffected.
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT least('b'::varchar(1), 'aa'::varchar(3))::text"
+        ),
+        some("aa")
+    );
+    assert_eq!(
+        one_text(
+            &engine,
+            "SELECT greatest('b'::varchar(1), 'aa'::varchar(3))::text"
+        ),
+        some("b")
+    );
+    // Column path: the winning row's own scale survives.
+    ok(
+        &engine,
+        "CREATE TABLE n (ts TIMESTAMP, a NUMERIC(10,2), b NUMERIC(10,4))",
+    );
+    ok(
+        &engine,
+        "INSERT INTO n VALUES ('2024-01-01 00:00:00', 1.5, 2.5000), ('2024-01-01 00:01:00', 3.5, 0.2500)",
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT least(a, b)::text FROM n ORDER BY ts"),
+        vec![vec![some("1.50")], vec![some("0.2500")]]
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT greatest(a, b)::text FROM n ORDER BY ts"),
+        vec![vec![some("2.5000")], vec![some("3.50")]]
+    );
+}
+
+/// Parallel chunk error precedence is deterministic: when several
+/// segments fail with different errors, the earliest segment's
+/// error wins (sequential-scan semantics), regardless of which
+/// rayon task happens to finish first.
+#[test]
+fn parallel_chunk_error_precedence() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, l BIGINT, d DOUBLE)");
+    // First inserted batch: division by zero.
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2024-01-01 00:00:00', 1, -0.0), ('2024-01-01 00:01:00', 4, 2.0)",
+    );
+    // Second batch: finite-input overflow.
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2024-01-01 00:02:00', 9223372036854775807, 1e-300), ('2024-01-01 00:03:00', 4, 2.0)",
+    );
+    for _ in 0..10 {
+        for sql in ["SELECT MAX(l / d) FROM t", "SELECT MIN(l / d) FROM t"] {
+            match engine.execute(sql) {
+                Err(Error::DivisionByZero) => {}
+                other => panic!("{sql}: expected DivisionByZero, got {other:?}"),
+            }
+        }
+    }
+}

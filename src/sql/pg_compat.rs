@@ -2109,6 +2109,375 @@ pub(crate) fn rewrite_listening_channels(engine: &crate::Engine, stmt: &mut sast
     }
 }
 
+/// PostgreSQL jsonb existence operators `?`, `?|`, `?&` cannot be
+/// tokenised by sqlparser (it stops at `?`), so rewrite them outside
+/// string literals/comments to `OPERATOR(pg_catalog.?)` spellings
+/// sqlparser does accept (`@@@`/`@@@@` sentinels for `?|`/`?&`, which
+/// sqlparser cannot tokenise even inside `OPERATOR(...)`);
+/// `plan_binary` lowers those to the internal
+/// `__json_exists*` functions (M7). A `?` is only rewritten in
+/// operator position (preceded by a value-ending token), so bind
+/// placeholders (`= ?`, `(?, ?)`) pass through untouched.
+pub(crate) fn rewrite_json_existence_ops(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    let mut prev_significant: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                // String literal ('' is an escaped quote).
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+                prev_significant = Some(b'\'');
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+                prev_significant = Some(b'"');
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                let mut depth = 0usize;
+                while i < bytes.len() {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&sql[start..i]);
+            }
+            b'?' => {
+                let prev_ok = matches!(
+                    prev_significant,
+                    Some(b'\'') | Some(b'"') | Some(b')') | Some(b']')
+                ) || prev_significant
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
+                let two = bytes.get(i + 1).copied();
+                if prev_ok && two == Some(b'|') {
+                    out.push_str(" OPERATOR(pg_catalog.@@@) ");
+                    i += 2;
+                    prev_significant = Some(b'|');
+                } else if prev_ok && two == Some(b'&') {
+                    out.push_str(" OPERATOR(pg_catalog.@@@@) ");
+                    i += 2;
+                    prev_significant = Some(b'&');
+                } else if prev_ok {
+                    out.push_str(" OPERATOR(pg_catalog.?) ");
+                    i += 1;
+                    prev_significant = Some(b'?');
+                } else {
+                    out.push('?');
+                    i += 1;
+                    prev_significant = Some(b'?');
+                }
+            }
+            _ => {
+                let ch_len = utf8_len(b);
+                out.push_str(&sql[i..i + ch_len]);
+                if !b.is_ascii_whitespace() {
+                    prev_significant = Some(b);
+                }
+                i += ch_len;
+            }
+        }
+    }
+    out
+}
+
+/// PostgreSQL window frame `EXCLUDE CURRENT ROW|GROUP|TIES` cannot
+/// be parsed by sqlparser 0.64 (its `WindowFrame` has no exclude
+/// field and the parser stops at `EXCLUDE`). Rewrite each occurrence
+/// inside an `OVER (...)` spec by wrapping the window call:
+/// `sum(x) OVER (... EXCLUDE TIES)` becomes
+/// `__esuyo_win_exclude_ties(sum(x)) OVER (...)` with the EXCLUDE
+/// clause deleted; `plan_function` unwraps the wrapper and threads
+/// the exclusion into the planned frame (M4). Occurrences outside an
+/// OVER spec (CREATE TABLE exclusion constraints, named-window
+/// definitions) are left untouched.
+pub(crate) fn rewrite_window_exclude(sql: &str) -> String {
+    let mut cur = sql.to_string();
+    for _ in 0..64 {
+        match rewrite_one_window_exclude(&cur) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    cur
+}
+
+fn is_sql_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn read_sql_word(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let start = skip_ws_comments(bytes, from);
+    let mut i = start;
+    while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+        i += 1;
+    }
+    if i > start {
+        Some((start, i))
+    } else {
+        None
+    }
+}
+
+fn sql_word_lower(bytes: &[u8], w: (usize, usize)) -> String {
+    String::from_utf8_lossy(&bytes[w.0..w.1]).to_ascii_lowercase()
+}
+
+fn rewrite_one_window_exclude(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    // Paren stack: (open_pos, Some(over_word_start) if the '(' follows
+    // OVER). Matching pairs recorded as (close_pos, open_pos) as they
+    // close (only pairs closed before the EXCLUDE are needed).
+    let mut stack: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut last_word: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_ws_comments(bytes, i);
+            }
+            b'(' => {
+                let over = last_word
+                    .filter(|w| sql_word_lower(bytes, *w) == "over")
+                    .map(|w| w.0);
+                stack.push((i, over));
+                last_word = None;
+                i += 1;
+            }
+            b')' => {
+                if let Some((open, _)) = stack.pop() {
+                    pairs.push((i, open));
+                }
+                last_word = None;
+                i += 1;
+            }
+            _ if is_sql_word_byte(b) && !b.is_ascii_digit() => {
+                let start = i;
+                while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+                    i += 1;
+                }
+                let w = (start, i);
+                if sql_word_lower(bytes, w) == "exclude" {
+                    if let Some(next) = try_window_exclude_rewrite(sql, bytes, w, &stack, &pairs) {
+                        return Some(next);
+                    }
+                }
+                last_word = Some(w);
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    last_word = None;
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn try_window_exclude_rewrite(
+    sql: &str,
+    bytes: &[u8],
+    exclude_word: (usize, usize),
+    stack: &[(usize, Option<usize>)],
+    pairs: &[(usize, usize)],
+) -> Option<String> {
+    let (mode_suffix, mode_end) = {
+        let w1 = read_sql_word(bytes, exclude_word.1)?;
+        match sql_word_lower(bytes, w1).as_str() {
+            "group" => ("_group", w1.1),
+            "ties" => ("_ties", w1.1),
+            "current" => {
+                let w2 = read_sql_word(bytes, w1.1)?;
+                if sql_word_lower(bytes, w2) != "row" {
+                    return None;
+                }
+                ("_current_row", w2.1)
+            }
+            _ => return None,
+        }
+    };
+    // Innermost unmatched OVER (...) spec paren.
+    let over_start = stack.iter().rev().find_map(|(_, over)| *over)?;
+    // The token right before OVER must be the call's closing paren.
+    let mut j = over_start;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    if j == 0 || bytes[j - 1] != b')' {
+        return None;
+    }
+    let close_pos = j - 1;
+    let find_open = |close: usize| pairs.iter().find(|(c, _)| *c == close).map(|(_, o)| *o);
+    let mut open_pos = find_open(close_pos)?;
+    let name_start_of = |open: usize| -> usize {
+        // Skip any whitespace between the name and its '(' (e.g.
+        // `FILTER (WHERE ...)`), then walk back over the possibly
+        // schema-qualified name.
+        let mut s = open;
+        while s > 0 && bytes[s - 1].is_ascii_whitespace() {
+            s -= 1;
+        }
+        while s > 0
+            && (is_sql_word_byte(bytes[s - 1]) || bytes[s - 1] == b'.' || bytes[s - 1] == b'"')
+        {
+            s -= 1;
+        }
+        s
+    };
+    let last_component = |from: usize, to: usize| -> String {
+        let text = &sql[from..to];
+        text.rsplit('.')
+            .next()
+            .unwrap_or(text)
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase()
+    };
+    let mut fn_start = name_start_of(open_pos);
+    if last_component(fn_start, open_pos) == "filter" {
+        // `count(*) FILTER (WHERE ...) OVER (...)`: wrap from the
+        // aggregate call whose parens precede FILTER.
+        let mut k = fn_start;
+        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        if k == 0 || bytes[k - 1] != b')' {
+            return None;
+        }
+        open_pos = find_open(k - 1)?;
+        fn_start = name_start_of(open_pos);
+    }
+    if fn_start >= open_pos {
+        return None;
+    }
+    let wrapper = format!("__esuyo_win_exclude{mode_suffix}(");
+    let mut out = String::with_capacity(sql.len() + wrapper.len() + 2);
+    out.push_str(&sql[..fn_start]);
+    out.push_str(&wrapper);
+    out.push_str(&sql[fn_start..close_pos + 1]);
+    out.push(')');
+    out.push_str(&sql[close_pos + 1..exclude_word.0]);
+    out.push_str(&sql[mode_end..]);
+    Some(out)
+}
+
+fn utf8_len(b: u8) -> usize {
+    match b {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    }
+}
+
 pub(crate) fn rewrite_generate_series(stmt: &mut sast::Statement) {
     match stmt {
         sast::Statement::Query(q) => tf_walk_query(q),
@@ -2225,8 +2594,22 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
                 sast::Expr::Function(f) => tvf_stub_query(&func_last_name(f)),
                 _ => None,
             };
-            if let Some(values_q) = generate_series_values(expr).or(stub_q) {
-                let taken_alias = alias.take();
+            let gs_q = generate_series_values(expr);
+            let single_col = gs_q.is_some();
+            if let Some(values_q) = gs_q.or(stub_q) {
+                let mut taken_alias = alias.take();
+                // PostgreSQL: a bare table alias on a single-column
+                // function renames the output column (`FROM
+                // generate_series(1,2) g` – header and reference are
+                // `g`); model it with an explicit column alias (M6).
+                if single_col {
+                    if let Some(a) = &mut taken_alias {
+                        if a.columns.is_empty() {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                    }
+                }
                 *tf = sast::TableFactor::Derived {
                     lateral: false,
                     subquery: Box::new(values_q),
