@@ -990,14 +990,23 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// On-disk format version declared by every `.schema` file this build
 /// writes. v1 directories (written before the marker existed) carry no
 /// marker and are read as format 1. v2 adds WAL record kinds 20/21/22
-/// (compress, vacuum, update) and the per-partition state they publish.
+/// (compress, vacuum, update) and the per-partition state they publish;
+/// v3 adds materialized views (WAL kinds 34/35/36).
 ///
 /// The marker line is deliberately *not* a `#` comment: builds that do
 /// not understand it reject the `.schema` file with an error that names
 /// the line, rather than silently reading a generation whose update
 /// overlay / compression they cannot see. A build that understands the
 /// marker refuses any version greater than [`DISK_FORMAT_VERSION`].
-pub const DISK_FORMAT_VERSION: u32 = 2;
+///
+/// v3 adds the materialized-view WAL kinds 34/35/36 and the on-disk
+/// matview registry. A v2 binary cannot decode those records (standalone
+/// replay of a matview-bearing directory would silently skip the view and
+/// answer `table not found`), so the marker is bumped to make an older
+/// binary refuse to open the directory outright — the same feature gate
+/// that already fences v1→v2 for the compress/vacuum/update kinds 20/21/22
+/// and that streaming peers get from `PROTO_VERSION`.
+pub const DISK_FORMAT_VERSION: u32 = 3;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -1006,7 +1015,9 @@ pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
 /// text makes the refusal message self-explaining on builds that do not
 /// recognise the marker at all.
 pub fn disk_format_marker_line() -> String {
-    format!("{DISK_FORMAT_MARKER_PREFIX}{DISK_FORMAT_VERSION}-REQUIRES-V2-OR-NEWER")
+    format!(
+        "{DISK_FORMAT_MARKER_PREFIX}{DISK_FORMAT_VERSION}-REQUIRES-V{DISK_FORMAT_VERSION}-OR-NEWER"
+    )
 }
 
 /// Render a schema with a format marker, `#table`/`#version` header

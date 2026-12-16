@@ -1030,8 +1030,14 @@ impl crate::Engine {
             // logical name (discovery maps by record, but a live
             // `lookup_table(staging)` by a racing statement would
             // otherwise keep serving the same rows under a junk
-            // name until restart).
-            let _ = self.remove_table(&def.current_physical);
+            // name until restart). Remove only the *name mapping*:
+            // `handle` was just promoted under `def.name` by the swap
+            // above and is the very same Arc registered here, so a
+            // plain `remove_table` would retire the LIVE view and make
+            // every read fail 40001 (round-2 R2-H1). That handle has
+            // not left service — it merely changed name — so it must
+            // not be retired or invalidated.
+            let _ = self.remove_table_name_only(&def.current_physical);
         } else if !self.table_exists(&def.name) {
             self.register_table(handle);
         }

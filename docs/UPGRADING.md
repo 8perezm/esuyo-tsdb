@@ -9,14 +9,21 @@ stream must run the same build. There is no rolling upgrade and no downgrade.
 | | earlier build (`e256738`, "merge subscription hardening") | this build |
 |---|---|---|
 | Replication protocol (`PROTO_VERSION`) | 4 | **5** |
-| WAL record kinds | 1–19 | 1–22 (adds 20 compress, 21 vacuum, 22 update) |
-| `.schema` format marker | absent (v1) | `ESUYO-FORMAT-2-REQUIRES-V2-OR-NEWER` (disk format v2) |
+| WAL record kinds | 1–19 | 1–22 (adds 20 compress, 21 vacuum, 22 update), plus 34/35/36 for materialized views |
+| `.schema` format marker | absent (v1) | `ESUYO-FORMAT-3-REQUIRES-V3-OR-NEWER` (disk format v3) |
+
+Disk format v3 is the standalone downgrade fence for materialized views:
+a v2 binary cannot decode the matview publish/drop/rename records (kinds
+34/35/36), so an old binary opening a matview-bearing data directory would
+otherwise silently answer `table not found: "mv"`. Bumping the marker makes
+it refuse to open the directory outright, the same stop-all contract the
+protocol handshake provides for streaming peers.
 
 Two guards make a mixed-version deployment fail closed:
 
 1. **On-disk format marker.** Every `.schema` file this build writes starts
    with a `ESUYO-FORMAT-<n>` line. This build reads a directory without a
-   marker as format 1 and refuses any marker greater than 2 with
+   marker as format 1 and refuses any marker greater than 3 with
    `unsupported on-disk format: version <n> ... upgrade all binaries`.
    The marker deliberately has no `:` or `#`: an older binary, which has no
    marker parser, rejects the `.schema` line outright and skips/refuses the

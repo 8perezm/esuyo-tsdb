@@ -142,7 +142,30 @@ fn current_disk_format_marker_roundtrips() {
     assert_eq!(parsed.version, 7);
     assert_eq!(parsed.columns.len(), 2);
     assert_eq!(parsed.columns[1].ty, ColumnType::Float);
-    assert_eq!(DISK_FORMAT_VERSION, 2);
+    assert_eq!(DISK_FORMAT_VERSION, 3);
+}
+
+#[test]
+fn materialized_view_format_bump_fences_older_binaries() {
+    // Round-2 R2-M1: an old binary used to open a matview-bearing data
+    // dir and answer `table not found: "mv"` with no fence. The on-disk
+    // format marker is the standalone feature gate: every schema file
+    // this build writes declares a version a v1/v2 binary cannot decode,
+    // so such a binary refuses to open the directory at all. Streaming
+    // peers get the equivalent fence from the WAL kind decode / protocol
+    // handshake. Keep the marker at v3 (materialized views, kinds 34-36).
+    let line = disk_format_marker_line();
+    let token: u32 = line["ESUYO-FORMAT-".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .expect("marker carries a numeric version");
+    assert_eq!(token, DISK_FORMAT_VERSION, "{line}");
+    assert!(
+        token >= 3,
+        "a v2 binary (max format 2) must refuse this marker: {line}"
+    );
 }
 
 #[test]

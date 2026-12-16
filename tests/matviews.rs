@@ -116,6 +116,47 @@ fn setup_source(engine: &Engine) {
     );
 }
 
+/// Regression for round-2 R2-H1: publishing a refreshed generation swaps
+/// the staging handle in under the logical name and then used to retire
+/// that very `Arc` when removing the staging key, so every read failed
+/// `40001 schema changed (stale handle)`. One REFRESH followed by 20 reads
+/// on the same engine and 20 more on a brand-new engine handle over the
+/// same data dir ("fresh connection") must all see the published rows.
+#[test]
+fn refresh_then_twenty_reads_standalone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let engine = Engine::open(dir.path()).expect("open");
+        setup_source(&engine);
+        insert_row(&engine, "2026-12-11 10:05:00", "AAA", 100, 5);
+        insert_row(&engine, "2026-12-11 11:05:00", "BBB", 90, 7);
+        ok(
+            &engine,
+            &format!("CREATE MATERIALIZED VIEW mv AS {SAMPLE_QUERY}"),
+        );
+        ok(&engine, "REFRESH MATERIALIZED VIEW mv");
+        let expected = text_rows(&engine, SAMPLE_QUERY);
+        assert!(!expected.is_empty(), "view must have published rows");
+        for i in 0..20 {
+            assert_eq!(
+                text_rows(&engine, "SELECT * FROM mv"),
+                expected,
+                "standalone read {i} after REFRESH"
+            );
+        }
+    }
+    // Brand-new connection: a fresh Engine handle over the same directory.
+    let engine = Engine::open(dir.path()).expect("reopen");
+    let expected = text_rows(&engine, SAMPLE_QUERY);
+    for i in 0..20 {
+        assert_eq!(
+            text_rows(&engine, "SELECT * FROM mv"),
+            expected,
+            "standalone fresh-connection read {i} after REFRESH"
+        );
+    }
+}
+
 #[test]
 fn differential_random_appends_deletes_updates_sample_by() {
     let engine = Engine::in_memory();
@@ -1489,6 +1530,42 @@ mod replication {
                 "matview {mv} never appeared on follower"
             );
             std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Round-2 R2-H1 in replica mode: the WAL apply path calls the same
+    /// publish swap, so a REFRESH that retires the promoted handle breaks
+    /// reads on both leader and follower. 20 reads each after REFRESH.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_then_twenty_reads_replica() {
+        let pair = start_pair().await;
+        let leader: &Engine = &pair.leader;
+        setup_source(leader);
+        insert_row(leader, "2026-12-11 10:05:00", "AAA", 100, 5);
+        insert_row(leader, "2026-12-11 11:05:00", "BBB", 90, 7);
+        ok(
+            leader,
+            &format!("CREATE MATERIALIZED VIEW mv AS {SAMPLE_QUERY}"),
+        );
+        ok(leader, "REFRESH MATERIALIZED VIEW mv");
+        assert!(
+            pair.replica_state
+                .wait_for_seq(pair.leader_state.applied_seq(), Duration::from_secs(15)),
+            "follower never caught up after REFRESH"
+        );
+        let expected = text_rows(leader, SAMPLE_QUERY);
+        assert!(!expected.is_empty(), "view must have published rows");
+        for i in 0..20 {
+            assert_eq!(
+                text_rows(leader, "SELECT * FROM mv"),
+                expected,
+                "leader read {i} after replicated REFRESH"
+            );
+            assert_eq!(
+                wait_mv_rows(&pair.replica, "mv", Duration::from_secs(15)),
+                expected,
+                "replica read {i} after replicated REFRESH"
+            );
         }
     }
 

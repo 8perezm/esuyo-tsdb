@@ -4743,6 +4743,28 @@ impl crate::Engine {
         removed
     }
 
+    /// Remove only the catalog *name mapping* for `name`, leaving the
+    /// handle it pointed at untouched (not retired, not invalidated).
+    ///
+    /// This is for the materialized-view publish path: the staging
+    /// table's `Arc` is promoted into the catalog under the logical
+    /// view name by [`Self::swap_table_handle`] immediately before this
+    /// call. The staging key must disappear so no racing statement can
+    /// still resolve the rows under a junk name, but the very same
+    /// `Arc` is now the live view — calling [`Self::remove_table`]
+    /// here would `mark_retired()` it and make every subsequent read
+    /// fail with `40001 schema changed (stale handle)` (round-2 R2-H1).
+    /// Only handles that genuinely leave service are retired; a handle
+    /// that merely changes name keeps serving.
+    pub(crate) fn remove_table_name_only(&self, name: &str) -> Option<Arc<TableHandle>> {
+        let key = name.to_ascii_lowercase();
+        let mut catalog = match self.catalog().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        catalog.remove(&key)
+    }
+
     /// Atomically supersede the handle registered under `name`
     /// (ALTER/RENAME publish, design §4.3 step 5/§4.8): the old
     /// handle is retired first (new snapshot acquisitions on it
