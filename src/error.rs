@@ -245,6 +245,34 @@ pub enum Error {
     #[error("{0}")]
     GeneratedColumn(String),
 
+    /// A named schema object (constraint, etc.) does not exist.
+    /// Surfaced over PostgreSQL as SQLSTATE `42704` (`undefined_object`).
+    #[error("{0}")]
+    UndefinedObject(String),
+
+    /// A named schema object already exists and collides with a new one.
+    /// Surfaced over PostgreSQL as SQLSTATE `42710` (`duplicate_object`).
+    #[error("{0}")]
+    DuplicateObject(String),
+
+    /// An invalid object definition (for example a generated column
+    /// expression that is volatile or references another generated
+    /// column). Surfaced as SQLSTATE `42P17` (`invalid_object_definition`).
+    #[error("{0}")]
+    InvalidObjectDefinition(String),
+
+    /// An aggregate or window function appeared where PostgreSQL
+    /// forbids it (e.g. a CHECK expression). Surfaced as SQLSTATE
+    /// `42803` (`grouping_error`).
+    #[error("{0}")]
+    GroupingError(String),
+
+    /// A column reference invalid in its context (e.g. naming a
+    /// generated column in COPY). Surfaced as SQLSTATE `42P10`
+    /// (`invalid_column_reference`).
+    #[error("{0}")]
+    InvalidColumnReference(String),
+
     /// An `ON CONFLICT` clause named a conflict target (columns or
     /// constraint) that matches no PRIMARY KEY of the target table.
     /// Surfaced as SQLSTATE `42P10`

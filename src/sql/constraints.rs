@@ -178,18 +178,6 @@ pub(crate) fn distinct_column_exprs(expr: &Expr) -> Vec<Expr> {
     out
 }
 
-/// Plan a stored CHECK/generated expression text against `schema`
-/// (columns allowed; aggregates/windows/subqueries/volatiles
-/// refused by the shared USING validator).
-pub(crate) fn plan_stored_expr(
-    engine: &crate::Engine,
-    schema: &[ColumnDef],
-    expr_sql: &str,
-) -> Result<Expr> {
-    let ast = super::plan::parse_alter_using_text(expr_sql)?;
-    super::plan::validate_alter_using(engine, schema, &ast)
-}
-
 /// Plan a stored volatile DEFAULT expression text (no column
 /// references allowed: PostgreSQL defaults cannot reference other
 /// columns).
@@ -226,7 +214,8 @@ pub(crate) fn compile_enforcement(
 ) -> Result<CompiledEnforcement> {
     let mut checks = Vec::with_capacity(state.checks.len());
     for def in &state.checks {
-        let planned = plan_stored_expr(engine, schema, &def.expr_sql)?;
+        let ast = super::plan::parse_alter_using_text(&def.expr_sql)?;
+        let planned = super::plan::plan_check_expr(engine, schema, &ast)?;
         let cols = distinct_column_exprs(&planned);
         checks.push((def.clone(), planned, cols));
     }
@@ -239,7 +228,8 @@ pub(crate) fn compile_enforcement(
     let mut generated: Vec<Option<(Expr, Vec<Expr>)>> = vec![None; schema.len()];
     for (id, expr_sql) in &state.generated {
         if let Some(idx) = schema.iter().position(|c| c.id == *id) {
-            let planned = plan_stored_expr(engine, schema, expr_sql)?;
+            let ast = super::plan::parse_alter_using_text(expr_sql)?;
+            let planned = super::plan::plan_generated_expr(engine, schema, &ast)?;
             let cols = distinct_column_exprs(&planned);
             generated[idx] = Some((planned, cols));
         }
@@ -376,45 +366,120 @@ fn wall_now_ns() -> i64 {
         .unwrap_or(0)
 }
 
-/// Validate EXISTING table data against a candidate enforcement
-/// addition (ALTER ... SET NOT NULL / ADD CONSTRAINT): scans the
-/// whole table once through the SELECT executor. `subset` carries
-/// only the additions (new NOT NULL ids / new CHECKs).
-pub(crate) fn validate_existing(
+/// Validate EXISTING table data against an ALTER's newly added
+/// constraints (SET NOT NULL / ADD CHECK / ADD COLUMN CHECK / NOT
+/// NULL), using the post-ALTER schema and the values the fill step
+/// will produce for newly added columns (constant defaults,
+/// expression defaults, GENERATED expressions, COPY COLUMN). This
+/// makes `ADD COLUMN c DEFAULT 5 CHECK (c > 0)` validate the new
+/// column instead of failing to resolve it against the pre-ALTER
+/// schema.
+pub(crate) fn validate_existing_alter(
     engine: &crate::Engine,
     handle: &TableHandle,
-    subset: &EnforcementState,
+    plan: &super::plan::AlterPlan,
 ) -> Result<()> {
+    let subset = &plan.validation;
     if subset.is_empty() {
         return Ok(());
     }
-    let schema = handle.schema().to_vec();
-    let col_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
+    let old_schema = handle.schema().to_vec();
+    let final_schema = &plan.final_schema;
+    let col_names: Vec<String> = old_schema.iter().map(|c| c.name.clone()).collect();
     let rows = super::keyed::scan_rows(engine, handle.name(), &col_names)?;
     if rows.is_empty() {
         return Ok(());
     }
-    let compiled = compile_enforcement(engine, &schema, subset)?;
+    let compiled = compile_enforcement(engine, final_schema, subset)?;
     let dict = engine.symbol_snapshot();
     let now_ns = wall_now_ns();
-    // NOT NULL additions are checked directly; effective-set
-    // widening (PK/serial) is already enforced historically.
+    // Per new-column fill information from the op list.
+    let mut expr_defaults: std::collections::HashMap<u32, Expr> = std::collections::HashMap::new();
+    let mut generated: std::collections::HashMap<u32, Expr> = std::collections::HashMap::new();
+    let mut copy_src: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for op in &plan.ops {
+        match op {
+            crate::repl::record::AlterOp::AddColumnExprDefault { id, expr } => {
+                expr_defaults.insert(*id, plan_default_expr(engine, expr)?);
+            }
+            crate::repl::record::AlterOp::AddColumnGenerated { id, expr } => {
+                let ast = super::plan::parse_alter_using_text(expr)?;
+                generated.insert(
+                    *id,
+                    super::plan::plan_generated_expr(engine, final_schema, &ast)?,
+                );
+            }
+            crate::repl::record::AlterOp::CopyColumn { dst_id, src_id } => {
+                copy_src.insert(*dst_id, *src_id);
+            }
+            _ => {}
+        }
+    }
+    let mut synthetic_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    for old_row in &rows {
+        let mut row: Vec<Value> = Vec::with_capacity(final_schema.len());
+        for (fidx, fdef) in final_schema.iter().enumerate() {
+            let val = if let Some(oidx) = old_schema.iter().position(|c| c.id == fdef.id) {
+                old_row.get(oidx).cloned().unwrap_or(Value::Null)
+            } else if let Some(src_id) = copy_src.get(&fdef.id) {
+                old_schema
+                    .iter()
+                    .position(|c| c.id == *src_id)
+                    .and_then(|oidx| old_row.get(oidx).cloned())
+                    .unwrap_or(Value::Null)
+            } else if let Some(planned) = expr_defaults.get(&fdef.id) {
+                eval_group_expr(planned, &[], &[], &[], &dict, now_ns)?
+            } else if let Some(planned) = generated.get(&fdef.id) {
+                let cols = distinct_column_exprs(planned);
+                let key_values: Vec<Value> = cols
+                    .iter()
+                    .map(|c| match c {
+                        Expr::Column { idx, .. } => row.get(*idx).cloned().unwrap_or(Value::Null),
+                        _ => Value::Null,
+                    })
+                    .collect();
+                eval_group_expr(planned, &cols, &key_values, &[], &dict, now_ns)?
+            } else {
+                default_to_value(&fdef.default)
+            };
+            row.push(val);
+            let _ = fidx;
+        }
+        synthetic_rows.push(row);
+    }
     for id in &subset.not_null {
-        if let Some(idx) = schema.iter().position(|c| c.id == *id) {
-            if rows
+        if let Some(idx) = final_schema.iter().position(|c| c.id == *id) {
+            if synthetic_rows
                 .iter()
                 .any(|r| matches!(r.get(idx), Some(Value::Null) | None))
             {
-                return Err(not_null_error(handle.name(), &schema[idx].name));
+                return Err(not_null_error(handle.name(), &final_schema[idx].name));
             }
         }
     }
     for (def, planned, cols) in &compiled.checks {
-        for row in &rows {
+        for row in &synthetic_rows {
             eval_check_row(planned, cols, row, handle.name(), &def.name, &dict, now_ns)?;
         }
     }
     Ok(())
+}
+
+fn default_to_value(default: &Option<ColumnDefault>) -> Value {
+    match default {
+        None => Value::Null,
+        Some(ColumnDefault::Bool(b)) => Value::Bool(*b),
+        Some(ColumnDefault::Short(v)) => Value::Long(i64::from(*v)),
+        Some(ColumnDefault::Int(v)) => Value::Long(i64::from(*v)),
+        Some(ColumnDefault::Long(v)) => Value::Long(*v),
+        Some(ColumnDefault::Real(f)) => Value::Float(f64::from(*f)),
+        Some(ColumnDefault::Float(f)) => Value::Float(*f),
+        Some(ColumnDefault::Symbol(s)) => Value::Text(s.clone()),
+        Some(ColumnDefault::Timestamp(v)) => Value::Timestamp(*v),
+        Some(ColumnDefault::Numeric(d)) => Value::Numeric(d.clone()),
+        Some(ColumnDefault::Uuid(u)) => Value::Uuid(*u),
+        Some(ColumnDefault::NextVal(_)) => Value::Null,
+    }
 }
 
 /// Validate fully materialised post-UPDATE rows against `handle`'s

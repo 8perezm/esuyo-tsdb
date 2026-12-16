@@ -3458,10 +3458,16 @@ pub fn apply_function_scalar(
                 .and_then(super::catalog_meta::definition)
                 .map_or(Value::Null, Value::Text))
         }
+        "pg_get_expr" => {
+            // pg_get_expr(node, relid[, pretty]): our pg_attrdef.adbin
+            // carries the expression SQL text directly (defaults and
+            // generated expressions), so return it verbatim.
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            Ok(scalar_text_cow(x, dict).map_or(Value::Null, |cow| Value::Text(cow.into_owned())))
+        }
         "obj_description"
         | "col_description"
         | "shobj_description"
-        | "pg_get_expr"
         | "pg_get_function_result"
         | "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"

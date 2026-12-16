@@ -1321,6 +1321,17 @@ pub fn install_snapshot(
             t.table_id,
             t.schema_version,
         )?;
+        // Constraint sidecar: a manifest-registered table with no
+        // partition files has no `<table>.constraints` loaded by file
+        // discovery (nothing to discover it from), yet the snapshot
+        // tree carries the sidecar copied from the leader. Load it on
+        // the fresh handle now so enforcement (NOT NULL/CHECK/
+        // generated/default) is live before replay and promotion.
+        if let Some(root) = engine.root() {
+            if let Some(state) = crate::sql::constraints::read_constraints_file(root, &t.name) {
+                handle.set_enforcement_state(state);
+            }
+        }
         engine.register_table(handle);
     }
     if !manifest.visible.is_empty() {

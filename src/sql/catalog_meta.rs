@@ -22,14 +22,18 @@ use std::sync::{Mutex, OnceLock, RwLock};
 
 use crate::types::{ColumnDefault, ColumnType};
 
-/// The four SQL constraint kinds PostgreSQL exposes through
+/// The SQL constraint kinds PostgreSQL exposes through
 /// `information_schema.table_constraints` / `pg_catalog.pg_constraint`.
+/// PostgreSQL 18 materialises NOT NULL column attributes as named
+/// constraints (`contype = 'n'`); information_schema reports them as
+/// CHECK constraints with `col IS NOT NULL` clauses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintKind {
     PrimaryKey,
     Unique,
     ForeignKey,
     Check,
+    NotNull,
 }
 
 impl ConstraintKind {
@@ -39,7 +43,7 @@ impl ConstraintKind {
             Self::PrimaryKey => "PRIMARY KEY",
             Self::Unique => "UNIQUE",
             Self::ForeignKey => "FOREIGN KEY",
-            Self::Check => "CHECK",
+            Self::Check | Self::NotNull => "CHECK",
         }
     }
 
@@ -50,12 +54,12 @@ impl ConstraintKind {
             Self::Unique => "u",
             Self::ForeignKey => "f",
             Self::Check => "c",
+            Self::NotNull => "n",
         }
     }
 }
 
-/// One declared table constraint (as opposed to the NOT NULL column
-/// attribute, which PostgreSQL does not list here).
+/// One declared table constraint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableConstraint {
     pub table: String,
@@ -80,6 +84,7 @@ impl TableConstraint {
             (ConstraintKind::Unique, Some(c)) => format!("{table}_{c}_key"),
             (ConstraintKind::ForeignKey, Some(c)) => format!("{table}_{c}_fkey"),
             (ConstraintKind::Check, Some(c)) => format!("{table}_{c}_check"),
+            (ConstraintKind::NotNull, Some(c)) => format!("{table}_{c}_not_null"),
             (_, None) => format!("{table}_constraint"),
         };
         Self {

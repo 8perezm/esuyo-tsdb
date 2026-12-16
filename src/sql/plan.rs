@@ -2700,6 +2700,9 @@ fn plan_create(
         }
     }
     let mut taken_check_names: Vec<String> = Vec::new();
+    if !primary_key.is_empty() {
+        taken_check_names.push(format!("{name}_pkey"));
+    }
     for (idx, col_checks) in pending_checks.iter().enumerate() {
         for (cname, cexpr) in col_checks {
             let defn = plan_check_def(
@@ -2728,10 +2731,15 @@ fn plan_create(
         taken_check_names.push(defn.name.clone());
         enforcement.checks.push(defn);
     }
+    let generated_idxs: std::collections::HashSet<usize> = pending_generated
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| g.as_ref().map(|_| i))
+        .collect();
     for (idx, gen) in pending_generated.iter().enumerate() {
         let Some(gen_expr) = gen else { continue };
-        let planned = validate_alter_using(engine, &schema, gen_expr)?;
-        if !using_result_pushable(planned.ty(), schema[idx].ty) {
+        let planned = plan_generated_expr(engine, &schema, gen_expr)?;
+        if !default_result_pushable(planned.ty(), schema[idx].ty) {
             return type_error(format!(
                 "GENERATED expression for column {:?} has result type {:?} which cannot be stored in a {} column",
                 schema[idx].name,
@@ -2741,11 +2749,11 @@ fn plan_create(
         }
         for col in super::constraints::distinct_column_exprs(&planned) {
             if let Expr::Column { idx: ref_idx, .. } = col {
-                if ref_idx == idx {
-                    return type_error(format!(
-                        "generated column {:?} may not reference itself",
-                        schema[idx].name
-                    ));
+                if generated_idxs.contains(&ref_idx) {
+                    return Err(Error::InvalidObjectDefinition(format!(
+                        "cannot use generated column {:?} in column generation expression",
+                        schema[ref_idx].name
+                    )));
                 }
             }
         }
@@ -3903,12 +3911,15 @@ fn plan_drop_function(df: &sast::DropFunction) -> Result<LogicalPlan> {
 
 /// Raw (unresolved) ALTER element, converted from the sqlparser AST
 /// or the pre-parser custom forms.
+#[allow(clippy::large_enum_variant)]
 enum RawAlterAction {
     AddColumn {
         /// Column definition with `id: 0` (assigned at resolution).
         def: ColumnDef,
         /// `DEFAULT <expr>` clause, if any.
         default_expr: Option<AstExpr>,
+        /// `GENERATED ALWAYS AS (<expr>) STORED`, if any.
+        generated_expr: Option<AstExpr>,
         /// `IF NOT EXISTS` was given.
         if_not_exists: bool,
         /// `NOT NULL` was declared on the new column.
@@ -4136,6 +4147,7 @@ fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlt
         ));
     }
     let mut default_expr = None;
+    let mut generated_expr: Option<AstExpr> = None;
     let mut not_null = false;
     let mut checks: Vec<(Option<String>, AstExpr)> = Vec::new();
     for opt in &def.options {
@@ -4162,16 +4174,41 @@ fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlt
                         .to_string(),
                 ));
             }
+            sast::ColumnOption::Generated {
+                generation_expr: Some(expr),
+                generation_expr_mode,
+                generated_as,
+                ..
+            } => {
+                let stored = matches!(
+                    generation_expr_mode,
+                    Some(sast::GeneratedExpressionMode::Stored)
+                ) || matches!(generated_as, sast::GeneratedAs::ExpStored);
+                if !stored {
+                    return unsupported(
+                        "only GENERATED ALWAYS AS (...) STORED columns are supported (VIRTUAL is not)",
+                    );
+                }
+                if generated_expr.is_some() {
+                    return type_error("multiple GENERATED clauses for one column");
+                }
+                generated_expr = Some(expr.clone());
+            }
             sast::ColumnOption::Generated { .. } => {
-                return Err(Error::Unsupported(
-                    "ADD COLUMN ... GENERATED ALWAYS AS (...) STORED is not supported yet (CREATE TABLE supports it)"
-                        .to_string(),
-                ));
+                return unsupported(
+                    "GENERATED columns without an expression (identity columns) are not supported",
+                );
             }
             other => {
                 return unsupported(format!("ADD COLUMN option {other}"));
             }
         }
+    }
+    if generated_expr.is_some() && default_expr.is_some() {
+        return type_error(format!(
+            "column {:?} has both a GENERATED expression and a DEFAULT",
+            def.name.value
+        ));
     }
     let (ty, typmod) = alter_storage_ty(&def.data_type)?;
     Ok(RawAlterAction::AddColumn {
@@ -4183,6 +4220,7 @@ fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlt
             typmod,
         },
         default_expr,
+        generated_expr,
         if_not_exists,
         not_null,
         checks,
@@ -4412,7 +4450,7 @@ fn plan_check_def(
     default_col: Option<&str>,
     taken: &[String],
 ) -> Result<CheckDef> {
-    let planned = validate_alter_using(engine, schema, ast)?;
+    let planned = plan_check_expr(engine, schema, ast)?;
     super::constraints::require_bool_expr(&planned, "CHECK constraint expression")?;
     let mut columns: Vec<String> = Vec::new();
     for col in super::constraints::distinct_column_exprs(&planned) {
@@ -4427,21 +4465,31 @@ fn plan_check_def(
     let name = match explicit_name {
         Some(n) => {
             if taken.iter().any(|t| t == &n) {
-                return type_error(format!(
+                return Err(Error::DuplicateObject(format!(
                     "constraint {n:?} for relation {table:?} already exists"
-                ));
+                )));
             }
             n
         }
         None => {
-            let base = match default_col {
+            // PostgreSQL derives an unnamed CHECK's name from its single
+            // referenced column (or the table when it references zero or
+            // several columns), regardless of whether the CHECK was
+            // written inline or as a table constraint.
+            let base = match default_col.map(str::to_string).or_else(|| {
+                if columns.len() == 1 {
+                    Some(columns[0].clone())
+                } else {
+                    None
+                }
+            }) {
                 Some(c) => format!("{table}_{c}_check"),
                 None => format!("{table}_check"),
             };
             let mut candidate = base.clone();
             let mut n = 1;
             while taken.iter().any(|t| t == &candidate) {
-                candidate = format!("{base}_{n}");
+                candidate = format!("{base}{n}");
                 n += 1;
             }
             candidate
@@ -4503,6 +4551,7 @@ fn plan_alter_actions(
             RawAlterAction::AddColumn {
                 def,
                 default_expr,
+                generated_expr,
                 if_not_exists,
                 not_null,
                 checks,
@@ -4525,14 +4574,59 @@ fn plan_alter_actions(
                         def.name
                     )));
                 }
-                let (default, expr_default_sql) = match &default_expr {
-                    Some(expr) => {
-                        match classify_default(engine, def.ty, def.typmod, expr, &dict, now_ns)? {
-                            ClassifiedDefault::Const(d) => (d, None),
-                            ClassifiedDefault::Expr(sql) => (None, Some(sql)),
+                let generated_sql = if let Some(gen_expr) = &generated_expr {
+                    let mut planning_schema = working.clone();
+                    let new_idx = planning_schema.len();
+                    planning_schema.push(ColumnDef {
+                        id: 0,
+                        default: None,
+                        ..def.clone()
+                    });
+                    let planned = plan_generated_expr(engine, &planning_schema, gen_expr)?;
+                    if !default_result_pushable(planned.ty(), def.ty) {
+                        return type_error(format!(
+                            "GENERATED expression for column {:?} has result type {:?} which cannot be stored in a {} column",
+                            def.name,
+                            planned.ty(),
+                            def.ty
+                        ));
+                    }
+                    let generated_ids: Vec<u32> =
+                        enforcement.generated.iter().map(|(gid, _)| *gid).collect();
+                    for col in super::constraints::distinct_column_exprs(&planned) {
+                        if let Expr::Column { idx: ref_idx, .. } = col {
+                            if ref_idx == new_idx
+                                || planning_schema
+                                    .get(ref_idx)
+                                    .is_some_and(|c| generated_ids.contains(&c.id))
+                            {
+                                return Err(Error::InvalidObjectDefinition(format!(
+                                    "cannot use generated column {:?} in column generation expression",
+                                    planning_schema
+                                        .get(ref_idx)
+                                        .map(|c| c.name.as_str())
+                                        .unwrap_or(&def.name)
+                                )));
+                            }
                         }
                     }
-                    None => (None, None),
+                    Some(gen_expr.to_string())
+                } else {
+                    None
+                };
+                let (default, expr_default_sql) = if generated_sql.is_some() {
+                    (None, None)
+                } else {
+                    match &default_expr {
+                        Some(expr) => {
+                            match classify_default(engine, def.ty, def.typmod, expr, &dict, now_ns)?
+                            {
+                                ClassifiedDefault::Const(d) => (d, None),
+                                ClassifiedDefault::Expr(sql) => (None, Some(sql)),
+                            }
+                        }
+                        None => (None, None),
+                    }
                 };
                 let col_name = def.name.clone();
                 let id = next_id;
@@ -4542,6 +4636,7 @@ fn plan_alter_actions(
                 if not_null
                     && default.is_none()
                     && expr_default_sql.is_none()
+                    && generated_sql.is_none()
                     && handle.row_count_total() > 0
                 {
                     return Err(Error::NotNull(format!(
@@ -4556,14 +4651,22 @@ fn plan_alter_actions(
                 });
                 if not_null && !enforcement.not_null.contains(&id) {
                     enforcement.not_null.push(id);
+                    validation.not_null.push(id);
                 }
-                if let Some(sql) = expr_default_sql {
+                if let Some(sql) = expr_default_sql.clone() {
                     enforcement.expr_defaults.retain(|(i, _)| *i != id);
                     enforcement.expr_defaults.push((id, sql));
                 }
+                if let Some(sql) = generated_sql.clone() {
+                    enforcement.generated.retain(|(i, _)| *i != id);
+                    enforcement.generated.push((id, sql));
+                }
                 for (check_name, check_expr) in &checks {
-                    let taken: Vec<String> =
+                    let mut taken: Vec<String> =
                         enforcement.checks.iter().map(|c| c.name.clone()).collect();
+                    if handle.is_keyed() {
+                        taken.push(format!("{table}_pkey"));
+                    }
                     let defn = plan_check_def(
                         engine,
                         &working,
@@ -4576,7 +4679,14 @@ fn plan_alter_actions(
                     enforcement.checks.push(defn.clone());
                     validation.checks.push(defn);
                 }
-                ops.push(AlterOp::AddColumn { id });
+                let op = if let Some(expr) = generated_sql {
+                    AlterOp::AddColumnGenerated { id, expr }
+                } else if let Some(expr) = expr_default_sql {
+                    AlterOp::AddColumnExprDefault { id, expr }
+                } else {
+                    AlterOp::AddColumn { id }
+                };
+                ops.push(op);
                 actions.push(AlterAction::AddColumn {
                     column: col_name,
                     column_id: id,
@@ -4621,30 +4731,54 @@ fn plan_alter_actions(
                 }
                 // Dependency check (PostgreSQL 2BP01): a column used
                 // by a CHECK or another column's GENERATED expression
-                // cannot drop without CASCADE.
-                let dependent_checks: Vec<String> = enforcement
-                    .checks
-                    .iter()
-                    .filter(|c| c.columns.iter().any(|x| x == &col_name))
-                    .map(|c| c.name.clone())
-                    .collect();
-                let mut dependent_generated: Vec<u32> = Vec::new();
-                for (gid, sql) in enforcement.generated.clone() {
-                    if gid == id {
-                        continue;
-                    }
-                    if let Ok(ast) = parse_alter_using_text(&sql) {
-                        if let Ok(planned) = validate_alter_using(engine, &working, &ast) {
-                            for col in super::constraints::distinct_column_exprs(&planned) {
-                                if let Expr::Column { idx, .. } = col {
-                                    if working.get(idx).is_some_and(|c| c.id == id) {
-                                        dependent_generated.push(gid);
+                // cannot drop without CASCADE. CASCADE drops dependent
+                // generated columns entirely (and recursively anything
+                // depending on them), matching PostgreSQL.
+                let mut drop_ids: Vec<u32> = vec![id];
+                loop {
+                    let mut changed = false;
+                    for (gid, sql) in enforcement.generated.clone() {
+                        if drop_ids.contains(&gid) {
+                            continue;
+                        }
+                        if let Ok(ast) = parse_alter_using_text(&sql) {
+                            if let Ok(planned) = validate_alter_using(engine, &working, &ast) {
+                                for col in super::constraints::distinct_column_exprs(&planned) {
+                                    if let Expr::Column { idx, .. } = col {
+                                        if working
+                                            .get(idx)
+                                            .is_some_and(|c| drop_ids.contains(&c.id))
+                                        {
+                                            drop_ids.push(gid);
+                                            changed = true;
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    if !changed {
+                        break;
+                    }
                 }
+                let dependent_generated: Vec<u32> =
+                    drop_ids.iter().copied().filter(|gid| *gid != id).collect();
+                let dropped_names: Vec<String> = drop_ids
+                    .iter()
+                    .filter_map(|did| {
+                        working
+                            .iter()
+                            .find(|c| c.id == *did)
+                            .map(|c| c.name.clone())
+                    })
+                    .collect();
+                let dependent_checks: Vec<String> = enforcement
+                    .checks
+                    .iter()
+                    .filter(|c| c.columns.iter().any(|x| dropped_names.contains(x)))
+                    .map(|c| c.name.clone())
+                    .collect();
                 if (!dependent_checks.is_empty() || !dependent_generated.is_empty()) && !cascade {
                     let what = if dependent_checks.is_empty() {
                         "a GENERATED column expression".to_string()
@@ -4662,17 +4796,34 @@ fn plan_alter_actions(
                         .retain(|c| !dependent_checks.contains(&c.name));
                     enforcement
                         .generated
-                        .retain(|(gid, _)| !dependent_generated.contains(gid));
+                        .retain(|(gid, _)| !drop_ids.contains(gid));
+                    enforcement.not_null.retain(|x| !drop_ids.contains(x));
+                    enforcement
+                        .expr_defaults
+                        .retain(|(i, _)| !drop_ids.contains(i));
+                    for gid in &drop_ids {
+                        let Some(gcol) = working.iter().find(|c| c.id == *gid) else {
+                            continue;
+                        };
+                        let gname = gcol.name.clone();
+                        working.retain(|c| c.id != *gid);
+                        ops.push(AlterOp::DropColumn { id: *gid });
+                        actions.push(AlterAction::DropColumn {
+                            column: gname,
+                            column_id: *gid,
+                        });
+                    }
+                } else {
+                    enforcement.not_null.retain(|x| *x != id);
+                    enforcement.expr_defaults.retain(|(i, _)| *i != id);
+                    enforcement.generated.retain(|(gid, _)| *gid != id);
+                    working.remove(idx);
+                    ops.push(AlterOp::DropColumn { id });
+                    actions.push(AlterAction::DropColumn {
+                        column: col_name,
+                        column_id: id,
+                    });
                 }
-                enforcement.not_null.retain(|x| *x != id);
-                enforcement.expr_defaults.retain(|(i, _)| *i != id);
-                enforcement.generated.retain(|(gid, _)| *gid != id);
-                working.remove(idx);
-                ops.push(AlterOp::DropColumn { id });
-                actions.push(AlterAction::DropColumn {
-                    column: col_name,
-                    column_id: id,
-                });
             }
             RawAlterAction::CopyColumn { src, dst } => {
                 // Design §4.4: dst is a NEW column (fresh id, appended,
@@ -4919,8 +5070,11 @@ fn plan_alter_actions(
                 });
             }
             RawAlterAction::AddCheck { name, expr } => {
-                let taken: Vec<String> =
+                let mut taken: Vec<String> =
                     enforcement.checks.iter().map(|c| c.name.clone()).collect();
+                if handle.is_keyed() {
+                    taken.push(format!("{table}_pkey"));
+                }
                 let defn = plan_check_def(engine, &working, table, name, &expr, None, &taken)?;
                 let constraint_name = defn.name.clone();
                 enforcement.checks.push(defn.clone());
@@ -4944,9 +5098,9 @@ fn plan_alter_actions(
                 } else if if_exists {
                     continue;
                 } else {
-                    return type_error(format!(
+                    return Err(Error::UndefinedObject(format!(
                         "constraint {name:?} of relation {table:?} does not exist"
-                    ));
+                    )));
                 }
             }
             RawAlterAction::SetClustered { name, on } => {
@@ -5310,7 +5464,7 @@ fn classify_default(
         }
     })?;
     if planned_has_volatile(&planned) {
-        if !using_result_pushable(planned.ty(), ty) {
+        if !default_result_pushable(planned.ty(), ty) {
             return type_error(format!(
                 "DEFAULT expression result type {:?} cannot be stored in a {} column",
                 planned.ty(),
@@ -5409,11 +5563,57 @@ pub(crate) fn validate_alter_using(
     schema: &[ColumnDef],
     ast: &AstExpr,
 ) -> Result<Expr> {
+    validate_alter_expr_mode(engine, schema, ast, false, "USING")
+}
+
+/// Plan a CHECK expression: columns and volatile functions (`now()`,
+/// `random()`) are allowed; aggregates, windows and subqueries are
+/// rejected with PostgreSQL's `42803`/`0A000`.
+pub(crate) fn plan_check_expr(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    ast: &AstExpr,
+) -> Result<Expr> {
+    validate_alter_expr_mode(engine, schema, ast, true, "CHECK")
+}
+
+/// Plan a GENERATED ALWAYS AS (...) STORED expression: columns are
+/// allowed, volatile functions are rejected with PostgreSQL `42P17`
+/// (`invalid_object_definition`, "generation expression is not
+/// immutable").
+pub(crate) fn plan_generated_expr(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    ast: &AstExpr,
+) -> Result<Expr> {
+    let planned = validate_alter_expr_mode(engine, schema, ast, true, "GENERATED")?;
+    if planned_has_volatile(&planned) {
+        return Err(Error::InvalidObjectDefinition(
+            "generation expression is not immutable: volatile functions are not allowed in GENERATED expressions"
+                .to_string(),
+        ));
+    }
+    Ok(planned)
+}
+
+fn validate_alter_expr_mode(
+    engine: &crate::Engine,
+    schema: &[ColumnDef],
+    ast: &AstExpr,
+    allow_volatile: bool,
+    context: &str,
+) -> Result<Expr> {
     let combined = columns_from_schema(schema, "", None);
     let mut aggregates = Vec::new();
     let mut windows = Vec::new();
     let aliases: HashMap<String, Expr> = HashMap::new();
     let ctx = PlanCtx::default();
+    // CHECK and GENERATED expressions must let aggregate/window calls
+    // through a literal-count walk so they are rejected with
+    // PostgreSQL's 42803 (grouping_error) rather than a generic
+    // "aggregate function is not allowed here" type error; USING
+    // keeps the strict planner rejection.
+    let allow_agg_window = context != "USING";
     let mut planner = ExprPlanner {
         depth: 0,
         columns: &combined,
@@ -5423,11 +5623,11 @@ pub(crate) fn validate_alter_using(
         alias_mode: false,
         aggregates: &mut aggregates,
         windows: &mut windows,
-        allow_window: false,
+        allow_window: allow_agg_window,
         named_windows: &[],
     };
-    let planned = planner.plan(ast, false)?;
-    reject_nonconstant_expr(&planned, true, "USING")?;
+    let planned = planner.plan(ast, allow_agg_window)?;
+    reject_nonconstant_expr_opts(&planned, true, allow_volatile, context)?;
     Ok(planned)
 }
 
@@ -5435,8 +5635,20 @@ pub(crate) fn validate_alter_using(
 /// `target` column: mirrors `push_typed`'s acceptance at the type
 /// level, plus the implicit-conversion pairs of design §4.4.
 pub(crate) fn using_result_pushable(result: SqlType, target: ColumnType) -> bool {
+    default_result_pushable(result, target)
+        || result
+            .to_column_type()
+            .is_some_and(|rs| implicit_retype_ok(rs, target))
+}
+
+/// Assignment-cast compatibility for DEFAULT / GENERATED expression
+/// results: same as [`using_result_pushable`] but without the
+/// `implicit_retype_ok` fallback, so TIMESTAMP expressions such as
+/// `now()` are rejected for a LONG column with PostgreSQL's `42804`
+/// instead of only failing when a row is later inserted.
+pub(crate) fn default_result_pushable(result: SqlType, target: ColumnType) -> bool {
     use ColumnType::*;
-    let strict = match target {
+    match target {
         Symbol => true, // push_typed textifies any scalar
         Bool => matches!(result, SqlType::Bool | SqlType::Long | SqlType::Text),
         Short | Int | Long => matches!(
@@ -5471,11 +5683,7 @@ pub(crate) fn using_result_pushable(result: SqlType, target: ColumnType) -> bool
                 | SqlType::Null
         ),
         Uuid => matches!(result, SqlType::Uuid | SqlType::Text | SqlType::Null),
-    };
-    strict
-        || result
-            .to_column_type()
-            .is_some_and(|rs| implicit_retype_ok(rs, target))
+    }
 }
 
 /// Reject non-constant subexpressions in DEFAULT/USING expressions
@@ -5486,6 +5694,15 @@ pub(crate) fn using_result_pushable(result: SqlType, target: ColumnType) -> bool
 /// walk: deeply nested crafted input cannot overflow the stack
 /// here (the planner's own depth cap has already run anyway).
 fn reject_nonconstant_expr(expr: &Expr, allow_columns: bool, context: &str) -> Result<()> {
+    reject_nonconstant_expr_opts(expr, allow_columns, false, context)
+}
+
+fn reject_nonconstant_expr_opts(
+    expr: &Expr,
+    allow_columns: bool,
+    allow_volatile: bool,
+    context: &str,
+) -> Result<()> {
     let mut stack: Vec<&Expr> = vec![expr];
     while let Some(e) = stack.pop() {
         match e {
@@ -5498,6 +5715,11 @@ fn reject_nonconstant_expr(expr: &Expr, allow_columns: bool, context: &str) -> R
                 }
             }
             Expr::Aggregate { .. } | Expr::Window { .. } => {
+                if matches!(context, "CHECK" | "GENERATED") {
+                    return Err(Error::GroupingError(format!(
+                        "aggregate/window functions are not allowed in {context} expressions"
+                    )));
+                }
                 return unsupported(format!(
                     "aggregate/window functions are not allowed in {context} expressions"
                 ));
@@ -5508,7 +5730,7 @@ fn reject_nonconstant_expr(expr: &Expr, allow_columns: bool, context: &str) -> R
                 ));
             }
             Expr::Function { name, args, .. } => {
-                if is_volatile_function(name) {
+                if is_volatile_function(name) && !allow_volatile {
                     return unsupported(format!(
                         "volatile function {name:?} is not allowed in {context} expressions"
                     ));
@@ -16413,11 +16635,16 @@ mod tests {
         let e = std_engine();
         // now() is volatile: it is stored as a per-row expression
         // default in the enforcement state, not frozen at plan time.
-        let p = alter_plan(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT now()");
-        assert_eq!(p.final_schema[2].default, None);
+        let p = alter_plan(&e, "ALTER TABLE t ALTER COLUMN ts SET DEFAULT now()");
+        assert_eq!(p.final_schema[0].default, None);
         assert_eq!(p.enforcement.expr_defaults.len(), 1);
         assert_eq!(p.enforcement.expr_defaults[0].1, "now()");
         assert!(!p.noop);
+        // Expression defaults must be assignable to the column type.
+        assert!(matches!(
+            plan_err(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT now()"),
+            Error::TypeError(_)
+        ));
         // Bad cast under INSERT rules (push_typed): TypeError.
         assert!(matches!(
             plan_err(&e, "ALTER TABLE t ALTER COLUMN n SET DEFAULT 'abc'"),

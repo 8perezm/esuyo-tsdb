@@ -1726,6 +1726,16 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
             // (invalid_text_representation), not a generic type error.
             "22P02"
         }
+        EngineError::TypeError(msg)
+            if msg.starts_with("invalid timestamp literal")
+                || msg.starts_with("invalid input syntax for type timestamp")
+                || msg.starts_with("invalid input syntax for type date")
+                || msg.starts_with("invalid input syntax for type time") =>
+        {
+            // PostgreSQL reports malformed date/time literals as 22007
+            // (invalid_datetime_format).
+            "22007"
+        }
         EngineError::TypeError(msg) => {
             if msg.contains("overflow") {
                 "22003"
@@ -1767,6 +1777,11 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::CheckViolation(_) => "23514",
         EngineError::FkViolation(_) => "23503",
         EngineError::GeneratedColumn(_) => "428C9",
+        EngineError::UndefinedObject(_) => "42704",
+        EngineError::DuplicateObject(_) => "42710",
+        EngineError::InvalidObjectDefinition(_) => "42P17",
+        EngineError::GroupingError(_) => "42803",
+        EngineError::InvalidColumnReference(_) => "42P10",
         EngineError::ConflictTargetMismatch(_) => "42P10",
         EngineError::PkIndexLimit(_) => "53400",
         EngineError::SeqUndefined(_) => "55000",
@@ -5323,6 +5338,11 @@ fn start_copy_in(
             Ok(v) => v,
             Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
         };
+    if let Err(e) =
+        crate::sql::exec::reject_generated_copy_targets(&handle, &schema, &target_indexes)
+    {
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
     let target_defs: Vec<crate::types::ColumnDef> =
         target_indexes.iter().map(|&i| schema[i].clone()).collect();
     let designated = handle.designated_ts_index();
@@ -5456,6 +5476,12 @@ where
                 return Response::Error(Box::new(map_engine_error(&e)));
             }
         };
+    if let Err(e) =
+        crate::sql::exec::reject_generated_copy_targets(&handle, &schema, &target_indexes)
+    {
+        arming.abort();
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
     let target_defs: Vec<crate::types::ColumnDef> =
         target_indexes.iter().map(|&i| schema[i].clone()).collect();
     let designated = handle.designated_ts_index();

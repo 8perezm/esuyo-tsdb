@@ -1241,6 +1241,30 @@ pub(crate) fn reject_serial_in_raft(engine: &crate::Engine, schema: &[ColumnDef]
     Ok(())
 }
 
+/// Reject a COPY column list that names a generated column
+/// (PostgreSQL `42P10`: "column g is a generated column"). Omitted
+/// generated columns are filled by the builder's generated pass.
+pub(crate) fn reject_generated_copy_targets(
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    target_indexes: &[usize],
+) -> Result<()> {
+    let state = handle.enforcement();
+    if state.generated.is_empty() {
+        return Ok(());
+    }
+    for &idx in target_indexes {
+        let def = &schema[idx];
+        if state.generated.iter().any(|(id, _)| *id == def.id) {
+            return Err(Error::InvalidColumnReference(format!(
+                "column {} is a generated column",
+                def.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Acquire `repl_write_lock` cancellably: wait for the lock in 1 ms
 /// slices, checking the token between slices, plus a final check
 /// after acquisition: a statement cancelled while queued on the lock
@@ -5766,8 +5790,17 @@ fn eval_update_assignments(
 ) -> Result<Vec<(usize, Vec<Value>)>> {
     let sequences = engine.sequences();
     let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(assignments.len());
+    let generated_ids = handle.enforcement().generated_col_ids();
     for (col_idx, expr) in assignments {
         let def = &schema[*col_idx];
+        // `SET <generated col> = DEFAULT` is accepted (execute_update
+        // rejects any non-DEFAULT assignment) and means "recompute":
+        // skip the assignment output so the recompute block below
+        // appends exactly one fresh value per row. Emitting a NULL
+        // output here would prepend a bogus assignment vector.
+        if generated_ids.contains(&def.id) {
+            continue;
+        }
         let mut values = Vec::with_capacity(matched_local.len());
         if matches!(expr, Expr::Default) {
             for _ in matched_local {
@@ -7359,12 +7392,10 @@ fn execute_alter(
     let handle = engine.lookup_table(&plan.table)?;
     // DELETE md §22.2: ALTER preserves row order/count, so committed
     // tombstones are carried into the rewritten generation by the
-    // publish path (schema_alter.rs) — no refusal needed here.
+    // publish path (schema_alter.rs) - no refusal needed here.
     check_alter_version(engine, &plan.table, plan.expected_version)?;
-    // Validate existing rows against any newly added constraints
-    // (SET NOT NULL / ADD CHECK) before anything is logged or built.
-    super::constraints::validate_existing(engine, &handle, &plan.validation)?;
-    let enforcement_changed = plan.enforcement != handle.enforcement();
+    let old_enforcement = handle.enforcement();
+    let enforcement_changed = plan.enforcement != old_enforcement;
     let txid = crate::schema_alter::next_alter_txid();
     let final_cluster_by = plan
         .final_cluster_by
@@ -7423,6 +7454,10 @@ fn execute_alter(
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
             check_alter_version(engine, &plan.table, plan.expected_version)?;
+            // H1: validate under the write gate + barrier so no
+            // concurrent writer can commit a violating row between
+            // validation and enforcement becoming visible.
+            super::constraints::validate_existing_alter(engine, &handle, plan)?;
             check_token(cancel)?;
             rt.propose_blocking(entries)?;
             return Ok(alter_command());
@@ -7433,6 +7468,10 @@ fn execute_alter(
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_alter_version(engine, &plan.table, plan.expected_version)?;
+        // H1: barrier + repl_write_lock drain all pipelined INSERTs and
+        // hold new submissions until the ALTER's SetTableConstraints
+        // has applied, so validating here is serialized with writes.
+        super::constraints::validate_existing_alter(engine, &handle, plan)?;
         check_token(cancel)?;
         let rec = engine.log_and_apply_batch_locked(entries)?;
         engine.wait_ack_mode(rec.seq)?;
@@ -7446,16 +7485,53 @@ fn execute_alter(
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     check_alter_version(engine, &plan.table, plan.expected_version)?;
     prebuild(engine)?;
+    // H1: hold the table's commit lock across validation, enforcement
+    // publication and the handle swap. Concurrent standalone INSERTs
+    // hold the same lock for their whole statement; one that validated
+    // before the swap wakes up to a retired handle and fails
+    // SchemaChanged, while a new statement sees either the new
+    // enforcement on the old handle or the swapped handle that already
+    // carries it.
+    let _commit = handle.commit_guard();
+    if handle.is_retired() {
+        return Err(Error::SchemaChanged(format!(
+            "table {:?} schema changed; retry the statement",
+            handle.name()
+        )));
+    }
+    check_alter_version(engine, &plan.table, plan.expected_version)?;
+    super::constraints::validate_existing_alter(engine, &handle, plan)?;
+    check_token(cancel)?;
     if handle.is_in_memory() {
-        apply_now(engine)?;
         if enforcement_changed {
             super::constraints::publish_enforcement(engine, &plan.table, plan.enforcement.clone())?;
+        }
+        if let Err(e) = apply_now(engine) {
+            if enforcement_changed {
+                let _ = super::constraints::publish_enforcement(
+                    engine,
+                    &plan.table,
+                    old_enforcement.clone(),
+                );
+            }
+            return Err(e);
         }
         return Ok(alter_command());
     }
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("disk ALTER without a database root".into()))?;
-    let journal = crate::schema_alter::write_alter_journal(&root, &kind)?;
+    let journal = crate::schema_alter::write_alter_journal(&root, &entries)?;
+    // Apply the constraint state to the old handle (and its sidecar)
+    // BEFORE the swap so the replacement handle inherits it atomically;
+    // any failure restores the sidecar and removes the journal.
+    if enforcement_changed {
+        if let Err(e) =
+            super::constraints::publish_enforcement(engine, &plan.table, plan.enforcement.clone())
+        {
+            crate::schema_alter::delete_alter_journal(&journal);
+            return Err(e);
+        }
+    }
     // The journal is for crashes. A statement that REPORTS failure must
     // not take effect at the next open (a failed DROP COLUMN would
     // discard data written since), so once the publish rollback is
@@ -7467,12 +7543,21 @@ fn execute_alter(
             &plan.table,
             plan.expected_version,
         ) {
-            crate::schema_alter::delete_alter_journal(&journal);
+            let restored = if enforcement_changed {
+                super::constraints::publish_enforcement(
+                    engine,
+                    &plan.table,
+                    old_enforcement.clone(),
+                )
+                .is_ok()
+            } else {
+                true
+            };
+            if restored {
+                crate::schema_alter::delete_alter_journal(&journal);
+            }
         }
         return Err(e);
-    }
-    if enforcement_changed {
-        super::constraints::publish_enforcement(engine, &plan.table, plan.enforcement.clone())?;
     }
     crate::schema_alter::delete_alter_journal(&journal);
     Ok(alter_command())
@@ -7620,7 +7705,7 @@ fn execute_rename(
     }
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("disk RENAME without a database root".into()))?;
-    let journal = crate::schema_alter::write_alter_journal(&root, &kind)?;
+    let journal = crate::schema_alter::write_alter_journal(&root, std::slice::from_ref(&kind))?;
     // Retarget index definitions before the rename apply (see the
     // in-memory branch above for why the order matters).
     engine.rename_indexes_for_table(&canonical_old, new);
@@ -12850,9 +12935,18 @@ fn execute_insert_on_conflict(
     if !inserted_idxs.is_empty() {
         let append_step = (|| -> Result<()> {
             let full_indexes: Vec<usize> = (0..n).collect();
+            let generated_ids = handle.enforcement().generated_col_ids();
+            // Generated columns are computed by the builder's post-pass;
+            // do not submit the materialised NULL/value as an explicit
+            // INSERT value (which the generated-column seam refuses).
+            let target_indexes: Vec<usize> = full_indexes
+                .iter()
+                .copied()
+                .filter(|&idx| !generated_ids.contains(&schema[idx].id))
+                .collect();
             let mut builder = PartitionedColumns::new_with_sequences(
                 schema.to_vec(),
-                &full_indexes,
+                &target_indexes,
                 handle.designated_ts_index(),
                 Some(engine.sequences()),
             );
@@ -12861,8 +12955,10 @@ fn execute_insert_on_conflict(
                 builder.enable_returning_capture();
             }
             for &i in &inserted_idxs {
-                let scalars: Vec<RawScalar<'_>> =
-                    proposed_rows[i].iter().map(RawScalar::from_value).collect();
+                let scalars: Vec<RawScalar<'_>> = target_indexes
+                    .iter()
+                    .map(|&idx| RawScalar::from_value(&proposed_rows[i][idx]))
+                    .collect();
                 builder.push_row(&scalars)?;
             }
             inserted_count = builder.total_rows();

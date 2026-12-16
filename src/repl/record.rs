@@ -296,6 +296,12 @@ pub enum AlterOp {
     /// New column `id` appears in `final_schema`; fill existing rows
     /// from that column's default (or the type NULL sentinel).
     AddColumn { id: u32 },
+    /// New column `id` with an expression default (`now()`, `random()`
+    /// ...): fill existing rows by evaluating `expr` per row.
+    AddColumnExprDefault { id: u32, expr: String },
+    /// New column `id` with a GENERATED ALWAYS AS (...) STORED
+    /// expression: compute existing rows by evaluating `expr` per row.
+    AddColumnGenerated { id: u32, expr: String },
     /// Column `id` disappears from `final_schema`.
     DropColumn { id: u32 },
     /// Materialise `src_id`'s values into `dst_id` (COPY COLUMN).
@@ -1254,6 +1260,16 @@ fn encode_alter_op(out: &mut Vec<u8>, op: &AlterOp) {
             w_u8(out, 0);
             w_u32(out, *id);
         }
+        AlterOp::AddColumnExprDefault { id, expr } => {
+            w_u8(out, 9);
+            w_u32(out, *id);
+            w_str(out, expr);
+        }
+        AlterOp::AddColumnGenerated { id, expr } => {
+            w_u8(out, 10);
+            w_u32(out, *id);
+            w_str(out, expr);
+        }
         AlterOp::DropColumn { id } => {
             w_u8(out, 1);
             w_u32(out, *id);
@@ -1333,6 +1349,16 @@ fn decode_alter_op(r: &mut Reader) -> Result<AlterOp> {
         6 => AlterOp::ClearSortedCol { id: r.u32()? },
         7 => AlterOp::SetGrouped { id: r.u32()? },
         8 => AlterOp::ClearGrouped { id: r.u32()? },
+        9 => {
+            let id = r.u32()?;
+            let expr = r.string()?;
+            AlterOp::AddColumnExprDefault { id, expr }
+        }
+        10 => {
+            let id = r.u32()?;
+            let expr = r.string()?;
+            AlterOp::AddColumnGenerated { id, expr }
+        }
         other => return Err(corrupt(format!("unknown AlterOp tag {other}"))),
     })
 }

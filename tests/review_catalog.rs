@@ -177,7 +177,7 @@ async fn pk_backing_index_visible_in_pg_class() {
 
     let r = rows(
         &client,
-        "SELECT conname,conindid FROM pg_constraint WHERE conrelid=(SELECT oid FROM pg_class WHERE relname='kk')",
+        "SELECT conname,conindid FROM pg_constraint WHERE conrelid=(SELECT oid FROM pg_class WHERE relname='kk') AND contype='p'",
     )
     .await;
     assert_eq!(r.len(), 1, "pg_constraint row: {r:?}");
@@ -234,7 +234,7 @@ async fn index_and_constraint_definitions() {
 
     let r = rows(
         &client,
-        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=(SELECT oid FROM pg_class WHERE relname='kk')",
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=(SELECT oid FROM pg_class WHERE relname='kk') AND contype='p'",
     )
     .await;
     assert_eq!(r.len(), 1, "constraintdef row: {r:?}");

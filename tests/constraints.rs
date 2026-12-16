@@ -271,6 +271,743 @@ fn constraints_survive_reopen() {
 }
 
 // ---------------------------------------------------------------------------
+// Review regression tests (H2/H3/H4/H5/H6/H7/H8/H9/H10/H11)
+// ---------------------------------------------------------------------------
+
+/// H2: `UPDATE <table> SET <generated col> = DEFAULT` recomputes the
+/// generated value instead of writing a bogus NULL/default assignment.
+#[test]
+fn generated_column_default_in_update_recomputes() {
+    let e = Engine::in_memory();
+    run(
+        &e,
+        "CREATE TABLE ug (a LONG, g LONG GENERATED ALWAYS AS (a * 2) STORED)",
+    );
+    run(&e, "INSERT INTO ug (a) VALUES (3)");
+    run(&e, "UPDATE ug SET g = DEFAULT");
+    assert_eq!(first(&e, "SELECT g FROM ug"), "6");
+    run(&e, "UPDATE ug SET a = 7, g = DEFAULT WHERE a = 3");
+    assert_eq!(first(&e, "SELECT g FROM ug WHERE a = 7"), "14");
+    assert!(matches!(
+        e.execute("UPDATE ug SET g = 1"),
+        Err(Error::GeneratedColumn(_))
+    ));
+}
+
+/// H3: RENAME TABLE carries the table's enforcement state (NOT NULL,
+/// CHECK, GENERATED) to the new name, live and after reopen.
+#[test]
+fn rename_table_preserves_enforcement() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let e = Engine::open(&root).expect("open");
+        run(
+            &e,
+            "CREATE TABLE rt (ts TIMESTAMP, id LONG NOT NULL, \
+             a LONG CHECK (a > 0), g LONG GENERATED ALWAYS AS (a * 2) STORED)",
+        );
+        run(
+            &e,
+            "INSERT INTO rt (ts, id, a) VALUES ('2026-12-11 10:00:00', 1, 3)",
+        );
+        run(&e, "ALTER TABLE rt RENAME TO rt2");
+        assert!(matches!(
+            e.execute("INSERT INTO rt2 (ts, id, a) VALUES ('2026-12-11 11:00:00', NULL, 3)"),
+            Err(Error::NotNull(_))
+        ));
+        assert!(matches!(
+            e.execute("INSERT INTO rt2 (ts, id, a) VALUES ('2026-12-11 11:00:00', 2, -1)"),
+            Err(Error::CheckViolation(_))
+        ));
+        run(
+            &e,
+            "INSERT INTO rt2 (ts, id, a) VALUES ('2026-12-11 11:00:00', 2, 5)",
+        );
+        assert_eq!(first(&e, "SELECT g FROM rt2 WHERE id = 2"), "10");
+    }
+    {
+        let e = Engine::open(&root).expect("reopen");
+        assert!(matches!(
+            e.execute("INSERT INTO rt2 (ts, id, a) VALUES ('2026-12-11 12:00:00', NULL, 3)"),
+            Err(Error::NotNull(_))
+        ));
+        assert!(matches!(
+            e.execute("INSERT INTO rt2 (ts, id, a) VALUES ('2026-12-11 12:00:00', 3, -1)"),
+            Err(Error::CheckViolation(_))
+        ));
+        run(
+            &e,
+            "INSERT INTO rt2 (ts, id, a) VALUES ('2026-12-11 12:00:00', 3, 4)",
+        );
+        assert_eq!(first(&e, "SELECT g FROM rt2 WHERE id = 3"), "8");
+    }
+}
+
+/// H4: ADD COLUMN with a volatile/expression DEFAULT fills existing
+/// rows per-row and evaluates the default on later inserts.
+#[test]
+fn add_column_expr_default_fills_existing_rows() {
+    let e = Engine::in_memory();
+    run(&e, "CREATE TABLE av (ts TIMESTAMP, id LONG)");
+    run(
+        &e,
+        "INSERT INTO av VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 10:00:01', 2)",
+    );
+    run(
+        &e,
+        "ALTER TABLE av ADD COLUMN c TIMESTAMP NOT NULL DEFAULT now()",
+    );
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM av WHERE c IS NULL"), "0");
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM av"), "2");
+    run(&e, "ALTER TABLE av ADD COLUMN r DOUBLE DEFAULT random()");
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM av WHERE r IS NULL"), "0");
+    run(
+        &e,
+        "INSERT INTO av (ts, id) VALUES ('2026-12-11 10:00:02', 3)",
+    );
+    assert_eq!(
+        first(
+            &e,
+            "SELECT COUNT(*) FROM av WHERE id = 3 AND c IS NOT NULL AND r IS NOT NULL"
+        ),
+        "1"
+    );
+}
+
+/// H5: ADD COLUMN with a DEFAULT is validated against CHECK/NOT NULL
+/// on existing rows, and ADD COLUMN GENERATED fills existing rows.
+#[test]
+fn add_column_default_check_and_generated_validate_existing() {
+    let e = Engine::in_memory();
+    run(&e, "CREATE TABLE ac (ts TIMESTAMP, id LONG)");
+    run(
+        &e,
+        "INSERT INTO ac VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 10:00:01', 2)",
+    );
+    run(
+        &e,
+        "ALTER TABLE ac ADD COLUMN c LONG DEFAULT 5 CHECK (c > 0)",
+    );
+    assert_eq!(
+        rows(&e, "SELECT c FROM ac ORDER BY id"),
+        vec![vec![Some("5".into())], vec![Some("5".into())]]
+    );
+    assert!(matches!(
+        e.execute("ALTER TABLE ac ADD COLUMN bad LONG DEFAULT -1 CHECK (bad > 0)"),
+        Err(Error::CheckViolation(_))
+    ));
+    assert!(e.execute("SELECT bad FROM ac").is_err(), "column absent");
+    run(
+        &e,
+        "ALTER TABLE ac ADD COLUMN g LONG GENERATED ALWAYS AS (id * 2) STORED",
+    );
+    assert_eq!(
+        rows(&e, "SELECT g FROM ac ORDER BY id"),
+        vec![vec![Some("2".into())], vec![Some("4".into())]]
+    );
+    run(
+        &e,
+        "INSERT INTO ac (ts, id) VALUES ('2026-12-11 10:00:02', 3)",
+    );
+    assert_eq!(first(&e, "SELECT g FROM ac WHERE id = 3"), "6");
+    assert_eq!(first(&e, "SELECT c FROM ac WHERE id = 3"), "5");
+}
+
+/// H5 (disk): ADD COLUMN GENERATED / volatile DEFAULT survive reopen
+/// and keep computing on later inserts.
+#[test]
+fn add_column_generated_and_expr_default_survive_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let e = Engine::open(&root).expect("open");
+        run(&e, "CREATE TABLE dg (ts TIMESTAMP, id LONG)");
+        run(&e, "INSERT INTO dg VALUES ('2026-12-11 10:00:00', 2)");
+        run(
+            &e,
+            "ALTER TABLE dg ADD COLUMN g LONG GENERATED ALWAYS AS (id * 2) STORED",
+        );
+        assert_eq!(first(&e, "SELECT g FROM dg"), "4");
+        run(
+            &e,
+            "ALTER TABLE dg ADD COLUMN c TIMESTAMP NOT NULL DEFAULT now()",
+        );
+        assert_eq!(first(&e, "SELECT COUNT(*) FROM dg WHERE c IS NULL"), "0");
+    }
+    {
+        let e = Engine::open(&root).expect("reopen");
+        assert_eq!(first(&e, "SELECT g FROM dg"), "4");
+        run(
+            &e,
+            "INSERT INTO dg (ts, id) VALUES ('2026-12-11 11:00:00', 3)",
+        );
+        assert_eq!(first(&e, "SELECT g FROM dg WHERE id = 3"), "6");
+        assert_eq!(
+            first(&e, "SELECT COUNT(*) FROM dg WHERE id = 3 AND c IS NOT NULL"),
+            "1"
+        );
+    }
+}
+
+/// H6: NOT NULL rejects the NaN NULL sentinel for REAL/DOUBLE; nullable
+/// columns keep storing NaN as NULL; CHECK treats NaN as NULL (passes);
+/// Infinity is preserved.
+#[test]
+fn not_null_rejects_nan_float_sentinels() {
+    let e = Engine::in_memory();
+    run(&e, "CREATE TABLE nnf (x DOUBLE NOT NULL, y REAL NOT NULL)");
+    assert!(matches!(
+        e.execute("INSERT INTO nnf VALUES (CAST('NaN' AS DOUBLE), 1.0)"),
+        Err(Error::NotNull(_))
+    ));
+    assert!(matches!(
+        e.execute("INSERT INTO nnf VALUES (1.0, CAST('NaN' AS REAL))"),
+        Err(Error::NotNull(_))
+    ));
+    run(&e, "INSERT INTO nnf VALUES (1.0, 2.0)");
+
+    run(&e, "CREATE TABLE nf (x DOUBLE, y REAL)");
+    run(
+        &e,
+        "INSERT INTO nf VALUES (CAST('NaN' AS DOUBLE), CAST('NaN' AS REAL))",
+    );
+    assert_eq!(
+        first(&e, "SELECT COUNT(*) FROM nf WHERE x IS NULL AND y IS NULL"),
+        "1"
+    );
+
+    run(&e, "CREATE TABLE nfc (x DOUBLE CHECK (x > 0))");
+    run(&e, "INSERT INTO nfc VALUES (CAST('NaN' AS DOUBLE))");
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM nfc"), "1");
+
+    run(&e, "CREATE TABLE inf (x DOUBLE)");
+    run(&e, "INSERT INTO inf VALUES (CAST('inf' AS DOUBLE))");
+    let v = first(&e, "SELECT x FROM inf");
+    assert_eq!(v, "Infinity");
+}
+
+/// H7: upsert targeting a keyed table with a generated column computes
+/// the generated value for both fresh inserts and the DO UPDATE path.
+#[test]
+fn upsert_recomputes_generated_columns() {
+    let e = Engine::in_memory();
+    run(
+        &e,
+        "CREATE TABLE up_g (k LONG PRIMARY KEY, a LONG, \
+         b LONG GENERATED ALWAYS AS (a * 2) STORED)",
+    );
+    run(&e, "INSERT INTO up_g (k, a) VALUES (1, 3)");
+    assert_eq!(first(&e, "SELECT b FROM up_g WHERE k = 1"), "6");
+    run(
+        &e,
+        "INSERT INTO up_g (k, a) VALUES (1, 10) \
+         ON CONFLICT (k) DO UPDATE SET a = EXCLUDED.a",
+    );
+    assert_eq!(first(&e, "SELECT b FROM up_g WHERE k = 1"), "20");
+    run(&e, "UPDATE up_g SET a = 4 WHERE k = 1");
+    assert_eq!(first(&e, "SELECT b FROM up_g WHERE k = 1"), "8");
+}
+
+/// H8: DROP COLUMN CASCADE drops generated columns and CHECKs that
+/// depend on the dropped column.
+#[test]
+fn drop_column_cascade_drops_dependent_generated_and_checks() {
+    let e = Engine::in_memory();
+    run(
+        &e,
+        "CREATE TABLE dgc (ts TIMESTAMP, a LONG, \
+         b LONG GENERATED ALWAYS AS (a + 1) STORED, \
+         CONSTRAINT apos CHECK (a > 0))",
+    );
+    run(
+        &e,
+        "INSERT INTO dgc (ts, a) VALUES ('2026-12-11 10:00:00', 2)",
+    );
+    assert!(matches!(
+        e.execute("ALTER TABLE dgc DROP COLUMN a"),
+        Err(Error::DependentColumn(_))
+    ));
+    run(&e, "ALTER TABLE dgc DROP COLUMN a CASCADE");
+    assert!(e.execute("SELECT a FROM dgc").is_err());
+    assert!(e.execute("SELECT b FROM dgc").is_err());
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM dgc"), "1");
+    run(&e, "INSERT INTO dgc (ts) VALUES ('2026-12-11 11:00:00')");
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM dgc"), "2");
+    assert_eq!(
+        first(
+            &e,
+            "SELECT relchecks FROM pg_catalog.pg_class WHERE relname = 'dgc'"
+        ),
+        "0"
+    );
+}
+
+/// H9: catalog views reflect NOT NULL as named constraints, generated
+/// columns, defaults and expression defaults.
+#[test]
+fn catalog_reports_constraints_defaults_and_generated_columns() {
+    let e = Engine::in_memory();
+    run(
+        &e,
+        "CREATE TABLE cat (id LONG PRIMARY KEY, a LONG NOT NULL, \
+         b LONG DEFAULT 5, c TIMESTAMP DEFAULT now(), \
+         d LONG GENERATED ALWAYS AS (a * 2) STORED, \
+         CONSTRAINT pos CHECK (a > 0))",
+    );
+    let cols = rows(
+        &e,
+        "SELECT column_name, column_default, is_nullable, is_generated, generation_expression \
+         FROM information_schema.columns WHERE table_name = 'cat' ORDER BY ordinal_position",
+    );
+    assert_eq!(
+        cols,
+        vec![
+            vec![
+                Some("id".into()),
+                None,
+                Some("NO".into()),
+                Some("NEVER".into()),
+                None
+            ],
+            vec![
+                Some("a".into()),
+                None,
+                Some("NO".into()),
+                Some("NEVER".into()),
+                None
+            ],
+            vec![
+                Some("b".into()),
+                Some("5".into()),
+                Some("YES".into()),
+                Some("NEVER".into()),
+                None
+            ],
+            vec![
+                Some("c".into()),
+                Some("now()".into()),
+                Some("YES".into()),
+                Some("NEVER".into()),
+                None
+            ],
+            vec![
+                Some("d".into()),
+                None,
+                Some("YES".into()),
+                Some("ALWAYS".into()),
+                Some("(a * 2)".into())
+            ],
+        ]
+    );
+
+    let tc = rows(
+        &e,
+        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints \
+         WHERE table_name = 'cat' ORDER BY constraint_name",
+    );
+    assert_eq!(
+        tc,
+        vec![
+            vec![Some("cat_a_not_null".into()), Some("CHECK".into())],
+            vec![Some("cat_id_not_null".into()), Some("CHECK".into())],
+            vec![Some("cat_pkey".into()), Some("PRIMARY KEY".into())],
+            vec![Some("pos".into()), Some("CHECK".into())],
+        ]
+    );
+
+    let cc = rows(
+        &e,
+        "SELECT constraint_name, check_clause FROM information_schema.check_constraints \
+         ORDER BY constraint_name",
+    );
+    assert_eq!(
+        cc,
+        vec![
+            vec![Some("cat_a_not_null".into()), Some("a IS NOT NULL".into())],
+            vec![
+                Some("cat_id_not_null".into()),
+                Some("id IS NOT NULL".into())
+            ],
+            vec![Some("pos".into()), Some("(a > 0)".into())],
+        ]
+    );
+
+    let kcu = rows(
+        &e,
+        "SELECT constraint_name, column_name, ordinal_position \
+         FROM information_schema.key_column_usage ORDER BY constraint_name, ordinal_position",
+    );
+    assert_eq!(
+        kcu,
+        vec![vec![
+            Some("cat_pkey".into()),
+            Some("id".into()),
+            Some("1".into())
+        ]]
+    );
+
+    let pc = rows(
+        &e,
+        "SELECT conname, contype, connoinherit, conkey FROM pg_catalog.pg_constraint \
+         ORDER BY conname",
+    );
+    assert_eq!(
+        pc,
+        vec![
+            vec![
+                Some("cat_a_not_null".into()),
+                Some("n".into()),
+                Some("f".into()),
+                Some("{2}".into())
+            ],
+            vec![
+                Some("cat_id_not_null".into()),
+                Some("n".into()),
+                Some("f".into()),
+                Some("{1}".into())
+            ],
+            vec![
+                Some("cat_pkey".into()),
+                Some("p".into()),
+                Some("t".into()),
+                Some("{1}".into())
+            ],
+            vec![
+                Some("pos".into()),
+                Some("c".into()),
+                Some("f".into()),
+                Some("{2}".into())
+            ],
+        ]
+    );
+
+    let defs = rows(
+        &e,
+        "SELECT conname, pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint \
+         ORDER BY conname",
+    );
+    assert_eq!(
+        defs,
+        vec![
+            vec![Some("cat_a_not_null".into()), Some("NOT NULL a".into())],
+            vec![Some("cat_id_not_null".into()), Some("NOT NULL id".into())],
+            vec![Some("cat_pkey".into()), Some("PRIMARY KEY (id)".into())],
+            vec![Some("pos".into()), Some("CHECK ((a > 0))".into())],
+        ]
+    );
+
+    let attrdefs = rows(
+        &e,
+        "SELECT ad.adnum, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) \
+         FROM pg_catalog.pg_attrdef ad WHERE ad.adrelid = 'cat'::regclass ORDER BY ad.adnum",
+    );
+    assert_eq!(
+        attrdefs,
+        vec![
+            vec![Some("3".into()), Some("5".into())],
+            vec![Some("4".into()), Some("now()".into())],
+            vec![Some("5".into()), Some("(a * 2)".into())],
+        ]
+    );
+
+    let attr = rows(
+        &e,
+        "SELECT attgenerated, atthasdef, attmissingval FROM pg_catalog.pg_attribute \
+         WHERE attrelid = 'cat'::regclass AND attname = 'd'",
+    );
+    assert_eq!(attr, vec![vec![Some("s".into()), Some("t".into()), None]]);
+    assert_eq!(
+        first(
+            &e,
+            "SELECT relchecks FROM pg_catalog.pg_class WHERE relname = 'cat'"
+        ),
+        "1"
+    );
+}
+
+/// H10: CHECK / GENERATED expression rules, unnamed constraint naming,
+/// duplicate-name refusal, NOT VALID/VALIDATE limitation and strict
+/// default type checking.
+#[test]
+fn check_and_generated_expression_validation() {
+    let e = Engine::in_memory();
+    // Volatile functions are allowed in CHECK.
+    run(&e, "CREATE TABLE volc (n LONG CHECK (random() >= 0.0))");
+    run(&e, "INSERT INTO volc VALUES (1)");
+
+    // Aggregates/windows are grouping errors in CHECK and GENERATED.
+    assert!(matches!(
+        e.execute("CREATE TABLE agg (n LONG CHECK (SUM(n) > 0))"),
+        Err(Error::GroupingError(_))
+    ));
+    assert!(matches!(
+        e.execute("CREATE TABLE win (n LONG CHECK (SUM(n) OVER () > 0))"),
+        Err(Error::GroupingError(_))
+    ));
+    assert!(matches!(
+        e.execute("CREATE TABLE aggen (n LONG GENERATED ALWAYS AS (SUM(n)) STORED)"),
+        Err(Error::GroupingError(_))
+    ));
+
+    // Volatile / self / generated-column refs are 42P17.
+    assert!(matches!(
+        e.execute("CREATE TABLE volg (n LONG GENERATED ALWAYS AS (random()) STORED)"),
+        Err(Error::InvalidObjectDefinition(_))
+    ));
+    assert!(matches!(
+        e.execute("CREATE TABLE sr (a LONG, sr LONG GENERATED ALWAYS AS (sr * 2) STORED)"),
+        Err(Error::InvalidObjectDefinition(_))
+    ));
+    assert!(matches!(
+        e.execute(
+            "CREATE TABLE gr (a LONG, b LONG GENERATED ALWAYS AS (a * 2) STORED, \
+             c LONG GENERATED ALWAYS AS (b + 1) STORED)"
+        ),
+        Err(Error::InvalidObjectDefinition(_))
+    ));
+
+    // PostgreSQL default names for unnamed CHECKs.
+    run(&e, "CREATE TABLE tn (a LONG)");
+    run(&e, "ALTER TABLE tn ADD CHECK (a > 0)");
+    run(&e, "ALTER TABLE tn ADD CHECK (a < 100)");
+    run(&e, "ALTER TABLE tn ADD CHECK (a % 2 = 0)");
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT constraint_name FROM information_schema.table_constraints \
+             WHERE table_name = 'tn' ORDER BY constraint_name"
+        ),
+        vec![
+            vec![Some("tn_a_check".into())],
+            vec![Some("tn_a_check1".into())],
+            vec![Some("tn_a_check2".into())],
+        ]
+    );
+    run(&e, "CREATE TABLE tm (a LONG, b LONG)");
+    run(&e, "ALTER TABLE tm ADD CHECK (a > b)");
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT constraint_name FROM information_schema.table_constraints \
+             WHERE table_name = 'tm'"
+        ),
+        vec![vec![Some("tm_check".into())]]
+    );
+
+    // Explicit collision with an existing constraint name.
+    run(&e, "CREATE TABLE tp (id LONG PRIMARY KEY)");
+    assert!(matches!(
+        e.execute("ALTER TABLE tp ADD CONSTRAINT tp_pkey CHECK (id > 0)"),
+        Err(Error::DuplicateObject(_))
+    ));
+
+    // NOT VALID / VALIDATE CONSTRAINT stay unsupported (0A000).
+    run(&e, "CREATE TABLE nv (n LONG)");
+    assert!(matches!(
+        e.execute("ALTER TABLE nv ADD CONSTRAINT ck CHECK (n > 0) NOT VALID"),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        e.execute("ALTER TABLE nv VALIDATE CONSTRAINT ck"),
+        Err(Error::Unsupported(_))
+    ));
+
+    // Default expressions must be assignable to the column type.
+    assert!(matches!(
+        e.execute("ALTER TABLE nv ADD COLUMN c LONG DEFAULT now()"),
+        Err(Error::TypeError(_))
+    ));
+}
+
+/// H11: DROP CONSTRAINT missing name, IF EXISTS no-op, and invalid
+/// timestamp literal default.
+#[test]
+fn alter_constraint_and_default_error_variants() {
+    let e = Engine::in_memory();
+    run(&e, "CREATE TABLE err (ts TIMESTAMP, n LONG)");
+    assert!(matches!(
+        e.execute("ALTER TABLE err DROP CONSTRAINT nope"),
+        Err(Error::UndefinedObject(_))
+    ));
+    run(&e, "ALTER TABLE err DROP CONSTRAINT IF EXISTS nope");
+    assert!(matches!(
+        e.execute("ALTER TABLE err ALTER COLUMN ts SET DEFAULT 'zz'"),
+        Err(Error::TypeError(_))
+    ));
+    run(
+        &e,
+        "ALTER TABLE err ALTER COLUMN ts SET DEFAULT '2026-12-11 10:00:00'",
+    );
+    run(&e, "INSERT INTO err (n) VALUES (1)");
+    assert_eq!(
+        first(&e, "SELECT COUNT(*) FROM err WHERE ts IS NOT NULL"),
+        "1"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot install restores table constraints (manifest tables)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "server")]
+mod snapshot_constraints {
+    use super::*;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    use esuyo_tsdb::repl::state::Role;
+    use esuyo_tsdb::{EngineOptions, ReplConfig, ReplState};
+
+    fn repl_engine(root: &Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
+        let state = ReplState::new(
+            root.to_path_buf(),
+            ReplConfig {
+                node_id: node.to_string(),
+                initial_role: Some(role),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(role);
+        let engine = Engine::open_with_options(
+            root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine");
+        (Arc::new(engine), state)
+    }
+
+    #[test]
+    fn snapshot_install_restores_table_constraints() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lroot = tmp.path().join("leader");
+        let froot = tmp.path().join("follower");
+        std::fs::create_dir_all(&lroot).expect("lroot");
+        std::fs::create_dir_all(&froot).expect("froot");
+        let (leader, lstate) = repl_engine(&lroot, Role::Leader, "leader");
+        leader
+            .execute("CREATE TABLE rt (ts TIMESTAMP, id LONG NOT NULL, v LONG CHECK (v > 0))")
+            .expect("create");
+        let snap_dir = tmp.path().join("snapshot");
+        let manifest = create_snapshot(&leader, &lstate, &snap_dir).expect("create snapshot");
+        assert!(
+            manifest.tables.iter().any(|t| t.name == "rt"),
+            "constrained table listed in manifest: {:?}",
+            manifest.tables
+        );
+        let (follower, fstate) = repl_engine(&froot, Role::Replica, "replica");
+        install_snapshot(&follower, &fstate, &snap_dir, &manifest, false)
+            .expect("install snapshot");
+        // The replica refuses SQL writes, so first prove the installed
+        // handle carries both constraints through the catalog views.
+        assert_eq!(
+            rows(
+                &follower,
+                "SELECT constraint_name FROM information_schema.table_constraints \
+                 WHERE table_name = 'rt' ORDER BY constraint_name"
+            ),
+            vec![
+                vec![Some("rt_id_not_null".into())],
+                vec![Some("rt_v_check".into())],
+            ],
+            "installed replica handle exposes NOT NULL and CHECK"
+        );
+        assert_eq!(
+            rows(
+                &follower,
+                "SELECT column_name, is_nullable FROM information_schema.columns \
+                 WHERE table_name = 'rt' ORDER BY ordinal_position"
+            ),
+            vec![
+                vec![Some("ts".into()), Some("YES".into())],
+                vec![Some("id".into()), Some("NO".into())],
+                vec![Some("v".into()), Some("YES".into())],
+            ],
+            "NOT NULL enforcement reflected in information_schema.columns"
+        );
+        // Promote the replica: the snapshot-installed enforcement must be
+        // live for writes and the inserted row must be immediately visible.
+        follower.promote().expect("promote replica");
+        assert!(matches!(
+            follower.execute("INSERT INTO rt (ts, id, v) VALUES ('2026-12-11 10:00:00', NULL, 1)"),
+            Err(Error::NotNull(_))
+        ));
+        assert!(matches!(
+            follower.execute("INSERT INTO rt (ts, id, v) VALUES ('2026-12-11 10:00:00', 1, -1)"),
+            Err(Error::CheckViolation(_))
+        ));
+        follower
+            .execute("INSERT INTO rt (ts, id, v) VALUES ('2026-12-11 10:00:00', 1, 2)")
+            .expect("valid insert");
+        assert_eq!(
+            rows(&follower, "SELECT id, v FROM rt ORDER BY id"),
+            vec![vec![Some("1".into()), Some("2".into())]],
+            "promoted replica sees its own insert"
+        );
+    }
+
+    #[test]
+    fn snapshot_install_restores_constraints_for_renamed_manifest_table() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lroot = tmp.path().join("leader");
+        let froot = tmp.path().join("follower");
+        std::fs::create_dir_all(&lroot).expect("lroot");
+        std::fs::create_dir_all(&froot).expect("froot");
+        let (leader, lstate) = repl_engine(&lroot, Role::Leader, "leader");
+        leader
+            .execute("CREATE TABLE rc (ts TIMESTAMP, id LONG NOT NULL, v LONG CHECK (v > 0))")
+            .expect("create");
+        leader
+            .execute("ALTER TABLE rc RENAME TO rc2")
+            .expect("rename");
+        let snap_dir = tmp.path().join("snapshot");
+        let manifest = create_snapshot(&leader, &lstate, &snap_dir).expect("create snapshot");
+        assert!(
+            manifest.tables.iter().any(|t| t.name == "rc2"),
+            "renamed constrained table listed in manifest: {:?}",
+            manifest.tables
+        );
+        let (follower, fstate) = repl_engine(&froot, Role::Replica, "replica");
+        install_snapshot(&follower, &fstate, &snap_dir, &manifest, false)
+            .expect("install snapshot");
+        assert_eq!(
+            rows(
+                &follower,
+                "SELECT constraint_name FROM information_schema.table_constraints \
+                 WHERE table_name = 'rc2' ORDER BY constraint_name"
+            ),
+            vec![
+                vec![Some("rc2_id_not_null".into())],
+                vec![Some("rc_v_check".into())],
+            ],
+            "manifest-registered renamed table exposes constraints"
+        );
+        follower.promote().expect("promote replica");
+        assert!(matches!(
+            follower.execute("INSERT INTO rc2 (ts, id, v) VALUES ('2026-12-11 10:00:00', NULL, 1)"),
+            Err(Error::NotNull(_))
+        ));
+        assert!(matches!(
+            follower.execute("INSERT INTO rc2 (ts, id, v) VALUES ('2026-12-11 10:00:00', 1, -1)"),
+            Err(Error::CheckViolation(_))
+        ));
+        follower
+            .execute("INSERT INTO rc2 (ts, id, v) VALUES ('2026-12-11 10:00:00', 1, 2)")
+            .expect("valid insert");
+        assert_eq!(
+            rows(&follower, "SELECT id, v FROM rc2 ORDER BY id"),
+            vec![vec![Some("1".into()), Some("2".into())]],
+            "promoted replica sees its own insert on renamed table"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Wire SQLSTATEs
 // ---------------------------------------------------------------------------
 
@@ -280,7 +1017,30 @@ mod wire {
     use std::sync::Arc;
 
     use esuyo_tsdb::pg::{AuthMode, PgConfig, ServerHandle};
+    use futures::SinkExt;
     use tokio_postgres::{Client, Config, NoTls};
+
+    async fn start_engine(engine: Arc<Engine>) -> ServerHandle {
+        let cfg = PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            auth: AuthMode::Trust,
+            ..Default::default()
+        };
+        esuyo_tsdb::pg::start(engine, cfg).await.expect("start")
+    }
+
+    async fn connect_client(port: u16) -> Client {
+        let mut ccfg = Config::new();
+        ccfg.host("127.0.0.1")
+            .port(port)
+            .user("esuyo")
+            .dbname("esuyo");
+        let (client, connection) = ccfg.connect(NoTls).await.expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+    }
 
     async fn start(setup: &[&str]) -> (Client, ServerHandle) {
         let engine = Arc::new(Engine::in_memory());
@@ -289,22 +1049,8 @@ mod wire {
                 .execute(sql)
                 .unwrap_or_else(|e| panic!("setup {sql:?}: {e}"));
         }
-        let cfg = PgConfig {
-            listen: "127.0.0.1:0".parse().expect("listen"),
-            auth: AuthMode::Trust,
-            ..Default::default()
-        };
-        let server = esuyo_tsdb::pg::start(engine, cfg).await.expect("start");
-        let addr = server.local_addr();
-        let mut ccfg = Config::new();
-        ccfg.host("127.0.0.1")
-            .port(addr.port())
-            .user("esuyo")
-            .dbname("esuyo");
-        let (client, connection) = ccfg.connect(NoTls).await.expect("connect");
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
+        let server = start_engine(engine).await;
+        let client = connect_client(server.local_addr().port()).await;
         (client, server)
     }
 
@@ -336,5 +1082,164 @@ mod wire {
         assert!(code(&client, "CREATE TABLE f (id LONG REFERENCES t(id))")
             .await
             .contains("0A000"));
+    }
+
+    async fn copy_in(
+        client: &Client,
+        sql: &str,
+        payload: &[u8],
+    ) -> Result<u64, tokio_postgres::Error> {
+        let stmt = client.prepare(sql).await?;
+        let sink = client.copy_in(&stmt).await?;
+        tokio::pin!(sink);
+        sink.as_mut()
+            .send(bytes::Bytes::copy_from_slice(payload))
+            .await?;
+        sink.as_mut().finish().await
+    }
+
+    async fn simple_rows(client: &Client, sql: &str) -> Vec<Vec<Option<String>>> {
+        let msgs = client.simple_query(sql).await.expect("simple query");
+        let mut out = Vec::new();
+        for m in &msgs {
+            if let tokio_postgres::SimpleQueryMessage::Row(r) = m {
+                out.push(
+                    (0..r.len())
+                        .map(|c| r.get(c).map(|s| s.to_string()))
+                        .collect(),
+                );
+            }
+        }
+        out
+    }
+
+    /// H10/H11 wire SQLSTATEs: invalid timestamp default (22007),
+    /// missing DROP CONSTRAINT (42704), expression rules (42803/42P17)
+    /// and COPY targeting a generated column (42P10).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sqlstates_for_alter_errors_copy_targets_and_expression_rules() {
+        let (client, server) = start(&[
+            "CREATE TABLE err (ts TIMESTAMP, n LONG, g LONG GENERATED ALWAYS AS (n * 2) STORED)",
+        ])
+        .await;
+        assert!(
+            code(&client, "ALTER TABLE err ALTER COLUMN ts SET DEFAULT 'zz'")
+                .await
+                .contains("22007")
+        );
+        assert!(code(&client, "ALTER TABLE err DROP CONSTRAINT nope")
+            .await
+            .contains("42704"));
+        assert!(
+            code(&client, "CREATE TABLE aggw (n LONG CHECK (SUM(n) > 0))")
+                .await
+                .contains("42803")
+        );
+        assert!(code(
+            &client,
+            "CREATE TABLE volg (n LONG GENERATED ALWAYS AS (random()) STORED)"
+        )
+        .await
+        .contains("42P17"));
+
+        let err = copy_in(
+            &client,
+            "COPY err (ts, n, g) FROM STDIN",
+            b"2026-12-11 10:00:00\t1\t2\n",
+        )
+        .await
+        .expect_err("generated COPY target must fail");
+        let sqlstate = err.code().map(|c| c.code().to_string()).unwrap_or_default();
+        assert!(
+            sqlstate.contains("42P10"),
+            "unexpected code {sqlstate}: {err}"
+        );
+
+        // COPY omitting the generated column succeeds and computes it.
+        // Use a fresh connection: the failed COPY left the first one in
+        // an error-recovery state.
+        let ok_client = connect_client(server.local_addr().port()).await;
+        copy_in(
+            &ok_client,
+            "COPY err (ts, n) FROM STDIN",
+            b"2026-12-11 10:00:00\t5\n",
+        )
+        .await
+        .expect("copy omitting generated column");
+        assert_eq!(
+            simple_rows(&ok_client, "SELECT g FROM err").await,
+            vec![vec![Some("10".into())]]
+        );
+    }
+
+    /// H1: an ALTER SET NOT NULL validating existing rows must not
+    /// publish while a concurrent violating insert can still land.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alter_not_null_race_invariant() {
+        let engine = Arc::new(Engine::in_memory());
+        engine
+            .execute("CREATE TABLE big (ts TIMESTAMP, id LONG, v LONG)")
+            .expect("create");
+        for chunk in 0..8i64 {
+            let lo = chunk * 10_000 + 1;
+            let hi = lo + 9_999;
+            engine
+                .execute(&format!(
+                    "INSERT INTO big (ts, id, v) SELECT '2026-12-11 00:00:00', n, 1 \
+                     FROM generate_series({lo}, {hi}) s(n)"
+                ))
+                .unwrap_or_else(|e| panic!("seed chunk {chunk}: {e}"));
+        }
+        assert_eq!(
+            match engine.execute("SELECT COUNT(*) FROM big").expect("count") {
+                QueryResult::Rows(rs) => rs.to_text_rows()[0][0].clone().unwrap_or_default(),
+                other => panic!("unexpected {other:?}"),
+            },
+            "80000"
+        );
+
+        let server = start_engine(Arc::clone(&engine)).await;
+        let port = server.local_addr().port();
+        let c1 = connect_client(port).await;
+        let c2 = connect_client(port).await;
+        let alter = tokio::spawn(async move {
+            c1.simple_query("ALTER TABLE big ALTER COLUMN v SET NOT NULL")
+                .await
+        });
+        let insert = tokio::spawn(async move {
+            c2.simple_query(
+                "INSERT INTO big (ts, id, v) VALUES ('2026-12-11 00:00:01', 999999, NULL)",
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let alter_res = alter.await.expect("alter task");
+        let insert_res = insert.await.expect("insert task");
+        let nulls = match engine
+            .execute("SELECT COUNT(*) FROM big WHERE v IS NULL")
+            .expect("null count")
+        {
+            QueryResult::Rows(rs) => rs.to_text_rows()[0][0].clone().unwrap_or_default(),
+            other => panic!("unexpected {other:?}"),
+        };
+
+        match (alter_res, insert_res, nulls.as_str()) {
+            (Ok(_), _, "0") => {
+                assert!(matches!(
+                    engine.execute(
+                        "INSERT INTO big (ts, id, v) \
+                         VALUES ('2026-12-11 00:00:02', 1_000_000, NULL)"
+                    ),
+                    Err(Error::NotNull(_))
+                ));
+            }
+            (Ok(_), _, n) => panic!("ALTER succeeded with {n} NULL row(s) visible"),
+            (Err(_), Ok(_), "1") => {}
+            (Err(_), Err(_), "0") => {}
+            (Err(e), r, n) => panic!(
+                "unexpected race outcome: alter_err={e} insert_ok={} nulls={n}",
+                r.is_ok()
+            ),
+        }
     }
 }
