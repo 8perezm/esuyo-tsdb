@@ -161,8 +161,9 @@ tests assert zero after completion).
   dictionary of 10 million common passwords takes about an hour. The
   defence is therefore the password itself: roles must have at least 12
   characters with letters, at least one digit and at least one symbol
-  (enforced when a role is created or its password changed, see
-  docs/SECURITY.md). Removing the oracle would require delaying
+  (to be enforced when a role is created or its password changed; the
+  roles branch is not merged yet, so the enforcement is tracked as a
+  roadmap job, see docs/ROADMAP-V1.md job 7 and docs/SECURITY.md). Removing the oracle would require delaying
   successful logins too, or counting every attempt before verification
   (which lets anyone slow a victim's logins from a new address); the
   owner chose to accept the oracle instead (decision recorded in
