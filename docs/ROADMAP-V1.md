@@ -232,7 +232,7 @@ in the named document on its branch.
 | L | Durability + finance merge: `executemany` 50k about 4.4% slower than the old release (2 of 3 pairs over 3%); the single-row insert is flat. | `fix/safety2` (if time) | review-safety1 F-R2 |
 | M | Within the 1,000,000-row cap a `VALUES` query still materialises about 2.9 GB (per-row charge estimate is far below the real 3 kB per row; default per-query budget is half the RAM). Several concurrent large `VALUES` queries can exhaust memory on a small host. Options: realistic charge, lower cap, streaming. | open | `fix/wirefuzz3` report |
 | M | Second full-suite run of `fix/wirefuzz3` timed out: the `pg_protocol` test binary ran over 33 minutes under heavy shared load (0 failures up to the cutoff; suspect test passes alone in 0.02 s; first full run 2,179 passed). Treat as a possible hang until the verification review has run it twice. | `review/wirefuzz4` | wirefuzz3 report |
-| H | `fix/fuzz-sql4` reviewed 18:00 (do not merge: float filter +187%, COUNT +103%). Round 5 + merge with main done 20:10 (`fix/fuzz-sql5`, head `53818fd`): filter +2.3%, COUNT +0.7% vs old; 22,680 queries identical to round 4 and to PostgreSQL; new 2,000-expression float arithmetic differential vs PostgreSQL (identical except 13 underflow cases that are the same on main); suite 2,241 passed. **Owner-visible change: float division by zero in the typed numeric kernel now raises error 22012 like PostgreSQL and like the scalar path (main's test expected NaN shown as NULL; the author changed that one test).** Window shape +6 to 8% still open. Independent review (Hy4, `review/fuzz-sql5`, 2 h) running: merge correctness against main's finance behaviour, every division path vs PostgreSQL, 9-alternation speed table vs main, fresh 20,000 queries | `fix/fuzz-sql5` | `docs/review-fuzz-sql4.md` |
+| H | `fix/fuzz-sql5` independent review 21:37 (Hy4): **NO-GO as is.** Merge blocker: float division by zero now raises 22012 on every gathered row before WHERE is applied (`SELECT a/b FROM p WHERE id=1` errors if another row has b=0; main and PostgreSQL return the value; `WHERE b<>0` guard also errors). Also real vs main: GROUP BY float +12.6%, window +8.4%; 1,426 signed-zero GROUP BY/DISTINCT mismatches vs PostgreSQL that main did not have. Speed blockers of round 4 are fixed (filter +2.1%, COUNT +2.4%); suite 2,241 passed. Fix round 6 on `fix/fuzz-sql6` (Ember, 2.5 h, main with perf8 merged in cleanly): lazy division error (or fall back to main's behaviour), speed, signed zero | `fix/fuzz-sql6` | `docs/review-fuzz-sql5.md` |
 | M | 48 of 2,500 compared expressions still differ from PostgreSQL 18.7 after the fuzz round 3 fixes (mostly 1-ulp text differences, 4 overflow cases where PostgreSQL gives 22003 and esuyo returns a finite number, some window precision cases); typed window `STDDEV_SAMP` / `mdev` kernels use shifted prefix sums that diverge on huge frames; quoted window names are not covered by the `EXCLUDE` rewrite. | open | fuzz-sql3 report |
 | M | Flaky tests found by the fuzz review: `repl_apply::replay_end_checkpoint_does_not_synced_past_queued_seal_record` (test race with an auto-seal job: fixed deterministic on `fix/fuzz-sql4`) and `indexes::server_tests::snapshot_carries_index_definitions` (real product bug: derived index sidecar temp files `.sidx.tmp`/`.gidx.tmp` vanished during `create_snapshot`; fixed in `src/repl/snapshot.rs`). | FIXED 16:52 on `fix/fuzz-sql4`, in review | review-fuzz-sql3 |
 | H | **Login throttle regression** on `fix/wirefuzz3` (not on `main`): `AuthThrottle::reserve_for` queues correct-password logins behind wrong ones (legitimate login 90 s+ after a burst of 40 wrong ones; per-user delay accumulates so a remote attacker can lock out a named user from any IP; causes the `pg_protocol::concurrent_clients` hang). | FIXED 16:38 on `fix/wirefuzz4`, in review `review/wirefuzz5` | `docs/review-wirefuzz4.md` |
@@ -359,18 +359,7 @@ whether it is a real race before release.
 ### 8.5 Not yet tested, and environment risks
 
 - The round-1 network audit document is truncated at its low-severity section in the tree; the round-2 review redoes those items. Coverage-guided fuzzing (`cargo fuzz`) has never run: the round-2 review installs it and writes targets for the SQL parser, the wire decoder, the replication frame decoder and the WAL decoder.
-
-- Not run: Raft failover during role DDL; 200 concurrent logins during role
-  DDL; SCRAM client spoofing; coverage-guided fuzzing of the parser and decoders;
-  scalar-versus-vectorised time-zone equality over 10 million instants;
-  `ENOSPC` and compressed or index bit rot; the online-backup proofs in 8.2;
-  performance comparisons on a quiet machine for several branches (the laptop
-  was overloaded, so the numbers are noisy).
-- The benchmark server drive (256 GB) is about 19% worn after 16.4 TB written,
-  was writing about 1.6 TB a day during the heavy phase and runs at 80 °C. The
-  server disk fell below the 20 GB floor five times. A larger drive and merging
-  the 190 test programs into about ten (after the branches in flight merge)
-  would remove both problems.
+- Not run: Raft failover during role DDL; 200 concurrent logins during role DDL; SCRAM client spoofing; coverage-guided fuzzing of the parser and decoders; scalar-versus-vectorised time-zone equality over 10 million instants; `ENOSPC` and compressed or index bit rot; the online-backup proofs in 8.2; performance comparisons on a quiet machine for several branches (the laptop was overloaded, so the numbers are noisy).
 
 ### 8.6 Found while testing something else (inbox)
 
