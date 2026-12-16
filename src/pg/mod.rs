@@ -328,6 +328,11 @@ struct ServerInner {
     /// Resolved operator directory for server-side COPY files. `None`
     /// when `--copy-dir` was not supplied.
     copy_dir: Option<copy_file::CopyDir>,
+    /// Failed-authentication backoff (M-4), keyed by source IP
+    /// (hard) and username (soft).
+    auth_throttle: Arc<crate::auth_throttle::AuthThrottle>,
+    /// Shared in-flight declared-frame budget (M-5).
+    frame_budget: Arc<FrameMemoryBudget>,
 }
 
 enum StartupKind {
@@ -409,6 +414,8 @@ impl ServerInner {
             manager,
             startup,
             copy_dir,
+            auth_throttle: Arc::new(crate::auth_throttle::AuthThrottle::from_env()),
+            frame_budget: Arc::new(FrameMemoryBudget::from_env()),
         }))
     }
 
@@ -747,14 +754,84 @@ fn random_bytes(n: usize) -> PgWireResult<Vec<u8>> {
     crate::rng::fill_vec(n).map_err(|e| PgWireError::ApiError(Box::new(e)))
 }
 
+/// Deterministic mock credentials for an unknown user (M-3):
+/// PostgreSQL answers SCRAM for a nonexistent role exactly as for a
+/// real one - a salt derived deterministically from the username
+/// (keyed by a server-side secret) and a stored key derived from a
+/// fake password - so the message sequence *and* the PBKDF2 work are
+/// indistinguishable from a wrong password for a real user. Only the
+/// final proof check differs, which is the same `28P01` either way.
+fn mock_scram_credentials(server_secret: &str, user: &str) -> (Vec<u8>, Vec<u8>) {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac =
+        HmacSha256::new_from_slice(server_secret.as_bytes()).expect("hmac accepts any key length");
+    mac.update(b"esuyo-scram-mock-salt:v1:");
+    mac.update(user.as_bytes());
+    let mut salt = mac.finalize().into_bytes().to_vec();
+    salt.truncate(16);
+    let mut mac =
+        HmacSha256::new_from_slice(server_secret.as_bytes()).expect("hmac accepts any key length");
+    mac.update(b"esuyo-scram-mock-password:v1:");
+    mac.update(user.as_bytes());
+    let fake_password = hex_lower(&mac.finalize().into_bytes());
+    (salt, fake_password.into_bytes())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
 #[async_trait]
 impl AuthSource for EsuyoAuthSource {
     async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
         let presented_user = login.user().unwrap_or_default().to_string();
-        if presented_user != self.user {
-            return Err(PgWireError::InvalidPassword(presented_user));
-        }
         let password = self.password.clone().unwrap_or_default();
+        if presented_user != self.user {
+            // Unknown user: never refuse early (that leaked existence
+            // via the missing SCRAM challenge and ~8x faster replies,
+            // M-3). Hand pgwire mock credentials of the same shape so
+            // the exchange runs the full course and fails identically.
+            return Ok(match self.mode {
+                AuthMode::Scram => {
+                    let secret = if password.is_empty() {
+                        "esuyo-scram-mock-server-secret".to_string()
+                    } else {
+                        password.clone()
+                    };
+                    let (salt, fake) = mock_scram_credentials(&secret, &presented_user);
+                    Password::new(
+                        Some(salt.clone()),
+                        gen_salted_password(
+                            std::str::from_utf8(&fake).unwrap_or_default(),
+                            &salt,
+                            SCRAM_ITERATIONS,
+                        ),
+                    )
+                }
+                AuthMode::Md5 => {
+                    let salt = random_bytes(4)?;
+                    let (_, fake) = mock_scram_credentials(&password, &presented_user);
+                    let fake_str = std::str::from_utf8(&fake).unwrap_or_default();
+                    Password::new(
+                        Some(salt.clone()),
+                        hash_md5_password(&presented_user, fake_str, &salt).into_bytes(),
+                    )
+                }
+                AuthMode::Cleartext => {
+                    let (_, fake) = mock_scram_credentials(&password, &presented_user);
+                    Password::new(None, fake)
+                }
+                AuthMode::Trust => {
+                    return Err(PgWireError::InvalidPassword(presented_user));
+                }
+            });
+        }
         Ok(match self.mode {
             AuthMode::Scram => {
                 let salt = random_bytes(16)?;
@@ -811,6 +888,10 @@ impl StartupHandler for TrustStartupHandler {
     }
 }
 
+/// Presented username stashed for the auth-throttle bookkeeping
+/// across pgwire's per-message startup rounds (M-4).
+struct AuthAttemptUser(String);
+
 /// Dispatches startup handling to the concrete handler for the
 /// configured auth mode.
 struct EnumStartupHandler {
@@ -829,12 +910,68 @@ impl StartupHandler for EnumStartupHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        match &self.inner.startup {
+        // M-4: throttle repeated authentication failures. The delay
+        // is keyed to the source IP (hard) and the presented username
+        // (soft, capped low so an attacker cannot lock the legitimate
+        // user out from another address). Trust mode has no password
+        // to guess and is exempt.
+        //
+        // pgwire drives multi-round auth (SCRAM/MD5/cleartext) by
+        // calling `on_startup` once per message: the Startup round
+        // returns Ok with a challenge sent (state =
+        // AuthenticationInProgress), the password round returns the
+        // verdict. So: delay only on the Startup round, remember the
+        // presented username in session extensions for later rounds,
+        // count failures on Err, and count success only once the
+        // handler leaves the authentication states.
+        let throttle = &self.inner.auth_throttle;
+        let throttled = self.inner.config.auth != AuthMode::Trust && throttle.enabled();
+        let ip = client.socket_addr().ip();
+        let is_startup = matches!(message, PgWireFrontendMessage::Startup(_));
+        let presented_user = if is_startup {
+            match &message {
+                PgWireFrontendMessage::Startup(s) => {
+                    s.parameters.get("user").cloned().unwrap_or_default()
+                }
+                _ => String::new(),
+            }
+        } else {
+            client
+                .session_extensions()
+                .get::<AuthAttemptUser>()
+                .map(|u| u.0.clone())
+                .unwrap_or_default()
+        };
+        if throttled && is_startup && !presented_user.is_empty() {
+            client
+                .session_extensions()
+                .insert::<AuthAttemptUser>(AuthAttemptUser(presented_user.clone()));
+            let wait = throttle.delay_for(ip, &presented_user);
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        }
+        let result = match &self.inner.startup {
             StartupKind::Scram(h) => h.on_startup(client, message).await,
             StartupKind::Md5(h) => h.on_startup(client, message).await,
             StartupKind::Cleartext(h) => h.on_startup(client, message).await,
             StartupKind::Trust(h) => h.on_startup(client, message).await,
-        }?;
+        };
+        if throttled {
+            match &result {
+                Ok(()) => {
+                    if !matches!(
+                        client.state(),
+                        pgwire::api::PgWireConnectionState::AwaitingStartup
+                            | pgwire::api::PgWireConnectionState::AuthenticationInProgress
+                    ) {
+                        throttle.record_success(ip, &presented_user);
+                    }
+                }
+                Err(_) => throttle.record_failure(ip, &presented_user),
+            }
+        }
+        result?;
         register_pg_session(client);
         Ok(())
     }
@@ -1747,6 +1884,9 @@ fn err_info(code: &str, message: String) -> ErrorInfo {
 fn map_engine_error(e: &EngineError) -> ErrorInfo {
     let code = match e {
         EngineError::Parse(_) => "42601",
+        // PostgreSQL raises 54001 (statement_too_complex) with the
+        // message "stack depth limit exceeded" for over-deep input.
+        EngineError::StackDepthExceeded(_) => "54001",
         EngineError::TableNotFound(_) => "42P01",
         EngineError::UnknownColumn(_) => "42703",
         EngineError::TableExists(_) => "42P07",
@@ -8001,6 +8141,76 @@ struct LimitedFrameStream {
     scanner: FrameScanner,
 }
 
+/// Process-wide (per-server) budget over the *declared* lengths of
+/// frames currently in flight (M-5). A client that declares a 64 MiB
+/// Bind/CopyData frame and then stalls pins pgwire's buffer growth
+/// for that connection; charging the declared length at header time
+/// bounds how many such stalls can exist at once, regardless of how
+/// many connections are open. The charge is released byte-by-byte as
+/// the body actually arrives (the buffer itself only ever holds
+/// bytes received). `max == 0` disables the budget.
+struct FrameMemoryBudget {
+    current: std::sync::atomic::AtomicUsize,
+    max: usize,
+}
+
+impl FrameMemoryBudget {
+    fn new(max: usize) -> Self {
+        FrameMemoryBudget {
+            current: std::sync::atomic::AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    fn from_env() -> Self {
+        let max = std::env::var("ESUYO_FRAME_MEMORY_BUDGET_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256 * 1024 * 1024);
+        FrameMemoryBudget::new(max)
+    }
+
+    fn try_charge(&self, n: usize) -> bool {
+        if self.max == 0 || n == 0 {
+            return true;
+        }
+        let mut cur = self.current.load(Ordering::SeqCst);
+        loop {
+            let next = match cur.checked_add(n) {
+                Some(v) => v,
+                None => return false,
+            };
+            if next > self.max {
+                return false;
+            }
+            match self
+                .current
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, n: usize) {
+        if n == 0 || self.max == 0 {
+            return;
+        }
+        let mut cur = self.current.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_sub(n);
+            match self
+                .current
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 /// Small-packet bound pgwire applies to message types other than
 /// Query/Parse/Bind/CopyData (and to the startup packet itself).
 const SMALL_PACKET_LIMIT: usize = 10_000;
@@ -8025,10 +8235,28 @@ struct FrameScanner {
     header_len: usize,
     body_left: usize,
     overflow: bool,
+    /// Declared-but-not-yet-received bytes charged against the
+    /// shared `budget` for the frame currently in flight.
+    budget: Option<Arc<FrameMemoryBudget>>,
+    charged: usize,
+}
+
+impl Drop for FrameScanner {
+    fn drop(&mut self) {
+        if let Some(b) = &self.budget {
+            b.release(self.charged);
+        }
+        self.charged = 0;
+    }
 }
 
 impl FrameScanner {
+    #[allow(dead_code)]
     fn new(max_message_bytes: usize) -> Self {
+        FrameScanner::with_budget(max_message_bytes, None)
+    }
+
+    fn with_budget(max_message_bytes: usize, budget: Option<Arc<FrameMemoryBudget>>) -> Self {
         let max_statement = max_message_bytes.min(i32::MAX as usize);
         FrameScanner {
             max_statement,
@@ -8039,6 +8267,8 @@ impl FrameScanner {
             header_len: 0,
             body_left: 0,
             overflow: false,
+            budget,
+            charged: 0,
         }
     }
 
@@ -8055,6 +8285,11 @@ impl FrameScanner {
             if self.body_left > 0 {
                 let n = self.body_left.min(bytes.len());
                 self.body_left -= n;
+                let rel = n.min(self.charged);
+                self.charged -= rel;
+                if let Some(b) = &self.budget {
+                    b.release(rel);
+                }
                 bytes = &bytes[n..];
                 continue;
             }
@@ -8094,7 +8329,24 @@ impl FrameScanner {
                 (i32::from_be_bytes([h[1], h[2], h[3], h[4]]), limit, 4)
             };
             match usize::try_from(len) {
-                Ok(len) if len >= seen && len <= limit => self.body_left = len - seen,
+                Ok(len) if len >= seen && len <= limit => {
+                    let body = len - seen;
+                    // Charge the declared body against the shared
+                    // in-flight budget (M-5): a stalled declaration
+                    // now counts immediately, so `max_connections`
+                    // stalled 64 MiB frames cannot all pin buffers.
+                    // The charge drains as bytes actually arrive.
+                    let ok = match &self.budget {
+                        Some(b) => b.try_charge(body),
+                        None => true,
+                    };
+                    if ok {
+                        self.charged = body;
+                        self.body_left = body;
+                    } else {
+                        self.overflow = true;
+                    }
+                }
                 _ => self.overflow = true,
             }
         }
@@ -8102,10 +8354,22 @@ impl FrameScanner {
 }
 
 impl LimitedFrameStream {
+    #[allow(dead_code)]
     fn new(inner: TcpStream, max_message_bytes: usize) -> Self {
         LimitedFrameStream {
             inner,
             scanner: FrameScanner::new(max_message_bytes),
+        }
+    }
+
+    fn with_budget(
+        inner: TcpStream,
+        max_message_bytes: usize,
+        budget: Arc<FrameMemoryBudget>,
+    ) -> Self {
+        LimitedFrameStream {
+            inner,
+            scanner: FrameScanner::with_budget(max_message_bytes, Some(budget)),
         }
     }
 }
@@ -8268,7 +8532,11 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
     // No TLS is offered (see module docs): wrap the socket in the
     // transport frame limiter and run the plaintext negotiation loop
     // ourselves (refuse SSL/GSS requests with 'N', then await Startup).
-    let limited = LimitedFrameStream::new(tcp, inner.config.max_message_bytes);
+    let limited = LimitedFrameStream::with_budget(
+        tcp,
+        inner.config.max_message_bytes,
+        Arc::clone(&inner.frame_budget),
+    );
     let mut socket = Framed::new(
         limited,
         PgWireMessageServerCodec::new(DefaultClient::new(peer_addr, false)),
@@ -8569,6 +8837,39 @@ mod tests {
             s.scan(&header);
             assert!(s.overflow, "{header:?}");
         }
+    }
+
+    #[test]
+    fn frame_memory_budget_bounds_declared_inflight_frames() {
+        // M-5: declared-but-stalled frames charge the shared budget
+        // at header time; once it is exhausted further declarations
+        // overflow the scanner, and charges drain as bytes arrive.
+        let budget = Arc::new(FrameMemoryBudget::new(1024 * 1024));
+        let header = |tag: u8, len: i32| -> Vec<u8> {
+            let mut v = vec![tag];
+            v.extend_from_slice(&len.to_be_bytes());
+            v
+        };
+        let mut s1 = FrameScanner::with_budget(1024, Some(Arc::clone(&budget)));
+        s1.startup = false;
+        s1.authenticated();
+        // Declare a 1 MiB Bind body (len includes the 4 length bytes)
+        // and stall: the whole budget is now charged by s1.
+        s1.scan(&header(b'B', 4 + 1024 * 1024));
+        assert!(!s1.overflow);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 1024 * 1024);
+        // A second connection declaring anything more overflows.
+        let mut s2 = FrameScanner::with_budget(1024, Some(Arc::clone(&budget)));
+        s2.startup = false;
+        s2.authenticated();
+        s2.scan(&header(b'B', 100));
+        assert!(s2.overflow, "second stalled declaration must overflow");
+        // Delivering the body releases the charge byte-by-byte.
+        s1.scan(&vec![0u8; 1024 * 1024]);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 0);
+        drop(s1);
+        drop(s2);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

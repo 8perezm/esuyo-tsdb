@@ -89,6 +89,7 @@ async fn serve(
         engine,
         state,
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.to_vec()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: follow,
@@ -444,6 +445,7 @@ impl Cluster {
                 node.eng(),
                 node.st(),
                 NodeConfig {
+                    allow_insecure_loopback: false,
                     secret: secret.clone(),
                     listen_addr: Some(raft_addr.clone()),
                     follow_addr: None,

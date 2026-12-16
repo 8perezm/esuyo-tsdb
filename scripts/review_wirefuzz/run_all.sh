@@ -84,6 +84,12 @@ if want config "$@"; then
       --metrics-listen 0.0.0.0:19234 \
       > "$RUN/logs/refuse-metrics-nonloopback.log" 2>&1
   echo "metrics-nonloopback exit=$? : $(head -c 300 $RUN/logs/refuse-metrics-nonloopback.log)"
+  # M-1: a loopback repl listener without a secret is refused too,
+  # unless --repl-insecure-loopback is passed explicitly.
+  timeout 10 "$BIN" --data-dir "$RUN/data-b" --listen 127.0.0.1:19235 --auth trust \
+      --role leader --repl-listen 127.0.0.1:19236 \
+      > "$RUN/logs/refuse-repl-nosecret-loopback.log" 2>&1
+  echo "repl-nosecret-loopback exit=$? : $(head -c 300 $RUN/logs/refuse-repl-nosecret-loopback.log)"
 fi
 
 # ---- Server A: trust PG + secret repl + metrics + copy-dir ----------------
@@ -114,11 +120,12 @@ if want mutation "$@" || [ $# -eq 0 ]; then
   python3 scripts/review_wirefuzz/wirefuzz.py --phase mutation --pg 19200 --out "$OUT" --iterations 250
 fi
 
-# ---- Server B: no-secret repl (loopback) -----------------------------------
+# ---- Server B: no-secret repl (loopback, explicit insecure opt-in) ----------
 if want repl "$@" || [ $# -eq 0 ]; then
   start b b.log "$BIN" --data-dir "$RUN/data-b" \
     --listen 127.0.0.1:19211 --auth trust \
-    --role leader --repl-listen 127.0.0.1:19212
+    --role leader --repl-listen 127.0.0.1:19212 \
+    --repl-insecure-loopback
   wait_pg 19212 || exit 1
   export REPL_SECRET='wirefuzz-cluster-secret-7f3a'
   BPG=$(ss -ltnp 2>/dev/null | grep 19212 | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)

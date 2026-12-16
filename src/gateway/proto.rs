@@ -61,6 +61,54 @@ fn protocol(msg: impl Into<String>) -> GwError {
 /// (zero bytes read), `Err(Closed)` = EOF mid-frame,
 /// `Err(Protocol)` = absurd length. Reading the tag byte separately
 /// is what distinguishes a clean close from a truncated frame.
+/// Process-wide in-flight declared frame bytes (M-5): a peer that
+/// declares a 64 MiB frame and stalls must not multiply that by the
+/// connection count. Charged by declared length at header time,
+/// released when the read finishes (successfully or not). Sized by
+/// `ESUYO_FRAME_MEMORY_BUDGET_BYTES` (default 256 MiB, 0 = off).
+static FRAME_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn frame_memory_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("ESUYO_FRAME_MEMORY_BUDGET_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256 * 1024 * 1024)
+    })
+}
+
+struct InflightCharge(usize);
+
+impl InflightCharge {
+    fn new(n: usize) -> Option<Self> {
+        let max = frame_memory_budget();
+        if max == 0 || n == 0 {
+            return Some(InflightCharge(0));
+        }
+        use std::sync::atomic::Ordering;
+        let mut cur = FRAME_INFLIGHT.load(Ordering::SeqCst);
+        loop {
+            let next = cur.checked_add(n)?;
+            if next > max {
+                return None;
+            }
+            match FRAME_INFLIGHT.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(InflightCharge(n)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InflightCharge {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            FRAME_INFLIGHT.fetch_sub(self.0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 pub async fn read_frame<R>(reader: &mut R, max_len: usize) -> GwResult<Option<(u8, Vec<u8>)>>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -85,14 +133,33 @@ where
             "frame length {len} outside 4..={max_len}"
         )));
     }
-    let mut payload = vec![0u8; (len - 4) as usize];
-    reader.read_exact(&mut payload).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            GwError::Closed
-        } else {
-            GwError::Io(e)
-        }
+    let payload_len = (len - 4) as usize;
+    // M-5: never pre-allocate the declared length. The initial
+    // reservation is capped at 64 KiB and the buffer grows only as
+    // bytes actually arrive, so a declared-but-stalled 64 MiB frame
+    // pins one small chunk, not 64 MiB. The declared length is
+    // charged against the process-wide in-flight budget instead
+    // (see `InflightCharge`).
+    let _charge = InflightCharge::new(payload_len).ok_or_else(|| {
+        protocol(format!(
+            "frame length {len} exceeds the in-flight frame memory budget"
+        ))
     })?;
+    let mut payload = Vec::with_capacity(payload_len.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        reader.read_exact(&mut chunk[..want]).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                GwError::Closed
+            } else {
+                GwError::Io(e)
+            }
+        })?;
+        payload.extend_from_slice(&chunk[..want]);
+        remaining -= want;
+    }
     Ok(Some((first[0], payload)))
 }
 
@@ -720,6 +787,30 @@ pub fn scram_verify_server_final(state: &ScramClientState, data: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn declared_huge_frame_stalls_without_preallocating() {
+        // M-5: a header declaring a 64 MiB frame followed by a stall
+        // must pend on the stream (chunked growth), not sit on a
+        // 64 MiB pre-allocated buffer; closing the writer errors it.
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut head = vec![b'Q'];
+        head.extend_from_slice(&(64 * 1024 * 1024 + 4i32).to_be_bytes());
+        client.write_all(&head).await.expect("head");
+        client.write_all(&[1u8; 100]).await.expect("partial");
+        client.flush().await.expect("flush");
+        let read_task =
+            tokio::spawn(async move { read_frame(&mut server, 128 * 1024 * 1024).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!read_task.is_finished(), "stalled frame must pend");
+        drop(client);
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(5), read_task)
+            .await
+            .expect("reader ends on EOF")
+            .expect("join");
+        assert!(matches!(joined, Err(GwError::Closed)), "{joined:?}");
+    }
 
     #[test]
     fn base64_roundtrip() {

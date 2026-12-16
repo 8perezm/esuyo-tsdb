@@ -245,8 +245,23 @@ fn resolve_password(file: &Option<String>, env: &str) -> Result<Option<String>, 
     }
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Explicit 64 MiB worker stacks (H-1 defence in depth, as in
+    // esuyo-server): `#[tokio::main]` offers no stack-size knob.
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(67108864)
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(run_main()),
+        Err(e) => {
+            eprintln!("esuyo-gateway: cannot start the async runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_main() -> ExitCode {
     esuyo_tsdb::raise_open_files_limit();
     let argv: Vec<String> = std::env::args().collect();
     let args = match parse_args(&argv) {

@@ -51,8 +51,10 @@ force that allocation before authenticating. *Fixed*: auth-phase reads use
 a dedicated `AUTH_FRAME_BYTES` (64 KiB) bound; the startup packet was
 already capped at 1 MiB. Test: `auth_frame_reads_use_the_small_auth_bound`.
 
-**M3 — Admin operations are authorised only by the cluster secret (or by
-being on loopback with no secret configured).** The signed admin protocol
+**M3 — Admin operations are authorised only by the cluster secret.**
+(The loopback/no-secret carve-out was removed by the wire-fuzz pass
+below: without a secret the mutating admin operations are refused
+even on loopback.) The signed admin protocol
 on the replication listener accepts `status`, `promote`, `demote`,
 `compact`, `snapshot`, `add-node` and `remove-node` from any peer that
 completed the HMAC handshake. That secret is shared with every replica,
@@ -142,3 +144,20 @@ documented semantics are honest about the limitation.
    frame in a single TCP segment may have that bulk frame rejected by the
    conservative pre-auth scanner; standard clients wait for
    `AuthenticationOk` and are unaffected.
+
+## Wire-fuzz audit fixes (2026-12-16, `docs/review-wirefuzz.md`)
+
+| Finding | Fix | Regression test |
+| --- | --- | --- |
+| H-1 stack-overflow abort on deeply nested/chained SQL | `Error::StackDepthExceeded` → SQLSTATE `54001` "stack depth limit exceeded" from the shape validator (`MAX_SET_LEGS` unified at 128 in all profiles), JOIN-chain planner errors, and depth checks; server and gateway worker stacks raised to 64 MiB as defence in depth | `tests/depth_safety.rs` (100k-deep UNION/AND/OR/arithmetic/CASE/function/subquery/cast/JSON/subscript forms and 1000 JOINs on a 2 MiB stack error cleanly; positive controls still pass) |
+| M-1 replication/Raft without a secret accepted any loopback peer | `start_node` refuses listen/follow without a secret unless `NodeConfig::allow_insecure_loopback` (CLI `--repl-insecure-loopback`) is set; non-loopback bind without a secret always refused; startup WARNING; mutating admin ops (`promote`, `demote`, `compact`, `add-node`, `remove-node`) require a secret even then (`status` stays available) | `start_node_refuses_no_secret_without_opt_in` in `src/repl/net.rs` |
+| M-2 256 MiB pre-MAC allocation on a declared frame length | Per-type frame caps checked from the header before the body (1 MiB control frames, 16 MiB snapshot manifest, 256 MiB only for bulk types); body streamed in 8 KiB chunks with incremental HMAC, growing only as bytes arrive | `secure_frame_small_type_cap_rejected_from_header`, `secure_frame_declared_huge_body_is_not_preallocated` |
+| M-3 auth oracles (unknown user vs wrong password) | PG: unknown user gets deterministic mock SCRAM credentials (HMAC under the server secret) / fake MD5 / fake cleartext password — same message sequence and `28P01` text as a wrong password. Gateway: unknown role runs the full exchange against an HMAC-derived mock password and fails with the same `28P01` | `tests/auth_hardening.rs` (`scram_unknown_user_runs_full_mock_challenge`, `gateway_unknown_role_gets_wrong_password_error`) |
+| M-4 no auth throttling | Shared `src/auth_throttle.rs`: per-IP hard delay (doubling, 30 s cap) + per-username soft delay (2 s cap) after 5 failures, reset on success; wired into PG, gateway and replication handshakes. Tunable via `ESUYO_AUTH_THROTTLE=off`, `ESUYO_AUTH_THROTTLE_THRESHOLD`, `ESUYO_AUTH_THROTTLE_BASE_MS`, `ESUYO_AUTH_THROTTLE_MAX_MS` | `tests/auth_hardening.rs` (`pg_auth_failures_are_throttled_after_threshold`), unit tests in `src/auth_throttle.rs` |
+| M-5 post-auth declared-length pre-allocation | Gateway and PG frame readers never reserve more than 64 KiB up front and grow as bytes arrive; PG charges declared frame sizes against a per-connection/global in-flight budget (`ESUYO_FRAME_MEMORY_BUDGET_BYTES`, default 256 MiB total, `0` = off); gateway frames are charged against the same process-wide budget | `declared_huge_frame_stalls_without_preallocating` (`src/gateway/proto.rs`), `frame_memory_budget_bounds_declared_inflight_frames` (`src/pg/mod.rs`) |
+
+Notes: PG-valid UNION/AND chains beyond the caps now fail cleanly
+with `54001` instead of aborting the process (accepted trade-off).
+`snapshot` admin stays available without a secret in insecure-loopback
+mode (read-only data transfer over the already-unauthenticated
+listener); the mutating operations listed above do not.

@@ -3326,8 +3326,10 @@ each verified against the code/tests on this branch:
   can differ in the last bit between layouts. One writer per data
   directory: `esuyo-server` refuses to start on a locked directory.
 - **Replication/Raft specifics:** protocol v5 is a stop-all upgrade
-  (no rolling compatibility); without a cluster secret, replication is
-  loopback-only corruption detection, not authentication. Manual mode
+  (no rolling compatibility); without a cluster secret the
+  replication/Raft listener refuses to start unless the explicit
+  `--repl-insecure-loopback` flag is passed (loopback-only, corruption
+  detection only, mutating admin ops still refused). Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and
   no check-quorum step-down — a partitioned ex-leader stays "leader"
   in its own view but never acks (see

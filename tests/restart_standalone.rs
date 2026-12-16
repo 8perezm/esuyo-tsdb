@@ -844,6 +844,7 @@ async fn serial_replicates_to_manual_follower() {
         Arc::clone(&leader),
         Arc::clone(&lstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: None,
@@ -859,6 +860,7 @@ async fn serial_replicates_to_manual_follower() {
         Arc::clone(&replica),
         Arc::clone(&rstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: Some(laddr),

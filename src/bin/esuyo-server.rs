@@ -49,7 +49,8 @@ Options:
   --role <leader|replica|standalone>  Node role (default standalone; persisted in <data-dir>/.repl_state)
   --repl-listen <addr|off> Replication listen address (default 127.0.0.1:5433 for leader/replica)
   --follow <addr>          Follow the leader at repl address host:port (implies replica)
-  --cluster-secret-file <path>  Cluster secret file for replication HMAC auth
+  --cluster-secret-file <path>  Cluster secret file for replication HMAC auth (required unless --repl-insecure-loopback)
+  --repl-insecure-loopback  Allow replication/Raft listener WITHOUT a cluster secret, loopback only: any local process can then read the replication stream, and mutating admin ops (promote/demote/compact/add-node/remove-node) still require a secret. The server refuses to start replication without a secret unless this flag is given, and prints a WARNING when it is used
   --node-id <id>           Node identity persisted in .repl_state
   --wal-sync <always|batch|none>  WAL fsync policy (default batch)
   --wal-dir <path>         WAL directory override (default <data-dir>/wal)
@@ -136,6 +137,7 @@ struct Args {
     raft_write_timeout_ms: Option<u64>,
     metrics_listen: Option<SocketAddr>,
     metrics_allow_non_loopback: bool,
+    repl_insecure_loopback: bool,
 }
 
 /// Parse `--raft-peer <id>=<pg>@<raft>` (or `<id>=<raft>`): returns
@@ -255,6 +257,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         raft_write_timeout_ms: None,
         metrics_listen: None,
         metrics_allow_non_loopback: false,
+        repl_insecure_loopback: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -270,6 +273,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "-h" | "--help" => args.help = true,
             "--log-queries" => args.log_queries = true,
             "--metrics-allow-non-loopback" => args.metrics_allow_non_loopback = true,
+            "--repl-insecure-loopback" => args.repl_insecure_loopback = true,
             "--metrics-listen" => {
                 let v = take_value(&mut i)?;
                 args.metrics_listen = parse_metrics_listen(&v)?;
@@ -934,8 +938,14 @@ fn main() -> ExitCode {
     // set here: measured caps cost too much throughput under parallel scans
     // and 32-client INSERTs (see docs/OPERATIONS.md §5). Operators who need
     // to trade throughput for lower RSS can still set MALLOC_ARENA_MAX.
+    // Defence in depth (H-1): statement shapes are depth-bounded
+    // before parsing, but planner/evaluator recursion over a
+    // bounded tree still needs headroom. Tokio's default worker
+    // stack (2 MiB) overflowed on a 1000-leg UNION ALL; give every
+    // worker (and blocking) thread an explicit 64 MiB stack.
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(64 * 1024 * 1024)
         .build()
     {
         Ok(runtime) => runtime.block_on(run()),
@@ -1285,6 +1295,7 @@ async fn run() -> ExitCode {
     if let Some(state) = &repl_state {
         if listen_addr.is_some() || follow_addr.is_some() {
             let ncfg = NodeConfig {
+                allow_insecure_loopback: args.repl_insecure_loopback,
                 secret: secret.clone(),
                 listen_addr: listen_addr.clone(),
                 follow_addr: follow_addr.clone(),

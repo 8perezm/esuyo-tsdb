@@ -208,6 +208,8 @@ pub struct ClusterState {
     /// on-demand re-discovery triggered by session failures
     /// (Phase 7f Bug #23) must not run admin rounds concurrently.
     poll_lock: Mutex<()>,
+    /// Failed client-authentication backoff (M-4).
+    pub(crate) auth_throttle: Arc<crate::auth_throttle::AuthThrottle>,
 }
 
 impl ClusterState {
@@ -230,6 +232,7 @@ impl ClusterState {
             config,
             metrics: Arc::new(crate::ops::MetricsRegistry::new()),
             poll_lock: Mutex::new(()),
+            auth_throttle: Arc::new(crate::auth_throttle::AuthThrottle::from_env()),
         })
     }
 

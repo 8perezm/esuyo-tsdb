@@ -4392,7 +4392,10 @@ where
 /// A chain such as `1+1+...` is not flattened: the planner and evaluator
 /// recurse once per link. Debug builds have much larger frames (96 links
 /// overflowed a 2 MiB thread stack); release builds were measured to
-/// handle 255 links and 1000 set-operation legs on the same stack.
+/// handle 255 links on the same stack. (Set-operation legs were
+/// once allowed to 1024 in release; a 1000-leg UNION ALL aborted a
+/// tokio worker on its 2 MiB stack - review-wirefuzz H-1 - so the
+/// leg bound below is now the same in every profile.)
 pub(crate) const MAX_EXPR_DEPTH: usize = if cfg!(debug_assertions) { 64 } else { 256 };
 /// Absolute nesting limit (counting every AND/OR link), bounding
 /// the recursive mut-walker / clone / drop recursions over the AST.
@@ -4400,7 +4403,7 @@ pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
 /// Maximum number of set-operation legs (`UNION`/`EXCEPT`/`INTERSECT`)
 /// in one chain: sqlparser builds them left-deep and the planner recurses
 /// once per leg, so a longer chain is refused before the AST exists.
-pub(crate) const MAX_SET_LEGS: usize = if cfg!(debug_assertions) { 128 } else { 1024 };
+pub(crate) const MAX_SET_LEGS: usize = 128;
 
 pub(crate) fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
@@ -4419,12 +4422,12 @@ where
             Frame::Exit(e) => f(e)?,
             Frame::Enter(e, raw, eff) => {
                 if raw > MAX_EXPR_RAW_DEPTH {
-                    return Err(Error::Parse(format!(
+                    return Err(Error::StackDepthExceeded(format!(
                         "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
                     )));
                 }
                 if eff > MAX_EXPR_DEPTH {
-                    return Err(Error::Parse(format!(
+                    return Err(Error::StackDepthExceeded(format!(
                         "expression nesting exceeds the maximum depth of {MAX_EXPR_DEPTH}"
                     )));
                 }
@@ -4561,7 +4564,7 @@ impl ShapeFrame {
 }
 
 fn shape_depth_err() -> Error {
-    Error::Parse(format!(
+    Error::StackDepthExceeded(format!(
         "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
     ))
 }
@@ -4769,7 +4772,7 @@ fn shape_set_op(frames: &mut [ShapeFrame]) -> Result<()> {
         Some(prev) => {
             let c = prev.max(core) + 1;
             if c > MAX_SET_LEGS {
-                return Err(Error::Parse(format!(
+                return Err(Error::StackDepthExceeded(format!(
                     "expression nesting exceeds the maximum raw depth \
                      ({MAX_SET_LEGS} UNION/EXCEPT/INTERSECT legs)"
                 )));

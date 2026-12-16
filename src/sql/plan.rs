@@ -8613,9 +8613,9 @@ fn plan_table_with_joins(
     ctx: &PlanCtx,
 ) -> Result<(SourcePlan, Vec<CombinedColumn>)> {
     if twj.joins.len() > MAX_JOIN_CHAIN {
-        return unsupported(format!(
+        return Err(Error::StackDepthExceeded(format!(
             "JOIN chain exceeds the maximum of {MAX_JOIN_CHAIN} joins"
-        ));
+        )));
     }
     let (mut source, mut cols) = plan_table_factor(engine, &twj.relation, ctx)?;
     for join in &twj.joins {
@@ -8848,9 +8848,9 @@ fn plan_from_clause(
     // clause (see `MAX_JOIN_CHAIN`).
     let relations: usize = from.iter().map(|item| item.joins.len() + 1).sum();
     if relations > MAX_JOIN_CHAIN + 1 {
-        return unsupported(format!(
+        return Err(Error::StackDepthExceeded(format!(
             "JOIN chain exceeds the maximum of {MAX_JOIN_CHAIN} joins"
-        ));
+        )));
     }
     // Legacy fast path: one plain base table, no joins, not a CTE.
     // A table-function call (`name(args)`, registered or not) and a

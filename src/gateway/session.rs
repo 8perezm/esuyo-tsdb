@@ -35,6 +35,30 @@ use super::proto::{
     parse_parameter_status, parse_parse, parse_query, read_cstr, GwError, GwResult,
 };
 use super::{CancelRegistry, CancelTarget, ClusterState, GatewayConfig, NodeInfo, PidAllocator};
+
+/// Mock password for an unknown gateway role (M-3): derived from the
+/// *server* password with HMAC-SHA-256, so it is deterministic for
+/// the server but unknowable to a client - no presented credential
+/// can match it, and the exchange fails with the same 28P01 as a
+/// wrong password for the real user.
+fn mock_gateway_password(server_password: &str, user: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let key = if server_password.is_empty() {
+        "esuyo-gateway-mock-server-secret"
+    } else {
+        server_password
+    };
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("hmac accepts any key length");
+    mac.update(b"esuyo-gateway-mock-password:v1:");
+    mac.update(user.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in mac.finalize().into_bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
 use crate::pg::AuthMode;
 use crate::repl::state::Role;
 
@@ -649,7 +673,7 @@ pub async fn handle_connection(
 ) -> GwResult<()> {
     // One fixed deadline covers negotiation and every auth read below,
     // so repeated SSL/GSS requests or trickled bytes cannot extend it.
-    let auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
+    let mut auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
     // ---- negotiation loop (TLS/GSS are refused with 'N') ----
     let params = loop {
         let mut len_buf = [0u8; 4];
@@ -728,19 +752,12 @@ pub async fn handle_connection(
         }
     };
 
-    // Only the configured user may terminate at the gateway.
-    if params.user != cfg.user {
-        let _ = proto::write_raw(
-            &mut stream,
-            &proto::msg_error_response(
-                "28000",
-                "FATAL",
-                &format!("role \"{}\" does not exist", params.user),
-            ),
-        )
-        .await;
-        return Ok(());
-    }
+    // Only the configured user may terminate at the gateway - but an
+    // unknown role must be indistinguishable from a wrong password
+    // (M-3): it runs the same auth exchange against mock credentials
+    // derived from the server password (secret, so no client can
+    // match them) and fails with the same 28P01 at the end.
+    let known_user = params.user == cfg.user;
 
     // ---- consistency from startup options (validated eagerly) ----
     let mut consistency = Consistency::ReadYourWrites;
@@ -762,7 +779,23 @@ pub async fn handle_connection(
         }
     }
 
-    let password = cfg.password.clone().unwrap_or_default();
+    let password = if known_user {
+        cfg.password.clone().unwrap_or_default()
+    } else {
+        mock_gateway_password(cfg.password.as_deref().unwrap_or_default(), &params.user)
+    };
+
+    // M-4: delay this attempt if this source IP (hard) or username
+    // (soft) has failed repeatedly. The auth deadline restarts after
+    // the wait so throttling does not eat the credential-exchange
+    // window. Trust mode has no password to guess.
+    if cfg.auth != AuthMode::Trust && cluster.auth_throttle.enabled() {
+        let wait = cluster.auth_throttle.delay_for(peer.ip(), &params.user);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
+    }
 
     // ---- auth termination ----
     match cfg.auth {
@@ -792,12 +825,18 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
+                    cluster
+                        .auth_throttle
+                        .record_failure(peer.ip(), &params.user);
                     let _ = proto::write_raw(
                         &mut stream,
                         &proto::msg_error_response(
                             "28P01",
                             "FATAL",
-                            &format!("password authentication failed for user \"{}\"", cfg.user),
+                            &format!(
+                                "password authentication failed for user \"{}\"",
+                                params.user
+                            ),
                         ),
                     )
                     .await;
@@ -832,12 +871,18 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
+                    cluster
+                        .auth_throttle
+                        .record_failure(peer.ip(), &params.user);
                     let _ = proto::write_raw(
                         &mut stream,
                         &proto::msg_error_response(
                             "28P01",
                             "FATAL",
-                            &format!("password authentication failed for user \"{}\"", cfg.user),
+                            &format!(
+                                "password authentication failed for user \"{}\"",
+                                params.user
+                            ),
                         ),
                     )
                     .await;
@@ -878,6 +923,9 @@ pub async fn handle_connection(
                     None => return Ok(()),
                 };
             if mech != "SCRAM-SHA-256" {
+                cluster
+                    .auth_throttle
+                    .record_failure(peer.ip(), &params.user);
                 let _ = proto::write_raw(
                     &mut stream,
                     &proto::msg_error_response(
@@ -890,6 +938,9 @@ pub async fn handle_connection(
                 return Ok(());
             }
             let Some((gs2, bare, scram_user, nonce)) = proto::parse_client_first(&initial) else {
+                cluster
+                    .auth_throttle
+                    .record_failure(peer.ip(), &params.user);
                 let _ = proto::write_raw(
                     &mut stream,
                     &proto::msg_error_response(
@@ -901,22 +952,17 @@ pub async fn handle_connection(
                 .await;
                 return Ok(());
             };
-            // Empty SCRAM username = use the startup-packet user
-            // (already validated against cfg.user above).
-            if !scram_user.is_empty() && scram_user != cfg.user {
-                let _ = proto::write_raw(
-                    &mut stream,
-                    &proto::msg_error_response(
-                        "28000",
-                        "FATAL",
-                        &format!("role \"{scram_user}\" does not exist"),
-                    ),
-                )
-                .await;
-                return Ok(());
-            }
+            // Empty SCRAM username = use the startup-packet user.
+            // A mismatched SCRAM username runs the exchange against
+            // mock credentials and fails 28P01 at verification, like
+            // any other wrong password (M-3).
+            let eff_password = if !scram_user.is_empty() && scram_user != cfg.user {
+                mock_gateway_password(cfg.password.as_deref().unwrap_or_default(), &scram_user)
+            } else {
+                password.clone()
+            };
             let (server_first, state) =
-                match proto::scram_server_first(&password, &nonce, &bare, &gs2) {
+                match proto::scram_server_first(&eff_password, &nonce, &bare, &gs2) {
                     Ok(v) => v,
                     Err(_) => {
                         let _ = proto::write_raw(
@@ -952,12 +998,18 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 None => {
+                    cluster
+                        .auth_throttle
+                        .record_failure(peer.ip(), &params.user);
                     let _ = proto::write_raw(
                         &mut stream,
                         &proto::msg_error_response(
                             "28P01",
                             "FATAL",
-                            &format!("password authentication failed for user \"{}\"", cfg.user),
+                            &format!(
+                                "password authentication failed for user \"{}\"",
+                                params.user
+                            ),
                         ),
                     )
                     .await;
@@ -965,6 +1017,12 @@ pub async fn handle_connection(
                 }
             }
         }
+    }
+
+    if cfg.auth != AuthMode::Trust {
+        cluster
+            .auth_throttle
+            .record_success(peer.ip(), &params.user);
     }
 
     // ---- session identity + greeting ----
