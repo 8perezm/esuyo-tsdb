@@ -933,16 +933,36 @@ pub enum FrameBound {
     RangeFollowing(i64),
 }
 
-/// An explicit window frame (only `ROWS` offsets and the
-/// unbounded/current `RANGE` forms are supported).
+/// Frame exclusion (`EXCLUDE CURRENT ROW` / `GROUP` / `TIES`):
+/// rows removed from the frame before aggregation. sqlparser has no
+/// `EXCLUDE` field, so the pre-parse rewrite encodes it as a wrapper
+/// function the planner unwraps (M4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowExclude {
+    /// No exclusion clause.
+    None,
+    /// `EXCLUDE CURRENT ROW`.
+    CurrentRow,
+    /// `EXCLUDE GROUP`: the current row's peer group.
+    Group,
+    /// `EXCLUDE TIES`: the current row's peers (current row kept).
+    Ties,
+}
+
+/// An explicit window frame (`ROWS`/`RANGE`/`GROUPS` units, plus the
+/// `EXCLUDE` clause).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFrame {
-    /// `true` for `ROWS`, `false` for `RANGE`.
+    /// `true` for `ROWS`, `false` for `RANGE`/`GROUPS`.
     pub rows: bool,
+    /// `true` for `GROUPS` (bounds count peer groups, not rows).
+    pub groups: bool,
     /// Frame start bound.
     pub start: FrameBound,
     /// Frame end bound.
     pub end: FrameBound,
+    /// Frame exclusion clause.
+    pub exclude: WindowExclude,
 }
 
 /// One `ORDER BY` key inside a window `OVER`.
@@ -1309,6 +1329,53 @@ fn find_column(schema: &[ColumnDef], ident: &sast::Ident) -> Option<usize> {
         }
     }
     None
+}
+
+/// PostgreSQL cast-matrix restrictions that the type-erased runtime
+/// cannot see (integer widths and TIME/DATE both travel as `Long` /
+/// midnight `Timestamp` scalars): explicit `CAST`/`::` pairs with no
+/// PostgreSQL cast are refused here with a `cannot cast type ...`
+/// error (wire 42846, M3). Internal planner-inserted casts bypass
+/// this check.
+fn validate_explicit_cast(from: SqlType, target: SqlType, is_literal: bool) -> Result<()> {
+    let bad = || type_error(format!("cannot cast type {from} to {target}"));
+    match target {
+        SqlType::Bool => match from {
+            SqlType::Bool | SqlType::Int | SqlType::Text | SqlType::Symbol | SqlType::Null => {
+                Ok(())
+            }
+            // Integer literals are int4-typed in PG cast contexts.
+            SqlType::Short | SqlType::Long if is_literal => Ok(()),
+            _ => bad(),
+        },
+        _ if from == SqlType::Bool => match target {
+            // PG: bool casts to int4 (1/0) and to text, but NOT to
+            // int2/int8/float/real/numeric (42846; oracle-verified).
+            SqlType::Bool | SqlType::Int | SqlType::Text | SqlType::Symbol | SqlType::Null => {
+                Ok(())
+            }
+            _ => bad(),
+        },
+        SqlType::Interval => match from {
+            SqlType::Time | SqlType::Interval | SqlType::Text | SqlType::Symbol | SqlType::Null => {
+                Ok(())
+            }
+            _ => bad(),
+        },
+        _ => {
+            if (from == SqlType::Time
+                && matches!(
+                    target,
+                    SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+                ))
+                || (from == SqlType::Date && target == SqlType::Time)
+            {
+                bad()
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Map a `sqlparser` data type to a [`SqlType`] via its canonical printed
@@ -2954,7 +3021,19 @@ fn rewrite_scalar_placeholders(
 /// builtin arm lands here too; the registry-enumeration test in
 /// this module's tests refuses CREATE for every name.
 pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
+    "__esuyo_win_exclude_current_row",
+    "__esuyo_win_exclude_group",
+    "__esuyo_win_exclude_ties",
+    "__array_append_op",
+    "__array_cat_op",
+    "__array_prepend_op",
+    "__json_contains",
+    "__json_exists",
+    "__json_exists_all",
+    "__json_exists_any",
     "__json_get",
+    "__json_get_path",
+    "__json_get_path_text",
     "__json_get_text",
     "abs",
     "acos",
@@ -3433,7 +3512,19 @@ fn is_builtin_function_name(name: &str) -> bool {
             // Review N3 additions: names dispatched by
             // `plan_scalar_function` / the scalar evaluators that
             // the original hand-written list missed.
+            | "__esuyo_win_exclude_current_row"
+            | "__esuyo_win_exclude_group"
+            | "__esuyo_win_exclude_ties"
+            | "__array_append_op"
+            | "__array_cat_op"
+            | "__array_prepend_op"
+            | "__json_contains"
+            | "__json_exists"
+            | "__json_exists_all"
+            | "__json_exists_any"
             | "__json_get"
+            | "__json_get_path"
+            | "__json_get_path_text"
             | "__json_get_text"
             | "array_append"
             | "array_cat"
@@ -10351,11 +10442,15 @@ fn parse_range_bound_ast(bound: &sast::WindowFrameBound, order_ty: SqlType) -> R
 /// (PostgreSQL rules: exactly one ORDER BY key; an interval offset
 /// for a timestamp key, a matching numeric offset for an
 /// integer/float key) are supported.
-fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<WindowFrame> {
-    let rows = match f.units {
-        sast::WindowFrameUnits::Rows => true,
-        sast::WindowFrameUnits::Range => false,
-        other => return unsupported(format!("window frame units {other} (only ROWS/RANGE)")),
+fn parse_window_frame(
+    f: &sast::WindowFrame,
+    order_tys: &[SqlType],
+    exclude: WindowExclude,
+) -> Result<WindowFrame> {
+    let (rows, groups) = match f.units {
+        sast::WindowFrameUnits::Rows => (true, false),
+        sast::WindowFrameUnits::Range => (false, false),
+        sast::WindowFrameUnits::Groups => (false, true),
     };
     let has_range_offset = |b: &sast::WindowFrameBound| {
         matches!(
@@ -10364,6 +10459,7 @@ fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<Wi
         )
     };
     let (start, end) = if !rows
+        && !groups
         && (has_range_offset(&f.start_bound) || f.end_bound.as_ref().is_some_and(has_range_offset))
     {
         if order_tys.len() != 1 {
@@ -10413,7 +10509,7 @@ fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<Wi
     if start == FrameBound::CurrentRow && is_preceding(end) {
         return type_error("frame ending at preceding row cannot start with current row");
     }
-    if !rows {
+    if !rows && !groups {
         for b in [start, end] {
             if matches!(b, FrameBound::Preceding(_) | FrameBound::Following(_)) {
                 return unsupported(
@@ -10422,7 +10518,13 @@ fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<Wi
             }
         }
     }
-    Ok(WindowFrame { rows, start, end })
+    Ok(WindowFrame {
+        rows,
+        groups,
+        start,
+        end,
+        exclude,
+    })
 }
 
 /// Window size for a moving aggregate given without an explicit second
@@ -10743,6 +10845,9 @@ fn is_textish(ty: SqlType) -> bool {
 /// PostgreSQL array type OID for the element type of `array_agg`.
 fn array_oid_for(ty: SqlType) -> u32 {
     match ty {
+        // PG array type OIDs depend only on the scalar element type,
+        // not the dimension count (`int[][]` is still 1007).
+        SqlType::Array(oid) => oid,
         SqlType::Bool => 1000,        // _bool
         SqlType::Short => 1005,       // _int2
         SqlType::Int => 1007,         // _int4
@@ -10758,6 +10863,124 @@ fn array_oid_for(ty: SqlType) -> u32 {
         SqlType::Uuid => 2951,        // _uuid
         _ => 1009,                    // _text (text/symbol/null/unknown)
     }
+}
+
+/// Element type contributed by an array-typed operand (its scalar
+/// element type); non-array types contribute themselves.
+fn array_elem_of(ty: SqlType) -> SqlType {
+    match ty {
+        SqlType::Array(oid) => SqlType::from_array_oid(oid).unwrap_or(SqlType::Text),
+        other => other,
+    }
+}
+
+/// Element type contributed by a function argument expected to hold
+/// an array: array-typed arguments contribute their element type,
+/// text/NULL arguments contribute `Null` (unknown; an untyped literal
+/// resolves against the other operand at runtime).
+fn array_arg_elem_of(ty: SqlType) -> SqlType {
+    match ty {
+        SqlType::Array(oid) => SqlType::from_array_oid(oid).unwrap_or(SqlType::Text),
+        SqlType::Text | SqlType::Symbol | SqlType::Null => SqlType::Null,
+        other => other,
+    }
+}
+
+/// Result array type for `array_cat`/`array_append`/`array_prepend`
+/// and the `||` array operator: the unified element type mapped to
+/// its array OID (all-unknown elements fall back to `text[]`).
+fn array_result_ty(elem_tys: &[SqlType]) -> Result<SqlType> {
+    let elem = unify_types(elem_tys)?;
+    let elem = if elem == SqlType::Null {
+        SqlType::Text
+    } else {
+        elem
+    };
+    Ok(SqlType::Array(array_oid_for(elem)))
+}
+
+/// Plan `lhs || rhs` as an array operation when either operand is
+/// array-typed (H5). PostgreSQL overloads: `anyarray || anyarray`
+/// (concatenate), `anyarray || anyelement` (append) and
+/// `anyelement || anyarray` (prepend). A bare untyped text/NULL
+/// literal beside an array is resolved by PostgreSQL as an *array*
+/// operand (so `ARRAY['a'] || 'b'` is a malformed-array-literal
+/// error and `ARRAY[1] || NULL` concatenates a NULL array), while a
+/// typed text/NULL (`'b'::text`, `text_col`, `NULL::int`) is an
+/// element. Returns `None` for the plain text-concatenation path.
+fn plan_array_concat_op(left: Expr, right: Expr) -> Result<Option<Expr>> {
+    let bare_literal = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Literal(Value::Text(_)) | Expr::Literal(Value::Null)
+        )
+    };
+    let left_ty = left.ty();
+    let right_ty = right.ty();
+    if !matches!(left_ty, SqlType::Array(_)) && !matches!(right_ty, SqlType::Array(_)) {
+        return Ok(None);
+    }
+    let left_is_array = matches!(left_ty, SqlType::Array(_)) || bare_literal(&left);
+    let right_is_array = matches!(right_ty, SqlType::Array(_)) || bare_literal(&right);
+    let side_elem = |e: &Expr, is_array: bool| -> SqlType {
+        if is_array {
+            match e.ty() {
+                SqlType::Array(_) => array_elem_of(e.ty()),
+                _ => SqlType::Null, // bare literal: resolved at runtime
+            }
+        } else {
+            e.ty()
+        }
+    };
+    let elem_tys = [
+        side_elem(&left, left_is_array),
+        side_elem(&right, right_is_array),
+    ];
+    let ty = array_result_ty(&elem_tys).map_err(|_| {
+        Error::TypeError(format!("operator does not exist: {left_ty} || {right_ty}"))
+    })?;
+    let (name, args) = match (left_is_array, right_is_array) {
+        (true, true) => ("__array_cat_op", vec![left, right]),
+        (true, false) => ("__array_append_op", vec![left, right]),
+        (false, true) => ("__array_prepend_op", vec![left, right]),
+        (false, false) => return Ok(None),
+    };
+    Ok(Some(Expr::Function {
+        name: name.to_string(),
+        args,
+        ty,
+    }))
+}
+
+/// Map an internal window-EXCLUDE wrapper function name (inserted by
+/// the pre-parse rewrite, since sqlparser has no `EXCLUDE` frame
+/// field) to its exclusion mode.
+fn window_exclude_wrapper(name: &str) -> Option<WindowExclude> {
+    Some(match name {
+        "__esuyo_win_exclude_current_row" => WindowExclude::CurrentRow,
+        "__esuyo_win_exclude_group" => WindowExclude::Group,
+        "__esuyo_win_exclude_ties" => WindowExclude::Ties,
+        _ => return None,
+    })
+}
+
+/// Decode a named-window definition name rewritten by the
+/// pre-parse EXCLUDE pass (`w__esuyo_exclude_ties`): returns the
+/// base (normalised) name and the exclusion it encodes. Names
+/// without the suffix decode to [`WindowExclude::None`].
+fn window_name_exclude_suffix(norm_name: &str) -> (String, WindowExclude) {
+    for (suffix, mode) in [
+        ("__esuyo_exclude_current_row", WindowExclude::CurrentRow),
+        ("__esuyo_exclude_group", WindowExclude::Group),
+        ("__esuyo_exclude_ties", WindowExclude::Ties),
+    ] {
+        if let Some(base) = norm_name.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return (base.to_string(), mode);
+            }
+        }
+    }
+    (norm_name.to_string(), WindowExclude::None)
 }
 
 fn is_timestampish(ty: SqlType) -> bool {
@@ -10990,6 +11213,19 @@ fn is_numeric_constant(expr: &Expr) -> bool {
 /// Evaluate a numeric constant expression as a float8 expression. Only
 /// called on nodes accepted by [`is_numeric_constant`].
 fn fold_numeric_constant_to_float(expr: Expr) -> Expr {
+    // F5: a numeric constant expression that evaluates to zero has
+    // no sign (PostgreSQL numeric zero is unsigned), so folding it
+    // through float arithmetic must not manufacture -0.0 — e.g.
+    // `0.1::float8 * -0.0` is `0` in PG, not `-0`. Genuine float8
+    // -0 (parsed text, unary minus on a float8 operand) is
+    // unaffected: it never reaches this numeric fold.
+    if matches!(expr, Expr::Unary { .. } | Expr::Binary { .. }) {
+        if let Some(d) = const_decimal(&expr) {
+            if d.is_zero() {
+                return Expr::Literal(Value::Float(0.0));
+            }
+        }
+    }
     match expr {
         Expr::Literal(Value::Numeric(d)) => Expr::Literal(Value::Float(d.to_f64())),
         Expr::Unary { op, expr, .. } => Expr::Unary {
@@ -11441,9 +11677,15 @@ fn unify_types(tys: &[SqlType]) -> Result<SqlType> {
         } else if ty == SqlType::Null || ty == acc {
             // keep acc
         } else if acc.is_numeric() && ty.is_numeric() {
-            if matches!(acc, SqlType::Numeric(_)) && matches!(ty, SqlType::Numeric(_)) {
+            if (matches!(acc, SqlType::Numeric(_)) && matches!(ty, SqlType::Numeric(_)))
+                || (matches!(acc, SqlType::Numeric(_)) && ty.is_integer())
+                || (matches!(ty, SqlType::Numeric(_)) && acc.is_integer())
+            {
                 // PG: CASE/coalesce over numerics yields an
-                // unconstrained numeric (typmods do not combine).
+                // unconstrained numeric (typmods do not combine;
+                // mixing a typmodded numeric with an integer type
+                // also drops the typmod, e.g.
+                // `coalesce(numeric(18,4), 0)` -> numeric, text `0`).
                 acc = SqlType::Numeric(NUMERIC_UNCONSTRAINED);
             } else {
                 // Widest numeric type wins (PG type resolution for
@@ -11961,6 +12203,10 @@ impl<'a> ExprPlanner<'a> {
                 let _ = kind; // CAST and TRY_CAST share semantics here.
                 let target = sql_type_from_data_type(data_type)?;
                 let inner = self.plan(expr, allow_agg)?;
+                // Untyped literals resolve to int4 in a bool cast
+                // context in PG, so width checks skip literals.
+                let is_literal = matches!(inner, Expr::Literal(_));
+                validate_explicit_cast(inner.ty(), target, is_literal)?;
                 Ok(Expr::Cast {
                     expr: Box::new(inner),
                     target,
@@ -12734,6 +12980,52 @@ impl<'a> ExprPlanner<'a> {
             if let Some((ci, neg)) = like_spec {
                 return self.plan_like(ci, neg, false, None, left_ast, right_ast, allow_agg);
             }
+            // jsonb existence (`?`/`?|`/`?&`, rewritten by the
+            // pre-parse rewrite to OPERATOR(pg_catalog.?) /
+            // sentinels @@@ (any) and @@@@ (all) that sqlparser
+            // tokenises), containment (`@>`/`<@`) and path
+            // (`#>`/`#>>`) operators.
+            let json_op = match op_key {
+                "?" => Some("__json_exists"),
+                "?|" | "@@@" => Some("__json_exists_any"),
+                "?&" | "@@@@" => Some("__json_exists_all"),
+                "@>" => Some("__json_contains"),
+                "<@" => Some("__json_contains"),
+                "#>" => Some("__json_get_path"),
+                "#>>" => Some("__json_get_path_text"),
+                _ => None,
+            };
+            if let Some(fname) = json_op {
+                let left = self.plan(left_ast, allow_agg)?;
+                // PostgreSQL defines these operators only for jsonb;
+                // the plain `json` type has no such operators (42883).
+                if left.ty() == SqlType::Json {
+                    let display = match op_key {
+                        "@@@" => "?|",
+                        "@@@@" => "?&",
+                        other => other,
+                    };
+                    return Err(Error::TypeError(format!(
+                        "operator does not exist: {display} json"
+                    )));
+                }
+                let right = self.plan(right_ast, allow_agg)?;
+                let swap = op_key == "<@";
+                let ty = match fname {
+                    "__json_get_path" => SqlType::Json,
+                    "__json_get_path_text" => SqlType::Text,
+                    _ => SqlType::Bool,
+                };
+                return Ok(Expr::Function {
+                    name: fname.to_string(),
+                    args: if swap {
+                        vec![right, left]
+                    } else {
+                        vec![left, right]
+                    },
+                    ty,
+                });
+            }
         }
         let mapped = match op {
             B::Plus => BinaryOp::Plus,
@@ -12851,6 +13143,13 @@ impl<'a> ExprPlanner<'a> {
         } else {
             (left, right)
         };
+        // H5: `||` with an array operand is array concatenation /
+        // append / prepend in PostgreSQL, not text concatenation.
+        if mapped == BinaryOp::StringConcat {
+            if let Some(array_expr) = plan_array_concat_op(left.clone(), right.clone())? {
+                return Ok(array_expr);
+            }
+        }
         // N5: the general `fold_float_constants` pass (applied by
         // `plan` after this node is built) folds constant numeric
         // operands of float/real operators to float8.
@@ -13003,11 +13302,11 @@ impl<'a> ExprPlanner<'a> {
         let arg = self.plan(expr_ast, allow_agg)?;
         require_numeric(arg.ty(), name)?;
         let ty = match arg.ty() {
-            SqlType::Float | SqlType::Real => arg.ty(),
             // N5: decimal literals are numeric; PG's floor/ceil(numeric)
             // return numeric and the runtime keeps the exact value.
             SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-            _ => SqlType::Long,
+            // PG: floor/ceil(int|real|float) return float8.
+            _ => SqlType::Float,
         };
         Ok(Expr::Function {
             name: name.to_string(),
@@ -13168,7 +13467,78 @@ impl<'a> ExprPlanner<'a> {
             if !agg_order.is_empty() {
                 return unsupported("inline ORDER BY with OVER");
             }
-            return self.plan_window(&name, &arg_asts, distinct, over, filter_expr);
+            // Window `EXCLUDE` clause: sqlparser cannot tokenise it
+            // inside OVER (...), so the pre-parse rewrite wraps the
+            // call as `__esuyo_win_exclude_<mode>(fn(args)) OVER (...)`;
+            // unwrap here and thread the exclusion into the frame.
+            if let Some(exclude) = window_exclude_wrapper(&name) {
+                let inner_expr = match arg_asts.first() {
+                    Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))) => e,
+                    _ => {
+                        return type_error(
+                            "window EXCLUDE wrapper expects one function call argument",
+                        )
+                    }
+                };
+                let sast::Expr::Function(inner) = inner_expr else {
+                    return type_error("window EXCLUDE wrapper expects one function call argument");
+                };
+                if inner.over.is_some() || !inner.within_group.is_empty() {
+                    return unsupported("nested OVER / WITHIN GROUP in EXCLUDE wrapper");
+                }
+                let inner_name = object_name_last(&inner.name)?;
+                let (inner_args, inner_distinct, inner_order) = match &inner.args {
+                    sast::FunctionArguments::None => (Vec::new(), false, false),
+                    sast::FunctionArguments::Subquery(_) => {
+                        return unsupported("function arguments as subqueries")
+                    }
+                    sast::FunctionArguments::List(list) => (
+                        list.args.clone(),
+                        matches!(
+                            list.duplicate_treatment,
+                            Some(sast::DuplicateTreatment::Distinct)
+                        ),
+                        !list.clauses.is_empty(),
+                    ),
+                };
+                if inner_order {
+                    return unsupported("inline ORDER BY with OVER");
+                }
+                let inner_filter: Option<Expr> = match &inner.filter {
+                    Some(ast) => {
+                        let saved_allow_window = self.allow_window;
+                        self.allow_window = false;
+                        let planned = self.plan(ast, false);
+                        self.allow_window = saved_allow_window;
+                        let planned = planned?;
+                        match planned.ty() {
+                            SqlType::Bool | SqlType::Null => Some(planned),
+                            other => {
+                                return type_error(format!(
+                                    "FILTER clause must be boolean, got {other}"
+                                ))
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                return self.plan_window(
+                    &inner_name,
+                    &inner_args,
+                    inner_distinct,
+                    over,
+                    inner_filter,
+                    exclude,
+                );
+            }
+            return self.plan_window(
+                &name,
+                &arg_asts,
+                distinct,
+                over,
+                filter_expr,
+                WindowExclude::None,
+            );
         }
 
         if let Some(agg) = AggFunc::from_name(&name) {
@@ -13568,17 +13938,22 @@ impl<'a> ExprPlanner<'a> {
     /// does not already specify that clause (overriding one is an
     /// error, never a silent replacement). Circular definitions and
     /// unknown names are errors.
-    fn resolve_window_spec(&self, spec: &sast::WindowSpec) -> Result<sast::WindowSpec> {
-        self.resolve_window_spec_inner(spec, &mut Vec::new())
+    fn resolve_window_spec(
+        &self,
+        spec: &sast::WindowSpec,
+        is_copy: bool,
+    ) -> Result<(sast::WindowSpec, WindowExclude)> {
+        self.resolve_window_spec_inner(spec, &mut Vec::new(), is_copy)
     }
 
     fn resolve_window_spec_inner(
         &self,
         spec: &sast::WindowSpec,
         seen: &mut Vec<String>,
-    ) -> Result<sast::WindowSpec> {
+        is_copy: bool,
+    ) -> Result<(sast::WindowSpec, WindowExclude)> {
         let Some(name_ident) = &spec.window_name else {
-            return Ok(spec.clone());
+            return Ok((spec.clone(), WindowExclude::None));
         };
         let name = norm_ident(name_ident);
         if seen.contains(&name) {
@@ -13595,6 +13970,10 @@ impl<'a> ExprPlanner<'a> {
                     "window {name:?} does not exist (no WINDOW definition with that name)"
                 ))
             })?;
+        // The definition's (pre-parse rewritten) name may encode an
+        // EXCLUDE clause (`w__esuyo_exclude_ties`); it propagates
+        // through chained definitions exactly like the frame does.
+        let (_, def_exclude) = window_name_exclude_suffix(&norm_ident(&def.0));
         seen.push(name.clone());
         let base_raw = match &def.1 {
             sast::NamedWindowExpr::NamedWindow(id) => sast::WindowSpec {
@@ -13605,7 +13984,25 @@ impl<'a> ExprPlanner<'a> {
             },
             sast::NamedWindowExpr::WindowSpec(s) => s.clone(),
         };
-        let base = self.resolve_window_spec_inner(&base_raw, seen)?;
+        let (base, base_exclude) = self.resolve_window_spec_inner(&base_raw, seen, true)?;
+        // PostgreSQL refuses to *copy* a window definition that
+        // carries a frame clause (`OVER (w)`, `w2 AS (w ...)`):
+        // `cannot copy window "w" because it has a frame clause`
+        // (42P20). A bare `OVER w` reference is not a copy and
+        // keeps the frame (including its EXCLUDE).
+        if is_copy && base.window_frame.is_some() {
+            // Strip any encoded EXCLUDE suffix so the message
+            // names the window as the user wrote it.
+            let (disp_name, _) = window_name_exclude_suffix(&name);
+            return type_error(format!(
+                "cannot copy window {disp_name:?} because it has a frame clause"
+            ));
+        }
+        let exclude = if def_exclude != WindowExclude::None {
+            def_exclude
+        } else {
+            base_exclude
+        };
         let partition_by = if !spec.partition_by.is_empty() {
             if !base.partition_by.is_empty() {
                 return type_error(format!(
@@ -13636,12 +14033,15 @@ impl<'a> ExprPlanner<'a> {
         } else {
             base.window_frame
         };
-        Ok(sast::WindowSpec {
-            window_name: None,
-            partition_by,
-            order_by,
-            window_frame,
-        })
+        Ok((
+            sast::WindowSpec {
+                window_name: None,
+                partition_by,
+                order_by,
+                window_frame,
+            },
+            exclude,
+        ))
     }
 
     fn plan_window(
@@ -13651,6 +14051,7 @@ impl<'a> ExprPlanner<'a> {
         distinct: bool,
         over: &sast::WindowType,
         filter: Option<Expr>,
+        exclude: WindowExclude,
     ) -> Result<Expr> {
         let raw_spec = match over {
             sast::WindowType::WindowSpec(spec) => spec.clone(),
@@ -13661,12 +14062,33 @@ impl<'a> ExprPlanner<'a> {
                 window_frame: None,
             },
         };
-        let spec = self.resolve_window_spec(&raw_spec)?;
+        // PostgreSQL: EXCLUDE is part of the frame clause, so it
+        // requires an explicit frame in the same inline window
+        // definition (`OVER (ORDER BY x EXCLUDE GROUP)` and
+        // `OVER (w EXCLUDE GROUP)` are syntax errors).
+        if exclude != WindowExclude::None && raw_spec.window_frame.is_none() {
+            return type_error("EXCLUDE requires an explicit window frame");
+        }
+        // `OVER (w ...)` copies the named window; bare `OVER w`
+        // merely references it (see `resolve_window_spec_inner`).
+        let is_copy = matches!(over, sast::WindowType::WindowSpec(_));
+        let (spec, named_exclude) = self.resolve_window_spec(&raw_spec, is_copy)?;
+        // An exclusion encoded in a named definition applies when
+        // the inline form carries none (inline wins; both present
+        // with separate frames already errored in resolution).
+        let exclude = if exclude != WindowExclude::None {
+            exclude
+        } else {
+            named_exclude
+        };
+        if exclude != WindowExclude::None && spec.window_frame.is_none() {
+            return type_error("EXCLUDE requires an explicit window frame");
+        }
         // Arguments, partition/order keys and defaults may not contain
         // aggregates or nested windows.
         let saved_allow_window = self.allow_window;
         self.allow_window = false;
-        let planned = self.plan_window_inner(name, arg_asts, distinct, &spec, filter);
+        let planned = self.plan_window_inner(name, arg_asts, distinct, &spec, filter, exclude);
         self.allow_window = saved_allow_window;
         planned
     }
@@ -13678,6 +14100,7 @@ impl<'a> ExprPlanner<'a> {
         distinct: bool,
         spec: &sast::WindowSpec,
         filter: Option<Expr>,
+        exclude: WindowExclude,
     ) -> Result<Expr> {
         // FILTER is folded into the value argument of the aggregate
         // window functions (sum/avg/min/max/count and the moving
@@ -13723,11 +14146,14 @@ impl<'a> ExprPlanner<'a> {
                 nulls_first: item.options.nulls_first,
             });
         }
+        // `exclude` is threaded into the frame by `parse_window_frame`;
+        // `plan_window` already rejected EXCLUDE without an explicit
+        // frame in the inline definition.
         let frame = match &spec.window_frame {
             None => None,
             Some(f) => {
                 let order_tys: Vec<SqlType> = order_by.iter().map(|o| o.expr.ty()).collect();
-                Some(parse_window_frame(f, &order_tys)?)
+                Some(parse_window_frame(f, &order_tys, exclude)?)
             }
         };
 
@@ -14813,6 +15239,18 @@ impl<'a> ExprPlanner<'a> {
                 arity((2, 2))?;
                 SqlType::Text
             }
+            "__json_exists" | "__json_exists_any" | "__json_exists_all" | "__json_contains" => {
+                arity((2, 2))?;
+                SqlType::Bool
+            }
+            "__json_get_path" => {
+                arity((2, 2))?;
+                SqlType::Json
+            }
+            "__json_get_path_text" => {
+                arity((2, 2))?;
+                SqlType::Text
+            }
             "grouping" | "grouping_id" => {
                 if !allow_agg {
                     return type_error(format!(
@@ -14878,21 +15316,34 @@ impl<'a> ExprPlanner<'a> {
                 if arg_tys.len() == 2 && !arg_tys[1].is_integer() && arg_tys[1] != SqlType::Null {
                     return type_error("round digits must be a long");
                 }
+                // PG has no round(float8|real, integer) (42883): the
+                // two-argument form exists only for numeric, and
+                // integer arguments resolve to it, returning
+                // unconstrained numeric (ties away from zero).
+                if arg_tys.len() == 2 && matches!(arg_tys[0], SqlType::Float | SqlType::Real) {
+                    return Err(Error::UndefinedFunction(format!(
+                        "function round({}, integer) does not exist",
+                        arg_tys[0]
+                    )));
+                }
                 // PG `round(numeric)` returns unconstrained numeric:
                 // keeping the argument typmod made near-max values
                 // overflow the precision check spuriously.
                 match arg_tys[0] {
                     SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-                    other => other,
+                    SqlType::Float | SqlType::Real => SqlType::Float,
+                    _ if arg_tys.len() == 2 => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
+                    // PG: one-argument round(int) returns float8.
+                    _ => SqlType::Float,
                 }
             }
             "floor" | "ceil" | "ceiling" => {
                 arity((1, 1))?;
                 require_numeric(arg_tys[0], name)?;
                 match arg_tys[0] {
-                    SqlType::Float | SqlType::Real => arg_tys[0],
                     SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-                    _ => SqlType::Long,
+                    // PG: floor/ceil(int|real) return float8.
+                    _ => SqlType::Float,
                 }
             }
             "sqrt" | "ln" | "exp" => {
@@ -14920,7 +15371,7 @@ impl<'a> ExprPlanner<'a> {
                 }
                 arg_tys[0]
             }
-            "lower" | "upper" | "length" => {
+            "lower" | "upper" | "initcap" | "length" => {
                 arity((1, 1))?;
                 if !is_textish(arg_tys[0]) {
                     return type_error(format!(
@@ -15011,15 +15462,22 @@ impl<'a> ExprPlanner<'a> {
             }
             "greatest" | "least" => {
                 arity((1, usize::MAX))?;
-                unify_types(&arg_tys)?
+                // PostgreSQL returns the winning argument converted
+                // to the common type WITHOUT applying a numeric
+                // typmod: the winner keeps its own scale
+                // (least(1::smallint, 0.0000::numeric(18,4)) = 0.0000).
+                match unify_types(&arg_tys)? {
+                    SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
+                    other => other,
+                }
             }
             "sign" | "signum" => {
                 arity((1, 1))?;
                 require_numeric(arg_tys[0], name)?;
                 match arg_tys[0] {
-                    SqlType::Float | SqlType::Real => arg_tys[0],
                     SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-                    _ => SqlType::Long,
+                    // PG: sign(int|real|float) returns float8.
+                    _ => SqlType::Float,
                 }
             }
             "trunc" => {
@@ -15028,10 +15486,21 @@ impl<'a> ExprPlanner<'a> {
                 if arg_tys.len() == 2 && !arg_tys[1].is_integer() && arg_tys[1] != SqlType::Null {
                     return type_error("trunc digits must be a long");
                 }
+                // PG has no trunc(float8|real, integer) (42883): the
+                // two-argument form exists only for numeric, and
+                // integer arguments resolve to it.
+                if arg_tys.len() == 2 && matches!(arg_tys[0], SqlType::Float | SqlType::Real) {
+                    return Err(Error::UndefinedFunction(format!(
+                        "function trunc({}, integer) does not exist",
+                        arg_tys[0]
+                    )));
+                }
                 match arg_tys[0] {
-                    SqlType::Float | SqlType::Real => arg_tys[0],
                     SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-                    _ => SqlType::Long,
+                    SqlType::Float | SqlType::Real => SqlType::Float,
+                    _ if arg_tys.len() == 2 => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
+                    // PG: one-argument trunc(int) returns float8.
+                    _ => SqlType::Float,
                 }
             }
             "log10" => {
@@ -15243,7 +15712,7 @@ impl<'a> ExprPlanner<'a> {
             }
             "array_upper" | "array_length" => {
                 arity((2, 2))?;
-                SqlType::Long
+                SqlType::Int
             }
             "generate_subscripts" => {
                 // SRF used by SQLAlchemy reflection in a SELECT target list;
@@ -15253,7 +15722,7 @@ impl<'a> ExprPlanner<'a> {
             }
             "cardinality" => {
                 arity((1, 1))?;
-                SqlType::Long
+                SqlType::Int
             }
             "string_to_array" => {
                 arity((2, 3))?;
@@ -15261,15 +15730,51 @@ impl<'a> ExprPlanner<'a> {
             }
             "array_position" => {
                 arity((2, 3))?;
-                SqlType::Long
+                SqlType::Int
             }
             "array_cat" => {
-                arity((2, usize::MAX))?;
-                SqlType::Array(1009)
-            }
-            "array_append" | "array_prepend" => {
+                // PostgreSQL `array_cat(anyarray, anyarray)` takes
+                // exactly two arguments; the result element type is
+                // the unified element type of both operands (H5).
                 arity((2, 2))?;
-                SqlType::Array(1009)
+                array_result_ty(&[
+                    array_arg_elem_of(arg_tys[0]),
+                    array_arg_elem_of(arg_tys[1]),
+                ])?
+            }
+            "array_append" => {
+                arity((2, 2))?;
+                array_result_ty(&[array_arg_elem_of(arg_tys[0]), arg_tys[1]])?
+            }
+            "array_prepend" => {
+                arity((2, 2))?;
+                array_result_ty(&[arg_tys[0], array_arg_elem_of(arg_tys[1])])?
+            }
+            // Internal window-EXCLUDE wrappers (planned directly by
+            // `plan_function` when they carry OVER; a bare call is
+            // meaningless).
+            "__esuyo_win_exclude_current_row" | "__esuyo_win_exclude_group"
+            | "__esuyo_win_exclude_ties" => {
+                return type_error(
+                    "window EXCLUDE wrapper is only valid on a call with OVER",
+                );
+            }
+            // Internal `||` array operators (planned directly by
+            // `plan_binary`; arms here keep direct calls typed).
+            "__array_cat_op" => {
+                arity((2, 2))?;
+                array_result_ty(&[
+                    array_arg_elem_of(arg_tys[0]),
+                    array_arg_elem_of(arg_tys[1]),
+                ])?
+            }
+            "__array_append_op" => {
+                arity((2, 2))?;
+                array_result_ty(&[array_arg_elem_of(arg_tys[0]), arg_tys[1]])?
+            }
+            "__array_prepend_op" => {
+                arity((2, 2))?;
+                array_result_ty(&[arg_tys[0], array_arg_elem_of(arg_tys[1])])?
             }
             "current_setting" => {
                 arity((1, 2))?;

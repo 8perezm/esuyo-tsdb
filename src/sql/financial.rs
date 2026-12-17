@@ -460,11 +460,21 @@ impl FinAggState {
                         }
                         let cxx = *sxx - *sx * *sx / nf;
                         let cyy = *syy - *sy * *sy / nf;
-                        let denom = (cxx * cyy).max(0.0).sqrt();
-                        if denom == 0.0 || !denom.is_finite() {
+                        let prod = cxx * cyy;
+                        let denom = if prod.is_finite() {
+                            prod.max(0.0).sqrt()
+                        } else {
+                            prod.sqrt()
+                        };
+                        if denom == 0.0 {
                             return Ok(Value::Null);
                         }
-                        Ok(float_value((cxy / denom).clamp(-1.0, 1.0)))
+                        let corr = cxy / denom;
+                        Ok(float_value(if corr.is_finite() {
+                            corr.clamp(-1.0, 1.0)
+                        } else {
+                            corr
+                        }))
                     }
                 }
             }
@@ -584,11 +594,9 @@ fn interp_temporal_pair(a: &Value, b: &Value, frac: f64) -> Option<Value> {
 }
 
 fn float_value(f: f64) -> Value {
-    if f.is_nan() {
-        Value::Null
-    } else {
-        Value::Float(f)
-    }
+    // Computed results carry genuine NaN (PostgreSQL semantics); only
+    // storage slices use NaN as their NULL sentinel.
+    Value::Float(f)
 }
 
 fn as_f64(value: &Value) -> Result<f64> {
@@ -710,7 +718,7 @@ pub(crate) fn compute_window_generic(
                         }
                         if pos >= win {
                             if let Some(x) = num(value_at(pos - win)) {
-                                acc.push(-x);
+                                acc.remove(x);
                                 c -= 1;
                             }
                         }
@@ -805,7 +813,12 @@ pub(crate) fn compute_window_generic(
                     } else {
                         let a = s1[pos + 1] - s1[l];
                         let b = s2[pos + 1] - s2[l];
-                        let var = ((b - a * a / c as f64) / (c - 1) as f64).max(0.0);
+                        let var_raw = (b - a * a / c as f64) / (c - 1) as f64;
+                        let var = if var_raw.is_finite() {
+                            var_raw.max(0.0)
+                        } else {
+                            var_raw
+                        };
                         Value::Float(var.sqrt())
                     };
                 }

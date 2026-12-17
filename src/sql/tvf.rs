@@ -4571,7 +4571,17 @@ impl Rewriter {
                     return Ok(());
                 };
                 let final_alias = match alias.take() {
-                    Some(a) => Some(a),
+                    // PostgreSQL: a bare alias on a single-output
+                    // TVF renames the output column (`FROM
+                    // generate_series(1,2) g`); with an explicit
+                    // column list the user's names win (M6).
+                    Some(mut a) => {
+                        if a.columns.is_empty() && _cols.len() == 1 {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                        Some(a)
+                    }
                     None => Some(sast::TableAlias {
                         explicit: false,
                         name: ident(&fname),
@@ -4598,7 +4608,17 @@ impl Rewriter {
                     return Ok(());
                 };
                 let final_alias = match alias.take() {
-                    Some(a) => Some(a),
+                    // PostgreSQL: a bare alias on a single-output
+                    // TVF renames the output column (`FROM
+                    // generate_series(1,2) g`); with an explicit
+                    // column list the user's names win (M6).
+                    Some(mut a) => {
+                        if a.columns.is_empty() && _cols.len() == 1 {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                        Some(a)
+                    }
                     None => Some(sast::TableAlias {
                         explicit: false,
                         name: ident(&fname),
@@ -4634,7 +4654,17 @@ impl Rewriter {
                     return Ok(());
                 };
                 let final_alias = match alias.take() {
-                    Some(a) => Some(a),
+                    // PostgreSQL: a bare alias on a single-output
+                    // TVF renames the output column (`FROM
+                    // generate_series(1,2) g`); with an explicit
+                    // column list the user's names win (M6).
+                    Some(mut a) => {
+                        if a.columns.is_empty() && _cols.len() == 1 {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                        Some(a)
+                    }
                     None => Some(sast::TableAlias {
                         explicit: false,
                         name: ident(&fname),
@@ -4663,10 +4693,19 @@ impl Rewriter {
                 else {
                     return Ok(());
                 };
+                let mut taken_alias = alias.take();
+                if _cols.len() == 1 {
+                    if let Some(a) = &mut taken_alias {
+                        if a.columns.is_empty() {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                    }
+                }
                 *tf = sast::TableFactor::Derived {
                     lateral: false,
                     subquery: Box::new(query),
-                    alias: alias.take(),
+                    alias: taken_alias,
                     sample: None,
                 };
                 Ok(())

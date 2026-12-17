@@ -46,6 +46,17 @@ use super::log::{crc32c, Wal};
 use super::state::ReplState;
 use crate::error::{Error, Result};
 
+/// Re-wrap an error with snapshot-capture context, preserving the
+/// io error kind (NotFound stays NotFound) so a vanished-file race
+/// names the exact site instead of a bare "No such file or
+/// directory" in the node log.
+fn snap_io_ctx(e: Error, ctx: String) -> Error {
+    match e {
+        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), format!("{ctx}: {io}"))),
+        other => Error::Io(std::io::Error::other(format!("{ctx}: {other}"))),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotEntry {
     pub path: String, // relative, '/'-separated
@@ -213,6 +224,17 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
     //   of an *unlisted* tx avoids resurrecting crashed payloads).
     rel.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
+        // Derived-index sidecar temp files: background sidx/gidx
+        // builds write `<name>.sidx.tmp` / `<col>.gidx.tmp` and
+        // rename into place, so the temp name seen by the walk can
+        // vanish before the capture read (Io NotFound aborting the
+        // whole snapshot). The temp bytes are never snapshot data,
+        // and the renamed sidecar is a derived cache the follower
+        // rebuilds from the `.indexes/*.sql` definition (or finds
+        // already renamed in the same walk) — always skipped.
+        if s.ends_with(".sidx.tmp") || s.ends_with(".gidx.tmp") {
+            return true;
+        }
         if s == ".tx"
             || s.starts_with(".seal-")
             || s.starts_with(".compress-tmp-")
@@ -375,7 +397,9 @@ pub fn create_snapshot(
             Err(p) => p.into_inner(),
         };
         for handle in catalog.values() {
-            handle.flush_disk()?;
+            handle
+                .flush_disk()
+                .map_err(|e| snap_io_ctx(e, format!("flush_disk({})", handle.name())))?;
             if handle.is_in_memory() {
                 continue;
             }
@@ -402,11 +426,16 @@ pub fn create_snapshot(
             // still-open COPY may have a map entry before it shows
             // in list_dates): the manifest `visible` section must
             // describe every partition the copy truncates.
-            let mut dates: BTreeSet<crate::types::Date> =
-                handle.list_dates()?.into_iter().collect();
+            let mut dates: BTreeSet<crate::types::Date> = handle
+                .list_dates()
+                .map_err(|e| snap_io_ctx(e, format!("list_dates({})", handle.name())))?
+                .into_iter()
+                .collect();
             dates.extend(handle.visible_map_snapshot().keys().copied());
             for date in dates {
-                let visible = handle.row_count_for_date(date)? as u64;
+                let visible = handle.row_count_for_date(date).map_err(|e| {
+                    snap_io_ctx(e, format!("row_count_for_date({},{date})", handle.name()))
+                })? as u64;
                 visible_section.push(SnapshotVisible {
                     table: handle.name().to_string(),
                     date: date.to_string(),
@@ -479,7 +508,8 @@ pub fn create_snapshot(
         fs::remove_dir_all(dest_dir)?;
     }
     fs::create_dir_all(dest_dir)?;
-    let files = walk_files(&root)?;
+    let files =
+        walk_files(&root).map_err(|e| snap_io_ctx(e, "walk_files(snapshot root)".to_string()))?;
     // DELETE staging exclusion (design §14.2 interim rule, no A4
     // open-tx manifest yet): `.del-<txid>.bm.tmp` staging and
     // `.deleted.tmp` are never data; a published-candidate
@@ -562,10 +592,26 @@ pub fn create_snapshot(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if fname.ends_with(".bm.tmp")
-            || fname == ".deleted.tmp"
-            || fname.ends_with(".bin.tmp")
-            || fname == ".updated.tmp"
+        let rel_s = rel_string(&root, &file);
+        // Transient atomic-write staging files are never snapshot
+        // content: the writers (`write_sidecar` for `.sidx`,
+        // group-index persistence for `.gidx`, partitioned-index
+        // persistence for `.parted`) publish by tmp+rename OUTSIDE
+        // the snapshot locks (lazy/background index builds), so a
+        // staging file listed here can be renamed away before the
+        // captured read below — the ENOENT that permanently
+        // fail-stopped Raft nodes. Skip the known staging suffixes
+        // at walk time. A trunc-capped live file is never skipped:
+        // a validated column name may legitimately end in one of
+        // these suffixes, and its visible prefix is snapshot data.
+        if !trunc_limits.contains_key(&rel_s)
+            && (fname.ends_with(".bm.tmp")
+                || fname == ".deleted.tmp"
+                || fname.ends_with(".bin.tmp")
+                || fname == ".updated.tmp"
+                || fname.ends_with(".sidx.tmp")
+                || fname.ends_with(".gidx.tmp")
+                || fname.ends_with(".parted.tmp"))
         {
             continue;
         }
@@ -581,7 +627,6 @@ pub fn create_snapshot(
         {
             continue;
         }
-        let rel_s = rel_string(&root, &file);
         let is_pointer_or_payload = fname == crate::partition::DELETED_POINTER_FILE
             || fname == crate::partition::UPDATED_POINTER_FILE
             || fname.starts_with(".del-")
@@ -612,10 +657,33 @@ pub fn create_snapshot(
                     Err(e) => return Err(e.into()),
                 }
             } else {
-                CopyBytes::Captured(fs::read(&file)?)
+                match fs::read(&file) {
+                    Ok(bytes) => CopyBytes::Captured(bytes),
+                    // Transient staging file whose writer renamed it
+                    // away between the walk and this read (sidecar
+                    // tmp+rename publishers run outside the snapshot
+                    // locks). Unpublished staging is not snapshot
+                    // content, so skipping it is exact; any other
+                    // vanished file stays a hard error. Deliberately
+                    // NOT a blanket `*.tmp` skip at plan time: live
+                    // column files may end in `.tmp` (dotted names
+                    // are valid) and ride the trunc-capped path.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound && rel_s.ends_with(".tmp") =>
+                    {
+                        eprintln!(
+                            "esuyo-server: snapshot plan: skipping vanished staging file {rel_s}"
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(snap_io_ctx(e.into(), format!("captured read {rel_s}"))),
+                }
             }
         } else {
-            CopyBytes::Captured(fs::read(&file)?)
+            CopyBytes::Captured(
+                fs::read(&file)
+                    .map_err(|e| snap_io_ctx(e.into(), format!("captured read {rel_s}")))?,
+            )
         };
         plan.push(CopyItem {
             rel,
@@ -660,7 +728,12 @@ pub fn create_snapshot(
                     Err(e) if item.vanish_ok && e.kind() == std::io::ErrorKind::NotFound => {
                         continue
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        return Err(snap_io_ctx(
+                            e.into(),
+                            format!("phase2 open {} (vanish_ok={})", item.rel_s, item.vanish_ok),
+                        ))
+                    }
                 };
                 let mut buf = Vec::new();
                 // Read in slices and yield between them while an
@@ -1636,6 +1709,17 @@ mod tests {
             "cluster alter tmp skipped"
         );
         assert!(is_skipped_rel(journal, &open), "standalone journal skipped");
+        // Derived-index sidecar temps (background sidx/gidx builds,
+        // write tmp + rename): never snapshot data, and the temp can
+        // vanish between walk and capture.
+        let sidx_tmp = Path::new("2026.12.11/trades/ix_sym.sidx.tmp");
+        let gidx_tmp = Path::new("2026.12.11/trades/sym.gidx.tmp");
+        let sidx_final = Path::new("2026.12.11/trades/ix_sym.sidx");
+        let gidx_final = Path::new("2026.12.11/trades/sym.gidx");
+        assert!(is_skipped_rel(sidx_tmp, &open), "sidx tmp skipped");
+        assert!(is_skipped_rel(gidx_tmp, &open), "gidx tmp skipped");
+        assert!(!is_skipped_rel(sidx_final, &open), "sidx final included");
+        assert!(!is_skipped_rel(gidx_final, &open), "gidx final included");
         assert!(!is_skipped_rel(live, &open), "live column file included");
         assert!(
             is_skipped_rel(seg, &HashSet::new()),

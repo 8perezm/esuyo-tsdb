@@ -231,11 +231,14 @@ fn expressions_and_scalar_functions() {
         assert_eq!(&text_rows(&engine, sql), expected, "SQL: {sql}");
     }
 
-    // Float8 division by zero is IEEE infinity, not an error. N5 makes
-    // bare `1.0` numeric (where division by zero is an error), so cast
-    // explicitly to keep testing the float path.
-    let rows = value_rows(&engine, "SELECT 1.0::double / 0.0::double");
-    assert!(matches!(rows[0][0], Value::Float(f) if f.is_infinite() && f > 0.0));
+    // Float8 division by zero errors 22012 in PostgreSQL (only NaN/0
+    // is NaN). Cast explicitly to keep testing the float path.
+    assert!(matches!(
+        engine.execute("SELECT 1.0::double / 0.0::double"),
+        Err(Error::DivisionByZero)
+    ));
+    let rows = value_rows(&engine, "SELECT 'NaN'::double / 0.0::double");
+    assert!(matches!(rows[0][0], Value::Float(f) if f.is_nan()));
     // Numeric division by zero errors, as in PostgreSQL.
     assert!(matches!(
         engine.execute("SELECT 1.0 / 0.0"),
@@ -2240,17 +2243,17 @@ fn float_typed_arithmetic_over_numeric_operands() {
                 vec![None],
             ]
         );
-        // Float division by zero is NaN, reported as NULL.
-        assert_eq!(
-            value_rows(
-                engine,
-                "SELECT (bsz * CAST(1.0 AS double)) / (bsz + asz) FROM q ORDER BY ts"
-            ),
-            vec![
-                vec![Value::Float(0.25)],
-                vec![Value::Float(0.75)],
-                vec![Value::Null],
-            ]
+        // Float division by zero over `q` (third row: 0.0 / 0) is a
+        // 22012 error, exactly as in PostgreSQL `float8div` (the
+        // `NaN / 0 = NaN` case aside) and as in the scalar kernel
+        // (`check_float_divisor`). The typed kernel mirrors the
+        // scalar path here; it does not report NaN-as-NULL.
+        let err = engine
+            .execute("SELECT (bsz * CAST(1.0 AS double)) / (bsz + asz) FROM q ORDER BY ts")
+            .expect_err("float division by zero must error");
+        assert!(
+            matches!(err, Error::DivisionByZero),
+            "expected DivisionByZero, got {err:?}"
         );
         // Real-typed result over a numeric operand rounds once to f32.
         assert_eq!(
