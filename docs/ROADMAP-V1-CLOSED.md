@@ -6,7 +6,7 @@ accepted or decided it, or when it was proven not a bug. One line per closed
 item: date closed, short title, severity, evidence. No open finding is moved
 here. Process notes that are now rules are logged the same way.
 
-## Closed findings (52)
+## Closed findings (71)
 
 | Date closed | Short title | Sev | Evidence |
 |---|---|---|---|
@@ -62,6 +62,25 @@ here. Process notes that are now rules are logged the same way.
 | 2026-12-16 | Weighted aggregates with `WHERE false`; `avg(a*1.0/(a+b))` 80x slower | M | `eac19b1`; `43978b4` finance acceptance fixes |
 | 2026-12-16 | Debug vs release speed comparison (process) | process | `docs/durability-perf.md` section 1; rule in `docs/AGENT-ORCHESTRATION.md` section 11 |
 | 2026-12-16 | Workers deleting each other's test executables; server disk full | process | `docs/AGENT-ORCHESTRATION.md` sections 6 and 11 (one target per worker, suite slots) |
+| 2026-12-17 | `mem_insert_during_scan_survives` collides through the global pause hook | L | `f945194`; root-scoped pause, serial lock; `docs/review-flaky-tests2.md` (0/200 after) |
+| 2026-12-17 | `INSERT ... VALUES` literals bypass the parser memory budget; 1M-row VALUES peak | L | `f945194`; `tests/memlimit.rs::insert_values_literals_are_charged_to_query_memory_limit`; `docs/review-limits-batch2.md` |
+| 2026-12-17 | Two flaky checkpoint/bit-rot lib tests (process-global epoch-marker fault) | L | `f945194`; serial lock over 6 tests; `docs/review-flaky-tests2.md` (0/200 after) |
+| 2026-12-17 | Two flaky lib tests at the network-branch gate (chunked delete marker, sampled prefix) | M | `f945194`; same fix; `docs/review-flaky-tests2.md` |
+| 2026-12-17 | `SET` accepts any name silently; `admin snapshot` advertised but rejected | L | `f945194`; `tests/set_validation.rs`, `tests/pg_user_settable.txt` (201 PG 18.7 names); `docs/review-limits-batch2.md` (matrix 0 refused-but-accepted) |
+| 2026-12-17 | `replay_end_checkpoint_does_not_synced_past_queued_seal_record` flaky under load | L | `f945194`; `docs/review-flaky-tests2.md` (main 10/20 failed, fix 0/100) |
+| 2026-12-17 | SCRAM salt oracle (known vs unknown user salt) | M | already on main: `stable_scram_salt`; `tests/auth_hardening.rs::scram_unknown_user_runs_full_mock_challenge`; `docs/limits-batch.md` |
+| 2026-12-17 | Memory limits not charged for unique-index builds and dense `SAMPLE BY` buffers | M | `f945194`; `tests/memlimit.rs::create_unique_index_key_materialisation_is_charged`; SAMPLE BY was already charged |
+| 2026-12-17 | `BACKUP` failed in 69% of first attempts under mixed load (manifest entries missing from staging) | H | `7a1a45d`; `docs/review-backup6.md` (500/500 churn rounds, `stress_nasty` 200, `stress_and_sql` 200) |
+| 2026-12-17 | After `ALTER ... ADD COLUMN` on a `CLUSTER BY` table every `BACKUP` failed until restart | H | `7a1a45d`; `docs/review-backup6.md`, `tests/backup_online.rs` |
+| 2026-12-17 | Incremental backup resurrected files deleted between links | H | `7a1a45d`; `docs/review-backup5.md`, `docs/review-backup6.md` |
+| 2026-12-17 | `BACKUP` inside an explicit transaction shipped staged rows that restore as committed after `ROLLBACK` | H | `7a1a45d`; `docs/review-backup5.md` (refused with `25001`-class error) |
+| 2026-12-17 | WAL archiver froze the active segment at its first copy; PITR beyond about seq 152 refused | H | `7a1a45d`; `docs/review-backup5.md` |
+| 2026-12-17 | PITR replayed a foreign timeline's WAL without a lineage check | H | `7a1a45d`; `docs/review-backup5.md` |
+| 2026-12-17 | New Raft cluster bootstrapped from a backup never converged / never elected a leader | H | `7a1a45d`; cluster_rounds 30/30 and cluster_special 9/9 in `docs/review-backup6.md` |
+| 2026-12-17 | Restoring a follower backup into a new follower or live node froze at the backup's seq (WAL floor) | H | `7a1a45d`; `docs/review-backup5.md` |
+| 2026-12-17 | Backup copied a truncated or zeroed column file silently; `verify --deep` passed | M | `7a1a45d`; source checksums, sealed all-zero refusal; `docs/review-backup6.md` (zeroed sealed partition refused and named) |
+| 2026-12-17 | Apply-state poisoning on any replica: shared `.checksums.tmp` staging name | H | `7a1a45d`; unit test `checksums_concurrent_writers_never_steal_staging_file` fails before, passes after; main 9/20 poisoned, fix 0/40 (`docs/review-backup6.md`) |
+| 2026-12-17 | Online backup round 2 had no re-review and gate runs | ? | `docs/review-backup5.md`, `docs/review-backup6.md` (clippy, targeted x3, suite 2,346/0) |
 
 ## Finished job history (moved from the ROADMAP-V1 job table)
 

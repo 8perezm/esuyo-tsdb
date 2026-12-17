@@ -1071,6 +1071,32 @@ impl Engine {
             // overlap with already-applied column data idempotent).
             return Ok(());
         }
+        // Restored-backup / snapshot-installed shape (manual mode):
+        // the tree is complete through the snapshot base
+        // (`applied_seq == snap_base_seq`) but the WAL directory is
+        // empty — restore ships no WAL, and a snapshot install's
+        // `reset_to` is in-memory only, so a reopened WAL starts at
+        // seq 1 while the leader's tail starts at `applied + 1`.
+        // Every tail record then fails `append_at` as a gap
+        // ("expected seq 1, got {applied+1}") and the node wedges
+        // at the base seq forever (round-3 review:
+        // `follower-backup-into-new-follower-converges`,
+        // `restore-onto-live-cluster-node`, both frozen with
+        // `wal_last_seq=0`). Raft mode handles the same shape in
+        // `seed_backup_log_base`; here, reset the empty WAL's floor
+        // to the snapshot base so the next append is `applied + 1`.
+        // The shape is exact: empty WAL, positive base, base ==
+        // applied. A node with retained records, or whose applied
+        // watermark has moved past its base, is untouched.
+        if let Some(wal) = state.wal() {
+            if wal.last_seq() == 0 {
+                if let Some((base_seq, _, _)) = state.snapshot_base() {
+                    if base_seq > 0 && base_seq == state.applied_seq() {
+                        wal.reset_to(base_seq)?;
+                    }
+                }
+            }
+        }
         self.replay_wal()?;
         let _ = state.apply_retention();
         Ok(())
@@ -1949,6 +1975,14 @@ impl Engine {
                 full: vacuum.full,
             });
         }
+        if let Some(backup) = extras.backup.take() {
+            return Ok(plan::LogicalPlan::Backup {
+                dest: backup.dest,
+                incremental_from: backup.incremental_from,
+                rate_limit_mb_s: backup.rate_limit_mb_s,
+                allow_corrupt: backup.allow_corrupt,
+            });
+        }
         if let Some(alter) = extras.alter.take() {
             return plan::plan_alter_spec(self, alter);
         }
@@ -2047,6 +2081,16 @@ impl Engine {
                 let sid = sequences::current_session_id();
                 self.explicit_tx_non_tx_statement(sid, what, token.as_deref())?;
             }
+            // HIGH-4: BACKUP inside an explicit transaction block
+            // is refused (SQLSTATE 25001, like PostgreSQL's BACKUP/
+            // VACUUM-class non-transactional commands) BEFORE any
+            // publish-first staging flush: a backup must never ship
+            // staged rows a later ROLLBACK would erase.
+            if extras.backup.is_some() {
+                return Err(crate::Error::InExplicitTransaction(
+                    "BACKUP cannot run inside a transaction block".to_string(),
+                ));
+            }
         }
         // Phase 7a: SEAL TABLE was rewritten to a dummy SELECT by the
         // pre-parser; dispatch it as its own plan kind here.
@@ -2071,6 +2115,16 @@ impl Engine {
                 tables: vacuum.tables,
                 date: vacuum.date,
                 full: vacuum.full,
+            };
+            let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
+            return Ok((result, stats));
+        }
+        if let Some(backup) = extras.backup.take() {
+            let plan = plan::LogicalPlan::Backup {
+                dest: backup.dest,
+                incremental_from: backup.incremental_from,
+                rate_limit_mb_s: backup.rate_limit_mb_s,
+                allow_corrupt: backup.allow_corrupt,
             };
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
@@ -2220,6 +2274,13 @@ impl Engine {
                                 .map(|h| !h.is_in_memory())
                                 .unwrap_or(false)
                         }) => {}
+                plan::LogicalPlan::Backup { .. } => {
+                    // HIGH-4 (planned-form defence in depth; the
+                    // extras path above is the live route).
+                    return Err(crate::Error::InExplicitTransaction(
+                        "BACKUP cannot run inside a transaction block".to_string(),
+                    ));
+                }
                 other => {
                     let what = match other {
                         plan::LogicalPlan::Create { .. } => "CREATE TABLE",
@@ -2229,6 +2290,7 @@ impl Engine {
                         plan::LogicalPlan::Seal { .. } => "SEAL TABLE",
                         plan::LogicalPlan::Compress { .. } => "COMPRESS",
                         plan::LogicalPlan::Vacuum { .. } => "VACUUM",
+                        plan::LogicalPlan::Backup { .. } => "BACKUP",
                         plan::LogicalPlan::Alter(_) => "ALTER TABLE",
                         plan::LogicalPlan::RenameTable { .. } => "RENAME TABLE",
                         plan::LogicalPlan::Insert(_) => "INSERT into a keyed table",

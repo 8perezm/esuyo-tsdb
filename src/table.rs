@@ -1254,7 +1254,8 @@ impl Table {
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&col_path)?;
+                .open(&col_path)
+                .map_err(|e| crate::error::io_path(e, &col_path))?;
             let mut offsets_len = file.metadata().map(|m| m.len()).unwrap_or(0);
             if definition.is_variable_numeric() {
                 let blob_path = PathBuf::from(crate::types::var_blob_file_name(

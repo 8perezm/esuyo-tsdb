@@ -305,6 +305,25 @@ impl crate::Engine {
                 name: "QUERY PLAN".to_string(),
                 ty: SqlType::Text,
             }],
+            LogicalPlan::Backup { .. } => [
+                "dest",
+                "wal_seq",
+                "term",
+                "files",
+                "bytes",
+                "source_corrupt",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ResultColumnDesc {
+                name: name.to_string(),
+                ty: if i == 0 || i == 5 {
+                    SqlType::Text
+                } else {
+                    SqlType::Long
+                },
+            })
+            .collect(),
             LogicalPlan::Insert(insert) => insert
                 .returning
                 .iter()
@@ -6155,18 +6174,29 @@ fn shape_tokens(sql: &str) -> Vec<ShapeTok<'_>> {
 
 /// Measured parser-AST cost model for query-shape `VALUES` lists
 /// (round 4, B2). A 1M-row single-column list peaks at ~3.3 GB RSS
-/// (review-wirefuzz4 matrix: 100k rows ~330 MB, 1M rows ~3.3 GB),
+/// (review-wirefuzz4 matrix: 100k rows ~330 MB, 1M rows ~3.3 GB;
+/// re-measured 2026-12-17: VmHWM 3,369,704 kB for 1M rows),
 /// i.e. ~3.3 kB per row/cell for narrow literal rows - the
 /// `Vec<Vec<Expr>>` sqlparser AST, which the old flat-plan charge
 /// (~40 B/cell) missed entirely. The estimate is
 /// `rows * VALUES_AST_BYTES_PER_ROW + atoms_in_rows *
-/// VALUES_AST_BYTES_PER_ATOM + atom_text_bytes`, deliberately a
-/// little conservative (a 1M x 1 list estimates ~3.6 GB against a
-/// measured ~3.3 GB peak). The same constants drive the real
-/// charge in `plan_values_query`, so the pre-parse refusal and the
-/// planning charge agree.
+/// VALUES_AST_BYTES_PER_ATOM + atom_text_bytes`.
+///
+/// Limits-batch (2026-12-17): the per-atom constant is raised from
+/// 3072 to 4096 so the *total* peak (AST + flat plan + execution
+/// copies coexisting) is covered, not just the AST alone. At the
+/// old constants a 1M x 1 list estimated 3.585 GB and was *allowed*
+/// under the default 4 GiB per-query budget, allocating its full
+/// ~3.3 GB. Now it estimates ~4.6 GB and is refused with `53200`
+/// before the AST is built on any host whose default budget is the
+/// 4 GiB cap (RAM >= 32 GiB); on a 16 GiB host (2 GiB budget) a 1M
+/// list was already refused and ~450k narrow rows still fit.
+/// 100k narrow rows (~460 MB estimate) still pass everywhere.
+/// The same constants drive the real charge in
+/// `plan_values_query` (and `plan_insert`), so the pre-parse
+/// refusal and the planning charge agree.
 pub(crate) const VALUES_AST_BYTES_PER_ROW: u64 = 512;
-pub(crate) const VALUES_AST_BYTES_PER_ATOM: u64 = 3_072;
+pub(crate) const VALUES_AST_BYTES_PER_ATOM: u64 = 4_096;
 
 /// B2 (round 3): refuse an over-cap `VALUES` list from the token
 /// stream, BEFORE the parser allocates the row AST. One
@@ -10913,10 +10943,12 @@ mod tests {
     #[test]
     fn values_ast_estimate_matches_measured_cost_model() {
         // Round 4 (B2): the pre-parse estimate must be in the
-        // measured ballpark (~3.3 kB per narrow row; the model is
-        // rows*512 + atoms*3072 + atom bytes = 3585 B/row here) so
+        // measured ballpark (limits-batch raised the per-atom
+        // constant to 4096 to cover AST + plan + execution peak:
+        // rows*512 + atoms*4096 + atom bytes = ~4609 B/row here) so
         // a 1 MiB budget refuses a large list before the AST is
-        // built, while a default-sized budget allows 1M rows.
+        // built, and a 1M-row list exceeds even the default 4 GiB
+        // budget (refused early instead of allocating ~3.3 GB).
         let mut sql = String::from("WITH v(a) AS (VALUES ");
         for i in 0..10_000 {
             if i > 0 {
@@ -10927,7 +10959,7 @@ mod tests {
         sql.push_str(") SELECT count(*) FROM v");
         let est = validate_sql_text_shape_estimate(&sql).expect("valid shape");
         assert!(
-            est > 10_000 * 3_000 && est < 10_000 * 4_000,
+            est > 10_000 * 4_000 && est < 10_000 * 5_000,
             "estimate for 10k narrow rows: {est}"
         );
         // No VALUES list -> no AST estimate.
@@ -10939,7 +10971,7 @@ mod tests {
         let wide = "VALUES (1,2,3,4), (5,6,7,8)";
         let est_wide = validate_sql_text_shape_estimate(wide).expect("valid shape");
         assert!(
-            est_wide > 8 * 3_000 && est_wide < 8 * 4_000 + 2 * 512,
+            est_wide > 8 * 4_000 && est_wide < 8 * 5_000 + 2 * 512,
             "wide estimate: {est_wide}"
         );
     }

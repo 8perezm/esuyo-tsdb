@@ -730,7 +730,11 @@ fn replay_end_checkpoint_does_not_synced_past_queued_seal_record() {
     // then reopen: open auto-replays the WAL, applying (scheduling)
     // the seal and landing the tail appends behind it.
     let _g = tx_lock();
-    esuyo_tsdb::bg_seal::set_pause(3);
+    // Root-scoped pause: only this data root's seal job may park, so a
+    // concurrent seal from a sibling test in this binary (the pause
+    // state is process-global) can neither consume the one-shot pause
+    // nor satisfy `wait_pause` on this test's behalf.
+    esuyo_tsdb::bg_seal::set_pause_for_root(3, Some(&root));
     let (engine, _state) = repl_engine(&root, Role::Leader, "r-lost-seal");
     assert!(
         esuyo_tsdb::bg_seal::wait_pause(3, std::time::Duration::from_secs(10)),

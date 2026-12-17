@@ -1491,37 +1491,23 @@ fn memmem(haystack: &[u8], needle: &[u8]) -> bool {
 // CRC32C (streaming; same Castagnoli polynomial as the WAL)
 // ---------------------------------------------------------------------------
 
-const fn build_crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0x82F6_3B78;
-            } else {
-                crc >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-}
-
-static CRC_TABLE: [u32; 256] = build_crc_table();
-
-/// Streaming CRC32C hasher.
+/// Streaming CRC32C hasher. Delegates to the partition module's
+/// hasher, which is hardware-accelerated (SSE4.2 `crc32` instruction)
+/// where available and bit-identical to the software table loop this
+/// type used before (round-5 HIGH B: the byte-at-a-time loop cost
+/// ~92 MB/s, which dominated the backup checksum pass). The values
+/// are unchanged — same Castagnoli polynomial, same init/final XOR —
+/// so every on-disk CRC and manifest format stays compatible.
 #[derive(Debug, Clone)]
 pub struct Crc32c {
-    state: u32,
+    inner: crate::partition::Crc32cStream,
 }
 
 impl Default for Crc32c {
     fn default() -> Self {
-        Self { state: 0xFFFF_FFFF }
+        Self {
+            inner: crate::partition::Crc32cStream::new(),
+        }
     }
 }
 
@@ -1531,16 +1517,11 @@ impl Crc32c {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        let mut crc = self.state;
-        for &b in data {
-            let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-            crc = CRC_TABLE[idx] ^ (crc >> 8);
-        }
-        self.state = crc;
+        self.inner.update(data);
     }
 
     pub fn finish(&self) -> u32 {
-        self.state ^ 0xFFFF_FFFF
+        self.inner.finish()
     }
 }
 
@@ -1549,6 +1530,338 @@ pub fn crc32c(data: &[u8]) -> u32 {
     let mut h = Crc32c::new();
     h.update(data);
     h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 (MED-2): backup integrity against a writer to the backup
+// store. CRC32C is linear and trivially collidable (a 4-byte patch
+// restores any recorded CRC), so v3 manifests also record a SHA-256
+// per file and plain verify/restore check it when present.
+// Implemented here directly: `sha2` is an existing dependency but is
+// gated behind the `server` feature, and `ops` is compiled in every
+// feature combination — a small self-contained implementation keeps
+// `--no-default-features` builds covered with no new dependency.
+// ---------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Streaming SHA-256 hasher (see the MED-2 note above).
+#[derive(Debug, Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Sha256 {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+        );
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            Self::compress(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finish(&self) -> [u8; 32] {
+        let mut h = self.clone();
+        let bit_len = h.total_len.wrapping_mul(8);
+        h.update(&[0x80]);
+        while h.buf_len != 56 {
+            h.update(&[0]);
+        }
+        h.update(&bit_len.to_be_bytes());
+        let mut out = [0u8; 32];
+        for (i, word) in h.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    /// Lowercase hex digest.
+    pub fn finish_hex(&self) -> String {
+        h_to_hex(&self.finish())
+    }
+}
+
+fn h_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// One-shot SHA-256 hex digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finish_hex()
+}
+
+// ---------------------------------------------------------------------------
+// Backup destination locking (MED-1), staging sweep (LOW-2), file
+// modes (LOW-3)
+// ---------------------------------------------------------------------------
+
+/// Scoped per-destination lock (MED-1): concurrent backups to the
+/// same destination serialise (keyed by resolved-lexical path in a
+/// process-global map whose entries live forever), so a failing
+/// sibling's cleanup can never delete a completed backup.
+#[allow(dead_code)] // guard held for its Drop side effect (unlock)
+struct DestLock<'a>(std::sync::MutexGuard<'a, ()>);
+
+fn lock_backup_dest(dest: &Path) -> DestLock<'static> {
+    // SAFETY of the 'static transmute: the per-destination
+    // `Arc<Mutex<()>>` is stored in the global map forever (entries
+    // are never removed), so the lock it points to outlives every
+    // guard. The map mutex is only held long enough to clone the
+    // Arc.
+    static DEST_LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = DEST_LOCKS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let key = resolved_lexical(dest);
+    let arc = {
+        let mut g = map.lock().unwrap_or_else(|p| p.into_inner());
+        g.entry(key)
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+            .clone()
+    };
+    let guard = arc.lock().unwrap_or_else(|p| p.into_inner());
+    let guard: std::sync::MutexGuard<'static, ()> = unsafe {
+        std::mem::transmute::<std::sync::MutexGuard<'_, ()>, std::sync::MutexGuard<'static, ()>>(
+            guard,
+        )
+    };
+    DestLock(guard)
+}
+
+/// Unique suffix for temp names (manifest tmp, archive tmp): pid +
+/// wall-clock nanos + a process counter, so concurrent backups in
+/// one server never share a temp path (MED-1).
+fn unique_tmp_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{}-{nanos:x}-{n}", std::process::id())
+}
+
+/// Whether `pid` is a live process (unix `kill(pid, 0)`); on
+/// non-unix targets conservatively reports "alive" so orphan
+/// staging is never swept speculatively there.
+fn pid_alive(pid: u64) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u64 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        // EPERM means the process exists but is owned by someone else.
+        err.raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Sweep orphan backup staging trees in `parent` (LOW-2): entries
+/// named `.<name>.staging-<pid>-<ts>` (written by `backup_online`)
+/// whose embedded pid is dead are leftovers of a killed backup —
+/// remove them. Live-pid (or unparseable) entries are untouched, so
+/// a concurrent process's in-flight backup is never disturbed.
+/// Best-effort: sweep failures never fail the caller's operation.
+pub fn cleanup_orphan_backup_staging(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix('.') else {
+            continue;
+        };
+        let Some(idx) = rest.find(".staging-") else {
+            continue;
+        };
+        let pid_s = &rest[idx + ".staging-".len()..];
+        let pid_digits: String = pid_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if pid_digits.is_empty() {
+            continue;
+        }
+        let Ok(pid) = pid_digits.parse::<u64>() else {
+            continue;
+        };
+        if pid_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Tighten a file's mode to `0600` (unix; no-op elsewhere). Backup
+/// trees hold full data copies, so they must not follow a permissive
+/// process umask into world-readability (LOW-3).
+fn set_file_mode_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Tighten a directory's mode to `0700` (unix; no-op elsewhere).
+fn set_dir_mode_0700(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// `create_dir_all` with `0700` on every directory it creates
+/// (pre-existing directories keep their mode — only the tree this
+/// backup creates is tightened recursively by
+/// [`tighten_tree_modes`] where a whole tree is produced at once).
+fn create_dir_0700(path: &Path) -> OpsResult<()> {
+    fs::create_dir_all(path)?;
+    set_dir_mode_0700(path);
+    Ok(())
+}
+
+/// Recursively set `0700` on directories and `0600` on files under
+/// `root` (inclusive). Used on freshly produced backup/restore
+/// trees so shipped modes never depend on the server umask (LOW-3).
+fn tighten_tree_modes(root: &Path) {
+    fn visit(dir: &Path) {
+        set_dir_mode_0700(dir);
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                visit(&p);
+            } else if p.is_file() {
+                set_file_mode_0600(&p);
+            }
+        }
+    }
+    if root.is_dir() {
+        visit(root);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1570,6 +1883,36 @@ pub struct BackupReport {
     pub dest: PathBuf,
     pub files: usize,
     pub bytes: u64,
+    /// WAL position (blocked-durable applied seq) an online backup
+    /// was cut at; `None` for offline backups.
+    pub wal_seq: Option<u64>,
+    pub term: Option<u64>,
+    /// Column files verified against their `.checksums` sidecar at
+    /// backup time (prefix CRC matched the recorded checkpointed
+    /// length).
+    pub source_verified_files: usize,
+    /// Partition directories with no `.checksums` sidecar (never
+    /// checkpointed/sealed, or pre-F3 trees): shipped unverified.
+    pub source_unverified_partitions: usize,
+    /// Column files only partially verified against their sidecar:
+    /// the recorded prefix matched but bytes beyond the recorded
+    /// (checkpointed) length were not covered (stale sidecar tail /
+    /// post-checkpoint appends), or the file has no sidecar entry at
+    /// all (stale sidecar missing the entry). Reported honestly so
+    /// `source_verified_files` is never read as full coverage
+    /// (round-5 MED-2).
+    pub source_partially_verified_files: usize,
+    /// Bytes actually verified (sum of recorded prefix lengths whose
+    /// CRC matched).
+    pub source_verified_bytes: u64,
+    /// Total bytes of the examined column files (actual lengths;
+    /// for a missing recorded file, its recorded length). Compare
+    /// with `source_verified_bytes` for coverage.
+    pub source_total_bytes: u64,
+    /// Source column files that failed their sidecar check. Empty
+    /// unless the backup was taken with allow-corrupt; each entry is
+    /// `"<rel> (<detail>)"` and is also recorded in the manifest.
+    pub source_corrupt_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1584,6 +1927,30 @@ pub struct VerifyReport {
     pub src: PathBuf,
     pub files: usize,
     pub bytes: u64,
+    pub wal_seq: Option<u64>,
+    pub term: Option<u64>,
+    pub kind: String,
+    /// Source-corruption marks recorded in the manifest chain at
+    /// backup time (`source_corrupt` lines). Non-empty means the
+    /// backup was taken allow-corrupt over a source whose column
+    /// files failed their `.checksums` sidecars: plain verification
+    /// still validates the backup bytes themselves, but operators
+    /// (and CLI exit codes) must treat the backup as corrupt-source.
+    pub source_corrupt: Vec<String>,
+    /// Schema-listed column files missing from the backup's
+    /// effective file set (round-5 HIGH A): plain verify refuses
+    /// these even when no `source_corrupt` mark was recorded (e.g.
+    /// backups taken before the online missing-column fix).
+    pub missing_columns: Vec<String>,
+}
+
+/// Per-table logical statistics recorded in a v2 manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableStat {
+    pub name: String,
+    pub rows: u64,
+    /// CRC32C over the sorted text rows of the table.
+    pub crc: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1591,10 +1958,43 @@ struct ManifestEntry {
     rel: String,
     size: u64,
     crc: u32,
+    /// Source mtime (unix ms) recorded at backup time (0 = unknown).
+    mtime_ms: u64,
+    /// SHA-256 hex of the file bytes (v3 manifests; empty in v1/v2
+    /// backups, which verify on CRC32C only — see MED-2).
+    sha256: String,
+    /// Incremental reference: bytes live in the parent backup, not
+    /// in this backup's `data/` tree.
+    referenced: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Manifest {
+    version: u32,
+    kind: String,
+    wal_seq: Option<u64>,
+    term: Option<u64>,
+    /// WAL lineage identity of the source timeline (v3; HIGH-6).
+    /// PITR refuses an archive whose lineage id differs.
+    lineage_id: String,
+    /// CRC32C of the encoded WAL record at `wal_seq` (v3; HIGH-6
+    /// anchor): PITR compares it against the archive's record at
+    /// the same seq when the archive carries no lineage file.
+    base_crc: Option<u32>,
+    /// Source replication mode (`"raft"`/`"manual"`, v3).
+    mode: String,
+    /// Source node id (v3, informational).
+    node_id: String,
+    tables: Vec<TableStat>,
+    incr_from: Option<String>,
+    incr_from_crc: Option<u32>,
+    /// CRC of this manifest itself (from its `end` line).
+    crc: u32,
+    /// Source-corruption marks (`source_corrupt` lines, v3): column
+    /// files that failed their `.checksums` sidecar check at backup
+    /// time. Only present on allow-corrupt backups; verify reports
+    /// them and restore refuses them unless allow-corrupt.
+    source_corrupt: Vec<String>,
     dirs: Vec<String>,
     files: Vec<ManifestEntry>,
     total_bytes: u64,
@@ -1861,35 +2261,90 @@ fn unescape_rel(s: &str) -> OpsResult<String> {
     Ok(out)
 }
 
-/// Copy `src` to `dst` streaming, computing CRC32C. Returns
-/// `(bytes_written, crc)`. The destination file is fsynced.
-fn copy_file_crc(src: &Path, dst: &Path) -> OpsResult<(u64, u32)> {
+/// `(size, crc32c, sha256hex)` of a streamed copy/read.
+type FileHash = (u64, u32, String);
+
+/// Copy `src` to `dst` streaming, computing CRC32C + SHA-256. Returns
+/// `(bytes_written, crc, sha256)`. The destination file is fsynced
+/// and tightened to `0600`.
+fn copy_file_crc(src: &Path, dst: &Path) -> OpsResult<FileHash> {
+    let (hash, _prefix) = copy_file_crc_impl(src, dst, None)?;
+    Ok(hash)
+}
+
+/// Like [`copy_file_crc`] but also returns the CRC32C of the first
+/// `prefix_len` bytes (`None` when the file ends before that many
+/// bytes). Lets the offline backup verify a column file against its
+/// `.checksums` entry *while copying it* — the same buffer feeds the
+/// copy, the manifest CRC/SHA-256 and the sidecar prefix check, so
+/// source verification adds no second read of the file (round-5
+/// HIGH B).
+fn copy_file_crc_prefix(
+    src: &Path,
+    dst: &Path,
+    prefix_len: u64,
+) -> OpsResult<(FileHash, Option<u32>)> {
+    copy_file_crc_impl(src, dst, Some(prefix_len))
+}
+
+fn copy_file_crc_impl(
+    src: &Path,
+    dst: &Path,
+    prefix_len: Option<u64>,
+) -> OpsResult<(FileHash, Option<u32>)> {
     use std::io::{Read, Write};
     let mut input = fs::File::open(src)?;
     let mut output = fs::File::create(dst)?;
+    set_file_mode_0600(dst);
     let mut hasher = Crc32c::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut prefix_hasher = Crc32c::new();
+    // Round-5 HIGH B: when the recorded prefix covers the whole file
+    // (the overwhelmingly common case — sidecar recorded length ==
+    // actual length), the prefix CRC *is* the full-file CRC: skip the
+    // second CRC pass over every byte. Only a recorded prefix
+    // strictly shorter than the file needs its own running hasher.
+    // (Offline sources are lock-held and stable, so the metadata
+    // length cannot race the copy.)
+    let src_len = fs::metadata(src).map(|m| m.len()).unwrap_or(u64::MAX);
+    let prefix_active = prefix_len.is_some_and(|len| len < src_len);
+    let mut prefix_left = prefix_len.unwrap_or(0);
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     loop {
         let n = input.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        output.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
+        let chunk = &buf[..n];
+        output.write_all(chunk)?;
+        hasher.update(chunk);
+        sha.update(chunk);
+        if prefix_active && prefix_left > 0 {
+            let take = (prefix_left.min(n as u64)) as usize;
+            prefix_hasher.update(&chunk[..take]);
+            prefix_left -= take as u64;
+        }
         total += n as u64;
     }
     backup_sync_check()?;
     output.sync_all()?;
-    Ok((total, hasher.finish()))
+    let full_crc = hasher.finish();
+    let prefix_crc = match prefix_len {
+        Some(len) if total == len => Some(full_crc),
+        Some(len) if total > len && prefix_active => Some(prefix_hasher.finish()),
+        _ => None,
+    };
+    Ok(((total, full_crc, sha.finish_hex()), prefix_crc))
 }
 
-/// CRC32C + size of an existing file, streamed.
-fn file_crc(path: &Path) -> OpsResult<(u64, u32)> {
+/// `(size, crc32c, sha256hex)` of an existing file, streamed.
+fn file_crc(path: &Path) -> OpsResult<FileHash> {
     use std::io::Read;
     let mut input = fs::File::open(path)?;
     let mut hasher = Crc32c::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     loop {
         let n = input.read(&mut buf)?;
@@ -1897,9 +2352,614 @@ fn file_crc(path: &Path) -> OpsResult<(u64, u32)> {
             break;
         }
         hasher.update(&buf[..n]);
+        sha.update(&buf[..n]);
         total += n as u64;
     }
-    Ok((total, hasher.finish()))
+    Ok((total, hasher.finish(), sha.finish_hex()))
+}
+
+/// Outcome of checking a backup source tree against the per-partition
+/// `.checksums` sidecars (round-3 MED: a corrupt column file must not
+/// be backed up silently). `corrupt` entries are
+/// `"<rel> (<detail>)"`, ready for the manifest `source_corrupt` line.
+#[derive(Debug, Clone, Default)]
+struct SourceCheck {
+    verified_files: usize,
+    unverified_partitions: usize,
+    /// Files whose recorded prefix verified but whose full contents
+    /// were not covered (actual length past the recorded checkpoint,
+    /// no sidecar entry, or a staged prefix rescued by the live
+    /// re-check): honest-coverage accounting (round-5 MED-2).
+    partially_verified_files: usize,
+    verified_bytes: u64,
+    total_bytes: u64,
+    corrupt: Vec<String>,
+}
+
+/// CRC32C of the first `len` bytes of `path`; `None` when the file
+/// ends before `len` bytes (short read).
+fn prefix_crc32c(path: &Path, len: u64) -> OpsResult<Option<u32>> {
+    use std::io::Read;
+    let mut input = fs::File::open(path)?;
+    let mut hasher = Crc32c::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = (remaining.min(buf.len() as u64)) as usize;
+        let n = input.read(&mut buf[..want])?;
+        if n == 0 {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(Some(hasher.finish()))
+}
+
+enum SidecarVerdict {
+    Ok,
+    Mismatch(u32),
+    Shorter(u64),
+    Missing,
+}
+
+/// Verdict of one column file against its recorded sidecar entry.
+fn sidecar_verdict(path: &Path, recorded_len: u64, recorded_crc: u32) -> OpsResult<SidecarVerdict> {
+    let actual_len = match fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SidecarVerdict::Missing),
+        Err(e) => return Err(OpsError::Io(e)),
+    };
+    if actual_len < recorded_len {
+        return Ok(SidecarVerdict::Shorter(actual_len));
+    }
+    match prefix_crc32c(path, recorded_len)? {
+        Some(c) if c == recorded_crc => Ok(SidecarVerdict::Ok),
+        Some(c) => Ok(SidecarVerdict::Mismatch(c)),
+        None => Ok(SidecarVerdict::Shorter(actual_len)),
+    }
+}
+
+/// Partition storage directories under `root` (dirs holding a
+/// `.schema` file), sorted.
+fn find_partition_dirs(root: &Path) -> OpsResult<Vec<PathBuf>> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> OpsResult<()> {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            entries.push(entry?.path());
+        }
+        entries.sort();
+        // Record after recursing so parents precede children only by
+        // sort order anyway; the caller sorts the final list.
+        if dir.join(".schema").is_file() {
+            out.push(dir.to_path_buf());
+        }
+        for path in entries {
+            let ft = fs::symlink_metadata(&path)?.file_type();
+            if ft.is_dir() {
+                walk(&path, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if root.is_dir() {
+        walk(root, &mut out)?;
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Column data files covered by a partition's sidecar, in schema
+/// order (each column's main file plus its `~var` blob when
+/// variable-numeric) — mirrors `partition::column_sidecar_files`.
+fn schema_column_files(schema: &[crate::types::ColumnDef]) -> Vec<String> {
+    let mut out = Vec::with_capacity(schema.len());
+    for def in schema {
+        out.push(def.name.clone());
+        if def.is_variable_numeric() {
+            out.push(crate::types::var_blob_file_name(&def.name));
+        }
+    }
+    out
+}
+
+/// Data-bearing evidence for the schema-presence rules (round-5
+/// HIGH A): any (file name, length) pair — sidecar entry or on-disk
+/// size — that proves the partition carries rows. A variable-tier
+/// offsets file is 8 bytes (`rows + 1` entries) even for an EMPTY
+/// partition, so it only counts past that sentinel; its `~var` blob
+/// counts at any non-zero length (non-empty values exist). Every
+/// other file counts at length > 0.
+fn has_data_evidence(schema_files: &[String], lengths: &[(String, u64)]) -> bool {
+    lengths.iter().any(|(name, len)| {
+        let is_var_offsets = schema_files
+            .iter()
+            .any(|n| n == &format!("{name}{}", crate::types::VAR_BLOB_SUFFIX));
+        *len > if is_var_offsets { 8 } else { 0 }
+    })
+}
+
+fn slash_rel(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Sidecar/schema metadata for one partition storage directory:
+/// everything needed to verdict its column files except the file
+/// bytes themselves (no column data is read while collecting this).
+struct PartitionSourceMeta {
+    /// Partition root relative to the tree root (holds `.schema`).
+    part_rel: PathBuf,
+    /// Storage directory relative to the tree root.
+    storage_rel: PathBuf,
+    /// `storage_rel` as a slash string ("" at the root itself).
+    rel_dir: String,
+    sidecar_rel: String,
+    compressed: bool,
+    schema_files: Vec<String>,
+    entries: Vec<(String, u64, u32)>,
+    sidecar_present: bool,
+    sidecar_malformed: Option<String>,
+}
+
+/// Collect [`PartitionSourceMeta`] for every partition under `root`
+/// (dirs holding a `.schema` file), sorted by storage path.
+fn collect_partition_metas(root: &Path) -> OpsResult<Vec<PartitionSourceMeta>> {
+    let mut out = Vec::new();
+    for dir in find_partition_dirs(root)? {
+        let storage = crate::partition::resolve_storage_dir(&dir);
+        let storage_rel = storage
+            .strip_prefix(root)
+            .map(|r| r.to_path_buf())
+            .unwrap_or_default();
+        let part_rel = dir
+            .strip_prefix(root)
+            .map(|r| r.to_path_buf())
+            .unwrap_or_default();
+        let rel_dir = slash_rel(&storage_rel);
+        let sidecar_name = crate::partition::CHECKSUMS_FILE;
+        let sidecar_rel = if rel_dir.is_empty() {
+            sidecar_name.to_string()
+        } else {
+            format!("{rel_dir}/{sidecar_name}")
+        };
+        let schema_files = crate::types::read_schema_file(&dir.join(".schema"))
+            .map(|schema| schema_column_files(&schema))
+            .unwrap_or_default();
+        let (entries, sidecar_present, sidecar_malformed) =
+            match fs::read(storage.join(sidecar_name)) {
+                Ok(bytes) => match crate::partition::parse_checksums(&bytes) {
+                    Ok(v) => (v, true, None),
+                    Err(detail) => (Vec::new(), true, Some(detail)),
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), false, None),
+                Err(e) => return Err(OpsError::Io(e)),
+            };
+        out.push(PartitionSourceMeta {
+            part_rel,
+            storage_rel,
+            rel_dir,
+            sidecar_rel,
+            compressed: crate::compression::generation_is_compressed(&storage),
+            schema_files,
+            entries,
+            sidecar_present,
+            sidecar_malformed,
+        });
+    }
+    out.sort_by(|a, b| a.storage_rel.cmp(&b.storage_rel));
+    Ok(out)
+}
+
+/// Whether the live tree's generation for a partition was replaced
+/// (or the partition dropped) after the staged snapshot was cut:
+/// the live partition root is gone, or its resolved storage
+/// directory differs from the staged one. Only meaningful with a
+/// live root (online backups); offline scans pass no live root and
+/// never consult this.
+fn live_generation_replaced(
+    meta: &PartitionSourceMeta,
+    root: &Path,
+    live_root: Option<&Path>,
+) -> bool {
+    let Some(live) = live_root else {
+        return false;
+    };
+    let _ = root;
+    let live_part = live.join(&meta.part_rel);
+    if !live_part.is_dir() {
+        return true;
+    }
+    let live_storage = crate::partition::resolve_storage_dir(&live_part);
+    match live_storage.strip_prefix(live) {
+        Ok(rel) => rel != meta.storage_rel.as_path(),
+        Err(_) => true,
+    }
+}
+
+/// One column file to verdict (a schema file and/or a sidecar entry).
+struct SourceFileJob {
+    rel_file: String,
+    staged_path: PathBuf,
+    live_path: Option<PathBuf>,
+    entry: Option<(u64, u32)>,
+    in_schema: bool,
+    compressed: bool,
+    /// The partition carries data evidence (some column file or
+    /// sidecar entry is non-empty): a missing schema file is then
+    /// corruption, while an all-empty placeholder partition may
+    /// legitimately have no column files at all.
+    has_evidence: bool,
+    live_gen_replaced: bool,
+}
+
+/// Per-file verdict of [`check_source_file`].
+#[derive(Default)]
+struct FileOutcome {
+    verified: bool,
+    partial: bool,
+    verified_bytes: u64,
+    total_bytes: u64,
+    corrupt: Option<String>,
+}
+
+/// Verdict of one column file against its sidecar entry (if any),
+/// with the online live re-check for staged-short/missing files.
+///
+/// Round-5 HIGH A: a missing/short staged file whose generation is
+/// *unchanged* in the live tree is corruption (the live re-check
+/// finds the same absence, or the live file itself is short/bad) —
+/// never silently shipped. The live re-check only rescues a staged
+/// shortfall when the live file (same generation) has since grown
+/// to the recorded length with a matching prefix, proving post-cut
+/// appends; and a generation *replaced* after the cut (new
+/// `CURRENT`, or the partition dropped) is unverified, never
+/// corrupt, so concurrent seal/vacuum/DROP of other tables cannot
+/// false-refuse a healthy backup (the snapshot capture check in
+/// `repl::snapshot` separately proves the cut-time tree itself was
+/// complete).
+fn check_source_file(job: &SourceFileJob) -> OpsResult<FileOutcome> {
+    let mut out = FileOutcome::default();
+    let actual_len = match fs::metadata(&job.staged_path) {
+        Ok(m) => Some(m.len()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(OpsError::Io(e)),
+    };
+    let Some((recorded_len, recorded_crc)) = job.entry else {
+        // No sidecar entry covers this file.
+        return match (actual_len, job.compressed) {
+            // Round-5 HIGH A: a zero-length schema column in a
+            // data-bearing partition is truncation, not an empty
+            // placeholder — the sibling columns prove rows exist.
+            // (`~var` blobs exempt: all-empty variable values
+            // legitimately produce a 0-byte blob beside non-empty
+            // offsets.) Compressed generations excluded likewise.
+            (Some(0), false)
+                if job.in_schema
+                    && job.has_evidence
+                    && !job.rel_file.ends_with(crate::types::VAR_BLOB_SUFFIX) =>
+            {
+                out.corrupt = Some(format!(
+                    "{} (zero-length column file in a data-bearing partition; listed in .schema)",
+                    job.rel_file
+                ));
+                Ok(out)
+            }
+            (Some(len), _) => {
+                out.total_bytes = len;
+                out.partial = true;
+                Ok(out)
+            }
+            (None, true) => Ok(out), // encoded raw column: legitimately absent
+            (None, false) if job.in_schema && job.has_evidence => {
+                out.corrupt = Some(format!(
+                    "{} (missing from source; listed in .schema)",
+                    job.rel_file
+                ));
+                Ok(out)
+            }
+            (None, false) => Ok(out), // empty placeholder partition
+        };
+    };
+    // Live re-check for a staged file that is missing/short.
+    let live_rescue = |out: &mut FileOutcome| -> OpsResult<()> {
+        let Some(live_path) = &job.live_path else {
+            return Ok(());
+        };
+        if job.live_gen_replaced {
+            // Generation flipped (or table dropped) after the cut:
+            // the staged bytes are the cut-time truth; absence in
+            // the live tree proves nothing about them.
+            out.partial = true;
+            return Ok(());
+        }
+        match sidecar_verdict(live_path, recorded_len, recorded_crc)? {
+            SidecarVerdict::Ok => {
+                out.verified = true;
+                out.partial = true;
+                out.verified_bytes = actual_len.unwrap_or(0).min(recorded_len);
+            }
+            SidecarVerdict::Missing => {
+                out.corrupt = Some(format!(
+                    "{} (recorded in .checksums but missing from source)",
+                    job.rel_file
+                ));
+            }
+            SidecarVerdict::Shorter(actual) => {
+                out.corrupt = Some(format!(
+                    "{} (shorter than recorded in .checksums: {actual} < {recorded_len} bytes)",
+                    job.rel_file
+                ));
+            }
+            SidecarVerdict::Mismatch(c) => {
+                out.corrupt = Some(format!(
+                    "{} (prefix CRC mismatch vs .checksums: recorded {recorded_crc:08x} \
+                     over {recorded_len} bytes, computed {c:08x})",
+                    job.rel_file
+                ));
+            }
+        }
+        Ok(())
+    };
+    match actual_len {
+        None => {
+            if job.compressed {
+                // Compressed generations legitimately have no raw
+                // column files (see verify_partition_checksums_report).
+                return Ok(out);
+            }
+            if recorded_len == 0 {
+                return Ok(out); // recorded empty: absent file is a 0-byte file
+            }
+            out.total_bytes = recorded_len;
+            if job.live_path.is_some() {
+                live_rescue(&mut out)?;
+            } else {
+                out.corrupt = Some(format!(
+                    "{} (recorded in .checksums but missing from source)",
+                    job.rel_file
+                ));
+            }
+            Ok(out)
+        }
+        Some(len) => {
+            out.total_bytes = len;
+            if len < recorded_len {
+                if job.live_path.is_some() {
+                    live_rescue(&mut out)?;
+                } else {
+                    out.corrupt = Some(format!(
+                        "{} (shorter than recorded in .checksums: {len} < {recorded_len} bytes)",
+                        job.rel_file
+                    ));
+                }
+                return Ok(out);
+            }
+            match prefix_crc32c(&job.staged_path, recorded_len)? {
+                Some(c) if c == recorded_crc => {
+                    out.verified = true;
+                    out.verified_bytes = recorded_len;
+                    out.partial = len > recorded_len;
+                }
+                Some(c) => {
+                    out.corrupt = Some(format!(
+                        "{} (prefix CRC mismatch vs .checksums: recorded {recorded_crc:08x} \
+                         over {recorded_len} bytes, computed {c:08x})",
+                        job.rel_file
+                    ));
+                }
+                None => {
+                    // Shrank underfoot between stat and read.
+                    if job.live_path.is_some() {
+                        live_rescue(&mut out)?;
+                    } else {
+                        out.corrupt = Some(format!(
+                            "{} (shorter than recorded in .checksums: {len} < {recorded_len} bytes)",
+                            job.rel_file
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Worker count for backup/verify parallelism (review-backup5 F2).
+///
+/// The round-5 parallelization used rayon's global pool, which
+/// defaults to one thread per core: on a live node an online backup
+/// could saturate every core with CRC/SHA/copy work and starve
+/// foreground INSERTs. Backups now run on a dedicated bounded pool:
+/// `min(8, cores / 2)` workers (at least 2 when the host has ≥2
+/// cores), so half the machine always stays available. The
+/// `ESUYO_BACKUP_THREADS` environment variable overrides the count
+/// (parsed as a positive integer, clamped to 1..=64; invalid or
+/// zero values fall back to the default).
+fn backup_thread_count(cores: usize, env_override: Option<&str>) -> usize {
+    if let Some(n) = env_override
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n.min(64);
+    }
+    let default = (cores / 2).min(8);
+    if cores >= 2 {
+        default.max(2)
+    } else {
+        default.max(1)
+    }
+}
+
+fn backup_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let threads =
+            backup_thread_count(cores, std::env::var("ESUYO_BACKUP_THREADS").ok().as_deref());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("esuyo-backup-{i}"))
+            .build()
+            .expect("backup thread pool must build")
+    })
+}
+
+/// Review-backup5 F4 (all-zero-columns gap): a sealed generation's
+/// `.layout` records how many body rows the seal published. If it
+/// records rows but NO column file carries any bytes (all
+/// zero-length/missing, sidecar absent or regenerated over the
+/// emptiness), the tree cannot be an honestly empty partition —
+/// an empty seal records `body_rows = 0` and never trips this.
+/// Compressed generations keep their bytes in encoded containers,
+/// not raw column files, so they are exempt; an online staged
+/// generation replaced underfoot (`gen_replaced`) is handled by
+/// the live re-check, not here.
+fn sealed_all_zero_columns_corrupt(
+    root: &Path,
+    meta: &PartitionSourceMeta,
+    has_evidence: bool,
+    gen_replaced: bool,
+) -> Option<String> {
+    if meta.compressed || gen_replaced || has_evidence || meta.schema_files.is_empty() {
+        return None;
+    }
+    let part_root = root.join(&meta.part_rel);
+    match crate::partition::LayoutDesc::read_from(&part_root) {
+        Ok(Some(desc)) if desc.body_rows > 0 => Some(format!(
+            "{} (sealed .layout records {} body rows but every column file is empty or missing)",
+            slash_rel(&meta.part_rel),
+            desc.body_rows
+        )),
+        Ok(_) => None,
+        Err(e) => Some(format!(
+            "{} (unreadable .layout: {e})",
+            slash_rel(&meta.part_rel)
+        )),
+    }
+}
+
+/// Check every partition in the tree at `root` against its
+/// `.checksums` sidecar: each recorded column file must be at least
+/// its recorded (checkpointed) length with a matching prefix CRC32C,
+/// and every schema-listed column file of a data-bearing partition
+/// must be present. Coverage is accounted honestly: files verified
+/// only over their recorded prefix (stale sidecar tails, post-cut
+/// appends) and files with no sidecar entry count as partially
+/// verified with their bytes in `total_bytes` but not
+/// `verified_bytes` (round-5 MED-2).
+///
+/// `live_root` is `Some` for online backups, where `root` is the
+/// staged snapshot tree: see [`check_source_file`] for the live
+/// re-check rules. Offline backups (and verify/restore scans of a
+/// stopped tree) pass `None` and are strict. Partitions without a
+/// sidecar (never checkpointed) are unverified, not corruption —
+/// unless a schema column file is missing from a partition that
+/// carries data. Compressed generations' absent raw files are
+/// never corruption.
+///
+/// File checks run in parallel (round-5 HIGH B: a sequential
+/// byte-at-a-time scan of a multi-GiB tree dominated backup time).
+fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCheck> {
+    use rayon::prelude::*;
+    let mut check = SourceCheck::default();
+    let metas = collect_partition_metas(root)?;
+    let mut jobs: Vec<SourceFileJob> = Vec::new();
+    for meta in &metas {
+        if !meta.sidecar_present {
+            check.unverified_partitions += 1;
+        }
+        if let Some(detail) = &meta.sidecar_malformed {
+            check.corrupt.push(format!(
+                "{} (malformed .checksums sidecar: {detail})",
+                meta.sidecar_rel
+            ));
+        }
+        let storage = root.join(&meta.storage_rel);
+        // Data evidence for the schema-presence rule (see
+        // `has_data_evidence` — a var offsets sentinel alone is not
+        // evidence of rows).
+        let evidence_lengths: Vec<(String, u64)> = meta
+            .entries
+            .iter()
+            .map(|(n, l, _)| (n.clone(), *l))
+            .chain(meta.schema_files.iter().filter_map(|name| {
+                fs::metadata(storage.join(name))
+                    .ok()
+                    .map(|m| (name.clone(), m.len()))
+            }))
+            .collect();
+        let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
+        let gen_replaced = live_generation_replaced(meta, root, live_root);
+        if let Some(c) = sealed_all_zero_columns_corrupt(root, meta, has_evidence, gen_replaced) {
+            check.corrupt.push(c);
+        }
+        let entry_map: std::collections::HashMap<&str, (u64, u32)> = meta
+            .entries
+            .iter()
+            .map(|(n, l, c)| (n.as_str(), (*l, *c)))
+            .collect();
+        let mut names: Vec<String> = meta.schema_files.clone();
+        for (name, _, _) in &meta.entries {
+            if !meta.schema_files.iter().any(|s| s == name) {
+                names.push(name.clone());
+            }
+        }
+        for name in names {
+            let rel_file = if meta.rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", meta.rel_dir, name)
+            };
+            jobs.push(SourceFileJob {
+                staged_path: storage.join(&name),
+                live_path: live_root.map(|live| live.join(&meta.storage_rel).join(&name)),
+                entry: entry_map.get(name.as_str()).copied(),
+                in_schema: meta.schema_files.iter().any(|s| s == &name),
+                compressed: meta.compressed,
+                has_evidence,
+                live_gen_replaced: gen_replaced,
+                rel_file,
+            });
+        }
+    }
+    let outcomes: Vec<OpsResult<FileOutcome>> =
+        backup_pool().install(|| jobs.par_iter().map(check_source_file).collect());
+    for outcome in outcomes {
+        let outcome = outcome?;
+        if outcome.verified {
+            check.verified_files += 1;
+        }
+        if outcome.partial {
+            check.partially_verified_files += 1;
+        }
+        check.verified_bytes += outcome.verified_bytes;
+        check.total_bytes += outcome.total_bytes;
+        if let Some(c) = outcome.corrupt {
+            check.corrupt.push(c);
+        }
+    }
+    check.corrupt.sort();
+    check.corrupt.dedup();
+    Ok(check)
+}
+
+/// Refuse a backup whose source failed its sidecar checks, unless
+/// the operator explicitly allowed corrupt sources. The error names
+/// every offending file.
+fn refuse_corrupt_source(check: &SourceCheck, allow_corrupt: bool) -> OpsResult<()> {
+    if !allow_corrupt && !check.corrupt.is_empty() {
+        return Err(corrupt(format!(
+            "backup refused: {} source column file(s) failed their .checksums sidecar check \
+             ({}); re-run with --allow-corrupt (SQL: ALLOW CORRUPT) to ship a backup \
+             explicitly marked source_corrupt instead",
+            check.corrupt.len(),
+            check.corrupt.join("; ")
+        )));
+    }
+    Ok(())
 }
 
 fn create_parent_dirs(path: &Path) -> OpsResult<()> {
@@ -1926,6 +2986,21 @@ fn create_parent_dirs(path: &Path) -> OpsResult<()> {
 /// torn mix of live files. The root `.lock` file itself is lock
 /// state and is never backed up.
 pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
+    backup_data_dir_allow_corrupt(src, dest, false)
+}
+
+/// [`backup_data_dir`] with an explicit corrupt-source policy: when
+/// `allow_corrupt` is false (the default) a source column file that
+/// fails its `.checksums` sidecar refuses the backup before any
+/// destination bytes are written; when true the backup ships with
+/// the failures recorded as manifest `source_corrupt` lines (plain
+/// verify reports them, restore refuses them) instead of silently
+/// presenting damaged data as a valid backup.
+pub fn backup_data_dir_allow_corrupt(
+    src: &Path,
+    dest: &Path,
+    allow_corrupt: bool,
+) -> OpsResult<BackupReport> {
     let src_meta = fs::metadata(src).map_err(|e| {
         invalid(format!(
             "backup source {} is not accessible: {e}",
@@ -1939,6 +3014,11 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
         )));
     }
     check_no_overlap(src, dest, "backup source", "backup destination")?;
+    // MED-1: serialise concurrent backups to this destination.
+    let _dest_lock = lock_backup_dest(dest);
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cleanup_orphan_backup_staging(parent);
+    }
     ensure_target_available(dest)?;
     // Hold the source lock for the whole run (refuses while a
     // server holds it); taken only after the cheap refusals above
@@ -1946,59 +3026,361 @@ pub fn backup_data_dir(src: &Path, dest: &Path) -> OpsResult<BackupReport> {
     let _lock_guard = lock_for_offline("back up", src)?;
 
     let (dirs, files) = collect_tree(src)?;
+    // Round-3 MED / round-5 HIGH B: refuse to silently ship a source
+    // whose column files fail their `.checksums` sidecars — but do
+    // it without a second read pass. Sidecar/schema *metadata* is
+    // collected up front (MISSING files and malformed sidecars are
+    // known from the tree listing alone and refuse before any
+    // destination bytes are written); prefix-CRC/shorter verdicts
+    // are computed while copying each file (the same buffer feeds
+    // the copy, the manifest hashes and the sidecar check) and a
+    // strict-mode failure aborts with the partial destination
+    // removed.
+    let metas = collect_partition_metas(src)?;
+    let file_set: BTreeSet<&str> = files.iter().map(|s| s.as_str()).collect();
+    let mut expect: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut schema_rels: BTreeSet<String> = BTreeSet::new();
+    let mut pre_corrupt: Vec<String> = Vec::new();
+    let mut unverified_partitions = 0usize;
+    let join_rel = |rel_dir: &str, name: &str| -> String {
+        if rel_dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_dir}/{name}")
+        }
+    };
+    for meta in &metas {
+        if !meta.sidecar_present {
+            unverified_partitions += 1;
+        }
+        if let Some(detail) = &meta.sidecar_malformed {
+            pre_corrupt.push(format!(
+                "{} (malformed .checksums sidecar: {detail})",
+                meta.sidecar_rel
+            ));
+        }
+        for (name, len, crc) in &meta.entries {
+            let rel_file = join_rel(&meta.rel_dir, name);
+            expect.insert(rel_file.clone(), (*len, *crc));
+            if !file_set.contains(rel_file.as_str()) && !meta.compressed && *len > 0 {
+                pre_corrupt.push(format!(
+                    "{rel_file} (recorded in .checksums but missing from source)"
+                ));
+            }
+        }
+        let storage = src.join(&meta.storage_rel);
+        let evidence_lengths: Vec<(String, u64)> = meta
+            .entries
+            .iter()
+            .map(|(n, l, _)| (n.clone(), *l))
+            .chain(meta.schema_files.iter().filter_map(|name| {
+                fs::metadata(storage.join(name))
+                    .ok()
+                    .map(|m| (name.clone(), m.len()))
+            }))
+            .collect();
+        let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
+        if let Some(c) = sealed_all_zero_columns_corrupt(src, meta, has_evidence, false) {
+            pre_corrupt.push(c);
+        }
+        for name in &meta.schema_files {
+            let rel_file = join_rel(&meta.rel_dir, name);
+            if has_evidence
+                && !meta.compressed
+                && !file_set.contains(rel_file.as_str())
+                && !expect.contains_key(&rel_file)
+            {
+                pre_corrupt.push(format!(
+                    "{rel_file} (missing from source; listed in .schema)"
+                ));
+            } else if has_evidence
+                && !meta.compressed
+                && !expect.contains_key(&rel_file)
+                && !name.ends_with(crate::types::VAR_BLOB_SUFFIX)
+                && fs::metadata(storage.join(name))
+                    .map(|m| m.len() == 0)
+                    .unwrap_or(false)
+            {
+                // Round-5 HIGH A: present-but-zero-length schema
+                // column with no sidecar entry, beside data-bearing
+                // siblings — truncation. Refused pre-copy (strict) or
+                // marked (allow-corrupt) exactly like a missing file.
+                // (`~var` blobs exempt: all-empty variable values are
+                // legitimately 0 bytes; recorded-entry files are
+                // caught by the during-copy shorter/prefix verdicts.)
+                pre_corrupt.push(format!(
+                    "{rel_file} (zero-length column file in a data-bearing partition; \
+                     listed in .schema)"
+                ));
+            }
+            schema_rels.insert(rel_file);
+        }
+    }
+    pre_corrupt.sort();
+    pre_corrupt.dedup();
+    let pre_check = SourceCheck {
+        corrupt: pre_corrupt.clone(),
+        ..SourceCheck::default()
+    };
+    refuse_corrupt_source(&pre_check, allow_corrupt)?;
+    let dest_existed = dest.exists();
     let data_root = dest.join(BACKUP_DATA_DIR);
-    fs::create_dir_all(&data_root)?;
+    create_dir_0700(&data_root)?;
+    set_dir_mode_0700(dest);
     for rel in &dirs {
-        fs::create_dir_all(data_root.join(rel_path_from_slash(rel)?))?;
+        create_dir_0700(&data_root.join(rel_path_from_slash(rel)?))?;
     }
 
     let mut manifest = Manifest {
+        version: 3,
+        kind: "offline".to_string(),
         dirs,
         ..Manifest::default()
     };
-    for rel in &files {
-        let rel_path = rel_path_from_slash(rel)?;
-        let from = src.join(&rel_path);
-        let to = data_root.join(&rel_path);
-        create_parent_dirs(&to)?;
-        let (size, crc) = copy_file_crc(&from, &to)?;
-        manifest.total_bytes += size;
-        manifest.files.push(ManifestEntry {
-            rel: rel.clone(),
-            size,
-            crc,
-        });
+    let mut source = SourceCheck {
+        unverified_partitions,
+        ..SourceCheck::default()
+    };
+    // Round-5 HIGH B: copy files in parallel. The fused
+    // copy+prefix-verify pass is CPU-bound (CRC32C + SHA-256 per
+    // byte) and the file set is independent per file; sequential
+    // copying left every core but one idle on multi-GiB trees.
+    // Verdicts, manifest order and coverage accounting are rendered
+    // in file order afterwards, exactly as the sequential loop did:
+    // the first error/corrupt entry in file order is reported, and
+    // a strict-mode refusal still removes the whole destination.
+    struct CopyOutcome {
+        entry: ManifestEntry,
+        corrupt: Option<String>,
+        verified: bool,
+        verified_bytes: u64,
+        partial: bool,
+        total_bytes: u64,
     }
+    let outcomes: Vec<OpsResult<CopyOutcome>> = {
+        use rayon::prelude::*;
+        backup_pool().install(|| {
+            files
+                .par_iter()
+            .map(|rel| -> OpsResult<CopyOutcome> {
+                let rel_path = rel_path_from_slash(rel)?;
+                let from = src.join(&rel_path);
+                let to = data_root.join(&rel_path);
+                create_parent_dirs(&to)?;
+                let mtime_ms = mtime_ms_of(&from);
+                let expected = expect.get(rel.as_str());
+                let prefix_len = expected.map(|(len, _)| *len).unwrap_or(0);
+                let ((size, crc, sha256), prefix_crc) =
+                    copy_file_crc_prefix(&from, &to, prefix_len)?;
+                let mut outcome = CopyOutcome {
+                    entry: ManifestEntry {
+                        rel: rel.clone(),
+                        size,
+                        crc,
+                        mtime_ms,
+                        sha256,
+                        referenced: false,
+                    },
+                    corrupt: None,
+                    verified: false,
+                    verified_bytes: 0,
+                    partial: false,
+                    total_bytes: 0,
+                };
+                if let Some((recorded_len, recorded_crc)) = expected {
+                    outcome.total_bytes = size;
+                    if size < *recorded_len {
+                        outcome.corrupt = Some(format!(
+                            "{rel} (shorter than recorded in .checksums: {size} < {recorded_len} bytes)"
+                        ));
+                    } else if prefix_crc == Some(*recorded_crc) {
+                        outcome.verified = true;
+                        outcome.verified_bytes = *recorded_len;
+                        outcome.partial = size > *recorded_len;
+                    } else {
+                        outcome.corrupt = Some(format!(
+                            "{rel} (prefix CRC mismatch vs .checksums: recorded {recorded_crc:08x} \
+                             over {recorded_len} bytes, computed {:08x})",
+                            prefix_crc.unwrap_or(0)
+                        ));
+                    }
+                } else if schema_rels.contains(rel.as_str()) {
+                    // Schema column with no sidecar entry (stale sidecar or
+                    // no sidecar): shipped, but honestly not verified.
+                    outcome.total_bytes = size;
+                    outcome.partial = true;
+                }
+                Ok(outcome)
+            })
+            .collect()
+        })
+    };
+    let mut corrupt_during: Vec<String> = Vec::new();
+    for outcome in outcomes {
+        let outcome = outcome?;
+        if outcome.verified {
+            source.verified_files += 1;
+            source.verified_bytes += outcome.verified_bytes;
+        }
+        if outcome.partial {
+            source.partially_verified_files += 1;
+        }
+        source.total_bytes += outcome.total_bytes;
+        manifest.total_bytes += outcome.entry.size;
+        if let Some(msg) = outcome.corrupt {
+            if !allow_corrupt {
+                // Strict mode: remove the partial destination so a
+                // refused backup never masquerades as a
+                // (manifest-less) tree a later run must clean.
+                let first = SourceCheck {
+                    corrupt: vec![msg],
+                    ..SourceCheck::default()
+                };
+                let err = refuse_corrupt_source(&first, false)
+                    .expect_err("non-empty corrupt list must refuse");
+                if dest_existed {
+                    cleanup_failed_restore(dest);
+                } else {
+                    let _ = fs::remove_dir_all(dest);
+                }
+                return Err(err);
+            }
+            corrupt_during.push(msg);
+        }
+        manifest.files.push(outcome.entry);
+    }
+    let mut all_corrupt = pre_corrupt.clone();
+    all_corrupt.extend(corrupt_during.iter().cloned());
+    all_corrupt.sort();
+    all_corrupt.dedup();
+    manifest.source_corrupt = all_corrupt.clone();
+    source.corrupt = all_corrupt;
 
     write_manifest(dest, &manifest)?;
+    tighten_tree_modes(dest);
     // Verify what we just wrote before reporting success.
     let verify = verify_backup(dest)?;
     Ok(BackupReport {
         dest: dest.to_path_buf(),
         files: verify.files,
         bytes: verify.bytes,
+        wal_seq: None,
+        term: None,
+        source_verified_files: source.verified_files,
+        source_unverified_partitions: source.unverified_partitions,
+        source_partially_verified_files: source.partially_verified_files,
+        source_verified_bytes: source.verified_bytes,
+        source_total_bytes: source.total_bytes,
+        source_corrupt_files: source.corrupt.clone(),
     })
+}
+
+fn mtime_ms_of(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
     use std::io::Write;
+    let v2 = manifest.version >= 2;
+    let v3 = manifest.version >= 3;
     let mut body = String::new();
-    body.push_str("esuyo-backup\t1\n");
+    body.push_str(&format!(
+        "esuyo-backup\t{}\n",
+        if v3 {
+            3
+        } else if v2 {
+            2
+        } else {
+            1
+        }
+    ));
     let created_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     body.push_str(&format!("created_unix_ms\t{created_ms}\n"));
+    if v2 {
+        if !manifest.kind.is_empty() {
+            body.push_str(&format!("kind\t{}\n", manifest.kind));
+        }
+        if let Some(seq) = manifest.wal_seq {
+            body.push_str(&format!("wal_seq\t{seq}\n"));
+        }
+        if let Some(term) = manifest.term {
+            body.push_str(&format!("term\t{term}\n"));
+        }
+        if v3 {
+            if !manifest.lineage_id.is_empty() {
+                body.push_str(&format!("lineage\t{}\n", manifest.lineage_id));
+            }
+            if let Some(crc) = manifest.base_crc {
+                body.push_str(&format!("base_crc\t{crc:08x}\n"));
+            }
+            if !manifest.mode.is_empty() {
+                body.push_str(&format!("mode\t{}\n", manifest.mode));
+            }
+            if !manifest.node_id.is_empty() {
+                body.push_str(&format!("node\t{}\n", escape_rel(&manifest.node_id)));
+            }
+        }
+        for t in &manifest.tables {
+            body.push_str(&format!(
+                "table\t{}\t{}\t{:08x}\n",
+                escape_rel(&t.name),
+                t.rows,
+                t.crc
+            ));
+        }
+        if let (Some(parent), Some(pcrc)) = (&manifest.incr_from, manifest.incr_from_crc) {
+            body.push_str(&format!("incr_from\t{}\t{pcrc:08x}\n", escape_rel(parent)));
+        }
+        if v3 {
+            for s in &manifest.source_corrupt {
+                body.push_str(&format!("source_corrupt\t{}\n", escape_rel(s)));
+            }
+        }
+    }
     for rel in &manifest.dirs {
         body.push_str(&format!("dir\t{}\n", escape_rel(rel)));
     }
     for f in &manifest.files {
-        body.push_str(&format!(
-            "file\t{:08x}\t{}\t{}\n",
-            f.crc,
-            f.size,
-            escape_rel(&f.rel)
-        ));
+        if v3 {
+            let kw = if f.referenced { "reffile" } else { "file" };
+            let sha = if f.sha256.is_empty() {
+                "-".to_string()
+            } else {
+                f.sha256.clone()
+            };
+            body.push_str(&format!(
+                "{kw}\t{:08x}\t{}\t{}\t{}\t{}\n",
+                f.crc,
+                f.size,
+                f.mtime_ms,
+                sha,
+                escape_rel(&f.rel)
+            ));
+        } else if v2 {
+            let kw = if f.referenced { "reffile" } else { "file" };
+            body.push_str(&format!(
+                "{kw}\t{:08x}\t{}\t{}\t{}\n",
+                f.crc,
+                f.size,
+                f.mtime_ms,
+                escape_rel(&f.rel)
+            ));
+        } else {
+            body.push_str(&format!(
+                "file\t{:08x}\t{}\t{}\n",
+                f.crc,
+                f.size,
+                escape_rel(&f.rel)
+            ));
+        }
     }
     let manifest_crc = crc32c(body.as_bytes());
     body.push_str(&format!(
@@ -2007,10 +3389,22 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
         manifest.total_bytes,
         manifest_crc
     ));
+    // Write-then-rename: a backup killed mid-write has no manifest
+    // at all and is recognised as incomplete by verify/restore.
     let path = backup_dir.join(BACKUP_MANIFEST_NAME);
-    let mut file = fs::File::create(&path)?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()?;
+    let tmp = backup_dir.join(format!(
+        "{BACKUP_MANIFEST_NAME}.tmp-{}",
+        unique_tmp_suffix()
+    ));
+    {
+        let mut file = fs::File::create(&tmp)?;
+        set_file_mode_0600(&tmp);
+        file.write_all(body.as_bytes())?;
+        backup_sync_check()?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
+    set_file_mode_0600(&path);
     Ok(())
 }
 
@@ -2023,9 +3417,14 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
     let mut crc_hasher = Crc32c::new();
     let mut lines = text.lines().peekable();
     let header = lines.next().ok_or_else(|| corrupt("empty manifest"))?;
-    if header != "esuyo-backup\t1" {
-        return Err(corrupt(format!("bad manifest header {header:?}")));
-    }
+    let version: u32 = match header.strip_prefix("esuyo-backup\t") {
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        _ => return Err(corrupt(format!("bad manifest header {header:?}"))),
+    };
+    manifest.version = version;
+    manifest.kind = "offline".to_string();
     crc_hasher.update(header.as_bytes());
     crc_hasher.update(b"\n");
     for line in lines {
@@ -2035,6 +3434,77 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.first().copied() {
             Some("created_unix_ms") => {
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("kind") if fields.len() == 2 => {
+                manifest.kind = fields[1].to_string();
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("wal_seq") if fields.len() == 2 => {
+                manifest.wal_seq = Some(
+                    fields[1]
+                        .parse()
+                        .map_err(|_| corrupt(format!("bad wal_seq in manifest line {line:?}")))?,
+                );
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("term") if fields.len() == 2 => {
+                manifest.term = Some(
+                    fields[1]
+                        .parse()
+                        .map_err(|_| corrupt(format!("bad term in manifest line {line:?}")))?,
+                );
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("lineage") if fields.len() == 2 && version >= 3 => {
+                manifest.lineage_id = fields[1].to_string();
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("base_crc") if fields.len() == 2 && version >= 3 => {
+                manifest.base_crc = Some(
+                    u32::from_str_radix(fields[1], 16)
+                        .map_err(|_| corrupt(format!("bad base_crc in manifest line {line:?}")))?,
+                );
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("mode") if fields.len() == 2 && version >= 3 => {
+                manifest.mode = fields[1].to_string();
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("node") if fields.len() == 2 && version >= 3 => {
+                manifest.node_id = unescape_rel(fields[1])?;
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("table") if fields.len() == 4 => {
+                let name = unescape_rel(fields[1])?;
+                let rows: u64 = fields[2]
+                    .parse()
+                    .map_err(|_| corrupt(format!("bad table rows in line {line:?}")))?;
+                let crc = u32::from_str_radix(fields[3], 16)
+                    .map_err(|_| corrupt(format!("bad table crc in line {line:?}")))?;
+                manifest.tables.push(TableStat { name, rows, crc });
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("incr_from") if fields.len() == 3 => {
+                manifest.incr_from = Some(unescape_rel(fields[1])?);
+                manifest.incr_from_crc = Some(
+                    u32::from_str_radix(fields[2], 16)
+                        .map_err(|_| corrupt(format!("bad incr_from crc in line {line:?}")))?,
+                );
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("source_corrupt") if fields.len() == 2 && version >= 3 => {
+                manifest.source_corrupt.push(unescape_rel(fields[1])?);
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
@@ -2048,13 +3518,45 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
-            Some("file") if fields.len() == 4 => {
+            Some("file") | Some("reffile")
+                if fields.len() == 4 || fields.len() == 5 || fields.len() == 6 =>
+            {
+                let referenced = fields[0] == "reffile";
+                if referenced && fields.len() < 5 {
+                    return Err(corrupt(format!("bad reffile line {line:?}")));
+                }
+                if fields.len() == 6 && version < 3 {
+                    return Err(corrupt(format!("v3 file line in v{version} manifest")));
+                }
                 let crc = u32::from_str_radix(fields[1], 16)
                     .map_err(|_| corrupt(format!("bad crc in manifest line {line:?}")))?;
                 let size: u64 = fields[2]
                     .parse()
                     .map_err(|_| corrupt(format!("bad size in manifest line {line:?}")))?;
-                let rel = unescape_rel(fields[3])?;
+                let (mtime_ms, sha256, rel_s) = if fields.len() == 6 {
+                    (
+                        fields[3]
+                            .parse()
+                            .map_err(|_| corrupt(format!("bad mtime in line {line:?}")))?,
+                        if fields[4] == "-" {
+                            String::new()
+                        } else {
+                            fields[4].to_string()
+                        },
+                        fields[5],
+                    )
+                } else if fields.len() == 5 {
+                    (
+                        fields[3]
+                            .parse()
+                            .map_err(|_| corrupt(format!("bad mtime in line {line:?}")))?,
+                        String::new(),
+                        fields[4],
+                    )
+                } else {
+                    (0, String::new(), fields[3])
+                };
+                let rel = unescape_rel(rel_s)?;
                 rel_path_from_slash(&rel)?;
                 if rel == DATA_DIR_LOCK_NAME {
                     return Err(corrupt(format!(
@@ -2065,7 +3567,14 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                     return Err(corrupt(format!("duplicate file entry {rel:?}")));
                 }
                 manifest.total_bytes += size;
-                manifest.files.push(ManifestEntry { rel, size, crc });
+                manifest.files.push(ManifestEntry {
+                    rel,
+                    size,
+                    crc,
+                    mtime_ms,
+                    sha256,
+                    referenced,
+                });
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
@@ -2081,6 +3590,7 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                 if want_crc != crc_hasher.finish() {
                     return Err(corrupt("manifest CRC mismatch"));
                 }
+                manifest.crc = want_crc;
                 if nfiles != manifest.files.len() || total != manifest.total_bytes {
                     return Err(corrupt("manifest end totals do not match entries"));
                 }
@@ -2102,6 +3612,262 @@ fn read_manifest(backup_dir: &Path) -> OpsResult<Manifest> {
     parse_manifest(&text)
 }
 
+/// One effective file of a (possibly incremental) backup, resolved
+/// to the chain link whose `data/` tree physically holds it.
+#[derive(Debug, Clone)]
+struct EffectiveEntry {
+    entry: ManifestEntry,
+    source_backup: PathBuf,
+}
+
+/// A backup directory resolved through its incremental chain.
+#[derive(Debug, Clone)]
+struct ResolvedBackup {
+    /// Leaf (this backup's own) manifest, with v2 metadata.
+    leaf: Manifest,
+    /// Effective file set (leaf view, references resolved).
+    files: Vec<ManifestEntry>,
+    /// Effective (rel -> holding backup) in the same order as `files`.
+    sources: Vec<PathBuf>,
+    dirs: Vec<String>,
+    total_bytes: u64,
+    /// Every link from leaf to root ancestor.
+    chain: Vec<PathBuf>,
+    /// Aggregated `source_corrupt` marks across the whole chain
+    /// (sorted, deduped): any link taken allow-corrupt over a
+    /// failing source marks the effective backup.
+    source_corrupt: Vec<String>,
+}
+
+impl ResolvedBackup {
+    fn effective_manifest(&self) -> Manifest {
+        Manifest {
+            version: self.leaf.version,
+            kind: self.leaf.kind.clone(),
+            wal_seq: self.leaf.wal_seq,
+            term: self.leaf.term,
+            lineage_id: self.leaf.lineage_id.clone(),
+            base_crc: self.leaf.base_crc,
+            mode: self.leaf.mode.clone(),
+            node_id: self.leaf.node_id.clone(),
+            tables: self.leaf.tables.clone(),
+            incr_from: self.leaf.incr_from.clone(),
+            incr_from_crc: self.leaf.incr_from_crc,
+            crc: self.leaf.crc,
+            source_corrupt: self.source_corrupt.clone(),
+            dirs: self.dirs.clone(),
+            files: self
+                .files
+                .iter()
+                .map(|f| ManifestEntry {
+                    referenced: false,
+                    ..f.clone()
+                })
+                .collect(),
+            total_bytes: self.total_bytes,
+        }
+    }
+}
+
+/// Resolve `backup_dir` through its incremental chain, refusing a
+/// broken chain (missing parent, parent manifest CRC mismatch, a
+/// referenced file the parent chain does not hold with the recorded
+/// size/CRC, or a cycle) loudly.
+fn resolve_chain(backup_dir: &Path) -> OpsResult<ResolvedBackup> {
+    let mut chain_dirs: Vec<PathBuf> = Vec::new();
+    let mut manifests: Vec<Manifest> = Vec::new();
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut cur = backup_dir.to_path_buf();
+    loop {
+        let key = resolved_lexical(&cur);
+        if !visited.insert(key) {
+            return Err(corrupt(format!(
+                "incremental backup chain has a cycle at {}",
+                cur.display()
+            )));
+        }
+        let manifest = read_manifest(&cur)?;
+        let is_leaf = manifests.is_empty();
+        let _ = is_leaf;
+        let parent_ref = manifest.incr_from.clone();
+        let parent_crc = manifest.incr_from_crc;
+        chain_dirs.push(cur.clone());
+        manifests.push(manifest);
+        let Some(parent_s) = parent_ref else { break };
+        let mut parent = PathBuf::from(&parent_s);
+        if !parent.join(BACKUP_MANIFEST_NAME).is_file() {
+            // Relocation fallback: a sibling with the parent's
+            // directory name (its manifest CRC is still checked).
+            if let Some(name) = parent.file_name() {
+                let sibling = cur
+                    .parent()
+                    .map(|p| p.join(name))
+                    .unwrap_or_else(|| parent.clone());
+                if sibling.join(BACKUP_MANIFEST_NAME).is_file() {
+                    parent = sibling;
+                }
+            }
+        }
+        if !parent.join(BACKUP_MANIFEST_NAME).is_file() {
+            return Err(corrupt(format!(
+                "broken incremental chain: parent backup {parent_s} of {} is missing",
+                cur.display()
+            )));
+        }
+        let parent_manifest = read_manifest(&parent)?;
+        if let Some(want) = parent_crc {
+            if parent_manifest.crc != want {
+                return Err(corrupt(format!(
+                    "broken incremental chain: parent {} manifest CRC mismatch (chain broken)",
+                    parent.display()
+                )));
+            }
+        }
+        cur = parent;
+    }
+    // HIGH-3: the effective file set is EXACTLY the leaf manifest's
+    // file list (each incremental records its own full live set).
+    // Ancestor-only files — deleted between parent and child (DROP
+    // TABLE, DELETE compaction, superseded generations) — must NOT
+    // be materialised, or a restore resurrects them over the child's
+    // live tree. `reffile` entries resolve to the holding ancestor:
+    // the nearest link (root->leaf) whose manifest physically holds
+    // the file with the recorded size/CRC/SHA-256. Directories are
+    // likewise the leaf's own list.
+    let leaf_manifest = manifests.first().cloned().unwrap_or_default();
+    // Physical holders, root -> leaf (nearer links override).
+    let mut holders: BTreeMap<String, EffectiveEntry> = BTreeMap::new();
+    for (manifest, link_dir) in manifests.iter().rev().zip(chain_dirs.iter().rev()) {
+        for f in &manifest.files {
+            if !f.referenced {
+                holders.insert(
+                    f.rel.clone(),
+                    EffectiveEntry {
+                        entry: f.clone(),
+                        source_backup: link_dir.clone(),
+                    },
+                );
+            }
+        }
+    }
+    let leaf_dir = chain_dirs.first().cloned().unwrap_or_default();
+    let mut files = Vec::with_capacity(leaf_manifest.files.len());
+    let mut sources = Vec::with_capacity(leaf_manifest.files.len());
+    let mut total_bytes = 0u64;
+    for f in &leaf_manifest.files {
+        total_bytes += f.size;
+        if f.referenced {
+            match holders.get(&f.rel) {
+                Some(existing)
+                    if existing.entry.size == f.size
+                        && existing.entry.crc == f.crc
+                        && (f.sha256.is_empty()
+                            || existing.entry.sha256.is_empty()
+                            || existing.entry.sha256 == f.sha256) =>
+                {
+                    files.push(f.clone());
+                    sources.push(existing.source_backup.clone());
+                }
+                _ => {
+                    return Err(corrupt(format!(
+                        "broken incremental chain: referenced file {:?} is not held \
+                         by the parent chain with the recorded size/CRC",
+                        f.rel
+                    )));
+                }
+            }
+        } else {
+            files.push(f.clone());
+            sources.push(leaf_dir.clone());
+        }
+    }
+    let mut source_corrupt: Vec<String> = Vec::new();
+    for m in &manifests {
+        for s in &m.source_corrupt {
+            if !source_corrupt.contains(s) {
+                source_corrupt.push(s.clone());
+            }
+        }
+    }
+    source_corrupt.sort();
+    Ok(ResolvedBackup {
+        leaf: leaf_manifest,
+        files,
+        sources,
+        dirs: {
+            let leaf = manifests.first().cloned().unwrap_or_default();
+            leaf.dirs
+        },
+        total_bytes,
+        chain: chain_dirs,
+        source_corrupt,
+    })
+}
+
+/// Verify every link's physically present files (size + CRC, no
+/// extras) and, for a single-link backup, the strict tree check.
+fn verify_resolved(resolved: &ResolvedBackup) -> OpsResult<()> {
+    if resolved.chain.len() == 1 {
+        let data_root = resolved.chain[0].join(BACKUP_DATA_DIR);
+        return verify_tree(&data_root, &resolved.leaf);
+    }
+    for link in &resolved.chain {
+        let manifest = read_manifest(link)?;
+        let data_root = link.join(BACKUP_DATA_DIR);
+        if !data_root.is_dir() {
+            return Err(corrupt(format!(
+                "backup data directory {} is missing (broken chain)",
+                data_root.display()
+            )));
+        }
+        let mut expected: BTreeSet<String> = BTreeSet::new();
+        for f in manifest.files.iter().filter(|f| !f.referenced) {
+            expected.insert(f.rel.clone());
+            let p = data_root.join(rel_path_from_slash(&f.rel)?);
+            let meta = fs::metadata(&p).map_err(|e| {
+                corrupt(format!(
+                    "missing file {:?} in {}: {e} (broken chain)",
+                    f.rel,
+                    data_root.display()
+                ))
+            })?;
+            if !meta.is_file() || meta.len() != f.size {
+                return Err(corrupt(format!(
+                    "size mismatch for {:?} in {} (broken chain)",
+                    f.rel,
+                    data_root.display()
+                )));
+            }
+            let (size, crc, sha) = file_crc(&p)?;
+            if size != f.size || crc != f.crc {
+                return Err(corrupt(format!(
+                    "CRC mismatch for {:?} in {} (broken chain)",
+                    f.rel,
+                    data_root.display()
+                )));
+            }
+            if !f.sha256.is_empty() && sha != f.sha256 {
+                return Err(corrupt(format!(
+                    "SHA-256 mismatch for {:?} in {} (broken chain)",
+                    f.rel,
+                    data_root.display()
+                )));
+            }
+        }
+        let (_dirs, present) = collect_tree(&data_root)
+            .map_err(|e| corrupt(format!("cannot walk backup tree: {e}")))?;
+        for f in &present {
+            if !expected.contains(f) {
+                return Err(corrupt(format!(
+                    "unexpected file {f:?} in backup tree {}",
+                    data_root.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check every manifest entry against the tree at `data_root`, and
 /// reject unexpected extra files/directories.
 fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
@@ -2120,6 +3886,7 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
         }
     }
     let mut expected_files = BTreeSet::new();
+    let mut hash_jobs: Vec<(&ManifestEntry, PathBuf)> = Vec::with_capacity(manifest.files.len());
     for f in &manifest.files {
         expected_files.insert(f.rel.clone());
         let p = data_root.join(rel_path_from_slash(&f.rel)?);
@@ -2139,11 +3906,29 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
                 meta.len()
             )));
         }
-        let (size, crc) = file_crc(&p)?;
+        hash_jobs.push((f, p));
+    }
+    // Round-5 HIGH B: hash files in parallel (the post-write verify
+    // of a multi-GiB backup otherwise re-reads the whole tree
+    // CRC+SHA256-serially, dominating backup wall time). Verdicts
+    // are still rendered in manifest order: the first error or
+    // mismatch in file order is the one reported, exactly as the
+    // sequential loop did.
+    use rayon::prelude::*;
+    let hashed: Vec<OpsResult<FileHash>> =
+        backup_pool().install(|| hash_jobs.par_iter().map(|(_, p)| file_crc(p)).collect());
+    for ((f, _), result) in hash_jobs.iter().zip(hashed) {
+        let (size, crc, sha) = result?;
         if size != f.size || crc != f.crc {
             return Err(corrupt(format!(
                 "CRC mismatch for {:?}: manifest {:08x} ({} bytes), computed {:08x} ({} bytes)",
                 f.rel, f.crc, f.size, crc, size
+            )));
+        }
+        if !f.sha256.is_empty() && sha != f.sha256 {
+            return Err(corrupt(format!(
+                "SHA-256 mismatch for {:?}: content does not match the manifest hash",
+                f.rel
             )));
         }
     }
@@ -2166,6 +3951,118 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
     Ok(())
 }
 
+/// Schema-presence scan over a backup's *effective* file set
+/// (round-5 HIGH A): every column listed in a partition's `.schema`
+/// must have its file in the effective set (through the partition's
+/// `CURRENT` generation, compressed generations exempt), when the
+/// partition carries data evidence (a non-empty column file or a
+/// sidecar entry recording bytes). This catches backups taken
+/// before the online missing-column fix — whose manifests are
+/// self-consistent and carry no `source_corrupt` mark — at plain
+/// verify and at restore, before any target is touched. Pure
+/// metadata over the resolved chain: no column bytes are read
+/// beyond schemas/sidecars.
+fn scan_effective_missing_columns(resolved: &ResolvedBackup) -> OpsResult<Vec<String>> {
+    let mut by_rel: BTreeMap<String, (u64, PathBuf)> = BTreeMap::new();
+    for (f, src) in resolved.files.iter().zip(resolved.sources.iter()) {
+        by_rel.insert(
+            f.rel.clone(),
+            (
+                f.size,
+                src.join(BACKUP_DATA_DIR).join(rel_path_from_slash(&f.rel)?),
+            ),
+        );
+    }
+    let join_rel = |dir: &str, name: &str| -> String {
+        if dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir}/{name}")
+        }
+    };
+    let mut missing = Vec::new();
+    let schema_rels: Vec<String> = by_rel
+        .keys()
+        .filter(|r| r.as_str() == ".schema" || r.ends_with("/.schema"))
+        .cloned()
+        .collect();
+    for schema_rel in schema_rels {
+        let part_rel = schema_rel
+            .strip_suffix(".schema")
+            .map(|s| s.strip_suffix('/').unwrap_or(s))
+            .unwrap_or("")
+            .to_string();
+        let Some((_, schema_path)) = by_rel.get(&schema_rel) else {
+            continue;
+        };
+        let Ok(schema) = crate::types::read_schema_file(schema_path) else {
+            continue;
+        };
+        let mut storage_rel = part_rel.clone();
+        if let Some((_, current_path)) = by_rel.get(&join_rel(&part_rel, "CURRENT")) {
+            if let Ok(text) = fs::read_to_string(current_path) {
+                let name = text.trim();
+                if crate::partition::is_generation_name(name) {
+                    storage_rel = join_rel(&part_rel, name);
+                }
+            }
+        }
+        if by_rel.contains_key(&join_rel(&storage_rel, crate::compress::MANIFEST_FILE_NAME)) {
+            continue; // compressed generation: raw files legitimately absent
+        }
+        let schema_files = schema_column_files(&schema);
+        let entries: Vec<(String, u64, u32)> = by_rel
+            .get(&join_rel(&storage_rel, crate::partition::CHECKSUMS_FILE))
+            .and_then(|(_, p)| fs::read(p).ok())
+            .and_then(|b| crate::partition::parse_checksums(&b).ok())
+            .unwrap_or_default();
+        let evidence_lengths: Vec<(String, u64)> = entries
+            .iter()
+            .map(|(n, l, _)| (n.clone(), *l))
+            .chain(schema_files.iter().filter_map(|name| {
+                by_rel
+                    .get(&join_rel(&storage_rel, name))
+                    .map(|(size, _)| (name.clone(), *size))
+            }))
+            .collect();
+        let has_evidence = has_data_evidence(&schema_files, &evidence_lengths);
+        if !has_evidence {
+            continue;
+        }
+        for name in &schema_files {
+            let rel_file = join_rel(&storage_rel, name);
+            match by_rel.get(&rel_file) {
+                None => {
+                    missing.push(format!(
+                        "{rel_file} (missing from backup; listed in .schema)"
+                    ));
+                }
+                // Round-5 HIGH A: a zero-length column is truncation
+                // when its sidecar entry records bytes, or (with no
+                // entry covering it) when sibling evidence proves the
+                // partition carries rows. A recorded 0 is decisive
+                // the other way: legitimately empty partitions carry
+                // 0-byte column files beside a sidecar recording 0.
+                Some((0, _))
+                    if !name.ends_with(crate::types::VAR_BLOB_SUFFIX)
+                        && match entries.iter().find(|(n, _, _)| n == name) {
+                            Some((_, recorded, _)) => *recorded > 0,
+                            None => has_evidence,
+                        } =>
+                {
+                    missing.push(format!(
+                        "{rel_file} (zero-length in backup; listed in .schema)"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    Ok(missing)
+}
+
 /// Verify a backup directory: manifest well-formed (including its
 /// CRC), every listed file present with matching size and CRC32C,
 /// and no unexpected extra files.
@@ -2175,13 +4072,50 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
 /// even a `.lock` file. It is therefore safe to run at any time,
 /// including while a server runs on the original data directory.
 pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
-    let manifest = read_manifest(backup_dir)?;
-    let data_root = backup_dir.join(BACKUP_DATA_DIR);
-    verify_tree(&data_root, &manifest)?;
+    let resolved = resolve_chain(backup_dir)?;
+    verify_resolved(&resolved)?;
+    // Round-5 HIGH A: a backup whose effective set lacks a
+    // schema-listed column file is refused even when it carries no
+    // `source_corrupt` mark (pre-fix online backups). Missing
+    // columns already covered by a mark keep the marked-backup
+    // contract (Ok report + marks; CLI exits 1, deep verify and
+    // strict restore refuse).
+    let missing_columns = scan_effective_missing_columns(&resolved)?;
+    let unmarked: Vec<&String> = missing_columns
+        .iter()
+        .filter(|m| {
+            let rel = m.split(" (").next().unwrap_or(m.as_str());
+            !resolved
+                .source_corrupt
+                .iter()
+                .any(|s| s.starts_with(&format!("{rel} (")))
+        })
+        .collect();
+    if !unmarked.is_empty() {
+        return Err(corrupt(format!(
+            "verify refused: backup is missing {} schema column file(s) \
+             ({}); the backup does not contain every column its .schema lists",
+            unmarked.len(),
+            unmarked
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
+    }
     Ok(VerifyReport {
         src: backup_dir.to_path_buf(),
-        files: manifest.files.len(),
-        bytes: manifest.total_bytes,
+        files: resolved.files.len(),
+        bytes: resolved.total_bytes,
+        wal_seq: resolved.leaf.wal_seq,
+        term: resolved.leaf.term,
+        kind: if resolved.leaf.kind.is_empty() {
+            "offline".to_string()
+        } else {
+            resolved.leaf.kind.clone()
+        },
+        source_corrupt: resolved.source_corrupt.clone(),
+        missing_columns,
     })
 }
 
@@ -2199,7 +4133,19 @@ pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
 /// again — so no half-restored tree a server could open as valid
 /// is left behind.
 pub fn restore_backup(src_backup: &Path, dest: &Path) -> OpsResult<RestoreReport> {
-    restore_backup_inner(src_backup, dest, None)
+    restore_backup_allow_corrupt(src_backup, dest, false)
+}
+
+/// [`restore_backup`] with an explicit corrupt-source policy: a
+/// backup marked `source_corrupt` (taken allow-corrupt over a source
+/// whose column files failed their `.checksums` sidecars) is refused
+/// before the target is touched unless `allow_corrupt` is set.
+pub fn restore_backup_allow_corrupt(
+    src_backup: &Path,
+    dest: &Path,
+    allow_corrupt: bool,
+) -> OpsResult<RestoreReport> {
+    restore_backup_inner(src_backup, dest, None, allow_corrupt)
 }
 
 /// Restore implementation. `fail_after` is a test hook: when set,
@@ -2209,12 +4155,39 @@ fn restore_backup_inner(
     src_backup: &Path,
     dest: &Path,
     fail_after: Option<usize>,
+    allow_corrupt: bool,
 ) -> OpsResult<RestoreReport> {
     check_no_overlap(src_backup, dest, "backup source", "restore destination")?;
     // Verify first: a corrupt backup must not create/modify the target.
-    let manifest = read_manifest(src_backup)?;
-    let data_root = src_backup.join(BACKUP_DATA_DIR);
-    verify_tree(&data_root, &manifest)?;
+    let resolved = resolve_chain(src_backup)?;
+    if !allow_corrupt && !resolved.source_corrupt.is_empty() {
+        return Err(corrupt(format!(
+            "restore refused: backup is marked source_corrupt ({} source file(s) failed \
+             their .checksums sidecar checks at backup time: {}); restore with \
+             --allow-corrupt to proceed anyway",
+            resolved.source_corrupt.len(),
+            resolved.source_corrupt.join("; ")
+        )));
+    }
+    verify_resolved(&resolved)?;
+    // Round-5 HIGH A: refuse an unmarked backup missing a
+    // schema-listed column file before the target is touched
+    // (marked backups are refused above unless allow-corrupt).
+    if !allow_corrupt {
+        let missing_columns = scan_effective_missing_columns(&resolved)?;
+        if !missing_columns.is_empty() {
+            return Err(corrupt(format!(
+                "restore refused: backup is missing {} schema column file(s) ({}); \
+                 the backup does not contain every column its .schema lists",
+                missing_columns.len(),
+                missing_columns.join("; ")
+            )));
+        }
+    }
+    for link in &resolved.chain {
+        check_no_overlap(link, dest, "backup source", "restore destination")?;
+    }
+    let manifest = resolved.effective_manifest();
 
     match fs::metadata(dest) {
         Ok(m) if !m.is_dir() => {
@@ -2249,11 +4222,13 @@ fn restore_backup_inner(
             fs::create_dir_all(dest.join(rel_path_from_slash(rel)?))?;
         }
         for (idx, f) in manifest.files.iter().enumerate() {
-            let from = data_root.join(rel_path_from_slash(&f.rel)?);
+            let from = resolved.sources[idx]
+                .join(BACKUP_DATA_DIR)
+                .join(rel_path_from_slash(&f.rel)?);
             let to = dest.join(rel_path_from_slash(&f.rel)?);
             create_parent_dirs(&to)?;
-            let (size, crc) = copy_file_crc(&from, &to)?;
-            if size != f.size || crc != f.crc {
+            let (size, crc, sha) = copy_file_crc(&from, &to)?;
+            if size != f.size || crc != f.crc || (!f.sha256.is_empty() && sha != f.sha256) {
                 return Err(corrupt(format!(
                     "copy of {:?} did not match the manifest",
                     f.rel
@@ -2280,11 +4255,949 @@ fn restore_backup_inner(
         }
         return Err(e);
     }
+    // MED-3/HIGH-7: an online/incremental backup carries a WAL cut
+    // position the restored tree must report as its applied seq
+    // (snapshot-equivalent log base). Seed `.repl_state` AFTER the
+    // tree verifies (the seeded file is not backup data): applied /
+    // synced / seal / last-write all sit at `wal_seq`, and the
+    // snapshot-base identity (`snap_base_*`) lets a Raft node
+    // bootstrapped from this tree seed its log base at the same
+    // point (see `seed_backup_log_base` in `repl/raft.rs`). Mode
+    // and node-id lines are deliberately omitted: the opening
+    // configuration supplies them, so the same restored tree can
+    // boot in manual mode, as a Raft member with fresh ids, or
+    // standalone. Offline backups (no `wal_seq`) seed nothing.
+    if let Some(wal_seq) = manifest.wal_seq {
+        write_seeded_repl_state(
+            dest,
+            wal_seq,
+            manifest.term.unwrap_or(1),
+            manifest.base_crc,
+            &manifest.lineage_id,
+        )?;
+        tighten_tree_modes(dest);
+    }
     Ok(RestoreReport {
         dest: dest.to_path_buf(),
         files: manifest.files.len(),
         bytes: manifest.total_bytes,
     })
+}
+
+/// Write a seeded `.repl_state` (MED-3/HIGH-7) describing a tree
+/// whose data is complete through `applied_seq`: no WAL is written
+/// (the log base is the snapshot base; the next record appended by
+/// any mode starts at `applied_seq + 1` via the seeding paths).
+/// `base_crc`/`lineage_id` may be empty (legacy v2 backups).
+pub(crate) fn write_seeded_repl_state(
+    dest: &Path,
+    applied_seq: u64,
+    term: u64,
+    base_crc: Option<u32>,
+    lineage_id: &str,
+) -> OpsResult<()> {
+    let mut body = format!(
+        "role=standalone\nterm={term}\napplied_seq={applied_seq}\nsynced_seq={applied_seq}\nseal_synced_seq={applied_seq}\nlast_write_seq={applied_seq}\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\n"
+    );
+    if applied_seq > 0 {
+        body.push_str(&format!(
+            "snap_base_seq={applied_seq}\nsnap_base_term={term}\n"
+        ));
+        if let Some(crc) = base_crc {
+            body.push_str(&format!("snap_base_crc={crc:08x}\n"));
+        }
+    }
+    if !lineage_id.is_empty() {
+        body.push_str(&format!("lineage_id={lineage_id}\n"));
+    }
+    let path = dest.join(".repl_state");
+    fs::write(&path, body)?;
+    set_file_mode_0600(&path);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Online backup (running server), deep verify, WAL archiving / PITR
+// ---------------------------------------------------------------------------
+
+/// Options for [`backup_online`].
+#[derive(Default)]
+pub struct OnlineBackupOptions {
+    /// Previous backup to increment from: files unchanged since it
+    /// (same size + source mtime + CRC recorded in its manifest)
+    /// are referenced, not copied.
+    pub incremental_from: Option<PathBuf>,
+    /// Copy-rate ceiling in MiB/s (0 = unlimited).
+    pub rate_limit_mb_s: u64,
+    /// Ship a backup of a source whose column files fail their
+    /// `.checksums` sidecars, marked `source_corrupt` in the
+    /// manifest, instead of refusing the backup (round-3 MED).
+    pub allow_corrupt: bool,
+    /// `(bytes_copied, planned_bytes)` progress callback.
+    pub progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    /// Cooperative cancellation.
+    pub cancel: Option<Arc<crate::sql::CancelToken>>,
+}
+
+/// Logical per-table stats over an engine rooted at `root` (used on
+/// the static snapshot staging tree, and by deep verify). `names`
+/// are the tables to measure; a missing table counts as empty.
+fn table_stats_for(
+    engine: &crate::Engine,
+    names: &[String],
+    strict: bool,
+) -> OpsResult<Vec<TableStat>> {
+    let mut out = Vec::new();
+    for name in names {
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.is_empty() {
+            return Err(corrupt(format!("unsafe table name {name:?}")));
+        }
+        let rows_sql = format!("SELECT * FROM {name}");
+        let (rows, crc) = match engine.execute(&rows_sql) {
+            Ok(crate::QueryResult::Rows(rs)) => {
+                let mut text_rows = rs.to_text_rows();
+                text_rows.sort();
+                let mut h = Crc32c::new();
+                for row in &text_rows {
+                    for cell in row {
+                        match cell {
+                            Some(s) => {
+                                h.update(b"V");
+                                h.update(s.as_bytes());
+                            }
+                            None => h.update(b"N"),
+                        }
+                        h.update(b"\x1f");
+                    }
+                    h.update(b"\x1e");
+                }
+                (text_rows.len() as u64, h.finish())
+            }
+            Ok(_) => (0, crc32c(b"")),
+            Err(e) if strict => {
+                // Round-5 HIGH A: a failed scan (e.g. a missing
+                // column file in the tree being measured) must fail
+                // loudly in deep verify — recording (0, empty-CRC)
+                // there let a backup missing a whole column
+                // deep-verify "clean" because both sides produced
+                // the same empty stats. The online-backup staging
+                // path passes strict=false: an allow-corrupt backup
+                // of a damaged tree records empty stats for the
+                // damaged table and relies on the source_corrupt
+                // marks (deep verify refuses marked backups anyway).
+                return Err(corrupt(format!(
+                    "table {name:?} scan failed (missing or corrupt column file?): {e}"
+                )));
+            }
+            Err(_) => (0, crc32c(b"")),
+        };
+        out.push(TableStat {
+            name: name.clone(),
+            rows,
+            crc,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+fn sync_tree_files(root: &Path) -> OpsResult<()> {
+    fn visit(dir: &Path) -> OpsResult<()> {
+        for entry in fs::read_dir(dir)? {
+            let p = entry?.path();
+            if p.is_dir() {
+                visit(&p)?;
+            } else if p.is_file() {
+                backup_sync_check()?;
+                // Read+write: sync_all (FlushFileBuffers) refuses a
+                // read-only handle on Windows. These are files we
+                // just copied, so opening for write is fine.
+                let f = fs::OpenOptions::new().read(true).write(true).open(&p)?;
+                f.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+    if root.is_dir() {
+        visit(root)?;
+    }
+    Ok(())
+}
+
+/// Take a consistent online backup of a **running** engine into
+/// `dest`, reusing the replication snapshot cut
+/// (`repl::snapshot::create_snapshot_opts`): a brief fence picks the
+/// blocked-durable WAL seq, append-only column files are copied
+/// capped at their visible prefixes, and the manifest records
+/// `wal_seq`/`term`, per-table row counts + content CRCs, and every
+/// file's size/CRC/mtime. Writers keep running (the snapshot copy
+/// phase holds only the seal-publish guard + catalog read guard).
+///
+/// The manifest is written last (tmp + rename): a backup killed
+/// mid-run has no manifest and is refused by verify/restore as
+/// incomplete. A failed backup removes everything it created.
+///
+/// Requires the engine to carry replication state (every
+/// `esuyo-server` disk engine does); library engines opened without
+/// `EngineOptions::replication` get a clear refusal.
+pub fn backup_online(
+    engine: &crate::Engine,
+    dest: &Path,
+    opts: &OnlineBackupOptions,
+) -> OpsResult<BackupReport> {
+    let root = engine
+        .root()
+        .ok_or_else(|| invalid("online backup requires an on-disk engine"))?
+        .to_path_buf();
+    let state = engine.replication().ok_or_else(|| {
+        invalid(
+            "online backup requires replication/WAL state on the engine \
+             (server engines always have it; library engines must set \
+             EngineOptions::replication)",
+        )
+    })?;
+    check_no_overlap(&root, dest, "online backup source", "backup destination")?;
+    // MED-1: serialise concurrent backups to this destination, so a
+    // failing sibling's cleanup cannot delete a completed backup.
+    let _dest_lock = lock_backup_dest(dest);
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cleanup_orphan_backup_staging(parent);
+    }
+    ensure_target_available(dest)?;
+    let dest_existed = dest.exists();
+
+    // Resolve + verify the incremental parent up front (broken
+    // chains fail before any copying).
+    let parent_map: BTreeMap<String, ManifestEntry> = match &opts.incremental_from {
+        Some(parent) => {
+            let resolved = resolve_chain(parent)?;
+            verify_resolved(&resolved)?;
+            resolved
+                .files
+                .iter()
+                .map(|f| (f.rel.clone(), f.clone()))
+                .collect()
+        }
+        None => BTreeMap::new(),
+    };
+    let parent_crc = match &opts.incremental_from {
+        Some(parent) => Some(read_manifest(parent)?.crc),
+        None => None,
+    };
+
+    let staging = {
+        let base = dest
+            .parent()
+            .map(|p| p.to_path_buf())
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "backup".to_string());
+        let mut cand = base.join(format!(
+            ".{name}.staging-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        let mut n = 0;
+        while cand.exists() {
+            n += 1;
+            cand = base.join(format!(".{name}.staging-{}-{n}", std::process::id()));
+        }
+        cand
+    };
+
+    let inner = (|| -> OpsResult<BackupReport> {
+        let snap_opts = crate::repl::snapshot::SnapshotCopyOptions {
+            rate_limit_bytes_per_sec: opts.rate_limit_mb_s.saturating_mul(1024 * 1024),
+            progress: opts.progress.clone(),
+            cancel: opts.cancel.clone(),
+            // HIGH-1/HIGH-4: a backup ships committed state only —
+            // no open-transaction staging (see snapshot.rs).
+            exclude_open_tx_staging: true,
+            // Round-5 HIGH A: strict backups fail at capture when a
+            // required column file is missing from the live tree;
+            // ALLOW CORRUPT records them instead and the marks
+            // below turn them into manifest `source_corrupt` lines.
+            allow_missing_columns: opts.allow_corrupt,
+        };
+        let snap =
+            crate::repl::snapshot::create_snapshot_opts(engine, &state, &staging, &snap_opts)
+                .map_err(|e| match e {
+                    crate::Error::Io(ioe) => OpsError::Io(ioe),
+                    other => invalid(format!("online backup snapshot failed: {other}")),
+                })?;
+        sync_tree_files(&staging)?;
+        tighten_tree_modes(&staging);
+
+        // Round-3 MED: check the staged snapshot against the
+        // `.checksums` sidecars it shipped with (live-root fallback
+        // for staged-short files; see `scan_tree_source`). Refuses
+        // before any destination bytes are written unless
+        // allow-corrupt, in which case the manifest marks the files.
+        let mut source_check = scan_tree_source(&staging, Some(&root))?;
+        // Round-5 HIGH A: column files missing at capture (distinct
+        // from the staged scan above, which also sees them absent)
+        // belong in the same marks — merged and deduped so the
+        // manifest/report name each file once.
+        for rel in &snap.missing_columns {
+            source_check.corrupt.push(format!(
+                "{rel} (recorded in .checksums but missing from source)"
+            ));
+        }
+        source_check.corrupt.sort();
+        source_check.corrupt.dedup();
+        refuse_corrupt_source(&source_check, opts.allow_corrupt)?;
+        eprintln!(
+            "esuyo-server: online backup source check: verified_files={} \
+             partially_verified_files={} unverified_partitions={} corrupt_files={} \
+             verified_bytes={} total_bytes={}",
+            source_check.verified_files,
+            source_check.partially_verified_files,
+            source_check.unverified_partitions,
+            source_check.corrupt.len(),
+            source_check.verified_bytes,
+            source_check.total_bytes
+        );
+
+        // Per-table logical stats from the static staging tree.
+        let table_names: Vec<String> = snap.tables.iter().map(|t| t.name.clone()).collect();
+        let tables = {
+            let staging_engine = crate::Engine::open(&staging)
+                .map_err(|e| invalid(format!("online backup: cannot open snapshot tree: {e}")))?;
+            let stats = table_stats_for(&staging_engine, &table_names, false)?;
+            drop(staging_engine);
+            stats
+        };
+
+        let (dirs, staging_files) = collect_tree(&staging)?;
+        let staging_set: BTreeSet<String> = staging_files.into_iter().collect();
+
+        // Ship: move non-referenced files into dest/data, record
+        // referenced ones by manifest entry only. Sizes/CRCs are
+        // recomputed from the staging bytes actually shipped.
+        let data_root = dest.join(BACKUP_DATA_DIR);
+        create_dir_0700(&data_root)?;
+        set_dir_mode_0700(dest);
+        for rel in &dirs {
+            create_dir_0700(&data_root.join(rel_path_from_slash(rel)?))?;
+        }
+        let mut manifest = Manifest {
+            version: 3,
+            kind: if opts.incremental_from.is_some() {
+                "incremental".to_string()
+            } else {
+                "online".to_string()
+            },
+            wal_seq: Some(snap.seq),
+            term: Some(snap.term),
+            lineage_id: state.lineage_id(),
+            base_crc: snap.base_record_crc,
+            mode: if state.is_raft_mode() {
+                "raft".to_string()
+            } else {
+                "manual".to_string()
+            },
+            node_id: state.node_id(),
+            tables,
+            incr_from: opts.incremental_from.as_ref().map(|p| {
+                fs::canonicalize(p)
+                    .unwrap_or_else(|_| absolute_lexical(p))
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+            incr_from_crc: parent_crc,
+            source_corrupt: source_check.corrupt.clone(),
+            dirs,
+            ..Manifest::default()
+        };
+        for entry in &snap.entries {
+            let rel = entry.path.clone();
+            if rel == "snapshot.manifest" {
+                continue;
+            }
+            let staging_path = staging.join(rel_path_from_slash(&rel)?);
+            if !staging_set.contains(&rel) {
+                return Err(corrupt(format!(
+                    "snapshot file {rel:?} missing from staging tree"
+                )));
+            }
+            let (size, crc, sha256) = file_crc(&staging_path)?;
+            let source_mtime = {
+                let sp = root.join(rel_path_from_slash(&rel)?);
+                let m = mtime_ms_of(&sp);
+                if m != 0 {
+                    m
+                } else {
+                    mtime_ms_of(&staging_path)
+                }
+            };
+            let referenced = match parent_map.get(&rel) {
+                Some(p) => {
+                    p.size == size
+                        && p.crc == crc
+                        && p.mtime_ms == source_mtime
+                        && (p.sha256.is_empty() || p.sha256 == sha256)
+                }
+                None => false,
+            };
+            if !referenced {
+                let to = data_root.join(rel_path_from_slash(&rel)?);
+                create_parent_dirs(&to)?;
+                match fs::rename(&staging_path, &to) {
+                    Ok(()) => {
+                        set_file_mode_0600(&to);
+                    }
+                    Err(_) => {
+                        let (s2, c2, sha2) = copy_file_crc(&staging_path, &to)?;
+                        if s2 != size || c2 != crc || sha2 != sha256 {
+                            return Err(corrupt(format!(
+                                "copy of {rel:?} did not match snapshot bytes"
+                            )));
+                        }
+                    }
+                }
+            }
+            manifest.total_bytes += size;
+            manifest.files.push(ManifestEntry {
+                rel,
+                size,
+                crc,
+                mtime_ms: source_mtime,
+                sha256,
+                referenced,
+            });
+        }
+        manifest.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        write_manifest(dest, &manifest)?;
+        tighten_tree_modes(dest);
+        let verify = verify_backup(dest)?;
+        Ok(BackupReport {
+            dest: dest.to_path_buf(),
+            files: verify.files,
+            bytes: verify.bytes,
+            wal_seq: Some(snap.seq),
+            term: Some(snap.term),
+            source_verified_files: source_check.verified_files,
+            source_unverified_partitions: source_check.unverified_partitions,
+            source_partially_verified_files: source_check.partially_verified_files,
+            source_verified_bytes: source_check.verified_bytes,
+            source_total_bytes: source_check.total_bytes,
+            source_corrupt_files: source_check.corrupt.clone(),
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&staging);
+    match inner {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            // No partial backup may look complete: the manifest is
+            // only renamed in at the end, and everything created
+            // here is removed on failure.
+            if dest_existed {
+                cleanup_failed_restore(dest);
+            } else {
+                let _ = fs::remove_dir_all(dest);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Deep verify: CRC/manifest/chain verification, then restore into
+/// a scratch tree, open it with the engine, and compare per-table
+/// row counts and content CRCs against the manifest (v2 backups).
+pub fn verify_backup_deep(backup_dir: &Path) -> OpsResult<VerifyReport> {
+    let report = verify_backup(backup_dir)?;
+    if !report.source_corrupt.is_empty() {
+        return Err(corrupt(format!(
+            "deep verify refused: backup is marked source_corrupt ({} source file(s) \
+             failed their .checksums sidecar checks at backup time: {})",
+            report.source_corrupt.len(),
+            report.source_corrupt.join("; ")
+        )));
+    }
+    let leaf = read_manifest(backup_dir)?;
+    let scratch_root = std::env::temp_dir().join(format!(
+        "esuyo-deep-verify-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let data = scratch_root.join("data");
+    let result = (|| -> OpsResult<()> {
+        restore_backup(backup_dir, &data)?;
+        let engine = crate::Engine::open(&data)
+            .map_err(|e| corrupt(format!("deep verify: cannot open restored tree: {e}")))?;
+        if !leaf.tables.is_empty() {
+            let names: Vec<String> = leaf.tables.iter().map(|t| t.name.clone()).collect();
+            let got = table_stats_for(&engine, &names, true)?;
+            for want in &leaf.tables {
+                let g = got.iter().find(|g| g.name == want.name).ok_or_else(|| {
+                    corrupt(format!("deep verify: table {:?} missing", want.name))
+                })?;
+                if g.rows != want.rows {
+                    return Err(corrupt(format!(
+                        "deep verify: table {:?} row count {} != manifest {}",
+                        want.name, g.rows, want.rows
+                    )));
+                }
+                if g.crc != want.crc {
+                    return Err(corrupt(format!(
+                        "deep verify: table {:?} content CRC mismatch",
+                        want.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&scratch_root);
+    result?;
+    Ok(report)
+}
+
+/// Report from [`archive_wal_segments`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveReport {
+    pub copied: usize,
+    pub skipped: usize,
+    pub bytes: u64,
+}
+
+/// File name of the WAL lineage marker inside an archive directory
+/// (HIGH-6): one `lineage_id` token per line, written by the
+/// archiver. PITR compares it with the base backup's lineage.
+pub const WAL_LINEAGE_FILE: &str = ".esuyo-wal-lineage";
+
+/// First seq encoded in a segment file name (`<first_seq:020>.seg`).
+fn segment_first_seq(path: &Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    stem.parse::<u64>().ok()
+}
+
+/// Valid frame prefix of a WAL segment file (HIGH-5): frames are
+/// `[len u32 LE][crc32c u32 LE][term u64][seq u64][kind u8][payload]`
+/// with `len` counting everything after the length field and the CRC
+/// covering `term..payload`. Returns `(valid_len, crc32c_of_prefix)`
+/// for the longest prefix of complete, CRC-valid, seq-contiguous
+/// frames starting at the segment's first seq. The active segment is
+/// preallocated to its full configured size, so its physical length
+/// never changes while it grows — the valid prefix is the only
+/// length that tells the truth, and stopping at the first invalid
+/// frame also drops any torn tail the writer has not finished.
+fn wal_valid_prefix(path: &Path) -> OpsResult<(u64, u32)> {
+    use std::io::Read;
+    let Some(mut expect_seq) = segment_first_seq(path) else {
+        return Ok((0, 0));
+    };
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Crc32c::new();
+    let mut valid_len = 0u64;
+    loop {
+        let mut header = [0u8; 8];
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(_) => break,
+        }
+        let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let crc_stored = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        // body = frame minus len+crc fields: len-4 bytes must exist.
+        if !(21..=(1usize << 31)).contains(&len) {
+            break;
+        }
+        let body_len = len - 4;
+        let mut body = vec![0u8; body_len];
+        if file.read_exact(&mut body).is_err() {
+            break;
+        }
+        if crc32c(&body) != crc_stored {
+            break;
+        }
+        let seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0u8; 8]));
+        if seq != expect_seq {
+            break;
+        }
+        hasher.update(&header);
+        hasher.update(&body);
+        valid_len += 8 + body_len as u64;
+        expect_seq = expect_seq.saturating_add(1);
+    }
+    Ok((valid_len, hasher.finish()))
+}
+
+/// Copy the valid prefix (see [`wal_valid_prefix`]) of `src` to
+/// `dst` via tmp+rename, verifying length + CRC of the copy.
+/// Returns `(valid_len, crc)` of the prefix.
+fn copy_valid_prefix(src: &Path, dst: &Path, valid_len: u64, expect_crc: u32) -> OpsResult<()> {
+    use std::io::{Read, Write};
+    let mut input = fs::File::open(src)?;
+    let tmp = dst.with_extension(format!("tmp-{}", unique_tmp_suffix()));
+    let mut output = fs::File::create(&tmp)?;
+    set_file_mode_0600(&tmp);
+    let mut hasher = Crc32c::new();
+    let mut remaining = valid_len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining.min(buf.len() as u64)) as usize;
+        let n = input.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    output.sync_all()?;
+    drop(output);
+    if remaining != 0 || hasher.finish() != expect_crc {
+        let _ = fs::remove_file(&tmp);
+        return Err(corrupt(format!(
+            "archived WAL copy of {} failed its CRC/length check",
+            src.display()
+        )));
+    }
+    fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+/// Read the lineage id recorded by `archive_wal_segments_with_lineage`
+/// in `archive_dir`, if any (HIGH-6).
+fn read_archive_lineage(archive_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(archive_dir.join(WAL_LINEAGE_FILE)).ok()?;
+    let id = text.trim().lines().next()?.trim().to_string();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// Lineage id of the WAL in `wal_dir`, read from the sibling
+/// `.repl_state` the data root carries (`<root>/wal` layout), if
+/// present. Used by [`archive_wal_segments`] when the caller does
+/// not pass one explicitly.
+fn lineage_of_wal_dir(wal_dir: &Path) -> Option<String> {
+    for cand in [
+        wal_dir.parent().map(|p| p.join(".repl_state")),
+        Some(wal_dir.join(".repl_state")),
+    ] {
+        let Some(path) = cand else { continue };
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("lineage_id=") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Copy WAL segments from `wal_dir` into `archive_dir` (sealed
+/// segments are immutable; the active segment's *valid prefix* is
+/// re-copied on every cycle as it grows — HIGH-5: the active
+/// segment file is preallocated, so its physical length is
+/// constant and a length-based skip froze the archive at whatever
+/// prefix existed when it was first copied). Each copy is length-
+/// and CRC-checked against the parsed valid prefix and published
+/// tmp+rename. Already-archived segments whose archived length
+/// already equals the current valid prefix are skipped. This is
+/// the continuous-archiving half of point-in-time recovery: run it
+/// periodically (the server's `--archive-wal` does), then
+/// retain/prune the source WAL freely.
+pub fn archive_wal_segments(wal_dir: &Path, archive_dir: &Path) -> OpsResult<ArchiveReport> {
+    archive_wal_segments_with_lineage(wal_dir, archive_dir, lineage_of_wal_dir(wal_dir).as_deref())
+}
+
+/// [`archive_wal_segments`] with the source timeline's lineage id
+/// recorded in the archive (HIGH-6). The server's archiver passes
+/// the live repl state's id; the plain form reads it from the
+/// sibling `.repl_state` when available.
+pub fn archive_wal_segments_with_lineage(
+    wal_dir: &Path,
+    archive_dir: &Path,
+    lineage_id: Option<&str>,
+) -> OpsResult<ArchiveReport> {
+    create_dir_0700(archive_dir)?;
+    let mut segs: Vec<PathBuf> = Vec::new();
+    if wal_dir.is_dir() {
+        for entry in fs::read_dir(wal_dir)? {
+            let p = entry?.path();
+            if p.extension().map(|e| e == "seg").unwrap_or(false) && p.is_file() {
+                segs.push(p);
+            }
+        }
+    }
+    segs.sort();
+    let mut report = ArchiveReport {
+        copied: 0,
+        skipped: 0,
+        bytes: 0,
+    };
+    for src in segs {
+        let name = src
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let dst = archive_dir.join(&name);
+        let (valid_len, prefix_crc) = wal_valid_prefix(&src)?;
+        if valid_len == 0 {
+            report.skipped += 1;
+            continue;
+        }
+        if let Ok(m) = fs::metadata(&dst) {
+            if m.len() == valid_len {
+                // Length matches the current valid prefix: nothing
+                // new to archive. (Content equality for a same-
+                // length rewrite is covered at PITR time by the
+                // per-record CRCs and the lineage/anchor checks.)
+                report.skipped += 1;
+                continue;
+            }
+        }
+        copy_valid_prefix(&src, &dst, valid_len, prefix_crc)?;
+        report.copied += 1;
+        report.bytes += valid_len;
+    }
+    if let Some(id) = lineage_id.filter(|s| !s.is_empty()) {
+        let path = archive_dir.join(WAL_LINEAGE_FILE);
+        let want = format!("{id}\n");
+        let current = fs::read_to_string(&path).unwrap_or_default();
+        if current != want {
+            let tmp = archive_dir.join(format!(".{WAL_LINEAGE_FILE}.tmp-{}", unique_tmp_suffix()));
+            fs::write(&tmp, &want)?;
+            set_file_mode_0600(&tmp);
+            fs::rename(&tmp, &path)?;
+        }
+    }
+    Ok(report)
+}
+
+/// Anchor identity of archived WAL record `seq` (HIGH-6): scans
+/// segment files' valid frame prefixes for the record and returns
+/// `(term, crc32c(payload))` — the payload CRC is the same value a
+/// snapshot manifest records as `base_crc` for that seq. `None`
+/// when the archive does not hold the record.
+fn archive_record_anchor(archive_dir: &Path, seq: u64) -> Option<(u64, u32)> {
+    use std::io::Read;
+    let mut segs: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(archive_dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.extension().map(|e| e == "seg").unwrap_or(false) && p.is_file() {
+            segs.push(p);
+        }
+    }
+    segs.sort();
+    for path in segs {
+        let Some(mut _expect) = segment_first_seq(&path) else {
+            continue;
+        };
+        let Ok(mut file) = fs::File::open(&path) else {
+            continue;
+        };
+        loop {
+            let mut header = [0u8; 8];
+            if file.read_exact(&mut header).is_err() {
+                break;
+            }
+            let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+            let crc_stored = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+            if !(21..=(1usize << 31)).contains(&len) {
+                break;
+            }
+            let mut body = vec![0u8; len - 4];
+            if file.read_exact(&mut body).is_err() || crc32c(&body) != crc_stored {
+                break;
+            }
+            let rec_seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0u8; 8]));
+            if rec_seq == seq {
+                let term = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0u8; 8]));
+                // Payload = frame body after term+seq+kind.
+                return Some((term, crc32c(&body[17..])));
+            }
+            _expect = _expect.saturating_add(1);
+            if rec_seq > seq {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Point-in-time restore: restore the base backup `src_backup`
+/// (whose manifest must record `wal_seq`) into `dest`, then replay
+/// archived WAL records `wal_seq+1 ..= until_seq` from
+/// `archive_wal` through the replication apply path. A transaction
+/// is applied entirely or not at all: replay stops exactly at
+/// `until_seq`, and an uncommitted transaction's staged rows stay
+/// invisible. A missing archived record refuses loudly and leaves
+/// no half-restored tree.
+pub fn restore_backup_until(
+    src_backup: &Path,
+    dest: &Path,
+    archive_wal: &Path,
+    until_seq: u64,
+) -> OpsResult<RestoreReport> {
+    restore_backup_until_allow_corrupt(src_backup, dest, archive_wal, until_seq, false)
+}
+
+/// [`restore_backup_until`] with an explicit corrupt-source policy
+/// (see [`restore_backup_allow_corrupt`]).
+pub fn restore_backup_until_allow_corrupt(
+    src_backup: &Path,
+    dest: &Path,
+    archive_wal: &Path,
+    until_seq: u64,
+    allow_corrupt: bool,
+) -> OpsResult<RestoreReport> {
+    let resolved = resolve_chain(src_backup)?;
+    let base_seq = resolved.leaf.wal_seq.ok_or_else(|| {
+        invalid(
+            "point-in-time recovery requires a base backup with a recorded wal_seq \
+             (online/incremental backup); offline backups have none",
+        )
+    })?;
+    if until_seq < base_seq {
+        return Err(invalid(format!(
+            "until seq {until_seq} is before the base backup wal_seq {base_seq}"
+        )));
+    }
+    // HIGH-6: refuse a foreign timeline's archive before touching
+    // the target. Two independent checks, either of which is
+    // conclusive when present: (1) the lineage id the archiver
+    // recorded in the archive vs the base backup's lineage;
+    // (2) the anchor record at `base_seq` — the archive's record
+    // there must carry the payload CRC the backup recorded
+    // (`base_crc`). A manually copied archive has no lineage file
+    // and is judged by the anchor alone; a legacy v2 backup has
+    // neither and replays unchecked (documented limitation — new
+    // backups always carry both).
+    if until_seq > base_seq {
+        let leaf = &resolved.leaf;
+        if let Some(archive_lineage) = read_archive_lineage(archive_wal) {
+            if !leaf.lineage_id.is_empty() && archive_lineage != leaf.lineage_id {
+                return Err(corrupt(format!(
+                    "point-in-time recovery refused: WAL archive lineage {archive_lineage:?} \
+                     does not match base backup lineage {:?} (foreign timeline)",
+                    leaf.lineage_id
+                )));
+            }
+        }
+        if let Some(want_crc) = leaf.base_crc {
+            if base_seq > 0 {
+                match archive_record_anchor(archive_wal, base_seq) {
+                    Some((_term, payload_crc)) if payload_crc == want_crc => {}
+                    Some(_) => {
+                        return Err(corrupt(format!(
+                            "point-in-time recovery refused: archived WAL record {base_seq} \
+                             does not match the base backup's record (foreign timeline)"
+                        )));
+                    }
+                    None => {
+                        return Err(corrupt(format!(
+                            "point-in-time recovery: archived WAL record {base_seq} is missing \
+                             (archive does not cover the base seq); refusing to restore past it"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let dest_existed = dest.exists();
+    let report = restore_backup_allow_corrupt(src_backup, dest, allow_corrupt)?;
+    if until_seq == base_seq {
+        return Ok(report);
+    }
+    let cleanup = |dest: &Path, dest_existed: bool| {
+        if dest_existed {
+            cleanup_failed_restore(dest);
+        } else {
+            let _ = fs::remove_dir_all(dest);
+        }
+    };
+    let replay = (|| -> OpsResult<()> {
+        let wal = crate::repl::log::Wal::open(archive_wal, crate::repl::log::WalConfig::default())
+            .map_err(|e| invalid(format!("cannot open WAL archive {archive_wal:?}: {e}")))?;
+        let cfg = crate::ReplConfig {
+            mode: crate::ReplMode::Manual,
+            node_id: "pitr-restore".to_string(),
+            initial_role: Some(crate::Role::Replica),
+            ..Default::default()
+        };
+        let state = Arc::new(
+            crate::ReplState::new(dest.to_path_buf(), cfg)
+                .map_err(|e| invalid(format!("pitr repl state: {e}")))?,
+        );
+        let _ = state.set_role(crate::Role::Replica);
+        let engine = crate::Engine::open_with_options(
+            dest,
+            crate::EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| OpsError::Invalid(format!("pitr: cannot open restored tree: {e}")))?;
+        state
+            .force_set_applied_persisted(base_seq)
+            .map_err(|e| OpsError::Invalid(format!("pitr: cannot set base seq: {e}")))?;
+        let mut last_term = resolved.leaf.term.unwrap_or(1);
+        let mut last_crc = resolved.leaf.base_crc;
+        for seq in (base_seq + 1)..=until_seq {
+            let rec = wal
+                .read_at(seq)
+                .map_err(|e| {
+                    OpsError::Invalid(format!("pitr: cannot read archived WAL seq {seq}: {e}"))
+                })?
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "point-in-time recovery: archived WAL record {seq} is missing \
+                         (archive gap); refusing to restore past it"
+                    ))
+                })?;
+            last_term = rec.term;
+            last_crc = crate::repl::record::encode_payload(&rec.kind)
+                .ok()
+                .map(|p| crc32c(&p));
+            engine.apply_log_record(&rec).map_err(|e| {
+                OpsError::Invalid(format!("pitr: archived WAL seq {seq} does not apply: {e}"))
+            })?;
+        }
+        drop(engine);
+        drop(state);
+        // Leave a plain data tree (like an offline restore): the
+        // replay scaffolding WAL is removed, and the seeded
+        // `.repl_state` the plain restore wrote is replaced with
+        // one anchored at `until_seq` (MED-3) so the tree reports
+        // the recovered position instead of seq 0.
+        let _ = fs::remove_dir_all(dest.join("wal"));
+        let _ = fs::remove_file(dest.join(".repl_state"));
+        let _ = fs::remove_file(dest.join(".repl_state.tmp"));
+        write_seeded_repl_state(
+            dest,
+            until_seq,
+            last_term,
+            last_crc,
+            &resolved.leaf.lineage_id,
+        )?;
+        Ok(())
+    })();
+    if let Err(e) = replay {
+        cleanup(dest, dest_existed);
+        return Err(e);
+    }
+    Ok(report)
 }
 
 /// Remove every entry a restore created under `dest` except the
@@ -2326,6 +5239,28 @@ mod tests {
         h.update(b"1234");
         h.update(b"56789");
         assert_eq!(h.finish(), crate::repl::log::crc32c(b"123456789"));
+    }
+
+    /// Review-backup5 F2: backup parallelism is bounded by default
+    /// (half the cores, capped at 8, at least 2) instead of rayon's
+    /// global all-cores pool, and `ESUYO_BACKUP_THREADS` overrides
+    /// it within sane limits.
+    #[test]
+    fn backup_thread_count_bounds_default_and_honours_override() {
+        assert_eq!(backup_thread_count(32, None), 8);
+        assert_eq!(backup_thread_count(16, None), 8);
+        assert_eq!(backup_thread_count(8, None), 4);
+        assert_eq!(backup_thread_count(4, None), 2);
+        assert_eq!(backup_thread_count(2, None), 2);
+        assert_eq!(backup_thread_count(1, None), 1);
+        assert_eq!(backup_thread_count(32, Some("3")), 3);
+        assert_eq!(backup_thread_count(32, Some(" 5 ")), 5);
+        // Invalid / zero overrides fall back to the bounded default.
+        assert_eq!(backup_thread_count(8, Some("0")), 4);
+        assert_eq!(backup_thread_count(8, Some("abc")), 4);
+        assert_eq!(backup_thread_count(8, Some("")), 4);
+        // Absurd overrides are clamped.
+        assert_eq!(backup_thread_count(8, Some("999")), 64);
     }
 
     #[test]
@@ -2463,6 +5398,11 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("2026.12.11/trades/ts"), [1u8; 16]).unwrap();
+        // The partition's SYMBOL codes file: real trees always carry
+        // it beside the ts column, and the schema-presence scan
+        // (round-5 HIGH A) rightly refuses a backup whose schema
+        // lists a column the partition lacks.
+        fs::write(root.join("2026.12.11/trades/sym"), [0u8; 16]).unwrap();
         fs::write(root.join("2026.12.11/trades/.closed"), b"").unwrap();
     }
 
@@ -2531,6 +5471,35 @@ mod tests {
         // Overlapping paths are refused.
         assert!(backup_data_dir(&src, &src.join("backup")).is_err());
         assert!(restore_backup(&backup, &backup.join("data")).is_err());
+    }
+
+    /// Review-backup5 F4: a sealed partition whose every column
+    /// file was zeroed (sidecar removed/regenerated) must be
+    /// refused when its `.layout` still records sealed body rows —
+    /// never shipped as a valid empty backup. An honestly empty
+    /// seal (`body_rows = 0`) must NOT be refused.
+    #[test]
+    fn backup_refuses_sealed_partition_with_all_zero_columns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let part = src.join("2026.12.11/trades");
+        fs::write(part.join("ts"), b"").unwrap();
+        fs::write(part.join("sym"), b"").unwrap();
+
+        // Sealed with rows, then every column zeroed.
+        fs::write(part.join(".layout"), b"v1 0 2 00000000 00000000\n").unwrap();
+        let backup = tmp.path().join("backup");
+        let err = backup_data_dir(&src, &backup).unwrap_err();
+        assert!(err.to_string().contains("body rows"), "{err}");
+        assert!(!backup.exists(), "refused backup must not be left behind");
+
+        // Honestly empty seal: no refusal.
+        fs::write(part.join(".layout"), b"v1 0 0 00000000 00000000\n").unwrap();
+        let backup2 = tmp.path().join("backup2");
+        backup_data_dir(&src, &backup2).unwrap();
+        assert!(verify_backup(&backup2).is_ok());
     }
 
     #[test]
@@ -2645,7 +5614,7 @@ mod tests {
         // empty as found — not a half-restored tree.
         let empty = tmp.path().join("empty");
         fs::create_dir_all(&empty).unwrap();
-        let err = restore_backup_inner(&backup, &empty, Some(0)).unwrap_err();
+        let err = restore_backup_inner(&backup, &empty, Some(0), false).unwrap_err();
         assert!(err.to_string().contains("injected"), "{err}");
         assert!(empty.is_dir());
         assert_eq!(
@@ -2656,7 +5625,7 @@ mod tests {
 
         // Failure into a not-yet-existing target removes it entirely.
         let missing = tmp.path().join("missing-target");
-        assert!(restore_backup_inner(&backup, &missing, Some(0)).is_err());
+        assert!(restore_backup_inner(&backup, &missing, Some(0), false).is_err());
         assert!(!missing.exists());
 
         // The emptied directory is reusable for a full restore.

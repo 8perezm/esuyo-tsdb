@@ -268,6 +268,13 @@ struct Inner {
     snap_base_seq: u64,
     snap_base_term: u64,
     snap_base_crc: Option<u32>,
+    /// WAL lineage identity (HIGH-6): generated once when a state
+    /// has none (fresh dir or pre-lineage `.repl_state`), persisted
+    /// in `.repl_state`, and carried into online-backup manifests
+    /// and WAL archives so PITR can refuse a foreign timeline.
+    /// Copies of one timeline (backup restores seeded with the
+    /// source id) share it by design.
+    lineage_id: String,
     wal: Option<Arc<Wal>>,
     /// Set when a leader-side apply failed after its WAL record was
     /// appended and the rollback (partition truncate + WAL truncate)
@@ -414,6 +421,39 @@ fn hex_decode(s: &str) -> Option<String> {
     String::from_utf8(bytes?).ok()
 }
 
+/// Mint a fresh lineage id (HIGH-6) from time, pid, a process
+/// counter, node id, and root path. SplitMix64 finalizer over the
+/// combined entropy; uniqueness across independent clusters is the
+/// requirement (it is an identity token, not a secret).
+fn generate_lineage_id(node_id: &str, root: &std::path::Path) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut mix = |v: u64| {
+        h ^= v.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+    };
+    mix(nanos);
+    mix(n.wrapping_mul(0x2545_F491_4F6C_DD1D));
+    mix(std::process::id() as u64);
+    for b in node_id.bytes() {
+        mix(u64::from(b));
+    }
+    for b in root.to_string_lossy().bytes() {
+        mix(u64::from(b));
+    }
+    format!(
+        "{:016x}{:016x}",
+        h ^ nanos.rotate_left(23),
+        h.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    )
+}
+
 impl ReplState {
     pub fn new(root: PathBuf, config: ReplConfig) -> Result<Arc<Self>> {
         let mut inner = Inner {
@@ -439,6 +479,7 @@ impl ReplState {
             snap_base_seq: 0,
             snap_base_term: 0,
             snap_base_crc: None,
+            lineage_id: String::new(),
             wal: None,
             apply_poisoned: false,
             apply_poison_reason: None,
@@ -471,6 +512,16 @@ impl ReplState {
         if !root.as_os_str().is_empty() {
             let had_file = state.state_path().exists();
             state.load_persisted()?;
+            // HIGH-6: mint a lineage id for a state that has none
+            // (fresh dir, or a `.repl_state` written before lineage
+            // existed). It is persisted on the next state flush;
+            // backups/archives read the in-memory value meanwhile.
+            {
+                let mut g = state.lock_inner();
+                if g.lineage_id.trim().is_empty() {
+                    g.lineage_id = generate_lineage_id(&g.node_id, &root);
+                }
+            }
             state.applied_mirror.store(
                 state.lock_inner().applied_seq,
                 std::sync::atomic::Ordering::Relaxed,
@@ -505,8 +556,15 @@ impl ReplState {
                     let _ = state.set_role(r);
                 }
             }
-        } else if let Some(r) = config.initial_role {
-            let _ = state.set_role(r);
+        } else {
+            let mut g = state.lock_inner();
+            if g.lineage_id.trim().is_empty() {
+                g.lineage_id = generate_lineage_id(&g.node_id, &root);
+            }
+            drop(g);
+            if let Some(r) = config.initial_role {
+                let _ = state.set_role(r);
+            }
         }
         Ok(state)
     }
@@ -614,6 +672,12 @@ impl ReplState {
                         g.snap_base_crc = Some(n);
                     }
                 }
+                "lineage_id" => {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        g.lineage_id = t.to_string();
+                    }
+                }
                 "leader" => {
                     let t = v.trim();
                     if !t.is_empty() {
@@ -681,8 +745,13 @@ impl ReplState {
         } else {
             String::new()
         };
+        let lineage_line = if g.lineage_id.is_empty() {
+            String::new()
+        } else {
+            format!("lineage_id={}\n", g.lineage_id)
+        };
         let body = format!(
-            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nseal_synced_seq={}\nlast_write_seq={}\nacked_floor={}\nleader={}\nneeds_snapshot_seq={}\nneeds_snapshot_reason={}\n{}{}",
+            "mode={}\nrole={}\nterm={}\nnode_id={}\napplied_seq={}\nsynced_seq={}\nseal_synced_seq={}\nlast_write_seq={}\nacked_floor={}\nleader={}\nneeds_snapshot_seq={}\nneeds_snapshot_reason={}\n{}{}{}",
             g.mode.as_str(),
             g.role.as_str(),
             g.term,
@@ -696,6 +765,7 @@ impl ReplState {
             g.needs_snapshot_seq,
             g.needs_snapshot_reason.clone().unwrap_or_default(),
             snap_base,
+            lineage_line,
             epochs
         );
         {
@@ -783,6 +853,11 @@ impl ReplState {
     }
     pub fn node_id(&self) -> String {
         self.lock_inner().node_id.clone()
+    }
+    /// WAL lineage identity (HIGH-6): stable for the life of this
+    /// timeline; carried by online backups and WAL archives.
+    pub fn lineage_id(&self) -> String {
+        self.lock_inner().lineage_id.clone()
     }
     pub fn applied_seq(&self) -> u64 {
         self.lock_inner().applied_seq

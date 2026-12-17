@@ -1190,6 +1190,19 @@ pub fn execute_plan<'a>(
             }
             result
         }
+        LogicalPlan::Backup {
+            dest,
+            incremental_from,
+            rate_limit_mb_s,
+            allow_corrupt,
+        } => execute_backup(
+            engine,
+            dest,
+            incremental_from.as_deref(),
+            *rate_limit_mb_s,
+            *allow_corrupt,
+            stats.cancel_token.clone(),
+        ),
         LogicalPlan::Drop { names, if_exists } => {
             if repl_wal_ready(engine)? {
                 repl_drop(engine, names, *if_exists, stats.cancel_token())
@@ -2633,6 +2646,93 @@ fn execute_vacuum(
         tag: "VACUUM".to_string(),
         rows_affected: 0,
     })
+}
+
+/// `BACKUP TO '<dir>'`: a node-local online backup of this (running)
+/// engine. Deliberately NOT logged/replicated and NOT gated by the
+/// replicate-write check above: it is a read of local files (works on
+/// followers) whose consistency comes from the replication snapshot
+/// cut. Authorization (superuser/admin only) is enforced in the pg
+/// layer before dispatch; the library path still requires an
+/// on-disk, replication-carrying engine (enforced in `backup_online`).
+fn execute_backup(
+    engine: &crate::Engine,
+    dest: &str,
+    incremental_from: Option<&str>,
+    rate_limit_mb_s: u64,
+    allow_corrupt: bool,
+    cancel: Option<Arc<CancelToken>>,
+) -> Result<QueryResult> {
+    // HIGH-4 defence in depth (the `sql/mod.rs` funnel refuses
+    // first, before any staging publish): never ship a backup from
+    // inside an explicit transaction block.
+    if engine.explicit_tx_is_active_current() {
+        return Err(Error::InExplicitTransaction(
+            "BACKUP cannot run inside a transaction block".to_string(),
+        ));
+    }
+    let opts = crate::ops::OnlineBackupOptions {
+        incremental_from: incremental_from.map(std::path::PathBuf::from),
+        rate_limit_mb_s,
+        allow_corrupt,
+        progress: None,
+        cancel,
+    };
+    let report = crate::ops::backup_online(engine, std::path::Path::new(dest), &opts).map_err(
+        |e| match e {
+            crate::ops::OpsError::Io(ioe) => Error::Io(ioe),
+            crate::ops::OpsError::Corrupt(msg) => Error::CorruptLog(msg),
+            crate::ops::OpsError::Invalid(msg) => Error::TypeError(msg),
+        },
+    )?;
+    let names = vec![
+        "dest".to_string(),
+        "wal_seq".to_string(),
+        "term".to_string(),
+        "files".to_string(),
+        "bytes".to_string(),
+        "source_corrupt".to_string(),
+    ];
+    let types = [
+        super::value::SqlType::Text,
+        super::value::SqlType::Long,
+        super::value::SqlType::Long,
+        super::value::SqlType::Long,
+        super::value::SqlType::Long,
+        super::value::SqlType::Text,
+    ];
+    // Round-5 LOW-2: an ALLOW CORRUPT backup's SQL result must
+    // carry a visible corrupt marker, not just the manifest mark.
+    // Empty when the source verified clean; otherwise
+    // `source_corrupt:<count>` followed by the offending files.
+    let corrupt_marker = if report.source_corrupt_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "source_corrupt:{}:{}",
+            report.source_corrupt_files.len(),
+            report.source_corrupt_files.join("; ")
+        )
+    };
+    let row = vec![
+        super::value::Value::Text(report.dest.to_string_lossy().into_owned()),
+        report
+            .wal_seq
+            .map(|v| super::value::Value::Long(v as i64))
+            .unwrap_or(super::value::Value::Null),
+        report
+            .term
+            .map(|v| super::value::Value::Long(v as i64))
+            .unwrap_or(super::value::Value::Null),
+        super::value::Value::Long(report.files as i64),
+        super::value::Value::Long(report.bytes as i64),
+        super::value::Value::Text(corrupt_marker),
+    ];
+    Ok(QueryResult::Rows(ResultSet::from_rows(
+        names,
+        &types,
+        vec![row],
+    )?))
 }
 
 /// Publish `last_vacuum` / `vacuum_count` for every table a VACUUM
@@ -15860,6 +15960,71 @@ fn fast_write_reject(engine: &crate::Engine) -> Option<Error> {
     }
 }
 
+/// Retained-bytes estimate for one parsed fast-INSERT template: the
+/// `Vec<Vec<FastValue>>` literal rows (one Vec header/allocation per
+/// row plus one `FastValue` per cell) plus owned text/number payload
+/// bytes. Borrowed text ranges into the SQL string add nothing (the
+/// string already exists). Limits-batch: the fast path bypasses the
+/// parser entirely, so without this check `INSERT ... VALUES`
+/// literals were never charged to any memory budget.
+fn fast_insert_estimate(parsed: &FastInsert) -> u64 {
+    fn value_bytes(v: &FastValue) -> u64 {
+        let mut bytes = std::mem::size_of::<FastValue>() as u64;
+        match v {
+            FastValue::Text(FastText::Owned(s)) => bytes = bytes.saturating_add(s.len() as u64),
+            FastValue::Number(s) => bytes = bytes.saturating_add(s.len() as u64),
+            FastValue::Cast(inner, _) => bytes = bytes.saturating_add(value_bytes(inner)),
+            _ => {}
+        }
+        bytes
+    }
+    let mut bytes = (parsed.rows.len() as u64).saturating_mul(24);
+    for row in &parsed.rows {
+        for v in row {
+            bytes = bytes.saturating_add(value_bytes(v));
+        }
+    }
+    bytes
+}
+
+/// Retained-bytes estimate for one set of bound parameter values:
+/// one `Value` cell per parameter plus owned text payload bytes
+/// (the only heap-carrying `Value` variant). Round-2 fix
+/// (review-limits-batch): extended-protocol payloads were counted
+/// nowhere — `fast_insert_estimate` runs before `push_fast_row`
+/// resolves `params`, so a Bind with megabyte-scale string
+/// parameters sailed past a small session limit while the same
+/// bytes as SQL literals were refused. One pass over the parameter
+/// slice headers (no allocation, no copying); binding touches the
+/// same headers again when it resolves them.
+fn fast_param_payload_bytes(params: &[Value]) -> u64 {
+    let cell = std::mem::size_of::<Value>() as u64 + 24;
+    let mut bytes = (params.len() as u64).saturating_mul(cell);
+    for p in params {
+        if let Value::Text(s) = p {
+            bytes = bytes.saturating_add(s.len() as u64);
+        }
+    }
+    bytes
+}
+
+/// Refuse a fast INSERT whose retained literal rows (plus, round 2,
+/// bound-parameter payload) exceed the effective per-query budget
+/// (0 = unlimited, like every other guard), and charge the estimate
+/// when a statement guard is installed. The fast path runs outside
+/// `execute_parsed`'s guard, so the explicit limit check is the
+/// enforcement; `charge` keeps the process-wide accounting honest
+/// for guarded callers.
+fn check_fast_insert_budget(engine: &crate::Engine, estimate: u64) -> Result<()> {
+    let limit = crate::sql::mem_budget::effective_limit(engine.options.query_memory_limit_bytes);
+    if limit > 0 && estimate > limit {
+        return Err(Error::ResultTooLarge(format!(
+            "INSERT ... VALUES requires at least {estimate} bytes of memory for its literal rows and bound parameters, exceeding the per-query limit of {limit} bytes"
+        )));
+    }
+    crate::sql::mem_budget::charge(estimate)
+}
+
 /// Execute one fast INSERT (single execute). `None` = not eligible
 /// (wrong shape or parameter-count mismatch; caller falls back).
 pub(crate) fn try_fast_insert(
@@ -15874,6 +16039,14 @@ pub(crate) fn try_fast_insert(
         return None;
     }
     if let Some(e) = fast_write_reject(engine) {
+        return Some(Err(e));
+    }
+    // Limits-batch: charge the literal rows to the query memory
+    // budget (the fast path previously bypassed every guard).
+    // Round 2: bound-parameter payload is charged too (see
+    // `fast_param_payload_bytes`).
+    let estimate = fast_insert_estimate(&parsed).saturating_add(fast_param_payload_bytes(params));
+    if let Err(e) = check_fast_insert_budget(engine, estimate) {
         return Some(Err(e));
     }
     Some((|| {
@@ -15920,6 +16093,22 @@ pub(crate) fn try_execute_insert_many(
         return None;
     }
     if let Some(e) = fast_write_reject(engine) {
+        return Some(Err(InsertManyFailure {
+            error: e,
+            committed_executes: 0,
+            per_execute_rows: Vec::new(),
+        }));
+    }
+    // Limits-batch: the coalesced accumulator retains every execute's
+    // rows until the single append, so charge the whole batch (the
+    // per-execute template estimate repeated per parameter set).
+    // Round 2: plus every set's bound-parameter payload (the caller
+    // retains all sets until the coalesced append runs).
+    let mut batch_estimate = fast_insert_estimate(&parsed).saturating_mul(param_sets.len() as u64);
+    for set in param_sets {
+        batch_estimate = batch_estimate.saturating_add(fast_param_payload_bytes(set));
+    }
+    if let Err(e) = check_fast_insert_budget(engine, batch_estimate) {
         return Some(Err(InsertManyFailure {
             error: e,
             committed_executes: 0,

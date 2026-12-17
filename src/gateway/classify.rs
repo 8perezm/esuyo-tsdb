@@ -275,7 +275,7 @@ pub fn classify_one(sql: &str) -> Class {
         "INSERT" | "CREATE" | "DROP" | "ALTER" | "UPDATE" | "DELETE" | "TRUNCATE" | "COPY"
         | "GRANT" | "REVOKE" | "VACUUM" | "ANALYZE" | "CLUSTER" | "REINDEX" | "COMMENT"
         | "LOCK" | "REFRESH" | "MERGE" | "PREPARE" | "EXECUTE" | "CALL" | "DO" | "LISTEN"
-        | "UNLISTEN" | "NOTIFY" | "CHECKPOINT" => Class::Write,
+        | "UNLISTEN" | "NOTIFY" | "CHECKPOINT" | "BACKUP" => Class::Write,
         _ => Class::Write,
     };
     if class.is_read() && mentions_sequence_fn(s) {
@@ -597,6 +597,16 @@ mod tests {
         // Bare DELETE is a write (design §1.1: no classify change —
         // DELETE joins INSERT/... in the Write arm, task 2 test).
         assert_eq!(classify_one("DELETE FROM t WHERE n > 1"), Class::Write);
+        // BACKUP is a node-local admin statement: leader-bound like
+        // other admin writes (never served as a replica read).
+        assert_eq!(
+            classify_one("BACKUP TO '/var/backups/esuyo-1'"),
+            Class::Write
+        );
+        assert_eq!(
+            classify_one("backup to '/x' incremental from '/y'"),
+            Class::Write
+        );
         assert_eq!(classify_one("delete from t"), Class::Write);
         assert_eq!(classify_one("SHOW application_name"), Class::Read);
         assert_eq!(classify_one("EXPLAIN SELECT 1"), Class::Read);
