@@ -160,8 +160,12 @@ const TVF_ROW_BYTES: u128 = 256;
 /// Rewrite one statement (see module docs). Called from
 /// `pg_compat::rewrite_statement` before the legacy rewrites.
 pub(crate) fn rewrite(engine: &crate::Engine, stmt: &mut sast::Statement) -> Result<()> {
+    // Limits-batch: honour the session override (`SET
+    // esuyo_query_memory_limit`, including 0 = unlimited) exactly
+    // like the execution guards, instead of always using the engine
+    // default. `effective_limit` mirrors `QueryGuard::enter`.
     let rw = Rewriter {
-        memory_limit: engine.options().query_memory_limit_bytes,
+        memory_limit: super::mem_budget::effective_limit(engine.options().query_memory_limit_bytes),
     };
     let result = match stmt {
         sast::Statement::Query(q) => rw.process_query(q, &HashSet::new()),
@@ -1047,8 +1051,10 @@ fn const_to_expr(v: &ConstVal) -> Option<sast::Expr> {
 /// (or the hard expansion cap) — computed from the row count alone,
 /// before any row is built.
 fn check_points(count: u128, limit_bytes: u64, what: &str) -> Result<()> {
+    // 0 = unlimited, as on every other guard (limits-batch); the
+    // hard `MAX_TVF_POINTS` expansion cap below still applies.
     let eff: u128 = if limit_bytes == 0 {
-        1 << 30
+        u128::MAX
     } else {
         u128::from(limit_bytes)
     };

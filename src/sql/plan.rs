@@ -5194,6 +5194,32 @@ fn plan_insert(
             // `VALUES (...)` has its own shape; everything else is a query.
             match extract_values(source_ast) {
                 Some(rows) => {
+                    // Limits-batch: charge INSERT...VALUES literal rows
+                    // like query-shape VALUES (`plan_values_query`):
+                    // the parser AST coexists with the planned rows, so
+                    // charge the same measured cost model (AST per
+                    // row/atom plus flat plan storage) BEFORE
+                    // allocating `planned_rows`. Previously this path
+                    // charged nothing (`parse_one`'s pre-parse estimate
+                    // refuses only when the estimate alone exceeds the
+                    // limit; the planned materialisation sailed past
+                    // smaller budgets). `charge` is a no-op without a
+                    // statement guard, as elsewhere.
+                    let cell_count: u64 = rows
+                        .iter()
+                        .fold(0u64, |acc, r| acc.saturating_add(r.len() as u64));
+                    let flat_per_cell = (std::mem::size_of::<Value>()
+                        + std::mem::size_of::<Option<Box<Expr>>>())
+                        as u64;
+                    let ast_charge = cell_count
+                        .saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ATOM)
+                        .saturating_add(
+                            (rows.len() as u64)
+                                .saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ROW),
+                        );
+                    super::mem_budget::charge(
+                        ast_charge.saturating_add(cell_count.saturating_mul(flat_per_cell)),
+                    )?;
                     let mut planned_rows = Vec::with_capacity(rows.len());
                     for row in rows {
                         let mut planned = Vec::with_capacity(row.len());
