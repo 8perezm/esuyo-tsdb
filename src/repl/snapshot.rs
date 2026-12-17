@@ -213,6 +213,17 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
     //   of an *unlisted* tx avoids resurrecting crashed payloads).
     rel.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
+        // Derived-index sidecar temp files: background sidx/gidx
+        // builds write `<name>.sidx.tmp` / `<col>.gidx.tmp` and
+        // rename into place, so the temp name seen by the walk can
+        // vanish before the capture read (Io NotFound aborting the
+        // whole snapshot). The temp bytes are never snapshot data,
+        // and the renamed sidecar is a derived cache the follower
+        // rebuilds from the `.indexes/*.sql` definition (or finds
+        // already renamed in the same walk) — always skipped.
+        if s.ends_with(".sidx.tmp") || s.ends_with(".gidx.tmp") {
+            return true;
+        }
         if s == ".tx"
             || s.starts_with(".seal-")
             || s.starts_with(".compress-tmp-")
@@ -1636,6 +1647,17 @@ mod tests {
             "cluster alter tmp skipped"
         );
         assert!(is_skipped_rel(journal, &open), "standalone journal skipped");
+        // Derived-index sidecar temps (background sidx/gidx builds,
+        // write tmp + rename): never snapshot data, and the temp can
+        // vanish between walk and capture.
+        let sidx_tmp = Path::new("2026.12.11/trades/ix_sym.sidx.tmp");
+        let gidx_tmp = Path::new("2026.12.11/trades/sym.gidx.tmp");
+        let sidx_final = Path::new("2026.12.11/trades/ix_sym.sidx");
+        let gidx_final = Path::new("2026.12.11/trades/sym.gidx");
+        assert!(is_skipped_rel(sidx_tmp, &open), "sidx tmp skipped");
+        assert!(is_skipped_rel(gidx_tmp, &open), "gidx tmp skipped");
+        assert!(!is_skipped_rel(sidx_final, &open), "sidx final included");
+        assert!(!is_skipped_rel(gidx_final, &open), "gidx final included");
         assert!(!is_skipped_rel(live, &open), "live column file included");
         assert!(
             is_skipped_rel(seg, &HashSet::new()),

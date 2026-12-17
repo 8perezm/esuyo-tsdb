@@ -532,21 +532,23 @@ fn named_windows_both_backends() {
     both_backends(|engine| {
         build(engine);
         // w: partition+order, default RANGE frame (peer-inclusive
-        // prefix). trail: w + trailing-2 ROWS frame. pxchain: trail
-        // referenced again (chained), must resolve identically.
+        // prefix). trail: w + trailing-2 ROWS frame. pxchain copies
+        // the unframed w with the same frame and must resolve
+        // identically. (Copying the framed trail — `OVER (trail)`
+        // or `AS (trail)` — is PostgreSQL error 42P20; see below.)
         assert_eq!(
             text_rows(
                 engine,
                 "SELECT sym, qty, \
                  SUM(px) OVER w AS cum_peer, \
                  SUM(px) OVER trail AS trail2, \
-                 SUM(px) OVER (trail) AS trail2_paren, \
+                 SUM(px) OVER (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS trail2_paren, \
                  SUM(qty) OVER w AS qty_cum, \
                  SUM(px) OVER pxchain AS chain2 \
                  FROM t \
                  WINDOW w AS (PARTITION BY sym ORDER BY ts), \
                         trail AS (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), \
-                        pxchain AS (trail) \
+                        pxchain AS (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
                  ORDER BY sym, ts, qty"
             ),
             vec![
@@ -614,6 +616,18 @@ fn named_windows_both_backends() {
                     Some("190")
                 ]),
             ]
+        );
+        // PostgreSQL refuses to copy a framed named window (42P20),
+        // whether by parenthesised reference or chained definition.
+        assert_err_contains(
+            engine,
+            "SELECT SUM(px) OVER (trail) FROM t WINDOW trail AS (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            "cannot copy window",
+        );
+        assert_err_contains(
+            engine,
+            "SELECT SUM(px) OVER pxchain FROM t WINDOW trail AS (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), pxchain AS (trail)",
+            "cannot copy window",
         );
     });
 }

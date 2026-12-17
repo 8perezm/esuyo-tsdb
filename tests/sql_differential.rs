@@ -3824,8 +3824,7 @@ fn round_float_ties_even() {
     let rows = run_query(
         &engine,
         "SELECT round(0.5::double), round(1.5::double), round(2.5::double), \
-         round(3.5::double), round(-0.5::double), round(-2.5::double), \
-         round(125.0::double, -1), round(2.567::double, 2)",
+         round(3.5::double), round(-0.5::double), round(-2.5::double)",
     )
     .expect("round floats");
     let expected = vec![vec![
@@ -3835,10 +3834,18 @@ fn round_float_ties_even() {
         Value::Float(4.0),
         Value::Float(0.0),
         Value::Float(-2.0),
-        Value::Float(120.0),
-        Value::Float(2.57),
     ]];
     assert!(rows_eq(&rows, &expected), "round mismatch: {rows:?}");
+    // PG has no round/trunc(float8|real, integer) overloads (42883);
+    // the two-argument forms exist only for numeric.
+    for sql in [
+        "SELECT round(125.0::double, -1)",
+        "SELECT round(2.567::double, 2)",
+        "SELECT round(2.5::real, 0)",
+        "SELECT trunc(2.567::double, 2)",
+    ] {
+        assert!(engine.execute(sql).is_err(), "{sql} must error");
+    }
     // N5 (D4): bare decimals are numeric; PG round(numeric) is ties-away.
     let rows = run_query(
         &engine,
@@ -3862,7 +3869,13 @@ fn round_float_ties_even() {
         "SELECT round(1250, -2), CAST(2.5 AS LONG), CAST(-2.5 AS LONG)",
     )
     .expect("round long/cast");
-    let expected = vec![vec![Value::Long(1300), Value::Long(3), Value::Long(-3)]];
+    // PG: two-argument round on an integer resolves to
+    // round(numeric, integer) -> numeric, ties away from zero.
+    let expected = vec![vec![
+        Value::Numeric(Decimal::parse("1300").unwrap()),
+        Value::Long(3),
+        Value::Long(-3),
+    ]];
     assert!(rows_eq(&rows, &expected), "long round mismatch: {rows:?}");
 }
 
@@ -4101,25 +4114,28 @@ fn arithmetic_overflow_divzero_errors() {
         ),
         "sum(bigint) mismatch: {rows:?}"
     );
-    // N5 (D4): bare `1.0` is numeric (numeric division by zero errors),
-    // so cast explicitly to keep covering float8's IEEE infinity.
+    // Float8 division by zero errors 22012 in PostgreSQL; NaN/0 is NaN.
+    for sql in [
+        "SELECT 1.0::double/0.0::double",
+        "SELECT -1.0::double/0.0::double",
+    ] {
+        let err = run_query(&engine, sql).expect_err(sql);
+        assert!(
+            err.contains("division by zero"),
+            "expected div0 error for {sql:?}, got: {err}"
+        );
+    }
     let rows = run_query(
         &engine,
-        "SELECT 1.0::double/0.0::double, -1.0::double/0.0::double, 7/2, -7/2, 7%3, -7%3",
+        "SELECT 'NaN'::double/0.0::double, 7/2, -7/2, 7%3, -7%3",
     )
-    .expect("float div0");
-    // values_eq compares floats by tolerance (inf - inf is NaN), so
-    // check the infinities by pattern and the rest by value.
+    .expect("nan/div0");
     assert_eq!(rows.len(), 1, "div0 rows: {rows:?}");
     assert!(
-        matches!(rows[0][0], Value::Float(f) if f == f64::INFINITY),
+        matches!(rows[0][0], Value::Float(f) if f.is_nan()),
         "{rows:?}"
     );
-    assert!(
-        matches!(rows[0][1], Value::Float(f) if f == f64::NEG_INFINITY),
-        "{rows:?}"
-    );
-    let tail: Vec<Vec<Value>> = rows[0][2..].iter().map(|v| vec![v.clone()]).collect();
+    let tail: Vec<Vec<Value>> = rows[0][1..].iter().map(|v| vec![v.clone()]).collect();
     let expected_tail: Vec<Vec<Value>> = [
         [Value::Long(3)],
         [Value::Long(-3)],
